@@ -28,6 +28,8 @@ struct Key {
     start: Option<u32>,
     /// A hidden copy of the object shared with the blend below, which shows it.
     copy: bool,
+    /// Text or a bitmap that a shadow wrapped in a group.
+    shadow_wrapped: bool,
 }
 
 /// The chains of `blends`, for [`Builder::join_blend`] to find.
@@ -75,19 +77,20 @@ impl Builder {
                 continue;
             };
             let start = start_of(o, &node, to_doc);
+            let shadow_wrapped = matches!(o, Object::Text(_) | Object::Image(_)) && matches!(node.kind, NodeKind::Group { clip: false, .. });
             if let (Some(below), Some(above)) = (below, above)
                 && !same_settings(below, above)
                 && !run.is_empty()
             {
                 let shared = Arc::clone(&node);
-                run.push(Key { node, start, copy: false });
+                run.push(Key { node, start, copy: false, shadow_wrapped });
                 out.extend(self.finish_run(std::mem::take(&mut run), Some(below), to_doc));
                 match self.shared_copy(&shared) {
-                    Some(node) => run.push(Key { node, start, copy: true }),
+                    Some(node) => run.push(Key { node, start, copy: true, shadow_wrapped }),
                     None => self.blend_steps_lost = true,
                 }
             } else {
-                run.push(Key { node, start, copy: false });
+                run.push(Key { node, start, copy: false, shadow_wrapped });
             }
             below = above;
         }
@@ -134,6 +137,15 @@ impl Builder {
             }
         }
         self.shared_copies.extend(keys.iter().filter(|key| key.copy).map(|key| key.node.id));
+        self.blends_approximated |= keys.iter().any(|key| key.shadow_wrapped);
+        if !self.shadows.is_empty() && !self.blend_shadows {
+            for key in &keys {
+                key.node.walk(&mut |node| self.blend_shadows |= node.appearance.effects.iter().any(|effect| effect.visible));
+                if self.blend_shadows {
+                    break;
+                }
+            }
+        }
         let (children, mut starts): (Vec<Arc<Node>>, Vec<Option<u32>>) = keys.into_iter().map(|key| (key.node, key.start)).unzip();
         if starts.iter().all(Option::is_none) {
             starts.clear();
@@ -269,6 +281,14 @@ fn same_settings(a: &BlendSteps, b: &BlendSteps) -> bool {
 /// box at its origin, along its width. `None` for an object that is not one shape.
 fn start_of(o: &Object, node: &Node, to_doc: Affine) -> Option<u32> {
     let Object::Shape(s) = o else { return None };
+    // A shadow wrapper counts its sole child's anchors from zero.
+    let node = if let NodeKind::Group { children, clip: false } = &node.kind
+        && let [child] = children.as_slice()
+    {
+        child.as_ref()
+    } else {
+        node
+    };
     let at = match &s.geometry {
         Geometry::Path(_) => return Some(0),
         Geometry::Rect { w, h, radii: [.., radius] } => {

@@ -134,8 +134,19 @@ pub(super) struct Builder {
     pub(super) shared_copies: HashSet<NodeId>,
     /// A lock on blend steps was dropped to keep a key editable.
     pub(super) blend_step_locks_lost: bool,
+    /// A key object of a live blend has a drop shadow, which its steps take too.
+    pub(super) blend_shadows: bool,
     /// The steps of a blend were left out.
     pub(super) blend_steps_lost: bool,
+    /// The live shadows of the drawing's objects.
+    pub(super) shadows: super::effects::Shadows,
+    /// A live shadow that the Drop Shadow effect can't draw, or that did not fit [`Self::room`], was
+    /// left out.
+    pub(super) shadows_left_out: bool,
+    /// A kept shadow's Registration or spot color became process color.
+    pub(super) shadow_inks_lost: bool,
+    /// The pictures of opacity masks already made.
+    pub(super) opacity_pictures: super::effects::OpacityPictures,
     /// The arrowheads made for outlines.
     pub(super) arrows: super::arrows::Made,
     /// An arrowhead is on a stroke thinner than the least weight arrowheads are drawn at.
@@ -190,7 +201,12 @@ impl Builder {
             blends_approximated: false,
             shared_copies: HashSet::new(),
             blend_step_locks_lost: false,
+            blend_shadows: false,
             blend_steps_lost: false,
+            shadows: super::effects::Shadows::new(),
+            shadows_left_out: false,
+            shadow_inks_lost: false,
+            opacity_pictures: super::effects::OpacityPictures::new(),
             arrows: super::arrows::Made::new(),
             thin_heads: false,
             fountain_stops_left: MAX_FOUNTAIN_STOPS,
@@ -286,7 +302,9 @@ impl Builder {
             if let Some(start) = starts.get_mut(i) {
                 *start = out.len();
             }
-            out.extend(self.object(o, to_doc, depth));
+            if let Some(node) = self.object(o, to_doc, depth) {
+                out.push(self.cast_shadows(o, node, to_doc));
+            }
             self.join_blend(objects.get(i..).unwrap_or_default(), starts.get(i..).unwrap_or_default(), &mut out, to_doc);
         }
         out
@@ -304,8 +322,17 @@ impl Builder {
     }
 
     /// A clipping group of `objects` whose clipping path keeps the paint of `container`: its fill
-    /// behind the clipped objects and its outline over them.
+    /// behind the clipped objects and its outline over them, unless the outline is behind the fill.
+    /// Dropping graded transparency leaves both opaque with Normal blending.
     fn clip(&mut self, container: &cd::Shape, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
+        let opaque;
+        let container = if container.opacity_mask.is_some() || container.opacity_picture.is_some() {
+            self.note(Warning::Lenses);
+            opaque = cd::Shape { opacity_mask: None, opacity_picture: None, opacity: 1.0, blend: cd::Blend::Normal, ..container.clone() };
+            &opaque
+        } else {
+            container
+        };
         // A clipping path's stroke paints over the clipped objects, so an outline
         // behind the fill becomes a shape of its own below the clipping group, the
         // two in a group of their own.
@@ -321,10 +348,10 @@ impl Builder {
         if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
             self.frames_emptied = true;
         }
-        // The outline takes its room after the clipped objects. The clipping path takes
-        // no graded transparency, so its outline takes none.
+        // The outline takes its room after the clipped objects. `container` has no graded
+        // transparency here, so its outline takes none.
         let outline = if behind {
-            let only = cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, opacity_mask: None, ..container.clone() };
+            let only = cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, ..container.clone() };
             self.grouped(|b| b.shape(&only, to_doc, false))
         } else {
             None
@@ -416,46 +443,45 @@ impl Builder {
         // Without the winding flag, a curve of several subpaths is filled with holes where they
         // overlap: VectorCraft's own choice of rule for it.
         let rule = if s.nonzero { FillRule::NonZero } else { FillRule::EvenOdd };
-        // A graded object transparency becomes an editable opacity mask covering the object's
-        // painted area. A clipping container's own loda fades only its own fill and outline, so do
-        // not attach a mask to the clip path or to the objects it clips (R93).
-        let mask_path = if s.opacity_mask.is_some() && !clipping {
-            let bounds = path.control_bounds();
-            // The reach of the stroke as drawn: an outline of width 0 is a hairline.
-            let reach = items.iter().fold(0.0, |farthest: f64, item| match item {
-                AppearanceItem::Stroke(stroke) => farthest.max(stroke.reach()),
-                AppearanceItem::Fill(_) => farthest,
-            });
-            let margin = reach + 1.0;
-            bounds
-                .map(|b| b.inflate(margin, margin))
-                .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
-                .map(|b| PathData::from_bezpath(&b.to_path(0.1)))
-        } else {
-            None
-        };
-        let mask = if s.opacity_mask.is_some() {
-            if clipping {
-                self.note(Warning::Lenses);
-                None
-            } else {
-                let art = mask_path.as_ref().and_then(|mask_path| s.opacity_mask.as_ref().and_then(|mask| self.opacity_mask_art(mask, mask_path, m)));
-                if art.is_none() {
-                    self.note(Warning::Lenses);
-                }
-                art
-            }
-        } else {
-            None
-        };
+        // A clipping container's own loda fades only its own fill and outline, so do not attach a
+        // mask to the clip path or to the objects it clips (R93).
+        let graded = s.opacity_mask.is_some() || s.opacity_picture.is_some();
+        let mask = if graded && !clipping { self.graded_transparency(s, &path, &items, m) } else { None };
+        let dropped_mask = graded && mask.is_none();
+        if dropped_mask {
+            self.note(Warning::Lenses);
+        }
         let mut n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule, live: live.map(Box::new), clipping, guide: false });
         n.appearance = Appearance { items, ..Appearance::default() }.into();
         if let Some(art) = mask {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         }
-        n.opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
-        n.blend = blend(s.blend);
+        if !dropped_mask {
+            n.opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
+            n.blend = blend(s.blend);
+        }
         Some(Arc::new(n))
+    }
+
+    /// The art of the editable opacity mask for the graded transparency of `s`, covering what `items`
+    /// paint on `path`. `None` when it can't be made.
+    fn graded_transparency(&mut self, s: &cd::Shape, path: &PathData, items: &[AppearanceItem], m: Affine) -> Option<Node> {
+        // The reach of the stroke as drawn: an outline of width 0 is a hairline.
+        let reach = items.iter().fold(0.0, |farthest: f64, item| match item {
+            AppearanceItem::Stroke(stroke) => farthest.max(stroke.reach()),
+            AppearanceItem::Fill(_) => farthest,
+        });
+        let margin = reach + 1.0;
+        let b = path.control_bounds()?.inflate(margin, margin);
+        if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD) {
+            return None;
+        }
+        let mask_path = PathData::from_bezpath(&b.to_path(0.1));
+        match (&s.opacity_mask, &s.opacity_picture) {
+            (Some(mask), _) => self.opacity_mask_art(mask, &mask_path, m),
+            (None, Some(picture)) => self.opacity_picture_art(picture, &mask_path, m),
+            (None, None) => None,
+        }
     }
 
     /// A version 13–15 graded transparency as editable mask art (R93, R94): a grayscale mask in the
@@ -957,7 +983,7 @@ mod tests {
         let max = super::super::MAX_SPOTS;
         let links = |spots: usize| {
             let d = filled((0..spots).map(|i| ink(i, 0.5)));
-            let (doc, warnings, _) = super::super::build(&d, &[], super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
+            let (doc, warnings, _) = super::super::build(&d, &[], &[], super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
             let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
             let layer = doc.layers.first().unwrap().children().unwrap();
             let mut plain = 0;

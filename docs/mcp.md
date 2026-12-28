@@ -24928,7 +24928,18 @@ objects is left out, or when the blend is nested deeper than the 32 levels a doc
 their place. Each live blend keeps its requested step count and draws fewer steps with a warning if it would exceed
 100,000 steps, including steps from blends nested in its key objects and generated steps.
 
-Text of versions before 7, blends of versions before 9, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, and pattern, bitmap and texture fills of text or
+A live drop shadow of version 13 and later that has its object's own shape opens as the Drop Shadow effect of that object,
+with its offset, opacity, color, blend mode and blur. The file doesn't give the unit of the shadow's softness, so the
+importer takes it as tenths of a millimeter. When the effect is on the object itself, the object's opacity also applies
+to the shadow. The importer warns when it drops a shadow that falls away from its object, exceeds a 10,000 pt offset on
+either axis, or is softer than 1,000 pt. Each object keeps its first supported shadow and warns if others are dropped.
+The warning “Registration and spot colors in CDR drop shadows were converted to process colors” names ink conversions.
+A transparency of a shape that a gray picture grades opens as an editable opacity mask filled with that picture as a
+pattern swatch. For a caster with an opacity mask or a blend mode other than Normal, the effect goes on a neutral group.
+The child keeps its mask and blend mode, and the shadow keeps its own blend mode. Some blend steps nearer the key object
+with a shadow on it or inside it cast the shadow too, with a warning.
+
+Text of versions before 7, blends of versions before 9, drop shadows of versions before 13, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, and pattern, bitmap and texture fills of text or
 without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when

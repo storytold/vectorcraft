@@ -1,8 +1,9 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
 //! fills, two-color pattern, vector pattern, bitmap and texture fills and outlines, bitmaps,
-//! artistic text as point type or type on a path and paragraph text as area type, blends, their hidden and
-//! locked states, fill rules and uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! artistic text as point type or type on a path and paragraph text as area type, blends, hidden and
+//! locked object states, fill rules, uniform and graded transparency, and flat drop shadows with
+//! their hidden state. VectorCraft maps what `craft-cdr` reads to editable art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
 //! line for each kind ([`note`]). `.cmx` exchange
@@ -23,6 +24,7 @@ use crate::blend_depth::{UNBLENDED, unblend_deep};
 mod arrows;
 mod bitmaps;
 mod blends;
+mod effects;
 mod fountain;
 mod room;
 mod shapes;
@@ -37,11 +39,16 @@ const UNSUPPORTED_OBJECTS: &str = concat!(
     "yet (some places of text on a path, shifted or turned characters, character and word spacing, indents, decorations and ",
     "multibyte characters) was not kept"
 );
-const BLENDS_APPROXIMATED: &str =
-    "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, and their uneven steps were approximated";
+const SHADOWS_LEFT_OUT: &str = "CDR drop shadows that fall away from their object, are farther off or softer than a Drop Shadow effect draws, are a second shadow of one object or are past the import limits were left out";
+const SHADOW_INKS: &str = "Registration and spot colors in CDR drop shadows were converted to process colors";
+const BLENDS_APPROXIMATED: &str = concat!(
+    "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, their uneven steps were approximated, ",
+    "and text and bitmaps with both a drop shadow and a blend mode blend as groups"
+);
 const BLENDS_SPLIT: &str =
     "CDR blends with different settings between their objects opened as separate blends, with a hidden copy of the object they share";
 const BLEND_STEP_LOCKS_LOST: &str = "locks on CDR blend steps were dropped where a key object was unlocked";
+const BLEND_SHADOWS: &str = "the steps of CDR blends next to an object with a drop shadow cast it too";
 const BLEND_STEPS_LOST: &str = "steps of some CDR blends were left out: they are hidden while the objects show, an object was left out or is past the import limits, or a live blend can't draw as many";
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before ",
@@ -161,14 +168,14 @@ pub fn is_cdr(bytes: &[u8]) -> bool {
 
 /// The drawing of a `.cdr` or `.cdt` file, with its warnings.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let read = craft_cdr::read_with_blends(bytes, limits_for_len(bytes.len())).map_err(|e| match e {
+    let read = craft_cdr::read_with_effects(bytes, limits_for_len(bytes.len())).map_err(|e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings, frames_emptied) = build(&read.drawing, &read.blends, note, PAGES_CUT, BITMAPS_CUT, None);
+    let (doc, mut warnings, frames_emptied) = build(&read.drawing, &read.blends, &read.shadows, note, PAGES_CUT, BITMAPS_CUT, None);
     if read.drawing.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -184,7 +191,7 @@ pub fn is_cmx(bytes: &[u8]) -> bool {
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let d = craft_cdr::read_cmx(bytes, limits_for_len(bytes.len())).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    let (doc, warnings, _) = build(&d, &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
+    let (doc, warnings, _) = build(&d, &[], &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
     Ok((doc, warnings))
 }
 
@@ -199,12 +206,13 @@ pub(crate) fn document_within(bytes: &[u8], anchors: usize, objects: usize) -> (
     (doc, b.notes)
 }
 
-/// The document of `d` with its `blends`, one warning for each kind of content left out or changed,
-/// and whether a container was left clipping nothing because the mapping left out its contents.
-/// `with_arrowheads` is the warning of a drawing that opens with arrowheads.
+/// The document of `d` with its `blends` and `shadows`, one warning for each kind of content left out
+/// or changed, and whether a container was left clipping nothing because the mapping left out its
+/// contents. `with_arrowheads` is the warning of a drawing that opens with arrowheads.
 fn build(
     d: &cd::Drawing,
     blends: &[cd::BlendChain],
+    shadows: &[cd::DropShadow],
     note: fn(Warning) -> &'static str,
     pages_cut: &str,
     bitmaps_cut: &str,
@@ -212,6 +220,7 @@ fn build(
 ) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     b.blends = blends::chains(d, blends);
+    b.shadows = effects::shadows(d, shadows);
     let mut doc = b.document(d);
     let mut warnings: Vec<String> = Vec::new();
     for w in d.warnings.iter().chain(&b.notes) {
@@ -243,6 +252,12 @@ fn build(
     if b.fountain_approximated {
         warnings.push(FOUNTAIN_APPROXIMATED.to_string());
     }
+    if b.shadows_left_out {
+        warnings.push(SHADOWS_LEFT_OUT.to_string());
+    }
+    if b.shadow_inks_lost {
+        warnings.push(SHADOW_INKS.to_string());
+    }
     warnings.extend(blend_warnings(&mut b, &mut doc));
     if b.thin_heads {
         warnings.push(THIN_HEADS.to_string());
@@ -263,6 +278,7 @@ fn blend_warnings(b: &mut shapes::Builder, doc: &mut Document) -> Vec<String> {
         (b.blends_approximated, BLENDS_APPROXIMATED),
         (!b.shared_copies.is_empty(), BLENDS_SPLIT),
         (b.blend_step_locks_lost, BLEND_STEP_LOCKS_LOST),
+        (b.blend_shadows, BLEND_SHADOWS),
         (b.blend_steps_lost, BLEND_STEPS_LOST),
         (unblended, UNBLENDED),
     ]
