@@ -61,7 +61,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 
 /// Those of `names` that the path going on at `from` names, with their places: `::rng`, or each one
 /// in the `::{Rng, random, rng}` of a `use`, whose lines can change one by one.
-pub(super) fn members_at(m: &[u8], from: usize, names: &[&'static str]) -> Vec<(usize, &'static str)> {
+fn members_at(m: &[u8], from: usize, names: &[&'static str]) -> Vec<(usize, &'static str)> {
     let colons = skip_ws(m, from);
     if !m[colons..].starts_with(b"::") {
         return vec![];

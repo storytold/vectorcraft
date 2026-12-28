@@ -10,7 +10,7 @@
 //!
 //! - The time (`SystemTime::now()`, `now_unix()`) or `process::id()` in the value of a name that says it is
 //!   random or stands for one thing ([`RANDOM`]), such as `let salt = …`, `token: …`, `seed_from_u64(…)`
-//!   or the last expression of `fn new_token()`, or in what a hash reads (`h.write_u32(process::id())`).
+//!   or a return value of `fn new_token()`, or in what a hash reads (`h.write_u32(process::id())`).
 //!   It follows the locals of the function: `let now = SystemTime::now(); let salt = mix(now);`.
 //! - A read of the system's random numbers (`getrandom::fill`, `getrandom::u64`, `try_fill_bytes`) whose
 //!   error is dropped (`let _ = …;`, `.ok();`) or gives another value (`.unwrap_or_default()`).
@@ -22,13 +22,12 @@
 use std::collections::BTreeMap;
 
 use super::empty_maximum::{call_end, last_value};
-use super::flow::{Callable, arguments, callables};
+use super::flow::{Callable, arguments, callables, receiver};
 use super::loops::shipped;
 use super::thread_spawn::{Import, builds, ends_with_word, imports};
-use super::unseeded_random::members_at;
 use super::{
     CfgSpan, File, Hit, Rule, angle_end, annotation_start, calls_at, cfg_spans_of, contains, enclosing_block, enclosing_open, inline_module_name,
-    is_ident, let_pattern_end, matching, skip_ws, statement_end, statement_start, words,
+    is_ident, let_pattern_end, matching, skip_ws, stamp_after_attrs, statement_end, statement_start, words,
 };
 
 type Span = (usize, usize);
@@ -107,21 +106,33 @@ fn clock_values(src: &[u8], m: &[u8]) -> Vec<(usize, String)> {
         if clocks.is_empty() {
             continue;
         }
-        found.extend(timed_values(&Timed::of(src, m, own, clocks), own).into_iter().filter(|(at, _)| its(*at) || *at == own.span.0));
+        found.extend(timed_values(&Timed::of(src, m, own, clocks), own, &nested).into_iter().filter(|(at, _)| its(*at) || *at == own.span.0));
     }
     found
 }
 
 /// Where `m` reads the time or the process id.
 fn clocks(m: &[u8]) -> Vec<usize> {
-    let members = CLOCKS.iter().flat_map(|&(owner, names)| {
-        let owners = words(m, owner.as_bytes(), 0, m.len()).into_iter();
-        owners.filter(|&at| !in_import(m, at)).flat_map(move |at| members_at(m, at + owner.len(), names)).map(|(at, _)| at)
-    });
-    let own = OWN_CLOCKS.iter().flat_map(|name| words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| call_end(m, at).is_some()));
-    let mut found: Vec<usize> = members.chain(own).collect();
-    found.sort_unstable();
-    found
+    let imported = imports(m);
+    calls_at(m, 0, m.len())
+        .into_iter()
+        .filter(|(at, name, method)| OWN_CLOCKS.contains(&name.as_str()) || !method && clock_call(m, &imported, *at, name))
+        .map(|(at, _, _)| at)
+        .collect()
+}
+
+/// Checks a clock call through a path or an imported function.
+fn clock_call(m: &[u8], imported: &[Import], at: usize, name: &str) -> bool {
+    if m[..at].trim_ascii_end().ends_with(b"::") {
+        return call_owner(m, imported, at).is_some_and(|owner| clock_member(owner, name));
+    }
+    !ends_with_word(m[..at].trim_ascii_end(), "fn")
+        && visible_import(m, imported, at, name)
+            .is_some_and(|import| matches!(import.path.as_slice(), [.., owner, function] if clock_member(owner, function)))
+}
+
+fn clock_member(owner: &str, name: &str) -> bool {
+    CLOCKS.iter().any(|&(ty, members)| owner == ty && members.contains(&name))
 }
 
 /// The statics outside of the `functions`, each as a function whose body is the value.
@@ -137,12 +148,6 @@ fn statics(m: &[u8], functions: &[Callable]) -> Vec<Callable> {
         (from < end && end < m.len()).then(|| Callable { name, params: vec![], span: (at, end), body: (from, end), scope: None })
     };
     words(m, b"static", 0, m.len()).into_iter().filter(is_item).filter_map(value).collect()
-}
-
-/// Whether `at` is in a `use` statement.
-fn in_import(m: &[u8], at: usize) -> bool {
-    let start = m[..at].iter().rposition(|&c| matches!(c, b';' | b'}')).map_or(0, |i| i + 1);
-    words(m, b"use", start, at).into_iter().any(|using| !m[using..at].contains(&b'('))
 }
 
 /// The locals of one function that hold the time or the process id.
@@ -234,10 +239,10 @@ fn is_random(name: &[u8]) -> bool {
 }
 
 /// The random values and the hashes of the function `own` that the time or the process id goes into.
-fn timed_values(timed: &Timed, own: &Callable) -> Vec<(usize, String)> {
+fn timed_values(timed: &Timed, own: &Callable, nested: &[Span]) -> Vec<(usize, String)> {
     let m = timed.m;
     let mut found = vec![];
-    if is_random(own.name.as_bytes()) && last_value(m, own).is_some_and(|value| timed.reads(value)) {
+    if is_random(own.name.as_bytes()) && (last_value(m, own).is_some_and(|value| timed.reads(value)) || returns_clock(timed, own, nested)) {
         found.push((own.span.0, format!("the value of `{}`", own.name)));
     }
     for (at, name) in names(m, own.body).filter(|(_, name)| is_random(name)) {
@@ -248,8 +253,7 @@ fn timed_values(timed: &Timed, own: &Callable) -> Vec<(usize, String)> {
     for (at, name, method) in calls_at(m, own.body.0, own.body.1) {
         let arguments = arguments(m, at);
         let read = if method && name == "hash" {
-            // The value before `.hash(&mut h)`.
-            !arguments.is_empty() && timed.reads((statement_start(m, own.body.0, at), at))
+            !arguments.is_empty() && timed.reads(receiver(m, at))
         } else {
             (HASHES.contains(&name.as_str()) || method && WRITES.contains(&name.as_str()) && is_of_hasher(m, own, at))
                 && arguments.into_iter().any(|argument| timed.reads(argument))
@@ -259,6 +263,15 @@ fn timed_values(timed: &Timed, own: &Callable) -> Vec<(usize, String)> {
         }
     }
     found
+}
+
+/// Checks explicit returns outside nested functions.
+fn returns_clock(timed: &Timed, own: &Callable, nested: &[Span]) -> bool {
+    let m = timed.m;
+    words(m, b"return", own.body.0, own.body.1).into_iter().any(|at| {
+        let from = at + "return".len();
+        !nested.iter().any(|&(start, end)| start <= at && at <= end) && timed.reads((from, value_end(m, from, b"")))
+    })
 }
 
 /// Whether the method at `at` is one of a hash: the code before it in the statement names a hasher, or the
@@ -351,12 +364,11 @@ fn dropped_errors(m: &[u8]) -> Vec<(usize, String)> {
             let path = m[..at].trim_ascii_end();
             let called = if method {
                 (name == "try_fill_bytes").then_some(name)
-            } else if let Some(owner) = path.strip_suffix(b"::") {
-                let owner = owner.trim_ascii_end();
-                if ends_with_word(owner, "TryRng") && name == "try_fill_bytes" {
-                    Some("TryRng::try_fill_bytes".to_owned())
-                } else {
-                    (ends_with_word(owner, "getrandom") && SYSTEM.contains(&name.as_str())).then(|| format!("getrandom::{name}"))
+            } else if path.ends_with(b"::") {
+                match call_owner(m, &imported, at)? {
+                    "TryRng" if name == "try_fill_bytes" => Some("TryRng::try_fill_bytes".to_owned()),
+                    "getrandom" if SYSTEM.contains(&name.as_str()) => Some(format!("getrandom::{name}")),
+                    _ => None,
                 }
             } else if ends_with_word(path, "fn") {
                 None
@@ -370,15 +382,34 @@ fn dropped_errors(m: &[u8]) -> Vec<(usize, String)> {
 
 /// Finds the imported system random function visible at the call.
 fn imported_function<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) -> Option<&'a str> {
+    match visible_import(m, imports, at, name)?.path.as_slice() {
+        [owner, function] if owner == "getrandom" && SYSTEM.contains(&function.as_str()) => Some(function),
+        _ => None,
+    }
+}
+
+/// Finds the name before the call's `::` separator and resolves it if it is an imported name.
+fn call_owner<'a>(m: &'a [u8], imports: &'a [Import], at: usize) -> Option<&'a str> {
+    let path = m[..at].trim_ascii_end().strip_suffix(b"::")?.trim_ascii_end();
+    let len = path.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let start = path.len() - len;
+    let owner = std::str::from_utf8(&path[start..]).ok()?;
+    if !path[..start].trim_ascii_end().ends_with(b"::")
+        && let Some(import) = visible_import(m, imports, at, owner)
+    {
+        return import.path.last().map(String::as_str);
+    }
+    Some(owner)
+}
+
+/// Finds the nearest import of a name without crossing a module boundary.
+fn visible_import<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) -> Option<&'a Import> {
     let mut named = imports.iter().filter(|import| import.name == name).peekable();
     named.peek()?;
     let mut block = enclosing_block(m, at).map(|(open, _)| open);
     loop {
         if let Some(import) = named.clone().find(|import| import.block == block) {
-            return match import.path.as_slice() {
-                [owner, function] if owner == "getrandom" && SYSTEM.contains(&function.as_str()) => Some(function),
-                _ => None,
-            };
+            return Some(import);
         }
         let open = block?;
         if inline_module_name(&m[..open]).is_some() {
@@ -404,7 +435,8 @@ fn drops_error(m: &[u8], at: usize) -> bool {
             b"map_or_default" | b"unwrap_or_default" => return true,
             // The fallback can give no value, return an error, stop the work or retry.
             b"map_or" | b"map_or_else" | b"or" | b"or_else" | b"unwrap_or" | b"unwrap_or_else" => {
-                let has = |names: &[&str]| names.iter().any(|name| !words(m, name.as_bytes(), method, after).is_empty());
+                let (from, to) = arguments(m, method).first().copied().unwrap_or((after, after));
+                let has = |names: &[&str]| names.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty());
                 if !has(&["Err", "None", "abort", "exit", "getrandom", "panic", "resume_unwind", "try_fill_bytes"]) {
                     return true;
                 }
@@ -425,7 +457,7 @@ fn drops_error(m: &[u8], at: usize) -> bool {
 /// Checks whether the statement leaves the result unused.
 fn drops_statement(m: &[u8], at: usize, after: usize) -> bool {
     let block = enclosing_open(m, at);
-    let start = skip_ws(m, block.map_or(0, |open| statement_start(m, open, at)));
+    let start = stamp_after_attrs(m, block.map_or(0, |open| statement_start(m, open, at)), at);
     let before = &m[start..at];
     if before.strip_prefix(b"let").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
         let block_end = block.and_then(|open| matching(m, open)).unwrap_or(m.len());
@@ -513,6 +545,44 @@ mod tests {
     }
 
     #[test]
+    fn clock_aliases_are_checked_in_scope() {
+        let body = concat!(
+            "{\n",
+            "    use std::{process::id as pid, time::SystemTime as Clock};\n",
+            "    let salt = pid();\n",
+            "    let token = Clock::now();\n",
+            "    {\n",
+            "        use other::{id as pid, Clock};\n",
+            "        let salt = pid();\n",
+            "        let token = Clock::now();\n",
+            "    }\n",
+            "}\n",
+            "let salt = pid();\n",
+            "let token = Clock::now();",
+        );
+        assert_eq!(lines(body), [3, 4]);
+    }
+
+    #[test]
+    fn explicit_returns_count_for_their_own_function() {
+        let source = concat!(
+            "fn new_token() -> u32 { return std::process::id(); }\n",
+            "fn new_seed() -> u32 {\n",
+            "    fn nested() -> u32 { return std::process::id(); }\n",
+            "    return random_number();\n",
+            "}\n",
+        );
+        assert_eq!(hits_in("crates/x/src/key.rs", source).iter().map(|h| h.line).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn hash_reads_only_its_receiver() {
+        let body =
+            concat!("record(now_unix(), object.hash(&mut h));\n", "now_unix().hash(&mut h);\n", "let now = now_unix();\n", "(now, 1).hash(&mut h);",);
+        assert_eq!(lines(body), [2, 4]);
+    }
+
+    #[test]
     fn other_uses_of_the_time_and_the_process_id_are_not_reported() {
         for body in [
             "let tmp = path.with_extension(format!(\"{}.tmp\", std::process::id()));\nlet key = 1;",
@@ -539,12 +609,16 @@ mod tests {
     fn a_dropped_error_of_the_random_source_is_reported() {
         for (body, found) in [
             ("let _ = getrandom::fill(&mut salt);", vec![1]),
+            ("#[cfg(unix)]\nlet _ = getrandom::fill(&mut bytes);", vec![2]),
+            ("use getrandom as os_random;\nlet _ = os_random::fill(&mut bytes);", vec![2]),
             ("let _unused = getrandom::u64();", vec![1]),
             ("getrandom::fill(&mut salt).ok();", vec![1]),
             ("drop(getrandom::fill(&mut salt));", vec![1]),
             ("let id = getrandom::u64().unwrap_or_default();", vec![1]),
             ("let id = getrandom::u64().map(|n| n | 1).ok().unwrap_or(7);", vec![1]),
             ("let id = getrandom::u64().unwrap_or_else(|_| counter());", vec![1]),
+            ("getrandom::u64().map_or_else(|_| 0, |n| check(n).unwrap_or_else(|| panic!()))", vec![1]),
+            ("getrandom::u64().map_or(0, |n| check(n).unwrap_or_else(|| panic!()))", vec![1]),
             ("let _ = rng.try_fill_bytes(&mut salt);", vec![1]),
             ("let _ = TryRng::try_fill_bytes(&mut rng, &mut salt);", vec![1]),
             ("getrandom::fill(&mut salt).or_else(|_| getrandom::fill(&mut salt)).ok();", vec![1]),
