@@ -57,9 +57,35 @@ fn composite_sample_draws_in_the_theme_text_color() {
         // The renderer may round a channel differently.
         let near = |pixel: &egui::Color32| pixel.to_array().iter().zip(caption.to_array()).all(|(a, b)| a.abs_diff(b) <= 2);
         let shows = |image: &egui::ImageData| match image {
-            egui::ImageData::Color(image) => image.size == [WIDTH as usize, HEIGHT as usize] && image.pixels.iter().any(near),
+            egui::ImageData::Color(image) => image.pixels.contains(&Mark::Baseline.color()) && image.pixels.iter().any(near),
         };
         assert!(drawn.iter().any(shows), "{brightness}: no pixel of the sample is {caption:?}");
+    }
+}
+
+/// The sample is drawn at the pixels it is shown at, so its lines go from edge to edge of the picture and no row of them
+/// is lost where a narrow window makes the picture smaller.
+#[test]
+fn composite_sample_is_drawn_at_the_size_it_shows() {
+    let line = Mark::Baseline.color();
+    for (width, pixels_per_point) in [(1280.0, 1.0), (420.0, 1.0), (420.0, 2.0)] {
+        let mut panel = opened(1280.0);
+        let own = panel.rect_role("Sample", Role::IMAGE).width();
+        panel.exact_window(vec2(width, 1000.0)).frame();
+        panel.frame();
+        let narrow = panel.rect_role("Sample", Role::IMAGE).width() < own - 1.0;
+        assert_eq!(narrow, width < own, "the sample in a window {width} wide");
+        with_dialog(&panel.app(), |dialog| dialog.sample.insert("zoom".into(), json!(200))).unwrap();
+        let mut across = Vec::new();
+        for _ in 0..3 {
+            for (_, delta) in panel.paint_at(pixels_per_point).1 {
+                let egui::ImageData::Color(image) = &delta.image;
+                across.extend(image.pixels.chunks(image.size[0]).map(|row| row.iter().filter(|p| **p == line).count()));
+            }
+        }
+        let shown = (panel.rect_role("Sample", Role::IMAGE).width() * pixels_per_point).round() as usize;
+        // A picture on a shared texture may repeat its edge pixels around it.
+        assert!(across.iter().any(|n| n.abs_diff(shown) <= 2), "a line {shown} pixels long at {width} pt: {:?}", across.iter().max());
     }
 }
 
