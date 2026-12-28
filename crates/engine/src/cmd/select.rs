@@ -1210,6 +1210,9 @@ fn shared_points(s: &mut Session, p: &Value) -> Result<Value> {
             sel.clear();
         }
         for (id, ends, segments) in picks {
+            if sel.contains(id) && sel.partial(id).is_none() {
+                continue;
+            }
             sel.add(id);
             sel.anchors.entry(id).or_default().extend(ends);
             if !segments.is_empty() {

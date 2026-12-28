@@ -823,8 +823,12 @@ fn alt_and_cmd_clicks_leave_guides_alone() {
     run(&mut s, "view.guides.lock", json!({"locked": false}));
     ready(&mut s);
     let before = document(&s);
-    click(&mut s, (200.0, 100.0), CMD);
-    click(&mut s, (150.0, 100.0), ALT);
+    let view = ViewInfo { guides: true, ..view() };
+    for ((x, y), mods) in [((200.0, 100.0), CMD), ((150.0, 100.0), ALT)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), view).unwrap();
+        }
+    }
     assert_eq!((document(&s), counts(&s, [guide])), (before, [3]));
 }
 
@@ -856,6 +860,76 @@ fn a_shared_handle_moves_in_every_shape() {
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(document(&s), before);
+}
+
+#[test]
+fn releasing_space_drops_the_old_shared_anchor_snap_targets() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    ready(&mut s);
+    click(&mut s, (200.0, 100.0), Mods::default());
+    let view = ViewInfo { snap_to_point: true, ..view() };
+    let none = Mods::default();
+    let space = Mods { space: true, ..none };
+    for (kind, x, y, mods) in [
+        (PointerKind::Down, 240.0, 130.0, none),
+        (PointerKind::Drag, 300.0, 160.0, space),
+        (PointerKind::Drag, 300.0, 160.0, none),
+        (PointerKind::Drag, 201.0, 100.0, none),
+        (PointerKind::Up, 201.0, 100.0, none),
+    ] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), view).unwrap();
+    }
+    let (a, b) = (anchor(&s, left, 1), anchor(&s, right, 0));
+    near(a.p, (260.0, 130.0));
+    near(b.p, (260.0, 130.0));
+    near(a.h_out, (201.0, 100.0));
+    near(b.h_in, (201.0, 100.0));
+}
+
+/// Pick two handles on the left path. Only the second has a twin on the unselected right path.
+fn two_picked_handles() -> (Session, [NodeId; 2]) {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    run(&mut s, "path.setHandle", json!({"id": ids[0], "anchor": 0, "x": 130, "y": 70}));
+    ready(&mut s);
+    run(&mut s, "prefs.set", json!({"key": "showHandlesMultipleAnchors", "value": true}));
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    click(&mut s, (130.0, 70.0), Mods::default());
+    click(&mut s, (240.0, 130.0), Mods { shift: true, ..Mods::default() });
+    assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
+    (s, ids)
+}
+
+#[test]
+fn dragging_picked_handles_moves_the_unpressed_handles_twin() {
+    let (mut s, [left, right]) = two_picked_handles();
+    drag(&mut s, (130.0, 70.0), (140.0, 90.0));
+    near(anchor(&s, left, 0).h_out, (140.0, 90.0));
+    near(anchor(&s, left, 1).h_out, (250.0, 150.0));
+    near(anchor(&s, right, 0).h_in, (250.0, 150.0));
+}
+
+#[test]
+fn a_shared_handle_stays_when_its_path_is_locked_or_hidden_during_the_drag() {
+    for props in [json!({"locked": true}), json!({"visible": false})] {
+        let (mut s, [left, right]) = two_picked_handles();
+        let mut props = props;
+        props["id"] = json!(right);
+        pointer(&mut s, PointerKind::Down, (130.0, 70.0), Mods::default());
+        pointer(&mut s, PointerKind::Drag, (140.0, 90.0), Mods::default());
+        near(anchor(&s, right, 0).h_in, (250.0, 150.0));
+        run(&mut s, "layer.setProps", props);
+        near(anchor(&s, right, 0).h_in, (240.0, 130.0));
+        pointer(&mut s, PointerKind::Drag, (150.0, 90.0), Mods::default());
+        pointer(&mut s, PointerKind::Up, (150.0, 90.0), Mods::default());
+        near(anchor(&s, left, 0).h_out, (150.0, 90.0));
+        near(anchor(&s, left, 1).h_out, (260.0, 150.0));
+        near(anchor(&s, right, 0).h_in, (240.0, 130.0));
+        let (_, params) = s.journal.iter().rfind(|(command, _)| command == "path.moveHandles").unwrap();
+        assert_eq!(params["handles"].as_array().unwrap().len(), 2);
+        assert!(params["handles"].as_array().unwrap().iter().all(|h| h["id"] == left.0));
+    }
 }
 
 /// Shift turns shared handles by the same steps.
@@ -951,7 +1025,7 @@ fn set_handle_places_both_listed_sides_at_the_destination() {
     }
 }
 
-/// Bad items of `with` are refused with nothing changed, and a handle put where it is records no undo step.
+/// Bad shared edits leave the document unchanged, and a handle put where it is records no undo step.
 #[test]
 fn set_handle_remove_and_insert_anchor_refuse_a_bad_with() {
     let mut s = session();
@@ -962,7 +1036,12 @@ fn set_handle_remove_and_insert_anchor_refuse_a_bad_with() {
     let handle = |with: Value| json!({"id": ids[0], "anchor": 1, "which": "out", "x": 260, "y": 110, "with": with});
     let remove = |with: Value| json!({"id": ids[0], "anchor": 1, "with": with});
     let insert = |with: Value| json!({"id": ids[0], "segment": 1, "t": 0.5, "with": with});
+    let mut bad_side = handle(json!([{"id": ids[1], "anchor": 0, "which": "in"}]));
+    bad_side["which"] = json!("side");
+    let mut bad_t = insert(json!([{"id": ids[1], "segment": 3}]));
+    bad_t["t"] = json!(1.5);
     for (command, p, message) in [
+        ("path.setHandle", bad_side, "`which` must be"),
         ("path.setHandle", handle(json!([{"id": ids[1], "which": "in"}])), "with[0]: missing anchor"),
         ("path.setHandle", handle(json!([{"id": ids[1], "anchor": 9, "which": "in"}])), "with[0]: no such anchor"),
         ("path.setHandle", handle(json!([{"id": ids[1], "anchor": 0}])), "with[0]: `which`"),
@@ -971,6 +1050,7 @@ fn set_handle_remove_and_insert_anchor_refuse_a_bad_with() {
         ("path.removeAnchor", remove(json!([{"id": ids[1], "anchors": [[0, 9]]}])), "with[0]: no such anchor"),
         ("path.removeAnchor", remove(json!([{"id": ids[1]}])), "`anchors` must be an array"),
         ("path.removeAnchor", remove(json!([{"id": locked, "anchors": [[0, 0]]}])), "is locked, hidden"),
+        ("path.insertAnchor", bad_t, "`t` must be a number from 0 to 1"),
         ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 1.5}])), "with[0]: `t` must be"),
         ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 0.5, "reversed": true}])), "with[0]: `t` and `reversed`"),
         ("path.insertAnchor", insert(json!([{"id": ids[1]}])), "with[0]: missing segment"),
@@ -982,6 +1062,28 @@ fn set_handle_remove_and_insert_anchor_refuse_a_bad_with() {
     let still = json!({"id": ids[0], "anchor": 1, "which": "out", "x": 240, "y": 130, "with": [{"id": ids[1], "anchor": 0, "which": "in"}]});
     run(&mut s, "path.setHandle", still);
     assert_eq!((document(&s), undo_len(&s)), (before, undo));
+}
+
+#[test]
+fn proportional_set_handle_rolls_back_when_a_listed_handle_is_retracted() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    run(&mut s, "select.anchors", json!({"id": left, "anchors": [[0, 1]]}));
+    let mut params = json!({"id": left, "anchor": 1, "which": "out", "x": 280, "y": 160, "proportional": true});
+    run(&mut s, "path.setHandle", params.clone());
+    near(anchor(&s, left, 1).h_out, (280.0, 160.0));
+    run(&mut s, "edit.undo", json!({}));
+    let before = document(&s);
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_len(&s);
+    let redo = s.doc().unwrap().history.redo.len();
+    assert!(!anchor(&s, right, 1).has_in());
+    params["with"] = json!([{"id": right, "anchor": 1, "which": "in"}]);
+    let error = s.execute("path.setHandle", &params).unwrap_err().to_string();
+    assert!(error.contains("`proportional` scales a handle that has a length"), "{error}");
+    assert_eq!(document(&s), before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!((undo_len(&s), s.doc().unwrap().history.redo.len()), (undo, redo));
 }
 
 /// `path.removeAnchor` removes every listed anchor of a path once, whatever their order.
@@ -1020,6 +1122,18 @@ fn select_shared_points_picks_the_set_for_delete_and_corners() {
     assert_eq!(found, json!({"segments": [{"id": ids[0], "segments": [[0, 1]]}, {"id": ids[1], "segments": [[0, 3]]}]}));
     run(&mut s, "select.sharedPoints", json!({"x": 100, "y": 300, "mode": "add"}));
     assert_eq!(picked(&s, &ids), [vec![(0, 1), (0, 2)], vec![(0, 0), (0, 3)], vec![(0, 4)]]);
+}
+
+#[test]
+fn select_shared_points_add_keeps_a_whole_path_selected() {
+    let (mut s, [left, right, _]) = map();
+    run(&mut s, "select.set", json!({"ids": [left]}));
+    run(&mut s, "select.sharedPoints", json!({"x": 200, "y": 150, "mode": "add"}));
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!(sel.whole(), [left]);
+    assert!(!sel.segments.contains_key(&left));
+    assert_eq!(sel.segments.get(&right), Some(&[(0, 3)].into()));
+    assert_eq!(picked(&s, &[left, right]), [vec![], vec![(0, 0), (0, 3)]]);
 }
 
 /// `select.sharedPoints` passes over an anchor that a clipping mask hides.
@@ -1251,6 +1365,24 @@ fn a_click_deletes_a_shared_edge_from_every_shape() {
         assert_eq!((path.subpaths.len(), path.subpaths[0].closed, path.subpaths[0].segment_count()), (1, false, 3));
     }
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+#[test]
+fn a_click_deletes_the_short_edge_and_leaves_the_longer_overlapping_edge() {
+    let (mut s, [tall, small]) = tall_and_small();
+    let path = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+    let before = json!(path(&s, tall));
+    let undo = undo_len(&s);
+    click(&mut s, (200.0, 200.0), Mods { cmd: true, alt: true, ..Mods::default() });
+    assert_eq!(json!(path(&s, tall)), before);
+    let short = path(&s, small);
+    assert_eq!(short.subpaths.len(), 1);
+    let sp = &short.subpaths[0];
+    assert!(!sp.closed);
+    assert_eq!(sp.segment_count(), 3);
+    near(sp.anchors[0].p, (200.0, 150.0));
+    near(sp.anchors[3].p, (200.0, 250.0));
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// A bad `with` of `path.insertAnchor` or `object.nudge` is refused, and nothing changes.

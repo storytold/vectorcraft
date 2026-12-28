@@ -4375,7 +4375,7 @@ impl DirectSelectionTool {
         let handle = (id, (si, ai, out));
         let with = self.handles_with(cx, &[handle]);
         let handles: Vec<_> = std::iter::once(handle).chain(with.iter().copied()).collect();
-        self.handle_snap = HandleSnap::along(with.iter().map(|(id, _)| *id).collect());
+        self.handle_snap = HandleSnap::along(with.iter().map(|&(id, (si, ai, _))| (id, si, ai)).collect());
         let on = picks.get(&id).is_some_and(|set| set.contains(&handle.1));
         let one_of_several = on && picks.iter().any(|(id, set)| set.iter().any(|h| !handles.contains(&(*id, *h))));
         let among_several = one_of_several && !ev.mods.shift;

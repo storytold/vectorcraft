@@ -1141,6 +1141,11 @@ fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usiz
 /// Move a handle and the handles listed in `with` in one undo step.
 fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.setHandle";
+    let out = if p["with"].as_array().is_some_and(|list| !list.is_empty()) {
+        super::object::choice(p, C, "which", &["in", "out"])? != Some("in")
+    } else {
+        true
+    };
     let listed = listed_with(s, p, C, |w, path, i| {
         let ai = index_opt(w, "anchor", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing anchor")))?;
         let si = usize_opt(w, "subpath", C)?.unwrap_or(0);
@@ -1159,7 +1164,6 @@ fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let moved = (id, usize_opt(p, "subpath", C)?.unwrap_or(0), index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?);
-    let out = str_param(p, "which") != Some("in");
     let drawn = switch_or(p, "drawn", false, C)?;
     // Group both sides of an anchor into one placement.
     let joined: BTreeSet<_> = listed.into_iter().map(|(id, (si, ai, side))| ((id, si, ai), side)).collect();
@@ -3909,7 +3913,11 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.0, 1.0);
+    let t = number_or(p, "t", 0.5, C)?;
+    if p["with"].as_array().is_some_and(|list| !list.is_empty()) && !(0.0..=1.0).contains(&t) {
+        return Err(bad(C, "`t` must be a number from 0 to 1"));
+    }
+    let t = t.clamp(0.0, 1.0);
     let select_anchor = switch_or(p, "selectAnchor", false, C)?;
     let listed = listed_with(s, p, C, |w, _, i| {
         let segment = usize_opt(w, "segment", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing segment")))?;

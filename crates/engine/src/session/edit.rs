@@ -2280,6 +2280,9 @@ impl Session {
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
+        let filtered = self.active().and_then(|st| shared_drag_handles(cmd, params, st, self.menu.guides_locked));
+        let no_handles = filtered.as_ref().is_some_and(|p| p["handles"].as_array().is_some_and(Vec::is_empty));
+        let params = filtered.as_ref().unwrap_or(params);
         let (rw, rewrite_error) = if cmd == "prefs.import" {
             // The journal records a preview with the commands run inside it as one `command.batch`, which refuses this
             // step. The refusal fails the preview as any other error does.
@@ -2301,6 +2304,8 @@ impl Session {
         let rewrite_failed = rewrite_error.is_some();
         let r = if let Some(error) = rewrite_error {
             Err(error)
+        } else if no_handles {
+            cmd::ok()
         } else if warn_on_snap {
             self.execute_with(cmd, params, |s, _, p| cmd::transform_with_snap_warning(s, p, true))
         } else {
@@ -2359,7 +2364,11 @@ impl Session {
             // (not even an earlier successful preview, which the reset above already undid).
             // If it was rejected for leaving the drawing area, record the error so committing the
             // drag alerts the user instead of silently dropping it.
-            it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
+            it.preview = r
+                .as_ref()
+                .ok()
+                .filter(|result| !no_handles && !crate::command_sets::svg_source_unchanged(cmd, result))
+                .map(|_| (cmd.to_string(), params));
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
             it.tool_preview = by_tool;
@@ -3313,6 +3322,27 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
     let (was, now) = (began.editable(), doc.editable());
     ids.retain(|v| v.as_u64().map(vectorcraft_doc::NodeId).is_none_or(|id| doc.node(id).is_some() && (now(id) || !was(id))));
     !ids.is_empty()
+}
+
+/// Leave locked or hidden paths out of a shared handle preview and its journal entry.
+fn shared_drag_handles(cmd: &str, params: &Value, st: &DocState, guides_locked: bool) -> Option<Value> {
+    if cmd != "path.moveHandles" || params["shared"] != true {
+        return None;
+    }
+    let list = params["handles"].as_array()?;
+    let editable = st.editable_in_isolation();
+    let keep = |h: &Value| {
+        h["id"]
+            .as_u64()
+            .map(NodeId)
+            .is_none_or(|id| st.doc.node(id).is_none() || (editable(id) && !cmd::select::locked_guide_path(&st.doc, id, guides_locked)))
+    };
+    if list.iter().all(keep) {
+        return None;
+    }
+    let mut params = params.clone();
+    params["handles"] = Value::Array(list.iter().filter(|h| keep(h)).cloned().collect());
+    Some(params)
 }
 
 /// Whether an object a field preview names by `id` or in `ids` is missing, loses editability, or belongs to a text story

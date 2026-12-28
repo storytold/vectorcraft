@@ -64,6 +64,8 @@ pub(super) struct GuideObjects {
 type Copies<K> = HashMap<K, Vec<usize>>;
 type PointKey = ([u64; 2], Kind);
 type LineKey = (u64, [u64; 2], Kind);
+/// The anchors that a drag moved, by object, subpath and index, and the one place they are at.
+type MovedAnchors<'a> = (&'a HashSet<(NodeId, usize, usize)>, Point);
 
 /// Targets gathered for a gesture, with filtered copies made when guides are locked or hidden.
 pub(crate) struct ShownTargets {
@@ -916,36 +918,35 @@ impl Targets {
         Self::for_handle_at(art, art.doc, &[id], None)
     }
 
-    /// Handle targets with the dragged anchor at its current position. `ids` are the paths with a handle
+    /// Handle targets with the dragged anchors at their current position. `ids` are the paths with a handle
     /// that moves.
-    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, ids: &[NodeId], moved: Option<((NodeId, usize, usize), Point)>) -> Self {
+    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, ids: &[NodeId], moved: Option<MovedAnchors<'_>>) -> Self {
         let mut t = Self::collect_inner(art, ids, &[], None, Gather::Midpoints);
         t.push_paths(path_doc, ids, false, moved);
         t.index()
     }
 
     /// The anchors of the paths `ids` as targets, on them and in line, and their segments too
-    /// when `segments`. The moved anchor remains a target beyond the usual budget.
-    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool, mut moved: Option<((NodeId, usize, usize), Point)>) {
+    /// when `segments`. The moved anchors share one target even beyond the usual budget.
+    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool, moved: Option<MovedAnchors<'_>>) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
+        let mut moved_target = moved.map(|(_, at)| at);
         for (id, path) in ids.iter().filter_map(|&id| Some((id, crate::drawn::path(doc, id)?))) {
             for (si, sp) in path.subpaths.iter().enumerate() {
                 for (ai, a) in sp.anchors.iter().take(anchors).enumerate() {
-                    let p = if let Some((key, at)) = moved
-                        && key == (id, si, ai)
-                    {
-                        moved = None;
-                        at
+                    if moved.is_some_and(|(keys, _)| keys.contains(&(id, si, ai))) {
+                        if let Some(at) = moved_target.take() {
+                            self.push_anchor(at);
+                        }
                     } else {
-                        a.p
-                    };
-                    self.push_anchor(p);
+                        self.push_anchor(a.p);
+                    }
                     anchors -= 1;
                 }
                 self.push_segments(sp, |_| false, &mut segment_budget);
             }
         }
-        if let Some((_, at)) = moved {
+        if let Some(at) = moved_target {
             self.push_anchor(at);
         }
     }

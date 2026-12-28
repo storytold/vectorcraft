@@ -50,6 +50,8 @@ pub(crate) enum PointEdit {
 }
 
 impl PointEdit {
+    /// Alt alone adds anchors. Cmd/Ctrl without Alt deletes anchors, even with the separate Ctrl flag.
+    /// Shift or Space disables both edits.
     pub(crate) fn from_mods(mods: Mods) -> Option<Self> {
         match mods {
             Mods { alt: true, cmd: false, ctrl: false, shift: false, space: false } => Some(Self::Add),

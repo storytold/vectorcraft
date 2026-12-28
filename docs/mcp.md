@@ -16710,7 +16710,9 @@ The arrow keys also move the corners that a drag would take along, and bend the 
 Straight segments that lie on each other for a part of their length count as shared too: they are picked and move together,
 each one whole. `mods.alt` alone adds an anchor on a shared edge or on an edge that passes through the pressed corner
 (`path.insertAnchor`). `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
-takes one undo step. Both skip points that clipping masks hide and include points covered by a fill. A press that finds
+takes one undo step. The press finds its first path as a plain click does. A fill over all candidate paths blocks the edit.
+Once a visible path is hit, the edit includes shared anchors or edges covered by a fill. Clipping masks still limit which
+anchors and edges take part. A press that finds
 nothing to edit leaves the document and selection intact, including picked blend spine points and handles. `mods.alt`
 held after the press, during a drag, copies the selected shapes, each one whole, and leaves their neighbors where they are.
 A corner that touches the
@@ -16719,14 +16721,15 @@ other shapes that start and end at the same places, incoming or outgoing.
 `select.sharedPoints {x, y, tolerance?, mode?}` selects what shares a place, without the tool: every
 visible coincident anchor at the nearest anchor within `tolerance` (1 pt), or the nearest visible segment with those
 that overlap it. Clipping masks can hide anchors and limit the nearest segment hit. Anchors covered by a fill can still
-be selected. With `mode: "add"` it keeps the rest of the selection. It returns `{anchors: [{id, anchors}]}` or
+be selected. With `mode: "add"` it keeps the rest of the selection. Paths already selected whole stay selected whole.
+It returns `{anchors: [{id, anchors}]}` or
 `{segments: [{id, segments}]}`, and is an error that keeps the selection when nothing is that near.
 A smooth point at the end of a bent curve turns its other handle as usual; a shape whose point there is a corner, or that
 shares only the next segment, does not follow that turn. Points picked at one place count as a single anchor for
 `showHandlesMultipleAnchors`. The drag runs `path.moveAnchors`, `path.reshapeSegment` or `path.setHandle`, an arrow key `object.nudge` and
 the double-click `path.insertAnchor`, each with the other shapes' anchors, segments or handles in `with`. `mods.shift` and
-`mods.alt` at a click straighten a shared curve in every shape, and `mods.cmd` and `mods.alt` delete a shared edge in every
-shape (`path.editSegment` with `with`).
+`mods.alt` at a click straighten a shared curve in every shape. Cmd/Ctrl+Alt-click deletes the pressed edge and the
+matching edges with the same ends (`path.editSegment` with `with`). Edges that overlap only in part stay.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"pen","events":[{"kind":"down","x":100,"y":300},{"kind":"up","x":100,"y":300},{"kind":"down","x":200,"y":300},{"kind":"drag","x":250,"y":300},{"kind":"up","x":250,"y":300}]}}
