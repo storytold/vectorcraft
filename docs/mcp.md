@@ -984,8 +984,9 @@ under the Windows ID of the language, or under its tag when it has no ID.
 UFOZ stores them as `openTypeNameRecords`. It omits names in languages
 without a Windows ID, and `document.exportFont` reports that in `warnings`.
 Importing a UFO source reads the Unicode names of the Windows platform for
-the fields above and leaves out the other records. Importing a TTF, OTF, WOFF
-or WOFF2 font takes the family from its names and does not fill
+the fields above and leaves out the other records. It also leaves out the US
+English records: those texts come only from the separate UFO properties, such as
+`openTypeNameDesigner`. Importing a TTF, OTF, WOFF or WOFF2 font takes the family from its names and does not fill
 `localizedNames` or the other metadata.
 
 ### Glyph components and accent anchors
@@ -14970,6 +14971,7 @@ With the option `paint` set to the id of a tool (`tool.select {tool: "eyedropper
 into the active fill or stroke through `paint.sampleColor {color}`, also with Shift or Alt held, and switches to that
 tool. A Cmd/Ctrl-click still uses the selection tool and leaves the pick armed. Escape switches to the tool without
 sampling. `stop`, `freeformPoint` and `paint` disarm one another when armed, so the last one armed takes the click.
+Arming `freeformPoint` or `paint` also ends a pick for Key Color in Brush Options or for Ignore Color in Image Trace.
 A single call applies these options in the order `freeformPoint`, `paint`, `stop`.
 The eyedroppers of the Fill and Stroke chips' popover and of the Appearance panel's swatches set `paint`.
 While the Color Mixer view edits a gradient stop or a freeform point, the popover's eyedropper sets `stop` or

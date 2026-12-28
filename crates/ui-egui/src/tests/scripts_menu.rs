@@ -99,7 +99,9 @@ fn a_key_given_to_a_script_runs_it_after_a_restart_too() {
     assert_eq!(row.shortcut, chord.to_string(), "the menu item shows the key");
     assert_eq!(press(&mut app, &ctx), 2, "{}", app.ui.status);
     let sets = serde_json::to_value(&app.ui.shortcut_sets).unwrap();
-    assert!(!sets.to_string().contains(&*dir.to_string_lossy()), "the set names no folder of this computer: {sets}");
+    // The folder's own name, as JSON escapes the separators of a Windows path.
+    let folder_name = dir.file_name().unwrap().to_string_lossy();
+    assert!(!sets.to_string().contains(&*folder_name), "the set names no folder of this computer: {sets}");
     restarted(&dir, &sets, |app, ctx| {
         assert_eq!(listed(app).len(), 1, "the row is there before the first listing");
         assert_eq!(press(app, ctx), 2, "{}", app.ui.status);
