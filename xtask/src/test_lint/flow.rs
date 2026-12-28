@@ -220,12 +220,17 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
 }
 
 /// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
-pub(super) fn type_name(m: &[u8], (from, open): Span) -> String {
+pub(super) fn type_name(m: &[u8], head: Span) -> String {
+    type_path(m, head).rsplit(':').next().unwrap_or_default().to_owned()
+}
+
+/// The type of [`type_name`] with the modules that the head gives it: `a::Kit`.
+pub(super) fn type_path(m: &[u8], (from, open): Span) -> String {
     let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
     let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
     let path = m[start.min(open)..open].split(|&c| !is_ident(c) && c != b':').next().unwrap_or_default();
-    String::from_utf8_lossy(path.rsplit(|&c| c == b':').next().unwrap_or_default()).into_owned()
+    String::from_utf8_lossy(path).into_owned()
 }
 
 /// The lines of the `use` statements that lead a name in `code` to the function it stands for, among the names

@@ -12,11 +12,10 @@
 //! It does not find a caption whose `Text` goes into a local before it is shown or whose response does, one that
 //! is the last expression of a closure or a block, or a caption that the two places write in different ways.
 
-use super::flow::{arguments, path_start, receiver};
-use super::thread_spawn::ends_with_word;
+use super::flow::{arguments, path_start, plain_let, receiver};
 use super::{
-    block_statement_close, enclosing_block, enclosing_open, is_ident, matching, name_at, norm, norm_words, skip_turbofish, skip_ws, split_args,
-    stamp_after_attrs, statement_end, turbofish_head, words,
+    block_statement_close, closure_body_start, closure_params_end, enclosing_block, enclosing_open, is_ident, matching, name_at, norm, norm_words,
+    shadow_binding, skip_turbofish, skip_ws, split_args, stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
 /// The captions in the masked code `m` that a `widget` draws right before their control. `src` is the source of
@@ -34,7 +33,7 @@ fn is_grid_cell(m: &[u8], at: usize) -> bool {
     let mut around = enclosing_open(m, at);
     while let Some(block) = around.filter(|&open| m[open] == b'{') {
         around = enclosing_open(m, block);
-        if !m[..block].trim_ascii_end().ends_with(b"|") {
+        if !is_closure_body(m, around.map_or(0, |open| open + 1), block) {
             continue;
         }
         let Some(call) = around.filter(|&open| m[open] == b'(') else { return false };
@@ -45,19 +44,26 @@ fn is_grid_cell(m: &[u8], at: usize) -> bool {
     false
 }
 
+/// Whether the `{` at `block` opens the body of a closure whose parameters come after `from`, with a return
+/// type (`|ui, _| -> () {`) or without.
+fn is_closure_body(m: &[u8], from: usize, block: usize) -> bool {
+    let leads = |pipe: usize| closure_params_end(m, pipe, block).is_some_and(|end| closure_body_start(m, end, m.len()) == block);
+    // The attribute of a parameter (`|#[expect(unused, reason = "…")] ui, _|`) ends the search of its list.
+    m[..block].trim_ascii_end().ends_with(b"|") || (from..block).any(|at| m[at] == b'|' && leads(at))
+}
+
 /// Whether the value `m[from..to]` is a `Grid`: `craft::ui::layout_components::Grid::new(&WIDTHS).fill_width()`,
-/// or a local that a `let` before `seen` gives one.
+/// or a local that has one at `seen`.
 fn is_grid(m: &[u8], (from, to): (usize, usize), seen: usize) -> bool {
     let text = norm(&m[from..to]);
     let head = text.split(['(', '.']).next().unwrap_or_default();
     if head.is_empty() || head.contains("::") {
         return head.rsplit("::").nth(1) == Some("Grid");
     }
-    let bound = |&at: &usize| ["let", "mut"].iter().any(|word| ends_with_word(m[..at].trim_ascii_end(), word));
-    let Some(name) = words(m, head.as_bytes(), 0, seen).into_iter().rev().find(bound) else { return false };
-    let equals = skip_ws(m, name + head.len());
+    // A parameter or a pattern that binds the name is no `let` with a value.
+    let Some(bound) = shadow_binding(m, head, seen).filter(|&at| m[at..].starts_with(b"let")) else { return false };
     // The value of `let grid = grid.fill_width();` is made from the `grid` before it.
-    m.get(equals) == Some(&b'=') && is_grid(m, (equals + 1, statement_end(m, equals)), name)
+    plain_let(m, bound).is_some_and(|(_, value)| is_grid(m, value, bound))
 }
 
 /// `before`, up to the attributes at its end, such as the `#[cfg(windows)]` of a statement.
@@ -226,6 +232,8 @@ mod tests {
             "Text::new(tl!(\"Name:\")).shade(Shade::Muted).show(ui);\nlet out = Select::new(tl!(\"Name\"), bind, &all).show(ui);",
             "Text::new(caption.to_owned()).show(ui);\nnumber_field(ui, caption, value, range).1",
             "Text::new(caption).show(ui);\nnumber_field::<T>(ui, caption, value);",
+            "Text::new(caption).show(ui);\nnumber_field::<{ 1 << 2 }>(ui, caption, value);",
+            "Text::new(caption).show(ui);\nnumber_field::<{ N > 2 }, fn() -> u8>(ui, caption, value);",
             "craft::ui::Text::new(label.clone()).show(&mut *ui);\nif on { NumberField::length(&label, bind).show(ui); }",
             "Text::new(label).show(ui);\nlet before = *value;\nif before > 1 { log(before); }\nSlider::new(bind, 0..=1).label(label).show(ui);",
             "Text::new(Label::from(name.clone())).show(ui).response.id;\nsuper::select_row(ui, name, &all);",
@@ -243,6 +251,19 @@ mod tests {
         assert_eq!(lines(body), [2, 4]);
         let in_grid = format!("Grid::new(&WIDTHS).show(ui, |ui, _| {{\n{body}\n}});");
         assert_eq!(lines(&in_grid), [3, 5], "the row in the cell places the captions");
+        let typed = in_grid.replacen("\nRow::new().show(ui, |ui, _| {", "\nRow::new().show(ui, |ui, _| -> () {", 1);
+        assert_eq!(lines(&typed), [3, 5], "the closure of the row has a return type");
+    }
+
+    #[test]
+    fn a_grid_counts_only_where_its_name_is_in_scope() {
+        let shown = "grid.show(ui, |ui, _| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});";
+        let after = |before: &str| lines(&format!("{before}\n{shown}"));
+        assert_eq!(after("let grid = Row::new();\n{ let grid = Grid::new(&WIDTHS); }"), [4], "the grid of the block is gone");
+        assert_eq!(after("let grid = Grid::new(&WIDTHS);\n{ let grid = Row::new(); }"), [0; 0], "the row of the block is gone");
+        assert_eq!(after("let grid = Grid::new(&WIDTHS);\nlet grid = Row::new();"), [4], "the later name hides the grid");
+        let parameter = format!("let grid = Grid::new(&WIDTHS);\nshow_in(ui, |ui, grid| {{\n{shown}\n}});");
+        assert_eq!(lines(&parameter), [4], "the parameter hides the grid");
     }
 
     #[test]
@@ -258,6 +279,10 @@ mod tests {
             "Text::new(\"\").show(ui);\nTextField::new(\"\", bind).show(ui);",
             "Grid::new(&WIDTHS).fill_width().show(ui, |ui, _| {\nfor a in names {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n}\n});",
             "let grid = Grid::new(&WIDTHS);\nlet grid = grid.fill_width();\nlet mut wide = grid;\nwide.show(ui, |ui, _| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});",
+            "Grid::new(&WIDTHS).show(ui, |ui, _| -> () {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});",
+            "Grid::new(&WIDTHS).show(ui, |ui, #[expect(unused, reason = \"wide\")] at| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});",
+            "let grid: _ = Grid::new(&WIDTHS);\ngrid.show(ui, |ui, _| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});",
+            "let mut grid: ui::Grid<'_> = Grid::new(&WIDTHS);\ngrid.show(ui, |ui, _| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});",
             "let shown = Text::new(path).show(ui);\ncopy_shown(ui, &shown, path);",
             "Text::new(title).show(ui);\nlet id = egui::Id::new(title).with(ui.id());",
             "Text::new(message).show(ui);\nannounce(ui.ctx(), message, Politeness::Polite);",
