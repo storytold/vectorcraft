@@ -270,6 +270,11 @@ pub(crate) fn holds_link(node: &Node) -> bool {
     found
 }
 
+/// Whether an object of `d`, wherever it is stored, is linked to a file.
+pub(crate) fn has_links(d: &Document) -> bool {
+    !groups(d, None).is_empty()
+}
+
 /// Every linked file of `d` with the ids of the objects showing it, wherever they are stored (for
 /// [`crate::link_watch`]): an image placed from a DCS file has its plate files of their own too,
 /// beside its file.
@@ -494,6 +499,8 @@ struct Found {
     settled: Option<u64>,
     /// Read when telling whether it changed needed them.
     bytes: Option<Arc<Vec<u8>>>,
+    /// The hash of its contents, taken without holding them.
+    hash: Option<String>,
     /// `path` relative to the folder of [`LinkBase::relative`], when [`locate`] had that file.
     relative: Option<Option<String>>,
 }
@@ -569,12 +576,39 @@ impl Found {
         }
     }
 
-    /// `base` pointing at this file as read now (`bytes`).
-    fn link(&self, bytes: &[u8], base: &LinkInfo) -> LinkInfo {
-        self.link_hashed(hash_bytes(bytes), base)
+    /// Whether the file, placed as a document, still has the contents whose size and hash `link` keeps,
+    /// told without holding them. `None` when `link` keeps no hash, and when the file can't be read that
+    /// way: [`Self::read`] then tells.
+    fn is_document_of(&mut self, link: &LinkInfo) -> Option<bool> {
+        let kept = link.hash.as_ref()?;
+        if link.size.is_some_and(|size| size != self.size) {
+            return fileio::can_read(&self.path, self.size).then_some(false);
+        }
+        let hash = fileio::hash_file(&self.path, self.size)?;
+        let same = hash == *kept;
+        self.hash = Some(hash);
+        Some(same)
     }
 
-    /// [`Self::link`] with the bytes' hash already taken.
+    /// Reads and holds the bytes of a file whose hash was taken on disk and checks that hash.
+    /// Returns `Some(true)` if no hash was taken and `None` if the read fails.
+    fn holds_what_was_hashed(&mut self) -> Option<bool> {
+        let Some(hash) = self.hash.take() else { return Some(true) };
+        let bytes = self.read().ok()?;
+        let same = hash_bytes(&bytes) == hash;
+        self.bytes = Some(bytes);
+        Some(same)
+    }
+
+    /// `base` pointing at this file with the size and hash of `bytes`. Keeps the settled time only
+    /// when the bytes read match the size found earlier.
+    fn link(&self, bytes: &[u8], base: &LinkInfo) -> LinkInfo {
+        let size = bytes.len() as u64;
+        let modified = self.settled.filter(|_| size == self.size);
+        LinkInfo { size: Some(size), modified, hash: Some(hash_bytes(bytes)), ..self.moved(base) }
+    }
+
+    /// [`Self::link`] with a hash already taken of the file of `self.size` bytes.
     fn link_hashed(&self, hash: String, base: &LinkInfo) -> LinkInfo {
         LinkInfo { size: Some(self.size), modified: self.settled, hash: Some(hash), ..self.moved(base) }
     }
@@ -680,7 +714,7 @@ fn settled(modified: Option<u64>) -> Option<u64> {
 /// The file at `path` when there is one.
 fn found_at(path: String) -> Option<Found> {
     let (size, modified) = file_stamp(&path)?;
-    Some(Found { path, size, modified, settled: settled(modified), bytes: None, relative: None })
+    Some(Found { path, size, modified, settled: settled(modified), bytes: None, hash: None, relative: None })
 }
 
 /// Where the file of `link` (of a document looking from `base`) is: at its path, else at its
@@ -893,7 +927,9 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 
 /// Where the file of group `g` (of a document looking from `base`) is and whether it still has
 /// the content shown. Its bytes are read when its size or modification time changed, or when the
-/// link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification). An
+/// link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification). A placed
+/// document's file is not held for that, and one of another size is changed without being read; the
+/// file of a link that keeps no hash, and one whose hash can't be taken on disk, is read as others. An
 /// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     probe_with_plates(g, base, None)
@@ -913,6 +949,11 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
     }
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
         return (Status::Ok, Some(f));
+    }
+    if g.document.is_some()
+        && let Some(same) = f.is_document_of(l)
+    {
+        return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
     let Ok(bytes) = f.read() else { return (Status::Missing, None) };
     let same = match &l.hash {
@@ -3523,6 +3564,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         if let Some(f) = &mut found
             && let Some(first) = g.ids.iter().find_map(|id| first_links.get(id))
             && replaced_missing_file(&first.link, &f.path, base.doc, || {
+                // Held, so that what is shown of the file is what was compared.
                 if f.bytes.is_none() {
                     f.bytes = read_file(&f.path).ok().map(fileio::share_file);
                 }
@@ -3562,7 +3604,23 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Modified, _) => out.modified.extend(row),
             // A placed document keeps its file's bytes: only lost ones are read again.
             (Status::Ok, Some(mut f)) if g.document.is_some() => {
-                let read = if stale(d, &g) { Some(read_for(d, &mut f, &g, "document.open", &mut image_reads)) } else { None };
+                let read = if stale(d, &g) {
+                    // Use the same bytes that were checked against the hash, or newer ones when links are
+                    // updated.
+                    match f.holds_what_was_hashed() {
+                        Some(same) if same || update => Some(read_for(d, &mut f, &g, "document.open", &mut image_reads)),
+                        Some(_) => {
+                            out.modified.extend(row);
+                            continue;
+                        }
+                        None => {
+                            out.missing.extend(row);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 match read {
                     Some(Ok(read)) => {
                         let notes = no_preview_notes(&read);
@@ -3573,8 +3631,9 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     }
                     Some(Err(_)) => out.missing.extend(row),
                     None => {
-                        let link = match f.bytes.take() {
-                            Some(b) => f.link(&b, &g.link),
+                        let hash = f.bytes.take().map(|bytes| hash_bytes(&bytes)).or_else(|| f.hash.take());
+                        let link = match hash {
+                            Some(hash) => f.link_hashed(hash, &g.link),
                             None => f.moved(&g.link),
                         };
                         if link != g.link {
@@ -4738,6 +4797,7 @@ fn copy_or_remove(from: &str, bytes: &[u8], dir: &Path, copied: &[Value]) -> Res
 #[cfg(not(target_arch = "wasm32"))]
 fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, bool)> {
     use std::io::Write as _;
+    use vectorcraft_doc::source::Source as FileSource;
     let source = Path::new(from);
     let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Each name it takes is checked against the automation roots in force. The folder is the
@@ -4752,7 +4812,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     };
     // A file there that automation may not read isn't taken for the same file.
     let same = |to: &Path, m: &std::fs::Metadata| {
-        m.len() == bytes.len() as u64 && crate::file_access::check_read(&to.to_string_lossy()).is_ok() && std::fs::read(to).is_ok_and(|b| b == bytes)
+        m.len() == bytes.len() as u64 && fileio::same_contents(&to.to_string_lossy(), FileSource::Borrowed(bytes)).unwrap_or(false)
     };
     // A name is looked up when it or the folder may be written or read. Reading is enough: the same file
     // there is used, which writes nothing.
@@ -6603,6 +6663,44 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
         let time = UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_micros(micros);
         std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_found_link_uses_the_size_read_when_the_file_grows() {
+        let dir = Folder::new("found-link-size");
+        let path = dir.file("pic.png");
+        write(&path, b"first");
+        set_time(&path, 1_000_000_000, 0);
+        let _clock = test_clock::at(1_000_000_010_000);
+        let mut found = found_at(path.clone()).unwrap();
+        assert_eq!((found.size, found.settled), (5, Some(1_000_000_000_000)));
+
+        write(&path, b"longer");
+        let bytes = found.read().unwrap();
+        let link = found.link(&bytes, &LinkInfo::new(path));
+        assert_eq!((link.size, link.modified), (Some(6), None));
+    }
+
+    /// The artwork of a placed document is recovered from the contents that its link was compared with.
+    #[test]
+    fn a_file_replaced_after_its_hash_was_taken_is_told_from_the_one_hashed() {
+        let dir = Folder::new("link-hash-then-read");
+        let path = dir.file("card.pdf");
+        write(&path, b"first");
+        let link = link_info(&path, b"first");
+        let hashed = || {
+            let mut file = found_at(path.clone()).unwrap();
+            assert_eq!((file.is_document_of(&link), file.bytes.is_none()), (Some(true), true));
+            file
+        };
+        let mut kept = hashed();
+        assert_eq!(kept.holds_what_was_hashed(), Some(true));
+        assert_eq!(kept.read().unwrap().as_slice(), b"first");
+        let (mut replaced, mut gone) = (hashed(), hashed());
+        write(&path, b"other");
+        assert_eq!(replaced.holds_what_was_hashed(), Some(false));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(gone.holds_what_was_hashed(), None);
     }
 
     /// Placement keeps a settled time while the file matches the read stamp.

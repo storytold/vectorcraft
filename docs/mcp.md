@@ -1963,8 +1963,15 @@ while a long call runs (#2165, #2171, #2172):
   same. A headless PDF import checks for cancellation between pages and before opening the
   document. If a checkpoint observes cancellation, the document stays closed. Cancellation
   after the document opens can suppress a pending reply while leaving the document open.
+  `document.open` of a PNG, JPEG, GIF or WebP file by its path checks while it reads the file, when the
+  file has its format's extension and the call gives no import options such as `colorMode` or
+  `profileChoice`.
   With `--connect`, the server stops waiting and drops the connection if it observes cancellation
   while waiting for the app's reply. The command can continue in the app.
+  With import options, `document.open` reads the whole TIFF first. Without them, it checks for
+  cancellation and file changes when it reads a TIFF by path. It reads a CMYK TIFF or one with
+  damaged or unusual directories whole. Otherwise it skips runs of pixels of one image when the run
+  is at least 64 KiB and the image isn't shown, such as another page or a reduced copy.
   Print jobs also check for cancellation while reading separated image plates and between output
   sheets. In headless mode, the existing output file stays intact if the job observes cancellation
   before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,
@@ -4070,6 +4077,12 @@ empty `boxes`, and `thumbnail: 1` shows what that page prints. A page whose `Use
 opens at its size in points, the file's numbers times the `UserUnit` (one above 75,000 counts as 75,000), and
 `document.pdfInfo` gives its size and boxes in points too. A `.ai` whose editing data has its artboards in the units of
 such a page opens from that data at the page's size.
+When the built-in reader opens picked pages as editable art, `document.open` with `path` and `pages` (or `page`)
+can skip unrelated image data in `.pdf`, `.ai` or `.ait` files of 1 MB or more. It still reads images shared
+with a picked page and images under 1 KB. It reads the whole file with `linkPages: true`, an importer plug-in,
+or nonempty `params`. It also reads the whole file if it is encrypted or damaged, its structure is unsupported
+by ranged reading, or the skipped data is less than an eighth of the file. A skipped image can be too large
+to decode without keeping the picked pages from opening.
 `linkPages: true` (File › Open's Import PDF dialog: Import PDF pages as links) opens each page `pages` picks as a
 placed document linked to that page of the file, as `file.place` with `link` places one, instead of as editable art.
 Each page gets an artboard of its `cropTo` box (`bounding`: its art's bounds; a blank page gets its crop box), in a row from the left 36 pt apart, and
@@ -22468,7 +22481,10 @@ place (see CGM import) but can't be written.
 
 `document.open` reads ASCII DXF drawings of any version (by content or the `.dxf` extension), and `file.place`
 places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers, xrefPaths}`
-(all optional). `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
+(all optional). `document.open` without `dxf` and `document.dxfInfo` read a drawing given by `path` in parts: its header,
+tables, objects and blocks are kept in memory, and entities that take more than about 256 MB are read a batch at a time.
+Both can be canceled while they read. File › Open shows the import options and reads the whole file, as do `file.place`
+and `document.open` with `dxf` options. `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
 (`Model` first, then the paper layouts), `layers`, and the default ratio (`unit`, `scale`: the drawing at 1:1 in its
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
 drawing units; `fit: true` instead scales the art to fit `fitTo` (a letter page when opening; when placing, the
@@ -22556,7 +22572,7 @@ Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
+pass 8 GiB, are refused. A DXF over 64 MiB goes to a temporary file. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
 frames of multiline attributes, which it also drops, are not. A drawing
 whose version code the converter does not read (R1.0 to R9: `MC0.`, `AC1.`, `AC2.` and `AC1001` to `AC1004`, and any
 code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1021`, `AC1024`, `AC1027` and `AC1032`)
@@ -24656,6 +24672,16 @@ slices, or whose slices can't be read, has `slices: 0`; a file without comps, or
 `layerComps: []`. When the comps can't be read, `layerCompsError` contains the error. This includes a comp
 resource with a missing or invalid list, a list item that isn't an object, or a comp without a numeric ID.
 A file that is not a PSD or PSB file is an error.
+
+`document.open` and `document.psdInfo` read a PSD or PSB file given by `path` in parts: its header, image
+resources and layer records, then the image data in use. With layers requested and no `layerComp`, VectorCraft
+tries to decode the merged image only if named spot channels open as plates, the spot channels are damaged,
+the file has no layers, or its layers can't be read. `document.psdInfo` and PSD Import Options decode no pixels.
+A file that changes during the initial read opens nothing. If it changes before its inks are read again for
+new color settings, it keeps the colors from the first read and adds a note. `file.place` reads the whole file
+first. So does `document.open` when given `pages`, `page`, `cropTo`, `crop`, `password`, `textAs`, `editingData`,
+`legacyNameEncoding`, `linkPages`, `colorMode`, `profileChoice`, `dxf`, `text`, `importer`, or `params`.
+`null` and empty objects count as omitted. `layers`, `hiddenLayers`, `layerComp`, and `importSlices` allow reads in parts.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
@@ -28740,7 +28766,10 @@ with `read: true`, and `openExtensions` holds the extensions File › Open opens
 "plugin.<id>", params?}` (and `open_file {path, importer?, params?}`) opens a file whose extension no built-in format reads, by its content or its
 extension, with the installed importer that lists the extension (the one whose id sorts first, when several do).
 `importer` names the importer to use, which must list the file's extension, also one a built-in format reads, such
-as `svg`. The importer is given at most 128 MiB of the file; its objects become a new document whose artboard is
+as `svg`. The importer is given at most 128 MiB of the file, except that an importer at plug-in API level 10 whose
+manifest sets `readsParts` (`readsParts: true` in `plugin.list`) reads the ranges it needs from a file at `path` at any
+size. Some files over 128 MiB require `importer`. See [Reading a file in parts](plugins.md#reading-a-file-in-parts-api-level-10).
+A script's `document.open` keeps its limit of 128 MiB. The importer's objects become a new document whose artboard is
 their bounds, Save then asks for a name, and `warnings` holds the importer's warnings. An importer at plug-in API
 level 4 whose manifest lists `outputKinds` (in its `plugin.list` entry) may also return point type, embedded images,
 top-level layers and artboards, which replace the one around the art; output that fails a check, or an image or type
@@ -28749,7 +28778,8 @@ that reaches more than 4,000,000 pt from the origin, opens nothing (see docs/plu
 and `file.place.queue` take `importer?: "plugin.<id>"` (one that sets `place` and lists the file's extension) and
 `params?`, and without `importer` a file no built-in format reads goes to the first such importer by id that lists its
 extension. The importer is given at most 128 MiB of the file (a larger file is refused from its size, with `importer`
-before any of it is read or decoded, and without it after its first 64 KiB are read or decoded)
+before any of it is read or decoded, and without it after its first 64 KiB are read or decoded; an importer that sets
+`readsParts` reads ranges of the file under the same limit)
 and `_context.mode` `"place"`; its visible layers' objects, or all objects when it returns no layers, are placed
 as one group named after the file. Layers are placed from bottom to top, with objects in each layer's listed order.
 Without layers, objects keep their returned order. Guides are omitted. Placement records one undo step and embeds

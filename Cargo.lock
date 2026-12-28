@@ -1283,6 +1283,7 @@ dependencies = [
  "craft-pages",
  "craft-pdf",
  "craft-platform",
+ "craft-plugin-ui",
  "craft-print",
  "craft-quit",
  "craft-review",
@@ -1308,6 +1309,7 @@ name = "craft-affinity"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c3939f4d2ad866cee926f5#079ace2ab8f420c2f1c3939f4d2ad866cee926f5"
 dependencies = [
+ "craft-media",
  "crc32fast",
  "flate2",
  "image",
@@ -1320,8 +1322,10 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c3939f4d2ad866cee926f5#079ace2ab8f420c2f1c3939f4d2ad866cee926f5"
 dependencies = [
  "base64 0.23.1",
+ "craft-control-protocol",
  "craft-jsonrpc",
  "craft-mcp",
+ "craft-platform",
  "craft-theme",
  "craft-ui",
  "egui",
@@ -1618,11 +1622,11 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c3939f4d2ad866cee926f5#079ace2ab8f420c2f1c3939f4d2ad866cee926f5"
 dependencies = [
  "craft-atomic",
+ "craft-http-log",
  "craft-image-codecs",
  "craft-suite-account",
  "getrandom 0.3.4",
  "jiff",
- "log",
  "serde_json",
  "sha2 0.10.9",
  "time",
@@ -1675,6 +1679,7 @@ dependencies = [
  "base64 0.23.1",
  "craft-behavior",
  "craft-control",
+ "craft-control-protocol",
  "craft-host",
  "craft-keymap",
  "craft-platform",
@@ -1904,6 +1909,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c393
 dependencies = [
  "blake3",
  "craft-ecproj-format",
+ "craft-media",
  "craft-pcraft-format",
  "craft-vectorcraft-format",
  "flate2",
@@ -2234,6 +2240,14 @@ dependencies = [
 name = "craft-html"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c3939f4d2ad866cee926f5#079ace2ab8f420c2f1c3939f4d2ad866cee926f5"
+
+[[package]]
+name = "craft-http-log"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c3939f4d2ad866cee926f5#079ace2ab8f420c2f1c3939f4d2ad866cee926f5"
+dependencies = [
+ "log",
+]
 
 [[package]]
 name = "craft-http-url"
@@ -2613,6 +2627,7 @@ dependencies = [
  "craft-atomic",
  "craft-docpath",
  "craft-host",
+ "craft-http-log",
  "craft-i18n",
  "craft-png",
  "craft-theme",
@@ -2668,6 +2683,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-plugin-ui"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c3939f4d2ad866cee926f5#079ace2ab8f420c2f1c3939f4d2ad866cee926f5"
+dependencies = [
+ "craft-i18n",
+ "craft-theme",
+ "craft-ui",
+ "egui",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-png"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c3939f4d2ad866cee926f5#079ace2ab8f420c2f1c3939f4d2ad866cee926f5"
@@ -2688,6 +2715,7 @@ dependencies = [
  "craft-plist",
  "craft-theme",
  "craft-ui",
+ "craft-win32",
  "craft-winprint-gdi",
  "egui",
  "js-sys",
@@ -3198,6 +3226,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=079ace2ab8f420c2f1c393
 dependencies = [
  "base64 0.22.1",
  "craft-host",
+ "craft-http-log",
  "craft-theme",
  "craft-ui",
  "dunce",
@@ -3317,7 +3346,7 @@ dependencies = [
 [[package]]
 name = "craft-winprint-gdi"
 version = "0.1.0"
-source = "git+https://github.com/storytold/winprint.rs?rev=bedb1ab87a049abb64f3dd1c2f904138f97d2183#bedb1ab87a049abb64f3dd1c2f904138f97d2183"
+source = "git+https://github.com/storytold/winprint.rs?rev=e157fbd3e89989cc3deb4db63dd3f527c76673bb#e157fbd3e89989cc3deb4db63dd3f527c76673bb"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -9623,6 +9652,7 @@ dependencies = [
  "image",
  "kurbo 0.13.1",
  "serde_json",
+ "tempfile",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
@@ -10276,6 +10306,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "tiff",
  "tiny-skia 0.12.0",
  "vectorcraft-affinity",
@@ -10614,6 +10645,7 @@ dependencies = [
  "craft-xml",
  "encoding_rs",
  "flate2",
+ "tempfile",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine-art",
@@ -11868,7 +11900,7 @@ dependencies = [
 [[package]]
 name = "winprint"
 version = "0.2.1"
-source = "git+https://github.com/storytold/winprint.rs?rev=bedb1ab87a049abb64f3dd1c2f904138f97d2183#bedb1ab87a049abb64f3dd1c2f904138f97d2183"
+source = "git+https://github.com/storytold/winprint.rs?rev=e157fbd3e89989cc3deb4db63dd3f527c76673bb#e157fbd3e89989cc3deb4db63dd3f527c76673bb"
 dependencies = [
  "fmt-derive",
  "scopeguard",

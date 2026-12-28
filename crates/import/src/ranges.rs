@@ -1,0 +1,83 @@
+//! A shared [`Source`] as the Affinity and `.pcraft` readers take it.
+
+use std::io::{self, Read as _};
+use std::sync::{Mutex, PoisonError};
+
+use craft_doc::ByteSource;
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::source::{Source, SourceError};
+
+/// The ranges of a [`Source`]. When one can't be read, the reader that asked for it gives an error of
+/// its own, and [`Ranges::check`] the source's.
+pub(crate) struct Ranges<'a> {
+    source: Source<'a>,
+    /// Why the source could not be read, the first time it failed.
+    failed: Mutex<Option<SourceError>>,
+}
+
+impl<'a> Ranges<'a> {
+    /// The ranges of `source`, of which none has been read or has failed.
+    pub(crate) fn new(source: Source<'a>) -> Self {
+        Self { source, failed: Mutex::new(None) }
+    }
+
+    /// Fails when the source could not be read since the last call.
+    pub(crate) fn check(&self) -> Result<(), SourceError> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner).take().map_or(Ok(()), Err)
+    }
+
+    fn fill(&self, offset: u64, out: &mut [u8]) -> Result<(), SourceError> {
+        cancel::check()?;
+        if offset.checked_add(out.len() as u64).is_none_or(|end| end > self.source.len()) {
+            return Err(SourceError::Io(io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(self.source.reader(offset).read_exact(out)?)
+    }
+}
+
+impl ByteSource for Ranges<'_> {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.fill(offset, out).map_err(|e| {
+            let kind = match &e {
+                SourceError::Io(error) => error.kind(),
+                _ => io::ErrorKind::Other,
+            };
+            let message = e.to_string();
+            self.failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+            io::Error::new(kind, message)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    #[test]
+    fn the_ranges_of_a_source_keep_why_it_could_not_be_read() {
+        let ranges = Ranges::new(Source::Borrowed(b"abcdef"));
+        assert_eq!(ByteSource::len(&ranges), 6);
+        let mut out = [0; 3];
+        ranges.read_at(2, &mut out).unwrap();
+        assert_eq!(&out, b"cde");
+        ranges.check().unwrap();
+
+        for (offset, out) in [(4, out.as_mut_slice()), (7, &mut [][..])] {
+            let error = ranges.read_at(offset, out).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(matches!(ranges.check(), Err(SourceError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+        }
+
+        let token = CancelToken::new();
+        token.cancel();
+        scope(&token, None, || ranges.read_at(0, &mut out)).unwrap_err();
+        // A later failure does not take the place of the first.
+        ranges.read_at(4, &mut out).unwrap_err();
+        assert!(matches!(ranges.check(), Err(SourceError::Cancelled)));
+    }
+}

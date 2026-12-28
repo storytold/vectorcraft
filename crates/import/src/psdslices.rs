@@ -18,7 +18,8 @@
 use craft_geom::Rect;
 use vectorcraft_doc::{SliceKind, SliceOptions};
 
-use super::psdread::{Reader, TRUNCATED, header, resource};
+use super::psdread::{Reader, TRUNCATED, resource};
+use super::psdsource::PsdSource;
 
 /// The image resource that holds the slices.
 const SLICES: u16 = 1050;
@@ -50,13 +51,12 @@ struct Stored {
     size: (u32, u32),
 }
 
-/// The slices PSD or PSB file `bytes` stores. `None` when it stores none (no `8BIM` resource 1050
-/// before the image resources end, or before a block that is cut short ahead of it). An error when
-/// the file isn't a PSD or PSB file, resource 1050 is cut short, or its slices can't be read.
-fn read(bytes: &[u8]) -> Result<Option<Stored>, String> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
-    let Some(data) = resource(h.resources, SLICES)? else { return Ok(None) };
+/// The slices `file` stores. `None` when it stores none (no `8BIM` resource 1050 before the image
+/// resources end, or before a block that is cut short ahead of it). An error when it isn't a PSD or
+/// PSB file, resource 1050 is cut short, or its slices can't be read.
+fn read(file: &PsdSource<'_>) -> Result<Option<Stored>, String> {
+    let h = file.header()?;
+    let Some(data) = resource(&h.resources, SLICES)? else { return Ok(None) };
     Ok(Some(Stored { slices: decode(data)?, size: (h.width, h.height) }))
 }
 
@@ -403,12 +403,12 @@ fn value(r: &mut Reader<'_>, kind: &[u8; 4], depth: usize, budget: &mut usize) -
     })
 }
 
-/// The slices of PSD or PSB file `bytes` laid over `canvas`, the box its canvas takes (points),
-/// each clipped to the canvas, with warnings: for slices that lie wholly outside it or have no
-/// size, and for slices that can't be read (the file comes in without them). Empty, without a
-/// warning, when the file stores no slices.
-pub fn over(bytes: &[u8], canvas: Rect) -> (Vec<(Rect, SliceOptions)>, Vec<String>) {
-    match read(bytes) {
+/// The slices of a PSD or PSB file laid over `canvas`, the box its canvas takes (points), each
+/// clipped to the canvas, with warnings: for slices that lie wholly outside it or have no size, and
+/// for slices that can't be read (the file comes in without them). Empty, without a warning, when
+/// the file stores no slices.
+pub fn over<'a>(file: impl Into<PsdSource<'a>>, canvas: Rect) -> (Vec<(Rect, SliceOptions)>, Vec<String>) {
+    match read(&file.into()) {
         Ok(None) => (vec![], vec![]),
         Ok(Some(s)) => laid_over(&s.slices, s.size, canvas),
         Err(e) => (vec![], vec![format!("the slices can't be read ({e}) and were left out")]),
@@ -437,10 +437,10 @@ fn laid_over(slices: &[PsdSlice], (w, h): (u32, u32), canvas: Rect) -> (Vec<(Rec
     (out, warnings)
 }
 
-/// How many slices of PSD or PSB file `bytes` come in (`document.psdInfo`): 0 when it stores none
-/// or they can't be read.
-pub(crate) fn count(bytes: &[u8]) -> usize {
-    match read(bytes) {
+/// How many slices of `file` come in (`document.psdInfo`): 0 when it stores none or they can't be
+/// read.
+pub(crate) fn count(file: &PsdSource<'_>) -> usize {
+    match read(file) {
         Ok(Some(Stored { slices, size: (w, h) })) => laid_over(&slices, (w, h), Rect::new(0.0, 0.0, f64::from(w), f64::from(h))).0.len(),
         _ => 0,
     }

@@ -2,7 +2,7 @@
 //! → EPS Options): the options parsed from the params, transparency flattened with a flattener
 //! preset, one file of the art's bounds or one per artboard (with a central file of the whole
 //! document when there are several and art shows), the preview rendered and the thumbnail made
-//! from it, and the native document embedded for reopening.
+//! from it, and the native document embedded for reopening. [`read`] reads EPS and PostScript files.
 
 use std::borrow::Cow;
 
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
-use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
+use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, ReadError};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
@@ -20,7 +20,9 @@ use super::super::flatten::{
 };
 use super::super::links::LinkBase;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
-use super::{ArtboardPick, Encoded, FormatOption};
+use super::load::{err, importing_drawing, restore_or_import};
+use super::reader::{Eps, Read, Reading, Source};
+use super::{ArtboardPick, Encoded, FormatOption, file_name};
 
 const C: &str = "document.export";
 
@@ -31,6 +33,42 @@ const MAX_PREVIEW: f64 = 2048.0;
 const SAVE_PREVIEW: f64 = 1024.0;
 /// Most pixels along a side of a thumbnail.
 const THUMBNAIL: f64 = 128.0;
+
+/// Reads an EPS or PostScript file, or a `.ai` or `.ait` file in PostScript form: the native document
+/// that our EPS files carry, unpacked as it is read, else what the program draws, read in order as it
+/// runs. The preview behind a binary header is read only when the program can't be shown.
+pub(super) fn read(source: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
+    let name = file_name(reading.name);
+    let refused = |e| match e {
+        ReadError::Source(e) => e.into(),
+        ReadError::File(why) => err(format!("can't open `{name}`: {why}")),
+    };
+    let file = EpsFile::open(source).map_err(refused)?;
+    // A DCS file's plates print from its file: it is only placed linked.
+    if file.is_dcs()? {
+        return Err(err(format!("can't open `{name}`: {}", crate::cmd::place::dcs::LINK_ONLY)));
+    }
+    let editing = if file.has_native()? {
+        let native = file.native()?;
+        // A native document installs its color profiles as it is decoded.
+        source.finish()?;
+        Some((true, move || native))
+    } else {
+        None
+    };
+    let opts = reading.options;
+    // A `.ai` keeps the artboard its header gives; an EPS comes in on its page.
+    let ai_file = matches!(super::extension(reading.name).as_str(), "ai" | "ait");
+    let (mut inks, mut preview) = (None, false);
+    let (doc, warnings, restored) = restore_or_import(editing, || {
+        let import = || vectorcraft_eps::import_file(&file, opts.editing_data, opts.trust_editing_data, opts.legacy_names, ai_file);
+        let read = importing_drawing(&mut inks, reading.through, import).map_err(refused)?;
+        preview = read.preview;
+        Ok((read.document, read.warnings))
+    })?;
+    let editable = restored && file.has_editable_data()?;
+    Ok(Read { restored, inks, eps: Some(Eps { preview, editable }), ..Read::of(doc, warnings) })
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
