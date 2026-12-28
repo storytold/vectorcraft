@@ -201,6 +201,30 @@ fn a_page_that_cannot_be_read_shows_why_it_has_no_picture() {
     }
 }
 
+/// The frame in which a control turns the page no longer shows the reason of the page before.
+#[test]
+fn the_reason_goes_in_the_frame_that_turns_the_page() {
+    use crate::tests::panel_harness::Panel;
+
+    let (bytes, _) = second_page_damaged();
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1000.0, 900.0));
+    io::open_bytes(&mut panel.app(), "two.pdf", &bytes, None).unwrap();
+    set(&mut panel.app(), "page", json!(2));
+    panel.frame();
+    panel.frame();
+    let reason = field(&panel.app(), "previewError").as_str().expect("the preview gives a reason").to_string();
+    // The announcement, which has the same text, ends.
+    panel.advance(1.0);
+    panel.press("Previous Page");
+    assert_eq!(field(&panel.app(), "page"), json!(2));
+    assert!(panel.shows(&reason));
+    let (pos, modifiers) = (panel.rect("Previous Page").center(), egui::Modifiers::NONE);
+    panel.frame_with(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers }]);
+    assert_eq!(field(&panel.app(), "page"), json!(1));
+    assert!(!panel.shows(&reason));
+}
+
 #[test]
 fn preview_fields_are_read_only() {
     let mut app = app();

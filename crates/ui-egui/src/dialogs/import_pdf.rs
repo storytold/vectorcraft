@@ -391,6 +391,11 @@ impl State {
         self.ai_preference && self.place.is_some() && self.chosen_text_as().is_none()
     }
 
+    /// The revision of the preview of what is shown: the page, its crop and text, and the password it is read with.
+    fn preview_revision(&self) -> Revision {
+        Revision::of(&(self.page(), self.crop.id(), self.preview_text_as().id(), self.preview_uses_default(), &self.password))
+    }
+
     fn to_json(&self) -> Value {
         let mut fields = json!({
             "mode": if self.place.is_some() { "place" } else { "open" },
@@ -515,8 +520,7 @@ impl ImportPdfDialog {
         if self.s.locked {
             return None;
         }
-        let (text_as, uses_default) = (self.s.preview_text_as().id(), self.s.preview_uses_default());
-        let revision = Revision::of(&(self.s.page(), self.s.crop.id(), text_as, uses_default, &self.s.password));
+        let revision = self.s.preview_revision();
         (self.preview.as_ref().map(|(shown, _)| *shown) != Some(revision)).then_some(revision)
     }
 
@@ -631,10 +635,17 @@ impl ImportPdfDialog {
 
     fn show_pages(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
         let title = if self.s.place.is_some() { tl!("Place PDF") } else { tl!("Import PDF") };
-        // The answer to an OK takes the place of the preview's reason.
         let refusal = self.held.refusal().map(|(reason, _)| reason.clone());
         let refused = refusal.is_some();
-        let reason = refusal.or_else(|| self.preview_error().map(|why| Label::from(crate::i18n::msg(why))));
+        let failed = self.preview.as_ref().and_then(|(revision, preview)| {
+            let why = preview.as_ref().err()?;
+            Some((*revision, Label::from(crate::i18n::msg(why))))
+        });
+        // The answer to an OK takes the place of the preview's reason, which holds only for what it was made of.
+        let reason = |s: &State| {
+            let why = || failed.as_ref().filter(|(revision, _)| *revision == s.preview_revision()).map(|(_, why)| why.clone());
+            refusal.clone().or_else(why)
+        };
         let preview = self.preview.as_ref().and_then(|(revision, preview)| Some((*revision, preview.clone().ok()?)));
         let token = self.s.file.token;
         let waiting = self.held.is_waiting();
@@ -645,7 +656,7 @@ impl ImportPdfDialog {
             .alt_resets(false)
             .extra_buttons(extra)
             .show(ui, |ui, _, s| {
-                pages_body(ui, s, preview.as_ref(), token, reason.as_ref());
+                pages_body(ui, s, preview.as_ref(), token, &reason);
                 true
             });
         // A page picked in this frame has no reason yet.
@@ -725,8 +736,15 @@ impl StackDialog for ImportPdfDialog {
 }
 
 /// The pages form: the preview and page navigation, and the choices beside them, or under them where the window is too
-/// narrow for both. `reason`, why OK was refused or the page has no picture, shows under the choices.
-fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<egui::ColorImage>)>, token: u64, reason: Option<&Label>) {
+/// narrow for both. `reason`, why OK was refused or the page has no picture, shows under the choices. It is asked for
+/// after the controls, so that it is that of the page they picked.
+fn pages_body(
+    ui: &mut egui::Ui,
+    s: &mut State,
+    preview: Option<&(Revision, Arc<egui::ColorImage>)>,
+    token: u64,
+    reason: impl Fn(&State) -> Option<Label>,
+) {
     let count = s.page_count;
     let current = s.page();
     Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
@@ -767,8 +785,8 @@ fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<
             if open {
                 pick_pages(ui, s, count, current);
             }
-            if let Some(reason) = reason {
-                Text::new(reason.clone()).show(ui);
+            if let Some(reason) = reason(s) {
+                Text::new(reason).show(ui);
             }
         });
     });
