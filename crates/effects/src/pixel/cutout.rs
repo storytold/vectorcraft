@@ -124,17 +124,18 @@ impl Small {
     /// for 8 bits to hold their colour are left out.
     fn new(px: &[[u8; 4]], grid: &Grid, lines: &[Vec<usize>; 2], levels: usize) -> Self {
         let n = grid.w * grid.h;
-        let (mut sums, mut painted) = (vec![[0.0f32; 4]; n], vec![false; n]);
+        // Whole numbers, so the mean is the same however many of the raster's pixels are in one.
+        let (mut sums, mut painted) = (vec![[0u64; 4]; n], vec![false; n]);
         grid.each(px, lines, |to, p| {
             painted[to] |= p[3] > 0;
             if p[3] >= FAINT {
                 for (s, v) in sums[to].iter_mut().zip(p) {
-                    *s += f32::from(v);
+                    *s += u64::from(v);
                 }
             }
         });
-        let (colour, covered) =
-            sums.into_iter().map(|[r, g, b, a]| (if a > 0.0 { [r, g, b].map(|v| (v / a).min(1.0)) } else { [0.0; 3] }, a > 0.0)).unzip();
+        let mean = |v: u64, a: u64| (v as f64 / a as f64).min(1.0) as f32;
+        let (colour, covered) = sums.into_iter().map(|[r, g, b, a]| (if a > 0 { [r, g, b].map(|v| mean(v, a)) } else { [0.0; 3] }, a > 0)).unzip();
         let mut small = Self { w: grid.w, colour, covered, painted };
         // A smaller raster can't tell a blend from art of that colour, and shows it a pixel or two wide.
         if grid.cell >= 2.0 {
@@ -425,6 +426,19 @@ mod tests {
     fn cut_paper(mut px: Vec<[u8; 4]>, w: usize, h: usize, size: f64, settings: (f64, f64, f64)) -> Vec<[u8; 4]> {
         cut(&mut px, (w, h), &space(w, h, size), settings, MOST_CELLS);
         px
+    }
+
+    /// A flat color stays exact in a pixel of the copy that is the mean of very many of the raster's.
+    #[test]
+    fn a_flat_colour_is_the_same_from_few_and_from_many_pixels() {
+        for side in [16, 512] {
+            let grid = Grid { cell: side as f64, start: Point::ORIGIN, w: 1, h: 1 };
+            let small = Small::new(&vec![[200, 40, 40, 255]; side * side], &grid, &grid.lines(side, side), 4);
+            assert_eq!(small.covered, [true], "{side}");
+            for (v, exact) in small.colour[0].into_iter().zip([200.0, 40.0, 40.0]) {
+                assert!((v - exact / 255.0).abs() < 1e-6, "{side}: {v} for {exact}");
+            }
+        }
     }
 
     #[test]
