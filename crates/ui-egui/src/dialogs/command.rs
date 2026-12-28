@@ -1072,6 +1072,8 @@ fn order(command: &str) -> &'static [&'static str] {
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
         "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
+        crate::addons::typetools::COMMAND => &["attribute", "from", "to"],
+        crate::addons::typetools::numbers::COMMAND => &["start", "step"],
         "object.mesh.create" => &["rows", "cols", "appearance", "highlight"],
         "edit.colors.overprintBlack" => &["remove", "percentage", "fill", "stroke", "includeCmyBlacks", "includeSpotBlacks"],
         _ => &[],
@@ -1086,6 +1088,9 @@ fn pairs(command: &str) -> &'static [(&'static str, &'static str)] {
         crate::addons::cutting::BANNER => &[("top", "right"), ("bottom", "left"), ("spacing", "grommetInset"), ("diameter", "weight")],
         crate::addons::cutting::NEST => &[("width", "height"), ("margin", "spacing")],
         crate::addons::cutting::BRIDGES => &[("width", "count")],
+        // The steps recorded from Text Tweaker and Make Numbers Sequence, as in the dialogs of their own.
+        crate::addons::typetools::COMMAND => &[("from", "to")],
+        crate::addons::typetools::numbers::COMMAND => &[("start", "step")],
         "object.mesh.create" => &[("rows", "cols")],
         "addon.color.printFixes" | "edit.colors.overprintBlack" => &[("fill", "stroke")],
         _ => &[],

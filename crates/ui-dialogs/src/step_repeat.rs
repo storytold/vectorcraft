@@ -104,7 +104,7 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, 
         Param::new("rows", tl!("Rows"), ParamKind::int(Some(1), Some(500), 2)).enabled_when("fill", false),
         Param::new("columns", tl!("Columns"), ParamKind::int(Some(1), Some(500), 2)).enabled_when("fill", false).beside_previous(),
         len("gapX", tl!("Horizontal Gap")),
-        len("gapY", tl!("Vertical Gap")).beside_previous(),
+        len("gapY", tl!("Vertical Gap")),
         Param::new("cutId", tl!("Cut Path"), ParamKind::choice(cuts, Some(String::new()))),
         Param::new(
             "spacing",

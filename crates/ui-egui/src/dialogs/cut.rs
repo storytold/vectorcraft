@@ -476,7 +476,7 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         number("scale", tl!("Scale (%):"), 100.0, (1.0, 10_000.0), 1),
         Param::new("rotation", tl!("Rotation:"), ParamKind::angle_in(-360.0, 360.0, 0.0, 1)),
         check_param("mirrorHorizontal", tl!("Mirror Horizontally")),
-        check_param("mirrorVertical", tl!("Mirror Vertically")).beside_previous(),
+        check_param("mirrorVertical", tl!("Mirror Vertically")),
         Param::new("copies", tl!("Copies:"), ParamKind::int(Some(1), Some(1000), 1)),
         optional("columns", tl!("Copies per Row:"), (1.0, 1000.0), 2.0, 0),
         number("spacing", tl!("Spacing (mm):"), 5.0, (0.0, 10_000.0), 2),

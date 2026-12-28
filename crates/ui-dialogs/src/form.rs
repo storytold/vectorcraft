@@ -78,7 +78,7 @@ fn pairs(kind: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 /// `rows` with the two rows of each of `pairs` on one line, or one under the other where the dialog is too narrow for
-/// both. Two rows that do not follow each other in `rows` keep a line each.
+/// both. A pair counts only where its second row follows its first in `rows`; every other row stays as it is.
 pub fn paired(rows: Vec<Param>, pairs: &[(&str, &str)]) -> Vec<Param> {
     let mut rest = rows.into_iter().peekable();
     let mut out = Vec::with_capacity(rest.len());
@@ -638,6 +638,37 @@ mod plugin_field_tests {
             assert_eq!(read_number_list(bad, &spec), None, "{bad:?}");
         }
         assert_eq!(read_number_list("1", &ParamSpec::Bool { default: false }), None, "not a list");
+    }
+}
+
+#[cfg(test)]
+mod paired_tests {
+    use super::*;
+
+    fn number(key: &str) -> Param {
+        Param::new(key, "Number", ParamKind::int(Some(1), None, 1))
+    }
+
+    fn check(key: &str) -> Param {
+        Param::new(key, "Check", ParamKind::bool(false))
+    }
+
+    const PAIRS: [(&str, &str); 2] = [("rows", "cols"), ("fill", "stroke")];
+
+    /// Two fields join as a pair, and two check boxes as a line of single rows.
+    #[test]
+    fn rows_that_follow_each_other_share_a_line() {
+        let rows = vec![number("rows"), number("cols"), number("highlight"), check("fill"), check("stroke")];
+        let expected = vec![number("rows").beside_next(), number("cols"), number("highlight"), check("fill"), check("stroke").beside_previous()];
+        assert_eq!(paired(rows, &PAIRS), expected);
+    }
+
+    /// A row whose partner is missing, comes first or stands farther on does not join another row.
+    #[test]
+    fn a_row_without_its_partner_after_it_keeps_its_line() {
+        for keys in [["rows", "appearance", "fill"], ["cols", "rows", "fill"], ["rows", "fill", "cols"]] {
+            assert_eq!(paired(keys.map(number).into(), &PAIRS), keys.map(number), "{keys:?}");
+        }
     }
 }
 

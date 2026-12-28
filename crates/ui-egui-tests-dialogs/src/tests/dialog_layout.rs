@@ -110,6 +110,16 @@ fn roughen_puts_each_choice_on_one_line() {
     assert!(all(&shown, "Corner").into_iter().any(|corner| beside(smooth, corner)), "Smooth, then Corner on its line");
 }
 
+/// The raster settings put White and Transparent on the line of their Background caption.
+#[test]
+fn raster_backgrounds_stand_on_the_line_of_their_caption() {
+    for (command, params) in [("effect.dialog", json!({"effect": "rasterize"})), ("document.rasterEffectsSettings", json!({}))] {
+        let shown = texts(command, params);
+        assert!(beside(one(&shown, "Background"), one(&shown, "White")), "{command}: Background, then White");
+        assert!(beside(one(&shown, "White"), one(&shown, "Transparent")), "{command}: White, then Transparent on its line");
+    }
+}
+
 /// The Corners dialog's Relative and Absolute stand on one line.
 #[test]
 fn corners_puts_relative_and_absolute_on_one_line() {

@@ -115,13 +115,13 @@ fn pairs(id: &str) -> &'static [(&'static str, &'static str)] {
         "pixelate.colorHalftone" => &[("channel1", "channel2"), ("channel3", "channel4")],
         vectorcraft_effects::addons::path::DASHES => &[("dash1", "gap1"), ("dash2", "gap2"), ("dash3", "gap3"), ("dash4", "gap4"), ("dash5", "gap5")],
         SCRIBBLE => &[("overlap", "overlapVariation"), ("curviness", "curvinessVariation"), ("spacing", "spacingVariation")],
-        TRANSFORM => &[("objects", "patterns"), ("reflectX", "reflectY")],
+        TRANSFORM => &[("reflectX", "reflectY")],
         DROP_SHADOW => &[("x", "y")],
         _ => &[],
     }
 }
 
-/// The rows of a built-in effect that has no table of its own elsewhere, one to a line.
+/// The rows of a built-in effect other than a warp, before [`pairs`] puts some on one line.
 fn own_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let id = cx.id.as_str();
     match id {
