@@ -148,8 +148,8 @@ any further ends `read_parts` with the text of the reader's error.
 
 ## Errors
 
-A file that cannot be opened returns one of these sentences, with no record index and no
-decompressor diagnostic:
+A file that is damaged, unsupported or past a limit returns one of these sentences, with no record
+index and no decompressor diagnostic:
 
 * `the FreeHand file is empty`
 * `the FreeHand file is cut off in the header`

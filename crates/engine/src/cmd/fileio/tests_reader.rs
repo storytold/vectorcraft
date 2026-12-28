@@ -109,7 +109,7 @@ fn a_format_that_is_read_whole_opens_from_disk_as_from_memory() {
 fn noisy_bmp(side: u32) -> Vec<u8> {
     let pixels = side * side * 3;
     let mut bmp = b"BM".to_vec();
-    for n in [54 + pixels, 0, 54, 40, side, side, 1 | 24 << 16, 0, pixels, 0, 0, 0, 0] {
+    for n in [54 + pixels, 0, 54, 40, side, side, 1 | (24 << 16), 0, pixels, 0, 0, 0, 0] {
         bmp.extend(n.to_le_bytes());
     }
     let mut x = 1u32;
@@ -138,6 +138,31 @@ fn a_freehand_drawing_opens_from_disk_without_being_read_whole() {
         assert_eq!(read.warnings, memory.warnings, "v{version}");
         assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap(), "v{version}");
         assert_eq!(read_whole(&mut Session::new(), "document.open", json!({"path": name})), [""; 0], "v{version}");
+    }
+}
+
+#[test]
+fn a_cancel_while_the_records_of_a_freehand_drawing_are_read_stops_the_read() {
+    let dir = TempDir::new("reader-freehand-cancel");
+    for version in [8, 11] {
+        let bytes = vectorcraft_freehand::synth::placed_image(&noisy_bmp(1200), version);
+        assert!(bytes.len() > 3 << 20, "v{version}: several steps of the progress");
+        let path = dir.join(format!("art.fh{version}"));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let token = CancelToken::new();
+        let steps = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, raised) = (steps.clone(), token.clone());
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what == READ_STEP {
+                seen.set(seen.get() + 1);
+                raised.cancel();
+            }
+        });
+        let name = path.to_string_lossy();
+        let read = scope(&token, Some(sink), || load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()));
+        assert!(matches!(read, Err(EngineError::Cancelled)), "v{version}: {:?}", read.err());
+        assert_eq!(steps.get(), 1, "v{version}");
     }
 }
 

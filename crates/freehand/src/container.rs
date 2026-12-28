@@ -215,6 +215,7 @@ fn inflate(data: impl Read, max: usize) -> Result<Vec<u8>, Error> {
     loop {
         let n = match dec.read(&mut buf) {
             Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                 return Err("the FreeHand file is cut off in its compressed data".into());
             }
@@ -429,20 +430,25 @@ pub(crate) fn open_parts<R: Read>(head: &[u8], len: usize, from: impl Fn(u64) ->
     } else {
         read_part(part, stored.len())?
     };
-    let tail = |len| record_types(&read_part(from(stored.end as u64), len)?, version, limits);
     let rest = end - stored.end;
     let mut len = rest.min(TAIL);
     let types = loop {
-        match tail(len) {
-            // The dictionary or the list can go on past this part.
-            Err(_) if len < rest => len = rest.min(len.saturating_mul(2)),
+        let tail = read_part(from(stored.end as u64), len)?;
+        match record_types(&tail, version, limits) {
+            // The dictionary or the list goes on past this part.
+            Err(e) if len < rest && ends_early(&e) => len = rest.min(len.saturating_mul(2)),
             types => break types?,
         }
     };
     parse(Cur::shared(&Rc::new(stream)), types, version, limits)
 }
 
-/// A file whose read errors all have the kind [`ErrorKind::Other`], which [`inflate`] tells from the
+/// Whether `error` is that of [`record_types`] for bytes that end inside the dictionary or the list.
+fn ends_early(error: &Error) -> bool {
+    matches!(error.0.as_str(), "the FreeHand file is cut off in the dictionary" | "the FreeHand file is cut off in the record list")
+}
+
+/// A file whose read errors, other than an interruption, all have the kind [`ErrorKind::Other`], which [`inflate`] tells from the
 /// errors of the compressed data.
 struct Plain<R>(R);
 

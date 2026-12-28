@@ -44,7 +44,8 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 }
 
 /// [`import`] of a file that can be on disk. Its compressed records are decompressed as they are
-/// read, so the file is not held beside them.
+/// read, so the file is not held beside them. The caller ends with [`Source::finish`], also after an
+/// error, which tells whether the file changed during the read.
 pub fn import_source(file: Source<'_>) -> Result<(Document, Vec<String>)> {
     let read = match file {
         Source::File(_) => fh::read_parts(file.head(), file.len(), |at| file.reader(at), fh::Limits::default()),

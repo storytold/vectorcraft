@@ -486,6 +486,75 @@ fn a_file_that_cannot_be_read_any_further_says_why() {
 }
 
 #[test]
+fn a_file_that_ends_or_fails_before_its_length_is_an_error() {
+    use std::io::Read as _;
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        let dictionary = u64::from(u32::from_be_bytes(file[8..12].try_into().unwrap()));
+        let ended = |ends: u64| {
+            let from = |at: u64| file[usize::try_from(at).unwrap()..].take(if at == ends { 3 } else { u64::MAX });
+            crate::read_parts(&file[..12], file.len() as u64, from, Limits::default())
+        };
+        assert!(ended(u64::MAX).is_ok(), "v{version}");
+        let records = if version == 8 { "'s data block runs past the end of the file" } else { " is cut off in its compressed data" };
+        assert_eq!(ended(12), Err(format!("the FreeHand file{records}").into()), "v{version}");
+        assert_eq!(ended(dictionary), Err("the FreeHand file's data block runs past the end of the file".into()), "v{version}");
+    }
+}
+
+/// A trailer of several times the part that is read first is not read for an error that more bytes
+/// don't change.
+#[test]
+fn a_dictionary_past_the_limit_is_refused_after_one_read() {
+    let mut file = synth::demo_at(11);
+    let dictionary = u32::from_be_bytes(file[8..12].try_into().unwrap()) as usize;
+    file[dictionary..dictionary + 2].fill(0xff);
+    file.resize(file.len() + (12 << 20), 7);
+    let (refused, offsets) = in_parts(&file, 12);
+    assert_eq!(refused, Err("the FreeHand file claims a dictionary larger than can be read".into()));
+    assert_eq!(offsets, [12, dictionary as u64]);
+}
+
+#[test]
+fn an_interrupted_read_goes_on() {
+    struct Interrupted<'a>(&'a [u8], bool);
+    impl std::io::Read for Interrupted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            let n = out.len().min(50);
+            if self.1 { Err(std::io::ErrorKind::Interrupted.into()) } else { self.0.read(&mut out[..n]) }
+        }
+    }
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        let from = |at: u64| Interrupted(&file[usize::try_from(at).unwrap()..], false);
+        let read_back = crate::read_parts(&file[..12], file.len() as u64, from, Limits::default());
+        assert_eq!(read_back, read(&file, Limits::default()), "v{version}");
+        assert!(read_back.is_ok(), "v{version}");
+    }
+}
+
+#[test]
+fn a_record_stream_past_the_limit_is_refused_in_parts_too() {
+    let limits = Limits { max_decompressed: 100, max_stream: 100, ..Limits::default() };
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        let from = |at: u64| &file[usize::try_from(at).unwrap()..];
+        let read = crate::read_parts(&file[..12], file.len() as u64, from, limits);
+        assert_eq!(read, Err("the FreeHand file decompresses past the safety limit".into()), "v{version}");
+    }
+}
+
+#[test]
+fn first_bytes_past_the_length_of_the_file_are_left_out() {
+    let file = synth::demo();
+    let from = |at: u64| -> &[u8] { panic!("read from {at}") };
+    let read = |len: usize| crate::read_parts(&file, len as u64, from, Limits::default());
+    assert_eq!(read(0), Err("the FreeHand file is empty".into()));
+    assert_eq!(read(20), Err("the FreeHand file's data block runs past the end of the file".into()));
+}
+
+#[test]
 fn a_file_past_the_limit_is_refused_before_it_is_read() {
     let file = synth::demo();
     let limits = Limits { max_input: file.len() - 1, ..Limits::default() };
