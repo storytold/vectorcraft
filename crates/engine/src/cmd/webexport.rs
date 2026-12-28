@@ -1170,9 +1170,11 @@ struct Cell<'a> {
 /// The slices of `doc` as laid out for `s` and its image `r`, for [`cells`]: none when `s` saves one
 /// image ([`WebSettings::without_slices`]).
 fn slice_areas(doc: &Document, s: &WebSettings, r: &WebRender) -> Vec<SliceArea> {
+    if s.without_slices() {
+        return vec![];
+    }
     match r.art {
-        _ if s.without_slices() => vec![],
-        Some(art) => doc.slice_layout(|_| Some(art)),
+        Some(art) => doc.without_edit_modes().slice_layout(|_| Some(art)),
         None => vectorcraft_render::encode::output_slice_layout(doc),
     }
 }

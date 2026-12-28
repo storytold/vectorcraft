@@ -23053,8 +23053,10 @@ Object → Slice cuts the art into the pieces web output saves. User slices are 
 object id counter); `object.slice.make` turns the selected objects into object slices, whose slice follows the
 object's bounds; auto slices fill what no other slice covers (the artboards with Clip to Artboard on, the default,
 else the slices and what the art draws, brush art and effects included; template layers do not count). `slice.list`
-returns every slice as laid out, numbered left to right and top to bottom: `{number, id (null for auto slices), source: user|object|auto, name, x, y,
-width, height, options, selected}`, plus `clipToArtboard`, `hidden` and `locked`.
+returns the slices that Save for Web lays out, excluding temporary opacity-mask and symbol editing layers.
+Rows are numbered left to right and top to bottom. Each row contains `{number, id (null for auto slices),
+source: user|object|auto, name, x, y, width, height, options, selected}`. The response also includes
+`clipToArtboard`, `hidden` and `locked`.
 
 An object slice can belong to a layer too, and targeting the layer in the Layers panel selects that slice
 (https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=609).
