@@ -824,6 +824,8 @@ mod tests {
         assert_eq!(told("crates/engine/src/cmd/retype.rs", own), [(0, ""); 0], "the row is for files and the clipboard");
         let measured = "fn alone(doc: &Document) -> Document {\n    let mut d = doc.clone();\n    d.layers = enclosed(doc);\n    d\n}\nfn crop_by(doc: &Document) -> Rect {\n    bounds(&alone(doc))\n}\nfn cut_out(doc: &Document) -> Document {\n    with_single_artboard(alone(doc))\n}\n";
         assert_eq!(told(FILE, measured), [(10, "vectorcraft_engine::cmd::fileio::export::alone")], "a file gets the copy for measuring");
+        let crops = "fn all_crops(doc: &Document) -> Document {\n    doc.clone()\n}\nfn cut_out(doc: &Document) -> Document {\n    with_single_artboard(all_crops(doc))\n}\n";
+        assert_eq!(told(FILE, crops), [(5, "vectorcraft_engine::cmd::fileio::export::all_crops")]);
         let shared = "fn cut_out(doc: &Document) -> Document {\n    with_single_artboard(cut_to_layers(doc, enclosed(doc)))\n}\n";
         assert_eq!(told(FILE, shared), [(0, ""); 0]);
     }

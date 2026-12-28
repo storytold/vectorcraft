@@ -320,12 +320,23 @@ fn every_export_of_a_part_leaves_out_what_only_the_rest_uses() {
     d.symbols.push(vectorcraft_doc::Symbol { name: "Unused symbol".into(), art: art.clone(), dynamic: false });
     d.patterns.push(vectorcraft_doc::PatternDef::new("Unused pattern", vec![art.clone()]));
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Unused graph design".into(), art });
-    d.swatches.push(vectorcraft_color::Swatch { name: "Unused swatch".into(), paint: paint.clone(), global: true, spot: false });
-    let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 1.0);
-    d.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Unused style", look));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Unused swatch".into(), paint, global: true, spot: false });
     let mut brushes = vectorcraft_brush::library(d);
     brushes.push(vectorcraft_brush::Brush { name: "Unused brush".into(), ..brushes[0].clone() });
     vectorcraft_brush::store(d, &brushes);
+    let linked = vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::BLACK, swatch: Some("Unused swatch".into()), tint: 1.0 };
+    let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Unused pattern"), linked, 1.0);
+    look.stroke_mut().unwrap().brush = Some("Unused brush".into());
+    d.graphic_styles.push(vectorcraft_doc::GraphicStyle { id: 77, ..vectorcraft_doc::GraphicStyle::new("Unused style", look.clone()) });
+    // The other object uses the swatch, the pattern, the brush and the style, and an instance beside it
+    // uses the symbol.
+    let object = d.node_mut(other).unwrap();
+    object.appearance = look.into();
+    object.extras_mut().graphic_style = Some(77);
+    let symbol = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Unused symbol".into(), xf: craft_geom::Affine::IDENTITY };
+    let instance = vectorcraft_doc::Node::new(d.alloc_id(), symbol);
+    let other_layer = d.layer_containing(other);
+    d.insert(other_layer, 0, instance).unwrap();
     d.saved_selections.push(vectorcraft_doc::SavedSelection { name: "Unused selection".into(), objects: vec![other] });
     let variable = "Unused variable".to_string();
     d.variables.variables.push(vectorcraft_doc::Variable { name: variable.clone(), kind: vectorcraft_doc::VariableKind::Visibility });
@@ -371,6 +382,17 @@ fn a_file_of_some_objects_holds_only_the_symbols_they_use() {
             assert_eq!(symbols, ["Card", "Dot"], "{command}, {row}");
         }
     }
+    // Each object's file has the symbols of that object.
+    run(&mut s, "select.set", json!({"ids": [card, other]}));
+    let r = run(&mut s, "document.exportForScreens", json!({"selection": "each", "formats": [{"format": "vectorcraft"}]}));
+    let mut each: Vec<Vec<String>> = vec![];
+    for file in r["files"].as_array().unwrap() {
+        let mut symbols: Vec<String> = vectorcraft_format::load(&b64(file)).unwrap().symbols.into_iter().map(|symbol| symbol.name).collect();
+        symbols.sort_unstable();
+        each.push(symbols);
+    }
+    each.sort_unstable();
+    assert_eq!(each, [vec!["Card", "Dot"], vec!["Other"]]);
     assert_eq!(s.doc().unwrap().doc.symbols, before.symbols, "the open document keeps its symbols");
 }
 
