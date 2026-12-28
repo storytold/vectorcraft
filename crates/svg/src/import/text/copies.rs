@@ -520,14 +520,15 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         }
         // Before its texts are built: one that can't be copied leaves the work to the others.
         let names = self.names(around);
-        let copied = self.copied.saturating_add(range.len()).saturating_add(names.unwrap_or(0));
+        let bytes = range.len().saturating_add(names.unwrap_or(0));
+        let copied = self.copied.saturating_add(bytes);
         let refused = if !holds(&root.range(), &range) || self.divided.contains(&c.id()) {
             Some(ENTITY)
         } else if self.has_sheets {
             Some(SHEETS)
         } else if names.is_none() {
             Some(REBOUND)
-        } else if copied > chunks::count(MAX_COPIED) {
+        } else if chunks::fits(copied as u64, MAX_COPIED as u64, bytes as u64).is_err() {
             Some(LIMIT)
         } else {
             None
@@ -665,6 +666,8 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
 #[cfg(test)]
 #[cfg(not(target_family = "wasm"))]
 mod tests {
+    use vectorcraft_doc::source::with_free;
+
     use super::*;
 
     fn copy_with_spent(chunks: usize, copied: usize, read: usize) -> (bool, bool) {
@@ -715,19 +718,27 @@ mod tests {
 
     #[test]
     fn copies_fit_within_the_byte_limit_for_each_chunk() {
-        for chunks in [1, 2] {
-            let limit = chunks * MAX_COPIED;
-            assert_eq!(copy_with_spent(chunks, limit - 128, 0), (true, false));
-            assert_eq!(copy_with_spent(chunks, limit, 0), (false, true));
-        }
+        with_free(Some(u64::MAX), None, || {
+            for chunks in [1, 2] {
+                let limit = chunks * MAX_COPIED;
+                assert_eq!(copy_with_spent(chunks, limit - 128, 0), (true, false));
+                assert_eq!(copy_with_spent(chunks, limit, 0), (false, true));
+            }
+        });
+        with_free(Some(0), None, || {
+            assert_eq!(copy_with_spent(2, MAX_COPIED - 128, 0), (true, false));
+            assert_eq!(copy_with_spent(2, MAX_COPIED, 0), (false, true));
+        });
     }
 
     #[test]
     fn copies_fit_within_the_traversal_limit_for_each_chunk() {
-        for chunks in [1, 2] {
-            let limit = chunks * MAX_READ;
-            assert_eq!(copy_with_spent(chunks, 0, limit - 16), (true, false));
-            assert_eq!(copy_with_spent(chunks, 0, limit - 1), (false, true));
-        }
+        with_free(Some(u64::MAX), None, || {
+            for chunks in [1, 2] {
+                let limit = chunks * MAX_READ;
+                assert_eq!(copy_with_spent(chunks, 0, limit - 16), (true, false));
+                assert_eq!(copy_with_spent(chunks, 0, limit - 1), (false, true));
+            }
+        });
     }
 }

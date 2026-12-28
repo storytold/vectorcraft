@@ -822,7 +822,7 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
     let read = inlined.as_deref().map(super::parse).transpose().ok()?;
     let (into, target) = (inlined.as_deref().unwrap_or(svg), read.as_ref().unwrap_or(xml));
     let css = Styles::with_unsplit_fonts(xml);
-    let most_added = chunks::count(MAX_ADDED);
+    let most_added = usize::try_from(chunks::writable(MAX_ADDED as u64)).unwrap_or(usize::MAX);
     let scope = Scope { room: most_added, ..Default::default() };
     let mut walk = Walk { scope, uses: Uses::new(xml), open: vec![], missing: vec![], colors: Given::new(xml), inherits_color: false };
     for (n, to) in elements().zip(target.descendants().filter(XNode::is_element)) {
@@ -971,12 +971,19 @@ mod tests {
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn what_variables_may_add_grows_with_the_chunks() {
+        use vectorcraft_doc::source::with_free;
+
         let long = "x".repeat(MAX_VALUE);
         let paths = MAX_ADDED / MAX_VALUE + 1;
         let read = || resolved(&format!("--v:{long}"), &r#"<path font-family="var(--v)"/>"#.repeat(paths));
-        let out = chunks::with_at_least(2, || chunks::reading("<svg/>", read));
+        let with = |free: u64| with_free(Some(free), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
+        let out = with(u64::MAX);
         assert_eq!(out.svg.matches(&long).count(), paths);
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // Without the memory for more, one chunk's limit holds.
+        let out = with(0);
+        assert_eq!(out.svg.matches(&long).count(), paths - 1);
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     }
 
     /// Long chains, long cycles and deeply nested fallbacks are followed without recursion.
