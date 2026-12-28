@@ -152,7 +152,7 @@ pub(crate) fn load_problems(report: &LoadReport) -> String {
         problems.push(format!("an old {LEGACY_FILE} could not be read"));
     }
     if !settings.is_empty() {
-        problems.push(format!("reset to their defaults: {}", setting_names(settings)));
+        problems.push(format!("defaults used for: {}", setting_names(settings)));
     }
     if let Some(why) = &report.read_only {
         let why = match why {
@@ -193,10 +193,14 @@ fn setting_name(defaults: &serde_json::Value, section: &str) -> String {
     keys[..end].join(".")
 }
 
-/// Logs that a save found the file damaged by another program and kept it under another name, and returns the message
-/// that says so.
+/// Logs the names of damaged copies kept during saves and returns the same message.
 fn moved_aside(store: &mut SettingsStore<AppSettings>) -> Option<String> {
-    let notice = format!("The preferences file was damaged, so it is kept as {}", file_name(store.take_moved_aside().last()?));
+    let kept = store.take_moved_aside();
+    if kept.is_empty() {
+        return None;
+    }
+    let names = kept.iter().map(|path| file_name(path)).collect::<Vec<_>>().join(", ");
+    let notice = format!("The preferences file was damaged, so it is kept as {names}");
     log::warn!("{notice}");
     Some(notice)
 }
@@ -444,6 +448,7 @@ fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mu
     if let Err(e) = submit(&mut store, &mut unsaved.local, &from_app(app)) {
         log::warn!("the final preferences sample was rejected: {e}");
         if !store.is_dirty() {
+            moved_aside(&mut store);
             return;
         }
     }
@@ -516,8 +521,7 @@ mod tests {
         settings.ui.actions.sets().into_iter().map(str::to_string).collect()
     }
 
-    /// Opens the store on `config` in a new folder and returns the start's report with the status bar after
-    /// [`tell_reset`], which shows `shown` before it.
+    /// Opens `config` in a new folder and returns the report and status after [`tell_reset`] puts its notice before `shown`.
     fn start_with(config: &str, shown: &str) -> (tempfile::TempDir, LoadReport, String) {
         let dir = temp();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
@@ -536,7 +540,7 @@ mod tests {
         let (_dir, report, status) = start_with(config, "Safe Mode");
         assert!(status.starts_with("Some saved preferences could not be read"), "{status}");
         assert!(status.ends_with("Safe Mode"), "{status}");
-        assert_eq!(load_problems(&report), "reset to their defaults: ui.help_bar, ui.recent_keys");
+        assert_eq!(load_problems(&report), "defaults used for: ui.help_bar, ui.recent_keys");
         let (_dir, report, status) = start_with("schema_version = 1\n[ui]\nhelp_bar = true\n", "Safe Mode");
         assert!(!report.has_problems(), "{report:?}");
         assert_eq!(status, "Safe Mode", "a readable file has nothing to tell");
@@ -559,7 +563,23 @@ mod tests {
         assert_eq!(report.section_errors.len(), 1);
         assert_eq!(status, "");
         let log = load_problems(&report);
-        assert!(log.starts_with("reset to their defaults: ui.help_bar; changes are not saved: "), "{log}");
+        assert!(log.starts_with("defaults used for: ui.help_bar; changes are not saved: "), "{log}");
+    }
+
+    #[test]
+    fn read_only_io_problems_log_the_error_kind_without_the_path() {
+        let error = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/Users/jane/x");
+        let rows = [
+            (ReadOnlyReason::DirUnavailable(error()), "changes are not saved: the settings folder cannot be created (permission denied)"),
+            (ReadOnlyReason::DirNotWritable(error()), "changes are not saved: the settings folder is not writable (permission denied)"),
+            (ReadOnlyReason::Unreadable(error()), "changes are not saved: the file cannot be read (permission denied)"),
+            (ReadOnlyReason::CannotMoveAside(error()), "changes are not saved: the damaged file cannot be moved aside (permission denied)"),
+        ];
+        let (_, mut report) = SettingsStore::<AppSettings>::open(Location::Memory);
+        for (reason, expected) in rows {
+            report.read_only = Some(reason);
+            assert_eq!(load_problems(&report), expected);
+        }
     }
 
     /// An old `ui.json` that cannot be read at all: the notice says whether the defaults or the still older file's
@@ -611,19 +631,28 @@ mod tests {
             std::fs::write(dir.path().join("config.toml"), "[ui\n").unwrap();
             app.ui.help_bar = !app.ui.help_bar;
             app.services.write_shared = Some(std::sync::Arc::new(|_: &str, _: &[u8]| Err("no files are written here".into())));
-            let _held = (before == "Saving…").then(|| vectorcraft_ui_egui::testing::clipboard::hold_worker(&mut app, "Saving"));
+            let held = (before == "Saving…").then(|| vectorcraft_ui_egui::testing::clipboard::hold_worker(&mut app, "Saving"));
             app.ui.status = before.into();
             clock.advance(SAVE_EVERY);
             save_tick(&mut app, &store, &mut unsaved, clock.now());
             clock.advance(Duration::from_secs(3600));
             save_tick(&mut app, &store, &mut unsaved, clock.now());
             assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
-            if before != "Opened" {
+            if let Some(held) = held {
+                assert_eq!(app.ui.status, before);
+                drop(held);
+                vectorcraft_ui_egui::background::wait_until(&mut app, |_| false);
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            if before == "quit" {
                 assert_eq!(app.ui.status, before);
                 assert_eq!(store.lock().take_moved_aside().len(), 1, "the message is still to come");
             } else {
                 assert!(app.ui.status.starts_with("The preferences file was damaged, so it is kept as config.broken-"), "{}", app.ui.status);
-                assert!(app.ui.status.ends_with(before), "{}", app.ui.status);
+                if before == "Opened" {
+                    assert!(app.ui.status.ends_with(before), "{}", app.ui.status);
+                }
+                assert!(store.lock().take_moved_aside().is_empty());
             }
         }
     }
@@ -634,11 +663,14 @@ mod tests {
             let dir = temp();
             let mut window = Window::open(dir.path());
             window.save();
-            std::fs::write(dir.path().join("config.toml"), "[ui\n").unwrap();
-            window.app.ui.help_bar = !window.app.ui.help_bar;
-            window.save();
+            let damaged = ["[ui\n", "[tools\n"];
+            for text in damaged {
+                std::fs::write(dir.path().join("config.toml"), text).unwrap();
+                window.app.ui.help_bar = !window.app.ui.help_bar;
+                window.save();
+            }
 
-            // Present the queued rename and a write failure together.
+            // Present the queued names and a write failure together.
             let Window { store, mut app } = window;
             let store = SharedSettings::new(store);
             let now = SampleClock::new().now();
@@ -649,7 +681,8 @@ mod tests {
             assert_eq!(save_tick(&mut app, &store, &mut unsaved, now), Some(now));
             let (notice, shown_failure) = app.ui.status.split_once("; ").unwrap();
             let kept = notice.strip_prefix("The preferences file was damaged, so it is kept as ").unwrap();
-            assert_eq!(std::fs::read_to_string(dir.path().join(kept)).unwrap(), "[ui\n");
+            let contents: Vec<_> = kept.split(", ").map(|name| std::fs::read_to_string(dir.path().join(name)).unwrap()).collect();
+            assert_eq!(contents, damaged);
             assert_eq!(shown_failure, failure);
             let notice = notice.to_owned();
 
@@ -1278,6 +1311,23 @@ mod tests {
             assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
             assert!(!saved_prefs(dir.path()).tool_settings.contains_key("pen"), "rejected data never reaches disk");
         }
+    }
+
+    #[test]
+    fn exit_with_a_rejected_sample_drains_damage_notices_from_a_clean_store() {
+        let dir = temp();
+        let mut window = Window::open(dir.path());
+        window.save();
+        std::fs::write(dir.path().join("config.toml"), "[ui\n").unwrap();
+        window.app.ui.help_bar = !window.app.ui.help_bar;
+        window.save();
+        assert!(!window.store.is_dirty());
+
+        let Window { store, mut app } = window;
+        app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+        let store = SharedSettings::new(store);
+        flush(&app, &store, &mut Unsaved::default());
+        assert!(store.lock().take_moved_aside().is_empty());
     }
 
     /// The status line and open palette reset at start: a window that has them up neither saves
