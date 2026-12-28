@@ -1112,6 +1112,7 @@ pub(crate) mod testutil {
             snap_to_slices: false,
             guides: true,
             guides_visible: true,
+            allow_snapping: true,
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
@@ -1171,6 +1172,7 @@ pub(crate) mod testutil {
             snap_tolerance: 2.0,
             handles_multiple: true,
             cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
             alt_drag_keeps_copy: false,
             // The engine has shown each preview a tool asked for, copies included.
             copy_shown: true,

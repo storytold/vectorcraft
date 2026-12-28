@@ -4,12 +4,14 @@ use super::model;
 use craft::automation::actions::{Action, ActionStep};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_engine::action_art::{MADE_ART, share_marks};
 
 /// The included steps of `action` as `command.batch` takes them. A recorded `command.batch` step
 /// (an action played, or a panel operation that runs as one batch, while recording) gives its own
-/// steps, since batches do not nest. With Automatic Align To ([`model::automatic_align_to`]), each
-/// `object.align` copy, also one in a recorded Batch run (`action.batch`), gets `to: "auto"` and
-/// loses any stored `artboard`; the stored steps keep their recorded params.
+/// steps, since batches do not nest; each gets the marks of the batch's art ([`share_marks`]). With
+/// Automatic Align To ([`model::automatic_align_to`]), each `object.align` copy, also one in a
+/// recorded Batch run (`action.batch`), gets `to: "auto"` and loses any stored `artboard`; the stored
+/// steps keep their recorded params.
 pub(crate) fn included_commands(action: &Action) -> Vec<Value> {
     playback_steps(action).into_iter().map(|s| s.command).collect()
 }
@@ -23,8 +25,12 @@ pub fn playback_steps(action: &Action) -> Vec<PlayStep> {
         .flat_map(|(row, step)| match step.params.get("commands").and_then(Value::as_array) {
             Some(steps) if step.command == "command.batch" => steps
                 .iter()
-                .map(|c| {
+                .enumerate()
+                .map(|(at, c)| {
                     let mut command = c.clone();
+                    if step.params.get(MADE_ART).is_some() && command.is_object() {
+                        share_marks(&step.params, &mut command["params"], at);
+                    }
                     for (key, restrictive) in [("fileAccess", Some(false)), ("requireSavePath", Some(true)), ("standalonePaints", None)] {
                         if let Some(value) = step.params.get(key)
                             && (restrictive.is_some_and(|restricted| value.as_bool() == Some(restricted))

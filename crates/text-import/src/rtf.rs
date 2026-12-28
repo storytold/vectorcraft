@@ -1464,7 +1464,7 @@ impl Reader {
                 warnings.push(format!("the RTF file's {warning}"));
             }
         }
-        Ok((Story { runs, paras, right_markers, pictures: Default::default() }, warnings))
+        Ok((Story { runs, paras, right_markers, pictures: Default::default(), one_chunk: limits::count(1) == 1 }, warnings))
     }
 }
 

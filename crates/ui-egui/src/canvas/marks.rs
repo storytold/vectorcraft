@@ -23,8 +23,10 @@ use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole, UiTokens};
 use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, CornerRadius, Pos2, Response, Vec2};
+use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::printtiling;
 use vectorcraft_engine::font_metric_guides::{GuideSettings, MetricGuides};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
@@ -34,6 +36,7 @@ use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
+use crate::caches::PrintTilingInputs;
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -357,11 +360,39 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
         if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
             app.canvas.print_tiling = None;
         }
-        let trim = vectorcraft_render::effects::stroke::trim_key();
-        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
-            let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            super::raster::plugin_key(&mut app.canvas.plugin_keys, &app.session, st),
+            vectorcraft_text::shared_layout_inputs(),
+        ];
+        let key = (key, stamp, inputs);
+        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| kept.key == key).and_then(|(kept, pages)| {
+            let reads = reads_revision();
+            // A process-wide change only prompts a comparison of this document's held reads.
+            if reads != kept.checked_reads && printtiling::held_reads(&st.doc) != kept.placed_reads {
+                return None;
+            }
+            kept.checked_reads = reads;
+            Some(Arc::clone(pages))
+        });
+        let pages = kept.unwrap_or_else(|| {
+            // Sample before scanning so changes during a scan still prompt a later comparison.
+            let mut checked_reads = reads_revision();
+            let placed_reads = printtiling::held_reads(&st.doc);
+            let result = printtiling::pages(&st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
-            result.unwrap_or_default()
+            let after = reads_revision();
+            if after != checked_reads {
+                if printtiling::held_reads(&st.doc) == placed_reads {
+                    checked_reads = after;
+                } else if let Some(ctx) = &app.ui_ctx {
+                    // The layout may have missed the new read. Keep the earlier snapshot for the retry.
+                    ctx.request_repaint();
+                }
+            }
+            let pages = Arc::new(result.unwrap_or_default());
+            app.canvas.print_tiling = Some((PrintTilingInputs { key, checked_reads, placed_reads }, Arc::clone(&pages)));
+            pages
         });
         if ppd.is_some()
             && let Some(ctx) = &app.ui_ctx

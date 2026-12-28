@@ -539,7 +539,7 @@ impl Session {
         if let Some(tb) = self.journal.take_live(n) {
             live_undo.push((n, tb));
         }
-        self.journal.replace(n, (id, entry));
+        self.journal.replace_batch(n, (id, entry));
         Some(numbers)
     }
 

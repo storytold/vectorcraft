@@ -164,7 +164,7 @@ impl<'a> Cur<'a> {
             Some(stream) => Piece { stream: Rc::clone(stream), range: start..self.pos },
             None => {
                 let mut copy = Vec::new();
-                copy.try_reserve_exact(n).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
+                copy.try_reserve_exact(n).map_err(|_| crate::no_memory())?;
                 copy.extend_from_slice(bytes);
                 copy.into()
             }

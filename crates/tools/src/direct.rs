@@ -9,7 +9,8 @@
 //! reshape (Shift keeps it at 45° steps round its anchor, Alt moves it alone; smart guides snap
 //! it), click a direction handle to pick it (Shift-click adds or removes it, Escape lets the picked
 //! handles go) and drag one of several picked handles to move them all by the same offset in one
-//! undo step, marquee to select anchors (Shift-drag toggles them: the selected ones inside are
+//! undo step (with Arrow Keys Move Selected Handles on, [`ToolContext::arrow_keys_move_handles`],
+//! the arrow keys nudge the picked handles too), marquee to select anchors (Shift-drag toggles them: the selected ones inside are
 //! deselected, the others selected; with Alt held at the press, as Group Selection for the drag,
 //! it selects every object it touches, whole), drag a corner widget of any path (a star, a pen
 //! path) to round its corners
@@ -159,6 +160,20 @@ type PickedHandles = BTreeMap<NodeId, BTreeSet<HandleRef>>;
 /// What [`DirectSelectionTool::notify`] hears after a press picked direction handles or a drag
 /// moved them: the picks stay at the revision that follows.
 const HANDLES_PICKED: &str = "handles";
+
+/// `picked` as a list, each handle with its path.
+fn listed_handles(picked: &PickedHandles) -> Vec<(NodeId, HandleRef)> {
+    picked.iter().flat_map(|(id, set)| set.iter().map(|h| (*id, *h))).collect()
+}
+
+/// The params of `path.moveHandles` moving `items` by `d` on the canvas; `independent` makes each
+/// of their anchors a corner.
+fn move_handles_params(cx: &ToolContext, items: &[(NodeId, HandleRef)], d: Vec2, independent: bool) -> Value {
+    let handles: Vec<Value> =
+        items.iter().map(|(id, (si, ai, out))| json!({"id": id.0, "subpath": si, "anchor": ai, "which": if *out { "out" } else { "in" }})).collect();
+    let params = json!({"handles": handles, "dx": d.x, "dy": d.y, "independent": independent});
+    drawn::on_canvas(cx, items.iter().map(|(id, _)| *id), params)
+}
 
 /// What [`DirectSelectionTool::notify`] hears after the release of a drag that copies objects while mesh points
 /// are picked: once the copies are selected, the points picked on the originals are let go.
@@ -638,6 +653,8 @@ impl DirectSelectionTool {
     /// The picked direction handles that still apply, each path with its handles: those of
     /// ordinary paths whose handles show ([`handle_anchors`]), while nothing else changed the
     /// document or the selection since they were picked (a drag of them changes it as it goes).
+    /// With [`ToolContext::arrow_keys_move_handles`] on, those a move left on their own anchor too:
+    /// the next arrow key takes them off it again, and their ring shows there until then.
     fn picked_handles(&self, cx: &ToolContext) -> PickedHandles {
         let dragging = matches!(self.state, State::Handles { began: true, .. });
         if self.group || self.handles.is_empty() || (!dragging && cx.revision != self.handles_revision) {
@@ -646,16 +663,52 @@ impl DirectSelectionTool {
         let mut v = PickedHandles::new();
         for (id, si, ai, a) in handle_anchors(cx) {
             let Some(set) = self.handles.get(&id) else { continue };
-            if !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
-                continue;
-            }
+            let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { continue };
             for (out, has) in [(false, a.has_in()), (true, a.has_out())] {
-                if has && set.contains(&(si, ai, out)) {
-                    v.entry(id).or_default().insert((si, ai, out));
+                let handle = (si, ai, out);
+                if set.contains(&handle) && (has || cx.arrow_keys_move_handles && shown_on_anchor(cx, id, path, handle)) {
+                    v.entry(id).or_default().insert(handle);
                 }
             }
         }
         v
+    }
+
+    /// An arrow key's nudge of the picked direction handles, with
+    /// [`ToolContext::arrow_keys_move_handles`] on: the params of the `path.moveHandles` that a drag
+    /// of them by the same offset sends. `None` with Alt, which nudges a copy of the selection.
+    fn handle_nudge(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<Value> {
+        if !cx.arrow_keys_move_handles || mods.alt || !matches!(self.state, State::Idle) {
+            return None;
+        }
+        let d = cx.arrow_nudge(key, mods)?;
+        let items = listed_handles(&self.picked_handles(cx));
+        (!items.is_empty()).then(|| move_handles_params(cx, &items, d, false))
+    }
+
+    /// What an arrow key does to the points and handles this tool picked. `None` when it moves none of them.
+    fn nudge_picked(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<Vec<Action>> {
+        if let Some(params) = self.handle_nudge(cx, key, mods) {
+            return Some(vec![Action::Exec("path.moveHandles".into(), params), Action::Notify(HANDLES_PICKED.into())]);
+        }
+        if let Some(out) = self.mesh_nudge(cx, key, mods) {
+            return Some(out);
+        }
+        if let Some(nudge) = self.selection_nudge(cx, key, mods) {
+            return Some(vec![nudge]);
+        }
+        if let Some((items, d)) = self.frame_nudge(cx, key, mods) {
+            // The guides keep to the page's axes, as `object.nudge` moves them.
+            let guides = ToolContext { constrain_angle: 0.0, ..*cx }.arrow_nudge(key, mods).unwrap_or(d);
+            let params = picked_frame_params(cx, &items, d, guides);
+            return Some(vec![Action::Exec("text.reshapeArea".into(), params), Action::Notify(FRAME_PICKED.into())]);
+        }
+        let (id, params) = self.spine_nudge(cx, key, mods)?;
+        self.spine_pin = None;
+        self.remember_spine_pin(cx, id, true);
+        let mut out = vec![Action::Exec("object.blend.spine.moveAnchor".into(), params)];
+        out.extend(self.spine_pin_notification());
+        Some(out)
     }
 
     /// The selected frame anchors that still apply, each object with its anchors. They apply while
@@ -1588,6 +1641,15 @@ fn shown_sides(selection: &Selection, id: NodeId, si: usize, ai: usize, sp: &cra
     selection.partial(id).map_or((true, true), |picked| sides_beside(picked, si, ai, sp))
 }
 
+/// Whether the handle lies on its document anchor and its side shows for the selection.
+fn shown_on_anchor(cx: &ToolContext, id: NodeId, path: &PathData, (si, ai, out): HandleRef) -> bool {
+    let Some(sp) = path.subpaths.get(si) else { return false };
+    let on_anchor = sp.anchors.get(ai).is_some_and(|a| if out { !a.has_out() } else { !a.has_in() });
+    let of_anchors = cx.handles_multiple || !several_points_selected(cx.doc, cx.selection);
+    let (inside, outside) = shown_sides(cx.selection, id, si, ai, sp, of_anchors);
+    on_anchor && if out { outside } else { inside }
+}
+
 /// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si`, show for the `picked`
 /// anchors: both of a picked one, and the one that faces a picked anchor next to it.
 fn sides_beside(picked: &BTreeSet<AnchorRef>, si: usize, ai: usize, sp: &craft_geom::SubPath) -> (bool, bool) {
@@ -2436,33 +2498,16 @@ impl Tool for DirectSelectionTool {
     /// With Group Selection, E during a marquee drag makes the marquee select only the objects
     /// entirely inside it, whole, and E pressed again makes it select what it selects by default.
     /// The arrow keys nudge picked mesh points, selected frame anchors of area type and the picked
-    /// points of a blend's spine while only that blend is selected.
+    /// points of a blend's spine while only that blend is selected, and before those, with
+    /// [`ToolContext::arrow_keys_move_handles`] on, picked direction handles.
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
         let cx = &self.context(cx);
         // Up and Down while a corner widget is pressed: the corners' kind (#2898).
         if let (ToolKey::Up | ToolKey::Down, State::Corner(c)) = (key, &mut self.state) {
             return c.step_kind(key == ToolKey::Up);
         }
-        if let Some(out) = self.mesh_nudge(cx, key, mods) {
+        if let Some(out) = self.nudge_picked(cx, key, mods) {
             self.hover = None;
-            return out;
-        }
-        if let Some(nudge) = self.selection_nudge(cx, key, mods) {
-            self.hover = None;
-            return vec![nudge];
-        }
-        if let Some((items, d)) = self.frame_nudge(cx, key, mods) {
-            self.hover = None;
-            // The guides keep to the page's axes, as `object.nudge` moves them.
-            let guides = ToolContext { constrain_angle: 0.0, ..*cx }.arrow_nudge(key, mods).unwrap_or(d);
-            return vec![Action::Exec("text.reshapeArea".into(), picked_frame_params(cx, &items, d, guides)), Action::Notify(FRAME_PICKED.into())];
-        }
-        if let Some((id, params)) = self.spine_nudge(cx, key, mods) {
-            self.hover = None;
-            self.spine_pin = None;
-            self.remember_spine_pin(cx, id, true);
-            let mut out = vec![Action::Exec("object.blend.spine.moveAnchor".into(), params)];
-            out.extend(self.spine_pin_notification());
             return out;
         }
         if self.claims_letter(key)
@@ -2509,11 +2554,12 @@ impl Tool for DirectSelectionTool {
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         self.claims_key_with(cx, key, Mods::default())
     }
-    /// Alt with an arrow key copies the selection, so picked spine points leave it to the window.
+    /// Alt with an arrow key copies the selection, so picked spine points and direction handles leave it to the window.
     fn claims_key_with(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> bool {
         let cx = &self.context(cx);
         (matches!(self.state, State::Corner(_)) && matches!(key, ToolKey::Up | ToolKey::Down))
             || self.claims_letter(key)
+            || self.handle_nudge(cx, key, mods).is_some()
             || self.mesh_nudge(cx, key, Mods::default()).is_some()
             || self.frame_nudge(cx, key, Mods::default()).is_some()
             || self.spine_nudge(cx, key, mods).is_some()
@@ -4290,7 +4336,7 @@ impl DirectSelectionTool {
         // A pairing drag keeps the picks with Shift held too.
         let keeps_picks = one_of_several && self.pairs(ev);
         let begin = if among_several && !keeps_picks {
-            let items = picks.iter().flat_map(|(id, set)| set.iter().map(|h| (*id, *h))).collect();
+            let items = listed_handles(&picks);
             self.state = State::Handles { handle, from, start: p, items, began: false };
             self.handles = picks.clone();
             // The drag begins its undo step once it moves: a click picks the handle alone.
@@ -4375,12 +4421,7 @@ impl DirectSelectionTool {
         self.snapped = snapped(q.to_vec2(), input.to_vec2(), ev.mods.shift, &guides);
         self.guides = guides;
         let d = q - from;
-        let handles: Vec<Value> = items
-            .iter()
-            .map(|(id, (si, ai, out))| json!({"id": id.0, "subpath": si, "anchor": ai, "which": if *out { "out" } else { "in" }}))
-            .collect();
-        let params = json!({"handles": handles, "dx": d.x, "dy": d.y, "independent": ev.mods.alt});
-        out.push(Action::Preview("path.moveHandles".into(), drawn::on_canvas(cx, items.iter().map(|(id, _)| *id), params)));
+        out.push(Action::Preview("path.moveHandles".into(), move_handles_params(cx, &items, d, ev.mods.alt)));
         self.state = State::Handles { handle, from, start, items, began: true };
         out
     }

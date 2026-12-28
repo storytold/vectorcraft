@@ -708,6 +708,25 @@ struct TileRead {
     shrink: Shrink,
 }
 
+/// Give row `y` of an image, the samples `row` of `layout`, to the tiles in `reads` that hold it. All of
+/// them convert their part in `converting`, as [`Reduction::scratch`] counts the buffers for one row.
+fn read_row(
+    reads: &mut [TileRead],
+    converting: &mut Converting,
+    layout: (craft_image_codecs::ChannelLayout, craft_image_codecs::SampleType),
+    y: u32,
+    row: &[u8],
+) -> Result<(), craft_image_codecs::CodecError> {
+    for tile in reads.iter_mut().filter(|tile| tile.rows.contains(&y)) {
+        let part = row.get(tile.part.clone()).ok_or_else(|| craft_image_codecs::CodecError::InvalidImage("a row is too short".into()))?;
+        std::mem::swap(&mut tile.shrink.converting, converting);
+        let read = tile.shrink.png_row(layout.0, layout.1, part);
+        std::mem::swap(&mut tile.shrink.converting, converting);
+        read?;
+    }
+    Ok(())
+}
+
 /// The tiles (column, row) `tiles` of [`TILE`](crate::images::TILE) pixels a side of the image `bytes`
 /// halved `mip` times, in that order: each pixel is the mean of the block of the image's pixels it
 /// covers, colorized with `tint` before that. The rows are read from the top of the image to the end of
@@ -750,14 +769,10 @@ pub(crate) fn decode_tiles(bytes: &[u8], mip: u8, tiles: &[(u32, u32)], tint: Op
     #[cfg(test)]
     DECODE_ATTEMPTS.with(|n| n.set(n.get() + 1));
     DECODES.with(|n| n.set(n.get() + 1));
+    let mut converting = Converting::default();
     for _ in 0..reads.iter().map(|tile| tile.rows.end).max()? {
         vectorcraft_doc::cancel::check().ok()?;
-        let mut put = |y: u32, row: &[u8]| {
-            reads.iter_mut().filter(|tile| tile.rows.contains(&y)).try_for_each(|tile| {
-                let part = row.get(tile.part.clone()).ok_or_else(|| CodecError::InvalidImage("a row is too short".into()))?;
-                tile.shrink.png_row(hdr.layout, hdr.sample, part)
-            })
-        };
+        let mut put = |y: u32, row: &[u8]| read_row(&mut reads, &mut converting, (hdr.layout, hdr.sample), y, row);
         let _extras = dec.step_stream::<CodecError>(1, &mut || false, &mut put).ok()?;
     }
     reads.into_iter().map(|tile| tile.shrink.finish_cut(tile.rows.len() as u32)).collect()
@@ -770,7 +785,7 @@ struct Shrink {
     /// The ICC profile the rows' colors are converted to sRGB from, and whether the rows are
     /// gray ([`vectorcraft_doc::source_icc::rgba_in_srgb`]); `None` for rows already in sRGB.
     source: Option<(Arc<vectorcraft_color::cms::IccProfile>, bool)>,
-    source_scratch: vectorcraft_doc::source_icc::Scratch,
+    converting: Converting,
     table: Option<Box<[[f32; 3]; 256]>>,
     /// The image's size.
     size: (u32, u32),
@@ -785,9 +800,16 @@ struct Shrink {
     at: (u32, u32),
     /// The finished rows.
     out: Vec<vello_cpu::color::PremulRgba8>,
-    /// A row converted from [`Shrink::source`], and a 16-bit one, kept for the next.
-    converted: Vec<[u8; 4]>,
-    converted16: Vec<[u16; 4]>,
+}
+
+/// The buffers that a row is converted from [`Shrink::source`] in, kept for the next row. The tiles of
+/// an image use the same ones ([`read_row`]).
+#[derive(Default)]
+struct Converting {
+    scratch: vectorcraft_doc::source_icc::Scratch,
+    /// The row converted, and a 16-bit one.
+    row: Vec<[u8; 4]>,
+    row16: Vec<[u16; 4]>,
 }
 
 impl Shrink {
@@ -799,7 +821,7 @@ impl Shrink {
         Self {
             tint: None,
             source: None,
-            source_scratch: Default::default(),
+            converting: Converting::default(),
             table: None,
             size,
             to,
@@ -807,8 +829,6 @@ impl Shrink {
             counts: vec![0; n],
             at: (0, 0),
             out: Vec::with_capacity(n * to.1 as usize),
-            converted: Vec::new(),
-            converted16: Vec::new(),
         }
     }
 
@@ -848,13 +868,13 @@ impl Shrink {
     /// converted to sRGB first from [`Shrink::source`] when there is one.
     fn row(&mut self, rgba: impl IntoIterator<Item = [u8; 4]>) {
         let Some((profile, gray)) = &self.source else { return self.add(rgba) };
-        let mut row = std::mem::take(&mut self.converted);
+        let mut row = std::mem::take(&mut self.converting.row);
         row.clear();
         row.extend(rgba.into_iter().take(self.size.0 as usize));
         // A row the CMS can't convert is added as it is.
-        let _converted = vectorcraft_doc::source_icc::rgba_in_srgb(&mut row, profile, *gray, &mut self.source_scratch);
+        let _converted = vectorcraft_doc::source_icc::rgba_in_srgb(&mut row, profile, *gray, &mut self.converting.scratch);
         self.add(row.iter().copied());
-        self.converted = row;
+        self.converting.row = row;
     }
 
     /// [`Shrink::row`] of a row of 16-bit RGBA pixels, converted from [`Shrink::source`] at 16
@@ -862,13 +882,13 @@ impl Shrink {
     fn row16(&mut self, rgba: impl IntoIterator<Item = [u16; 4]>) {
         let high = |p: [u16; 4]| p.map(|v| (v >> 8) as u8);
         let Some((profile, gray)) = &self.source else { return self.add(rgba.into_iter().map(high)) };
-        let mut row = std::mem::take(&mut self.converted16);
+        let mut row = std::mem::take(&mut self.converting.row16);
         row.clear();
         row.extend(rgba.into_iter().take(self.size.0 as usize));
         // A row the CMS can't convert is added as it is.
-        let _converted = vectorcraft_doc::source_icc::rgba16_in_srgb(&mut row, profile, *gray, &mut self.source_scratch);
+        let _converted = vectorcraft_doc::source_icc::rgba16_in_srgb(&mut row, profile, *gray, &mut self.converting.scratch);
         self.add(row.iter().copied().map(high));
-        self.converted16 = row;
+        self.converting.row16 = row;
     }
 
     /// Add the image's next row of RGBA pixels as they are (pixels past its width are left out).
@@ -1412,6 +1432,29 @@ pub(crate) fn decode_reduced_tinted(bytes: &[u8], tint: &crate::images::Tint) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tiles of an image convert their parts of a row in the same buffers, one after another.
+    #[test]
+    fn tiles_convert_their_rows_in_the_same_buffers() {
+        use craft_image_codecs::{ChannelLayout, SampleType};
+
+        let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap();
+        let profile = Arc::new(vectorcraft_doc::source_icc::source_profile(Some(&icc), true).unwrap());
+        for (sample, bytes) in [(SampleType::U8, 3), (SampleType::U16, 6)] {
+            let mut reads: Vec<TileRead> = (0..3)
+                .map(|at| {
+                    let mut shrink = Shrink::new((4, 1), (4, 1));
+                    shrink.source = Some((profile.clone(), false));
+                    TileRead { part: at * 4 * bytes..(at + 1) * 4 * bytes, rows: 0..1, shrink }
+                })
+                .collect();
+            let mut converting = Converting::default();
+            read_row(&mut reads, &mut converting, (ChannelLayout::Rgb, sample), 0, &vec![200; 12 * bytes]).unwrap();
+            assert_eq!(converting.row.len() + converting.row16.len(), 4, "{sample:?}: the row of the last tile");
+            let own: Vec<usize> = reads.iter().map(|tile| tile.shrink.converting.row.capacity() + tile.shrink.converting.row16.capacity()).collect();
+            assert_eq!(own, [0; 3], "{sample:?}: buffers that the tiles hold");
+        }
+    }
 
     /// An image over the allowance as RGBA never fits, so it is noted as undecodable; one that only
     /// the images being painted leave no room for is not, and is tried again later.

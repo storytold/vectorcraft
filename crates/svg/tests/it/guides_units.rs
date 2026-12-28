@@ -1095,6 +1095,60 @@ fn saved_guides_follow_folded_destination_wrappers() {
     }
 }
 
+#[test]
+fn saved_guides_skip_a_translucent_sublayer_inside_its_filter_wrapper() {
+    for (opacity, chosen) in [("1", "First"), ("0.5", "Second")] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><feGaussianBlur stdDeviation="2"/></filter></defs>
+            <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata>
+            <g id="Parent"><g filter="url(#Blur)"><g id="First" data-name="Destination" data-vc-layer="sublayer" opacity="{opacity}">
+            <rect x="25" y="25" width="20" height="20"/></g></g>
+            <g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"##
+        );
+        let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+        let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+        let guides = doc.ruler_guides();
+        let [guide] = guides.as_slice() else { panic!("one guide for opacity {opacity}") };
+        let destination = doc.node(guide.layer.unwrap()).unwrap();
+        assert!(destination.is_layer());
+        assert_eq!(found.get(chosen), Some(&destination.id), "opacity {opacity}: {found:?}");
+    }
+}
+
+#[test]
+fn saved_guides_skip_an_empty_translucent_sublayer_only_when_its_filter_imports() {
+    for (filter, wrapper_opacity, layer_opacity, chosen) in
+        [("Blur", "1", "0.5", "Second"), ("Blur", "0.5", "1", "Second"), ("Blur", "1", "1", "First"), ("Styled", "0.5", "1", "First")]
+    {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <style>.red{{flood-color:#f00}}</style>
+            <defs>
+              <filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><feGaussianBlur stdDeviation="2"/></filter>
+              <filter id="Styled" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+                <feFlood class="red"/><feComposite in2="SourceGraphic" operator="in"/>
+              </filter>
+            </defs>
+            <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata>
+            <g id="Parent"><rect width="10" height="10"/>
+              <g filter="url(#{filter})"><g opacity="{wrapper_opacity}">
+                <g id="First" data-name="Destination" data-vc-layer="sublayer" opacity="{layer_opacity}"/>
+              </g></g>
+              <g id="Second" data-name="Destination" data-vc-layer="sublayer"/>
+            </g></svg>"##
+        );
+        let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+        let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+        let guides = doc.ruler_guides();
+        let [guide] = guides.as_slice() else { panic!("expected one guide") };
+        let destination = doc.node(guide.layer.unwrap()).unwrap();
+        assert!(destination.is_layer());
+        assert_eq!(found.get(chosen), Some(&destination.id), "{filter}, {wrapper_opacity}, {layer_opacity}: {found:?}");
+        assert_eq!(found.len(), 1, "only the chosen empty sublayer is retained: {found:?}");
+    }
+}
+
 /// A hidden layer alone in a hidden unnamed group stays in that group, so the guide of that name goes to the
 /// next layer that has it, also when that one is empty.
 #[test]
