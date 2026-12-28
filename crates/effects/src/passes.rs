@@ -87,7 +87,7 @@ fn glows_inside(fx: &RasterFx) -> bool {
 fn reshapes(fx: &RasterFx) -> bool {
     match fx {
         RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
+        RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
         RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::DeInterlace { .. }) => true,
         // It draws in black and white within the art's coverage.
         RasterFx::Pixel(PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. }) => false,

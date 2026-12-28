@@ -77,9 +77,12 @@ pub enum RasterFx {
         color: Color,
         center: bool,
     },
-    /// Soften the object's edges inward over `radius`.
+    /// Soften the object's edges inward over `radius`. Content without an outline is only blurred.
     Feather {
         radius: f64,
+        /// Fade the art as `.ai` files draw it, by its depth and a blur of its outline, and keep it
+        /// sharp ([`pixel::wide_feather_fade`]). Without it the art is blurred and fades by its depth.
+        wide: bool,
     },
     /// Blur the whole object (σ = radius / 2): its colours mixed as they are, or in linear light
     /// (`linear`, as an SVG filter asks with `color-interpolation-filters="linearRGB"`).
@@ -143,10 +146,12 @@ impl RasterFx {
         let reach = match self {
             // An Inner Glow at zero opacity is not drawn.
             RasterFx::InnerGlow { opacity, .. } if *opacity <= 0.0 => return None,
+            // A blur's three boxes reach three σ together.
+            RasterFx::Feather { radius, wide: true } => 3.0 * pixel::WIDE_FEATHER_BLUR * radius,
             RasterFx::DropShadow { blur, .. }
             | RasterFx::OuterGlow { blur, .. }
             | RasterFx::InnerGlow { blur, .. }
-            | RasterFx::Feather { radius: blur }
+            | RasterFx::Feather { radius: blur, .. }
             | RasterFx::GaussianBlur { radius: blur, .. } => 1.5 * blur,
             RasterFx::Pixel(
                 PixelFx::AccentedEdges { .. }
@@ -672,7 +677,7 @@ fn read_raster(effects: &[Effect]) -> Vec<RasterFx> {
                     color: color_param(&p, Color::WHITE),
                     center: text(&p, "source", "edge").eq_ignore_ascii_case("center"),
                 },
-                "stylize.feather" => RasterFx::Feather { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0) },
+                "stylize.feather" => RasterFx::Feather { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0), wide: flag(&p, "wide", false) },
                 "blur.gaussian" => {
                     RasterFx::GaussianBlur { radius: num(&p, "radius", 5.0).clamp(0.0, GAUSSIAN_BLUR_MAX_RADIUS), linear: flag(&p, "linear", false) }
                 }
@@ -1242,7 +1247,7 @@ pub fn paints_with_mode(fx: &RasterFx) -> bool {
 /// Does `fx` draw the content as pixels instead of letting it draw directly?
 pub fn changes_pixels(fx: &RasterFx) -> bool {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
+        RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
         RasterFx::Pixel(_) | RasterFx::Rasterize(_) => true,
         _ => false,
     }

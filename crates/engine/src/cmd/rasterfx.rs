@@ -1395,7 +1395,7 @@ fn inner_glow_blends(n: &Node) -> bool {
     let translucent = |i: &AppearanceItem| i.opacity() < 1.0 || see_through(i.paint());
     // A positive blur or Feather radius leaves the fill or stroke translucent along its edges.
     let soft_edges =
-        |fx: &[RasterFx]| fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius } if *radius > 0.0));
+        |fx: &[RasterFx]| fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius, .. } if *radius > 0.0));
     let own = effects::raster_effects(&n.appearance.effects);
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) && blends(&own) {
         let soft = effects::inner_glow_over_soft_paint(&own);

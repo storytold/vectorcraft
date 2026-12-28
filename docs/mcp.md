@@ -5074,8 +5074,8 @@ switch), is refused the same way:
 
 A key the effect has a default for takes a value of its default's type. A key only the `params` text names takes the
 type the effect reads: the earlier 3D `perspective`, `lightAzimuth` and `lightElevation` and Scribble's `variation` are
-numbers, an Outline Stroke's `width` is a number, and a Gaussian Blur's `linear` and the `onArt` of Outline Stroke,
-Scribble and Convert to Shape are true or false. With `onArt` on, these effects work on what the fills and strokes draw.
+numbers, an Outline Stroke's `width` is a number, and a Gaussian Blur's `linear`, a Feather's `wide` and the `onArt` of
+Outline Stroke, Scribble and Convert to Shape are true or false. With `onArt` on, these effects work on what the fills and strokes draw.
 Outline Stroke and Scribble leave a stroke with a brush, or with a gradient along or across it, as it is, so a path with
 only such a stroke is neither outlined nor hatched.
 `effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`) that is not a

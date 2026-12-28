@@ -295,6 +295,9 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
     if crate::takes_on_art(id) && switch("onArt") {
         return Err("`onArt` must be true or false".into());
     }
+    if id == "stylize.feather" && switch("wide") {
+        return Err("`wide` must be true or false".into());
+    }
     Ok(())
 }
 

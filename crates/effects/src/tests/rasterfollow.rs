@@ -2453,7 +2453,7 @@ fn glows_blurs_and_feathers_scale_with_the_transform_after_them() {
         .iter()
         .map(|r| match r {
             RasterFx::OuterGlow { blur, .. } | RasterFx::InnerGlow { blur, .. } => *blur,
-            RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius,
+            RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => *radius,
             other => panic!("unexpected {other:?}"),
         })
         .collect();

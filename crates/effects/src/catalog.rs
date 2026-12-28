@@ -429,7 +429,13 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "{mode: blend mode (\"screen\"; one of Drop Shadow's modes), opacity: % (75), blur: pt (5), color: \"#rrggbb\" (\"#ffff00\")}",
             json!({"mode": "screen", "opacity": 75.0, "blur": 5.0, "color": "#ffff00"}),
         ),
-        r("stylize.feather", "Feather…", STYLIZE, "{radius: pt (5)}", json!({"radius": 5.0})),
+        r(
+            "stylize.feather",
+            "Feather…",
+            STYLIZE,
+            "{radius: pt (5), wide?: bool (false; keeps art with an outline sharp and fades its corners and narrow parts more than straight sides, as the Feather of an opened .ai file does; art without an outline blurs either way)}",
+            json!({"radius": 5.0}),
+        ),
         r(
             "blur.gaussian",
             "Gaussian Blur…",
