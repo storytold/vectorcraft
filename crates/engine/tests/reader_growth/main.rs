@@ -27,7 +27,7 @@ use cases::{Case, Output, Reader, SVG_FILTERS};
 use counting::Counts;
 use craft_geom::Affine;
 use serde_json::json;
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
@@ -286,6 +286,36 @@ fn a_font_whose_faces_are_not_all_read_counts_as_refused() {
     assert_eq!(Reader::Font.prepare(file)().err().as_deref(), Some("3 of 4 faces were added"));
 }
 
+/// The rectangles of the style rule case alone make its document grow, so this checks that they open
+/// with the colors of the last rules: the style sheet is read to its end.
+#[test]
+fn the_svg_of_many_style_rules_opens_with_the_last_of_them() {
+    let _one = measuring();
+    let Ok(Output::Document(doc)) = Reader::Open("a.svg").prepare(files::svg_style_rules(2000))() else { panic!("not read") };
+    let mut fills = vec![];
+    doc.walk(|n| {
+        if let Paint::Solid { color, .. } = n.appearance.fill_paint() {
+            fills.push(color.to_hex());
+        }
+    });
+    let last: Vec<String> = (0..files::STYLED_RECTS).map(|i| Color::rgb8(0, 7, (0xcf - i) as u8).to_hex()).collect();
+    assert_eq!(fills, last);
+}
+
+/// The one stroke of the long style case opens with all its dashes and gaps in their order, each as
+/// long against the first as in the file.
+#[test]
+fn the_svg_of_one_long_style_opens_with_all_of_it() {
+    let _one = measuring();
+    let Ok(Output::Document(doc)) = Reader::Open("a.svg").prepare(files::svg_long_style(2000))() else { panic!("not read") };
+    let mut dashes = vec![];
+    doc.walk(|n| dashes.extend(n.appearance.stroke().and_then(|s| s.dash.clone()).map(|d| d.pattern)));
+    let [pattern] = &dashes[..] else { panic!("{} dashed strokes", dashes.len()) };
+    let lengths: Vec<f64> = pattern.iter().map(|v| (v / pattern[0] * 1000.0).round() / 1000.0).collect();
+    let written: Vec<f64> = (0..2000).map(|i| f64::from(i % 9 + 1)).collect();
+    assert_eq!(lengths, written);
+}
+
 /// The rectangles of the gradient case alone make its document grow, so this checks that each of them
 /// opens with its gradient, in a file as large as the larger one compared here.
 #[test]
@@ -449,6 +479,23 @@ fn one_large_image_opens_without_a_second_copy_of_its_png() {
         let rgb = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap().into_rgb8();
         assert!(rgb.as_raw() == &samples, "{name}: RGB pixels differ");
     }
+}
+
+/// The same for the pattern case: each rectangle opens with a pattern of its own.
+#[test]
+fn the_svg_of_many_patterns_opens_with_all_of_them() {
+    let _one = measuring();
+    let Ok(Output::Document(doc)) = Reader::Open("a.svg").prepare(files::svg_patterns(2000))() else { panic!("not read") };
+    let mut fills = vec![];
+    doc.walk(|n| {
+        if let Paint::Pattern { pattern, .. } = n.appearance.fill_paint() {
+            fills.push(pattern);
+        }
+    });
+    let ids: Vec<String> = (0..2000).map(|i| format!("p{i}")).collect();
+    assert_eq!(fills, ids);
+    let made: Vec<&str> = doc.patterns.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(made, ids);
 }
 
 /// The counts show a reader that copies all it has read for each part.

@@ -786,7 +786,7 @@ impl<'o> Art<'o> {
         let (bytes, _) = read(path)?;
         let size = if is_own { bytes.len().max(self.text.len()) } else { bytes.len() };
         self.before.read.text = self.before.read.text.saturating_add(size as u64);
-        if self.before.read.text > MAX_NESTED_SVG_TEXT || (!is_own && image::guess_format(&bytes).is_ok()) {
+        if self.before.read.text > MAX_NESTED_SVG_TEXT || (!is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some()) {
             return None;
         }
         let text = if is_own { Cow::Borrowed(self.text) } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };

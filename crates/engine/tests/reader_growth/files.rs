@@ -65,6 +65,14 @@ pub fn svg_gradients(n: usize) -> Vec<u8> {
     svg(&format!("<defs>{gradients}</defs>{rects}"))
 }
 
+/// `n` patterns, each filling a rectangle of its own.
+pub fn svg_patterns(n: usize) -> Vec<u8> {
+    let tile = "width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"2\" height=\"2\"/>";
+    let patterns = list(n, |i| format!("<pattern id=\"p{i}\" {tile}</pattern>"));
+    let rects = list(n, |i| format!("<rect x=\"{}\" width=\"5\" height=\"5\" fill=\"url(#p{i})\"/>", at(i).0));
+    svg(&format!("<defs>{patterns}</defs>{rects}"))
+}
+
 /// One text object of `n` spans, each with its own size.
 pub fn svg_text_spans(n: usize) -> Vec<u8> {
     svg(&format!("<text y=\"20\">{}</text>", list(n, |i| format!("<tspan font-size=\"{}\">ab</tspan>", 5 + i % 7))))
@@ -74,6 +82,24 @@ pub fn svg_text_spans(n: usize) -> Vec<u8> {
 pub fn svg_long_names(n: usize) -> Vec<u8> {
     let name = "n".repeat(200);
     svg(&list(n, |i| format!("<g id=\"{name}{i}\"><rect width=\"5\" height=\"5\"/></g>")))
+}
+
+/// The most rectangles of [`svg_style_rules`].
+pub const STYLED_RECTS: usize = 20;
+
+/// A style sheet of `n` rules, each for a class of its own. A rectangle for every 100 rules, up to
+/// [`STYLED_RECTS`], takes one of the last of them. Each rule is tested against each element, so with
+/// a rectangle for every rule the tests would grow with the square of `n`, up to the reader's limit.
+pub fn svg_style_rules(n: usize) -> Vec<u8> {
+    let rules = list(n, |i| format!(".c{i}{{fill:#{:06x}}}", i & 0xff_ffff));
+    let rects = list((n / 100).clamp(1, STYLED_RECTS), |i| format!("<rect class=\"c{}\" x=\"{i}\" width=\"5\" height=\"5\"/>", n - 1 - i));
+    svg(&format!("<style>{rules}</style>{rects}"))
+}
+
+/// A style sheet of one rule, which gives a rectangle a stroke of `n` dashes and gaps.
+pub fn svg_long_style(n: usize) -> Vec<u8> {
+    let dashes = list(n, |i| format!("{} ", i % 9 + 1));
+    svg(&format!("<style>rect{{stroke:red;stroke-dasharray:{dashes}}}</style><rect width=\"5\" height=\"5\"/>"))
 }
 
 pub fn svgz_paths(n: usize) -> Vec<u8> {

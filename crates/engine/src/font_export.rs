@@ -7,7 +7,7 @@ use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, empty_glyph, error_subject, is_reserved_glyph_name};
 pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES, mixed_import_warning};
 pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
-pub use crate::font_metadata::FontMetadata;
+pub use crate::font_metadata::{FontMetadata, LocalizedField, LocalizedName};
 pub use crate::font_opentype::{Features, GlyphMetrics, LocationInstance, LocationMaster, OPTICAL_SIZES, OpticalRange, Style, VariationSequence};
 pub use crate::font_vertical::{VerticalGlyphMetrics, VerticalWriting};
 pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
