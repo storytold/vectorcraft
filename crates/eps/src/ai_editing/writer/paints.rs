@@ -180,7 +180,7 @@ impl GradientDefs {
     /// Are placed gradients `a` and `b` written with one definition ([`Writer::define_gradient`]): the
     /// same stops, by the name of the same swatch or of none?
     pub(super) fn one_definition(&self, a: &GradientPaint, b: &GradientPaint, doc: &Document) -> bool {
-        let (x, y) = (curve_as_stops(&a.gradient, doc), curve_as_stops(&b.gradient, doc));
+        let (x, y) = (curve_as_stops(&a.gradient, doc, false), curve_as_stops(&b.gradient, doc, false));
         x == y && (a.swatch == b.swatch || self.find(&x, a.swatch.as_deref()) == self.find(&y, b.swatch.as_deref()))
     }
 
@@ -409,14 +409,15 @@ pub(super) fn writable_gradient(g: &Gradient) -> bool {
 /// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one with the
 /// midpoints the data draws alike ([`written_midpoints`]; one that repeats or reflects gets them
 /// once its runs are written out, [`written_runs`]), and one the data can't hold as a
-/// gradient ([`writable_gradient`]) as it is. `doc` has the swatches its stops link to.
-pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document) -> std::borrow::Cow<'a, Gradient> {
+/// gradient ([`writable_gradient`]) as it is. `doc` has the swatches its stops link to, and `on_screen`
+/// is as in [`written_midpoints`].
+pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document, on_screen: bool) -> std::borrow::Cow<'a, Gradient> {
     use std::borrow::Cow;
     if !writable_gradient(g) {
         return Cow::Borrowed(g);
     }
     if g.method.is_classic() {
-        return written_midpoints(g, doc);
+        return written_midpoints(g, doc, on_screen);
     }
     let curve = g.as_classic_curve();
     Cow::Owned(if curve.is_spread() { curve } else { curve.fitted(crate::import::MAX_GRADIENT_STOPS).into_owned() })
@@ -429,7 +430,7 @@ pub(super) fn curve_as_stops<'a>(g: &'a Gradient, doc: &Document) -> std::borrow
 /// the data can't hold it as a gradient ([`writable_gradient`]). `doc` has the swatches its stops
 /// link to.
 pub(super) fn unplaced_gradient(g: &Gradient, doc: &Document) -> Option<Gradient> {
-    let held = written_runs(&curve_as_stops(g, doc), doc).into_owned();
+    let held = written_runs(&curve_as_stops(g, doc, false), doc, false).into_owned();
     writable_gradient(&held).then_some(held)
 }
 
@@ -437,9 +438,9 @@ pub(super) fn unplaced_gradient(g: &Gradient, doc: &Document) -> Option<Gradient
 /// ([`ai_ops::without_mixed_inks`]) and then the midpoints the data draws alike
 /// ([`written_midpoints`]): beside a stop without its spot ink, a midpoint can be a stop of its own.
 /// The flag is that of the stops left out. `None` when it has no such stop.
-fn process_ramp(ramps: &mut ai_ops::MixedInkRamps, doc: &Document, g: &Gradient) -> Option<(Gradient, bool)> {
+fn process_ramp(ramps: &mut ai_ops::MixedInkRamps, doc: &Document, g: &Gradient, on_screen: bool) -> Option<(Gradient, bool)> {
     let (process, left_out) = ramps.get(doc, g)?;
-    Some((written_midpoints(&process, doc).into_owned(), left_out))
+    Some((written_midpoints(&process, doc, on_screen).into_owned(), left_out))
 }
 
 /// Is each midpoint of `g` between two of its stops one the reader keeps
@@ -527,7 +528,7 @@ impl Writer<'_> {
                 && !self.gradients.has_name(&sw.name)
                 && let Some(gradient) = unplaced_gradient(&g.gradient, doc)
             {
-                let gradient = process_ramp(&mut self.mixed_ink_ramps, doc, &gradient).map_or(gradient, |(process, _)| process);
+                let gradient = process_ramp(&mut self.mixed_ink_ramps, doc, &gradient, false).map_or(gradient, |(process, _)| process);
                 self.gradients.push(GradientDef { name: sw.name.clone(), gradient, swatch: true, used: false });
             }
         }
@@ -662,6 +663,7 @@ impl Writer<'_> {
     /// written with its stops repeated over `area`.
     pub(super) fn placed_over(&mut self, p: &Paint, bounds: Rect, area: Rect) -> Paint {
         let Paint::Gradient(g) = p else { return p.clone() };
+        let in_mask = self.mask_level.is_some();
         let mut geom = g.resolve(bounds);
         // The data has no spread: a gradient that repeats or reflects is written with its stops
         // repeated over `area` (a conic one, written linear, around its turn).
@@ -672,7 +674,7 @@ impl Writer<'_> {
             if !g.gradient.method.is_classic() {
                 self.warn_curve(&g.gradient);
             }
-            g.gradient = curve_as_stops(&g.gradient, self.doc).into_owned();
+            g.gradient = curve_as_stops(&g.gradient, self.doc, in_mask).into_owned();
         }
         if g.gradient.is_spread() {
             self.warn(SPREAD);
@@ -683,7 +685,7 @@ impl Writer<'_> {
                 }
                 None => g.gradient = g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(),
             }
-            g.gradient = written_midpoints(&g.gradient, self.doc).into_owned();
+            g.gradient = written_midpoints(&g.gradient, self.doc, in_mask).into_owned();
         }
         let finite = [geom.start.x, geom.start.y, geom.end.x, geom.end.y, geom.aspect].iter().all(|v| v.is_finite());
         let radial = written_radial(g.gradient.kind);
@@ -709,7 +711,7 @@ impl Writer<'_> {
     /// ([`process_ramp`]), with a warning ([`STOP_MIXES`]), and another
     /// ([`MIXES_PAST_LIMIT`]) when the stops it needs don't all fit. `None` when it has no such stop.
     pub(super) fn without_mixed_inks(&mut self, g: &Gradient) -> Option<Gradient> {
-        let (process, left_out) = process_ramp(&mut self.mixed_ink_ramps, self.doc, g)?;
+        let (process, left_out) = process_ramp(&mut self.mixed_ink_ramps, self.doc, g, self.mask_level.is_some())?;
         self.warn(STOP_MIXES);
         if left_out {
             self.warn(MIXES_PAST_LIMIT);

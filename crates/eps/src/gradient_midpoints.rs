@@ -16,14 +16,15 @@ use crate::import::MAX_GRADIENT_STOPS;
 /// midpoints when the stops would be more than the `.ai` reader reads, so `g` keeps every stop it
 /// has. One that repeats or reflects is as it is too: the stops added to each run would count
 /// against the ones it may have, so its runs are written out first ([`written_runs`]).
-/// [`rounds_midpoints`] tells of a gradient that the midpoints left change.
-pub(crate) fn written_midpoints<'a>(g: &'a Gradient, doc: &Document) -> Cow<'a, Gradient> {
+/// [`rounds_midpoints`] tells of a gradient that the midpoints left change. `on_screen` is whether the
+/// canvas mixes `g` in screen colors also in a CMYK document, as in the art of an opacity mask.
+pub(crate) fn written_midpoints<'a>(g: &'a Gradient, doc: &Document, on_screen: bool) -> Cow<'a, Gradient> {
     if g.is_spread() || !g.painted_midpoints().is_straight() {
         return Cow::Borrowed(g);
     }
     let spot = |s: &GradientStop| s.swatch.as_deref().and_then(|n| doc.swatch(n)).is_some_and(|w| w.spot);
     // The canvas of a CMYK document mixes a gray and a CMYK color in inks.
-    let gray_ink = doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+    let gray_ink = doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !on_screen;
     match g.with_midpoint_stops(gray_ink, |a, b| a.offset >= b.offset || (!a.shares_ink(b) && (spot(a) || spot(b)))) {
         Cow::Owned(written) if written.stops.len() > MAX_GRADIENT_STOPS => Cow::Borrowed(g),
         written => written,
@@ -32,10 +33,10 @@ pub(crate) fn written_midpoints<'a>(g: &'a Gradient, doc: &Document) -> Cow<'a, 
 
 /// The runs of `g`, a classic gradient, written out as the `.ai` reader's stops allow
 /// ([`Gradient::unrolled_within`]), with their [`written_midpoints`].
-pub(crate) fn written_runs<'a>(g: &'a Gradient, doc: &Document) -> Cow<'a, Gradient> {
+pub(crate) fn written_runs<'a>(g: &'a Gradient, doc: &Document, on_screen: bool) -> Cow<'a, Gradient> {
     match g.unrolled_within(MAX_GRADIENT_STOPS) {
-        Cow::Borrowed(g) => written_midpoints(g, doc),
-        Cow::Owned(runs) => Cow::Owned(written_midpoints(&runs, doc).into_owned()),
+        Cow::Borrowed(g) => written_midpoints(g, doc, on_screen),
+        Cow::Owned(runs) => Cow::Owned(written_midpoints(&runs, doc, on_screen).into_owned()),
     }
 }
 

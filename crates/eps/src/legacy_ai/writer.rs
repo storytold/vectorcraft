@@ -1297,7 +1297,7 @@ impl<'a> Writer<'a> {
             return self.gradient(&p, bounds);
         }
         // Midpoints off center drawn with straight mixes: stops of their own.
-        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc) {
+        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc, false) {
             return self.gradient(&GradientPaint { gradient, ..g.clone() }, bounds);
         }
         // A gradient that repeats or reflects (the format's gradients pad past their ends): its
