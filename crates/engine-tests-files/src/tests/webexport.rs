@@ -415,9 +415,23 @@ fn user_slices_leave_out_the_auto_slices() {
     assert!(e.contains("no user slice"), "{e}");
 }
 
-/// A No Image slice covering the entire artboard needs an HTML page when exported as a slice.
+/// Exporting only a No Image slice requires an HTML page. All Slices saves the auto slices as images
+/// without a page when the No Image slice covers only part of the artboard.
 #[test]
 fn slices_without_an_image_need_a_page() {
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    run(&mut s, "object.slice.create", json!({"x": 50, "y": 50, "width": 100, "height": 60}));
+    run(&mut s, "object.slice.options", json!({"kind": "noImage", "text": "Hi"}));
+
+    let e = s.execute("document.exportForWeb", &json!({"slices": "user"})).unwrap_err().to_string();
+    assert!(e.contains("none of the slices"), "{e}");
+    let layout = run(&mut s, "slice.list", json!({}));
+    let auto_count = layout["slices"].as_array().unwrap().iter().filter(|slice| slice["source"] == "auto").count();
+    assert!(auto_count > 0);
+    let images = files(&run(&mut s, "document.exportForWeb", json!({"slices": "all"})));
+    assert_eq!(images.len(), auto_count);
+
     let mut s = session(300.0, 200.0);
     rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
     run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 300, "height": 200}));
