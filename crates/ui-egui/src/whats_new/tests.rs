@@ -82,6 +82,37 @@ fn every_entry_opens_what_it_names() {
     }
 }
 
+/// The first menu path `line` gives, with the text after it: "Type › Fit Text to Path and click a path."
+fn from_menu_path(line: &str) -> Option<&str> {
+    let title = line[..line.find(" › ")?].rfind(' ').map_or(0, |space| space + 1);
+    Some(&line[title..])
+}
+
+/// A command that moves to another submenu leaves a wrong path in the line of its entry.
+#[test]
+fn the_menu_paths_in_the_lines_are_in_the_menus() {
+    crate::i18n::set_current(Lang::EN);
+    let menus = crate::menus::menu_entries(&app());
+    let mut checked = 0;
+    for feature in SECTIONS.iter().flat_map(|section| section.features) {
+        let Some(text) = from_menu_path(feature.line) else { continue };
+        let steps = text.matches(" › ").count();
+        let given = |path: &[String]| path.len() == steps + 1 && text.starts_with(&path.join(" › "));
+        // The line names the command or a submenu it is in.
+        let names = |entry: &crate::menus::MenuEntry| {
+            let label = entry.label.trim_end_matches('…').to_owned();
+            given(&[entry.path.as_slice(), &[label]].concat()) || (2..=entry.path.len()).any(|depth| given(&entry.path[..depth]))
+        };
+        let found = menus.iter().any(|entry| match feature.shows {
+            Shows::MenuRow(id) => entry.command.as_deref() == Some(id) && names(entry),
+            _ => names(entry),
+        });
+        assert!(found, "{}: no menu has the path in {text:?}", feature.name);
+        checked += 1;
+    }
+    assert!(checked > 0, "some lines give a menu path");
+}
+
 #[test]
 fn every_entry_has_two_decodable_pictures_at_the_expected_size() {
     for feature in SECTIONS.iter().flat_map(|section| section.features) {

@@ -103,6 +103,16 @@ pub(super) const SECTIONS: &[Section] = &[
 ];
 
 const FIRST: &[Feature] = &[
+    Feature {
+        id: "0.28.mockup",
+        name: tl_later!("Mockup"),
+        line: tl_later!(
+            "Lay your artwork on a mug, a shirt or a poster in a photo. Drag the corners to fit the surface, and bend it in the Mockup panel. You can still edit the artwork."
+        ),
+        pictures: pictures!("mockup"),
+        shows: Shows::Panel(panels::mockup::ID),
+        ..FEATURE
+    },
     // On the web, the panel only links to the desktop app.
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
@@ -369,7 +379,7 @@ const EVERYDAY: &[Feature] = &[
         id: "0.28.touchControls",
         name: tl_later!("Touch Controls"),
         line: tl_later!(
-            "The Touch workspace has a Document Bar with larger artboard and zoom buttons. Window › Document Bar shows it in any workspace."
+            "The Touch workspace has a Document Bar with larger artboard and zoom buttons. To show it in any workspace, choose Document Bar in the Window menu."
         ),
         pictures: pictures!("document-bar"),
         shows: Shows::MenuRow("window.documentBar"),
@@ -378,6 +388,18 @@ const EVERYDAY: &[Feature] = &[
 ];
 
 const FILES: &[Feature] = &[
+    // The browser gives a web page the whole file.
+    #[cfg(not(target_arch = "wasm32"))]
+    Feature {
+        id: "0.28.biggerFiles",
+        name: tl_later!("Open Bigger Files"),
+        line: tl_later!(
+            "Large PSD, EPS and CDR files need less memory to open, because the app reads them from disk in parts. When the progress window shows, Continue in Background lets you keep working."
+        ),
+        pictures: pictures!("bigger-files"),
+        shows: Shows::MenuRow("file.open"),
+        ..FEATURE
+    },
     Feature {
         id: "0.28.exportEach",
         name: tl_later!("Export Every Object at Once"),

@@ -105,6 +105,8 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/whats-new/action-studio-light.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/avif-dark.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/avif-light.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
+| `assets/whats-new/bigger-files-dark.png` | VectorCraft contributors | A picture of VectorCraft with a map drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
+| `assets/whats-new/bigger-files-light.png` | VectorCraft contributors | A picture of VectorCraft with a map drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/brushes-dark.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/brushes-light.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/compare-fonts-dark.png` | VectorCraft contributors | A picture of VectorCraft showing text in Lato, Merriweather, Montserrat, Playfair Display and Poppins (SIL OFL 1.1) | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
@@ -139,6 +141,8 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/whats-new/jpeg-xl-light.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/level-guides-dark.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/level-guides-light.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
+| `assets/whats-new/mockup-dark.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it, on a picture of a mug computed for it (no photo is used) | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
+| `assets/whats-new/mockup-light.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it, on a picture of a mug computed for it (no photo is used) | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/model-export-dark.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/model-export-light.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
 | `assets/whats-new/new-effects-dark.png` | VectorCraft contributors | A picture of VectorCraft with art drawn for it | MIT OR Apache-2.0 (`assets/whats-new/LICENSE.txt`) | What's New entry |
