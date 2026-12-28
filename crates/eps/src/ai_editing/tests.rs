@@ -27798,6 +27798,24 @@ fn a_graphic_style_with_a_brick_pattern_keeps_its_place() {
     assert!((tile.width() - 10.0).abs() < 1e-6 && (tile.height() - 20.0).abs() < 1e-6, "{tile:?}");
 }
 
+#[test]
+fn graphic_styles_with_gradient_or_pattern_strokes_come_back() {
+    let mut doc = Document::new(200.0, 100.0);
+    let dots = dot_pattern(&mut doc, "Dots");
+    doc.patterns.push(dots);
+    let style = |name: &str, stroke| vectorcraft_doc::GraphicStyle::new(name, Appearance::basic(black_fill(), stroke, 3.0));
+    let linear = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 35.0)));
+    let radial = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Radial, 0.0)));
+    let patterned = patterned("Dots", Affine::translate((3.0, 7.0)) * Affine::scale(0.5));
+    *doc.graphic_styles = vec![style("Linear", linear), style("Dots", patterned), style("Radial", radial)];
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(style_looks(&back), style_looks(&doc));
+    assert!(back.pattern("Dots").is_some_and(|p| !p.art.is_empty()));
+}
+
 /// Graphic styles whose gradient or pattern the editing data can't hold, or the reader wouldn't read,
 /// are left out with one warning and leave no gradient or pattern definition behind; the others are
 /// kept.
@@ -27845,8 +27863,8 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
         ("a gradient with a midpoint at 5%", filled(Paint::Gradient(Box::new(early)))),
         ("a gradient with a midpoint at 88%", filled(Paint::Gradient(Box::new(late)))),
         ("a pattern the document doesn't have under a gradient", over_missing),
-        ("a gradient stroke", Appearance::basic(black_fill(), graded(GradientKind::Linear), 2.0)),
-        ("a pattern stroke", Appearance::basic(black_fill(), pattern("Dots"), 2.0)),
+        ("a placed gradient stroke", Appearance::basic(black_fill(), placed_gradient(), 2.0)),
+        ("a missing pattern stroke", Appearance::basic(black_fill(), pattern("Missing"), 2.0)),
         ("a pattern without art", filled(pattern("Bare"))),
         ("a pattern the document doesn't have", filled(pattern("Missing"))),
         ("a pattern under Scribble", scribbled),

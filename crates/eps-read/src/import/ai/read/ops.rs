@@ -5739,11 +5739,19 @@ pub fn read_panel_style(
     if st.scribbled_pattern() {
         return None;
     }
-    let named = |item: &StyleItem| match item {
-        StyleItem::Gradient { name: Some(name), .. } => Some((name.clone(), gradient(name)?)),
-        _ => None,
+    let style_items = match &st.one_paint {
+        Some(one) => one.as_ref().ok()?,
+        None => &st.items,
     };
-    let gradients: HashMap<String, Gradient> = st.items.iter().filter_map(named).collect();
+    let named = |item: &StyleItem| {
+        let name = match item {
+            StyleItem::Gradient { name, .. } => name.as_ref()?,
+            StyleItem::Stroke { paint: Paint::Gradient(g), .. } => g.swatch.as_ref()?,
+            _ => return None,
+        };
+        Some((name.clone(), gradient(name)?))
+    };
+    let gradients: HashMap<String, Gradient> = style_items.iter().filter_map(named).collect();
     let (v7, names) = (HashSet::new(), ShownNames::default());
     let pattern = |name: &str, matrix, controls: &[f64]| style_pattern(name, matrix, controls, tiles, &v7, &names, space);
     Some((appearance_from_art_style(st, &gradients, &HashMap::new(), pattern)?, st.transparency))

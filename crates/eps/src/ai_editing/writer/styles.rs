@@ -39,7 +39,7 @@ use crate::ai_ops;
 use crate::import::{ImageLook, MAX_PATH_WARPS};
 use crate::ps;
 
-pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (gradient and pattern strokes and gradients with a position of their own among them), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
+pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (including gradients with a position of their own), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, objects whose appearance the editing data can't hold at the canvas's scale are written without an art style: their geometry effects are applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
 pub(in crate::ai_editing) const DEFINITION_STYLES: &str = "on a large canvas, objects in the opacity masks of symbols and patterns whose appearance the editing data can't hold are written without an art style: their geometry effects are applied to the artwork, their other effects are left out, and their fills and strokes are written as separate objects in the editing data for other apps";
 pub(in crate::ai_editing) const FOLDED_STYLES: &str = "objects in the opacity masks of patterns written as one repeat of their tiles are written without an art style in the editing data for other apps: a plain fill and stroke stay editable, but live effects and stacks of fills and strokes no longer stay together as one editable style";
@@ -1905,7 +1905,7 @@ impl Writer<'_> {
             // The linear and radial gradients that stand for conic and diamond ones fit an object
             // another way than those do.
             (Paint::Gradient(g), PaintOn::Any) if g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) => {
-                (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref())?)
+                (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), false)?)
             }
             (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, false).ok()?, String::new()),
             (Paint::Gradient(_) | Paint::Pattern { .. } | Paint::None, _) => return None,
@@ -1925,24 +1925,18 @@ impl Writer<'_> {
     /// corners and path ends (`BSDashAdj`), and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke
     /// with a brush, the brush's filter ([`Self::brush_filter`]). A gradient within the stroke is an
-    /// instance on the stroke (`1 Bb`), placed on the outline of `on`. `None` for other paint, a
-    /// gradient or a pattern on no object, a shifted profile that cannot be expressed in path
+    /// instance on the stroke (`1 Bb`), placed on its outline or written at the style's angle.
+    /// A graphic style's pattern keeps the transform stored in the style.
+    /// `None` for other paint, a shifted profile that cannot be expressed in path
     /// coordinates, a profile or aligned dashes in version 14 data, or a gradient in version 14 or 15
     /// data, which are older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, on: PaintOn<'_>, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible, closed);
         }
-        // A graphic style's strokes have no gradients and no patterns.
-        let on = match on {
-            PaintOn::Object(outline) => outline,
-            PaintOn::Any => None,
-        };
         let graded = matches!(st.paint, Paint::Gradient(_)) && st.path_gradient().is_none();
-        let patterned = matches!(st.paint, Paint::Pattern { .. }) && on.is_some();
         let aligned = st.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
-        if !(graded || patterned || matches!(st.paint, Paint::Solid { .. }))
-            || st.overprint
+        if st.overprint
             || st.dash.as_ref().is_some_and(|d| d.is_dashed() && ai_ops::written_dashes(d).is_none())
             || (graded && !self.version.holds(16))
             || ((st.profile.is_some() || aligned) && !self.version.holds(15))
@@ -1954,12 +1948,19 @@ impl Writer<'_> {
             Some(p) => Some(path_profile(st, p, closed)?),
         };
         // A color or a pattern comes before the paint state, a gradient's instance after it.
-        let (ops, gradient) = if graded {
-            let (path, _) = on?;
-            let Paint::Gradient(placed) = self.placed(&st.paint, st.paint_bounds(path.bounding_box())) else { return None };
-            (String::new(), format!("1 Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
-        } else {
-            (self.color_ops(&st.paint, true), String::new())
+        let (ops, gradient) = match (&st.paint, on) {
+            (Paint::Solid { .. }, _) | (Paint::Pattern { .. }, PaintOn::Object(Some(_))) => (self.color_ops(&st.paint, true), String::new()),
+            (Paint::Gradient(_), PaintOn::Object(Some((path, _)))) if graded => {
+                let Paint::Gradient(placed) = self.placed(&st.paint, st.paint_bounds(path.bounding_box())) else { return None };
+                (String::new(), format!("1 Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
+            }
+            (Paint::Gradient(g), PaintOn::Any)
+                if graded && g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
+            {
+                (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), true)?)
+            }
+            (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, true).ok()?, String::new()),
+            _ => return None,
         };
         basic(s, "Stroke Style Filter", false, visible);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
@@ -2314,7 +2315,7 @@ impl Writer<'_> {
                 self.warn(PANEL_STYLES);
                 break;
             }
-            let patterned = has_fill(g, |p| matches!(p, Paint::Pattern { .. }));
+            let patterned = g.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));
             let waits = if patterned {
                 !refused.contains(&g.name) && self.patterned_style_fits(g)
             } else {
@@ -2425,13 +2426,11 @@ impl Writer<'_> {
         }
         let mut plain = g.clone();
         for item in &mut plain.appearance.items {
-            if let AppearanceItem::Fill(f) = item
-                && let Paint::Pattern { pattern, xf } = &f.paint
-            {
+            if let Paint::Pattern { pattern, xf } = item.paint() {
                 if !self.pattern_writable(pattern) || self.pattern_matrix(pattern, *xf).is_none() {
                     return false;
                 }
-                f.paint = Paint::solid(Color::BLACK);
+                *item.paint_mut() = Paint::solid(Color::BLACK);
             }
         }
         self.panel_style_fits(&plain)
@@ -2446,8 +2445,8 @@ impl Writer<'_> {
         fits
     }
 
-    /// Does the reader read graphic style `g` from style text `text` as it is, a gradient fill as
-    /// its definition holds it, without its link to a swatch, and a pattern fill under the name its
+    /// Does the reader read graphic style `g` from style text `text` as it is, a gradient as
+    /// its definition holds it, without its link to a swatch, and a pattern under the name its
     /// definition is written under? It leaves out a graphic style with a brush on a stroke that
     /// paints. A style isn't read as it is either when a midpoint of its gradient would be moved
     /// ([`midpoints_read`]) or drawn Smooth in place of Straight, or its pattern's definition lacks a
@@ -2459,8 +2458,7 @@ impl Writer<'_> {
         let mut expected = in_document_colors(self.doc, &g.appearance).into_owned();
         let mut tiles: HashMap<String, Rect> = HashMap::new();
         for item in &mut expected.items {
-            let AppearanceItem::Fill(f) = item else { continue };
-            f.paint = match &f.paint {
+            *item.paint_mut() = match item.paint() {
                 Paint::Gradient(p) => {
                     // A stop's process inks beside its spot ink have no place in a definition, whose
                     // stops on a curve don't hold them.
