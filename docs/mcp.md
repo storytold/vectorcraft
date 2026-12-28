@@ -14842,7 +14842,8 @@ opacity masks and pattern tiles prepared after that, each have limits of their o
 objects share counts for each of them. An object that does not fit, such as a
 symbol instance, an envelope, a blend, a repeat or a group with effects, is written without the effects and copies that
 it and the objects in it have, and so are the later objects whose copies count toward the same limit. The steps of a
-blend can differ from the canvas. The reply has a warning for each of these. A distorted Repeater that does not fit is written without the distortion and without
+blend can differ from the canvas. An HP-GL plot instead leaves out a blend, an envelope, a repeat, an Intertwine group or a
+placed document whose art does not fit, its own objects included, and the later ones too. The reply has a warning for each of these. A distorted Repeater that does not fit is written without the distortion and without
 geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live
@@ -15647,8 +15648,9 @@ separate limits above and do not count toward this limit. An object whose effect
 as one with a geometry effect that can't be applied in full does, with the same warning or error.
 `object.expand` keeps to this limit too when it expands effects. The blend steps it makes have a limit of 4,000,000
 objects of their own. The effects of a path whose strokes it outlines, or whose gradient or pattern fill it expands,
-afterward take from what the other effects left. A path that the first step left as it is because of this limit, or whose
-stroke effects go past it, keeps those fills and its strokes too.
+afterward take from what the other effects left. An object that the first step left as it is because of this limit keeps the
+gradient and pattern fills and the strokes in it too, whatever effect it has, and so does a path whose stroke effects go
+past the limit. Other objects still expand.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
 Expand Appearance and exports also warn when white strokes stay in the Vector Halftone dots because they could not be cut apart
@@ -21415,7 +21417,7 @@ selected artboards keeps its size.
 Delete Empty Artboards: `artboard.deleteEmpty {}` deletes every artboard with no artwork on it, with its guides, in
 one undo step, and returns the indices it deleted (numbered as before) as `{deleted: [index…]}`. An artboard has
 artwork when an object (hidden, locked and template art included; guides not) has visual bounds that meet or touch
-it; a group counts by its members, a clip group or clipping layer by its members inside the clip. Locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked
+it, with the brush art of a path or of the frame or path of type; a group counts by its members, a clip group or clipping layer by its members inside the clip. Locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked
 artboard left, artboard 1 can go). With
 nothing to delete the command is disabled and fails with `no empty artboards to delete`.
 
@@ -23359,7 +23361,9 @@ Batch exports (#1935):
   DXF or DWG drawing links to are written once into the drawing's folder, or into the `.zip`, and are listed in
   `files`. In a browser, the dialog and the Asset Export panel download a drawing and its images as one `.zip`. The
   plots of one row share one pen table, so a color has the same pen in each of them. A `dxfPreset` in a row sets its
-  options over `settings`. With `selection: "each"`, an object has a file in each format that shows some of it. Builds
+  options over `settings`. With `selection: "each"`, an object has a file in each format that shows some of it. So a
+  placed image has no `hpgl` or `cmx` file, no `dxf` or `dwg` file with `includeImages: false` and no `dxf` file of
+  version `R12`. Builds
   without the DWG converter refuse `dwg` rows, and the dialog does not list the format. `subfolders` puts plots in a
   folder named `PLT`. `txt` and `template` are refused.
 - **Presets:** `document.exportPresets.list` (built-in: Logo Package, Print-Ready PDF), `.save {name, settings}`
@@ -24425,8 +24429,11 @@ layer. The marks layer must be separate from the cut layer and free of cut or fo
   artboards. Artwork on the cut layer itself stays in it.
 
 The command fails when the cut layer, the marks layer or the artwork has nothing on an artboard. What an object draws
-counts, its strokes included, and only inside the clipping paths around it. The fills and strokes of a group or a
-layer itself count as artwork too.
+counts, its strokes included, where the live effects on it and on the groups and layers around it put it, and only inside
+the clipping paths around it. The fills and strokes of a group or a layer itself count as artwork too. The check compares
+bounding boxes, so a line in a hole of a clipping path, or beside its outline but inside its box, still counts. When the
+effects of a group or layer make more objects than an export may, what is in it counts where it is without those effects
+and clipping paths. Look at the PDFs before cutting: a job that is written can still have lines that do not show.
 
 A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
 lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.

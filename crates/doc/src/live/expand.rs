@@ -2882,6 +2882,25 @@ impl PlacementCharges {
             PLACEMENT_BUDGET.set(self.0);
         }
     }
+
+    /// [`Self::take_back`] for art that something else than the limit turned down. A limit that has
+    /// refused art keeps its charges and its refusal.
+    pub fn take_back_unrefused(self) {
+        if PlacementBudget::active() && !PlacementBudget::refused() {
+            self.take_back();
+        }
+    }
+}
+
+/// Set how many objects the placement limit running here still takes, to put some aside for later art
+/// or to give back those of art that was not kept. A limit that has refused art goes on refusing it.
+pub fn set_placement_left(left: usize) {
+    if let Some(work) = PLACEMENT_BUDGET.get() {
+        if left > work.left {
+            note_budget_restored();
+        }
+        PLACEMENT_BUDGET.set(Some(PlacementWork { left, ..work }));
+    }
 }
 
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
@@ -3050,6 +3069,12 @@ pub(crate) fn placement_left() -> usize {
         return usize::MAX;
     }
     if PlacementBudget::refused() { 0 } else { PlacementBudget::left() }
+}
+
+/// The objects that the placement limit running here has not spent, also once it has refused art and
+/// takes no more. None when no limit runs.
+pub fn placement_unspent() -> usize {
+    PlacementBudget::left()
 }
 
 /// While it lives, a live object is being made whose finished art is charged afterwards, so what is

@@ -21,7 +21,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
-use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, full_art_bounds, single_artboard};
+use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
@@ -486,8 +486,8 @@ struct Item {
     region: Rect,
     /// The same art for the rows of the other crops ([`Item::for_row`]).
     cuts: Vec<Cut>,
-    /// The crops in which the art shows nothing: the rows that have them write no file of it.
-    empty: Vec<CropKind>,
+    /// What draws nothing of the art: the rows of these write no file of it.
+    empty: Vec<RowArt>,
     /// Full Document: what a PDF row writes (every artboard of the document).
     every_artboard: Option<Arc<Document>>,
     /// Does `doc` hold the art of an asset, a layer or the selection alone ([`OutputCrops::isolated`])?
@@ -503,9 +503,51 @@ impl Item {
         self.cuts.iter().find(|cut| cut.kind == kind).map_or((&self.doc, self.region), |cut| (&cut.doc, cut.region))
     }
 
-    /// Does the art show nothing in the crop of row `r`?
+    /// Does the file of row `r` show nothing of the art?
     fn is_empty_in(&self, r: &Row) -> bool {
-        self.empty.contains(&CropKind::of(r.format.id))
+        !self.empty.is_empty() && self.empty.contains(&RowArt::of(r))
+    }
+}
+
+/// What the files of a row show of an object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowArt {
+    crop: CropKind,
+    /// The format, when its files leave placed images out.
+    without_images: Option<&'static str>,
+}
+
+impl RowArt {
+    fn of(r: &Row) -> Self {
+        let id = r.format.id;
+        let without_images = match id {
+            "hpgl" | "cmx" => true,
+            // DXF R12 has no images at all.
+            "dxf" | "dwg" => super::dxf::options(&r.options).is_ok_and(|o| !o.include_images || o.version == vectorcraft_cad::DxfVersion::R12),
+            _ => false,
+        };
+        Self { crop: CropKind::of(id), without_images: without_images.then_some(id) }
+    }
+
+    /// What the files of `rows` show, each once.
+    fn of_rows(rows: &[Row]) -> Vec<Self> {
+        let mut kinds: Vec<Self> = Vec::new();
+        for kind in rows.iter().map(Self::of) {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        kinds
+    }
+
+    /// Does a file of `doc`, which holds one object in the crop of this row, show some of it? With `base`,
+    /// the files of links are looked for from there; without it, linked art counts as it is held.
+    fn shows(self, doc: &Document, base: Option<crate::cmd::links::LinkBase<'_>>) -> bool {
+        let Some(format) = self.without_images else { return true };
+        let Some(base) = base else { return draws_without_images(doc, format) };
+        let (full, _) = crate::cmd::place::document::full_documents(doc, base);
+        let _reads = full.use_prepared_placed_reads();
+        draws_without_images(&full, format)
     }
 }
 
@@ -530,13 +572,20 @@ fn crop_kinds(rows: &[Row]) -> Vec<CropKind> {
     kinds
 }
 
-/// The crops among `kinds` in which object `id` of `doc` alone shows nothing.
-fn empty_crops(doc: &Document, id: NodeId, kinds: &[CropKind]) -> Vec<CropKind> {
+/// The ones among `kinds` whose files show nothing of object `id` of `doc` alone.
+fn empty_rows(doc: &Document, id: NodeId, kinds: &[RowArt]) -> Vec<RowArt> {
     let crop = |kind: CropKind| match kind {
         CropKind::Art => export_crop(doc, &[id]),
         kind => crop_by(doc, &[id], kind),
     };
-    kinds.iter().copied().filter(|kind| crop(*kind).is_none()).collect()
+    let shows = |kind: &RowArt| crop(kind.crop).is_some() && (kind.without_images.is_none() || kind.shows(&super::export::alone(doc, &[id]), None));
+    kinds.iter().copied().filter(|kind| !shows(kind)).collect()
+}
+
+/// The ones among `kinds` whose files show nothing of the object that `cuts` holds in the crops it has.
+fn empty_cuts(cuts: &[Cut], kinds: &[RowArt], base: crate::cmd::links::LinkBase<'_>) -> Vec<RowArt> {
+    let shows = |kind: &RowArt| cuts.iter().find(|cut| cut.kind == kind.crop).is_some_and(|cut| kind.shows(&cut.doc, Some(base)));
+    kinds.iter().copied().filter(|kind| !shows(kind)).collect()
 }
 
 /// Give each HP-GL row without a pen table the first `MAX_PENS` distinct colors its plots use.
@@ -2120,8 +2169,8 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
     let mut selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     // A file per object: objects that draw nothing write no file.
     if selection == Some(true) {
-        let kinds = crop_kinds(&rows);
-        selected = selected.into_iter().find(|id| empty_crops(doc, *id, &kinds).len() < kinds.len()).into_iter().collect();
+        let kinds = RowArt::of_rows(&rows);
+        selected = selected.into_iter().find(|id| empty_rows(doc, *id, &kinds).len() < kinds.len()).into_iter().collect();
     }
     let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title), time)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
@@ -2224,7 +2273,7 @@ fn items(
     // Each item's stem follows Windows' file-naming rules, and no two items share one, compared as
     // the item folders are (`fold`).
     let safe = |stems: Vec<String>| distinct_names_by(stems.iter().map(|s| safe_file_name(s)), fold);
-    let named = |pieces: Vec<(String, Vec<Cut>, Vec<CropKind>)>, fallback: &str| -> Vec<Item> {
+    let named = |pieces: Vec<(String, Vec<Cut>, Vec<RowArt>)>, fallback: &str| -> Vec<Item> {
         let stems = safe(unique_file_names_keeping_dots(pieces.iter().map(|(n, ..)| (n.as_str(), fallback.to_string()))));
         pieces.into_iter().zip(stems).filter_map(|((name, cuts, empty), stem)| item_of(name, stem, cuts, empty)).collect()
     };
@@ -2288,15 +2337,16 @@ fn items(
         }
         let mut pieces = vec![];
         if each {
+            let row_kinds = RowArt::of_rows(rows);
             for id in selected {
                 let name = doc.node(*id).map(|n| n.display_name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Selection".into());
                 let cuts = cuts_of(&[*id], &name);
-                // The rows in whose crop the object shows nothing write no file of it.
+                // The rows whose file shows nothing of the object write none of it.
                 let empty = match art {
-                    Some(_) => kinds.iter().copied().filter(|kind| cuts.iter().all(|cut| cut.kind != *kind)).collect(),
-                    None => empty_crops(doc, *id, &kinds),
+                    Some(base) => empty_cuts(&cuts, &row_kinds, base),
+                    None => empty_rows(doc, *id, &row_kinds),
                 };
-                if empty.len() < kinds.len() {
+                if empty.len() < row_kinds.len() {
                     pieces.push((name, cuts, empty));
                 }
             }
@@ -2329,8 +2379,8 @@ fn items(
 }
 
 /// The item of art that is cut out, each of `cuts` a document of that art on one artboard, and the
-/// crops in which it shows nothing, `empty`; `None` without a cut.
-fn item_of(name: String, stem: String, mut cuts: Vec<Cut>, empty: Vec<CropKind>) -> Option<Item> {
+/// rows that show nothing of it, `empty`; `None` without a cut.
+fn item_of(name: String, stem: String, mut cuts: Vec<Cut>, empty: Vec<RowArt>) -> Option<Item> {
     if cuts.is_empty() {
         return None;
     }
