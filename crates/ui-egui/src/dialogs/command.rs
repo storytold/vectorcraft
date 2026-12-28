@@ -533,8 +533,13 @@ fn repeat_targets_changed(app: &VectorcraftApp, open: &Open) -> bool {
 }
 
 /// The rows of `command`'s dialog: one per value it opens with that the command takes, in `order(command)` first and
-/// the rest by name, Area Type Options' Text Flow last.
+/// the rest by name, Area Type Options' Text Flow last. The rows of `pairs(command)` share a line.
 fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting) -> Vec<Param> {
+    form::paired(command_rows(command, opening, setting), pairs(command))
+}
+
+/// The rows of [`command_params`], one to a line.
+fn command_rows(command: &str, opening: &Map<String, Value>, setting: Setting) -> Vec<Param> {
     let order = order(command);
     let rank = |k: &str| order.iter().position(|o| *o == k).unwrap_or(order.len());
     let flow = |k: &str| command == "text.areaOptions" && k == "flow";
@@ -548,7 +553,7 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
 /// object, a place in the document or the order ([`STEP_REFERENCES`]) and a word of the command's own have none, and
 /// stay as recorded.
 pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Setting) -> Vec<Param> {
-    let mut rows = command_params(command, params, setting);
+    let mut rows = command_rows(command, params, setting);
     rows.retain(|row| match params.get(&row.key) {
         Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
         Some(Value::String(text)) => {
@@ -578,7 +583,7 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
             None => row,
         }
     };
-    rows.into_iter().map(in_units).collect()
+    form::paired(rows.into_iter().map(in_units).collect(), pairs(command))
 }
 
 /// Whether `key` of `command` holds a color. A symbol, a swatch or a style can be named `#abcdef` too, and that text is
@@ -1067,6 +1072,22 @@ fn order(command: &str) -> &'static [&'static str] {
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
         "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
+        "object.mesh.create" => &["rows", "cols", "appearance", "highlight"],
+        "edit.colors.overprintBlack" => &["remove", "percentage", "fill", "stroke", "includeCmyBlacks", "includeSpotBlacks"],
+        _ => &[],
+    }
+}
+
+/// The parameters of the commands this dialog edits that share a line ([`form::paired`]), each after the other in
+/// [`order`].
+fn pairs(command: &str) -> &'static [(&'static str, &'static str)] {
+    match command {
+        crate::addons::cutting::WEED => &[("count", "spacing"), ("gap", "weight")],
+        crate::addons::cutting::BANNER => &[("top", "right"), ("bottom", "left"), ("spacing", "grommetInset"), ("diameter", "weight")],
+        crate::addons::cutting::NEST => &[("width", "height"), ("margin", "spacing")],
+        crate::addons::cutting::BRIDGES => &[("width", "count")],
+        "object.mesh.create" => &[("rows", "cols")],
+        "addon.color.printFixes" | "edit.colors.overprintBlack" => &[("fill", "stroke")],
         _ => &[],
     }
 }

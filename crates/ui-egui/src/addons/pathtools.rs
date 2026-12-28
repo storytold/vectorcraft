@@ -337,12 +337,12 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
             Param::new("radius", tl!("Radius"), kind).length(lengths),
             Param::new("addPoints", tl!(tangent_circle_tool::ADD_POINTS), ParamKind::bool(false)),
             Param::new("center", tl!("Circle Center"), ParamKind::bool(true)),
-            Param::new("radii", tl!("Circle Radii Lines"), ParamKind::bool(true)),
+            Param::new("radii", tl!("Circle Radii Lines"), ParamKind::bool(true)).beside_previous(),
             Param::new("color", tl!("Color"), ParamKind::choice(colors, Some("red".into()))),
             Param::new("snapTolerance", tl!("Snap Tolerance"), snap).unit(UnitKind::Pixels),
             Param::new("snapWithoutGuides", tl!("Snap When Smart Guides Are Off"), ParamKind::bool(true)),
             Param::new("askRadius", tl!("Ask For Circle Radius"), ParamKind::bool(false)),
-            Param::new("autoUpdateDefault", tl!("Auto-Update Default"), ParamKind::bool(false)),
+            Param::new("autoUpdateDefault", tl!("Auto-Update Default"), ParamKind::bool(false)).beside_previous(),
         ];
     }
     let (size, tolerance) = (anchor_eraser::SIZE_RANGE, anchor_eraser::TOLERANCE_RANGE);

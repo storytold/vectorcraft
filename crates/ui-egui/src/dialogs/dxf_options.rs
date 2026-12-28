@@ -148,7 +148,9 @@ fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Para
     rows.extend([
         check_param("alterPaths", tl!("Alter Paths for Appearance")),
         // Preserve Appearance always outlines type.
-        check_param("outlineText", tl!("Outline Text")).enabled_when("preserve", FieldValue::Text(Preserve::Editability.id().into())),
+        check_param("outlineText", tl!("Outline Text"))
+            .enabled_when("preserve", FieldValue::Text(Preserve::Editability.id().into()))
+            .beside_previous(),
         check_param("includeHatches", tl!("Include Fill Hatches")),
         check_param("groupBlocks", tl!("Always Export Group as Block Reference")),
     ]);

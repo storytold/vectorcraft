@@ -67,6 +67,33 @@ fn order(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// The fields of the form dialogs ([`grid_params`]) that share a line ([`paired`]), by dialog kind.
+fn pairs(kind: &str) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        "move" => &[("dx", "dy"), ("distance", "angle")],
+        "scale" => &[("sx", "sy")],
+        "rectangularGrid" | "polarGrid" => &[("width", "height")],
+        _ => &[],
+    }
+}
+
+/// `rows` with the two rows of each of `pairs` on one line, or one under the other where the dialog is too narrow for
+/// both. Two rows that do not follow each other in `rows` keep a line each.
+pub fn paired(rows: Vec<Param>, pairs: &[(&str, &str)]) -> Vec<Param> {
+    let mut rest = rows.into_iter().peekable();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some(row) = rest.next() {
+        let next = rest.next_if(|next| pairs.contains(&(row.key.as_str(), next.key.as_str())));
+        match next {
+            // A line that starts with a check box starts where the fields do, past the captions.
+            Some(next) if matches!(row.kind, ParamKind::Bool { .. }) => out.extend([row, next.beside_previous()]),
+            Some(next) => out.extend([row.beside_next(), next]),
+            None => out.push(row),
+        }
+    }
+    out
+}
+
 /// The form dialog ([`grid_params`]) fields that are a grid tool's divider skew, a slider in percent: the
 /// words at the two ends of its rail (where the dividers crowd to), in the UI language.
 fn skew_ends(kind: &str, key: &str) -> Option<(&'static str, &'static str)> {
@@ -99,8 +126,8 @@ pub fn label(text: &str) -> Label {
 }
 
 /// The generic form dialog's rows ([`order`]ed; positions, indices, UI-only keys, booleans and the kind's
-/// [`own_rows`] left out): the distances in `units`, the [`choices`] as dropdowns and the [`skew_ends`] fields as
-/// sliders. A dialog adds its own rows after the returned list.
+/// [`own_rows`] left out): the distances in `units`, the [`choices`] as dropdowns, the [`skew_ends`] fields as
+/// sliders and the [`pairs`] on one line. A dialog adds its own rows after the returned list.
 pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) -> Vec<Param> {
     let (distances, first, own) = (lengths(kind), order(kind), own_rows(kind));
     let mut rows: Vec<(&String, &Value)> = fields
@@ -110,7 +137,8 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
         .collect();
     // Stable: the fields `order` doesn't name keep their order after the ones it does.
     rows.sort_by_key(|(k, _)| first.iter().position(|f| *f == k.as_str()).unwrap_or(first.len()));
-    rows.into_iter()
+    let rows = rows
+        .into_iter()
         .map(|(k, value)| {
             let key = k.as_str();
             let number = value.as_f64().unwrap_or(0.0);
@@ -147,7 +175,8 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
                 Param::new(key, label(&name), ParamKind::text(value.as_str().unwrap_or_default()))
             }
         })
-        .collect()
+        .collect();
+    paired(rows, pairs(kind))
 }
 
 /// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working

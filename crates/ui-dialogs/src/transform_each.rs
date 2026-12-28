@@ -493,7 +493,7 @@ pub(crate) fn reflect_checks(ui: &mut Ui, fields: &mut DialogFields) -> Response
     const KEYS: [&str; 3] = ["reflectX", "reflectY", "random"];
     let mut edits = [None; 3];
     let read: &DialogFields = fields;
-    let shown = Stack::new().show(ui, |ui, _| {
+    let shown = Row::new().wrap(true).show(ui, |ui, _| {
         for (at, label) in [tl!("Reflect X"), tl!("Reflect Y"), tl!("Random")].into_iter().enumerate() {
             edits[at] = Checkbox::new(Bind::given(flag(read, KEYS[at]))).label(label).show(ui).value().copied();
         }
@@ -534,9 +534,9 @@ fn dialog_params(lengths: LengthUnits, move_limit: MoveLimit) -> Vec<Param> {
             .on_set(set_from_outside)
             .full_width(),
         Param::section(tl!("Options")),
-        Param::new("objects", tl!("Transform Objects"), ParamKind::bool(true)),
+        Param::new("objects", tl!("Transform Objects"), ParamKind::bool(true)).beside_next(),
         Param::new("patterns", tl!("Transform Patterns"), ParamKind::bool(true)),
-        Param::new("strokes", tl!("Scale Strokes & Effects"), ParamKind::bool(true)),
+        Param::new("strokes", tl!("Scale Strokes & Effects"), ParamKind::bool(true)).beside_next(),
         Param::new("corners", tl!("Scale Corners"), ParamKind::bool(true)),
         Param::custom("reflectX", tl!("Reflect"), |ui, f, _| reflect_checks(ui, f))
             .companions(["reflectY", "random"])
