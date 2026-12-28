@@ -26729,6 +26729,38 @@ fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
     }
 }
 
+#[test]
+fn a_pathfinder_layer_baked_to_a_group_keeps_hidden_sublayers() {
+    use serde_json::json;
+    use vectorcraft_effects::addons::halftone::HALFTONE;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let visible = square(&mut doc, Rect::new(10.0, 10.0, 65.0, 65.0), Color::BLACK);
+    let other = square(&mut doc, Rect::new(30.0, 20.0, 80.0, 70.0), Color::BLACK);
+    let mut kept = square(&mut doc, Rect::new(110.0, 10.0, 150.0, 45.0), Color::rgb(1.0, 0.0, 0.0));
+    kept.name = Some("Hidden artwork".into());
+    let mut nested = Node::layer(doc.alloc_id(), "Nested", LayerColor::Preset(0));
+    nested.children_mut().unwrap().push(Arc::new(kept));
+    let mut hidden = Node::layer(doc.alloc_id(), "Hidden sublayer", LayerColor::Preset(0));
+    hidden.visible = false;
+    hidden.locked = true;
+    hidden.children_mut().unwrap().push(Arc::new(nested));
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    layer.children_mut().unwrap().extend([Arc::new(visible), Arc::new(hidden), Arc::new(other)]);
+    layer.appearance.effects.extend([fx("pathfinder.trim", json!({})), fx(HALFTONE, json!({"frequency": 10.0}))]);
+
+    let back = read_back(&doc);
+    let mut groups = vec![];
+    let mut art = 0;
+    back.layers[0].walk(&mut |n| match n.name.as_deref() {
+        Some("Hidden sublayer" | "Nested") => groups.push((matches!(n.kind, NodeKind::Group { .. }), n.visible, n.locked)),
+        Some("Hidden artwork") => art += 1,
+        _ => {}
+    });
+    assert_eq!(groups, [(true, false, true), (true, true, false)]);
+    assert_eq!(art, 1);
+}
+
 /// The group at the root of an opacity mask's art is written as its members, and the warnings are the
 /// ones it gives on the layers: about its hidden member, which its Transform effect doesn't move, and
 /// about a Gaussian Blur. In a symbol's art, the hidden type in such a group is left out with the

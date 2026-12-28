@@ -1322,11 +1322,25 @@ fn without_kept(n: &Arc<Node>, kept: &HashSet<NodeId>) -> Option<Arc<Node>> {
     Some(Arc::new(new))
 }
 
+/// A hidden sublayer retained under a baked group, where native sublayers cannot be written.
+fn hidden_sublayer_as_group(mut n: Arc<Node>) -> Arc<Node> {
+    if !n.is_layer() {
+        return n;
+    }
+    let node = Arc::make_mut(&mut n);
+    if let NodeKind::Layer { children, clip, .. } = &mut node.kind {
+        let children = std::mem::take(children).into_iter().map(hidden_sublayer_as_group).collect();
+        node.kind = NodeKind::Group { children, clip: *clip };
+    }
+    n
+}
+
 /// `n`, as baking left it, with the hidden members of the containers in `held` ([`hidden_members`])
 /// from `lost` in them again: beside the art of the operation, below it or above it as they were
 /// about the first shown member, all of them above a clipping path, and below a layer's ruler guides.
 /// With Crop Marks, they go in the object beside its marks. Members that baking kept (the
-/// container's art was past the operation's budget) are not added again, nor is a layer to a group.
+/// container's art was past the operation's budget) are not added again. A sublayer of a container
+/// that baked to a group becomes a group at the same stacking position.
 /// `None` when nothing in `n` changes.
 fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost: &[Arc<Node>]) -> Option<Arc<Node>> {
     if held.is_empty() {
@@ -1348,8 +1362,12 @@ fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost
             kept.insert(c.id);
         });
         let from = |r: std::ops::Range<usize>| -> Vec<Arc<Node>> {
-            let lost = lost.get(r).unwrap_or_default().iter().filter(|c| n.is_layer() || !c.is_layer());
-            lost.filter_map(|c| without_kept(c, &kept)).collect()
+            lost.get(r)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|c| without_kept(c, &kept))
+                .map(|c| if n.is_layer() { c } else { hidden_sublayer_as_group(c) })
+                .collect()
         };
         let end = Node::guide_run_start(children);
         let at = if n.clips() { end } else { 0 };
