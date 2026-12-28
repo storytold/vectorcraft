@@ -80,18 +80,19 @@ fn copy_writes_the_value_with_or_without_its_unit() {
     assert_eq!(Converter::default().copied(Unit::Points), None, "nothing to copy before a length");
 }
 
-/// A field keeps the focus, and so its open edit, when the panel becomes too narrow for two columns.
+/// A field keeps its focus and draft when the panel becomes too narrow for two columns.
 #[test]
 fn a_field_keeps_the_focus_when_the_panel_becomes_narrow() {
     let mut panel = Panel::new(app(), show);
     panel.room(egui::vec2(NARROW_PANEL + 20.0, 1600.0)).frame();
     panel.focus_role("Picas", craft::ui::contract::Role::SPIN_BUTTON);
     let focused = panel.ctx().memory(|memory| memory.focused()).expect("a field has the focus");
-    panel.type_text("6");
+    // NumberField applies arithmetic expressions only on commit.
+    panel.type_text("2*3");
     panel.room(egui::vec2(NARROW_PANEL - 20.0, 1600.0)).frame();
     panel.frame();
     assert_eq!(panel.ctx().memory(|memory| memory.focused()), Some(focused));
-    // The text typed before the resize is still the field's, and Enter applies it.
+    assert_eq!(panel.app().addon_panels.units.points, None);
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
     let points = panel.app().addon_panels.units.points;
     assert!(points.is_some_and(|points| near(points, 72.0)), "{points:?}");
