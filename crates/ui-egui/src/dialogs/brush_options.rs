@@ -28,17 +28,17 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, WrapWidth};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{ContentPainterCx, StrokeWidth};
-use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::text::NumberField;
-use egui::{Color32, Rect, Stroke, pos2, vec2};
+use egui::{Color32, Rect, Stroke, Ui, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{AppearanceItem, ColorProfiles, Document, NodeId};
@@ -643,7 +643,7 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
     Param::custom(key, label, move |ui, d, _| {
         let mode = string(d, &mode_id);
         let mut edits: Vec<(String, FieldValue)> = Vec::new();
-        let shown = Row::new().show(ui, |ui, _| {
+        let shown = controls_row().show(ui, |ui, _| {
             let typed = NumberField::new(name.clone(), Bind::given(Some(clamped(d, key, range))))
                 .range(range.0..=range.1)
                 .unit(suffix)
@@ -733,34 +733,75 @@ fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -
                 }
             }
         }
-        let (doc, extent) = (doc.as_deref(), PictureSize::Sample(ThumbSize::Large));
-        Row::new()
-            .show(ui, |ui, _| {
-                if let Some(c) = &nib {
-                    Picture::painter("", ThumbAspect::new(10, 7), |cx, rect| nib_preview(cx, rect, c)).extent(extent).show(ui);
-                }
-                let wide = if nib.is_some() { ThumbAspect::new(34, 10) } else { ThumbAspect::new(48, 10) };
-                let preview =
-                    Picture::painter(tl!("Brush Preview"), wide, |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone())).extent(extent).show(ui);
-                if sampling && let Some(doc) = doc {
-                    let sample = ui
-                        .interact(preview.rect, preview.id.with("key-color-sample"), egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::Crosshair);
-                    sample.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Sample Key Color from Brush Preview")));
-                    if sample.clicked() {
-                        let at = sample.interact_pointer_pos().unwrap_or_else(|| sample.rect.center());
-                        let def = preview_definition(&ty, def.clone());
-                        if let Some(color) = crate::panels::brushes::sample_definition(doc, &def, preview.rect, at, ui.ctx().pixels_per_point()) {
-                            d.set("keyColor", FieldValue::Json(json!(color)));
-                            d.set("keyColorPick", false);
-                        }
+        let doc = doc.as_deref();
+        let stroke = if nib.is_some() { NIB_STROKE_SAMPLE } else { STROKE_SAMPLE };
+        let extent = sample_extent(ui, stroke);
+        let mut pictures = |ui: &mut Ui| {
+            if let Some(c) = &nib {
+                let extent = PictureSize::Sample(ThumbSize::Large);
+                Picture::painter("", ratio(NIB_SAMPLE), |cx, rect| nib_preview(cx, rect, c)).extent(extent).show(ui);
+            }
+            let preview = Picture::painter(tl!("Brush Preview"), ratio(stroke), |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone()))
+                .extent(extent)
+                .show(ui);
+            if sampling && let Some(doc) = doc {
+                let sample =
+                    ui.interact(preview.rect, preview.id.with("key-color-sample"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::Crosshair);
+                sample.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Sample Key Color from Brush Preview")));
+                if sample.clicked() {
+                    let at = sample.interact_pointer_pos().unwrap_or_else(|| sample.rect.center());
+                    let def = preview_definition(&ty, def.clone());
+                    if let Some(color) = crate::panels::brushes::sample_definition(doc, &def, preview.rect, at, ui.ctx().pixels_per_point()) {
+                        d.set("keyColor", FieldValue::Json(json!(color)));
+                        d.set("keyColorPick", false);
                     }
                 }
-            })
-            .output
+            }
+        };
+        let one_line = if nib.is_some() { samples_fit(ui, &[NIB_SAMPLE, stroke]) } else { samples_fit(ui, &[stroke]) };
+        if one_line { Row::new().show(ui, |ui, _| pictures(ui)).output } else { sample_stack(extent).show(ui, |ui, _| pictures(ui)).output }
     })
     .companions(["keyColor", "keyColorPick"])
     .full_width()
+}
+
+/// The width and the height of the nib preview, as a ratio.
+const NIB_SAMPLE: (u16, u16) = (10, 7);
+
+/// The width and the height of the stroke preview beside the nib preview, as a ratio.
+const NIB_STROKE_SAMPLE: (u16, u16) = (34, 10);
+
+/// The width and the height of a stroke preview of its own, as a ratio.
+const STROKE_SAMPLE: (u16, u16) = (48, 10);
+
+/// The aspect of a picture `wide` to `high`.
+pub(super) fn ratio((wide, high): (u16, u16)) -> ThumbAspect {
+    ThumbAspect::new(wide, high)
+}
+
+/// Whether `ui` has the room for large samples of these ratios of width to height side by side.
+fn samples_fit(ui: &Ui, samples: &[(u16, u16)]) -> bool {
+    let tokens = &Env::of(ui).tokens;
+    let pictures: f32 = samples.iter().map(|&(wide, high)| tokens.size.thumb.sample.lg * f32::from(wide) / f32::from(high)).sum();
+    let gaps = tokens.space.gap.row * samples.len().saturating_sub(1) as f32;
+    // A dialog as wide as its samples offers them their own width, less a rounding.
+    pictures + gaps <= ui.available_width() + 0.5
+}
+
+/// The extent of a large sample of this ratio of width to height in `ui`: the width of the room where it is narrower
+/// than the sample. The sample goes in a [`sample_stack`].
+pub(super) fn sample_extent(ui: &Ui, sample: (u16, u16)) -> PictureSize {
+    if samples_fit(ui, &[sample]) { PictureSize::Sample(ThumbSize::Large) } else { PictureSize::Fill }
+}
+
+/// The stack that holds a sample of `extent`: as wide as the room for a sample that fills it.
+pub(super) fn sample_stack(extent: PictureSize) -> Stack<'static> {
+    if extent == PictureSize::Fill { Stack::new().fill_width() } else { Stack::new() }
+}
+
+/// The row of a value's controls. A control that has no room beside the others goes on the next line.
+pub(super) fn controls_row() -> Row {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room)
 }
 
 /// A stroke painted with the brush the fields describe (type `ty`, definition fields `def`), with
