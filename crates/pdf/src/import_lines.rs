@@ -109,7 +109,10 @@ fn rebuild_page(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
         {
             let node = Arc::make_mut(node);
             if let NodeKind::Text(text) = &mut node.kind {
-                text.runs[0].style.set_stroke_layer(&StrokeLayer::new(Paint::None, 0.0));
+                let cleared = StrokeLayer::new(Paint::None, 0.0);
+                for run in &mut text.runs {
+                    run.style.set_stroke_layer(&cleared);
+                }
                 let at = node.appearance.contents_at();
                 node.appearance.items.insert(at, AppearanceItem::Stroke(stroke));
             }
@@ -242,10 +245,21 @@ pub(crate) fn round_stroke(text: &TextObject, facts: &LineFacts) -> Option<Strok
     if facts.over.is_some() || facts.leaning_pen || !matches!(text.kind, TextKind::Point) || text.vertical || (a * c + b * d).abs() <= 1e-3 {
         return None;
     }
-    let [run] = text.runs.as_slice() else { return None };
-    let style = &run.style;
-    (style.has_stroke() && matches!(style.stroke, Paint::Solid { .. }) && !style.overprint_stroke && run.inline.is_none())
-        .then(|| style.stroke_layer())
+    let (first, rest) = text.runs.split_first()?;
+    let simple = |run: &TextRun| {
+        run.style.has_stroke() && matches!(run.style.stroke, Paint::Solid { .. }) && !run.style.overprint_stroke && run.inline.is_none()
+    };
+    if !simple(first) {
+        return None;
+    }
+    let stroke = first.style.stroke_layer();
+    if rest.is_empty() {
+        return Some(stroke);
+    }
+    let flat_fill = |run: &TextRun| matches!(run.style.fill, Paint::None | Paint::Solid { .. }) && !run.style.overprint_fill;
+    (flat_fill(first)
+        && rest.iter().all(|run| simple(run) && flat_fill(run) && run.style.fill == first.style.fill && run.style.stroke_layer() == stroke))
+    .then_some(stroke)
 }
 
 /// The page's art bounds include round text strokes that line reconstruction has yet to move

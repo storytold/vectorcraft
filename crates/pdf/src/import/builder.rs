@@ -1745,16 +1745,20 @@ impl<'p> Builder<'p> {
             return children.iter().filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b));
         }
         let shown = n.visual_bounds();
-        let Some(ink) = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b))) else { return shown };
-        let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
-        Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
+        let ink = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b)));
+        let shown = if let Some(ink) = ink {
+            let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
+            Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
+        } else {
+            shown
+        };
+        craft_geom::union_opt(shown, crate::import_lines::pending_round_bounds(n, &self.pages.round_strokes))
     }
 
     /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
     /// shows nothing to cut.
     fn cuts(&self, path: &BezPath, n: &Node) -> bool {
-        let round = crate::import_lines::pending_round_bounds(n, &self.pages.round_strokes);
-        craft_geom::union_opt(self.reach(n), round).is_some_and(|b| !craft_geom::hit::polygon_covers_rect(path, b, 0.01))
+        self.reach(n).is_some_and(|b| !craft_geom::hit::polygon_covers_rect(path, b, 0.01))
     }
 
     /// Write the glyphs kept as outlines so far. Anything else written does this first
@@ -2854,7 +2858,10 @@ impl<'p> Builder<'p> {
                     facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                 }
-                let round_stroke = if opacity >= 0.999 && crate::import_lines::round_stroke(&t, &facts).is_some() {
+                let round_stroke = if opacity >= 0.999
+                    && crate::import_lines::round_stroke(&t, &facts).is_some()
+                    && (t.runs.len() == 1 || round_strokes_clear_of_later_fills(&glyphs))
+                {
                     glyphs
                         .iter()
                         .filter(|glyph| glyph.stroke.is_some() && !glyph.path.elements().is_empty())
@@ -4384,6 +4391,22 @@ fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
         same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own).zip(line(stroke)).is_some_and(|(a, b)| a == b)
     };
     !own.and_then(|own| glyphs.get(own)).is_some_and(|own| own.draws_as(stroke) || alike(own))
+}
+
+/// Moving the character strokes above the fills is safe when no later text show paints over
+/// an earlier stroke. Keep the overlap work bounded on very long lines of type.
+fn round_strokes_clear_of_later_fills(glyphs: &[GlyphRun]) -> bool {
+    if glyphs.iter().all(|glyph| glyph.stroke.is_some()) {
+        return true;
+    }
+    if glyphs.len() > 256 {
+        return false;
+    }
+    let fills: Vec<_> = glyphs.iter().filter(|g| g.stroke.is_none()).map(|g| (g.text.operator, g.ink().bounds())).collect();
+    glyphs.iter().filter(|g| g.stroke.is_some()).all(|g| {
+        let ink = g.ink().bounds();
+        fills.iter().all(|&(operator, fill)| operator <= g.text.operator || !fill.overlaps(ink))
+    })
 }
 
 /// Those of `glyphs` whose indices are in `at`, which is sorted.

@@ -2041,6 +2041,19 @@ fn opaque_strokes_on_slanted_type_keep_the_file_pen() {
 }
 
 #[test]
+fn a_shifted_glyph_keeps_the_same_round_stroke_on_slanted_type() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let content = "0 0 1 RG 1 0 0 rg 3 w BT /F1 28 Tf 2 Tr 1 0 0.6 1 10 25 Tm [(A) -250] TJ 4 Ts (A) Tj ET";
+    let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 1", content);
+    let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+    let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+    let looks = type_looks(&typed);
+    assert_eq!(looks.len(), 1);
+    assert_eq!(looks[0].3, [("stroke", 1.0)]);
+    assert_similar(&render_artboard(&typed), &render_artboard(&outlined), 4.0, 0.005);
+}
+
+#[test]
 fn a_stroke_stays_with_the_fill_of_its_show_over_an_earlier_opaque_word() {
     use vectorcraft_testkit::raster::{assert_similar, render_artboard};
     let content = "1 0 0 rg 0 0 1 RG 4 w BT /F1 40 Tf 0 Tr 1 0 0 1 10 30 Tm (A) Tj /G gs 0 1 0 rg 2 Tr 1 0 0 1 10 30 Tm (A) Tj ET";
