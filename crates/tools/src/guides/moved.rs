@@ -122,6 +122,36 @@ impl MovedArt {
     }
 }
 
+/// Gathers anchors from the first `most` anchors of selected paths and reports whether there are
+/// more. Each anchor carries the id of its path or the compound path that holds it.
+/// As in [`MovedArt::of`], this skips envelope contents and anchors hidden by a clipping mask
+/// inside the selection. When a path is selected on its own inside an unselected clipping group,
+/// its clipped-out anchors are included because the canvas marks all its points.
+pub(crate) fn selected_anchors(cx: &ToolContext, most: usize) -> (Vec<(NodeId, Point)>, bool) {
+    let doc = shown_selection(cx.doc, cx.selection);
+    let selected: HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
+    let view = cx.hit_options();
+    let shown = |n: &Node| n.visible && !n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
+    let mut anchors: Vec<(NodeId, Point)> = Vec::new();
+    let mut left = most;
+    let mut more = false;
+    each_selected(&doc.layers, None, &selected, &shown, &mut |visited| {
+        let NodeKind::Path { path, .. } = &visited.node.kind else { return };
+        let count = path.anchor_count();
+        more |= count > left;
+        if left == 0 {
+            return;
+        }
+        let masks = visited.masks(view);
+        let shows = |p: &Point| p.is_finite() && masks.as_deref().is_none_or(|m| m.contains_inclusive(*p));
+        let id = crate::xform::paint_owner(&doc, visited.node.id);
+        // Anchors that a mask hides count too: each is tested against it.
+        anchors.extend(path.anchors().take(left).map(|(_, _, a)| a.p).filter(shows).map(|p| (id, p)));
+        left = left.saturating_sub(count);
+    });
+    (anchors, more)
+}
+
 /// Pass each node of `nodes`, the children of `holder` (`None` for the layers), that is `selected`, and
 /// everything inside it, to `f` once: only what is `shown`, and not the contents of envelopes. Only the
 /// masks that are selected or inside selected art count for the nodes.
@@ -640,6 +670,46 @@ mod tests {
             let b = art.bounds.unwrap();
             assert!((b.origin() - bounds.origin()).hypot() < 1e-6 && (b.size() - bounds.size()).to_vec2().hypot() < 1e-6, "{name}: {b:?}");
         }
+    }
+
+    /// Group members name their paths, and anchors of a compound path name the compound path.
+    /// A selected group's mask hides its clipped-out anchors. The limit can also leave anchors out.
+    #[test]
+    fn the_selected_anchors_name_their_objects() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::{Appearance, Document, Selection};
+
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let square = |d: &mut Document, r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+        let mask = square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let masked = square(&mut d, Rect::new(20.0, 20.0, 80.0, 80.0));
+        let part = square(&mut d, Rect::new(100.0, 100.0, 110.0, 110.0));
+        let mut hidden = square(&mut d, Rect::new(200.0, 200.0, 210.0, 210.0));
+        hidden.visible = false;
+        let (mask_id, masked_id, compound) = (mask.id, masked.id, d.alloc_id());
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(masked)], clip: true });
+        let whole = Node::new(compound, NodeKind::Compound { children: vec![Arc::new(part)], rule: Default::default() });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(whole), Arc::new(hidden)]);
+        let id = group.id;
+        d.insert(Some(l), 0, group).unwrap();
+        let beside = square(&mut d, Rect::new(300.0, 300.0, 310.0, 310.0));
+        d.insert(Some(l), 1, beside).unwrap();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(id);
+        let group_cx = cx(&d, &s, &p);
+        let (all, more) = selected_anchors(&group_cx, 100);
+        let of = |id: NodeId| all.iter().filter(|(owner, _)| *owner == id).map(|(_, p)| *p).collect::<Vec<_>>();
+        assert_eq!((of(mask_id).len(), of(compound).len(), all.len(), more), (4, 4, 9, false));
+        assert_eq!(of(masked_id), [Point::new(20.0, 20.0)], "the mask hides its other corners");
+        // The three anchors that the mask hides count toward the limit.
+        assert_eq!(selected_anchors(&group_cx, 12), (all.clone(), false), "as many as there are");
+        let (some, more) = selected_anchors(&group_cx, 11);
+        assert_eq!((some.as_slice(), more), (&all[..8], true));
+
+        s.clear();
+        s.add(masked_id);
+        assert!(selected_anchors(&cx(&d, &s, &p), 100).0.contains(&(masked_id, Point::new(80.0, 80.0))));
     }
 
     /// Of a corner near a path and an edge near an anchor, the nearer lands; as near, the corner does.

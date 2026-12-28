@@ -569,7 +569,7 @@ fn quit_unseen(app: &mut VectorcraftApp) {
         background::wait_awaited_within(app, copy_wait());
     }
     app.close_waits.quit_now = true;
-    app.ui.status = "quit".into();
+    app.status("quit");
 }
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
@@ -693,7 +693,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         background::wait_awaited_within(app, copy_wait());
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
-        app.ui.status = "quit".into();
+        app.status("quit");
         return Ok(Value::Null);
     }
     if then == Then::Quit {
@@ -701,7 +701,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
         // The host closes the window.
         app.close_waits.finished = true;
-        app.ui.status = "quit".into();
+        app.status("quit");
         return Ok(Value::Null);
     }
     if app.session.documents().is_empty() {

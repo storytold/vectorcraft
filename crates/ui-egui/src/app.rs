@@ -201,7 +201,9 @@ impl VectorcraftApp {
                 hover_outline: Default::default(),
                 grab: None,
                 kept_copy: false,
+                moves_patterns: false,
                 carry_target: None,
+                drag_out: Default::default(),
                 type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,
@@ -453,6 +455,12 @@ impl VectorcraftApp {
             // A link put in the file's place after its path was checked is checked where it leads.
             let checked = |file: crate::OpenedFile| file_access::check_read_opened(file.real.as_deref()).map(|()| file);
             s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p)).and_then(checked)));
+        }
+        if let Some(open) = s.open_source.take() {
+            s.open_source = Some(Box::new(move |p: &str| {
+                file_access::check_read(p).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                open(p)
+            }));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));

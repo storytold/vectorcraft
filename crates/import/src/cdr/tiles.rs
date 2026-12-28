@@ -26,7 +26,7 @@ pub(super) const MAX_PATTERNS: usize = 4096;
 const MAX_TILES: f64 = 10_000_000.0;
 const TILE_MARGIN: f64 = 8.0;
 /// The shortest tile side, in points.
-const MIN_TILE: f64 = 0.01;
+pub(super) const MIN_TILE: f64 = 0.01;
 /// The most pixels of a two-color picture drawn as paths: 128 × 128.
 const MAX_VECTOR_PIXELS: u64 = 1 << 14;
 /// The most rectangles one two-color picture is drawn with; a busier one becomes an image.
@@ -41,8 +41,7 @@ type InkKey = (u8, [u32; 4], String);
 type TileKey = (usize, [Option<InkKey>; 2], [i32; 2]);
 /// A pattern swatch: its name, its tile's size, and whether paths in the picture's inks draw it.
 type MadeSwatch = (String, [f64; 2], bool);
-/// Pattern swatches already made: the picture kept alive, and the swatch, or `None` when the
-/// picture could not be stored.
+/// Cached pictures and swatches. `None` means the picture could not be stored or the art did not fit.
 pub(super) type Made = HashMap<TileKey, (Arc<Raster>, Option<MadeSwatch>)>;
 
 impl Builder {
@@ -78,7 +77,8 @@ impl Builder {
         let key = (Arc::as_ptr(r) as usize, ink_keys, size_class(size));
         let made = match self.patterns.get(&key) {
             Some((_, made)) => made.clone(),
-            None if self.patterns.len() >= MAX_PATTERNS => None,
+            // The limit holds for the swatches of all fills, and for the pictures tried here.
+            None if self.doc.patterns.len().max(self.patterns.len()) >= MAX_PATTERNS => None,
             None => {
                 // The swatch's tile is as large as the first fill's.
                 let made = self.tile_art(t, inks, size).map(|art| {
@@ -102,12 +102,19 @@ impl Builder {
         Some(Paint::Pattern { pattern, xf: xf * Affine::scale_non_uniform(w / tile_w, h / tile_h) })
     }
 
-    /// The art of a tile `size` big from the origin that shows the picture of `t`: paths in `inks`
-    /// (of its foreground and background pixels) for a small two-color picture, otherwise an image.
+    /// Makes tile art at the origin. Small two-color pictures use paths in `inks` when their
+    /// rectangles fit the anchor budget. Other pictures use an image. Returns `None` if the art
+    /// does not fit or the picture cannot be stored.
     fn tile_art(&mut self, t: &cd::Tiles, inks: Option<[Option<Paint>; 2]>, size: [f64; 2]) -> Option<Vec<Arc<Node>>> {
         let r = &t.raster;
         let to_tile = Affine::scale_non_uniform(size[0] / f64::from(r.width), size[1] / f64::from(r.height));
-        if let Some(parts) = inks.and_then(|inks| two_color(r, inks, MAX_CELLS.min(self.cells_left))) {
+        // Each rectangle has four anchors.
+        let most = MAX_CELLS.min(self.cells_left).min(self.room.anchors / 4);
+        if let Some(parts) = inks.and_then(|inks| two_color(r, inks, most)) {
+            let anchors = parts.iter().map(|(cells, _)| 4 * cells.len()).sum();
+            if !self.take_room(anchors, parts.len()) {
+                return None;
+            }
             return Some(
                 parts
                     .into_iter()
@@ -126,17 +133,25 @@ impl Builder {
                     .collect(),
             );
         }
-        let stored = self.stored_bitmap(r, mono_colors(r, t.mono.as_ref())?)?;
+        let colors = mono_colors(r, t.mono.as_ref())?;
+        let before = self.room;
+        if !self.take_room(0, 1) {
+            return None;
+        }
+        let Some(stored) = self.stored_bitmap(r, colors) else {
+            self.room = before;
+            return None;
+        };
         let is_ink = |c: &cd::Color| !matches!(c, cd::Color::Rgb(_) | cd::Color::Gray(_));
         self.pattern_inks_lost |= t.mono.iter().flat_map(|m| m.foreground.iter().chain(&m.background)).any(is_ink);
         Some(vec![Arc::new(Node::new(self.doc.alloc_id(), image_kind(stored, to_tile)))])
     }
 }
 
-/// Whether tiles of `w` × `h` pixels, the first placed by `xf`, can fill a shape in `area`: that
-/// tile lies in the document's range, its sides are at least [`MIN_TILE`] long and not in one line,
-/// and the fill lays at most [`MAX_TILES`].
-fn lays_tiles(xf: Affine, w: f64, h: f64, area: Rect) -> bool {
+/// Whether tiles of `w` × `h` pixels or points, the first placed by `xf`, can fill a shape in
+/// `area`: that tile lies in the document's range, its sides are at least [`MIN_TILE`] long and not
+/// in one line, and the fill lays at most [`MAX_TILES`].
+pub(super) fn lays_tiles(xf: Affine, w: f64, h: f64, area: Rect) -> bool {
     let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
     if !corners.iter().all(|p| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
         return false;
@@ -154,7 +169,7 @@ fn lays_tiles(xf: Affine, w: f64, h: f64, area: Rect) -> bool {
 /// The proportions of a tile of `w` × `h` points to the nearest power of 2 and its size to the
 /// nearest power of 32. Fills whose tiles agree in both share a swatch: the canvas draws a swatch's
 /// tile at one scale for both axes, so one stretched much further along one axis looks blurred.
-fn size_class([w, h]: [f64; 2]) -> [i32; 2] {
+pub(super) fn size_class([w, h]: [f64; 2]) -> [i32; 2] {
     [(w / h).log2().round() as i32, ((w * h).log2() / 10.0).round() as i32]
 }
 
@@ -269,6 +284,18 @@ mod tests {
     }
 
     const AREA: Rect = Rect::new(0.0, 0.0, 40.0, 40.0);
+
+    #[test]
+    fn a_tile_that_cannot_be_stored_takes_no_room() {
+        let mut t = tiles();
+        t.raster = Arc::new(Raster { width: 2, height: 1, pixels: Pixels::Gray(vec![0]), alpha: None });
+        t.mono = None;
+        let mut b = Builder::new();
+        let room = b.room;
+        assert!(b.tile_fill(&t, Affine::IDENTITY, AREA).is_none());
+        assert_eq!(b.room, room);
+        assert_eq!(b.notes, [Warning::UnsupportedFills]);
+    }
 
     /// A fill is laid only while its tiles are in the document's range, have an area and are not
     /// too many for the shape.
@@ -406,6 +433,67 @@ mod tests {
         assert!(b.tile_fill(&inked(&t, Some(cd::Color::Gray(1.0)), None), Affine::IDENTITY, AREA).is_none());
         assert_eq!(b.notes, [Warning::UnsupportedFills]);
         assert_eq!(b.doc.patterns.len(), 1);
+        let vector = super::super::vector_tiles::tests::tiles();
+        assert!(b.vector_tile_fill(&vector, Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.doc.patterns.len(), 2);
+        // With room for one more picture, the vector swatch does not take it.
+        b.patterns.remove(&(1, [None, None], [0, 0]));
+        assert!(b.tile_fill(&inked(&t, Some(cd::Color::Gray(1.0)), None), Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.doc.patterns.len(), 3);
+    }
+
+    #[test]
+    fn vector_and_picture_swatches_share_the_limit() {
+        let mut vector = super::super::vector_tiles::tests::tiles();
+        let picture = tiles();
+        let mut b = Builder::new();
+        for i in 0..MAX_PATTERNS - 1 {
+            let left = i as f64 / MAX_PATTERNS as f64;
+            vector.part = [left, 0.0, left + 1.0, 1.0];
+            assert!(b.vector_tile_fill(&vector, Affine::IDENTITY, AREA).is_some());
+        }
+        assert!(b.tile_fill(&picture, Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.doc.patterns.len(), MAX_PATTERNS);
+        assert!(b.tile_fill(&picture, Affine::scale(100.0), AREA).is_none());
+        vector.part = [0.0, 0.0, 2.0, 2.0];
+        assert!(b.vector_tile_fill(&vector, Affine::IDENTITY, AREA).is_none());
+        assert!(b.tile_fill(&picture, Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.notes, [Warning::UnsupportedFills]);
+        assert_eq!(b.doc.patterns.len(), MAX_PATTERNS);
+    }
+
+    /// A swatch uses an image when its paths need too many anchors. A swatch that exceeds the
+    /// object limit leaves out the fill and gives both warnings.
+    #[test]
+    fn swatches_past_what_a_saved_document_may_hold_are_left_out() {
+        use super::super::room::Room;
+        let paths = tiles();
+        let image = showing(&paths, 256, 128, vec![0; 256 / 8 * 128]);
+        let anchors_of = |n: &Arc<Node>| if let NodeKind::Path { path, .. } = &n.kind { path.anchor_count() } else { 0 };
+        for (t, objects) in [(paths, 2), (image, 1)] {
+            let mut b = Builder::new();
+            assert!(b.tile_fill(&t, Affine::IDENTITY, AREA).is_some());
+            let [def] = b.doc.patterns.as_slice() else { panic!("{:?}", b.doc.patterns) };
+            let anchors: usize = def.art.iter().map(anchors_of).sum();
+            assert_eq!(def.art.len(), objects);
+            assert_eq!(b.room, Room { anchors: Room::FULL.anchors - anchors, objects: Room::FULL.objects - objects });
+            for room in [Room { anchors, objects: objects - 1 }, Room { anchors: anchors.saturating_sub(1), objects: 0 }] {
+                let mut b = Builder::new();
+                b.room = room;
+                assert!(b.tile_fill(&t, Affine::IDENTITY, AREA).is_none(), "{room:?}");
+                assert_eq!((b.room, b.notes.as_slice()), (room, [Warning::TooDeep, Warning::UnsupportedFills].as_slice()));
+                assert_eq!((b.doc.patterns.len(), b.doc.images.len()), (0, 0));
+            }
+            if let Some(anchors) = anchors.checked_sub(1) {
+                let mut b = Builder::new();
+                b.room = Room { anchors, objects: 1 };
+                assert!(b.tile_fill(&t, Affine::IDENTITY, AREA).is_some());
+                let [def] = b.doc.patterns.as_slice() else { panic!("{:?}", b.doc.patterns) };
+                assert!(matches!(def.art.as_slice(), [n] if matches!(n.kind, NodeKind::Image(_))));
+                assert_eq!(b.room, Room { anchors, objects: 0 });
+                assert!(b.notes.is_empty(), "{:?}", b.notes);
+            }
+        }
     }
 
     /// A picture stored as an image is stored again in other colors only while the pixels for that

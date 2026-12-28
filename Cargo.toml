@@ -21,6 +21,7 @@ craft-font-features = { git = "https://github.com/storytold/craft-libs", rev = "
 craft-font-color = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-font-metrics = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-font-cmap = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
+craft-font-info = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-font-source = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-plist = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-font-cff2 = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }

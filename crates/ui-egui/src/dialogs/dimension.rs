@@ -489,7 +489,7 @@ pub(super) fn printed_picker_color(color: Srgba, ink: Option<DimensionInk>) -> S
 fn update(app: &mut VectorcraftApp, id: u64, o: &DimensionOptions) {
     let ran = read(o).and_then(|()| app.run("dimension.update", json!({"ids":[id],"options":o})).map(drop));
     if let Err(e) = ran {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -760,7 +760,7 @@ pub(crate) fn mode_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(picked) = Segmented::new(tl!("Dimension Type"), Bind::given(mode), &entries).show(ui).events.committed().cloned()
         && let Err(e) = select_mode(app, &picked)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -775,7 +775,7 @@ fn options_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     if Button::new(tl!("Tool Options…")).show(ui).clicked()
         && let Err(e) = open(app)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -881,7 +881,7 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             *slot(&mut style) = value;
             match read(&style) {
                 Ok(()) => live_run(app, "Update Dimensions", "dimension.update", json!({"ids":[id],"options":style}), live),
-                Err(e) => app.ui.status = e,
+                Err(e) => app.status(e),
             }
         });
     }
@@ -902,12 +902,12 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         if Button::new(tl!("Apply to All")).show(ui).clicked()
             && let Err(e) = app.run("dimension.applyToAll", json!({"id":id}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
         if Button::new(tl!("Set as Default")).show(ui).clicked()
             && let Err(e) = app.run("tool.setOption", json!({"tool":"dimension","values":{"style":o}}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
     });
 }
