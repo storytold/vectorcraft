@@ -121,6 +121,7 @@ pub mod setup;
 pub mod shape_data;
 pub mod shaper;
 pub mod slices;
+pub mod source;
 pub mod source_icc;
 mod stored_brush;
 pub use stored_brush::find_stored_brush;

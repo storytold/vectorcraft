@@ -101,7 +101,7 @@ pub(super) mod pictures;
 mod shape_text;
 mod symbols;
 
-/// Word documents as `file.place` reports them (not a format `document.open` reads).
+/// Word documents supported by `file.place` and `document.open`.
 pub const FORMAT: FileFormat = FileFormat {
     id: "docx",
     label: "Word",
@@ -111,6 +111,7 @@ pub const FORMAT: FileFormat = FileFormat {
     write: false,
     raster: false,
     options: &[],
+    reader: (),
 };
 
 /// The most files a Word document's package may hold.

@@ -133,6 +133,7 @@ pub const FORMAT: Format = Format {
     write: false,
     raster: false,
     options: &[],
+    reader: (),
 };
 
 /// The most bytes a stream read from the compound file may hold.

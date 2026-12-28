@@ -548,10 +548,10 @@ impl CanvasTool for SessionTool<'_> {
                     if let Some(index) = shown_stop
                         && let Err(e) = app.run("gradient.selectStop", json!({"index": index}))
                     {
-                        app.ui.status = e.to_string();
+                        app.status(e.to_string());
                     }
                 }
-                Err(e) => app.ui.status = e.to_string(),
+                Err(e) => app.status(e.to_string()),
             }
             app.sync_views();
             // An owned Tabs gesture ignores its late events through its settled record.

@@ -64,6 +64,7 @@ use craft_vectorcraft_format::{Contents, Head, Image, ReadError, Tail};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::{Document, ImageBlob};
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -171,6 +172,9 @@ pub enum FormatError {
     TooBigToCompress(String),
     #[error("can't encode the document: {0}")]
     Encode(String),
+    /// The file can't be read any further, or the read was canceled.
+    #[error(transparent)]
+    Source(#[from] SourceError),
 }
 
 impl From<craft_vectorcraft_format::Error> for FormatError {
@@ -682,6 +686,17 @@ pub fn load_info(bytes: &[u8]) -> Result<(Document, FileInfo), FormatError> {
 /// [`load`], with everything else the file carries.
 pub fn load_file(bytes: &[u8]) -> Result<NativeFile, FormatError> {
     load_file_within(bytes, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::node::MAX_BUFFERED_VALUES)
+}
+
+/// Loads a native file and checks for changes on disk.
+/// With no blob marker, the JSON can span the whole file. If the marker is out of place,
+/// an uncompressed file on disk is buffered whole and a compressed file is unpacked whole.
+pub fn load_file_from(file: Source<'_>) -> Result<NativeFile, FormatError> {
+    let read = unpack::Unpacked::of(file)
+        .and_then(|file| load_unpacked(file, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::node::MAX_BUFFERED_VALUES));
+    // Checked after a failure too: a file that changed can look damaged.
+    file.finish()?;
+    read
 }
 
 /// [`load_file`] with a compressed file refused when its JSON, or the data after it (images,
@@ -2124,6 +2139,88 @@ mod tests {
         assert_eq!(back.node_count(), d.node_count());
         assert_eq!(back.images["k"].bytes.as_slice(), &[1, 2, 3, 250]);
         assert_eq!(back.node(id).unwrap().path_data(), d.node(id).unwrap().path_data());
+    }
+
+    /// A document with one image of `len` bytes that no compression shrinks, saved to a file in a
+    /// folder of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn saved_with_image(len: usize, compress: bool) -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
+        let mut d = Document::new(100.0, 100.0);
+        let l = d.layers[0].id;
+        let mut state = 7u32;
+        let image: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state.to_be_bytes()[0]
+        })
+        .take(len)
+        .collect();
+        d.images.insert("k".into(), ImageBlob::new("image/png", image.clone()));
+        let id = d.alloc_id();
+        let im = ImageObject { key: "k".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("art.vectorcraft");
+        std::fs::write(&path, save_with(&d, &SaveOptions { compress, ..Default::default() }).unwrap()).unwrap();
+        (dir, path, image)
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_file_on_disk_loads_without_being_held_whole() {
+        use vectorcraft_doc::source::OpenFile;
+        for compress in [false, true] {
+            let (_dir, path, image) = saved_with_image(3 << 20, compress);
+            let open = OpenFile::open(&path).unwrap();
+            assert_eq!(is_compressed(open.head()), compress);
+            let read = load_file_from(Source::File(&open)).unwrap();
+            assert!(read.doc.images["k"].bytes.as_slice() == image, "the image, compressed: {compress}");
+            assert!(!open.is_held_whole(), "compressed: {compress}");
+            let whole = load_file(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&whole.doc).unwrap(), "compressed: {compress}");
+        }
+    }
+
+    /// The file is changed at the first report of the progress, once its JSON is read and before its
+    /// image is.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_file_that_changes_while_it_loads_gives_no_document() {
+        use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+        use vectorcraft_doc::source::OpenFile;
+        type Change = fn(&std::path::Path);
+        let changes: [(&str, Change); 2] = [
+            ("cut short", |p| std::fs::File::options().write(true).open(p).unwrap().set_len(1 << 20).unwrap()),
+            ("removed", |p| std::fs::remove_file(p).unwrap()),
+        ];
+        for (what, change) in changes {
+            for compress in [false, true] {
+                let (_dir, path, _) = saved_with_image(3 << 20, compress);
+                let open = OpenFile::open(&path).unwrap();
+                let changed = std::cell::Cell::new(false);
+                let sink: ProgressSink = std::rc::Rc::new(move |_, _, _| {
+                    if !changed.replace(true) {
+                        change(&path);
+                    }
+                });
+                let read = scope(&CancelToken::new(), Some(sink), || load_file_from(Source::File(&open)));
+                assert!(matches!(read, Err(FormatError::Source(SourceError::Changed))), "{what}, compressed: {compress}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_canceled_load_of_a_file_on_disk_says_so() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+        use vectorcraft_doc::source::OpenFile;
+        for compress in [false, true] {
+            let (_dir, path, _) = saved_with_image(1 << 10, compress);
+            let open = OpenFile::open(&path).unwrap();
+            let token = CancelToken::new();
+            token.cancel();
+            let read = scope(&token, None, || load_file_from(Source::File(&open)));
+            assert!(matches!(read, Err(FormatError::Source(SourceError::Cancelled))), "compressed: {compress}");
+        }
     }
 
     /// A capped read refuses a compressed file whose images unpack past the cap, before reading

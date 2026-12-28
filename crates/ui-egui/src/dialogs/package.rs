@@ -143,7 +143,7 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
         return Err("choose a location for the package".into());
     }
     // A refused name leaves the document unsaved and its SVG Source draft unapplied.
-    check_name(&params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
+    check_name(&params).map_err(|e| e.to_string()).inspect_err(|e| app.status(e.clone()))?;
     let job = PackageJob { document, params, label: format!("Packaging {}", text("name")), later: Rc::new(Cell::new(false)) };
     let dirty = app.session.active().is_some_and(|st| st.is_dirty());
     // An open save panel refuses the package before the SVG Source draft is applied. A queued package would start before
@@ -331,8 +331,7 @@ fn package_now(
         require_package_document(app, job.document)?;
         let mut work = task.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(package) = work.package.take() {
-            work.package =
-                Some(package.refresh(&mut app.session, &job.params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?);
+            work.package = Some(package.refresh(&mut app.session, &job.params).map_err(|e| e.to_string()).inspect_err(|e| app.status(e.clone()))?);
         }
         drop(work);
         task
@@ -354,7 +353,7 @@ fn prepare(app: &mut VectorcraftApp, job: &PackageJob) -> Result<Arc<Mutex<Packa
     // A completed background job may have changed the active document or its loaded contents while Package waited.
     require_package_document(app, job.document)?;
     let at = app.session.journal.len();
-    let package = app.session.prepare_package(&job.params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
+    let package = app.session.prepare_package(&job.params).map_err(|e| e.to_string()).inspect_err(|e| app.status(e.clone()))?;
     let step = io::export::take_back_step(app, at, "file.package", None)
         .map(|(id, params, snapshot)| crate::panels::actions::WrittenStep::new(app, &id, params, snapshot))
         .transpose()?;

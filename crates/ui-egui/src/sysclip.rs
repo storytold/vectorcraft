@@ -1668,7 +1668,7 @@ impl VectorcraftApp {
                 .and_then(|(parts, print)| app.write_formats(parts, print, snapshot, &before));
             let warnings = CopyNotes::take(&notes);
             match written {
-                Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
+                Err(e) => app.status(format!("Couldn't copy to the system clipboard: {e}")),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok(Written::Fenced) => {}
                 // The SVG's, PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
@@ -1686,7 +1686,7 @@ impl VectorcraftApp {
         // No label: the status bar doesn't show the job, and only a failure or a warning changes
         // the status.
         if let Err(e) = background::run(self, free, String::new(), None, work, then) {
-            self.ui.status = e;
+            self.status(e);
         }
     }
 
@@ -1787,7 +1787,7 @@ impl VectorcraftApp {
         publishing.unwritten = None;
         if self.clipboard.readable_any_time() {
             if let Err(e) = self.clipboard.write(&[]) {
-                self.ui.status = format!("Couldn't copy to the system clipboard: {e}");
+                self.status(format!("Couldn't copy to the system clipboard: {e}"));
             }
         } else if self.session.prefs.copy_as_svg {
             // As for a Copy of art: there is nothing to tell if this fails.

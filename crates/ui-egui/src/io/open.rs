@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::platform::open::same_file;
-use vectorcraft_engine::cmd::fileio::FileBytes;
+use vectorcraft_doc::source::SourceError;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::cmd::fileio::FileInput;
+use vectorcraft_engine::cmd::fileio::{FileBytes, OpenFile, ReadFrom};
 
 use super::save::{notes_of, show_with_notes, suggested};
 use super::{Value, VectorcraftApp, dialogs, fileio, json};
@@ -217,13 +220,28 @@ pub(crate) fn open_document_then(
     p: &Value,
     then: Option<crate::opening::Then>,
 ) -> Result<Value, String> {
+    open_document_read(app, path, p, then, |from, p, update_links, low_res_proxy_eps| {
+        fileio::read_stamped_for_open(name, file, from, p, update_links, low_res_proxy_eps, true)
+    })
+}
+
+/// [`open_document_then`] of the document that `read` gives, called with where the file was read from
+/// ([`crate::opening::read_from`]), the params `p` completed by the preferences, whether modified links
+/// are read again and whether EPS files show their previews.
+fn open_document_read(
+    app: &mut VectorcraftApp,
+    path: Option<String>,
+    p: &Value,
+    then: Option<crate::opening::Then>,
+    read: impl FnOnce(ReadFrom, &Value, bool, bool) -> vectorcraft_engine::Result<fileio::ReadFile>,
+) -> Result<Value, String> {
     let p = app.session.prefs.with_open_import_choices(p);
     let p = &dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let from = crate::opening::read_from(app, path.clone());
-    let read = fileio::read_stamped_for_open(name, file, from, p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
-    dialogs::profile_mismatch::open_or_ask_then(app, read, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
+    let file = read(from, p, update_links, low_res_proxy_eps).map_err(|e| e.to_string())?;
+    dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
 /// Does a caller of [`open_bytes`] that opens a path named `name` put it on the recent files
@@ -314,18 +332,22 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     }
     check_import_size(path, false)?;
     let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
-    let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
-    if opens_as_content(path, &bytes).is_some() {
-        return Err(NO_DOCUMENT.into());
-    }
+    let input: FileInput = match open_in_parts(app, path, &Value::Null)? {
+        Some(file) => file.into(),
+        None => {
+            let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
+            if opens_as_content(path, &bytes).is_some() {
+                return Err(NO_DOCUMENT.into());
+            }
+            bytes.into()
+        }
+    };
     let p = app.session.prefs.with_open_import_choices(&Value::Null);
     let p = dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
-    let bytes = fileio::share_file(bytes);
-    let from = fileio::ReadFrom { path: Some(path.to_string()), stamp };
-    let file = fileio::read_stamped_for_open(path, (&bytes).into(), from, &p, update_links, low_res_proxy_eps, false).map_err(|e| e.to_string())?;
-    drop(bytes);
+    let from = ReadFrom { path: Some(path.to_string()), stamp };
+    let file = fileio::read_input_for_open(path, input, from, &p, update_links, low_res_proxy_eps, false).map_err(|e| e.to_string())?;
     let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
     follow_opened(app, &r);
     note_recent(app, path);
@@ -1097,6 +1119,19 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
     read(app, path)
 }
 
+/// Probes a document for a reader that takes it in parts. Changes and cancellation stop the open.
+/// Other probe failures fall back to the whole-file read, which reports its own errors.
+fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<OpenFile>, String> {
+    let Some(open) = &app.services.open_source else { return Ok(None) };
+    let file = match open(path) {
+        Ok(file) => file,
+        Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
+        Err(_) => return Ok(None),
+    };
+    let document = opens_as_content(path, file.head()).is_none();
+    Ok((document && fileio::opens_in_parts(path, file.head(), p)).then_some(file))
+}
+
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
 pub fn open_path(app: &mut VectorcraftApp, path: &str) -> Result<Value, String> {
     open_file(app, path, false)
@@ -1187,6 +1222,20 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
     crate::opening::note_read(app, path);
+    // Such a file has no options to ask for first.
+    if let Some(file) = open_in_parts(app, path, p)? {
+        if background {
+            let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
+            return Ok(crate::opening::start_with(app, path, file, params));
+        }
+        let r = open_document_read(app, Some(path.to_string()), p, None, |from, p, update_links, low_res_proxy_eps| {
+            fileio::read_input_for_open(path, file.into(), from, p, update_links, low_res_proxy_eps, true)
+        })?;
+        if caller_notes_recent(path) {
+            note_recent(app, path);
+        }
+        return Ok(r);
+    }
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     // The background read gives back the buffer's spare room on its job.
     let bytes = if background { Arc::new(bytes) } else { fileio::share_file(bytes) };
@@ -1202,7 +1251,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
-        return Ok(crate::opening::start_shared(app, path, bytes, params));
+        return Ok(crate::opening::start_with(app, path, bytes, params));
     }
     let r = open_bytes_with(app, path, (&bytes).into(), Some(path.to_string()), p)?;
     if caller_notes_recent(path) {
@@ -1276,6 +1325,67 @@ fn a_confined_open_checks_the_file_that_was_opened() {
         }
         assert_eq!(read().unwrap(), opens.as_bytes(), "a person's read is not checked");
     }
+}
+
+#[test]
+fn a_changed_open_probe_stops_the_open() {
+    let services = crate::Services {
+        open_source: Some(Box::new(|_| Err(SourceError::Changed))),
+        read: Some(Box::new(|_| panic!("a changed file must not be read whole"))),
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    assert_eq!(open_path(&mut app, "art.vectorcraft").unwrap_err(), SourceError::Changed.to_string());
+    assert!(app.ui.recent_files.is_empty());
+}
+
+/// A native file opens off the UI thread, starts a document and opens for a program without being read
+/// whole. A file that is read whole goes to the host's other reads.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_native_file_is_left_on_disk_for_its_reader() {
+    let folder = vectorcraft_testkit::TempDir::new("open-in-parts");
+    let native = folder.join("art.vectorcraft").to_string_lossy().into_owned();
+    let mut doc = vectorcraft_doc::Document::new(120.0, 80.0);
+    doc.title = "Art".into();
+    std::fs::write(&native, vectorcraft_format::save(&doc, false)).unwrap();
+    let svg = folder.join("art.svg").to_string_lossy().into_owned();
+    std::fs::write(&svg, br#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="70"/>"#).unwrap();
+    let whole = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let reads = std::rc::Rc::clone(&whole);
+    let services = crate::Services {
+        read: Some(Box::new(move |path| {
+            reads.borrow_mut().push(path.to_string());
+            std::fs::read(path).map_err(|e| e.to_string())
+        })),
+        open_source: Some(Box::new(|path| OpenFile::open(Path::new(path)))),
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    crate::opening::tests::with_threads(|| {
+        assert_eq!(new_from_path(&mut app, &native, true).unwrap()["background"], true);
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(app.session.doc().unwrap().path, None);
+        assert_eq!(open_file(&mut app, &native, true).unwrap()["background"], true);
+        crate::opening::tests::open_ready(&mut app);
+    });
+    assert_eq!(app.session.documents().len(), 2);
+    let opened = app.session.doc().unwrap();
+    assert_eq!((opened.path.as_deref(), opened.doc.artboards[0].rect), (Some(native.as_str()), doc.artboards[0].rect));
+    app.run("file.close", json!({})).unwrap();
+    open_unasked(&mut app, &native).unwrap();
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(native.as_str()));
+    app.run("file.close", json!({})).unwrap();
+    // At once, as a command with a path does it.
+    open_path(&mut app, &native).unwrap();
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(native.as_str()));
+    assert_eq!(app.ui.recent_files.first(), Some(&native));
+    new_from_path(&mut app, &native, false).unwrap();
+    assert_eq!(app.session.doc().unwrap().path, None);
+    assert_eq!(*whole.borrow(), [""; 0]);
+
+    open_unasked(&mut app, &svg).unwrap();
+    assert_eq!(*whole.borrow(), [svg]);
 }
 
 #[test]
@@ -1410,6 +1520,16 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`; with `background`, it is decoded off the UI thread.
 fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
+    if let Some(file) = open_in_parts(app, path, &Value::Null)? {
+        if background {
+            return Ok(crate::opening::start_template(app, path, file));
+        }
+        let prefs = fileio::TemplatePrefs::of(&app.session.prefs);
+        let file = fileio::read_input_for_template(path, file.into(), Some(path), &prefs).map_err(|e| e.to_string())?;
+        let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
+        report_opened(app, &r);
+        return Ok(r);
+    }
     let bytes = read_document(app, path, fileio::freehand_input_limit(), None)?;
     if background {
         return Ok(crate::opening::start_template(app, path, bytes));
