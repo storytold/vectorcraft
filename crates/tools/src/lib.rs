@@ -337,8 +337,9 @@ pub trait Tool: Send {
     fn wants_text(&self) -> bool {
         false
     }
-    /// The tool a gradient stop's one-shot pick switches back to after its click (the Eyedropper
-    /// armed by the Gradient panel's eyedropper); None when no such pick is armed.
+    /// The tool a one-shot pick for a gradient stop, a freeform point or the active fill or stroke
+    /// switches back to after its click (the Eyedropper armed by the Gradient panel's or the Fill and
+    /// Stroke popover's eyedropper); None when no such pick is armed.
     fn returns_to(&self) -> Option<&str> {
         None
     }
@@ -486,8 +487,8 @@ pub trait Tool: Send {
     fn nudged_mesh_points(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
-    /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
-    /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
+    /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
+    /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
     /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
     /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,

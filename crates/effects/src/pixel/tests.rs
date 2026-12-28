@@ -1121,7 +1121,7 @@ fn effects_with_narrow_steps_read_a_pixel_for_each() {
         // The nearest pixels, whatever the radius, and the passes of a wide one.
         ("blur.smart", json!({"radius": 0.1, "blurMode": "edgeOnly"}), 1.0),
         ("blur.smart", json!({"radius": 18}), 2.0),
-        // The softened tones, and their slope.
+        // The surroundings of a pixel, and the softened ink made from them.
         ("sketch.stamp", json!({}), 2.0),
         // The samples of a stroke.
         ("artistic.smudgeStick", json!({}), 1.0),

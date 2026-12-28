@@ -2,7 +2,7 @@
 //! headlessly: collecting the selection, the checked assets, desktop folders and web downloads.
 
 use serde_json::{Value, json};
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{Prefs, Session};
 
 use super::export_for_screens;
 use super::tests_export::{cancel, frame, kind, set, try_confirm};
@@ -353,7 +353,7 @@ fn export_selection_per_object_missing_or_malformed_saved_preference() {
         if let Some(value) = saved {
             prefs["exportSelectionPerObject"] = value;
         }
-        app.session.prefs = serde_json::from_value(prefs.clone()).unwrap();
+        app.session.prefs = Prefs::from_saved(prefs.as_object().unwrap()).0;
         assert_eq!(app.run("prefs.get", json!({"key": "keyboardIncrement"})).unwrap().as_f64(), Some(7.0));
         app.run("file.exportSelection", json!({})).unwrap();
         let list = assets(&mut app);
