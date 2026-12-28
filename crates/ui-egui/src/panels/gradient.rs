@@ -920,7 +920,7 @@ where
 
 /// The name of the control captioned `caption`: the caption without its colon, which its [`Field`] draws. The word
 /// alone can have another translation ("Type" is also the word for text).
-fn named(caption: &'static str) -> &'static str {
+pub(crate) fn named(caption: &'static str) -> &'static str {
     caption.trim_end_matches([':', '：', ' ', '\u{a0}', '\u{202f}'])
 }
 

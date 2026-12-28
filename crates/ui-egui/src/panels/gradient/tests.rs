@@ -2747,12 +2747,59 @@ fn the_point_fields_have_captions() {
     }
 }
 
-/// A caption's colon is not part of its control's name, and the type buttons read the caption's translation.
+/// A caption's colon is not part of its control's name.
 #[test]
 fn a_control_is_named_by_its_caption_without_the_colon() {
     for (caption, name) in [("Type:", "Type"), ("Type\u{a0}:", "Type"), ("类型：", "类型"), ("Direction", "Direction")] {
         assert_eq!(named(caption), name);
     }
+}
+
+/// The type buttons have the caption's translation, "Typ" in German, where the word "Type" alone is "Text".
+#[test]
+fn the_type_buttons_have_the_translation_of_their_caption() {
+    use crate::i18n::LangExt as _;
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    let shown = [show as fn(&mut VectorcraftApp, &mut Ui), type_row].map(|draw| {
+        let panel = Panel::new(app(json!({"gradient": {}})), draw);
+        [panel.shows("Typ"), panel.shows("Text")]
+    });
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, [[true, false]; 2]);
+}
+
+/// A contour gradient has Distance in place of Spread, and Corners only while it runs outward.
+#[test]
+fn a_contour_gradient_shows_its_own_settings() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "contour"})).unwrap();
+    app.run("paint.editGradient", json!({"contour": {"direction": "outward"}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Distance") && panel.shows("Round Corners") && !panel.shows("Spread"));
+    panel.type_into("Distance", "20 pt");
+    assert_eq!(fill(&panel.app()).contour().unwrap().distance, 20.0);
+    panel.click("Inward");
+    panel.frame();
+    assert_eq!(fill(&panel.app()).contour().unwrap().direction, ContourDirection::Inward);
+    assert!(panel.shows("Distance") && !panel.shows("Round Corners"));
+}
+
+/// With no point selected, the fields of a point are blank and dimmed, and so is Delete Point.
+#[test]
+fn the_point_fields_are_blank_without_a_point() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+    let rig = Rig::new(app);
+    for name in ["Opacity", "Spread"] {
+        assert!(rig.disabled(name), "{name}");
+        assert_eq!(rig.number(name), None, "{name}");
+    }
+    assert!(rig.disabled("Delete Point"));
 }
 
 /// Method, Midpoints and Spread show no single setting while the selected gradients differ in it, and a pick of the one

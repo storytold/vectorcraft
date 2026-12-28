@@ -1094,6 +1094,39 @@ mod tests {
         assert_eq!(none.params(AssignChoice::Profile, None), None, "no other profile to pick");
     }
 
+    /// Each Ask box sets its own setting, and the first two Assign buttons clear and assign the working space.
+    #[test]
+    fn the_ask_boxes_and_the_assign_buttons_reach_their_settings() {
+        use craft::ui::contract::Role;
+
+        if !crate::testing::in_own_process("panels::separations::tests::the_ask_boxes_and_the_assign_buttons_reach_their_settings") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": null, "cmyk": null})).unwrap();
+        let working = AssignRow::of(&app.session.active().unwrap().doc).working;
+        let mut panel = Panel::new(app, show);
+        let asks = || {
+            let st = cms::working_settings();
+            [st.ask_mismatch_open, st.ask_mismatch_paste, st.ask_missing_open]
+        };
+        let mut want = asks();
+        for (at, name, nth) in [(0, "Ask When Opening", 0), (1, "Ask When Pasting", 0), (2, "Ask When Opening", 1)] {
+            panel.click_role_nth(name, Role::CHECK_BOX, nth);
+            panel.frame();
+            want[at] = !want[at];
+            assert_eq!(asks(), want, "{name} {nth}");
+        }
+        let rgb = |panel: &Panel| vectorcraft_engine::cmd::colormgmt::doc_profiles(&panel.app().session.active().unwrap().doc).0;
+        panel.click_role(&format!("Working RGB: {working}"), Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(rgb(&panel), Some(working));
+        panel.click_role("Don't Color Manage This Document", Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(rgb(&panel), None);
+    }
+
     /// A profile highlighted in the Assign rows' Profile list assigns nothing, Escape leaves the document as it was,
     /// and the profile chosen with Enter is assigned in one undo step.
     #[test]
