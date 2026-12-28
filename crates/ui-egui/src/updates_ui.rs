@@ -119,17 +119,16 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
         let at_start = app.updates_rt.startup_wait.take().is_some();
         app.updates_rt.startup_done = true;
         if app.updates_rt.allowed && vectorcraft_engine::file_access::process_confined() {
-            // A check at start says nothing; one asked for says why there is no update.
-            if !at_start {
-                dialogs.with(|h| {
-                    if !h.is_open::<HostedAlert>() {
-                        h.open(HostedAlert::new(Alert::new(
-                            tl!("VectorCraft Updates").to_string(),
-                            tl!("This window runs with the folders automation may use set, and an update would start again without them. Update from a window started without them.").to_string(),
-                        )));
-                    }
-                });
-            }
+            // Explicit checks always report why updates are unavailable, even before the
+            // startup delay expires. Automatic startup checks run separately in tick.
+            dialogs.with(|h| {
+                if !h.is_open::<HostedAlert>() {
+                    h.open(HostedAlert::new(Alert::new(
+                        tl!("VectorCraft Updates").to_string(),
+                        tl!("This window runs with the folders automation may use set, and an update would start again without them. Update from a window started without them.").to_string(),
+                    )));
+                }
+            });
             return Ok(Value::Null);
         }
         let Some(updater) = app.updates_rt.updater() else {
