@@ -824,7 +824,12 @@ pub fn has_illustrator_data(bytes: &[u8], password: Option<&str>) -> bool {
 
 /// [`has_illustrator_data`] of a parsed PDF.
 fn has_private_data_keys(pdf: &Pdf) -> bool {
-    pdf.pages().first().is_some_and(|p| piece_info_has(p, &[b"AIPrivateData", b"AIPDFPrivateData"]))
+    pdf.pages().first().is_some_and(has_editing_data)
+}
+
+/// Does `page` carry the editing data of the art in either form ([`has_illustrator_data`])?
+pub(crate) fn has_editing_data(page: &Page<'_>) -> bool {
+    piece_info_has(page, &[b"AIPrivateData", b"AIPDFPrivateData"])
 }
 
 /// `stream` decoded, up to `most` bytes: the decoder is run here rather than by the PDF reader's

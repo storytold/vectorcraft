@@ -106,7 +106,10 @@ struct Type {
     reshaped: Option<NodeId>,
     /// It has shape effects or is on a perspective plane, which its region in a clipping path holds.
     shaped: bool,
-    /// It would draw another way as outlines, wherever it stands.
+    /// Its character strokes, pattern paints or inline graphics would draw another way as outlines.
+    repaints: bool,
+    /// It would draw another way as outlines, wherever it stands: it [`Self::repaints`], or for another
+    /// reason.
     differs: bool,
     /// It holds the total of a column design.
     total: bool,
@@ -372,8 +375,9 @@ impl TypeOutliner {
                 || match clips {
                     // Type in a clipping path, other than the path itself, becomes the region that it or
                     // the live object there clips to, which paints nothing. What fits the box of the type
-                    // inside that object is in the region.
-                    Clips::Part { .. } => outside(t.fitted),
+                    // inside that object is in the region. Type that paints there also becomes outlines
+                    // beside the region, which draw as those of other type do.
+                    Clips::Part { .. } => outside(t.fitted) || (t.repaints && paints_beside_region(doc, t.id)),
                     _ => t.differs || t.fitted.is_some(),
                 };
             !(differs || t.total || painted.contains(&t.id) || moves_parts || spaces_copies)
@@ -706,6 +710,30 @@ fn holds(doc: &Document, holder: NodeId, id: NodeId) -> bool {
     doc.ancestry(id).is_some_and(|around| around.contains(&holder))
 }
 
+/// Whether type `id` of `doc` is in a clipping path that paints as its type does, and paints there, shown
+/// or hidden. What it paints then becomes outlines of its own beside the region. Type in a clip group or
+/// layer within the clipping path gives only its shape, unless that object has fills or strokes of its
+/// own for which the clipping path paints it whole, with the type in it ([`Node::clip_paint`]).
+fn paints_beside_region(doc: &Document, id: NodeId) -> bool {
+    let Clips::Part { holder, live: None } = clips_by(doc, id) else { return false };
+    if !painted_clipping_piece(doc, id) || !doc.node(id).is_some_and(Node::paints_as_clip) {
+        return false;
+    }
+    let around = doc.ancestry(id).unwrap_or_default();
+    let within = around.iter().skip_while(|a| **a != holder).skip(1).filter(|a| **a != id);
+    let plain = |n: &Node| matches!(n.kind, NodeKind::Group { clip: false, .. });
+    let Some(whole) = within.filter_map(|a| doc.node(*a)).find(|n| !plain(n)) else { return true };
+    if whole.appearance.items.is_empty() {
+        return false;
+    }
+    let Some(paint) = doc.node(holder).and_then(Node::clipping_path).map(|clip| clip.clip_paint()) else { return false };
+    let mut painted = false;
+    for piece in paint.fill.iter().chain(&paint.stroke) {
+        piece.walk(&mut |n| painted |= n.id == id);
+    }
+    painted
+}
+
 /// Add the type of `n` and the objects in it to `out`, opacity masks left out. `around` tells what
 /// `n` is in, and `random` names the symbols with random effects ([`random_symbols`]).
 fn types(n: &Node, around: Around, used: Use, random: &HashSet<String>, out: &mut Vec<Type>) {
@@ -738,6 +766,7 @@ fn types(n: &Node, around: Around, used: Use, random: &HashSet<String>, out: &mu
             fitted: around.fitted,
             reshaped: around.reshaped,
             shaped: on_plane || reshapes,
+            repaints,
             differs: repaints || frame || baked || solid || has_seeded_frame(n) || effects::has_crop_marks(n),
             total: used.totals && holds_total(n),
         });

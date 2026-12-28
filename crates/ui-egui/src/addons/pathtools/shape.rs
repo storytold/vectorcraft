@@ -4,10 +4,12 @@
 //! Tool's next shape (`tool.setOption`). Convert turns selected plain shapes into parametric ones.
 //! Canceling a field edit or a Shape choice restores its opening value: on a selected shape the
 //! edit is one undo step that the cancel takes back, and the tool's next shape keeps its option.
-//! For the tool's next shape, a highlighted Shape entry applies only once it is chosen.
+//! For the tool's next shape, a highlighted Shape entry applies only once it is chosen. Open Slice
+//! draws a slice as an open path, without the straight edges to the shape's center.
 
 use craft::behavior::{EditEvent, EditEvents, GestureId};
 use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing, clicked};
 use craft::ui::display::{Divider, Text};
 use craft::ui::pickers::Select;
@@ -17,7 +19,9 @@ use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_tools::addons::parametric_shape::{self as tool, MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind, apply, read};
+use vectorcraft_tools::addons::parametric_shape::{
+    self as tool, MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind, apply, read, read_drawn,
+};
 
 use super::{row, run};
 use crate::addons::options_focus;
@@ -74,6 +78,24 @@ pub(super) fn target(app: &VectorcraftApp) -> (Option<NodeId>, ParametricShape) 
     }
     let fallback = ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0);
     (None, apply(fallback, &app.session.tool_options_of(tool::ID)).unwrap_or(fallback))
+}
+
+/// Whether the slice of what the panel edits ([`target`]) is drawn open: shape `id`, else the tool's next shape.
+fn slice_open(app: &VectorcraftApp, id: Option<NodeId>) -> bool {
+    match id {
+        Some(id) => app.session.active().and_then(|st| st.doc.node(id)).and_then(read_drawn).is_some_and(|s| s.slice_open),
+        None => app.session.tool_options_of(tool::ID).get("sliceOpen").and_then(Value::as_bool).unwrap_or_default(),
+    }
+}
+
+/// The Open Slice checkbox, showing `open`: a click's edit, as the params it sends.
+fn open_slice_box(ui: &mut Ui, open: bool) -> EditEvents<Option<Value>> {
+    Checkbox::new(Bind::given(open))
+        .label(tl!("Open Slice"))
+        .tooltip(tl!("Draw a slice as an open path, without the straight edges to the center"))
+        .show(ui)
+        .events
+        .map(|on| Some(json!({ "sliceOpen": on })))
 }
 
 /// Whether anchors are direct-selected, so that the selection's box is the box around them.
@@ -190,6 +212,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             };
             edits.extend(row(ui, label, key, angle));
         }
+        edits.push(open_slice_box(ui, slice_open(app, id)));
     }
     // The kind's own values, as percentages of their fraction.
     for ((key, v), (range, label)) in [("a", s.a), ("b", s.b)].into_iter().zip(s.kind.values().into_iter().zip(value_labels(s.kind))) {
