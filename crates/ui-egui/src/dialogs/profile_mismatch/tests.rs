@@ -253,7 +253,7 @@ fn text_options_are_remembered_once_the_question_is_answered() {
     let app = &mut app();
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
     app.services.open_source = Some(Box::new(|p| vectorcraft_doc::source::OpenFile::open(std::path::Path::new(p))));
-    for (name, len) in [("small.txt", 5), ("large.txt", crate::dialogs::dxf_import::MAX_HELD as usize + 1)] {
+    for (name, len) in [("small.txt", 5), ("large.txt", crate::placing::MAX_HELD as usize + 1)] {
         let path = folder.join(name);
         std::fs::write(&path, "words\n".repeat(len / 6 + 1)).unwrap();
         let last = json!({ "removeLineReturns": false });
