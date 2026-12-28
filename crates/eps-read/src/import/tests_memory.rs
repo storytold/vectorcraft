@@ -33,7 +33,7 @@ fn spent(src: &str, failed: bool) -> u64 {
 /// also the pieces of a large one that lie far from the page.
 #[test]
 fn the_circles_of_a_round_gradient_count_whole() {
-    for paint in ["shfill", "<< /PatternType 2 /Shading 3 -1 roll >> matrix makepattern setpattern 0 0 100 100 rectfill"] {
+    for paint in ["shfill", "/sh exch def << /PatternType 2 /Shading sh >> matrix makepattern setpattern 0 0 100 100 rectfill"] {
         let ops = |extend: &str| {
             let function = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
             let circles = "/Coords [-100000000000 50 100000000020 -100000000000 50 100000000050]";
