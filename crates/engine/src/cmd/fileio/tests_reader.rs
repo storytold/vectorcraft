@@ -82,12 +82,58 @@ fn a_file_with_options_or_the_name_of_a_text_file_is_read_whole() {
     assert!(opens_in_parts("renamed.svg", &head, &Value::Null), "the content tells the format");
     assert!(!opens_in_parts("art.txt", &head, &Value::Null));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"importer": "plugin.any"})));
-    assert!(!opens_in_parts("art.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", &Value::Null));
+    assert!(opens_in_parts("art.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", &Value::Null));
+    assert!(opens_in_parts("art.svgz", &vectorcraft_svg::compress("<svg/>"), &Value::Null));
+    assert!(!opens_in_parts("art.svg", b"no markup", &Value::Null), "the name alone does not tell the format");
 }
 
-/// A file whose reader takes all of it opens from disk as it does from memory.
+/// An SVG and an SVGZ on disk give the document, warnings and links that their bytes give, both for art
+/// and for a native document that the file carries, and aren't held whole.
 #[test]
-fn a_format_that_is_read_whole_opens_from_disk_as_from_memory() {
+fn an_svg_opens_from_disk_as_from_memory_without_being_held_whole() {
+    let dir = TempDir::new("reader-svg");
+    let art = r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="70"><title>Poster</title><path d="M0 0H9V9Z"/><image href="gone.png" width="9" height="9"/></svg>"#;
+    let doc = vectorcraft_doc::Document::new(216.0, 144.0);
+    let options = vectorcraft_svg::ExportOptions { preserve_editing: true, units: Some(vectorcraft_svg::SizeUnit::Pt), ..Default::default() };
+    let carrying = vectorcraft_svg::export_full(&doc, &options, Some(&vectorcraft_format::save(&doc, false))).svg;
+    for (text, restored) in [(art, false), (carrying.as_str(), true)] {
+        for (format, bytes) in [("svg", text.as_bytes().to_vec()), ("svgz", vectorcraft_svg::compress(text))] {
+            let path = dir.join(format!("art.{format}"));
+            std::fs::write(&path, &bytes).unwrap();
+            let name = path.to_string_lossy();
+            let file = OpenFile::open(&path).unwrap();
+            let read = load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()).unwrap();
+            assert!(!file.is_held_whole(), "{format}");
+            let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
+            assert_eq!((read.format.id, read.restored), (format, restored));
+            assert_eq!((read.restored, read.svg_physical_size), (memory.restored, memory.svg_physical_size), "{format}");
+            assert_eq!((read.svg_placeholders.len(), &read.warnings), (usize::from(!restored), &memory.warnings), "{format}");
+            assert_eq!(read.svg_placeholders, memory.svg_placeholders, "{format}");
+            assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap(), "{format}");
+        }
+    }
+}
+
+/// Open, New from Template and Revert leave an SVG on disk.
+#[test]
+fn an_svg_opens_reverts_and_starts_a_document_without_being_read_whole() {
+    let dir = TempDir::new("reader-svg-open");
+    let path = dir.join("art.svgz").to_string_lossy().into_owned();
+    std::fs::write(&path, vectorcraft_svg::compress(r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="70"><path d="M0 0H9V9Z"/></svg>"#))
+        .unwrap();
+    let mut s = Session::new();
+    assert_eq!(read_whole(&mut s, "file.newFromTemplate", json!({"path": path})), [""; 0]);
+    assert_eq!(read_whole(&mut s, "document.open", json!({"path": path})), [""; 0]);
+    let opened = s.doc().unwrap().doc.node_count();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node_count(), opened + 1);
+    assert_eq!(read_whole(&mut s, "file.revert", json!({})), [""; 0]);
+    assert_eq!(s.doc().unwrap().doc.node_count(), opened);
+}
+
+/// A file whose first bytes don't tell its format is read whole, and opens from disk as it does from memory.
+#[test]
+fn a_file_that_is_read_whole_opens_from_disk_as_from_memory() {
     let dir = TempDir::new("reader-whole");
     let path = dir.join("art.svg");
     // The root element comes after the first bytes that a file on disk gives, so they don't tell its format.

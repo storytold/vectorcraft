@@ -392,7 +392,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: svg::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(svg::read),
     },
     Format {
         id: "svgz",
@@ -403,7 +403,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: svg::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(svg::read),
     },
     Format {
         id: "pdf",

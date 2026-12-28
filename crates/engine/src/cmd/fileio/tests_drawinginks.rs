@@ -188,6 +188,24 @@ fn a_drawing_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
     }
 }
 
+/// An SVG or SVGZ read from disk whose inks became RGB is decoded again for another working CMYK space
+/// from the bytes it had, also when the file is gone by then.
+#[test]
+fn an_svg_read_from_disk_is_decoded_again_without_its_file() {
+    let dir = vectorcraft_testkit::TempDir::new("svg-inks-on-disk");
+    for (name, bytes) in [("picture.svg", svg(true)), ("picture.svgz", vectorcraft_svg::compress_bytes(&svg(true)))] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let open = || read_input_for_open(name, file.into(), ReadFrom::default(), &json!({}), false, false, false);
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!colors(read.document()).contains(&SHOWN), "{name}");
+        cms::with_active(under(cms::DEVICE_CMYK), || read.finish_read()).unwrap();
+        assert_eq!(colors(read.document()), BTreeSet::from([SHOWN]), "{name}");
+    }
+}
+
 /// A drawing whose bitmaps keep their inks is decoded once, whatever the working CMYK space becomes
 /// before it opens.
 #[test]

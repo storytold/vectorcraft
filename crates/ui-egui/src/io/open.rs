@@ -1339,7 +1339,7 @@ fn a_changed_open_probe_stops_the_open() {
 }
 
 /// A native file opens off the UI thread, starts a document and opens for a program without being read
-/// whole. A file that is read whole goes to the host's other reads.
+/// whole, and so does an SVG. A file that is read whole goes to the host's other reads.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_native_file_is_left_on_disk_for_its_reader() {
@@ -1349,7 +1349,11 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
     doc.title = "Art".into();
     std::fs::write(&native, vectorcraft_format::save(&doc, false)).unwrap();
     let svg = folder.join("art.svg").to_string_lossy().into_owned();
-    std::fs::write(&svg, br#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="70"/>"#).unwrap();
+    let art = r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="70"/>"#;
+    std::fs::write(&svg, art).unwrap();
+    // The first bytes don't tell the format of this one.
+    let untold = folder.join("untold.svg").to_string_lossy().into_owned();
+    std::fs::write(&untold, format!("<!--{}-->{art}", "x".repeat(8 << 10))).unwrap();
     let whole = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let reads = std::rc::Rc::clone(&whole);
     let services = crate::Services {
@@ -1381,10 +1385,12 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
     assert_eq!(app.ui.recent_files.first(), Some(&native));
     new_from_path(&mut app, &native, false).unwrap();
     assert_eq!(app.session.doc().unwrap().path, None);
+    open_unasked(&mut app, &svg).unwrap();
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(svg.as_str()));
     assert_eq!(*whole.borrow(), [""; 0]);
 
-    open_unasked(&mut app, &svg).unwrap();
-    assert_eq!(*whole.borrow(), [svg]);
+    open_unasked(&mut app, &untold).unwrap();
+    assert_eq!(*whole.borrow(), [untold]);
 }
 
 #[test]

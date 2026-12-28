@@ -6,6 +6,7 @@ use std::sync::Arc;
 use psdread::{PSD_SPOTS_LEFT_OUT, SpotError};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, LinkInfo, NodeId, NodeKind, TextObject, TextRun};
@@ -30,7 +31,7 @@ use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note};
 use super::losses::{LossySource, document_losses};
 use super::pdfimport::LoadOptions;
 use super::reader::{self, FileInput, Reader, Reading, Source as FileSource};
-use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, source_stamp};
+use super::{Format, ImagePolicies, SAVE_FORMATS, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::dimension;
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
@@ -246,7 +247,7 @@ const VARIABLE_DATA_UNREAD: &str = "the file's variable data wasn't read";
 /// file around it is unchanged (`editing`: whether it is, and how to get the document's bytes) and
 /// it reads, else `import()`'s document with a first warning saying why the editing data wasn't
 /// used → (document, warnings, restored).
-fn restore_or_import(
+pub(super) fn restore_or_import(
     editing: Option<(bool, impl FnOnce() -> Option<Vec<u8>>)>,
     import: impl FnOnce() -> Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
@@ -1418,7 +1419,7 @@ fn noting_inks<R>(inks: &mut Option<InkSource>, through: &std::sync::Arc<vectorc
 /// Runs `import`, which reads a drawing, as [`noting_inks`] does when the drawing opens as a document
 /// of its own, through the color settings `through`. The inks of one read into another document
 /// (`None`) go through that document's settings, the active ones.
-fn importing_drawing<R>(
+pub(super) fn importing_drawing<R>(
     inks: &mut Option<InkSource>,
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
     import: impl FnOnce() -> R,
@@ -1707,13 +1708,17 @@ fn load_through(
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
         _ if let Reader::Source(read) = format.reader => {
-            let result = read(source, &Reading { name, options: opts });
+            let result = read(source, &Reading { name, options: opts, through });
             source.finish()?;
-            let reader::Read { doc, warnings, native } = result?;
+            let reader::Read { doc, warnings, native, restored, inks: noted, svg } = result?;
+            inks = noted;
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
-            (doc, warnings, false)
+            if let Some(svg) = svg {
+                (svg_physical_size, svg_placeholders) = (svg.physical_size, svg.placeholders);
+            }
+            (doc, warnings, restored)
         }
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -1730,31 +1735,6 @@ fn load_through(
                 eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
-        }
-        "svg" | "svgz" => {
-            let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
-            let editing = vectorcraft_svg::editing(&text);
-            let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
-            let editing = editing.map(|e| {
-                svg_physical_size = e.physical_size;
-                (e.intact, move || vectorcraft_format::base64_decode(&e.data))
-            });
-            // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
-            let file = opts.path.as_deref().map(absolute_path);
-            let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
-                .parent()
-                .map(|f| f.to_string_lossy())
-                .filter(|f| !f.is_empty())
-                .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || {
-                let read = importing_drawing(&mut inks, through, || open_svg(&text, folder.as_deref(), file.as_deref(), opts.svg_sizing))?;
-                svg_placeholders = read.placeholders;
-                Ok((read.document, read.warnings))
-            })?;
-            // A point-sized root also establishes provenance for older embedded documents.
-            // Responsive roots have no size, so retain the provenance the document carries.
-            doc.svg_size_in_points |= size_in_points;
-            (doc, warnings, restored)
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
@@ -2152,7 +2132,12 @@ pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, 
 /// [`import_svg`] for a document opened from an SVG, at `file` when it has a path: with the variable data
 /// the file carries (SVG Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`]
 /// says. Variable data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>, file: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
+pub(super) fn open_svg(
+    text: &str,
+    folder: Option<&str>,
+    file: Option<&str>,
+    sizing: vectorcraft_svg::ImportSizing,
+) -> Result<vectorcraft_svg::Imported> {
     let library = crate::cmd::variablecmds::svg_library(text);
     let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
     let mut read = import_svg_finding(text, folder, file, &ids, sizing)?;
@@ -2431,7 +2416,12 @@ impl InkFile {
     /// The file `name` (`file`) that `loaded` was decoded from. `None` when no inks became RGB.
     fn of(name: &str, file: FileSource<'_>, loaded: &Loaded, rest: Rest) -> Result<Option<Self>> {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
-        Ok(Some(Self { name: name.to_owned(), bytes: FileBytes::whole(file)?.kept(), rest, inks }))
+        let bytes = match file.whole() {
+            Ok(file) => FileBytes::at_hand(file).kept(),
+            Err(SourceError::Memory) => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Some(Self { name: name.to_owned(), bytes, rest, inks }))
     }
 }
 
