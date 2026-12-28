@@ -1113,7 +1113,7 @@ impl Interp<'_> {
     /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
     /// font kept from the file for their family and style, when that family isn't installed and
     /// the type shows: `Some(true)` gathered, `Some(false)` a character's glyph differs from the
-    /// one that font has for it, has no room there or has an outline that can't be written
+    /// one that font has for it, has no room there or can't be written there
     /// ([`super::file_fonts::FileFontGlyphs::fits`]), `None` not kept (the family is available, the type draws nothing
     /// or is drawn apart, or a glyph for a visible character has unsupported outlines or can't be read).
     fn keep_file_glyphs(&mut self, data: &Embedded, glyphs: &[Plain]) -> Res<Option<bool>> {
@@ -1435,8 +1435,9 @@ impl Interp<'_> {
         Ok(self.user_point()? - pen)
     }
 
-    /// `s` in a Type 42 font, some of whose glyphs stand for no character, drawn from the font's
-    /// outlines at the current point (one group), spaced as `spacing` says.
+    /// `s` in a font the file carries, drawn from the font's outlines at the current point (one
+    /// group), spaced as `spacing` says: some of its glyphs stand for no character, or can't go into
+    /// the font kept from the file ([`Self::keep_file_glyphs`]).
     fn show_type42_outlines(&mut self, data: &Embedded, glyphs: &[Plain], s: &[u8], spacing: &Spacing, at: Point, f1: Affine) -> Res {
         // The moves, checked before anything is painted: moves that overflow (two `1e308`
         // numbers in `xshow`) are an error, as in `show_plain`, not glyphs at infinity.

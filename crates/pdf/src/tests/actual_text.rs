@@ -1300,7 +1300,9 @@ fn visible_glyphs_past_the_glyph_limit_leave_the_replacement_in_invisible_type()
 
     let most = TEST_MAX_GLYPHS.get();
     // The text drawn before the span, the replacement, the most glyphs, and whether the visible glyphs take it.
-    for (before, replacement, max, taken) in [("", "AB", 1, false), ("", "ABA", 2, true), ("C", "AB", 2, false), ("C", "AB", 3, true)] {
+    for (before, replacement, max, taken) in
+        [("", "AB", 1, false), ("", "ABA", 2, true), ("C", "AB", 2, false), ("C", "AB", 3, true), ("AB", "AB", 2, true)]
+    {
         let content = format!(
             "({before}) Tj /Span << /ActualText ({replacement}) >> BDC 3 Tr 1 0 0 1 20 600 Tm ({replacement}) Tj 0 Tr 1 0 0 1 20 500 Tm ({replacement}) Tj EMC"
         );

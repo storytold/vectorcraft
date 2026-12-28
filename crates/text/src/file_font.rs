@@ -387,6 +387,21 @@ pub fn can_write_file_glyph(outline: &BezPath) -> bool {
     glyph(outline).is_some()
 }
 
+/// Whether `advance` (thousandths of an em) can be written into a font built from file glyphs. The
+/// font stores the nearest width it can hold for one that can't.
+pub fn can_write_file_advance(advance: f64) -> bool {
+    (0.0..=f64::from(u16::MAX)).contains(&(advance * SCALE).round())
+}
+
+/// Whether the steps between consecutive points of `glyph` fit the 16 bits its table has for each.
+fn steps_fit(glyph: &SimpleGlyph) -> bool {
+    let mut last = (0i16, 0i16);
+    glyph.contours.iter().flat_map(|c| c.iter()).all(|p| {
+        let (x, y) = std::mem::replace(&mut last, (p.x, p.y));
+        p.x.checked_sub(x).is_some() && p.y.checked_sub(y).is_some()
+    })
+}
+
 /// `outline` (thousandths of an em, y up) as a TrueType glyph in font units: its cubic curves as
 /// quadratic ones, its contours that draw nothing (a lone point) left out. `Glyph::Empty` for a
 /// glyph without ink (a space); `None` when it can't be written (points that aren't numbers or lie
@@ -451,11 +466,12 @@ fn glyph(outline: &BezPath) -> Option<Glyph> {
     if out.elements().is_empty() {
         return Some(Glyph::Empty);
     }
-    let b = out.bounding_box();
+    // The control points are stored too, and can lie outside the curve.
+    let b = out.control_box();
     if !(b.is_finite() && b.x0 > -MAX_COORD && b.y0 > -MAX_COORD && b.x1 < MAX_COORD && b.y1 < MAX_COORD) {
         return None;
     }
-    SimpleGlyph::from_bezpath(&out).ok().map(Glyph::Simple)
+    SimpleGlyph::from_bezpath(&out).ok().filter(steps_fit).map(Glyph::Simple)
 }
 
 /// The most characters of a PostScript name.
@@ -678,6 +694,34 @@ mod tests {
         let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
         assert_ne!(face.glyph_for('a'), 0);
         assert_eq!(face.glyph_for('w'), 0);
+    }
+
+    /// Every stored point, also a control point outside the curve, and every step from the point
+    /// before it fits 16 bits.
+    #[test]
+    fn an_outline_with_a_point_or_step_past_16_bits_cannot_be_written() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0, y0, x1, y1).to_path(0.1);
+        assert!(can_write_file_glyph(&rect(-7000.0, 0.0, 7000.0, 500.0)));
+        assert!(!can_write_file_glyph(&rect(-14000.0, 0.0, 14000.0, 500.0)));
+        assert!(!can_write_file_glyph(&rect(0.0, -14000.0, 500.0, 14000.0)));
+        // The step from one contour to the next.
+        let mut apart = rect(-14000.0, 0.0, -13000.0, 500.0);
+        apart.extend(rect(13000.0, 0.0, 14000.0, 500.0));
+        assert!(!can_write_file_glyph(&apart));
+        for (control, fits) in [(14000.0, true), (20000.0, false)] {
+            let mut curve = BezPath::new();
+            curve.move_to((0.0, 0.0));
+            curve.quad_to((0.0, control), (500.0, 0.0));
+            curve.close_path();
+            assert_eq!(can_write_file_glyph(&curve), fits, "{control}");
+        }
+    }
+
+    #[test]
+    fn a_width_the_font_cannot_hold_cannot_be_written() {
+        for (advance, fits) in [(0.0, true), (32_767.0, true), (32_768.0, false), (-1.0, false), (f64::NAN, false)] {
+            assert_eq!(can_write_file_advance(advance), fits, "{advance}");
+        }
     }
 
     #[test]

@@ -15,7 +15,8 @@ use std::sync::Arc;
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
 use vectorcraft_text::embed::stricter_fs_type;
 use vectorcraft_text::{
-    FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, can_write_file_glyph, cased_chars, shaped_texts,
+    FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, can_write_file_advance, can_write_file_glyph, cased_chars,
+    shaped_texts,
 };
 
 /// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
@@ -79,8 +80,8 @@ impl FileFontGlyphs {
     /// Can `glyphs` all be drawn in font `font`: no character among them has a glyph there, or
     /// earlier in `glyphs`, that differs in outline or advance (a font keeps one glyph per
     /// character), and the font has room for the characters it doesn't have yet and can be written
-    /// with their outlines ([`can_write_file_glyph`])? Each glyph is compared with the one its
-    /// character has, once, as PDF import does.
+    /// with their outlines and advances ([`can_write_file_glyph`], [`can_write_file_advance`])? Each
+    /// glyph is compared with the one its character has, once, as PDF import does.
     pub fn fits(&self, font: usize, glyphs: &[FileGlyph]) -> bool {
         let Some(f) = self.fonts.get(font) else { return false };
         let mut new: HashMap<char, &FileGlyph> = HashMap::new();
@@ -93,7 +94,7 @@ impl FileFontGlyphs {
             match kept {
                 Some(k) if k.outline != g.outline || k.advance != g.advance => return false,
                 Some(_) => {}
-                None if !can_write_file_glyph(&g.outline) => return false,
+                None if !can_write_file_glyph(&g.outline) || !can_write_file_advance(g.advance) => return false,
                 None => {
                     new.insert(g.ch, g);
                 }
@@ -637,6 +638,17 @@ mod tests {
         }
         assert!(g.fits(f, &[glyph(chars[0]), glyph(chars[1])]));
         assert!(!g.fits(f, &[glyph(chars[0]), glyph('A')]));
+    }
+
+    /// A glyph whose advance the kept font would store as another width doesn't fit: the type is
+    /// spaced by the file's advances.
+    #[test]
+    fn a_glyph_with_an_advance_the_font_cannot_hold_does_not_fit() {
+        let mut g = FileFontGlyphs::default();
+        let f = g.font("F", "Regular", FileFontInfo::default);
+        for (advance, fits) in [(30_000.0, true), (40_000.0, false), (-100.0, false)] {
+            assert_eq!(g.fits(f, &[FileGlyph { advance, ..glyph('A') }]), fits, "{advance}");
+        }
     }
 
     /// A long string of one character compares each glyph with that character's once, not with

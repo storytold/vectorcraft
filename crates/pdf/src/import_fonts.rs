@@ -180,8 +180,8 @@ impl FileFontGlyphs {
     }
 
     /// Can the kept font of `family` and `style` draw `glyph` once it also has the glyphs in `new`?
-    /// `font` is the index of that font, or `None` when it isn't made yet. The glyph goes into `new`
-    /// when the font has none for its character. It must be the same glyph as the one the font or
+    /// `font` is the index of that font, or `None` when it isn't made yet. A glyph that fits goes into
+    /// `new` when the font has none for its character. It must be the same glyph as the one the font or
     /// `new` has for its character. A new glyph needs an outline that can be written, and room beside
     /// all of `new`.
     pub fn fits_with<'a>(&self, font: Option<usize>, (family, style): (&'a str, &'a str), glyph: FileGlyph, new: &mut NewGlyphs<'a>) -> bool {
@@ -197,13 +197,16 @@ impl FileFontGlyphs {
         if !vectorcraft_text::can_write_file_glyph(&outline) {
             return false;
         }
-        first.insert((outline, advance));
         // A character of a ligature has its room already.
         let needed = usize::from(!gathered.is_some_and(|f| f.reserved.contains(&ch)));
         let in_font = new.fonts.entry((family, style)).or_default();
-        *in_font += needed;
-        new.all += needed;
-        self.count + new.all <= max_glyphs() && gathered.map_or(*in_font <= MAX_FILE_GLYPHS, |f| f.room(*in_font))
+        let (in_new, all) = (*in_font + needed, new.all + needed);
+        let fits = self.count + all <= max_glyphs() && gathered.map_or(in_new <= MAX_FILE_GLYPHS, |f| f.room(in_new));
+        if fits {
+            first.insert((outline, advance));
+            (*in_font, new.all) = (in_new, all);
+        }
+        fits
     }
 
     /// Does font `font` still want a ligature for `text` (several characters, at most
@@ -507,8 +510,8 @@ mod tests {
                 .map(|&(family, ch)| g.fits_with(g.font_index(family, "Regular"), (family, "Regular"), glyph(ch), &mut new))
                 .collect::<Vec<_>>()
         };
-        // The font has room for one more glyph.
-        assert_eq!(fits(&g, &[("F", 'f'), ("F", 'a'), ("F", 'a'), ("F", 'b')]), [true, true, true, false]);
+        // The font has room for one more glyph. One that didn't fit doesn't fit when checked again.
+        assert_eq!(fits(&g, &[("F", 'f'), ("F", 'a'), ("F", 'a'), ("F", 'b'), ("F", 'b')]), [true, true, true, false, false]);
         // Another font has room of its own, up to the limit of the file.
         assert_eq!(fits(&g, &[("F", 'a'), ("Other", 'a'), ("Other", 'b')]), [true; 3]);
         TEST_MAX_GLYPHS.set(g.count + 2);
