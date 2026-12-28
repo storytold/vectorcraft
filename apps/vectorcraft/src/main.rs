@@ -952,7 +952,7 @@ fn main() -> std::process::ExitCode {
     };
     let (settings, settings_report) = open_store();
     if settings_report.has_problems() {
-        log::warn!("the preferences were not read as saved: {settings_report:?}");
+        log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
     }
     let unsaved = prefs::Unsaved::new(&settings_report);
     // An engine preference the window's start reads before the app exists.
@@ -1416,6 +1416,8 @@ fn main() -> std::process::ExitCode {
                     let _ = in_window_menus;
                     single_instance::set_ui(&cc.egui_ctx);
                 }
+                // After the notices about an earlier session, which show only in an empty status bar.
+                prefs::tell_reset(&mut app, &settings_report);
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 tell_lost_files(&mut app, handoff_error.as_deref());
                 // The files and the scripts below write their own messages: the notices so far stay

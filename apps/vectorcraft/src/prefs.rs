@@ -1,13 +1,14 @@
 //! The preferences file: opened before the window, sampled while the app runs and saved on exit.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use craft::settings::{
-    LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsStore, SharedSettings,
+    LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsStore, SharedSettings, Source,
 };
 use craft::window::restore::{FILE_NAME as PLACEMENT_FILE, Store};
-use vectorcraft_ui_egui::{AppSettings, from_app, parse_legacy};
+use vectorcraft_ui_egui::{AppSettings, from_app, opening, parse_legacy, start_notices};
 
 use super::{VectorcraftApp, prefs_dir};
 
@@ -102,13 +103,122 @@ pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSet
     vectorcraft_ui_egui::workspaces::sync_units(app);
 }
 
+/// The status message when none of the saved preferences could be read.
+const NONE_READ: &str = "The saved preferences could not be read, so the defaults are used";
+
+/// What to tell the user about saved settings the start replaced by their defaults. A store that does not write the
+/// file resets nothing in it, and [`Unsaved`] tells why.
+fn reset_notice(report: &LoadReport) -> Option<String> {
+    if report.read_only.is_some() {
+        return None;
+    }
+    if let Some(kept) = &report.broken_moved_to {
+        return Some(format!("{NONE_READ}. The damaged file is kept as {}", file_name(kept)));
+    }
+    let (files, _) = unread(report);
+    (!report.section_errors.is_empty()).then(|| {
+        match report.source {
+            Source::Defaults => NONE_READ,
+            Source::Legacy(_) if !files.is_empty() => "The saved preferences could not be read, so older ones are used",
+            Source::File | Source::Legacy(_) => "Some saved preferences could not be read, so their defaults are used",
+        }
+        .to_string()
+    })
+}
+
+/// The errors of `report` about an old [`LEGACY_FILE`] that could not be imported at all, and the ones about single
+/// settings.
+fn unread(report: &LoadReport) -> (Vec<&SectionError>, Vec<&SectionError>) {
+    let import = report.source != Source::File;
+    report.section_errors.iter().partition(|e| import && Path::new(&e.section).ends_with(LEGACY_FILE))
+}
+
+/// Shows what the start reset ([`reset_notice`]) before the notices the status bar shows now.
+pub(crate) fn tell_reset(app: &mut VectorcraftApp, report: &LoadReport) {
+    if let Some(notice) = reset_notice(report) {
+        app.status_first(notice);
+    }
+}
+
+/// The log's account of a load that went wrong. It has no folders, saved values or keys the user made up, such as the
+/// paths of recent files.
+pub(crate) fn load_problems(report: &LoadReport) -> String {
+    let mut problems = Vec::new();
+    if let Some(kept) = &report.broken_moved_to {
+        problems.push(format!("the damaged file is kept as {}", file_name(kept)));
+    }
+    let (files, settings) = unread(report);
+    if !files.is_empty() {
+        problems.push(format!("an old {LEGACY_FILE} could not be read"));
+    }
+    if !settings.is_empty() {
+        problems.push(format!("reset to their defaults: {}", setting_names(settings)));
+    }
+    if let Some(why) = &report.read_only {
+        let why = match why {
+            ReadOnlyReason::DirUnavailable(e) => format!("the settings folder cannot be created ({})", e.kind()),
+            ReadOnlyReason::DirNotWritable(e) => format!("the settings folder is not writable ({})", e.kind()),
+            ReadOnlyReason::Unreadable(e) => format!("the file cannot be read ({})", e.kind()),
+            ReadOnlyReason::CannotMoveAside(e) => format!("the damaged file cannot be moved aside ({})", e.kind()),
+            why @ (ReadOnlyReason::NewerSchema { .. } | ReadOnlyReason::Migration(_)) => why.to_string(),
+        };
+        problems.push(format!("changes are not saved: {why}"));
+    }
+    problems.join("; ")
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// The settings `errors` are about, each once, without their messages: those quote the saved value.
+fn setting_names<'a>(errors: impl IntoIterator<Item = &'a SectionError>) -> String {
+    let defaults = serde_json::to_value(AppSettings::default().ui).unwrap_or_default();
+    let names: BTreeSet<String> = errors.into_iter().map(|e| setting_name(&defaults, &e.section)).collect();
+    names.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+/// The part of the key path `section` that VectorCraft named: the field of the UI state, then the keys `defaults` (the
+/// default UI state) has below it. A path in `config.toml` starts with `ui`; one of an imported [`LEGACY_FILE`] starts
+/// with the field.
+fn setting_name(defaults: &serde_json::Value, section: &str) -> String {
+    let keys: Vec<&str> = section.split('.').collect();
+    let field = usize::from(keys[0] == "ui");
+    let mut end = keys.len().min(field + 1);
+    let mut value = keys.get(field).and_then(|key| defaults.get(key));
+    while let Some(below) = value.and_then(|value| value.get(keys.get(end)?)) {
+        value = Some(below);
+        end += 1;
+    }
+    keys[..end].join(".")
+}
+
+/// Logs that a save found the file damaged by another program and kept it under another name, and returns the message
+/// that says so.
+fn moved_aside(store: &mut SettingsStore<AppSettings>) -> Option<String> {
+    let notice = format!("The preferences file was damaged, so it is kept as {}", file_name(store.take_moved_aside().last()?));
+    log::warn!("{notice}");
+    Some(notice)
+}
+
+/// Shows the message of [`moved_aside`] before the one in the status bar. Says whether it did. It waits while work may
+/// still replace its own line there, and File › Exit's "quit" stays, as in [`Unsaved::show`].
+fn tell_moved_aside(app: &mut VectorcraftApp, store: &mut SettingsStore<AppSettings>) -> bool {
+    if app.ui.status == "quit" || start_notices::at_work(app) || opening::long_operation_busy(app) {
+        return false;
+    }
+    let Some(notice) = moved_aside(store) else { return false };
+    app.status_first(notice);
+    true
+}
+
 /// Tells the user in the status bar that the preferences file does not take their changes.
 #[derive(Default)]
 pub(crate) struct Unsaved {
     /// The message, while changes are not being saved.
     message: Option<String>,
-    /// The message has been shown.
-    shown: bool,
+    /// The status write count when the failure was shown or a notice was added before it.
+    shown: Option<u64>,
     /// When [`save_tick`] last sampled the settings.
     sampled: Option<Instant>,
     /// The last accepted local snapshot, kept separate from values merged from other windows.
@@ -153,14 +263,18 @@ impl Unsaved {
         true
     }
 
-    /// The failure no longer applies: clear its message if it is still in the status bar.
+    /// Clear the displayed failure and keep any notice before it.
     fn saved(&mut self, app: &mut VectorcraftApp) -> bool {
-        self.shown = false;
-        let was_up = self.message.take().is_some_and(|message| message == app.ui.status);
-        if was_up {
-            app.status("");
-        }
-        was_up
+        let shown = self.shown.take();
+        let Some(message) = self.message.take().filter(|_| shown == Some(app.ui.status_sets)) else { return false };
+        let remaining = if app.ui.status == message {
+            ""
+        } else {
+            let Some(prefix) = app.ui.status.strip_suffix(&message).and_then(|prefix| prefix.strip_suffix("; ")) else { return false };
+            prefix
+        };
+        app.status(remaining.to_owned());
+        true
     }
 
     /// Whether, while changes are not being saved, `sample` holds a setting the user changed since `last`.
@@ -172,10 +286,10 @@ impl Unsaved {
     /// bar is free. Says whether it did. File › Exit's "quit" stays: the status carries it to the
     /// window.
     fn show(&mut self, app: &mut VectorcraftApp, now: bool) -> bool {
-        let wanted = app.ui.status != "quit" && (now || (!self.shown && app.ui.status.is_empty()));
+        let wanted = app.ui.status != "quit" && (now || (self.shown.is_none() && app.ui.status.is_empty()));
         let Some(message) = self.message.as_ref().filter(|_| wanted) else { return false };
         app.status(message.clone());
-        self.shown = true;
+        self.shown = Some(app.ui.status_sets);
         true
     }
 }
@@ -261,6 +375,13 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
         SaveStatus::Idle | SaveStatus::Pending => {}
     }
     redraw |= unsaved.show(app, changed);
+    let status_sets = app.ui.status_sets;
+    if tell_moved_aside(app, &mut store) {
+        if unsaved.shown == Some(status_sets) {
+            unsaved.shown = Some(app.ui.status_sets);
+        }
+        redraw = true;
+    }
     let sample_due = unsaved.sampled.unwrap_or(now) + SAVE_EVERY;
     if redraw { Some(now) } else { Some(tick.next_deadline.map_or(sample_due, |due| due.min(sample_due))) }
 }
@@ -290,7 +411,7 @@ fn submit(store: &mut SettingsStore<AppSettings>, local: &mut Option<AppSettings
         merge_changes::<AppSettings>(&document(last)?, &sample_document, &mut merged);
         let (next, errors) = deserialize_sections::<AppSettings>(&merged);
         if !errors.is_empty() {
-            return Err(SettingsError::Serialize(format!("{errors:?}")));
+            return Err(SettingsError::Serialize(format!("these settings cannot be read back: {}", setting_names(&errors))));
         }
         next
     } else {
@@ -329,6 +450,7 @@ fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mu
     if let Err(e) = store.flush() {
         log::warn!("the preferences were not saved: {e}");
     }
+    moved_aside(&mut store);
 }
 
 #[cfg(test)]
@@ -392,6 +514,151 @@ mod tests {
 
     fn set_names(settings: &AppSettings) -> Vec<String> {
         settings.ui.actions.sets().into_iter().map(str::to_string).collect()
+    }
+
+    /// Opens the store on `config` in a new folder and returns the start's report with the status bar after
+    /// [`tell_reset`], which shows `shown` before it.
+    fn start_with(config: &str, shown: &str) -> (tempfile::TempDir, LoadReport, String) {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let (_, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status = shown.into();
+        tell_reset(&mut app, &report);
+        (dir, report, app.ui.status)
+    }
+
+    /// A saved value the start cannot read is told in the status bar, before the notices already there. The log names
+    /// the setting, without a key the user's files gave it and without the saved value.
+    #[test]
+    fn a_reset_setting_is_told_and_logged_without_file_names() {
+        let config = "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n[ui.recent_keys]\n\"/Users/jane/Secret.ai\" = 7\n";
+        let (_dir, report, status) = start_with(config, "Safe Mode");
+        assert!(status.starts_with("Some saved preferences could not be read"), "{status}");
+        assert!(status.ends_with("Safe Mode"), "{status}");
+        assert_eq!(load_problems(&report), "reset to their defaults: ui.help_bar, ui.recent_keys");
+        let (_dir, report, status) = start_with("schema_version = 1\n[ui]\nhelp_bar = true\n", "Safe Mode");
+        assert!(!report.has_problems(), "{report:?}");
+        assert_eq!(status, "Safe Mode", "a readable file has nothing to tell");
+    }
+
+    /// A damaged file is told with the name it is kept under, and the log leaves out its folder.
+    #[test]
+    fn a_damaged_file_is_told_with_the_name_it_is_kept_under() {
+        let (dir, report, status) = start_with("[ui\n", "");
+        let kept = file_name(report.broken_moved_to.as_ref().unwrap());
+        assert_eq!(std::fs::read_to_string(dir.path().join(&kept)).unwrap(), "[ui\n");
+        assert_eq!(status, format!("{NONE_READ}. The damaged file is kept as {kept}"));
+        assert_eq!(load_problems(&report), format!("the damaged file is kept as {kept}"));
+    }
+
+    /// A file of a newer version keeps its values, so only the notice that changes are not saved applies.
+    #[test]
+    fn a_file_that_is_not_written_has_no_reset_notice() {
+        let (_dir, report, status) = start_with("schema_version = 999\n[ui]\nhelp_bar = \"new\"\n", "");
+        assert_eq!(report.section_errors.len(), 1);
+        assert_eq!(status, "");
+        let log = load_problems(&report);
+        assert!(log.starts_with("reset to their defaults: ui.help_bar; changes are not saved: "), "{log}");
+    }
+
+    /// An old `ui.json` that cannot be read at all: the notice says whether the defaults or the still older file's
+    /// preferences are used, and the log names the file without its folder.
+    #[test]
+    fn an_unreadable_import_is_told_and_logged_without_its_folder() {
+        for (older, notice) in [(None, NONE_READ), (Some("{}"), "The saved preferences could not be read, so older ones are used")] {
+            // A folder with the start of a key path in its name.
+            let dir = tempfile::Builder::new().prefix("ui.Jane-").tempdir().unwrap();
+            let files = [dir.path().join(LEGACY_FILE), dir.path().join("older").join(LEGACY_FILE)];
+            std::fs::write(&files[0], "{").unwrap();
+            if let Some(text) = older {
+                std::fs::create_dir(files[1].parent().unwrap()).unwrap();
+                std::fs::write(&files[1], text).unwrap();
+            }
+            let legacy = files.map(|path| LegacyFile { paths: vec![path], parse: parse_legacy_slot }).into();
+            let (_, report) = SettingsStore::<AppSettings>::open_with(OpenOptions::new(Location::Dir(dir.path().into())).legacy(legacy));
+            assert_eq!(reset_notice(&report).as_deref(), Some(notice));
+            assert_eq!(load_problems(&report), "an old ui.json could not be read");
+        }
+    }
+
+    /// The log's name of a setting: keys the defaults have are kept, keys the user made up are cut, also when they
+    /// hold dots. A path of the old file's import has no `ui` before it.
+    #[test]
+    fn a_setting_is_named_by_the_keys_the_defaults_have() {
+        let defaults = serde_json::json!({"color_panel": {"options": {}}, "recent_keys": {}});
+        let name = |section| setting_name(&defaults, section);
+        assert_eq!(name("ui.color_panel.options.Jane.ai"), "ui.color_panel.options");
+        assert_eq!(name("ui.recent_keys./Users/jane/ui.json"), "ui.recent_keys");
+        assert_eq!(name("ui.not_in_defaults.Jane"), "ui.not_in_defaults");
+        assert_eq!(name("color_panel.options.Jane"), "color_panel.options");
+        assert_eq!(name("docking"), "docking");
+        assert_eq!(name("ui"), "ui");
+    }
+
+    /// Another program damages the file while the app runs: the save that finds it tells the name it is kept under.
+    /// The message waits for background work, whose line stays, and File › Exit's "quit" stays too.
+    #[test]
+    fn a_file_damaged_while_the_app_runs_is_told_at_the_next_save() {
+        for before in ["Opened", "Saving…", "quit"] {
+            let dir = temp();
+            Window::open(dir.path()).save();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = Window::open(dir.path()).app;
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            std::fs::write(dir.path().join("config.toml"), "[ui\n").unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            app.services.write_shared = Some(std::sync::Arc::new(|_: &str, _: &[u8]| Err("no files are written here".into())));
+            let _held = (before == "Saving…").then(|| vectorcraft_ui_egui::testing::clipboard::hold_worker(&mut app, "Saving"));
+            app.ui.status = before.into();
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            clock.advance(Duration::from_secs(3600));
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+            if before != "Opened" {
+                assert_eq!(app.ui.status, before);
+                assert_eq!(store.lock().take_moved_aside().len(), 1, "the message is still to come");
+            } else {
+                assert!(app.ui.status.starts_with("The preferences file was damaged, so it is kept as config.broken-"), "{}", app.ui.status);
+                assert!(app.ui.status.ends_with(before), "{}", app.ui.status);
+            }
+        }
+    }
+
+    #[test]
+    fn a_moved_aside_file_is_reported_while_a_save_failure_is_pending() {
+        for replace_status in [false, true] {
+            let dir = temp();
+            let mut window = Window::open(dir.path());
+            window.save();
+            std::fs::write(dir.path().join("config.toml"), "[ui\n").unwrap();
+            window.app.ui.help_bar = !window.app.ui.help_bar;
+            window.save();
+
+            // Present the queued rename and a write failure together.
+            let Window { store, mut app } = window;
+            let store = SharedSettings::new(store);
+            let now = SampleClock::new().now();
+            let mut unsaved = Unsaved { sampled: Some(now), ..Unsaved::default() };
+            let failure = Unsaved::because("disk full");
+            unsaved.failed(failure.clone());
+            app.status("");
+            assert_eq!(save_tick(&mut app, &store, &mut unsaved, now), Some(now));
+            let (notice, shown_failure) = app.ui.status.split_once("; ").unwrap();
+            let kept = notice.strip_prefix("The preferences file was damaged, so it is kept as ").unwrap();
+            assert_eq!(std::fs::read_to_string(dir.path().join(kept)).unwrap(), "[ui\n");
+            assert_eq!(shown_failure, failure);
+            let notice = notice.to_owned();
+
+            if replace_status {
+                app.status("Opened");
+            }
+            assert_eq!(unsaved.saved(&mut app), !replace_status);
+            assert_eq!(app.ui.status, if replace_status { "Opened" } else { &notice });
+        }
     }
 
     /// Preferences a newer version saved: the window says changes are not saved, at start and on

@@ -69,8 +69,8 @@ pub(crate) fn error_shown(ui: &mut UiState) {
     ui.start_notices.take_if(|kept| kept.settled.is_some());
 }
 
-/// Whether the start's files, scripts or background work may still set a message.
-fn at_work(app: &mut VectorcraftApp) -> bool {
+/// Whether files being opened, scripts or background work may still set a message.
+pub fn at_work(app: &mut VectorcraftApp) -> bool {
     app.session.script_running()
         || app.clipboard_publishing.is_pending()
         || !app.background.idle()
