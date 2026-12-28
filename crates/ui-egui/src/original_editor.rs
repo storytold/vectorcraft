@@ -340,17 +340,18 @@ mod tests {
         // The chosen application is gone: only absence falls through.
         app.original_editor.choice.path = Some(std::env::temp_dir().join("vectorcraft-no-such-editor").to_string_lossy().into_owned());
         commit(&mut app);
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
+        let open = |app: &mut VectorcraftApp, path: &str| crate::io::open_original(app, "links.editOriginal", path);
+        open(&mut app, "/Art/a b.png").unwrap();
         app.session.prefs.edit_original_system_defaults = false;
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
-        crate::io::open_original(&mut app, "/Art/plan.emf").unwrap();
+        open(&mut app, "/Art/a b.png").unwrap();
+        open(&mut app, "/Art/plan.emf").unwrap();
         app.services.open_in_photocraft = Some(Box::new(|_| Ok(false)));
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
+        open(&mut app, "/Art/a b.png").unwrap();
         assert_eq!(*calls.borrow(), ["system", "photocraft", "system", "system"]);
         // A chosen file that is not an application is an error, not a fall through.
         app.original_editor.choice.path = Some(not_an_application("routing"));
         commit(&mut app);
-        assert!(crate::io::open_original(&mut app, "/Art/a b.png").is_err());
+        assert!(open(&mut app, "/Art/a b.png").is_err());
     }
 
     #[test]

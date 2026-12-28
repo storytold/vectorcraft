@@ -18,8 +18,8 @@ use craft::menu::Node;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Politeness, Props as _, Show as _, ShowContainer as _};
-use craft::ui::form::Field;
+use craft::ui::contract::{Bind, FieldLayout, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
@@ -31,6 +31,7 @@ use vectorcraft_doc::{Unit, finite_in_every_unit};
 use crate::VectorcraftApp;
 use crate::caches::SelectionBoxKey;
 use crate::canvas::rulers::unit_kind;
+use crate::field_grid::{NARROW_PANEL, halves};
 use crate::menus::cp;
 use crate::panels::empty_state;
 use crate::panels::transform;
@@ -210,26 +211,38 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut typed = conv.points;
     let (mut began, mut committed, mut canceled) = (false, false, false);
     let mut copy = None;
-    for unit in Unit::EAST_ASIAN {
-        let lengths = LengthUnits::new(UnitKind::Points, unit_kind(unit), 72.0);
-        Row::new().show(ui, |ui, _| {
-            Field::new(tl!(unit.label())).show(ui, |ui, _| {
-                let out = NumberField::length(tl!(unit.label()), Bind::bound(&mut typed), lengths).show(ui);
-                let events = &out.edit.events;
-                began |= events.began();
-                match events.ended() {
-                    // A field emptied and left blank puts back the length from before the edit, as Escape does.
-                    Some(EditEvent::Cancel { .. } | EditEvent::Commit { after: None, .. } | EditEvent::Set { after: None, .. }) => canceled = true,
-                    Some(_) => committed = true,
-                    None => {}
-                }
+    // The number fields keep their ids in both layouts, so a resize ends no edit.
+    let ids = ui.scope_id().with("unit-converter-field");
+    let mut unit_fields = |ui: &mut Ui, layout: FieldLayout| {
+        for unit in Unit::EAST_ASIAN {
+            let lengths = LengthUnits::new(UnitKind::Points, unit_kind(unit), 72.0);
+            Field::new(tl!(unit.label())).layout(layout).show(ui, |ui, _| {
+                Row::new().fill_width().show(ui, |ui, _| {
+                    let field = NumberField::length(tl!(unit.label()), Bind::bound(&mut typed), lengths).sizing(Sizing::FillWidth);
+                    let out = field.id(ids.with(unit.label())).show(ui);
+                    let events = &out.edit.events;
+                    began |= events.began();
+                    match events.ended() {
+                        // A field emptied and left blank puts back the length from before the edit, as Escape does.
+                        Some(EditEvent::Cancel { .. } | EditEvent::Commit { after: None, .. } | EditEvent::Set { after: None, .. }) => {
+                            canceled = true
+                        }
+                        Some(_) => committed = true,
+                        None => {}
+                    }
+                    // The button's name carries the field's unit ("Copy Millimeters").
+                    let name = format!("{} {}", tl!("Copy"), tl!(unit.label()));
+                    if IconButton::new(IconId::new("copy")).label(name).enabled(conv.points.is_some()).show(ui).clicks > 0 {
+                        copy = conv.copied(unit);
+                    }
+                });
             });
-            // The button's name carries the row's unit ("Copy Millimeters").
-            let name = format!("{} {}", tl!("Copy"), tl!(unit.label()));
-            if IconButton::new(IconId::new("copy")).label(name).enabled(conv.points.is_some()).show(ui).clicks > 0 {
-                copy = conv.copied(unit);
-            }
-        });
+        }
+    };
+    if ui.available_width() < NARROW_PANEL {
+        FieldGroup::new(tl!("Unit Converter")).show(ui, |ui, _| unit_fields(ui, FieldLayout::Beside));
+    } else {
+        halves(ui, "unit-converter", |ui| unit_fields(ui, FieldLayout::Above));
     }
     if began {
         // The commit is of another field, whose edit ended as this one began. An edit that ended while

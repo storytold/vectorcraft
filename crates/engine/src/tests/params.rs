@@ -175,12 +175,15 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("path.outlineStroke", json!({"width": "10 pt"}), "`width` must be a number"),
         ("stylize.scribble", json!({"variation": false}), "`variation` must be a number"),
         ("blur.gaussian", json!({"radius": 2, "linear": 1}), "`linear` must be true or false"),
+        ("stylize.feather", json!({"radius": 2, "wide": "true"}), "`wide` must be true or false"),
         ("cropMarks", json!({"style": "bogus"}), "`style` must be roman or japanese"),
         ("cropMarks", json!({"style": 1}), "`style` must be roman or japanese"),
         ("cropMarks", json!({"style": null}), "`style` must be roman or japanese"),
         ("distort.transform", json!({"moveMap": [1, 0, 0]}), "`moveMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"referenceMap": "x"}), "`referenceMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"scaleSharesSwapped": 1}), "`scaleSharesSwapped` must be true or false"),
+        ("distort.twist", json!({"strokeBounds": 1}), "`strokeBounds` must be true or false"),
+        ("warp.arc", json!({"strokeBounds": "yes"}), "`strokeBounds` must be true or false"),
     ] {
         assert_eq!(refusal("effect.apply", apply(effect, params.clone())), why, "{effect} {params}");
         assert_eq!(refusal("appearance.addEffect", apply(effect, params.clone())), why, "{effect} {params}");
@@ -190,6 +193,7 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("path.outlineStroke", json!({"width": 10})),
         ("stylize.scribble", json!({"variation": 2})),
         ("blur.gaussian", json!({"linear": true})),
+        ("stylize.feather", json!({"wide": true})),
         ("blur.gaussian", json!({})),
         ("cropMarks", json!({"style": "japanese"})),
         ("cropMarks", json!({})),

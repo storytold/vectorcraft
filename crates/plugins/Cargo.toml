@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 craft-geom = { workspace = true }
+# The SVG document of a tool's own icon, and the transforms in it (`tool_icon.rs`).
+craft-xml = { workspace = true }
+svgtypes = "0.16"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 log = { workspace = true }

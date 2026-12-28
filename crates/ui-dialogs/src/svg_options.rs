@@ -88,5 +88,5 @@ pub fn svg_params(mode: Mode, screens: bool, tiny: bool) -> Vec<Param> {
     if !screens {
         rows.push(check("variableData", tl!("Include Variable Data"), false));
     }
-    rows
+    super::form::paired(rows, &[("minify", "responsive"), ("embedFonts", "fewerTspans"), ("metadata", "variableData")])
 }

@@ -208,12 +208,22 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 - `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
+- `build.rs` stores the fonts it compiles into the program deflated: `vectorcraft_text::PACKED_FONTS`
+  has the craft-fonts faces. `craft_fonts::BUNDLED_FONTS` has the `assets/fonts` faces and is private
+  to the crate. Each font's names, metrics, axes and character map stay uncompressed, so listing fonts
+  and finding the one that has a character unpack nothing. The program unpacks a font in memory once
+  and keeps it until it quits: for a document, when something first needs the whole file, such as text
+  drawn in the font, a preview in a font menu or a file that embeds it; for the interface, at the start
+  for the faces that lead a font family and those of the interface language, and otherwise when the
+  interface first needs one of the font's characters. In `CRAFT_FONTS` the `bytes` of these faces are
+  empty; `craft_fonts::with_bytes` unpacks them. The language-name face is stored as it is, and so
+  are the files of the font folder.
 - The tests that CI's groups and shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`) and a few characters of
-  Noto Sans CJK SC for the language names (see Localisation below), to stay well under
+- Web (wasm32) builds embed only BIZ UDPGothic Regular (4.7 MB for the uncompressed file) and a few
+  characters of Noto Sans CJK SC for the language names (see Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),
@@ -757,6 +767,28 @@ The rule does not report a copy of part of the bytes. It does not find a copy na
 
 The rule follows the imports of the file and takes a scope from the closure of `std::thread::scope`, from a parameter or a local of the type `std::thread::Scope`, or from a local that holds one. It does not report the `spawn` of another library, such as a `rayon` scope, or code that only `test` or a feature for tests (`any(test, feature = "test-access")`) turns on. Code under `any(test, windows)` ships, so the rule reads it. The rule reads the code of each system by itself, with each feature on and off, so an import or a local under a `cfg` counts only where it builds. It does not follow a path that starts with `crate::` or a name that another file exports again.
 
+### Files read and written directly
+
+`cargo xtask test-lint` also fails when code that ships in `crates/engine`, `crates/text`, `crates/ui-dialogs` or `crates/ui-egui` asks the file system about a path that nothing checked. It looks for calls of the functions of `std::fs`, for `File::open`, `File::create`, `File::create_new`, `File::options` and `OpenOptions::new`, and for `exists()`, `try_exists()`, `canonicalize()`, `read_dir()`, `read_link()` and `symlink_metadata()` of a path. In a command, read and write with the functions of `crates/engine/src/cmd/fileio/access.rs`, such as `fileio::read_file` and `fileio::write_file`, or call `file_access::check_read` or `file_access::check_write` before the first such call, `metadata` included. Read and write the app's own folders inside `file_access::unconfined`.
+
+`DIRECT` in `xtask/src/test_lint/direct_files.rs` lists the calls that need no check, by function, with their number and the reason. When a call goes, lower its number or take the function off the list; the lint fails until the list matches. `OWN_FILES` lists the files that use only the app's own folders. Unlike the other rules, this one reads the whole of these crates on every run, not only the changed lines.
+
+A call that changes the disk, such as `std::fs::write` or `File::create`, needs a check for writing. Otherwise the rule accepts any check that comes earlier in the same function and in the same builds, so see for yourself that it checks the path that is opened and that a refusal stops the function. The rule does not tell whether `OpenOptions` or `File::options` opens a file for writing, so a write opened that way passes after a check for reading. It does not find `is_file()`, `is_dir()` and `metadata()` of a path, a function imported by name (`use std::fs::read;`), or a call through a library.
+
+### Random values
+
+A key, a salt, a token or an id that no other run may get comes from `getrandom::fill` or `getrandom::u64`. Both give random numbers on each system and in the browser, and an error when there are none. Return the error, or leave out what needs the value.
+To build for `wasm32-unknown-unknown`, a program must select a `getrandom` source, as the web app does with the `wasm_js` feature.
+
+`random-source` reads the code that ships and reports two things:
+
+- A value made from `SystemTime::now()`, `now_unix()` or `std::process::id()`. The value goes into a name with the word `entropy`, `guid`, `id`, `key`, `nonce`, `salt`, `secret`, `seed`, `token` or `uuid`, such as `let salt = …` or `seed_from_u64(…)`, or into a hash, such as `h.write_u32(std::process::id())`. The time and the process id can be the same in two runs, and a hash of them is then the same too.
+- A call of `getrandom` or a `try_fill_bytes` whose error is dropped (`let _ = getrandom::fill(&mut salt);`) or replaced with another value (`getrandom::u64().unwrap_or_default()`).
+
+The rule follows the locals of one function, also into the text of `format!("{now}")`. A parameter of a closure, a loop or a match arm hides a local of its name. A default is allowed for an `Option`, as in `getrandom::u64().map(Some).unwrap_or_default()`, because it gives no other value. The rule does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
+
+`shared-method` below reports `RandomState::new()` and `RandomState::default()`.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:
@@ -764,15 +796,28 @@ The rule follows the imports of the file and takes a scope from the closure of `
 | Direct call | Use instead |
 |---|---|
 | `app.ui.status = …` in the interface | `app.status(…)`, which counts the message and clears the previous message's command warnings, print details, and reveal error |
+| `d.layers = …` in the engine's code for files and the clipboard | `cut_to_layers(doc, layers)`, which copies a document with other layers and leaves out the resources and records that the objects on them do not use. A file of one artboard keeps the resources of the whole document, so `keep_art_on` is in `keeps` |
+| `alone(doc, ids)` and `all_crops(doc, ids)` of `fileio/export.rs`, which make copies for measuring | `cut_out(doc, ids, bounds, name)`, which makes the document of a file with some of the objects |
 | `craft_doc::pcraft_layer_rgba`, `craft_doc::pcraft_layer_rgba_with_cancel` | `craft_doc::PcraftLayers`, which opens the file once for all its layers |
+| `Text::new(caption).show(ui)` right before the control with the same caption | `Field::new(caption)` around the control, in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side |
+| `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
+| The host services `reveal`, `open_file`, `open_file_url`, `open_in_photocraft` and `open_in_application`, the open and reveal functions of `craft::platform::open`, and `std::process::Command::new` in the interface | `io::reveal_path`, `io::open_in_app` or `io::open_original`, which refuse a control request |
+| `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
+| `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
 
-To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, or `a.b =` for an assignment to a field. `.a.b =`, with a dot at the start, leaves out a local named `a`. List each path that a function has, because the rule does not follow a name that another file exports again.
+The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
+
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
 
 The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
 
+`older` of the row lists the places that were there before the row and still have to change, with their number in each function. Do not add to it. When a change removes such a place, lower the number, or remove the entry when no place is left; the rule reports a number that is too high.
+
+A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
+
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
-A method row matches the name on every type. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+A method row matches the name on every type, and so does a field assignment row: `.layers =` reports a field `layers` of another type too. A field row does not find a field whose owner has another name, such as `let host = &mut app.services; host.reveal`, or a field taken out by a pattern, such as `let Services { reveal, .. } = services`. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
 
 ### Clicks that fail without a message
 

@@ -1159,6 +1159,16 @@ impl Shown {
         found
     }
 
+    /// The nodes named by each caption of `captions` (catalog strings asked for, such as `Spread:`), each with its rect:
+    /// a field and its control, whose name is the caption's translation without the colon.
+    pub fn captioned(&self, captions: &[&str]) -> Vec<(String, Rect)> {
+        let of = |caption: &&str| {
+            let name = self.shown(caption).trim_end_matches([':', '：', ' ', '\u{a0}', '\u{202f}']).to_owned();
+            self.rects(&name).into_iter().map(move |r| (name.clone(), r))
+        };
+        captions.iter().flat_map(of).collect()
+    }
+
     /// The nodes of `nodes` that reach past either side of the body or that a full row left less than half a point
     /// wide, each with its rect. A row lays out a control it has no room for at its own right edge, inside the body,
     /// with no width.

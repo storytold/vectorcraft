@@ -4,12 +4,15 @@
 
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use vectorcraft_doc::source::Source;
 
 use super::*;
 
 include!("../../tests/support/cmd/fileio/tests_dxfxref.rs");
+// Only the test of a path that climbs above the root reads the symbols and the warnings here.
+#[cfg(unix)]
+include!("../../tests/support/cmd/fileio/tests_dxfxref_read.rs");
 
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]

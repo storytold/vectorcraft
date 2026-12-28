@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // PLAN: `IconId` / `Revision` / `dialog_id` / `HeldAnswer` paths below are assumed.
-use craft::behavior::IconId;
+use craft::behavior::{ColumnWidth, IconId};
 use craft::pages::range::{format_pages, parse_pages};
 use craft::pages::ui::range::PageRangeField;
 use craft::ui::buttons::IconButton;
@@ -44,7 +44,8 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbSize;
 use craft::ui::patterns::form_dialogs::{FormDialog, PasswordFields, PasswordWords};
 use craft::ui::pickers::Select;
@@ -63,6 +64,9 @@ use crate::io;
 use crate::placing::ReadOrigin;
 
 pub(super) const KIND: &str = "importPdf";
+
+/// The preview with the page navigation, and the choices beside it or, in a narrow window, under it.
+const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// The longest side of the rendered page preview, in points; the picture shows it at its token size.
 const PREVIEW_PX: f64 = 200.0;
@@ -662,11 +666,12 @@ impl StackDialog for ImportPdfDialog {
     }
 }
 
-/// The pages form: the preview and page navigation on the left, the choices on the right.
+/// The pages form: the preview and page navigation, and the choices beside them, or under them where the window is too
+/// narrow for both.
 fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<egui::ColorImage>)>, token: u64, refusal: Option<&Label>) {
     let count = s.page_count;
     let current = s.page();
-    Row::new().show(ui, |ui, _| {
+    Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             if let Some((revision, image)) = preview {
                 let image = || (**image).clone();

@@ -638,8 +638,10 @@ fn a_transform_past_the_canvas_ends_the_gesture() {
     let far = json!({"transform": {"matrix": [4e6, 0, 0, 4e6, 0, 0]}});
     for real_time in [true, false] {
         let mut s = session();
+        // An infinite canvas has no drawing area, and its coordinates end at 1e9: the transform takes the square past 1.2e9.
+        run(&mut s, "document.setup", json!({"canvas": "infinite"}));
         run(&mut s, "prefs.set", json!({"key": "realTimeDrawing", "value": real_time}));
-        square(&mut s);
+        run(&mut s, "shape.rectangle", json!({"x": 300, "y": 100, "width": 50, "height": 50}));
         choose_at(&mut s, TRANSFORM_API, "engine.tool.far", &[("down", &json!({})), ("drag", &far), ("up", &far)]);
         let before = (s.doc().unwrap().doc.layers.clone(), steps(&s));
         for _ in 0..vectorcraft_plugins::tool::MAX_FAILURES {
@@ -651,6 +653,24 @@ fn a_transform_past_the_canvas_ends_the_gesture() {
         let said = send(&mut s, PointerKind::Down, 100.0, 100.0);
         assert!(said.len() == 1 && said[0].contains("stopped"), "{said:?}");
     }
+}
+
+/// A release whose transform takes the art off the drawing area is an error, which the window shows as a message. It
+/// ends the gesture and changes nothing.
+#[test]
+fn a_release_off_the_drawing_area_is_an_error_and_ends_the_gesture() {
+    let off = json!({"transform": {"matrix": [1, 0, 0, 1, 30_000, 0]}});
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key": "realTimeDrawing", "value": false}));
+    square(&mut s);
+    choose_at(&mut s, TRANSFORM_API, "engine.tool.off", &[("down", &json!({})), ("drag", &off), ("up", &off)]);
+    let before = (s.doc().unwrap().doc.layers.clone(), steps(&s));
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
+    works(send(&mut s, PointerKind::Drag, 150.0, 120.0));
+    let e = s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 120.0), ViewInfo::default()).unwrap_err();
+    assert_eq!(e.to_string(), crate::OFF_DRAWING_AREA_ERR);
+    assert!(!s.tool_busy() && !s.in_interaction());
+    assert_eq!((s.doc().unwrap().doc.layers.clone(), steps(&s)), before);
 }
 
 #[test]
@@ -788,6 +808,30 @@ fn a_filter_installed_over_the_active_tool_ends_it() {
     install(&mut s, &module::returning(&module::manifest("engine.tool.filter", "filter", "{}"), "{}"), &[]);
     assert_eq!(s.tool_id(), "selection");
     assert!(vectorcraft_tools::tool_info("plugin.engine.tool.filter").is_none());
+}
+
+/// `plugin.list` tells an icon the plug-in draws from a named one, and `plugin.install` refuses a
+/// drawing the host doesn't draw and names what is wrong with it.
+#[test]
+fn a_tools_own_icon_is_listed_and_a_bad_one_is_not_installed() {
+    let mut s = session();
+    let module = |svg: Option<&str>| {
+        let mut m: Value = serde_json::from_str(&manifest("engine.tool.icon", ALL)).unwrap();
+        m["icon"] = json!("star");
+        if let Some(svg) = svg {
+            m["iconSvg"] = json!(svg);
+        }
+        vectorcraft_format::base64_encode(&wat::parse_str(module::tool(&m.to_string(), &[("down", "{}")])).unwrap())
+    };
+    let named = run(&mut s, "plugin.install", json!({"dataBase64": module(None), "grant": ALL}));
+    assert_eq!((&named["icon"], &named["ownIcon"]), (&json!("star"), &json!(false)));
+    let script = module(Some("<svg viewBox='0 0 24 24'><script>1</script></svg>"));
+    let refused = s.execute("plugin.install", &json!({"dataBase64": script, "grant": ALL, "replace": true})).unwrap_err().to_string();
+    assert!(refused.contains("`iconSvg`: `<script>` is not allowed"), "{refused}");
+    assert_eq!(vectorcraft_tools::tool_info("plugin.engine.tool.icon").unwrap().icon, "star", "the installed one stays");
+    let drawn = module(Some("<svg viewBox='0 0 24 24'><circle cx='12' cy='12' r='9' fill='teal'/></svg>"));
+    let own = run(&mut s, "plugin.install", json!({"dataBase64": drawn, "grant": ALL, "replace": true}));
+    assert_eq!((&own["icon"], &own["ownIcon"]), (&json!("plugin.engine.tool.icon"), &json!(true)));
 }
 
 /// `plugin.install` refuses a tool until its permissions are granted, and `plugin.run` doesn't run it.

@@ -17,7 +17,7 @@ use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::mockup::{MockupSpec, Placement, RELIEF_GRID, Relief, corners_under, parts};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, changed_nodes};
 
-use super::pathops::Beside;
+use super::pathops::{Beside, as_one_key};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_or_selection, checked_ids_param, cmd, finite_numbers, has_doc, number_or,
     object_param, text_param,
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Mockup",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief)} change the surface and the artwork's place on it; values left out stay → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left; null in place of a corner leaves it), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief)} change the surface and the artwork's place on it; values left out stay → {id}",
             has_doc,
             set
         ),
@@ -143,14 +143,19 @@ fn check_editable(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
 
 // ---------- parameters ----------
 
-/// `corners` of `p`, points of the document, as shares of the photo.
-fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Point; 4]>> {
+/// `corners` of `p`, points of the document, as shares of the photo. `None` for a corner given as null.
+fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Option<Point>; 4]>> {
     let Some(v) = p.get("corners") else { return Ok(None) };
-    let list = v.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(finite_numbers::<2>).collect::<Option<Vec<_>>>());
-    let list = list.ok_or_else(|| bad(cmd, "`corners` must be four points, [[x, y], [x, y], [x, y], [x, y]]"))?;
-    let mut out = [Point::ZERO; 4];
-    for (o, [x, y]) in out.iter_mut().zip(list) {
-        *o = vectorcraft_doc::mockup::photo_share(photo, Point::new(x, y)).ok_or_else(|| bad(cmd, "a corner has no place on the photo"))?;
+    let wrong = || bad(cmd, "`corners` must be four points, [[x, y], [x, y], [x, y], [x, y]]");
+    let list = v.as_array().filter(|a| a.len() == 4).ok_or_else(wrong)?;
+    let mut out = [None; 4];
+    for (o, v) in out.iter_mut().zip(list) {
+        if v.is_null() {
+            continue;
+        }
+        let [x, y] = finite_numbers::<2>(v).ok_or_else(wrong)?;
+        let share = vectorcraft_doc::mockup::photo_share(photo, Point::new(x, y));
+        *o = Some(share.ok_or_else(|| bad(cmd, "a corner has no place on the photo"))?);
     }
     Ok(Some(out))
 }
@@ -218,7 +223,11 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let art: Vec<Arc<Node>> = roots.iter().filter(|id| **id != photo).filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
     let art = art_box(&art, C)?;
     let own_box = corners_under(image, art);
-    let given_corners = corners_param(p, image, C)?;
+    let given_corners = match corners_param(p, image, C)? {
+        None => None,
+        Some([Some(a), Some(b), Some(c), Some(d)]) => Some([a, b, c, d]),
+        Some(_) => return Err(bad(C, "a new Mockup needs all four `corners`")),
+    };
     let covers = given_corners.is_none() && own_box.is_some();
     let middle = [Point::new(0.2, 0.2), Point::new(0.8, 0.2), Point::new(0.8, 0.8), Point::new(0.2, 0.8)];
     let mut spec = MockupSpec {
@@ -291,7 +300,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(corners) = corners_param(p, image, C)? {
         // A corner given as `object.mockup.info` reports it, which rounds it, stays as it is.
         for (corner, new) in spec.corners.iter_mut().zip(corners) {
-            if reported(image, new) != reported(image, *corner) {
+            if let Some(new) = new
+                && reported(image, new) != reported(image, *corner)
+            {
                 *corner = new;
             }
         }
@@ -299,13 +310,22 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             spec = spec.measured(image);
         }
     }
-    if let Some(bend) = bend_param(p, C)? {
-        spec.bend = bend;
-    }
+    spec.bend = bend_param(p, C)?.unwrap_or(spec.bend);
     spec.placement = placement_param(p, spec.placement, C)?;
+    // Before the values given as they are reported are put back, so that one just out of range is an error.
+    spec.check().map_err(|e| bad(C, e))?;
+    let ([down, across], to, at) = (spec.bend, spec.placement, now.placement);
+    spec.bend = [unless_reported(now.bend[0], down, PERCENT), unless_reported(now.bend[1], across, PERCENT)];
+    spec.placement = Placement {
+        x: unless_reported(at.x, to.x, PERCENT),
+        y: unless_reported(at.y, to.y, PERCENT),
+        width: unless_reported(at.width, to.width, PERCENT),
+        height: unless_reported(at.height, to.height, PERCENT),
+        rotation: unless_reported(at.rotation, to.rotation, 1.0),
+    };
     if p.get("strength").is_some() {
         let relief = spec.relief.as_mut().ok_or_else(|| bad(C, "the Mockup has no relief; add it with object.mockup.relief first"))?;
-        relief.strength = strength_param(p, relief.strength, C)?;
+        relief.strength = unless_reported(relief.strength, strength_param(p, relief.strength, C)?, 1.0);
     }
     put(s, id, spec, "Edit Mockup", C)
 }
@@ -331,7 +351,8 @@ fn relief(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let (image, _, now) = d.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
     let mut spec = now.clone();
-    let strength = strength_param(p, spec.relief.as_ref().map_or(50.0, |r| r.strength), C)?;
+    let current = spec.relief.as_ref().map_or(50.0, |r| r.strength);
+    let strength = unless_reported(current, strength_param(p, current, C)?, 1.0);
     let source = text_param(p, "source", C)?;
     let depth = object_param(p, "depth", C)?;
     if depth.is_some() && source != Some("depth") {
@@ -353,7 +374,7 @@ fn relief(s: &mut Session, p: &Value) -> Result<Value> {
             let blob = d.images.get(&im.key).ok_or_else(|| bad(C, "the picture has no pixels in the document"))?;
             let own_profile = node.extras().embedded_profile && d.color_mode != ColorMode::Cmyk;
             let offsets = offsets_of(blob, own_profile, source == Some("photo"), C)?;
-            Some(Relief { offsets, strength })
+            Some(Relief { offsets, strength, uncropped: None })
         }
     };
     // Sharp folds need less strength than the default. A strength that was asked for is not changed.
@@ -418,7 +439,9 @@ fn replace_artwork(s: &mut Session, p: &Value) -> Result<Value> {
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mockup.release";
     let id = target(s, p, C)?;
-    check_editable(&s.doc()?.doc, &[id], C)?;
+    let d = &s.doc()?.doc;
+    // Hidden or locked artwork is released hidden or locked.
+    check_editable(d, &[id], C)?;
     let ids = s.edit_keeping_template_sources("Release Mockup", &[id], |d, sel| {
         let group = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
         let mut out = vec![];
@@ -428,17 +451,22 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                     let mut art = super::live::carry_look(d, &member, content.iter().map(|c| (**c).clone()).collect());
                     for node in &mut art {
                         node.visible &= member.visible;
+                        node.locked |= member.locked;
                     }
                     out.extend(art);
                 }
                 _ => out.push(Arc::unwrap_or_clone(member)),
             }
         }
+        // A blend keeps one key in the Mockup's place.
+        let out = as_one_key(d, id, out);
         let ids: Vec<NodeId> = out.iter().map(|n| n.id).collect();
         let mut released = Beside::replacing(d, &[id]);
         released.put(d, id, out)?;
         released.finish(d)?;
-        sel.set(ids.iter().copied());
+        // Artwork that stays hidden or locked is not selected, so the next command leaves it alone.
+        let editable = d.editable();
+        sel.set(ids.iter().copied().filter(|id| editable(*id)));
         Ok(ids)
     })?;
     Ok(json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }))
@@ -447,6 +475,15 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 /// A number for JSON, without the noise of its last bits.
 fn tidy(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
+}
+
+/// Percent of a share.
+const PERCENT: f64 = 100.0;
+
+/// The setting `given`, or `now` when `object.mockup.info` reports the two alike, so that a reported
+/// value given back changes nothing. It reports them times `scale`.
+fn unless_reported(now: f64, given: f64, scale: f64) -> f64 {
+    if tidy(now * scale) == tidy(given * scale) { now } else { given }
 }
 
 /// The place in the document that `object.mockup.info` gives for the point `share` of the photo `image`.
@@ -462,7 +499,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let (image, envelope, spec) = s.doc()?.doc.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
     let corners = spec.corners.map(|c| reported(image, c));
     let q = spec.placement;
-    let percent = |v: f64| tidy(v * 100.0);
+    let percent = |v: f64| tidy(v * PERCENT);
     Ok(json!({
         "id": id.0,
         "photo": image.id.0,
@@ -512,6 +549,22 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
         }
     }
     Ok(changed)
+}
+
+/// After Crop Image cut the photo `before` of a Mockup: keep the surface and its relief where they were
+/// on the page. [`refresh`] would take the cut for a photo that moved. An error, which refuses the
+/// crop, when the surface would lie too far off the photo. Any other image is left alone.
+pub(crate) fn photo_cropped(d: &mut Document, before: &Node) -> Result<()> {
+    let Some(id) = mockup_around(d, before.id) else { return Ok(()) };
+    let Some((cut, _, spec)) = d.node(id).and_then(parts).filter(|(photo, ..)| photo.id == before.id) else { return Ok(()) };
+    let spec = spec.cropped(before, cut).filter(|spec| spec.check().is_ok()).ok_or_else(|| {
+        bad(
+            "object.cropImage",
+            "the Mockup's surface would lie too far from what is left of its photo; keep more of the photo, or release the Mockup first",
+        )
+    })?;
+    d.node_mut(id).ok_or(EngineError::NoNode(id))?.extras_mut().mockup = Some(Box::new(spec));
+    Ok(())
 }
 
 /// Where a photo's pixels lie on the page.

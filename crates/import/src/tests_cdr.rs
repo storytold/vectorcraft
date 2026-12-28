@@ -393,7 +393,7 @@ fn contours_open_as_groups_and_blends_are_named_in_the_warnings() {
     assert_eq!(widths, [20.0, 30.0]);
     let (doc, warnings) = open(synth::linked_group(v, 7, None, None, vec![]));
     assert_eq!(paths(&doc).len(), 1);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{warnings:?}");
 }
 
 /// A container whose clipped group holds only objects the reader leaves out (text here), or
@@ -417,7 +417,7 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
     // The inner container names the group already being read, so it is left out at the limit.
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
@@ -438,7 +438,7 @@ fn a_container_that_keeps_its_contents_is_not_named_empty_for_other_losses() {
     };
     let unread = || synth::object(v, 4, &[(30, v.rect(10.0, 10.0, 0.0))], None);
     let nested = (0..300).fold(rect(5.0, vec![]), |inner, _| list(b"grp ", vec![inner]));
-    let unread_line = "CDR blends, drop shadows";
+    let unread_line = "CDR drop shadows, extrusions";
     let cases = [
         ("unread beside", vec![], vec![unread()], unread_line),
         ("unread inside", vec![unread()], vec![], unread_line),
@@ -923,15 +923,27 @@ fn black_outline(line_type: u16, width: f64) -> synth::Node {
 /// container shows whole, with the warning.
 #[test]
 fn a_graded_container_with_its_outline_behind_the_fill_shows_whole() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::Knockout;
+
     let [white, black] = white_and_black();
     let fills = vec![V(1300).fill(1, &synth::color(5, [0, 0, 255, 0])), fountain(2, white, black)];
     // Line type 0x12 puts the outline behind the fill.
     let tables = vec![synth::clpt(vec![(5, vec![filled_square(1, None, vec![])])]), black_outline(0x12, 4.0)];
-    let extra = vec![synth::container(5), (10, 2u32.to_le_bytes().to_vec()), graded_transparency(2)];
+    let (id, mut mask) = graded_transparency(2);
+    mask[8 + 77] = 9; // Multiply.
+    let extra = vec![synth::container(5), (10, 2u32.to_le_bytes().to_vec()), (id, mask)];
     let (doc, warnings) = super::cdr::import(&tiled_drawing(fills, tables, vec![filled_square(1, None, extra)])).unwrap();
+    let layer = doc.layers.iter().find_map(|l| l.children().filter(|kids| !kids.is_empty())).unwrap();
+    let [pair] = layer.as_slice() else { panic!("{layer:?}") };
+    let [_, group] = pair.children().unwrap().as_slice() else { panic!("{pair:?}") };
+    assert_eq!((pair.knockout, group.knockout), (Knockout::Neutral, Knockout::Neutral));
     let art = paths(&doc);
     let [outline, clip, inside] = art.as_slice() else { panic!("{art:?}") };
     assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{:?}", clip.kind);
+    for node in [outline, clip] {
+        assert_eq!((node.opacity, node.blend), (1.0, BlendMode::Normal));
+    }
     assert_eq!([outline, clip, inside].map(|n| n.extras().mask.is_some()), [false; 3]);
     let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
     assert_eq!(w, super::cdr::LENSES);

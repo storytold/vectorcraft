@@ -28,7 +28,7 @@ use craft::table::ui::{
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _, WrapWidth};
 use craft::ui::dialog::{
     DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
 };
@@ -603,11 +603,39 @@ fn digits(typed: Option<f64>, max: u64) -> Option<u64> {
     typed.filter(|n| n.is_finite()).map(|n| n.round().clamp(0.0, max as f64) as u64)
 }
 
-/// Draws the entry box with the sheet's buttons, Cell Style and the sheet itself.
+/// The Column Width caption and its field, which sets the width of every column.
+fn column_width(ui: &mut egui::Ui, units: &Units, values: &mut Sheet, lines: &mut Lines) {
+    Text::new(tl!("Column Width:")).show(ui);
+    let field = whole(units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
+    let events = &field.edit.events;
+    if events.began() {
+        lines.width_from = Some((values.width, values.widths.clone()));
+    }
+    if let Some(reason) = events.cancel_reason() {
+        // A user rollback restores Cell Style's width and the columns' own widths; other cancels keep the host's values.
+        if let Some((shown, own)) = lines.width_from.take().filter(|_| matches!(reason, CancelReason::Escape | CancelReason::Blur)) {
+            values.width = shown;
+            values.widths = own;
+        }
+    } else {
+        // A value entered with Enter sets every column, also when it is the width shown. Leaving the
+        // field without a new value keeps the columns' own widths.
+        let typed = digits(events.value().copied().flatten(), MAX_WIDTH);
+        if typed.is_some() || field.edit.submitted {
+            set_width(values, typed.unwrap_or_else(|| width(values)));
+        }
+        if events.ended().is_some() {
+            lines.width_from = None;
+        }
+    }
+}
+
+/// Draws the entry box with the sheet's buttons, Cell Style and the sheet itself. The controls above the sheet take more
+/// lines in a window too narrow for them.
 fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
     let Pane { state, entry, lines, actions, scatter, can_import } = pane;
     let units = Env::of(ui).units();
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
         let edit = TextField::new(tl!("Cell Value"), Bind::bound(&mut entry.text)).submits().show(ui);
         if edit.submitted {
             let step = if edit.submit_mods.shift { CellDirection::Up } else { CellDirection::Down };
@@ -634,40 +662,21 @@ fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
         }
     });
     // Cell Style: decimals shown and the columns' width in digits.
-    Row::new().show(ui, |ui, _| {
-        let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
-        if let Some(on) = on {
-            values.decimals = on.then_some(DEFAULT_DECIMALS);
-        }
-        let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
-            .enabled(values.decimals.is_some())
-            .show(ui);
-        if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
-            values.decimals = Some(n);
-        }
-        Text::new(tl!("Column Width:")).show(ui);
-        let field = whole(&units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
-        let events = &field.edit.events;
-        if events.began() {
-            lines.width_from = Some((values.width, values.widths.clone()));
-        }
-        if let Some(reason) = events.cancel_reason() {
-            // A user rollback restores Cell Style's width and the columns' own widths; other cancels keep the host's values.
-            if let Some((shown, own)) = lines.width_from.take().filter(|_| matches!(reason, CancelReason::Escape | CancelReason::Blur)) {
-                values.width = shown;
-                values.widths = own;
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
+        // Each caption and its field go to the next line together.
+        Row::new().show(ui, |ui, _| {
+            let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
+            if let Some(on) = on {
+                values.decimals = on.then_some(DEFAULT_DECIMALS);
             }
-        } else {
-            // A value entered with Enter sets every column, also when it is the width shown. Leaving the
-            // field without a new value keeps the columns' own widths.
-            let typed = digits(events.value().copied().flatten(), MAX_WIDTH);
-            if typed.is_some() || field.edit.submitted {
-                set_width(values, typed.unwrap_or_else(|| width(values)));
+            let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
+                .enabled(values.decimals.is_some())
+                .show(ui);
+            if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
+                values.decimals = Some(n);
             }
-            if events.ended().is_some() {
-                lines.width_from = None;
-            }
-        }
+        });
+        Row::new().show(ui, |ui, _| column_width(ui, &units, values, lines));
     });
     lines.sync(extent(values, active(state)), values);
     let model = SheetModel { sheet: values, rows: &lines.rows, columns: &lines.columns };

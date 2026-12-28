@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use craft::behavior::ColumnWidth;
 use craft::host::{PickKind, PickRequest};
 use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
@@ -22,7 +23,8 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::{Elide, Picture, PictureSize, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbSize;
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::Revision;
@@ -45,6 +47,9 @@ use crate::placing::ReadOrigin;
 use crate::{VectorcraftApp, file_asks, io};
 
 pub const KIND: &str = "dxfImport";
+
+/// The preview, and the choices beside it or, in a narrow window, under it.
+const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// How often the dialog looks for the answer of a Locate… picker.
 const POLL: Duration = Duration::from_millis(100);
@@ -403,7 +408,7 @@ impl StackDialog for DxfImportDialog {
             // OK waits for the drawing a Locate… picker gives.
             .ok_enabled(!waiting && !locating)
             .show(ui, |ui, form, c| {
-                Row::new().show(ui, |ui, _| {
+                Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
                     Stack::new().show(ui, |ui, _| {
                         Picture::new(tl!("Preview"), token, picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
                         Text::new(declared.clone()).show(ui);
@@ -1540,6 +1545,41 @@ pub(super) mod tests {
         let width = shown.size[0];
         assert!(ink.iter().enumerate().any(|(i, on)| *on && i % width < width / 2), "the art shows");
         assert!(!ink.iter().enumerate().any(|(i, on)| *on && i % width >= width / 2), "the artboard shows empty beside it");
+    }
+
+    /// The choices stand beside the preview, and under it in a narrow window. In a short one the dialog scrolls to them.
+    #[test]
+    fn the_choices_go_under_the_preview_in_a_narrow_window() {
+        let last = "Merge Layers";
+        let drawing_in = |size: egui::Vec2| {
+            let mut panel = Panel::new(host::app(), crate::tests::picks::dialogs);
+            panel.exact_window(size);
+            io::open_bytes(&mut panel.app(), "plan.dxf", &drawing(), None).unwrap();
+            for _ in 0..4 {
+                panel.frame();
+            }
+            panel
+        };
+        let is_whole = |panel: &Panel, name: &str, role: Role| {
+            let whole = panel.rect_role(name, role);
+            panel.seen_rect_role(name, role).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+        };
+        for (width, beside) in [(1200.0, true), (420.0, false)] {
+            let panel = drawing_in(egui::vec2(width, 1200.0));
+            let preview = panel.rect_role("Preview", Role::IMAGE);
+            let layout = panel.rect_role("Layout", Role::COMBO_BOX);
+            assert_eq!(layout.left() >= preview.right(), beside, "a window {width} wide: {preview:?} {layout:?}");
+            assert_eq!(layout.top() >= preview.bottom(), !beside, "a window {width} wide: {preview:?} {layout:?}");
+            for (name, role) in [("Layout", Role::COMBO_BOX), ("Scale", Role::SPIN_BUTTON), (last, Role::CHECK_BOX)] {
+                assert!(is_whole(&panel, name, role), "{name} in a window {width} wide");
+            }
+        }
+
+        let mut panel = drawing_in(egui::vec2(420.0, 360.0));
+        assert!(!is_whole(&panel, last, Role::CHECK_BOX), "the check box is below the short window");
+        panel.reveal(last);
+        panel.frame();
+        assert!(is_whole(&panel, last, Role::CHECK_BOX), "the dialog scrolls to the check box");
     }
 
     #[test]

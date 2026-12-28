@@ -228,7 +228,8 @@ fn track(key: &str, x: f32) -> Srgba {
     Srgba::from(c32(&c))
 }
 
-/// The channel rows of the current mode. Their labels share one column, so the sliders start at one x.
+/// The channel rows of the current mode, as wide as the dialog. Their labels share one column, so the sliders start at
+/// one x.
 fn channels(ui: &mut egui::Ui, fields: &mut DialogFields) -> egui::Response {
     super::form::stacked(ui, fields, |ui, fields| {
         FieldGroup::new(tl!("Channels")).show(ui, |ui, _| {
@@ -247,10 +248,13 @@ fn rows(profiles: &OwnerProfiles) -> Vec<Param> {
         Param::new("mode", tl!("Color Mode"), ParamKind::choice(modes, Some("rgb".to_owned()))),
         Param::new("convert", tl!("Convert"), ParamKind::bool(false)).enabled_when_in("mode", with_model),
         Param::read_only_text("note", "", tl!("Shifts the tints of global and spot colors; other colors stay.")).visible_when("mode", GLOBAL),
-        Param::custom("channels", tl!("Channels"), move |ui, fields, _| profiles.scoped(|| channels(ui, fields))).companions(channel_keys()),
+        Param::section(tl!("Channels")),
+        Param::custom("channels", tl!("Channels"), move |ui, fields, _| profiles.scoped(|| channels(ui, fields)))
+            .companions(channel_keys())
+            .full_width(),
         Param::section(tl!("Adjust Options:").trim_end_matches([':', '：', ' ', '\u{a0}'])),
         Param::new("fill", tl!("Fill"), ParamKind::bool(true)),
-        Param::new("stroke", tl!("Stroke"), ParamKind::bool(true)),
+        Param::new("stroke", tl!("Stroke"), ParamKind::bool(true)).beside_previous(),
     ]
 }
 
