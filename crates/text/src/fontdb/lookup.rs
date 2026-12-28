@@ -13,7 +13,7 @@ use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, Vari
 use super::glyph_pen::{FlipPen, svg_drawn};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SYSTEM_FALLBACKS;
-use super::names::{norm, norm_chars, script_families};
+use super::names::{norm, norm_chars, script_families, script_gsub_tags};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::{cataloged_face_names, cataloged_fonts, enumerate_faces, faces_by_file};
 use super::traits::{Alias, FontMatch, FontTraits, regular_rank};
@@ -772,8 +772,8 @@ impl FontDb {
     /// family's face nearest `weight` and `italic`; on native, system fonts are loaded lazily the
     /// first time no loaded face covers a character (#2491).
     pub(crate) fn fallback_for_style(&self, c: char, exclude: u32, weight: f32, italic: bool) -> Option<Arc<FontFace>> {
-        // Thai (Lao, Khmer, Myanmar) takes a font made for it, when one is installed, rather than
-        // whichever face covering it happened to load first (a display face, say).
+        // Complex scripts take a font made for them, when one is installed, rather than whichever
+        // face covering them happened to load first (a display or bitmap face, say).
         let prefer = script_families(c);
         if let Some(f) = self.family_fallback(c, exclude, prefer, weight, italic) {
             return Some(f);
@@ -784,11 +784,23 @@ impl FontDb {
         {
             return Some(f);
         }
+        let tags = script_gsub_tags(c);
         if let Some(f) = self.loaded_fallback(c, exclude, weight, italic) {
+            if tags.is_empty() || f.has_gsub_script(tags) {
+                return Some(f);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.system_fallback_matching(c, &|face| face.id != exclude && face.has_gsub_script(tags)) {
+                return self.loaded_fallback(c, exclude, weight, italic);
+            }
             return Some(f);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.system_fallback(c);
+        if !tags.is_empty() {
+            self.system_fallback_matching(c, &|face| face.id != exclude && face.has_gsub_script(tags));
+        } else {
+            self.system_fallback(c);
+        }
         // Another lookup may have loaded the face while this one searched. Loading no new
         // faces does not mean no face covers the character (as with `face`'s catalog lookup).
         self.loaded_fallback(c, exclude, weight, italic)
@@ -850,23 +862,31 @@ impl FontDb {
         families.iter().any(|fam| !self.is_loaded(fam) && self.load_cataloged(fam) && self.family_fallback(c, 0, &[fam], 400.0, false).is_some())
     }
 
-    /// The first loaded family (the fallback family, then load order) with a face covering `c`,
-    /// and in it the face nearest `weight` and `italic`.
+    /// The first loaded family (the fallback family, then families whose `GSUB` table shapes the
+    /// character's script, then the rest, each in load order) with a face covering `c`, and in it
+    /// the shaping face nearest `weight` and `italic`.
     fn loaded_fallback(&self, c: char, exclude: u32, weight: f32, italic: bool) -> Option<Arc<FontFace>> {
         let faces = self.read_faces();
-        let mut families: Vec<&str> = Vec::new();
+        let tags = script_gsub_tags(c);
+        let mut families: Vec<(&str, bool)> = Vec::new();
         for f in faces.iter().filter(|f| f.id != exclude && f.covers(c)) {
-            if !families.iter().any(|fam| fam.eq_ignore_ascii_case(&f.family)) {
-                families.push(&f.family);
+            let shapes = !tags.is_empty() && f.has_gsub_script(tags);
+            if let Some((_, has)) = families.iter_mut().find(|(fam, _)| fam.eq_ignore_ascii_case(&f.family)) {
+                *has |= shapes;
+            } else {
+                families.push((&f.family, shapes));
             }
         }
-        // Stable: the fallback family first, the others in load order.
-        families.sort_by_key(|fam| !fam.eq_ignore_ascii_case(FALLBACK_FAMILY));
-        let fam = families.first()?;
+        // Stable: the fallback family first, then families that shape the script, then load order.
+        families.sort_by_key(|&(fam, shapes)| (!fam.eq_ignore_ascii_case(FALLBACK_FAMILY), !shapes));
+        let &(fam, has_script) = families.first()?;
         faces
             .iter()
             .filter(|f| f.id != exclude && f.family.eq_ignore_ascii_case(fam) && f.covers(c))
-            .min_by(|a, b| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
+            .min_by(|a, b| {
+                let order = if has_script { (!a.has_gsub_script(tags)).cmp(&(!b.has_gsub_script(tags))) } else { std::cmp::Ordering::Equal };
+                order.then_with(|| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
+            })
             .cloned()
     }
 

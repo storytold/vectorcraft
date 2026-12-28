@@ -639,6 +639,17 @@ impl FontFace {
         font.gsub().ok().and_then(|g| g.feature_list().ok()).is_some_and(|features| has_feature(&features, tag))
     }
 
+    /// Does the face's `GSUB` table list any of `tags` in its script list? At most
+    /// [`MAX_FEATURES`] script records are read; false when the face has no `GSUB` table or it
+    /// cannot be read.
+    pub(super) fn has_gsub_script(&self, tags: &[&[u8; 4]]) -> bool {
+        let Some(font) = self.skrifa() else { return false };
+        font.gsub()
+            .ok()
+            .and_then(|g| g.script_list().ok())
+            .is_some_and(|list| list.script_records().iter().take(MAX_FEATURES).any(|r| tags.contains(&&r.script_tag().to_be_bytes())))
+    }
+
     /// Does the face's `GPOS` table have feature `tag` with at least one lookup? At most
     /// [`MAX_FEATURES`] feature records are read; false when the face has no `GPOS` table or it
     /// cannot be read.

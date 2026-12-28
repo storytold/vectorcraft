@@ -61,6 +61,23 @@ pub(super) fn script_families(c: char) -> &'static [&'static str] {
     }
 }
 
+/// The OpenType `GSUB` script tags for character `c`, in a script whose text needs shaping (so
+/// fallback prefers a face whose `GSUB` table shapes it over one that merely maps it); empty for
+/// other characters.
+pub(super) fn script_gsub_tags(c: char) -> &'static [&'static [u8; 4]] {
+    use unicode_script::{Script, UnicodeScript};
+    match c.script() {
+        Script::Thai => &[b"thai"],
+        Script::Lao => &[b"lao "],
+        Script::Khmer => &[b"khmr"],
+        Script::Myanmar => &[b"mym2", b"mymr"],
+        Script::Devanagari => &[b"dev2", b"deva"],
+        Script::Gujarati => &[b"gjr2", b"gujr"],
+        Script::Tamil => &[b"tml2", b"taml"],
+        _ => &[],
+    }
+}
+
 /// Families tried (when installed) for characters the loaded fonts lack: CJK, symbols, emoji.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const SYSTEM_FALLBACKS: &[&str] = &[
@@ -213,6 +230,8 @@ mod tests {
         assert_eq!(script_families('ह').first(), Some(&"Nirmala UI"));
         assert!(script_families('ह').contains(&"Noto Sans Devanagari"));
         assert!(script_families('a').is_empty());
+        assert_eq!(script_gsub_tags('क'), &[b"dev2", b"deva"]);
+        assert!(script_gsub_tags('a').is_empty());
     }
 
     /// Gujarati takes a font that draws it (macOS Gujarati Sangam MN, Windows Nirmala UI or Shruti).
