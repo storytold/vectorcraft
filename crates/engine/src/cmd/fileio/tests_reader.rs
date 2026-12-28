@@ -85,12 +85,12 @@ fn a_file_with_options_or_the_name_of_a_text_file_is_read_whole() {
     assert!(!opens_in_parts("art.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", &Value::Null));
 }
 
-/// A PDF of two pages, each with an image of its own of more than 1 MB.
-fn pdf_with_images() -> Vec<u8> {
+/// A two-page PDF with a square RGB image on each page.
+fn pdf_with_images(first_side: usize) -> Vec<u8> {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
-    let image = |fill: &str| {
-        let data = fill.repeat(700 * 700 * 3);
-        let size = "/Width 700 /Height 700 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    let image = |fill: &str, side: usize| {
+        let data = fill.repeat(side * side * 3);
+        let size = format!("/Width {side} /Height {side} /ColorSpace /DeviceRGB /BitsPerComponent 8");
         format!("<< /Type /XObject /Subtype /Image {size} /Length {} >>\nstream\n{data}\nendstream", data.len())
     };
     let page = |image: usize| {
@@ -99,14 +99,15 @@ fn pdf_with_images() -> Vec<u8> {
         page
     };
     let first = first_extra(2);
-    pdf_with(&[page(first), page(first + 1)], &[&image("a"), &image("b")], None)
+    pdf_with(&[page(first), page(first + 1)], &[&image("a", first_side), &image("b", 700)], None)
 }
 
 /// The picked page of a PDF, `.ai` or `.ait` opens without the file being read whole, as the same page
 /// of the file in memory does.
 #[test]
 fn a_picked_page_of_a_pdf_opens_without_the_file_being_read_whole() {
-    let bytes = pdf_with_images();
+    // A whole-file read reports an intermediate step at 4 MiB.
+    let bytes = pdf_with_images(1200);
     let options = LoadOptions { pages: Some("2".into()), ..Default::default() };
     for name in ["art.pdf", "art.ai", "art.ait", "art"] {
         let dir = TempDir::new("reader-pdf");
@@ -121,9 +122,20 @@ fn a_picked_page_of_a_pdf_opens_without_the_file_being_read_whole() {
         assert_eq!((part.format.id, part.warnings), (whole.format.id, whole.warnings));
         assert_eq!(serde_json::to_value(&part.doc).unwrap(), serde_json::to_value(&whole.doc).unwrap(), "{name}");
 
-        let mut s = Session::new();
-        assert_eq!(read_whole(&mut s, "document.open", json!({"path": path, "pages": "2"})), [""; 0], "{name}");
-        assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+        for p in [json!({"path": path, "pages": "2"}), json!({"path": path, "page": 2})] {
+            let mut s = Session::new();
+            let read = std::rc::Rc::new(std::cell::Cell::new(0));
+            let reported = read.clone();
+            let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+                if what == READ_STEP && done < total {
+                    reported.set(reported.get().max(done));
+                }
+            });
+            let whole = scope(&CancelToken::new(), Some(sink), || read_whole(&mut s, "document.open", p));
+            assert_eq!(whole, [""; 0], "{name}");
+            assert!((1..bytes.len() as u64 / 2).contains(&read.get()), "{name}: read {} bytes before completion", read.get());
+            assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+        }
     }
 }
 
@@ -133,7 +145,7 @@ fn a_picked_page_of_a_pdf_opens_without_the_file_being_read_whole() {
 fn a_pdf_whose_parts_do_not_do_is_read_whole() {
     let dir = TempDir::new("reader-pdf-whole");
     let path = dir.join("art.pdf");
-    std::fs::write(&path, pdf_with_images()).unwrap();
+    std::fs::write(&path, pdf_with_images(700)).unwrap();
     let head = b"%PDF-1.4\n";
     assert!(opens_in_parts("art.pdf", head, &json!({"page": 1, "cropTo": "media", "linkPages": false})));
     assert!(opens_in_parts("art.pdf", head, &json!({"pages": "1", "params": {}})));
@@ -203,7 +215,7 @@ fn a_file_that_changes_while_it_opens_opens_no_document() {
 fn a_pdf_that_changes_during_a_picked_page_read_opens_no_document() {
     let dir = TempDir::new("reader-pdf-changed");
     let path = dir.join("art.pdf");
-    let bytes = pdf_with_images();
+    let bytes = pdf_with_images(700);
     std::fs::write(&path, &bytes).unwrap();
     let changed = std::cell::Cell::new(false);
     let at = path.clone();
@@ -223,7 +235,7 @@ fn a_pdf_that_changes_during_a_picked_page_read_opens_no_document() {
 fn a_canceled_picked_page_read_opens_no_document() {
     let dir = TempDir::new("reader-pdf-canceled");
     let path = dir.join("art.pdf");
-    std::fs::write(&path, pdf_with_images()).unwrap();
+    std::fs::write(&path, pdf_with_images(700)).unwrap();
     let token = CancelToken::new();
     let cancel = token.clone();
     let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {

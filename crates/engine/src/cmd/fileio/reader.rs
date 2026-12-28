@@ -17,7 +17,7 @@ use super::{LoadOptions, load, trimmed};
 pub type ReadSource = fn(Source<'_>, &Reading<'_>) -> Result<Read>;
 
 /// Takes the parts of a file on disk that a read with these options needs, as a smaller file of the same
-/// format. `None` when the read needs the whole file.
+/// format. `Ok(None)` requests the whole file. `Err` stops the read.
 pub type TakeExcerpt = fn(Source<'_>, &Reading<'_>) -> Result<Option<Vec<u8>>>;
 
 /// How the files of a format are read.

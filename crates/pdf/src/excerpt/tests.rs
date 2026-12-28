@@ -164,6 +164,40 @@ fn the_newest_revision_of_a_page_is_read() {
     assert_eq!(imported(&part, 0), imported(&file, 0));
 }
 
+/// A repeated section offset or a new generation of an existing object requires a whole-file read.
+#[test]
+fn repeated_sections_and_conflicting_generations_have_no_excerpt() {
+    let mut file = two_pages();
+    let older = last_section(Source::Borrowed(&file)).unwrap();
+    let trailer_end = rfind(&file, b">>").unwrap();
+    let newer = file.len() + "/Prev 0000000000 ".len();
+    file.splice(trailer_end..trailer_end, format!("/Prev {newer:010} ").bytes());
+    append_free_section(&mut file, true, &format!("/Prev {older}"));
+    write!(file, "startxref\n{newer}\n%%EOF\n").unwrap();
+    assert_eq!(excerpt_of(&file, &[0]), None);
+
+    let mut file = updated(two_pages(), &[(20, "(older)".into())]);
+    assert!(excerpt_of(&file, &[0]).is_some());
+    let previous = last_section(Source::Borrowed(&file)).unwrap();
+    let offset = file.len();
+    file.extend_from_slice(b"20 1 obj\n(newer)\nendobj\n");
+    let xref = file.len();
+    write!(file, "xref\n20 1\n{offset:010} 00001 n \ntrailer\n<< /Size 21 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n").unwrap();
+    assert_eq!(excerpt_of(&file, &[0]), None);
+}
+
+/// A length reference must name the generation of the number in the table.
+#[test]
+fn a_stream_length_must_reference_the_right_generation() {
+    let first = first_extra(2);
+    let file = |generation| {
+        let length = format!("{} {generation} R", first + 1);
+        pdf_with(&[PdfPage::new(100.0, 100.0, "0 0 9 9 re f"), page(first)], &[&image("b", &length), &DATA.to_string()], None)
+    };
+    assert!(excerpt_of(&file(0), &[0]).is_some());
+    assert_eq!(excerpt_of(&file(1), &[0]), None);
+}
+
 #[test]
 fn a_page_tree_must_have_unique_kids_and_a_bounded_depth() {
     let file = two_pages();
@@ -250,6 +284,20 @@ fn pages_in_an_object_stream_are_read() {
     assert_eq!(imported(&part, 1), imported(&file, 1));
 }
 
+/// An explicit cross-reference index still needs a valid size that covers its rows.
+#[test]
+fn an_explicit_index_needs_a_valid_size() {
+    let file = compressed(&format!("{PNG_XREF} /Index [0 10]"), deflated);
+    assert!(excerpt_of(&file, &[0]).is_some());
+    let size = b"/Size 10";
+    let at = file.windows(size.len()).position(|bytes| bytes == size).unwrap();
+    for value in ["", "/Size -1", "/Size /Ten", "/Size 9"] {
+        let mut file = file.clone();
+        file.splice(at..at + size.len(), value.bytes());
+        assert_eq!(excerpt_of(&file, &[0]), None, "{value:?}");
+    }
+}
+
 #[test]
 fn an_unreadable_structural_stream_has_no_excerpt() {
     let cases = [
@@ -264,6 +312,7 @@ fn an_unreadable_structural_stream_has_no_excerpt() {
             }),
         ),
         ("incomplete predictor row", compressed(PNG_XREF, |rows| deflated(&rows[..rows.len() - 1]))),
+        ("surplus decoded row", compressed(PNG_XREF, |rows| deflated(&[rows, &[0; 7]].concat()))),
     ];
     for (why, file) in cases {
         assert_eq!(excerpt_of(&file, &[0]), None, "{why}");
@@ -333,4 +382,16 @@ fn a_canceled_read_is_an_error() {
     token.cancel();
     let read = on_disk(&two_pages(), |file| scope(&token, None, || excerpt(Source::File(file), |_| Some(vec![0]))));
     assert!(matches!(read, Err(SourceError::Cancelled)));
+}
+
+/// Cancellation stops both reading a pack's index and looking up the wanted objects.
+#[test]
+fn a_canceled_pack_read_is_an_error() {
+    let token = CancelToken::new();
+    token.cancel();
+    let coding = Coding { flate: false, row: None };
+    for (pack, data) in [(Pack { count: 1, first: 4, coding }, b"1 0 2".as_slice()), (Pack { count: 0, first: 0, coding }, b"")] {
+        let result = scope(&token, None, || pack.objects(data, &[(1, 0)]));
+        assert!(matches!(result, Err(Stop::Source(SourceError::Cancelled))), "{result:?}");
+    }
 }

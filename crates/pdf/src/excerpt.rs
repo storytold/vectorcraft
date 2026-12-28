@@ -113,21 +113,23 @@ fn read(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Ste
         bodies.push((body, limit));
     }
     unpack(file, &table, &bodies, &mut objects)?;
-    let mut kept = vec![];
+    let (mut kept, mut size) = (vec![], 0u64);
     let images = images_drawn(&table, &objects, pick)?;
-    for (body, limit) in bodies {
-        let end = body.end(file, limit, &objects)?;
+    for (row, (body, limit)) in bodies.into_iter().enumerate() {
+        check_row(row)?;
+        let end = body.end(file, limit, &table, &objects)?;
         let left_out = match body.stream {
-            Some(stream) if stream.image && !images.contains(&body.number) && stream.length(&objects)? >= MIN_LEFT_OUT => Some(stream),
+            Some(stream) if stream.image && !images.contains(&body.number) && stream.length(&table, &objects)? >= MIN_LEFT_OUT => Some(stream),
             _ => None,
         };
-        kept.push(Kept { number: body.number, start: body.start, end, left_out });
+        let keep = Kept { number: body.number, start: body.start, end, left_out };
+        size = size.saturating_add(keep.len());
+        kept.push(keep);
     }
-    kept.sort_by_key(|k| k.start);
-    let size = kept.iter().fold(0u64, |size, k| size.saturating_add(k.len()));
     if size > len - len / 8 {
         return Err(Stop::Whole);
     }
+    kept.sort_by_key(|k| k.start);
     write(file, version, &table, &kept, size)
 }
 
@@ -321,7 +323,9 @@ fn section(file: Source<'_>, at: u64, rows_left: usize) -> Step<Section> {
         };
         Some(parts().ok_or(Stop::Whole))
     })?;
-    layout.section(&coding.decoded(file, data, length)?, rows_left)
+    let remaining = layout.rows_left(rows_left)?;
+    let limit = layout.decoded_limit(coding, rows_left - remaining)?;
+    layout.section(&coding.decoded(file, data, length, limit)?, remaining)
 }
 
 /// The cross-reference table that starts `bytes`, whose entries take [`ROW`] bytes each.
@@ -386,6 +390,7 @@ impl Layout {
             _ => None,
         };
         let widths = numbers(b"W")?.into_iter().map(|w| usize::try_from(w).ok().filter(|w| *w <= 4)).collect::<Option<Vec<_>>>()?;
+        let size = dict.get(b"Size").and_then(whole_number).filter(|size| *size > 0)?;
         let runs = match dict.get(b"Index") {
             Some(_) => {
                 let index = numbers(b"Index")?;
@@ -395,21 +400,38 @@ impl Layout {
                 }
                 pairs.iter().map(|&[first, count]| (first, count)).collect()
             }
-            None => vec![(0, dict.get(b"Size").and_then(whole_number)?)],
+            None => vec![(0, size)],
         };
+        if runs.iter().any(|&(first, count)| first.checked_add(count).is_none_or(|end| end > size)) {
+            return None;
+        }
         Some(Self { widths: widths.try_into().ok()?, runs, trailer: Trailer::of(dict)? })
     }
 
-    /// The section that `data` holds, decoded.
-    fn section(self, mut data: &[u8], mut rows_left: usize) -> Step<Section> {
-        let Self { widths: [kind_width, second_width, third_width], runs, trailer } = self;
-        if kind_width + second_width + third_width == 0 {
+    /// The row budget left after counting the rows of this stream.
+    fn rows_left(&self, mut rows_left: usize) -> Step<usize> {
+        for (row, &(_, count)) in self.runs.iter().enumerate() {
+            check_row(row)?;
+            let count = usize::try_from(count).map_err(|_| Stop::Whole)?;
+            rows_left = rows_left.checked_sub(count).ok_or(Stop::Whole)?;
+        }
+        Ok(rows_left)
+    }
+
+    /// The bytes the declared rows need before removing any predictor bytes.
+    fn decoded_limit(&self, coding: Coding, rows: usize) -> Step<usize> {
+        let width: usize = self.widths.iter().sum();
+        if width == 0 || coding.row.is_some_and(|row| row != width) {
             return Err(Stop::Whole);
         }
+        rows.checked_mul(width + usize::from(coding.row.is_some())).ok_or(Stop::Whole)
+    }
+
+    /// The section that `data` holds, decoded.
+    fn section(self, mut data: &[u8], rows_left: usize) -> Step<Section> {
+        let Self { widths: [kind_width, second_width, third_width], runs, trailer } = self;
         let mut places = vec![];
         for (first, count) in runs {
-            let count_usize = usize::try_from(count).map_err(|_| Stop::Whole)?;
-            rows_left = rows_left.checked_sub(count_usize).ok_or(Stop::Whole)?;
             for (row, i) in (0..count).enumerate() {
                 check_row(row)?;
                 let mut field = |width: usize| -> Step<u32> {
@@ -426,6 +448,9 @@ impl Layout {
                     _ => return Err(Stop::Whole),
                 }
             }
+        }
+        if !data.is_empty() {
+            return Err(Stop::Whole);
         }
         Ok(Section { places, trailer, rows_left })
     }
@@ -477,9 +502,9 @@ impl Coding {
         Some(Self { flate, row }).filter(|coding| coding.flate || coding.row.is_none())
     }
 
-    /// The `len` bytes of stream data at `at`, decoded.
-    fn decoded(self, file: Source<'_>, at: u64, len: u64) -> Step<Vec<u8>> {
-        if len > MAX_DECODED as u64 {
+    /// The `len` bytes of stream data at `at`, decoded within `limit` bytes.
+    fn decoded(self, file: Source<'_>, at: u64, len: u64, limit: usize) -> Step<Vec<u8>> {
+        if len > MAX_DECODED as u64 || (!self.flate && len > limit as u64) {
             return Err(Stop::Whole);
         }
         let data = bytes_at(file, at, len)?;
@@ -487,7 +512,7 @@ impl Coding {
         if !self.flate {
             return Ok(data);
         }
-        let out = inflate(&data)?;
+        let out = inflate(&data, limit)?;
         match self.row {
             Some(row) => without_predictor(&out, row),
             None => Ok(out),
@@ -495,22 +520,22 @@ impl Coding {
     }
 }
 
-/// Inflates a complete zlib stream in bounded chunks.
-fn inflate(data: &[u8]) -> Step<Vec<u8>> {
+/// Inflates a complete zlib stream in chunks, up to `limit` bytes.
+fn inflate(data: &[u8], limit: usize) -> Step<Vec<u8>> {
     let mut decoder = flate2::Decompress::new(true);
     let mut chunk = [0; 32 << 10];
     let mut out = vec![];
     loop {
         let used = decoder.total_in() as usize;
         let input = data.get(used..used.saturating_add(chunk.len()).min(data.len())).ok_or(Stop::Whole)?;
-        let status = decoder.decompress(input, &mut chunk, flate2::FlushDecompress::None);
+        // With no room left, the decoder can still finish reading the trailer.
+        let room = limit.saturating_sub(out.len()).min(chunk.len());
+        let output = chunk.get_mut(..room).ok_or(Stop::Whole)?;
+        let status = decoder.decompress(input, output, flate2::FlushDecompress::None);
         cancel::check()?;
         let status = status.map_err(|_| Stop::Whole)?;
         let end = decoder.total_out() as usize;
-        if end > MAX_DECODED {
-            return Err(Stop::Whole);
-        }
-        let written = chunk.get(..end.saturating_sub(out.len())).ok_or(Stop::Whole)?;
+        let written = output.get(..end.saturating_sub(out.len())).ok_or(Stop::Whole)?;
         out.extend_from_slice(written);
         if status == flate2::Status::StreamEnd {
             return Ok(out);
@@ -617,7 +642,7 @@ type Objects = HashMap<u32, Object>;
 #[derive(Clone, Copy)]
 enum Length {
     Is(u64),
-    Of(u32),
+    Of(Id),
 }
 
 /// A stream in the file, by offsets from the start of the file.
@@ -645,7 +670,7 @@ impl StreamAt {
         };
         let length = match dict.get(b"Length")? {
             Obj::Int { value, .. } => Length::Is(u64::try_from(*value).ok()?),
-            Obj::Ref(number, _) => Length::Of(*number),
+            Obj::Ref(number, generation) => Length::Of((*number, *generation)),
             _ => return None,
         };
         let (from, to) = value_span(bytes, *start, b"Length")?;
@@ -653,13 +678,14 @@ impl StreamAt {
         Some(Self { length, length_at: (at(from)?, at(to)?), dict_end: at(*dict_end)?, data: at(data)?, image: is_named(dict, b"Subtype", b"Image") })
     }
 
-    fn length(&self, objects: &Objects) -> Step<u64> {
+    fn length(&self, table: &Table, objects: &Objects) -> Step<u64> {
         match self.length {
             Length::Is(length) => Ok(length),
-            Length::Of(number) => match objects.get(&number) {
+            Length::Of(id) if table.has(id) => match objects.get(&id.0) {
                 Some(Object { kind: Kind::Number(length), .. }) => Ok(*length),
                 _ => Err(Stop::Whole),
             },
+            Length::Of(_) => Err(Stop::Whole),
         }
     }
 }
@@ -695,24 +721,33 @@ impl Pack {
         Some(Self { count: number(b"N")?, first: number(b"First")?, coding: Coding::of(dict)? })
     }
 
-    /// The objects `wanted`, by number and index, that the decoded `data` holds, or `None` when one is
-    /// not there.
-    fn objects(self, data: &[u8], wanted: &[(u32, u32)]) -> Option<Vec<(u32, Object)>> {
-        let mut lx = Lexer::at(data.get(..self.first)?, 0);
+    /// The objects `wanted`, by number and index, from the decoded `data`.
+    fn objects(self, data: &[u8], wanted: &[(u32, u32)]) -> Step<Vec<(u32, Object)>> {
+        let mut lx = Lexer::at(data.get(..self.first).ok_or(Stop::Whole)?, 0);
         let mut word = || match lx.next()? {
             (Tok::Word(w), ..) => int(w),
             _ => None,
         };
         let mut index = vec![];
-        for _ in 0..self.count {
-            index.push((word()?, usize::try_from(word()?).ok()?));
+        for row in 0..self.count {
+            check_row(row)?;
+            let number = word().ok_or(Stop::Whole)?;
+            let offset = word().and_then(|offset| usize::try_from(offset).ok()).ok_or(Stop::Whole)?;
+            index.push((number, offset));
         }
         let object = |&(number, at): &(u32, u32)| {
             let &(own, offset) = index.get(usize::try_from(at).ok()?)?;
             let value = Lexer::at(data, self.first.checked_add(offset)?).object(0)?;
             (own == i64::from(number)).then_some((number, Object::of(&value)?))
         };
-        wanted.iter().map(object).collect()
+        wanted
+            .iter()
+            .enumerate()
+            .map(|(row, entry)| {
+                check_row(row)?;
+                object(entry).ok_or(Stop::Whole)
+            })
+            .collect()
     }
 }
 
@@ -745,9 +780,9 @@ impl Body {
 
     /// Where the object ends, at most at `limit`: after its `endobj`, which has to be where the length of
     /// its stream says.
-    fn end(&self, file: Source<'_>, limit: u64, objects: &Objects) -> Step<u64> {
+    fn end(&self, file: Source<'_>, limit: u64, table: &Table, objects: &Objects) -> Step<u64> {
         let Some(stream) = &self.stream else { return self.end.ok_or(Stop::Whole) };
-        let end = stream.data.checked_add(stream.length(objects)?).filter(|end| *end < limit).ok_or(Stop::Whole)?;
+        let end = stream.data.checked_add(stream.length(table, objects)?).filter(|end| *end < limit).ok_or(Stop::Whole)?;
         let after = bytes_at(file, end, (limit - end).min(64))?;
         let mut lx = Lexer::at(&after, 0);
         match (lx.next(), lx.next()) {
@@ -760,20 +795,25 @@ impl Body {
 /// Adds the objects of the object streams among `bodies` to `objects`.
 fn unpack(file: Source<'_>, table: &Table, bodies: &[(Body, u64)], objects: &mut Objects) -> Step<()> {
     let mut packed: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
-    for (&number, &place) in &table.places {
+    for (row, (&number, &place)) in table.places.iter().enumerate() {
+        check_row(row)?;
         if let Place::In { stream, index } = place {
             packed.entry(stream).or_default().push((number, index));
         }
     }
-    for (body, limit) in bodies {
+    for (row, (body, limit)) in bodies.iter().enumerate() {
+        check_row(row)?;
         let Some(wanted) = packed.remove(&body.number) else { continue };
         let (Some(stream), Some(pack), 0) = (&body.stream, body.pack, body.generation) else { return Err(Stop::Whole) };
-        let length = stream.length(objects)?;
+        let length = stream.length(table, objects)?;
         if length > limit.saturating_sub(stream.data) {
             return Err(Stop::Whole);
         }
-        let data = pack.coding.decoded(file, stream.data, length)?;
-        objects.extend(pack.objects(&data, &wanted).ok_or(Stop::Whole)?);
+        let data = pack.coding.decoded(file, stream.data, length, MAX_DECODED)?;
+        for (row, (number, object)) in pack.objects(&data, &wanted)?.into_iter().enumerate() {
+            check_row(row)?;
+            objects.insert(number, object);
+        }
     }
     // An object stream that is not in the file.
     if packed.is_empty() { Ok(()) } else { Err(Stop::Whole) }
@@ -785,43 +825,72 @@ fn images_drawn(table: &Table, objects: &Objects, pick: impl FnOnce(usize) -> Op
     if ![Some(table.root), table.info].into_iter().flatten().all(|id| table.has(id)) {
         return Err(Stop::Whole);
     }
-    let pages = pages(table, objects).ok_or(Stop::Whole)?;
+    let pages = pages(table, objects)?;
     let picked = pick(pages.len()).ok_or(Stop::Whole)?;
-    let picked: HashSet<u32> = picked.into_iter().map(|i| pages.get(i).copied()).collect::<Option<_>>().ok_or(Stop::Whole)?;
-    let left_out: HashSet<u32> = pages.into_iter().filter(|page| !picked.contains(page)).collect();
+    let mut selected = HashSet::new();
+    for (row, index) in picked.into_iter().enumerate() {
+        check_row(row)?;
+        selected.insert(*pages.get(index).ok_or(Stop::Whole)?);
+    }
+    let mut left_out = HashSet::new();
+    for (row, page) in pages.into_iter().enumerate() {
+        check_row(row)?;
+        if !selected.contains(&page) {
+            left_out.insert(page);
+        }
+    }
     let mut reached = HashSet::new();
     let mut next: Vec<u32> = [Some(table.root), table.info].into_iter().flatten().map(|(number, _)| number).collect();
+    let mut row = 0;
     while let Some(number) = next.pop() {
+        check_row(row)?;
+        row += 1;
         if left_out.contains(&number) || !reached.insert(number) {
             continue;
         }
-        next.extend(objects.get(&number).into_iter().flat_map(|object| &object.refs));
+        if let Some(object) = objects.get(&number) {
+            for refs in object.refs.chunks(ROW_CHECK_INTERVAL) {
+                cancel::check()?;
+                next.extend_from_slice(refs);
+            }
+        }
     }
     Ok(reached)
 }
 
-/// The pages in order. `None` when the page tree isn't one.
-fn pages(table: &Table, objects: &Objects) -> Option<Vec<u32>> {
-    let (tree, 0) = objects.get(&table.root.0)?.pages? else { return None };
-    if !matches!(objects.get(&tree)?.kind, Kind::Tree(_)) {
-        return None;
+/// The pages in order. Requests a whole-file read when the page tree is invalid.
+fn pages(table: &Table, objects: &Objects) -> Step<Vec<u32>> {
+    let (tree, 0) = objects.get(&table.root.0).and_then(|object| object.pages).ok_or(Stop::Whole)? else { return Err(Stop::Whole) };
+    if !matches!(objects.get(&tree).ok_or(Stop::Whole)?.kind, Kind::Tree(_)) {
+        return Err(Stop::Whole);
     }
     let (mut pages, mut seen) = (vec![], HashSet::from([tree]));
     let mut open = vec![vec![tree]];
+    let mut row = 0;
     while let Some(level) = open.last_mut() {
         let Some(number) = level.pop() else {
             open.pop();
             continue;
         };
-        match &objects.get(&number).filter(|_| table.has((number, 0)))?.kind {
+        check_row(row)?;
+        row += 1;
+        match &objects.get(&number).filter(|_| table.has((number, 0))).ok_or(Stop::Whole)?.kind {
             Kind::Page => pages.push(number),
-            Kind::Tree(kids) if open.len() < MAX_TREE_DEPTH && kids.iter().all(|kid| seen.insert(*kid)) => {
-                open.push(kids.iter().rev().copied().collect());
+            Kind::Tree(kids) if open.len() < MAX_TREE_DEPTH && kids.len() <= MAX_TREE - seen.len() => {
+                let mut level = Vec::with_capacity(kids.len());
+                for (row, &kid) in kids.iter().rev().enumerate() {
+                    check_row(row)?;
+                    if !seen.insert(kid) {
+                        return Err(Stop::Whole);
+                    }
+                    level.push(kid);
+                }
+                open.push(level);
             }
-            _ => return None,
+            _ => return Err(Stop::Whole),
         }
     }
-    (!pages.is_empty() && seen.len() <= MAX_TREE).then_some(pages)
+    (!pages.is_empty()).then_some(pages).ok_or(Stop::Whole)
 }
 
 /// An object of the excerpt, by its offsets in the file.

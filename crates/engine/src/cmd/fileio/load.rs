@@ -1668,8 +1668,8 @@ pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> 
 }
 
 /// `source` for the reader of `format`: for a [`Reader::Excerpt`] reader, the parts of a file on disk that
-/// it takes, kept in `excerpt`, or the whole file. When the parts can't be taken, the whole file is read,
-/// so an error is always about that. Any other source is given back as it is.
+/// it takes, kept in `excerpt`, or the whole file when the reader returns `Ok(None)`. A reader error
+/// is returned directly. Any other source is given back as it is.
 fn excerpted<'a: 'b, 'b>(
     format: &Format,
     source: FileSource<'a>,
@@ -1677,14 +1677,29 @@ fn excerpted<'a: 'b, 'b>(
     excerpt: &'b mut Option<Arc<Vec<u8>>>,
 ) -> Result<FileSource<'b>> {
     let (Reader::Excerpt(take), FileSource::File(_)) = (format.reader, source) else { return Ok(source) };
-    match take(source, reading) {
-        Ok(Some(bytes)) => {
+    match take(source, reading)? {
+        Some(bytes) => {
             source.finish()?;
             Ok(FileSource::Shared(excerpt.insert(Arc::new(bytes))))
         }
-        Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
-        Ok(None) | Err(_) => Ok(source.whole()?),
+        None => Ok(source.whole()?),
     }
+}
+
+/// An excerpt reader's error is returned without opening the whole-file buffer.
+#[cfg(test)]
+#[test]
+fn excerpt_errors_are_returned_without_a_whole_file_read() {
+    let dir = vectorcraft_testkit::TempDir::new("excerpt-error");
+    let path = dir.join("art.pdf");
+    std::fs::write(&path, b"%PDF-1.7").unwrap();
+    let file = reader::OpenFile::open(&path).unwrap();
+    let format = format("pdf").unwrap().with_reader(Reader::Excerpt(|_, _| Err(err("excerpt error"))));
+    let reading = Reading { name: "art.pdf", options: &LoadOptions::default() };
+    let mut excerpt = None;
+    let result = excerpted(&format, FileSource::File(&file), &reading, &mut excerpt);
+    assert_eq!(result.unwrap_err().to_string(), "excerpt error");
+    assert!(!file.is_held_whole());
 }
 
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
