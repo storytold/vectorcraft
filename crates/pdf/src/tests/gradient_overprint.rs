@@ -1319,9 +1319,13 @@ fn the_gray_pieces_of_a_see_through_mesh_set_every_plate_in_pdf_x_4() {
     let pdf = text(&export_with_report(&d, &opts).unwrap());
     assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
     assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
-    // Grays alone in an RGB document stay gray, which sets every plate: black ink would show lighter.
+    // So do grays alone in an RGB document, where they are black ink too. In its default PDF they stay gray, which
+    // sets every plate: black ink would show lighter there.
     let mut d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &Paint::solid(Color::gray(0.3)), 0.5), |st| st.overprint = true);
     d.color_mode = ColorMode::Rgb;
+    let pdf = text(&export_with_report(&d, &opts).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
     let pdf = text(&export_with_report(&d, &options()).unwrap());
     assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
 }

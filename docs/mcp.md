@@ -17529,7 +17529,10 @@ CMYK output intent are written as DeviceCMYK, and the profile is embedded once, 
 (unless colors are converted to a CMYK `destination` of another profile, which then tags them), and RGB
 colors stay tagged. Where CMYK colors are DeviceCMYK, a gray is written as black ink alone (DeviceCMYK `0 0 0 k`), not
 tagged, and a gray image without a profile of its own is DeviceGray, so both print on the black plate only.
-Images of RGB colors stay RGB, also where every pixel is gray.
+A white in the art of a brush on an overprinting stroke is an exception with `discardWhiteOverprint` on, in every
+PDF but PDF/A: where the file blends in CMYK it is written as 0% of the `/All` colorant, which clears every plate,
+spot inks included, and a file opened without its editing data gives it as 0% of Registration.
+Images of RGB colors stay RGB, also where every pixel is gray, unless a CMYK `destination` converts them to CMYK.
 Grays and gray images in an opacity mask are written as before. So are the gray points of a mesh with RGB ones, and in an
 RGB document the gray stops of a gradient with other colors, which is written in RGB unless colors are converted to a
 CMYK `destination`. In an RGB document whose colors are not converted to a CMYK `destination`, transparency groups
