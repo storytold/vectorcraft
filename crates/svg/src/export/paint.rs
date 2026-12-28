@@ -1582,8 +1582,18 @@ impl Writer<'_> {
 
     /// Whether any drawn tile of this brush matches `found`.
     pub(super) fn brush_art_matches(&self, n: &Node, s: &StrokeLayer, brush: &vectorcraft_brush::Brush, found: impl Fn(&Node) -> bool) -> bool {
+        // The brush chooses tiles before raster effects run.
+        let only_raster = |effects: &[vectorcraft_doc::Effect]| !effects.is_empty() && effects.iter().all(|e| vectorcraft_effects::is_raster(&e.id));
+        let mut art = Cow::Borrowed(n);
+        if only_raster(&n.appearance.effects) {
+            art.to_mut().appearance.effects.clear();
+        }
+        let mut stroke = Cow::Borrowed(s);
+        if only_raster(&s.effects) {
+            stroke.to_mut().effects.clear();
+        }
         brush
-            .drawn_art(n, s, || match &n.kind {
+            .drawn_art(&art, &stroke, || match &n.kind {
                 NodeKind::Compound { children, .. } => {
                     let paths: Vec<_> = super::nodes::visible_compound_paths(children).map(|(_, path)| path).collect();
                     Some(doc_path(&paths))

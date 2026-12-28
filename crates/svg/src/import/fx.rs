@@ -455,7 +455,7 @@ impl V {
 
     /// A silhouette (or the blurred source, by its alpha) painted by a colour matrix that ignores
     /// the colour channels: the matrix's constant colour, at its alpha scale.
-    fn color_matrix(self, m: &[f32]) -> Option<V> {
+    fn color_matrix(self, m: &[f32], blurs: Blurs) -> Option<V> {
         let shape = match self {
             V::Alpha(s) => s,
             V::Blurred(sd, _) => Shape { sd, ..Shape::default() },
@@ -467,7 +467,7 @@ impl V {
         let alpha_only = a.iter().take(3).all(|v| *v == 0.0) && a.get(4) == Some(&0.0);
         let (Some(cr), Some(cg), Some(cb), Some(k)) = (r.get(4), g.get(4), b.get(4), a.get(3)) else { return None };
         // Blurring a solid silhouette gives it fractional alpha again.
-        let stronger = (shape.normalized || shape.solid && shape.sd > 0.0) && *k > 1.0;
+        let stronger = (shape.normalized || blurs == Blurs::Exact && shape.solid && shape.sd > 0.0) && *k > 1.0;
         (colour_only && alpha_only && !stronger).then(|| V::Paint {
             shape,
             color: Color::rgb(cr.clamp(0.0, 1.0), cg.clamp(0.0, 1.0), cb.clamp(0.0, 1.0)),
@@ -687,7 +687,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
                 }
             }
             Kind::ColorMatrix(c) => match c.kind() {
-                ColorMatrixKind::Matrix(m) => input(c.input())?.color_matrix(m)?,
+                ColorMatrixKind::Matrix(m) => input(c.input())?.color_matrix(m, blurs)?,
                 _ => return None,
             },
             Kind::ComponentTransfer(c) => {
@@ -730,10 +730,10 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
     let num = |v: f64| (v * 1000.0).round() / 1000.0;
     let mut out = vec![];
     let blur = |sd: f64| num(2.0 * sd * k);
-    // Keep filters whose blur the live effects would clamp to their largest radius.
+    // Keep oversized blurs when possible. Live effects clamp the radius when drawn.
     let radius = |sd: f64| {
         let r = blur(sd);
-        (0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS).contains(&r).then_some(r)
+        (blurs == Blurs::Nearest || (0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS).contains(&r)).then_some(r)
     };
     for f in filters {
         let recorded = metadata.get(f.id());
@@ -750,7 +750,7 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
             V::Feathered(sd) | V::RawFeather(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic]
-                    if !shape.inverted && !shape.normalized && !(shape.moved && shape.dilated) =>
+                    if !shape.inverted && !shape.normalized && !(blurs == Blurs::Exact && shape.moved && shape.dilated) =>
                 {
                     let (color, opacity) = paint(*color, *opacity);
                     if shape.moved {

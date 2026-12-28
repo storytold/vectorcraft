@@ -659,11 +659,20 @@ fn boosted_solid_silhouettes_and_dilated_shadows_stay_filters() {
         (solid, "solid", "", 2, "svg.filter"),
         (dilate, "grown", offset, 1, "svg.filter"),
     ] {
-        let (d, w) = open(&format!(
+        let body = format!(
             r##"<defs><filter id="s">{first}<feGaussianBlur in="{input}" stdDeviation="2"/>{movement}<feColorMatrix values="0 0 0 0 1  0 0 0 0 0  0 0 0 0 0  0 0 0 {gain} 0" result="c"/><feMerge><feMergeNode in="c"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="40" fill="#08f" fill-opacity="0.5" filter="url(#s)"/>"##
-        ));
+        );
+        let (d, w) = open(&body);
         assert!(w.is_empty(), "{w:?}");
         assert!(matches!(effects(&d).as_slice(), [e] if e.id == id), "{first} {movement} {gain}");
+        if id == "svg.filter" {
+            let (d, w) = open(&body.replace("url(#s)", "blur(2px) url(#s)"));
+            assert!(w.is_empty(), "{w:?}");
+            let fx = effects(&d);
+            let expected = if movement.is_empty() { "stylize.outerGlow" } else { "stylize.dropShadow" };
+            assert!(matches!(fx.as_slice(), [blur, paint] if blur.id == "blur.gaussian" && paint.id == expected), "{fx:?}");
+            assert_eq!(fx[1].params["opacity"], json!(100.0), "{fx:?}");
+        }
     }
 }
 
@@ -916,6 +925,11 @@ fn an_older_exports_feather_filter_becomes_the_effect() {
     assert!(w.is_empty(), "{w:?}");
     let fx = vectorcraft_effects::raster_effects(&art(&d)[0].appearance.effects);
     assert!(matches!(fx.as_slice(), [RasterFx::Feather { radius, wide: false }] if *radius == 10.0), "{fx:?}");
+    let unclipped = written.replace(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#, "");
+    assert_ne!(unclipped, written);
+    let (d, w) = open(&unclipped);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(matches!(effects(&d).as_slice(), [e] if e.id == "stylize.feather"));
     let clipped_again = written.replace("</filter>", r#"<feComposite in2="SourceAlpha" operator="in"/></filter>"#);
     let (d, w) = open(&clipped_again);
     assert!(w.is_empty(), "{w:?}");
@@ -949,6 +963,8 @@ fn a_feather_filter_that_changes_the_fade_stays_a_filter() {
     let twice = written.replace(own, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/><feGaussianBlur stdDeviation="2"/>"#);
     // A last step that shows only the left half of the square.
     let cut = written.replace(r#"in2="fade" operator="in"/>"#, r#"in2="fade" operator="in" x="70" y="30" width="30" height="60"/>"#);
+    let unclipped =
+        written.replace(r#"<feComposite in="steps" in2="shape" operator="in" result="fade"/>"#, "").replace(r#"in2="fade""#, r#"in2="steps""#);
     let clipped_again = written.replace("</filter>", r#"<feComposite in2="SourceAlpha" operator="in"/></filter>"#);
     let grown = written.replacen(
         r#"<feGaussianBlur in="shape""#,
@@ -960,6 +976,7 @@ fn a_feather_filter_that_changes_the_fade_stays_a_filter() {
         (&linear, "svg.filter"),
         (&twice, "svg.filter"),
         (&cut, "svg.filter"),
+        (&unclipped, "svg.filter"),
         (&clipped_again, "svg.filter"),
         (&grown, "svg.filter"),
     ] {
@@ -1024,6 +1041,18 @@ fn a_filter_with_unrepresentable_deviations_stays_a_filter() {
         let wide = doubled(&changed(&svg, "stdDeviation=\"4\"", "stdDeviation=\"400\""));
         assert_eq!(read(&wide), ["svg.filter"], "{wide}");
     }
+}
+
+#[test]
+fn an_oversized_blur_uses_the_live_limit_when_the_filter_cannot_be_kept() {
+    let body = r##"<defs><filter id="b"><feGaussianBlur stdDeviation="400"/></filter></defs><rect x="50" y="30" width="60" height="40" transform="scale(2)" filter="url(#b)"/>"##;
+    let (d, w) = open(body);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(matches!(effects(&d).as_slice(), [e] if e.id == "svg.filter"));
+    let (d, w) = open(&format!("<style>feGaussianBlur {{ color: red }}</style>{body}"));
+    assert!(w.is_empty(), "{w:?}");
+    let fx = vectorcraft_effects::raster_effects(&effects(&d));
+    assert!(matches!(fx.as_slice(), [RasterFx::GaussianBlur { radius, .. }] if *radius == vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS), "{fx:?}");
 }
 
 /// A Feather leaves a narrow slot in the art clear. A blur listed before it fills the slot, and the
@@ -1212,13 +1241,21 @@ fn an_inner_glow_uses_only_the_drawn_brush_tiles() {
         let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
         n.appearance.stroke_mut().unwrap().brush = Some("Tiles".into());
         n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 8.0}), visible: true });
+        let id = n.id;
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
-        let svg = export(&d, &ExportOptions::default());
-        let gains = glow_gains(&svg);
-        if closed {
-            assert!(gains.is_empty(), "{svg}");
-        } else {
-            assert_eq!(gains, ["255"], "{svg}");
+        for on_stroke in [false, true] {
+            if on_stroke {
+                let n = d.node_mut(id).unwrap();
+                let effects = std::mem::take(&mut n.appearance.effects);
+                n.appearance.stroke_mut().unwrap().effects = effects;
+            }
+            let svg = export(&d, &ExportOptions::default());
+            let gains = glow_gains(&svg);
+            if closed {
+                assert!(gains.is_empty(), "{on_stroke}: {svg}");
+            } else {
+                assert_eq!(gains, ["255"], "{on_stroke}: {svg}");
+            }
         }
     }
 }
