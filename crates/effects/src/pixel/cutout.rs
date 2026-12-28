@@ -27,8 +27,7 @@ const FILLED_AT_ONCE: usize = 1 << 20;
 /// A part of fewer pixels of the copy is one piece: at any Edge Simplicity its pieces are too small.
 const SMALLEST: usize = 25;
 
-/// How many times the pixels of the copy the parts traced apart may take together. An object of more,
-/// such as many rings in one another, is traced in one.
+/// The maximum total area of part boxes, in multiples of the copy's area. Larger totals use one trace.
 const MOST_TRACED: usize = 4;
 
 /// The straight colour of a pixel, each channel 0..1.
@@ -204,7 +203,8 @@ fn around(i: usize, w: usize, len: usize) -> impl Iterator<Item = usize> {
 /// The owner of a pixel that belongs to no part.
 const NO_PART: u32 = u32::MAX;
 
-/// A part of the object that touches no other on the copy, so one at least a point from the others.
+/// A connected part of the traced copy. Any covered raster pixel in a cell covers that cell,
+/// so parts less than two points apart can count as touching on a one-point grid.
 #[derive(Clone, Debug)]
 struct Part {
     /// How many pixels of the copy it covers, and the sum of their colours.
@@ -216,7 +216,7 @@ struct Part {
 }
 
 impl Part {
-    const NONE: Part = Part { cells: 0, sum: [0.0; 3], columns: usize::MAX..0, rows: usize::MAX..0 };
+    const NONE: Part = Part { cells: 0, sum: [0.0; 3], columns: 0..0, rows: 0..0 };
 
     fn cover(&mut self, c: Colour) {
         self.cells += 1;
@@ -225,9 +225,11 @@ impl Part {
         }
     }
 
-    fn paint(&mut self, x: usize, y: usize) {
-        self.columns = self.columns.start.min(x)..self.columns.end.max(x + 1);
-        self.rows = self.rows.start.min(y)..self.rows.end.max(y + 1);
+    /// Widen its columns and rows to take in these.
+    fn paint(&mut self, columns: Range<usize>, rows: Range<usize>) {
+        for (own, more) in [(&mut self.columns, columns), (&mut self.rows, rows)] {
+            *own = if own.is_empty() { more } else { own.start.min(more.start)..own.end.max(more.end) };
+        }
     }
 
     /// Its one colour, when it is too small for more.
@@ -265,16 +267,19 @@ fn parts(small: &Small) -> (Vec<u32>, Vec<Part>) {
     spread(&mut owner, &mut known, small.w, |i| small.painted[i]);
     for i in (0..len).filter(|i| small.painted[*i]) {
         if let Some(part) = parts.get_mut(owner[i] as usize) {
-            part.paint(i % small.w, i / small.w);
+            let (x, y) = (i % small.w, i / small.w);
+            part.paint(x..x + 1, y..y + 1);
         }
     }
-    let traced: usize = parts.iter().filter(|p| p.flat().is_none()).map(|p| p.columns.len() * p.rows.len()).sum();
-    if traced > MOST_TRACED * len {
+    let traced: u64 = parts.iter().map(|p| p.columns.len() as u64 * p.rows.len() as u64).sum();
+    if traced > (MOST_TRACED * len) as u64 {
         let mut all = Part::NONE;
         for part in &parts {
             all.cells += part.cells;
-            all.columns = all.columns.start.min(part.columns.start)..all.columns.end.max(part.columns.end);
-            all.rows = all.rows.start.min(part.rows.start)..all.rows.end.max(part.rows.end);
+            for (sum, value) in all.sum.iter_mut().zip(part.sum) {
+                *sum += value;
+            }
+            all.paint(part.columns.clone(), part.rows.clone());
         }
         for of in owner.iter_mut().filter(|of| **of != NO_PART) {
             *of = 0;
@@ -290,6 +295,7 @@ fn parts(small: &Small) -> (Vec<u32>, Vec<Part>) {
 /// are straight-sided, simpler with `simplicity` and closer to the art with `fidelity` (1..3).
 /// Coverage is kept. Art too faint for 8 bits to hold its colours stays as it is, unless it runs on from
 /// art that isn't.
+/// Settings outside their ranges count as the nearest end. A non-finite setting leaves the raster unchanged.
 pub(super) fn cutout(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, levels: f64, simplicity: f64, fidelity: f64) {
     cut(px, (w, h), space, (levels, simplicity, fidelity), MOST_CELLS);
 }
@@ -395,6 +401,43 @@ mod tests {
         px
     }
 
+    #[test]
+    fn a_singular_transform_or_non_finite_setting_leaves_the_raster_unchanged() {
+        let (w, h) = (16, 16);
+        let px: Vec<[u8; 4]> = (0..w * h).map(|i| [20 + 20 * (i % 2) as u8, 0, 0, 255]).collect();
+        assert_ne!(cut_paper(px.clone(), w, h, 1.0, DEFAULTS), px);
+
+        let usual = space(w, h, 1.0);
+        let singular = PixelSpace { to_doc: Affine::scale(0.0), ..usual };
+        let mut out = px.clone();
+        let (levels, simplicity, fidelity) = DEFAULTS;
+        cutout(&mut out, w, h, &singular, levels, simplicity, fidelity);
+        assert_eq!(out, px);
+
+        for settings in [(f64::NAN, simplicity, fidelity), (levels, f64::INFINITY, fidelity), (levels, simplicity, f64::NEG_INFINITY)] {
+            assert_eq!(cut_paper(px.clone(), w, h, 1.0, settings), px);
+        }
+    }
+
+    #[test]
+    fn an_edge_is_continuous_across_fill_tiles() {
+        let w = 1024;
+        let boundary = FILLED_AT_ONCE / w;
+        let h = boundary + 8;
+        let px: Vec<[u8; 4]> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let v = if x < w / 2 { 20 + 8 * (x % 2) as u8 } else { 232 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let out = cut_paper(px, w, h, 0.125, DEFAULTS);
+        let row = |y: usize| &out[y * w..(y + 1) * w];
+        assert_eq!(row(boundary - 1), row(boundary));
+        assert_eq!(row(boundary)[w / 2 - 2], [24, 24, 24, 255]);
+        assert_eq!(row(boundary)[w / 2 + 2], [232, 232, 232, 255]);
+    }
+
     /// A dark disc on light paper has a sharp edge in the same place at every resolution: at 8 pixels
     /// per point no more than 2 pixels of a row blend the two colours at each side of the disc.
     #[test]
@@ -496,6 +539,27 @@ mod tests {
         assert_eq!(out[0], [55, 30, 125, 255]);
     }
 
+    #[test]
+    fn the_arms_of_a_u_keep_their_own_colours() {
+        let (w, h) = (32, 32);
+        let (red, blue, light) = ([150, 30, 30, 255], [30, 30, 150, 255], [220, 220, 220, 255]);
+        let px = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                if y >= 24 {
+                    return light;
+                }
+                let mut p = if x < w / 2 { red } else { blue };
+                if (8..24).contains(&x) {
+                    p[3] = 0;
+                }
+                p
+            })
+            .collect();
+        let out = cut_paper(px, w, h, 1.0, DEFAULTS);
+        assert_eq!((out[12 * w + 4], out[12 * w + 28], out[28 * w + 16]), (red, blue, light));
+    }
+
     /// The copy of an object with too many points has wider pixels and still covers all of it.
     #[test]
     fn a_large_object_is_traced_on_a_coarser_copy() {
@@ -526,5 +590,22 @@ mod tests {
         let grid = Grid::new(&Place::new(&space(w, h, 1.0), w, h).unwrap(), (w, h), MOST_CELLS).unwrap();
         assert_eq!(parts(&Small::new(&px, &grid, &grid.lines(w, h), 4)).1.len(), 1);
         assert_eq!(cut_paper(px.clone(), w, h, 1.0, DEFAULTS), px);
+    }
+
+    #[test]
+    fn flat_parts_with_overlapping_boxes_use_one_trace() {
+        let (w, h) = (80, 80);
+        let colour = [0.5, 0.25, 0.125];
+        let mut small = Small { w, colour: vec![colour; w * h], covered: vec![false; w * h], painted: vec![false; w * h] };
+        // Each faint ring runs on from one covered pixel.
+        for i in 0..w * h {
+            let (x, y) = (i % w, i / w);
+            let ring = x.min(w - 1 - x).min(y).min(h - 1 - y);
+            small.painted[i] = ring.is_multiple_of(2);
+            small.covered[i] = small.painted[i] && x == ring && y == ring;
+        }
+        let (_, parts) = parts(&small);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].flat(), Some(colour));
     }
 }

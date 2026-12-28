@@ -3172,11 +3172,6 @@ fn torn_edges_image_balance_shifts_ink_on_a_grey_ramp() {
     assert!(dark > light + 0.15, "a high balance leaves more ink: dark={dark} light={light}");
 }
 
-/// The distinct colours of the covered pixels.
-fn colours(d: &[u8]) -> std::collections::BTreeSet<[u8; 4]> {
-    d.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).copied().collect()
-}
-
 /// A left-to-right rainbow ramp, half covered at its bottom rows.
 fn ramp(w: usize, h: usize) -> Vec<u8> {
     image(w, h, |x, y| {
