@@ -1053,6 +1053,7 @@ impl Session {
             ruler_origin: doc.ruler_origin_for(view.artboard),
             ruler_ticks: view.ruler_ticks,
             revision: (st.uid, shown.map_or(st.revision, |shown| shown.revision)),
+            undo_step: st.history.undo.last().map_or(0, crate::HistoryEntry::origin),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
                     && std::sync::Arc::ptr_eq(&it.doc, &st.doc)
@@ -2558,6 +2559,7 @@ impl Session {
     /// Has the active tool started something that Escape ends while no button is pressed (see
     /// `Tool::ends_on_escape`)?
     pub fn tool_ends_on_escape(&mut self, view: ViewInfo) -> bool {
+        self.tell_tool_history_moved();
         self.with_tool_cx(view, |t, cx| t.ends_on_escape(cx))
     }
 

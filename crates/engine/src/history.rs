@@ -640,6 +640,11 @@ impl HistoryEntry {
         self.serial
     }
 
+    /// The number the step had when it was made, which Undo and Redo keep.
+    pub(crate) fn origin(&self) -> u64 {
+        self.origin
+    }
+
     /// The step that undoing (redoing) the step `costs` came from makes: it keeps `doc`, the
     /// document before the undo, whose next state is now `now` (that step's document). Its figures
     /// are that step's the other way round when `doc` is still the document they were taken

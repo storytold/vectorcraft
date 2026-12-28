@@ -2480,6 +2480,22 @@ fn the_curvature_tool_selects_the_prior_selection_again_when_a_new_path_is_finis
     }
 }
 
+/// With the preference off, Undo of the click that closed a Curvature path selects the path again and
+/// goes on drawing it, and Enter then selects what was selected before the path.
+#[test]
+fn undo_of_closing_a_curvature_path_keeps_the_prior_selection_for_its_end() {
+    let (mut s, seed) = seeded(false);
+    s.select_tool("curvature", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (300.0, 100.0)]);
+    let path = newest(&s);
+    pen_clicks(&mut s, &[(100.0, 100.0)]);
+    assert_eq!(selected(&s), [seed], "closing ends the path");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(selected(&s), [path], "the path is drawn again");
+    s.tool_key(ToolKey::Enter, NONE, view()).unwrap();
+    assert_eq!(selected(&s), [seed]);
+}
+
 /// Escape while a point of a new Curvature path is dragged puts the point back and ends the path. A
 /// path targeted in the Layers panel before the press, or after it and before the drag, stays
 /// selected and targeted; one that was not gives way to the selection from before it. (A target set
