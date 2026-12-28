@@ -118,7 +118,9 @@ fn transform_body(p: &mut SectionProps<'_, TransformInputs>, ui: &mut Ui) {
     super::transform_section::corner_rows(p.app, ui);
 }
 
-/// The Align section reads only command states, which its view follows, besides the interface language of its labels.
+/// The Align section reads only command states, which its view follows, besides the interface language of its labels. The
+/// menu of More Align options also reads whether the Align panel shows, only while the menu is open: the click that opens
+/// it runs the section.
 #[derive(MemoProps)]
 struct Language {
     #[memo_props(hash = "an interface language: an index into the languages offered")]

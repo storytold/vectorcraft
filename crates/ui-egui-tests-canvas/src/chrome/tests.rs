@@ -4246,7 +4246,7 @@ fn the_control_bar_align_to_menu_sets_how_align_measures() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.run("text.create", json!({"x": 50, "y": 80, "text": "ace"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 40, "width": 30, "height": 20})).unwrap();
     let mut bar = control_shown(app);
     let open = |bar: &mut Shown| {
         let opener = bar.settle().named("Align To:");
@@ -4280,7 +4280,10 @@ fn the_control_bar_align_to_menu_sets_how_align_measures() {
     // The Artboard tool's buttons align artboards, which none of the rows changes.
     bar.app().select_tool("artboard");
     open(&mut bar);
-    assert!(bar.find("Align to Artboard").is_some() && bar.find("Use Preview Bounds").is_none(), "the choices alone");
+    assert!(bar.find("Align to Artboard").is_some(), "the menu is open");
+    for name in ["Use Preview Bounds", "Align by Optical Center", "Align to Glyph Bounds"] {
+        assert!(bar.find(name).is_none(), "{name} is left out");
+    }
 }
 
 /// What the latest frame paints in the Control bar's Style field.
