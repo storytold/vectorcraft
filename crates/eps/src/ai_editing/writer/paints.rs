@@ -956,7 +956,8 @@ impl Writer<'_> {
     /// A stop's color, in the document's color model ([`ai_ops::in_mode`]), and its style: gray
     /// `lightness 0`, CMYK `c m y k 1`, RGB (and Lab, as RGB) in an RGB document
     /// `c m y k r g b 2` with its CMYK equivalent; a spot color its full color's CMYK equivalent,
-    /// then its RGB values when it isn't CMYK, its name and how much lighter than the full color,
+    /// then its RGB values when it isn't CMYK or the stop's tints are mixed from an RGB color
+    /// ([`GradientStop::tint_source`]), its name and how much lighter than the full color,
     /// then `3` (CMYK), or `1 4` (RGB, and Lab as RGB). RGB values are in the working RGB space: an
     /// RGB color's own and a Lab color's converted ([`ai_ops::rgb_values`]). An RGB color's CMYK
     /// equivalent is converted from its values as written ([`ai_ops::as_written`]), a Lab color's
@@ -973,9 +974,10 @@ impl Writer<'_> {
                 let full = ai_ops::as_written(full);
                 let cmyk = self.cms.to_cmyk(&doc.linked_color(full, true), intent).map(unit);
                 ps::push_nums(s, &cmyk.map(f64::from));
-                let rgb = !matches!(full, Color::Cmyk { .. });
+                let mixed_from = stop.tint_source().filter(|_| doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).unwrap_or(full);
+                let rgb = !matches!(mixed_from, Color::Cmyk { .. });
                 if rgb {
-                    ps::push_nums(s, &ai_ops::rgb_values(full).map(f64::from));
+                    ps::push_nums(s, &ai_ops::rgb_values(mixed_from).map(f64::from));
                 }
                 s.push_str(&ps::bytes(name.as_bytes()));
                 s.push(' ');

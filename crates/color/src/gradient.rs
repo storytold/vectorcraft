@@ -456,12 +456,13 @@ pub struct GradientStop {
 }
 
 /// The RGB color of a spot ink that a CMYK document shows in other CMYK values at 100%, as `.ai` files
-/// define one. Its tints are the RGB color mixed with white.
+/// define one. Its tints are the RGB color mixed with white. A gradient stop keeps one
+/// ([`GradientStop::tints`]), and so does the document for each such spot swatch.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TintSource {
-    /// The stop's color that the source goes with. A stop given another color has no source.
-    pub stop: Color,
-    /// The ink at 100%.
+    /// The color of the stop or swatch that the source goes with. One given another color has no source.
+    pub shown: Color,
+    /// The RGB color of the ink at 100%.
     pub ink: Color,
 }
 
@@ -473,7 +474,7 @@ impl GradientStop {
     /// The color at 100% that the tints of the linked spot ink are mixed from, for a stop that has
     /// kept its color and link since it was given one ([`TintSource`]).
     pub fn tint_source(&self) -> Option<Color> {
-        self.tints.filter(|t| self.swatch.is_some() && t.stop == self.color).map(|t| t.ink)
+        self.tints.filter(|t| self.swatch.is_some() && t.shown == self.color).map(|t| t.ink)
     }
     /// Give the stop `color`, linked to `link` (a global swatch and tint) or unlinked, without
     /// process plates or a [`TintSource`].

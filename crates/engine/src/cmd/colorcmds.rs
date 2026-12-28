@@ -1248,7 +1248,7 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         "global" => {
             // Each linked colour moves to the shifted tint of its global swatch's current colour.
             let d = &s.doc()?.doc;
-            let bases: HashMap<String, Color> = d.swatches_iter().filter_map(|w| Some((w.name.clone(), d.global_color(&w.name)?))).collect();
+            let bases: HashMap<String, swatch::InkColor> = d.swatches_iter().filter_map(|w| Some((w.name.clone(), d.ink_color(&w.name)?))).collect();
             let dt = g("tint");
             let shift = move |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
                 let Some(base) = link.as_ref().and_then(|l| bases.get(l)) else { return false };

@@ -213,11 +213,17 @@ fn is_paper(c: &Color) -> bool {
 }
 
 /// Is one of the neighboring stops `a` and `b` in tints of an ink with a [`GradientStop::tint_source`],
-/// and the other one too or paper white, with room between them and no process plates?
+/// and the other one too or paper white, with room between them and no process plates? Two stops in
+/// one tint of one ink mix nothing: the color between them stays the same.
 fn mixes_from_sources(a: &GradientStop, b: &GradientStop) -> bool {
-    let source = |s: &GradientStop| s.tint_source().is_some() && !is_paper(&s.color);
-    let fits = |s: &GradientStop| s.plates.is_none() && (is_paper(&s.color) || source(s));
-    a.offset < b.offset && fits(a) && fits(b) && (source(a) || source(b))
+    let fits = |s: &GradientStop| s.plates.is_none() && (is_paper(&s.color) || prints_source(s));
+    let same = a.swatch == b.swatch && a.tint == b.tint && a.color == b.color && a.tint_source() == b.tint_source();
+    a.offset < b.offset && !same && fits(a) && fits(b) && (prints_source(a) || prints_source(b))
+}
+
+/// Does stop `s` print a tint of an ink with a [`GradientStop::tint_source`]?
+fn prints_source(s: &GradientStop) -> bool {
+    s.tint_source().is_some() && !is_paper(&s.color)
 }
 
 /// The stops between `a` and `b` ([`mixes_from_sources`]), whose tints are mixed from their inks'
@@ -252,12 +258,19 @@ fn between_sources(a: &GradientStop, b: &GradientStop, curve: MidpointCurve, ink
     })
 }
 
+impl GradientStop {
+    /// Can [`Gradient::with_spot_mixes`] add stops between this stop and `next`, the one after it: are
+    /// they linked to different swatches, or do they mix tints of an ink with a [`Self::tint_source`]?
+    pub fn mixes_inks_with(&self, next: &Self) -> bool {
+        two_links(self, next) || mixes_from_sources(self, next)
+    }
+}
+
 impl Gradient {
-    /// Can [`Self::with_spot_mixes`] add stops: does the gradient mix two spot inks
-    /// ([`Self::links_two_inks`]), or tints of an ink with a [`GradientStop::tint_source`]?
+    /// Can [`Self::with_spot_mixes`] add stops: is this a Classic gradient other than Freeform, with
+    /// neighboring stops that mix inks ([`GradientStop::mixes_inks_with`])?
     pub fn mixes_inks(&self) -> bool {
-        self.links_two_inks()
-            || (self.kind != GradientKind::Freeform && self.method.is_classic() && self.stops.windows(2).any(|w| mixes_from_sources(&w[0], &w[1])))
+        self.kind != GradientKind::Freeform && self.method.is_classic() && self.stops.windows(2).any(|w| w[0].mixes_inks_with(&w[1]))
     }
 
     /// Can the gradient mix two spot inks: is it a Classic gradient other than Freeform, with
@@ -290,7 +303,7 @@ impl Gradient {
     ///
     /// With [`SpotMix::Inks`], the tints of an ink with a [`GradientStop::tint_source`] are mixed from
     /// that source in display RGB, to paper white, to another tint of the ink and over another such
-    /// ink, and then separated.
+    /// ink, and then separated. A source counts only while `spot_ink` gives a color for its stop's swatch.
     ///
     /// Returns `None` when nothing is added. Stops are added only to Classic gradients other than
     /// Freeform, where the mix isn't linear between two different spot inks side by side or in the tints
@@ -310,6 +323,8 @@ impl Gradient {
             let next = self.stops.get(i + 1);
             if let SpotMix::Inks(separate) = mix
                 && let Some(b) = next.filter(|b| mixes_from_sources(a, b))
+                // A swatch that is no longer a spot ink has no tints of its own to mix.
+                && [a, b].into_iter().all(|s| !prints_source(s) || stop_ink(s, &mut inks, &spot_ink).is_some())
             {
                 added = between_sources(a, b, curve, separate);
             } else if let Some(b) = next

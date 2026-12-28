@@ -224,6 +224,8 @@ pub struct Clipboard {
     /// use and the gradient swatches their gradients came from. Never the built-in [Registration]
     /// swatch, which every document has.
     pub swatches: Vec<Swatch>,
+    /// The sources of the tints of [`Self::swatches`], by swatch name ([`Document::tint_sources`]).
+    pub tint_sources: BTreeMap<String, vectorcraft_color::gradient::TintSource>,
     /// Graphic styles the objects are linked to.
     pub graphic_styles: Vec<GraphicStyle>,
     pub char_styles: Vec<TextStyleDef>,
@@ -916,6 +918,7 @@ impl Clipboard {
         d.symbols = self.symbols.clone();
         d.patterns = self.patterns.clone();
         d.swatches.extend(self.swatches.iter().cloned());
+        d.tint_sources = self.tint_sources.clone().into();
         d.graphic_styles.extend(self.graphic_styles.iter().cloned());
         d.char_styles = self.char_styles.clone().into();
         d.para_styles = self.para_styles.clone().into();
@@ -1052,6 +1055,7 @@ impl Clipboard {
             symbols: d.symbols.clone(),
             patterns: d.patterns.clone(),
             swatches: d.swatches.to_vec(),
+            tint_sources: (*d.tint_sources).clone(),
             graphic_styles: d.graphic_styles.to_vec(),
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
@@ -1104,6 +1108,8 @@ impl Clipboard {
     /// Images keep their pixels.
     pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color, initialize_dimension_inks: bool) -> Self {
         let mut d = self.own_document();
+        // Only a CMYK document's spot inks mix their tints from an RGB color.
+        d.color_mode = self.source_settings.color_mode;
         // Not the stand-in document's own artboard and Document Setup colors: only what the
         // clipboard carries is mapped.
         super::colormgmt::convert_art_and_style_colors(&mut d, conv, initialize_dimension_inks);

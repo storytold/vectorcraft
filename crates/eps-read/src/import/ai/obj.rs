@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use vectorcraft_color::Color;
+use vectorcraft_color::gradient::TintSource;
 
 use super::paint::Global;
 
@@ -323,7 +324,10 @@ pub struct Names {
     /// values the file gives beside its RGB ones.
     pub(super) cmyk: bool,
     /// The color each named color of a CMYK document has, by name ([`Names::add_inks`]).
-    inks: Arc<HashMap<String, Color>>,
+    pub(super) inks: Arc<HashMap<String, Color>>,
+    /// The RGB color that the file defines each spot ink of a CMYK document in, by name, where it gives
+    /// CMYK values beside it ([`Names::tint_source`]).
+    pub(super) sources: Arc<HashMap<String, Color>>,
     /// The names of the global process colors of a CMYK document ([`Names::is_process`]).
     pub(super) process: Arc<HashSet<String>>,
 }
@@ -346,7 +350,21 @@ impl Names {
 
     /// The names for a reader of part of the same data: these without their notes.
     pub(super) fn part(&self) -> Self {
-        Self { encoding: self.encoding, cmyk: self.cmyk, inks: self.inks.clone(), process: self.process.clone(), ..Self::default() }
+        Self {
+            encoding: self.encoding,
+            cmyk: self.cmyk,
+            inks: self.inks.clone(),
+            sources: self.sources.clone(),
+            process: self.process.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The CMYK color of the spot ink `name`, shortened as [`Names::swatch`] does, and the RGB color its
+    /// tints are mixed from, for an ink of a CMYK document that the file defines in both.
+    pub(super) fn tint_source(&self, name: &str) -> Option<TintSource> {
+        let (shown, ink) = (*self.inks.get(name)?, *self.sources.get(name)?);
+        matches!(shown, Color::Cmyk { .. }).then_some(TintSource { shown, ink })
     }
 
     /// The color of the named color `name`, read without a note, when that is a CMYK one. The colors

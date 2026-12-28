@@ -414,6 +414,10 @@ pub struct Document {
     pub swatches: Shared<Vec<Swatch>>,
     #[serde(default)]
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
+    /// By name, the spot swatches whose tints are mixed from an RGB color and not from the CMYK color
+    /// the swatch shows ([`Document::own_ink`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tint_sources: Shared<BTreeMap<String, vectorcraft_color::gradient::TintSource>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
     /// Materials available in this document. Applied surfaces are copied into the 3D effect.

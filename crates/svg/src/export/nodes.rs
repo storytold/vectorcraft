@@ -7,7 +7,7 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_stroke};
+use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_ramp, shown_stroke};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, ArtPlace, BezPath, BlendMode, Document, DrawnSize, FillRule, FilterContext, HashMap, ImageSizes, ImageTag, KnockoutMark,
@@ -290,7 +290,8 @@ fn uneven_width(stroke: &StrokeLayer) -> bool {
 
 /// The canvas places the centerline before stroking it. When SVG outlines in local coordinates,
 /// a reflection reverses the path normal, so exchange the two widths before forming the outline.
-fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Option<vectorcraft_doc::Appearance> {
+/// `in_mask`: the art is in an opacity mask ([`shown_ramp`]).
+fn reflected_width_appearance(doc: &Document, appearance: &vectorcraft_doc::Appearance, in_mask: bool) -> Option<vectorcraft_doc::Appearance> {
     if !appearance.painted_strokes().any(|s| s.width > 0.0 && uneven_width(s)) {
         return None;
     }
@@ -308,7 +309,11 @@ fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Optio
                 && let Paint::Gradient(paint) = &mut stroke.paint
             {
                 // Across uses the same path normal. Reverse its complete visible ramp, including
-                // repeated runs, so its colors reach the same sides as on the canvas.
+                // repeated runs, so its colors reach the same sides as on the canvas. Two spot inks
+                // mix before the runs are written out, which can straighten Smooth midpoints.
+                if let std::borrow::Cow::Owned(shown) = shown_ramp(doc, paint, in_mask) {
+                    **paint = shown;
+                }
                 if let std::borrow::Cow::Owned(ramp) = paint.gradient.unrolled() {
                     paint.gradient = ramp;
                 }
@@ -1381,7 +1386,8 @@ impl Writer<'_> {
         let id = self.id_attr(n);
         let clear_contour =
             |i: &AppearanceItem| (i.opacity() <= 0.0 || i.opacity().is_nan()) && matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some());
-        let reflected = if self.xf.determinant() < 0.0 { reflected_width_appearance(&n.appearance) } else { None };
+        let in_mask = self.canvas_space.in_mask;
+        let reflected = if self.xf.determinant() < 0.0 { reflected_width_appearance(self.doc, &n.appearance, in_mask) } else { None };
         let appearance = reflected.as_ref().unwrap_or(&n.appearance);
         let items: Vec<(&AppearanceItem, &AppearanceItem)> = appearance
             .items
@@ -1561,7 +1567,10 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
-                            let drawn = shown_stroke(self.doc, &paint_stroke);
+                            if let Paint::Gradient(g) = original.paint() {
+                                self.note_mask_mix(&g.gradient);
+                            }
+                            let drawn = shown_stroke(self.doc, &paint_stroke, in_mask);
                             let (slices, slice_xf) = if let Some(line) = &placed {
                                 let outlines: Vec<_> = outlines.iter().map(|o| plan_xf * o).collect();
                                 (stroke::written_slices(line, rule, &drawn, &outlines), xf * plan_xf.inverse())
@@ -1570,7 +1579,7 @@ impl Writer<'_> {
                             };
                             if let Some(ws) = slices {
                                 // Note original stops as well as colors derived for the slices.
-                                self.note_paint(&s.paint);
+                                self.note_paint(original.paint());
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.xf = slice_xf;
@@ -5278,6 +5287,44 @@ mod symbol_copy_tests {
 #[cfg(test)]
 mod stroke_placement_tests {
     use super::*;
+
+    /// A mirrored stroke's ramp across it, with more Smooth midpoints between two spot inks than one
+    /// gradient draws Smooth, has the ink mixes of the canvas in reverse.
+    #[test]
+    fn a_reversed_ramp_of_two_spot_inks_keeps_their_smooth_midpoints() {
+        use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Swatch};
+
+        let inks = [("Orange", Color::rgb(1.0, 0.4, 0.0)), ("Navy", Color::rgb(0.0, 0.1, 0.4))];
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, color) in inks {
+            doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        }
+        let stops = [0, 1, 0, 1].into_iter().zip([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]).map(|(ink, at)| {
+            let (name, color): (&str, Color) = inks[ink];
+            GradientStop { swatch: Some(name.into()), midpoint: 0.8, ..GradientStop::new(at, color) }
+        });
+        let ramp = Gradient {
+            midpoints: MidpointCurve::Smooth,
+            spread: GradientSpread::Repeat,
+            repeats: 100,
+            ..Gradient::new(GradientKind::Linear, stops.collect())
+        };
+        let mixed = vectorcraft_doc::inks::shown_gradient(&doc, &ramp).unwrap();
+        let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::Gradient(Box::new(GradientPaint::new(ramp))), 20.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.gradient_mode = vectorcraft_doc::StrokeGradientMode::Across;
+        stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.2), (1.0, 1.0, 0.2)] });
+
+        let mut reflected = reflected_width_appearance(&doc, &look, false).unwrap();
+        let Paint::Gradient(reversed) = &reflected.stroke_mut().unwrap().paint else { panic!("the stroke keeps its gradient") };
+        let canvas = mixed.unrolled();
+        // Halfway between two stops of the first run and of the 51st.
+        for at in [0.5 / 300.0, 150.5 / 300.0] {
+            let (got, want) = (reversed.gradient.sample(1.0 - at).0.to_rgb(), canvas.sample(at).0.to_rgb());
+            let off = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f32::max);
+            assert!(off < 0.02, "at {at}: {got:?} is not {want:?}");
+        }
+    }
 
     #[test]
     fn svg_reports_baked_fallbacks_in_emitted_compound_geometry() {

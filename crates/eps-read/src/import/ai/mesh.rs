@@ -614,6 +614,23 @@ fn same_color(a: &Color, b: &Color) -> bool {
     }
 }
 
+/// Give the points of `meshes` that show a tint below 100% of a spot ink the tint of the RGB color that
+/// the file defines the ink in ([`Names::tint_source`]). `named`: the named colors of the meshes, of
+/// which global process colors keep their tints.
+pub(super) fn show_tints<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &[Named], names: &Names) {
+    if names.sources.is_empty() {
+        return;
+    }
+    let process: HashSet<&str> = named.iter().filter(|n| !n.spot).map(|n| n.name.as_str()).collect();
+    for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points).filter(|p| p.tint < 1.0) {
+        if let Some(source) = p.swatch.as_deref().filter(|name| !process.contains(name)).and_then(|name| names.tint_source(name))
+            && same_color(&p.color, &source.shown.tinted(p.tint))
+        {
+            p.color = source.ink.tinted(p.tint);
+        }
+    }
+}
+
 /// The bytes of the swatch names that the points of `mesh` hold.
 pub(super) fn name_bytes(mesh: &GradientMesh) -> usize {
     mesh.points.iter().filter_map(|p| p.swatch.as_ref().map(String::len)).sum()

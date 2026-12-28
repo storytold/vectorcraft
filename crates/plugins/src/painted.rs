@@ -621,7 +621,7 @@ pub fn check_references(pieces: &[Piece], doc: Option<&Document>) -> Result<()> 
 /// The current color of a paint or stop linked to global swatch `name` at `tint`, when it differs
 /// from `color`.
 fn newer_color(color: Color, name: Option<&str>, tint: f32, doc: &Document) -> Option<Color> {
-    doc.global_color(name?).map(|c| c.tinted(tint)).filter(|c| *c != color)
+    doc.ink_color(name?).map(|ink| ink.tinted(tint)).filter(|c| *c != color)
 }
 
 /// Does `p` hold a color older than the global swatch it is linked to?
@@ -648,6 +648,7 @@ fn take_swatch_colors(p: &mut Paint, doc: &Document) {
                     s.color = c;
                 }
             }
+            doc.source_stops(&mut g.gradient);
         }
         Paint::None | Paint::Pattern { .. } => {}
     }

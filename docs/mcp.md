@@ -4651,8 +4651,7 @@ fills (`stroke: true` is refused):
 
 Method (the Gradient panel's menu): `classic` (the default) mixes the colours between stops in display RGB, except that
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
-freeform one. Vector art that Expand and transparency flattening write mixes the display colors
-evenly there. SVG export adds stops that follow the overprint's colors, and gives those colors to the solid wedges it
+freeform one. Vector art that Expand and transparency flattening write mixes the display colors evenly there. SVG export adds stops that follow the overprint's colors, and gives those colors to the solid wedges it
 writes for a conic gradient. CSS export adds the same stops to the gradients it supports, which contour and freeform
 ones are not. Raster exports in color show the overprint, and so does an image that SVG, PDF, EPS and metafile exports
 write for the gradient itself, such as an SVG export's image of a dithered fill. A PDF or EPS shading that can't keep
@@ -4663,7 +4662,8 @@ library's spot color of such a name shows the overprint when it takes a numbered
 `Black 2`, because another swatch or a color group has its name or because the document already holds the color under
 the numbered name.
 In a CMYK document, a gradient of a spot ink that an `.ai` file defines in RGB goes through the tints of that RGB color, to
-paper white, to another tint of the ink and over another such ink.
+paper white, to another tint of the ink and over another such ink. A `tint` below 100 of that ink, in a solid paint or a
+stop, is mixed from the RGB color too, until the swatch gets another color or is no longer a spot color.
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with

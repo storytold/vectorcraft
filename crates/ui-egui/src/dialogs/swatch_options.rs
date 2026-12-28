@@ -37,7 +37,7 @@ use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::{HexField, NumberField};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
-use vectorcraft_color::gradient::MIDPOINT_RANGE;
+use vectorcraft_color::gradient::{MIDPOINT_RANGE, TintSource};
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::inks::{SpotInks, shown_gradient_paint};
 
@@ -444,14 +444,7 @@ impl GradientSwatchColor {
         // Resolve the same base colors as Document::tint_paint, once per global swatch. Tint choices
         // can then use their base without scanning the document's palette for each choice.
         let swatches = first_swatches(doc);
-        let bases: HashMap<_, _> = swatches
-            .iter()
-            .copied()
-            .filter_map(|swatch| match swatch.paint {
-                Paint::Solid { color, swatch: None, .. } if swatch.global => Some((swatch.name.as_str(), doc.linked_color(color, swatch.spot))),
-                _ => None,
-            })
-            .collect();
+        let bases: HashMap<_, _> = swatches.iter().copied().filter_map(|swatch| Some((swatch.name.as_str(), doc.own_ink(swatch)?))).collect();
         swatches
             .iter()
             .copied()
@@ -713,6 +706,7 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_d
             Listed(index) => {
                 if let Some(choice) = colors.get(index) {
                     stop.set_color(choice.color, choice.link.clone());
+                    stop.tints = tint_source(owner, stop);
                 }
             }
             Custom => stop.set_color(stop.color, None),
@@ -728,11 +722,18 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_d
             stop.color = stop
                 .plates
                 .and_then(|plates| vectorcraft_doc::inks::mixed_stop_color(owner, &profiles, &base.name, tint, plates, profiles.settings().intent))
-                .unwrap_or_else(|| base.color.tinted(tint));
+                .unwrap_or_else(|| owner.ink_color(&base.name).map_or_else(|| base.color.tinted(tint), |ink| ink.tinted(tint)));
             stop.tint = tint;
+            stop.tints = tint_source(owner, stop);
         }
     }
     selection.response
+}
+
+/// The source of the tints of `stop`'s swatch in `doc`, when the stop shows a tint of it.
+fn tint_source(doc: &vectorcraft_doc::Document, stop: &GradientStop) -> Option<TintSource> {
+    let ink = doc.ink_color(stop.swatch.as_deref()?)?;
+    ink.source(stop.tint).filter(|source| source.shown == stop.color)
 }
 
 /// Commits a labeled number in the local gradient draft, using the shared field's keyboard and mouse behavior.

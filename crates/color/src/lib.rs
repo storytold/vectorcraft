@@ -627,7 +627,8 @@ impl Paint {
     /// Apply `f` to the colours of this paint that can link to a swatch (a solid colour, each
     /// gradient stop) with their link and tint; `f` returns true when it changed them. A colour
     /// left without a link gets tint 1, and a stop left without one also loses its process plates
-    /// ([`GradientStop::plates`], which print with a linked spot tint). A freeform gradient's
+    /// ([`GradientStop::plates`], which print with a linked spot tint). A stop that `f` gives another
+    /// tint of the RGB color its tints are mixed from ([`GradientStop::tint_source`]) keeps that. A freeform gradient's
     /// points, which it draws from, go through `f` too, as unlinked colours (a link `f` gives them
     /// is dropped). Returns whether anything changed.
     pub fn map_links(&mut self, f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool) -> bool {
@@ -642,7 +643,17 @@ impl Paint {
             Paint::Solid { color, swatch, tint } => one(color, swatch, tint),
             Paint::Gradient(g) => {
                 let stops = g.gradient.stops.iter_mut().fold(false, |ch, s| {
+                    let source = s.tint_source().map(|ink| (ink, s.swatch.clone(), s.tint));
                     let changed = one(&mut s.color, &mut s.swatch, &mut s.tint);
+                    // Another tint of the same source keeps it, and so does a tint raised to the full ink,
+                    // which shows its CMYK color.
+                    if let Some((ink, link, tint)) = source {
+                        let raised = tint < 1.0 && s.swatch == link && matches!(s.color, Color::Cmyk { .. });
+                        let kept = if s.tint < 1.0 { s.color == ink.tinted(s.tint) } else { raised };
+                        if kept {
+                            s.tints = Some(gradient::TintSource { shown: s.color, ink });
+                        }
+                    }
                     let unplated = s.swatch.is_none() && s.plates.take().is_some();
                     changed | unplated | ch
                 });

@@ -223,10 +223,16 @@ impl SpotInks {
 /// Gradient `g` as `doc` shows it, with two spot inks side by side printed over each other
 /// and tints mixed as their ink is defined ([`SpotInks`]); `None` when it shows as it is.
 pub fn shown_gradient(doc: &Document, g: &Gradient) -> Option<Gradient> {
+    shown_gradient_in(doc, g, false)
+}
+
+/// [`shown_gradient`], or for the art of an opacity mask when `in_mask`. The canvas takes a mask from
+/// the colors on screen, so its art in a CMYK document mixes two inks as an RGB document does.
+pub fn shown_gradient_in(doc: &Document, g: &Gradient, in_mask: bool) -> Option<Gradient> {
     if !g.mixes_inks() {
         return None;
     }
-    SpotInks::of(doc, g)?.mixed(g)
+    SpotInks::among(g, doc.color_mode == ColorMode::Cmyk && !in_mask, |name| spot_color(doc, name))?.mixed(g)
 }
 
 /// `g` with its gradient as [`shown_gradient`] gives it.

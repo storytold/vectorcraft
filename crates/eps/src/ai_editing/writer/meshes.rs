@@ -111,14 +111,19 @@ struct MeshInk {
     own: Color,
     /// The color as the reader reads it from `space`.
     full: Color,
+    /// The RGB color its tints below 100% are mixed from ([`ai_ops::rgb_ink`]).
+    rgb: Option<Color>,
     spot: bool,
 }
 
 impl MeshInk {
-    /// Whether `p`, linked to this swatch, shows its color at its tint.
+    /// Whether `p`, linked to this swatch, shows its color at its tint, or that tint of its RGB color.
     fn shows(&self, p: &MeshPoint) -> bool {
-        let own = self.own.tinted(unit(p.tint));
-        p.color == own || (p.color.model() == own.model() && shows_alike(p.color, own))
+        let tint = unit(p.tint);
+        [Some(self.own), self.rgb.filter(|_| tint < 1.0)].into_iter().flatten().any(|full| {
+            let own = full.tinted(tint);
+            p.color == own || (p.color.model() == own.model() && shows_alike(p.color, own))
+        })
     }
 }
 
@@ -304,7 +309,7 @@ impl Writer<'_> {
             };
             let kind = if spot { "/Spot" } else { "/Process" };
             let _ = write!(space, "{model} {} {kind}]", ps::bytes(read_name.as_bytes()));
-            MeshInk { space, name: read_name, own, full, spot }
+            MeshInk { space, name: read_name, own, full, rgb: ai_ops::rgb_ink(self.doc, name), spot }
         });
         MeshSwatch { ink, keep: spot, global }
     }
@@ -341,7 +346,7 @@ impl Writer<'_> {
             link_bytes = 0;
             link_spare = 0;
         }
-        // The points as the reader reads them: in the color of the swatch at the tint, or in the
+        // The points as the reader joins them: in the color of the swatch at the tint, or in the
         // document's color model ([`ai_ops::in_mode`]).
         let mut held = m.clone();
         let mut lost_links = false;
@@ -787,7 +792,7 @@ fn same_between(read: &GradientMesh, m: &GradientMesh, inks: &[Option<&MeshInk>]
                 at[1..].iter().all(|&i| first.zip(read.points.get(i)).is_some_and(|(a, b)| same_color(&a.color, &b.color)))
             };
             let unlinked = corners.iter().zip(&inks).any(|(p, k)| k.is_none() && p.is_some_and(|p| p.swatch.is_some()));
-            let linked = unlinked || inks.iter().flatten().any(|k| k.full.model() != k.own.model());
+            let linked = unlinked || inks.iter().flatten().any(|k| k.full.model() != k.own.model() || k.rgb.is_some());
             let lab = any(|p| matches!(p.color, Color::Lab { .. }));
             let converted = mode == ColorMode::Cmyk && (lab || any(|p| matches!(p.color, Color::Rgb { .. })));
             if !(converted || linked) || (one_color && read_one_color()) {

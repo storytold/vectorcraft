@@ -257,7 +257,7 @@ impl GradientDef {
         stop.midpoint = (mid / 100.0).clamp(STOP_MIDPOINTS.0, STOP_MIDPOINTS.1) as f32;
         if let Some(n) = named {
             stop.set_color(n.tinted(), Some((n.name.clone(), n.tint)));
-            stop.tints = n.rgb.map(|ink| TintSource { stop: stop.color, ink });
+            stop.tints = n.rgb.map(|ink| TintSource { shown: stop.color, ink });
             spots.push(n);
         }
         self.gradient.stops.push(stop);
@@ -350,8 +350,17 @@ enum InkRank {
     BrushStop,
 }
 
-/// The color of each named color, by name, and its rank.
-type Inks = HashMap<String, (Color, InkRank)>;
+/// A named color that the art defines.
+#[derive(Clone, Copy)]
+struct ArtInk {
+    color: Color,
+    rank: InkRank,
+    /// The RGB color of a spot ink that has one beside `color` ([`Named::rgb`]).
+    rgb: Option<Color>,
+}
+
+/// Each named color, by name.
+type Inks = HashMap<String, ArtInk>;
 
 /// The section of brush art being read: its name, once read, and the colors found outside brush art.
 struct BrushArtInks {
@@ -359,13 +368,13 @@ struct BrushArtInks {
     page: Inks,
 }
 
-/// Keep `color` for `name` in `inks` unless it has one of the same rank or an earlier one.
-fn keep_ink(inks: &mut Inks, name: &str, color: Color, rank: InkRank) {
+/// Keep `ink` for `name` in `inks` unless it has one of the same rank or an earlier one.
+fn keep_ink(inks: &mut Inks, name: &str, ink: ArtInk) {
     match inks.get_mut(name) {
-        Some(kept) if rank < kept.1 => *kept = (color, rank),
+        Some(kept) if ink.rank < kept.rank => *kept = ink,
         Some(_) => {}
         None => {
-            inks.insert(name.to_string(), (color, rank));
+            inks.insert(name.to_string(), ink);
         }
     }
 }
@@ -435,14 +444,25 @@ impl ColorNames {
         }
         let mut sections: Vec<_> = self.brush_art.into_iter().filter(|(name, _)| used.contains(name.as_str())).map(|(_, art)| art).collect();
         sections.sort_by_key(|(place, _)| *place);
-        for (name, (color, rank)) in sections.into_iter().flat_map(|(_, inks)| inks) {
-            keep_ink(&mut self.inks, &name, color, rank);
+        for (name, ink) in sections.into_iter().flat_map(|(_, inks)| inks) {
+            keep_ink(&mut self.inks, &name, ink);
         }
         let mut names = Names::new(self.decoder.encoding);
         names.cmyk = self.decoder.cmyk;
         names.process = Arc::new(self.process.into_iter().chain(palette.process_names()).collect());
         names.add_inks(palette.colors());
-        names.add_inks(self.inks.into_iter().map(|(name, (color, _))| (name, color)));
+        names.add_inks(self.inks.iter().map(|(name, ink)| (name.clone(), ink.color)));
+        if names.cmyk {
+            // The palette's go before the art's, and each only with the CMYK color that the name has.
+            let art = self.inks.into_iter().filter_map(|(name, ink)| Some((name, ink.color, ink.rgb?)));
+            let mut sources = HashMap::new();
+            for (name, shown, rgb) in palette.sources.iter().cloned().chain(art) {
+                if names.inks.get(&name) == Some(&shown) && !names.is_process(&name) {
+                    sources.entry(name).or_insert(rgb);
+                }
+            }
+            names.sources = Arc::new(sources);
+        }
         names
     }
 
@@ -500,7 +520,7 @@ impl ColorNames {
             (false, true) => InkRank::ArtStop,
             (true, true) => InkRank::BrushStop,
         };
-        keep_ink(&mut self.inks, &n.name, n.color, rank);
+        keep_ink(&mut self.inks, &n.name, ArtInk { color: n.color, rank, rgb: n.rgb });
     }
 
     /// [`Self::token`], with the names in the strings of a version 7 pattern's layer when `outer`.

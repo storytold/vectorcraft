@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, ColorSettings, Intent, Model, Policy, ProofTarget};
 use vectorcraft_color::recolor::Neutral;
+use vectorcraft_color::swatch::InkColor;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::dimension::DimensionInk;
@@ -645,29 +646,21 @@ fn mode_converter(mode: ColorMode, intent: Option<Intent>, grays: Grays) -> impl
     }
 }
 
-/// The name and color of each global swatch of `d`, for [`mode_color`].
-fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, Color> {
+/// The name of each global swatch of `d` and what its links show ([`vectorcraft_doc::Document::own_ink`]),
+/// for [`mode_color`].
+fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, InkColor> {
     let mut first = BTreeMap::new();
     for w in d.swatches_iter() {
         // An ineligible first record still shadows a later global solid of the same name.
         first.entry(w.name.as_str()).or_insert(w);
     }
-    first
-        .into_values()
-        .filter_map(|w| {
-            if !w.global {
-                return None;
-            }
-            let Paint::Solid { color, swatch: None, .. } = &w.paint else { return None };
-            Some((w.name.clone(), d.linked_color(*color, w.spot)))
-        })
-        .collect()
+    first.into_values().filter_map(|w| Some((w.name.clone(), d.own_ink(w)?))).collect()
 }
 
 /// The color Document Color Mode gives `col` (swatch link `link`): a tint of a global swatch in
 /// `bases` (already converted) is that swatch's color at its tint; any other color goes through
 /// `conv` ([`mode_converter`]).
-fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, Color>, conv: &dyn Fn(&Color) -> Color) -> Color {
+fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, InkColor>, conv: &dyn Fn(&Color) -> Color) -> Color {
     match link.and_then(|(name, tint)| Some((bases.get(name)?, tint))) {
         Some((base, tint)) if tint < 1.0 => base.tinted(tint),
         _ => conv(col),
@@ -704,6 +697,12 @@ pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode,
 /// Every color of `d` that [`set_color_mode`] converts, converted with `conv` → how many colors of
 /// the art changed, as [`set_color_mode`] counts them.
 fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) -> usize {
+    // The inks whose tints are mixed from an RGB color, which follows their converted CMYK color.
+    let sourced: BTreeMap<String, Color> = if d.tint_sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        global_bases(d).into_iter().filter_map(|(name, ink)| Some((name, ink.tints?))).collect()
+    };
     for sw in d.swatches_iter_mut() {
         match &mut sw.paint {
             Paint::Solid { color, .. } => *color = conv(color),
@@ -719,6 +718,11 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
             }
             _ => {}
         }
+    }
+    for (name, ink) in &sourced {
+        // A conversion to CMYK leaves the tints their RGB color.
+        let ink = Some(conv(ink)).filter(|c| matches!(c, Color::Rgb { .. })).unwrap_or(*ink);
+        d.set_tint_source(name, ink);
     }
     // Tints are their converted swatch's colour at their tint (exact ink percentages).
     let bases = global_bases(d);
@@ -809,7 +813,28 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         }
         _ => false,
     });
+    // The gradient stops of these inks mix their tints from the same color.
+    if !sourced.is_empty() {
+        super::swatch::map_all_paints(d, &mut |p| {
+            let mut p = matches!(p, Paint::Gradient(_)).then(|| p.clone())?;
+            source_stops(&mut p, &bases).then_some(p)
+        });
+    }
     in_art
+}
+
+/// Give the gradient stops of `p` that are linked to one of `bases` the source of its tints
+/// ([`InkColor::stop_source`]) → whether one changed.
+fn source_stops(p: &mut Paint, bases: &BTreeMap<String, InkColor>) -> bool {
+    let Paint::Gradient(g) = p else { return false };
+    let mut changed = false;
+    for stop in &mut g.gradient.stops {
+        let Some(base) = stop.swatch.as_ref().and_then(|name| bases.get(name)) else { continue };
+        let source = base.stop_source(stop);
+        changed |= stop.tints != source;
+        stop.tints = source;
+    }
+    changed
 }
 
 /// Apply the color management policies of Edit → Color Settings to `d`, a document being opened:
