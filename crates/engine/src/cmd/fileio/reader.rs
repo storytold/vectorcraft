@@ -118,8 +118,9 @@ impl FileInput {
 }
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
-/// a reader that takes parts of it, so its caller can leave it on disk ([`FileInput::File`]). `false`
-/// for a file that import options or an importer plug-in may take: those are handed the whole file.
+/// a reader that can take it from disk ([`FileInput::File`]). Text and RTF readers check the size
+/// on disk before reading the whole file. Returns `false` when import options or an importer
+/// plug-in may take the file, since those are handed the whole file.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     !load::gives_import_options(p) && (crate::cmd::place::text_in_parts(name, head) || load::read_in_parts(name, head).is_some())
 }

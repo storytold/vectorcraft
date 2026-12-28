@@ -332,7 +332,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     }
     check_import_size(path, false)?;
     let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
-    let input: FileInput = match open_in_parts(app, path, &Value::Null)? {
+    let input: FileInput = match open_in_parts(app, path, &Value::Null, false)? {
         Some(file) => file.into(),
         None => {
             let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
@@ -1119,16 +1119,16 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
 }
 
 /// Probes a document for a reader that takes it in parts. Changes and cancellation stop the open.
-/// Other probe failures fall back to the whole-file read, which reports its own errors. A text file
-/// whose options are asked for first is read whole because the dialog keeps its bytes until it is answered.
-fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<OpenFile>, String> {
+/// Other probe failures fall back to a whole-file read. If `ask_options` is true, a text file
+/// that needs import options is read whole so the dialog can keep its bytes.
+fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool) -> Result<Option<OpenFile>, String> {
     let Some(open) = &app.services.open_source else { return Ok(None) };
     let file = match open(path) {
         Ok(file) => file,
         Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
         Err(_) => return Ok(None),
     };
-    let document = opens_as_content(path, file.head()).is_none() && !crate::dialogs::text_import::asks(app, path, file.head(), p);
+    let document = opens_as_content(path, file.head()).is_none() && !(ask_options && crate::dialogs::text_import::asks(app, path, file.head(), p));
     Ok((document && fileio::opens_in_parts(path, file.head(), p)).then_some(file))
 }
 
@@ -1223,7 +1223,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     check_import_size(path, false)?;
     crate::opening::note_read(app, path);
     // Such a file has no options to ask for first.
-    if let Some(file) = open_in_parts(app, path, p)? {
+    if let Some(file) = open_in_parts(app, path, p, true)? {
         if background {
             let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
             return Ok(crate::opening::start_with(app, path, file, params));
@@ -1392,10 +1392,15 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
     open_path(&mut app, &rtf).unwrap();
     assert_eq!(app.session.doc().unwrap().doc.title, "letter.rtf");
     assert_eq!(whole.take(), [""; 0]);
-    // A text file is read whole for the dialog that asks for its options.
     let text = folder.join("notes.txt").to_string_lossy().into_owned();
     std::fs::write(&text, b"one two").unwrap();
     let open = app.session.documents().len();
+    open_unasked(&mut app, &text).unwrap();
+    assert_eq!(app.session.documents().len(), open + 1);
+    assert!(whole.borrow().is_empty());
+    app.run("file.close", json!({})).unwrap();
+
+    // The dialog that asks for its options keeps the whole file.
     open_path(&mut app, &text).unwrap();
     assert_eq!(whole.take(), [text]);
     assert!(app.any_dialog_open());
@@ -1534,7 +1539,7 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`; with `background`, it is decoded off the UI thread.
 fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
-    if let Some(file) = open_in_parts(app, path, &Value::Null)? {
+    if let Some(file) = open_in_parts(app, path, &Value::Null, false)? {
         if background {
             return Ok(crate::opening::start_template(app, path, file));
         }

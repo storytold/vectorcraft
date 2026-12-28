@@ -78,7 +78,7 @@ impl Seek for DetachedReader {
             SeekFrom::End(by) => self.file.len().checked_add_signed(by),
             SeekFrom::Current(by) => self.at.checked_add_signed(by),
         };
-        self.at = at.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a seek before the start of the file"))?;
+        self.at = at.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a seek outside the range of offsets"))?;
         Ok(self.at)
     }
 }
@@ -118,8 +118,13 @@ mod tests {
             assert_eq!(part, bytes[at..at + 4], "4 bytes at {at}");
         }
         assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0, "at the end");
-        assert_eq!(reader.seek(SeekFrom::End(-1)).unwrap(), bytes.len() as u64 - 1);
+        let last = bytes.len() as u64 - 1;
+        assert_eq!(reader.seek(SeekFrom::End(-1)).unwrap(), last);
         assert!(reader.seek(SeekFrom::Current(-(bytes.len() as i64))).is_err());
+        assert_eq!(reader.stream_position().unwrap(), last);
+        reader.seek(SeekFrom::Start(u64::MAX)).unwrap();
+        assert!(reader.seek(SeekFrom::Current(1)).is_err());
+        assert_eq!(reader.stream_position().unwrap(), u64::MAX);
         reader.seek(SeekFrom::End(9)).unwrap();
         assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0, "past the end");
     }

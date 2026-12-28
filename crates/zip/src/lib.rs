@@ -477,6 +477,36 @@ mod limit_tests {
         assert_eq!(Archive::open_parts(zip.len() as u64 + 9, |_, _| Some(vec![]), 8).err(), Some(ReadError::Damaged(String::new())));
     }
 
+    #[test]
+    fn an_unreadable_directory_is_damage() {
+        let zip = store(&[("a.txt", "first")]).unwrap();
+        let directory = u32_at(&zip, zip.len() - 6).unwrap() as usize;
+        let part = |at: u64, len: usize| {
+            let at = at as usize;
+            if at == directory { None } else { zip.get(at..at + len).map(<[u8]>::to_vec) }
+        };
+        assert_eq!(Archive::open_parts(zip.len() as u64, part, 8).err(), Some(ReadError::Damaged(String::new())));
+    }
+
+    #[test]
+    fn unreadable_file_data_is_damage() {
+        let name = "a.txt";
+        let bytes = [b'a'; 128];
+        let files = [(name, bytes)];
+        for (zip, method) in [(store(&files).unwrap(), 0), (deflate(&files, FIXED_TIME, || false).unwrap(), 8)] {
+            let failing = AtomicBool::new(false);
+            let data_at = 30 + name.len();
+            let part = |at: u64, len: usize| {
+                let at = at as usize;
+                if failing.load(Ordering::Relaxed) && at + len > data_at { None } else { zip.get(at..at + len).map(<[u8]>::to_vec) }
+            };
+            let archive = Archive::open_parts(zip.len() as u64, part, 8).unwrap();
+            assert_eq!(archive.entry(name).unwrap().method, method);
+            failing.store(true, Ordering::Relaxed);
+            assert_eq!(archive.read(name, bytes.len()), Err(ReadError::Damaged(name.into())), "method {method}");
+        }
+    }
+
     /// The directory's size is the one the archive's end record gives, 10 bytes from its end.
     #[test]
     fn the_directory_size_is_the_one_the_archive_records() {

@@ -90,7 +90,9 @@ impl Seek for Watched {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
-    use vectorcraft_doc::cancel::{CancelToken, scope};
+    use std::rc::Rc;
+
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
     use vectorcraft_doc::source::OpenFile;
 
     use super::*;
@@ -214,5 +216,18 @@ mod tests {
         let (_dir, file) = on_disk(&bytes);
         assert!(!rtf::is_rtf(Source::File(&file)).unwrap());
         assert!(!rtf::is_rtf(Source::Borrowed(&bytes)).unwrap());
+    }
+
+    #[test]
+    fn a_canceled_search_for_an_rtf_header_returns_canceled() {
+        // Leave white space after the first progress report.
+        let mut bytes = vec![b' '; 2 << 20];
+        bytes.extend_from_slice(br"{\rtf1 words}");
+        let (_dir, file) = on_disk(&bytes);
+        let token = CancelToken::new();
+        let during_read = token.clone();
+        let sink: ProgressSink = Rc::new(move |_, _, _| during_read.cancel());
+        let found = scope(&token, Some(sink), || rtf::is_rtf(Source::File(&file)));
+        assert!(matches!(found, Err(SourceError::Cancelled)));
     }
 }

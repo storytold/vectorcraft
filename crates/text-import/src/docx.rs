@@ -184,8 +184,8 @@ pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, So
 }
 
 /// The text of the Word document `file` (a ZIP package) with its character and paragraph formatting
-/// and its pictures, and warnings about what it changed. Of a file on disk, only the list of its
-/// parts and the parts that are placed are read.
+/// and its pictures, and warnings about what it changed. For a file on disk, the list of parts
+/// and the parts needed for import are read on demand.
 pub fn import(file: FileSource<'_>, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     import_within(file, pictures::Limits::default(), readers, cmd)
 }
