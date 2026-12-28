@@ -190,10 +190,16 @@ or a script it runs saves that document itself, the documents after it are confi
 success before the work it starts is refused, for example the save after an answer to Save Changes: the refusal then
 shows in the status bar (`ui.inspect` → `ui.status`) or in a message dialog (`ui.inspect` → `dialogs`), so check both
 after such a confirm. The person at the keyboard is not confined: files opened from the command line, Finder or a file dialog, and everything done with the
-mouse and keyboard, work as usual, except that a dialog the person answers in the same frame as a `ui.dialog.*` request
+mouse and keyboard, work as usual, except in these cases. A dialog the person answers in the same frame as a `ui.dialog.*` request
 that was not refused, in the first frame drawn after one that a hidden window took, or while the app still carries out
-a request's OK, is confined as the request is. The preferences that move
-folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
+a request's OK, is confined as the request is. When the person answers a dialog that holds a file or folder path
+from a request or injected input, the work stays inside the roots. A follow-up dialog that uses the same path keeps
+the limit. To lift it, type or choose a different path in each field that holds a path from automation, or dismiss
+the dialog and start again. A parameter dialog that a request opened with fixed parameters (a `__params` of
+`ui.paramDialog` that is not empty) runs its command inside the roots whoever answers it and whatever its fields hold;
+only dismissing it lifts the limit. A path the app fills in from its own defaults keeps the person's usual access.
+In Preferences, OK and Apply check each folder value supplied by automation against the window's roots.
+The preferences that move folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
 reads only what is inside it, not what links lead to outside it, until the person clears the field in Preferences,
@@ -1317,9 +1323,10 @@ example `format` takes `jpeg`, and the size is `size` or `width` and `height` in
 100%), `kbps` (the download speed the panes' times use), `colorSelection` (the color table's selected colors), `path`
 (the file Save… writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the
 settings and saves. On desktop, it writes to `path` when set; otherwise, a save panel asks for the image's path, or the
-page's path with HTML output. Setting `path` first saves without a panel. On the web, it ignores `path` and downloads
-the files under the export's own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is
-Done: it remembers the settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
+page's path with HTML output. Slice images go to the images folder beside that path, even when there is only one.
+Setting `path` first saves without a panel. On the web, it ignores `path` and downloads the files under the export's
+own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the
+settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
 dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
 The dialog converts `size` to those settings when it saves. `file.saveForWeb.browser` writes the HTML page to a
 temporary folder and opens it in the default browser (desktop). Both return the export's `warnings`, and the status bar

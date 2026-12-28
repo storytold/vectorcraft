@@ -152,6 +152,7 @@ impl Session {
             depth: 0,
             suppress_step_subject: false,
             replaying: false,
+            drawn_by_hand: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
             setter: vectorcraft_doc::process_setting::Setter::unique(),

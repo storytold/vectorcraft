@@ -12,8 +12,10 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 
 use super::fountain;
+use super::portion::MemoryCheck;
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::swatches::FreeSwatchNames;
 use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeId, NodeKind};
 
@@ -24,7 +26,7 @@ const MAX_DEPTH: usize = 256;
 const HAIRLINE: f64 = 0.25;
 /// The widest outline the CDR importer draws, in points.
 pub(super) const MAX_OUTLINE_WIDTH: f64 = 1000.0;
-/// Stops of editable gradients placed during a CDR import, master copies included.
+/// Stops of editable gradients placed for each chunk of a drawing, master copies included.
 const MAX_FOUNTAIN_STOPS: usize = 262_144;
 
 #[cfg(test)]
@@ -39,7 +41,18 @@ fn count_name() {
     NAMES.with(|n| n.set(n.get() + 1));
 }
 
+/// Maps the objects of a drawing. The totals it allows hold for each of the drawing's chunks.
 pub(super) struct Builder {
+    /// How many chunks the drawing has.
+    pub(super) chunks: Chunks,
+    /// Whether mapping the drawing checks the free memory.
+    pub(super) checks_memory: bool,
+    /// How often the free memory was checked ([`Self::take_room`]).
+    pub(super) memory_checks: usize,
+    /// Checks the free memory for the bitmaps stored ([`Self::has_memory_for_pixels`]).
+    pub(super) pixel_memory: MemoryCheck,
+    /// The memory ran out, so what follows is left out and the import fails.
+    pub(super) no_memory: bool,
     pub(super) doc: Document,
     /// What mapping left out, as the reader's warning kinds.
     pub(super) notes: Vec<Warning>,
@@ -48,8 +61,8 @@ pub(super) struct Builder {
     /// What copies of master art onto the pages may still take ([`super::MAX_MASTER_COPIES`] at
     /// the start).
     pub(super) copies_left: usize,
-    /// How many anchors and objects the document may still get ([`super::room::Room::FULL`] at the
-    /// start).
+    /// How many anchors and objects the document may still get ([`super::room::Room::in_chunks`] at
+    /// the start).
     pub(super) room: super::room::Room,
     /// Horizontal and vertical guidelines, as guides of the pages' artboards.
     pub(super) guide_list: Vec<Guide>,
@@ -76,6 +89,8 @@ pub(super) struct Builder {
     /// How many pixels of 1-bit bitmaps may still be stored again in other colors
     /// ([`super::bitmaps::MAX_RECOLORED_PIXELS`] at the start).
     pub(super) recolored_left: u64,
+    /// A bitmap in new colors was left out because its pixels did not fit in `recolored_left`.
+    pub(super) recolored_cut: bool,
     /// The pattern swatches already made for fills of tiles.
     pub(super) patterns: super::tiles::Made,
     /// The pattern swatches already made for vector pattern fills.
@@ -128,6 +143,8 @@ pub(super) struct Builder {
     pub(super) blend_path_costs: HashMap<*const cd::BlendPath, usize>,
     /// Work left for key copies, searches along blend paths, and flattened spine points.
     pub(super) blend_copies_left: usize,
+    /// A blend went without what [`Self::blend_copies_left`] had no room for.
+    pub(super) blend_copies_cut: bool,
     /// A blend has settings that a live blend does not have or only comes near to.
     pub(super) blends_approximated: bool,
     /// The hidden copies of the objects that two live blends of one chain share.
@@ -156,15 +173,27 @@ pub(super) struct Builder {
 }
 
 impl Builder {
+    /// A builder with the limits of one chunk.
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::in_chunks(Chunks::default())
+    }
+
+    /// A builder with the import limits for each of a drawing's `chunks`.
+    pub(super) fn in_chunks(chunks: Chunks) -> Self {
         let doc = Document::new(1.0, 1.0);
         Builder {
+            chunks,
+            checks_memory: chunks != Chunks::default(),
+            memory_checks: 0,
+            pixel_memory: MemoryCheck::default(),
+            no_memory: false,
             names: doc.free_swatch_names(),
             doc,
             notes: Vec::new(),
             pages_cut: false,
-            copies_left: super::MAX_MASTER_COPIES,
-            room: super::room::Room::FULL,
+            copies_left: chunks.count(super::MAX_MASTER_COPIES),
+            room: super::room::Room::in_chunks(chunks),
             guide_list: Vec::new(),
             guide_paths: Vec::new(),
             hidden_guides: Vec::new(),
@@ -176,13 +205,14 @@ impl Builder {
             spots_cut: false,
             bitmaps: HashMap::new(),
             bitmaps_seen: HashSet::new(),
-            recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
+            recolored_left: chunks.most(super::bitmaps::MAX_RECOLORED_PIXELS),
+            recolored_cut: false,
             patterns: HashMap::new(),
             vector_patterns: HashMap::new(),
             pattern_drawings: HashMap::new(),
-            pattern_art_left: super::vector_tiles::MAX_PATTERN_ART,
+            pattern_art_left: chunks.count(super::vector_tiles::MAX_PATTERN_ART),
             pattern_scale: 1.0,
-            cells_left: super::tiles::MAX_ALL_CELLS,
+            cells_left: chunks.count(super::tiles::MAX_ALL_CELLS),
             pattern_inks_lost: false,
             bitmaps_left_out: 0,
             text_left_out: 0,
@@ -191,13 +221,14 @@ impl Builder {
             text_strokes_approximated: false,
             text_repaired: false,
             text_straightened: false,
-            text_paths_left: super::text::MAX_TEXT_PATHS,
+            text_paths_left: chunks.count(super::text::MAX_TEXT_PATHS),
             text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             fountain_approximated: false,
             blends: super::blends::Chains::new(),
             blend_path_costs: HashMap::new(),
-            blend_copies_left: super::blends::MAX_COPIES,
+            blend_copies_left: chunks.count(super::blends::MAX_COPIES),
+            blend_copies_cut: false,
             blends_approximated: false,
             shared_copies: HashSet::new(),
             blend_step_locks_lost: false,
@@ -207,9 +238,9 @@ impl Builder {
             shadows_left_out: false,
             shadow_inks_lost: false,
             opacity_pictures: super::effects::OpacityPictures::new(),
-            arrows: super::arrows::Made::new(),
+            arrows: super::arrows::Made::in_chunks(chunks),
             thin_heads: false,
-            fountain_stops_left: MAX_FOUNTAIN_STOPS,
+            fountain_stops_left: chunks.count(MAX_FOUNTAIN_STOPS),
         }
     }
 
@@ -290,6 +321,9 @@ impl Builder {
     }
 
     fn objects_at(&mut self, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Vec<Arc<Node>> {
+        if self.no_memory {
+            return Vec::new();
+        }
         if depth > MAX_DEPTH {
             self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
@@ -299,6 +333,10 @@ impl Builder {
         // How many nodes `out` had before each object was mapped.
         let mut starts = vec![0; objects.len()];
         for (i, o) in objects.iter().enumerate().rev() {
+            // The import fails, so what is made from here on is not used.
+            if self.no_memory {
+                break;
+            }
             if let Some(start) = starts.get_mut(i) {
                 *start = out.len();
             }
@@ -986,7 +1024,16 @@ mod tests {
         let max = super::super::MAX_SPOTS;
         let links = |spots: usize| {
             let d = filled((0..spots).map(|i| ink(i, 0.5)));
-            let (doc, warnings, _) = super::super::build(&d, &[], &[], super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
+            let (doc, warnings, _) = super::super::build(
+                &d,
+                (&[], &[]),
+                super::super::Portion::default(),
+                super::super::note,
+                super::super::PAGES_CUT,
+                super::super::BITMAPS_CUT,
+                None,
+            )
+            .unwrap();
             let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
             let layer = doc.layers.first().unwrap().children().unwrap();
             let mut plain = 0;

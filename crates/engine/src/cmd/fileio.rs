@@ -44,15 +44,21 @@ pub mod eps;
 mod export;
 pub(crate) use freehand::{freehand_font, seat_shape};
 
-/// Maximum input accepted by the FreeHand reader, in bytes.
+/// The bytes after which a file that is read whole is refused when it is a FreeHand drawing. Where the
+/// free memory is known, a drawing may have any number of chunks, so this is `usize::MAX`. Elsewhere, as
+/// in the web app, a drawing is one chunk, and this is the limit of its reader.
 pub fn freehand_input_limit() -> usize {
-    vectorcraft_freehand::Limits::default().max_input
+    match vectorcraft_doc::source::free_memory() {
+        Some(_) if !cfg!(target_family = "wasm") => usize::MAX,
+        _ => vectorcraft_freehand::Limits::default().max_input,
+    }
 }
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
 pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
+pub use importer::MAX_HELD_DRAWING;
 mod in_order;
 mod legacy_ai;
 mod load;
@@ -115,6 +121,7 @@ pub(crate) use export::{
 pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
 use load::err;
+pub(crate) use load::format_in_parts;
 pub(crate) use load::import_svg;
 use load::is_loss_of;
 pub(crate) use load::is_placeholder;
@@ -122,6 +129,7 @@ pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
 pub(crate) use load::load_shared_with;
 pub(crate) use load::load_source;
+pub(crate) use load::load_source_with;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
@@ -199,6 +207,12 @@ pub use vectorcraft_format::write_atomic;
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;
+
+/// Converts a layer comp cancellation message to the engine's cancellation error.
+pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
+    let cancelled = vectorcraft_doc::cancel::Cancelled;
+    (error == cancelled.to_string()).then_some(cancelled.into())
+}
 
 mod access;
 mod commands;

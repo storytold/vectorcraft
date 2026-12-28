@@ -52,7 +52,7 @@ mod prefs;
 mod tests;
 pub(crate) mod view;
 
-pub(crate) use control::DialogWork;
+pub(crate) use control::{DialogWork, TypedText};
 pub use fonts::MAX_RECENT_FONTS;
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.

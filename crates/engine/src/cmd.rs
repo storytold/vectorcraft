@@ -1014,6 +1014,9 @@ pub use patterncmds::selected_repeats;
 /// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
 
+/// The reason Make Repeater gives for text that would show no letter in the path it would fill.
+pub use repeater::REPEATER_LARGEST_IS_TEXT;
+
 /// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
 pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 

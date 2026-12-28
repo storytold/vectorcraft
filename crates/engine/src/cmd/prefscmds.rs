@@ -5,16 +5,52 @@
 //! label, value kind and where people change it ([`PrefControl`]). The Preferences dialog renders from it and
 //! `prefs.set` validates with it.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
+use crate::file_access::{self, AutomationRoots};
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::process_setting::SavedSetting;
 use vectorcraft_doc::{GridPrefs, Unit};
 use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
+
+/// The roots that some folder preferences keep to while the rest are saved with the caller's access.
+struct FolderRoots {
+    roots: Arc<AutomationRoots>,
+    keys: Vec<&'static str>,
+}
+
+thread_local! {
+    /// What [`with_folder_roots`] put in force on this thread.
+    static FOLDER_ROOTS: RefCell<Option<FolderRoots>> = const { RefCell::new(None) };
+}
+
+/// Runs `run`, a `prefs.set`, with the folder preferences `keys` kept inside `roots` as well as inside the roots in
+/// force. The other preferences keep the caller's access.
+pub fn with_folder_roots<T>(roots: Arc<AutomationRoots>, keys: Vec<&'static str>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<FolderRoots>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FOLDER_ROOTS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(FOLDER_ROOTS.with(|slot| slot.replace(Some(FolderRoots { roots, keys }))));
+    run()
+}
+
+/// The roots that [`with_folder_roots`] keeps the folder preference `key` to, narrowed to those in force.
+fn extra_folder_roots(key: &str) -> Option<Arc<AutomationRoots>> {
+    let extra = FOLDER_ROOTS.with(|slot| {
+        let held = slot.borrow();
+        held.as_ref().filter(|held| held.keys.contains(&key)).map(|held| held.roots.clone())
+    })?;
+    Some(file_access::current().map_or_else(|| extra.clone(), |current| current.intersect(&extra)))
+}
 
 /// What kind of value a preference holds.
 #[derive(Clone, Copy, Debug)]
@@ -915,14 +951,14 @@ impl Prefs {
 
     /// The folders the app reads (fonts, plug-ins) or writes (Data Recovery copies, the Templates
     /// folder it makes for its dialogs) on its own, with the access each needs.
-    fn folders_mut(&mut self) -> [(&mut String, &'static [crate::file_access::Access]); 4] {
+    fn folders_mut(&mut self) -> [(&'static str, &mut String, &'static [crate::file_access::Access]); 4] {
         use crate::file_access::Access;
         [
-            (&mut self.fonts_folder, &[Access::Read][..]),
-            (&mut self.plugins_folder, &[Access::Read][..]),
+            ("fontsFolder", &mut self.fonts_folder, &[Access::Read][..]),
+            ("pluginsFolder", &mut self.plugins_folder, &[Access::Read][..]),
             // Data Recovery lists and restores what is in its folder too.
-            (&mut self.recovery_folder, &[Access::Write, Access::Read][..]),
-            (&mut self.templates_folder, &[Access::Write][..]),
+            ("recoveryFolder", &mut self.recovery_folder, &[Access::Write, Access::Read][..]),
+            ("templatesFolder", &mut self.templates_folder, &[Access::Write][..]),
         ]
     }
 
@@ -932,17 +968,20 @@ impl Prefs {
     /// followed ([`Prefs::folders_mut`]'s order). Nothing is refused without roots, nor a folder
     /// cleared or kept.
     pub(crate) fn keep_folders(&self, next: &mut Prefs) -> (Vec<String>, [Option<PathBuf>; 4]) {
+        let roots = file_access::current();
+        self.keep_folders_with(next, |_| roots.clone())
+    }
+
+    fn keep_folders_with(&self, next: &mut Prefs, roots_for: impl Fn(&str) -> Option<Arc<AutomationRoots>>) -> (Vec<String>, [Option<PathBuf>; 4]) {
         let mut refused = vec![];
         let mut allowed = [const { None }; 4];
-        let Some(roots) = crate::file_access::current() else {
-            return (refused, allowed);
-        };
         let mut before = self.clone();
-        for (((old, _), (new, access)), allowed) in before.folders_mut().into_iter().zip(next.folders_mut()).zip(&mut allowed) {
+        for (((_, old, _), (key, new, access)), allowed) in before.folders_mut().into_iter().zip(next.folders_mut()).zip(&mut allowed) {
             let folder = new.trim();
             if folder.is_empty() || folder == old.trim() {
                 continue;
             }
+            let Some(roots) = roots_for(key) else { continue };
             match access.iter().map(|a| roots.check_resolved(folder, *a)).collect::<std::result::Result<Vec<_>, _>>() {
                 Ok(found) => *allowed = found.into_iter().next(),
                 Err(e) => {
@@ -961,7 +1000,6 @@ impl Prefs {
     /// startup). A saved record about another folder leaves the folder confined with no known place.
     /// A folder kept as it was keeps its record, whoever sets the preferences.
     pub(crate) fn note_confined_folders(&self, next: &mut Prefs, allowed: &[Option<PathBuf>; 4]) {
-        let confined = crate::file_access::current().is_some();
         let note = |old: &str, old_record: &Option<ConfinedFolder>, new: &str, record: &mut Option<ConfinedFolder>, real: &Option<PathBuf>| {
             let folder = new.trim();
             // A request passes on the record these preferences hold: any other was read with `next`.
@@ -971,7 +1009,7 @@ impl Prefs {
                 old_record.clone().or(saved)
             } else if saved.is_some() {
                 saved
-            } else if confined && !folder.is_empty() {
+            } else if real.is_some() {
                 Some(ConfinedFolder::chosen(folder, real.as_deref()))
             } else {
                 old_record.as_ref().map(|_| ConfinedFolder::lifted(folder))
@@ -998,7 +1036,8 @@ impl Prefs {
             if path.is_empty() || saved[key.as_str()].as_str().is_some_and(|s| s.trim() == path) {
                 continue;
             }
-            check(path)?;
+            let roots = extra_folder_roots(key);
+            file_access::confine(roots.as_ref(), || check(path))?;
         }
         Ok(())
     }
@@ -1064,6 +1103,10 @@ impl Session {
             log::warn!("{e}");
         }
         self.prefs.note_confined_folders(&mut p, &allowed);
+        self.install_prefs(p, publish);
+    }
+
+    fn install_prefs(&mut self, mut p: Prefs, publish: bool) {
         // Tool settings and defaults saved by an earlier version are updated once.
         p.migrate_tool_settings();
         p.migrate_defaults();
@@ -1569,11 +1612,13 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     let document_units = switch_or(p, "documentUnits", true, "prefs.set")?;
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad("prefs.set", e))?;
-    if let Some(e) = s.prefs.keep_folders(&mut next).0.into_iter().next() {
+    let (refused, allowed) = s.prefs.keep_folders_with(&mut next, |key| extra_folder_roots(key).or_else(file_access::current));
+    if let Some(e) = refused.into_iter().next() {
         return Err(EngineError::Other(e));
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
-    s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
+    s.prefs.note_confined_folders(&mut next, &allowed);
+    s.install_prefs(next, values.contains_key("trimInnerStrokeLobes"));
     // A grid set to the size the preferences already have still replaces the one a document was saved with.
     if values.contains_key("gridlineEvery") || values.contains_key("gridSubdivisions") {
         s.apply_grid_to_documents();

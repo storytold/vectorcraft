@@ -770,6 +770,11 @@ impl FontFace {
             gid.and_then(|g| self.vertical_glyph(g)).map_or(0.38, |(advance, origin)| (origin - advance * 0.5) / self.upem)
         })
     }
+    /// Give the face `centre` as its [`Self::ideographic_centre`], which nothing has read yet.
+    #[cfg(test)]
+    pub(crate) fn set_ideographic_centre(&self, centre: f64) {
+        assert_eq!(self.ideographic_centre.set(centre), Ok(()), "the face's own centre was read before");
+    }
     /// The ideographic character face as margins inside the em box ([`IcfMargins`]): from the
     /// font's BASE table as the OpenType baseline tags define it (`icfb`, `icft` against `ideo`,
     /// `idtp`), else, as that definition allows, from the bounds of some ideographs and kana

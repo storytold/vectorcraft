@@ -906,6 +906,9 @@ impl Session {
             return None;
         }
         let rotate_rel = if is_xform { self.rotate_pivot_rel.take() } else { None };
+        let selecting =
+            (self.drawn_by_hand && !self.prefs.select_newly_drawn_objects).then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
+        let (id, params) = selecting.as_ref().map_or((id, params), |(id, params)| (*id, params));
         let (rec_id, recorded_params) = if id == "object.transform"
             && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
         {
@@ -1038,6 +1041,13 @@ impl Session {
     /// Whether saved steps are playing ([`Session::set_replaying`]).
     pub fn replaying(&self) -> bool {
         self.replaying
+    }
+
+    /// Whether the commands that run now draw what a person draws with a tool or in its dialog. Their
+    /// `select: false` then comes from Select Newly Drawn Objects, and the Action Studio list leaves it
+    /// out. A dialog that draws sets it around its command, and puts back the value this returns.
+    pub fn set_drawn_by_hand(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.drawn_by_hand, on)
     }
 
     /// Note that journal entry `id` with `params` drew a shape ([`DRAWS_SHAPE`], also on the active

@@ -782,7 +782,10 @@ fn confirm(
     // General › Constrain Angle, turned about the click (a grid's reference point, the other shapes' anchor).
     let (id, params) = vectorcraft_engine::perspective_click(&app.session, id, &params, click.at)
         .unwrap_or_else(|| (id.to_owned(), vectorcraft_engine::constrain_click(&app.session, id, params, click.at)));
-    app.run(&id, params)?;
+    let outer = app.session.set_drawn_by_hand(true);
+    let drawn = app.run(&id, params);
+    app.session.set_drawn_by_hand(outer);
+    drawn?;
     if let Some(options) = options {
         set_options(app, kind, options)?;
     }

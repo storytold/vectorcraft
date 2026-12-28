@@ -25,13 +25,14 @@ use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
 use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
-use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
+use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::background::Lane;
+use crate::dialogs::import_opens::Held;
 use crate::export_progress::Shown;
 use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
@@ -284,8 +285,19 @@ pub struct ReadOrigin {
 /// A file read before it is placed ([`Placing::bytes_next`]).
 pub(crate) struct GivenFile {
     pub(crate) path: String,
-    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) file: Held,
     pub(crate) origin: ReadOrigin,
+}
+
+impl GivenFile {
+    /// `job` placing this file.
+    pub(crate) fn given_to(self, job: PlaceJob) -> PlaceJob {
+        let job = match self.file {
+            Held::Bytes(bytes) => job.with_bytes(bytes),
+            Held::OnDisk(file) => job.with_file(file),
+        };
+        job.read_when(self.origin.stamp)
+    }
 }
 
 /// The files being read for Place, in the order they were started.
@@ -427,7 +439,7 @@ pub fn start(app: &mut VectorcraftApp, p: &Value, dropped: bool) -> Result<Value
     let given = given_file(app, p);
     let mut job = app.session.prepare_place(p).map_err(|e| e.to_string())?;
     if let Some(file) = given {
-        job = job.with_bytes(file.bytes).read_when(file.origin.stamp);
+        job = file.given_to(job);
     }
     let name = job.name();
     let insertion = Insertion::of(app).ok_or("no document")?;
@@ -451,8 +463,10 @@ pub(crate) fn check_given(app: &VectorcraftApp) -> Result<(), String> {
 /// they were read: those of [`Placing::bytes_next`] when it holds that file, else read through the
 /// app's services. A file read by its path alone, not through `open_reader`, has no known real path.
 pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u8>>, ReadOrigin), String> {
-    if let Some(file) = app.placing.bytes_next.as_ref().filter(|file| file.path == path) {
-        return Ok((Arc::clone(&file.bytes), file.origin.clone()));
+    if let Some(GivenFile { path: held, file: Held::Bytes(bytes), origin }) = &app.placing.bytes_next
+        && held == path
+    {
+        return Ok((Arc::clone(bytes), origin.clone()));
     }
     let stamp = SourceFile::stamp_of(path);
     let (bytes, real) = if let Some(open) = &app.services.open_reader {
@@ -465,6 +479,25 @@ pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u
         (read(path)?, None)
     };
     Ok((fileio::share_file(bytes), ReadOrigin { stamp, real }))
+}
+
+/// The drawing at `path`, opened to stay on disk while its import options are asked for, and what the file was
+/// then. `None` for one that is read whole ([`fileio::MAX_HELD_DRAWING`]), and for one that can't be
+/// opened, which the read of the whole file reports.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn drawing_on_disk(app: &VectorcraftApp, path: &str) -> Option<(Held, ReadOrigin)> {
+    let open = app.services.open_source.as_ref()?;
+    let stamp = SourceFile::stamp_of(path);
+    let file = open(path).ok().filter(|file| crate::dialogs::dxf_import::stays_on_disk(path, file))?;
+    let real = vectorcraft_plugins::registry::opened_path(file.file(), std::path::Path::new(path)).ok();
+    check_read_opened(real.as_deref()).ok()?;
+    Some((Held::OnDisk(Arc::new(file)), ReadOrigin { stamp, real }))
+}
+
+/// `None`: the browser hands over whole files.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn drawing_on_disk(_: &VectorcraftApp, _: &str) -> Option<(Held, ReadOrigin)> {
+    None
 }
 
 /// `file.place.queue` with `p` for the active document, its files read and their thumbnails made off

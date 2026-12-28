@@ -278,6 +278,28 @@ fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
 /// recorded step flattens so playback treats it as the recorded run did.
 const STEP_FLAGS: [&str; 3] = ["standalonePaints", crate::cmd::fileio::RESTORED_SELECTION, crate::cmd::fileio::KEEP_NEW_ART_PAINTS];
 
+/// `command` with `params`, drawn by hand while Select Newly Drawn Objects is off, as the list
+/// records it with the preference on. The list leaves selection changes out, so the entries after a
+/// drawing act on the new art only when the drawing selects it. The `select: false` of a drawing
+/// and the steps that select the prior art again go, and a shape trail becomes the batch it was.
+pub(crate) fn selecting_new_art(command: &str, mut params: Value) -> (&str, Value) {
+    let command = if command == "shape.drawTrail" { "command.batch" } else { command };
+    if command != "command.batch" {
+        crate::tooling::select_on_shape_draw(command, &mut params);
+    } else if let Some(steps) = params.get_mut("commands").and_then(Value::as_array_mut) {
+        steps.retain(|step| step[crate::cmd::fileio::RESTORED_SELECTION] != true);
+        // A step of its own (`standalonePaints`) is a drawing on show or a command run on it. The
+        // restoring steps put its selection back, so any `select: false` in it is the command's own.
+        for step in steps.iter_mut().filter(|step| step["standalonePaints"] != true) {
+            let id = step["command"].as_str().unwrap_or_default().to_string();
+            if let Some(params) = step.get_mut("params") {
+                crate::tooling::select_on_shape_draw(&id, params);
+            }
+        }
+    }
+    (command, params)
+}
+
 /// What a recorded `command.batch` carries into the steps it flattens into. Restrictions
 /// combine with each nested batch's own as the runner combines them: file access ANDs (an
 /// outer `false` confines every step), save-path requirements OR. The artboard is the

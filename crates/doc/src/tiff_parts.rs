@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::ops::Range;
 
-use crate::cmyk::{MAX_TIFF_CHUNKS, zeroed};
+use crate::cmyk::{chunk_tables_fit, zeroed};
 use crate::source::{Source, SourceError};
 use crate::tiff_page::{MAX_DIRECTORIES, MAX_ENTRIES, MAX_SUB_IFDS, shown_page, type_size};
 
@@ -22,6 +22,8 @@ const LEAST_GAP: u64 = 64 << 10;
 const MOST_ENTRIES: usize = 1 << 20;
 
 const PHOTOSHOP_LAYERS: u16 = 37724;
+/// The tags of the horizontal and the vertical resolution.
+const RESOLUTIONS: [u16; 2] = [282, 283];
 /// The tags that point to other directories: SubIFDs, Exif, GPS and Interoperability.
 const POINTERS: [u16; 4] = [330, 34665, 34853, 40965];
 /// The tags whose values [`shown_page`] reads: the two subfile types, the width, the height and SubIFDs.
@@ -50,8 +52,8 @@ impl From<SourceError> for Stop {
 /// Pixels of other images with damaged strip or tile tables are read.
 ///
 /// `None` for a file that has to be read whole: one in memory, one shown as a CMYK image, which a
-/// document can keep as it is, one with directories that can't be read, or one whose shown image
-/// has damaged strip or tile tables.
+/// document can keep as it is, one with directories that can't be read, one whose shown image
+/// has damaged strip or tile tables, or one with a resolution of an unusual type.
 pub fn shown_parts(source: Source<'_>) -> Result<Option<Vec<u8>>, SourceError> {
     if !matches!(source, Source::File(_)) {
         return Ok(None);
@@ -276,9 +278,14 @@ impl<'a> Tables<'a> {
         let part = |start: usize, len: usize| bytes.get(start..start + len).map(|part| self.uint(part)).ok_or(Stop::Whole);
         // Two bytes each.
         let (tag, ty) = (part(0, 2)? as u16, part(2, 2)? as u16);
-        let Some(size) = type_size(ty) else { return Ok(None) };
         let count = part(4, self.word)?;
-        let len = count.checked_mul(size).ok_or(Stop::Whole)?;
+        let len = type_size(ty).map(|size| count.checked_mul(size).ok_or(Stop::Whole)).transpose()?;
+        // The resolution of a TIFF is read from the 8 bytes its entry points to, whatever its type says
+        // ([`crate::ppi`]).
+        if self.word == 4 && RESOLUTIONS.contains(&tag) && len.is_none_or(|len| len < 8) {
+            return Err(Stop::Whole);
+        }
+        let Some(len) = len else { return Ok(None) };
         let word = self.word as u64;
         let start = if len <= word { at + 4 + word } else { part(4 + self.word, self.word)? };
         let values = start..start.checked_add(len).ok_or(Stop::Whole)?;
@@ -302,7 +309,10 @@ impl<'a> Tables<'a> {
         if offsets.count != lengths.count {
             return Ok(None);
         }
-        let (offsets, lengths) = (self.values(offsets, MAX_TIFF_CHUNKS)?, self.values(lengths, MAX_TIFF_CHUNKS)?);
+        if !chunk_tables_fit(offsets.count) {
+            return Err(Stop::Whole);
+        }
+        let (offsets, lengths) = (self.values(offsets, offsets.count)?, self.values(lengths, lengths.count)?);
         let end = self.source.len();
         let mut spans = Vec::new();
         for (at, len) in offsets.into_iter().zip(lengths).filter(|&(_, len)| len != 0) {
@@ -399,8 +409,8 @@ fn wide(mut spans: Vec<Span>) -> Vec<Span> {
 mod tests {
     use super::*;
     use crate::cancel::{CancelToken, ProgressSink, scope};
-    use crate::cmyk::with_image_room;
-    use crate::source::OpenFile;
+    use crate::cmyk::{MAX_TIFF_CHUNKS, with_image_room};
+    use crate::source::{OpenFile, with_free};
 
     /// One image of a [`tiff`]: its size, its kind (NewSubfileType), its PhotometricInterpretation
     /// and more entries of bytes.
@@ -514,6 +524,36 @@ mod tests {
     }
 
     const SIDE: u32 = 400;
+
+    #[test]
+    fn file_backed_parts_require_memory_for_strip_tables_past_one_chunk() {
+        let strips = (MAX_TIFF_CHUNKS + 1) as u32;
+        let reduced = Page::gray(SIDE, 1);
+        let omitted = 9..9 + reduced.len();
+        let mut bytes = tiff(&[Page::gray(1, 0), reduced], false, false);
+        let mut tables = Tables::of(Source::Borrowed(&bytes)).unwrap();
+        let Ok(first) = tables.directory(tables.first) else { panic!("the first directory can't be read") };
+        let Ok(Some(height)) = first.entry(257) else { panic!("missing image height") };
+        let at = height.values.start as usize;
+        bytes[at..at + 4].copy_from_slice(&strips.to_le_bytes());
+
+        // Only the first strip is populated. The SHORT tables keep the fixture small.
+        for (tag, first_value) in [(273, 8u16), (279, 1)] {
+            let Ok(Some(entry)) = first.entry(tag) else { panic!("missing strip table {tag}") };
+            let pointer = (bytes.len() as u32).to_le_bytes();
+            let at = entry.count_at as usize;
+            bytes[at - 2..at].copy_from_slice(&3u16.to_le_bytes());
+            bytes[at..at + 4].copy_from_slice(&strips.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&pointer);
+            bytes.extend(first_value.to_le_bytes());
+            bytes.resize(bytes.len() + 2 * (strips as usize - 1), 0);
+        }
+
+        assert!(with_free(Some(0), None, || parts_of(&bytes)).is_none());
+        let parts = with_free(Some(u64::MAX), None, || parts_of(&bytes)).unwrap();
+        bytes[omitted].fill(0);
+        assert!(parts == bytes);
+    }
 
     #[test]
     fn tiled_and_big_endian_files_leave_out_other_images() {
@@ -673,6 +713,31 @@ mod tests {
         bytes[len..len + 4].fill(0);
         let mut tables = Tables::of(Source::Borrowed(&bytes)).unwrap();
         assert_eq!(tables.pixels(&second).ok(), Some(Some(vec![])));
+    }
+
+    /// The resolution is read from where its entry points, here into the pixels of the second image.
+    /// They are left out, but for the 8 bytes of an entry with the right type.
+    #[test]
+    fn a_resolution_of_an_unusual_type_makes_the_file_read_whole() {
+        let mut page = Page::gray(SIDE, 0);
+        page.more.push((282, vec![0; 4]));
+        let mut bytes = tiff(&[page, Page::gray(SIDE, 0)], false, false);
+        let mut tables = Tables::of(Source::Borrowed(&bytes)).unwrap();
+        // Written as four bytes of no type, which is unusual too.
+        assert!(matches!(tables.directory(tables.first), Err(Stop::Whole)));
+        let mut entry = 282u16.to_le_bytes().to_vec();
+        entry.extend([7, 0, 4, 0, 0, 0]);
+        let at = bytes.windows(8).position(|word| word == entry).unwrap();
+        let second = 8 + (SIDE * SIDE) as usize;
+        // RATIONAL, LONG, and a type that no reader knows.
+        for (ty, whole) in [(5u8, false), (4, true), (99, true)] {
+            bytes[at + 2] = ty;
+            bytes[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&(second as u32).to_le_bytes());
+            let parts = parts_of(&bytes);
+            let kept = parts.map(|parts| parts[second..second + 9].to_vec());
+            assert_eq!(kept, (!whole).then(|| vec![2, 2, 2, 2, 2, 2, 2, 2, 0]), "type {ty}");
+        }
     }
 
     /// Pixels that two images share, and a directory inside another image's pixels, are read.

@@ -407,13 +407,32 @@ fn a_drawing_in_a_macbinary_file_opens_like_the_drawing_itself() {
 
 /// Reads `file` in parts after its first `head` bytes, with the offsets that it was read from.
 fn in_parts(file: &[u8], head: usize) -> (Result<Document, Error>, Vec<u64>) {
-    let offsets = std::cell::RefCell::new(vec![]);
+    let (read, parts) = with_parts(file, head);
+    (read, parts.into_iter().map(|(at, _)| at).collect())
+}
+
+/// [`in_parts`] with the number of bytes that were read from each offset.
+fn with_parts(file: &[u8], head: usize) -> (Result<Document, Error>, Vec<(u64, usize)>) {
+    struct Counted<'a> {
+        bytes: &'a [u8],
+        parts: &'a std::cell::RefCell<Vec<(u64, usize)>>,
+        part: usize,
+    }
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.bytes.read(out)?;
+            self.parts.borrow_mut()[self.part].1 += n;
+            Ok(n)
+        }
+    }
+    let parts = std::cell::RefCell::new(vec![]);
     let from = |at: u64| {
-        offsets.borrow_mut().push(at);
-        &file[usize::try_from(at).unwrap()..]
+        parts.borrow_mut().push((at, 0));
+        let part = parts.borrow().len() - 1;
+        Counted { bytes: &file[usize::try_from(at).unwrap()..], parts: &parts, part }
     };
     let read = crate::read_parts(&file[..head.min(file.len())], file.len() as u64, from, Limits::default());
-    (read, offsets.into_inner())
+    (read, parts.into_inner())
 }
 
 #[test]
@@ -449,8 +468,10 @@ fn a_long_trailer_is_left_out_and_a_long_dictionary_is_read_to_its_end() {
 
     let mut trailer = drawing.clone();
     trailer.resize(drawing.len() + (6 << 20), 7);
-    let (read_back, offsets) = in_parts(&trailer, 12);
-    assert_eq!((read_back.as_ref(), offsets), (Ok(&whole), vec![12, dictionary as u64]));
+    let (read_back, parts) = with_parts(&trailer, 12);
+    let [(12, records), tail] = parts[..] else { panic!("{parts:?}") };
+    assert_eq!((read_back.as_ref(), tail), (Ok(&whole), (dictionary as u64, 4 << 20)));
+    assert!(records <= dictionary - 12, "{records} bytes of records");
 
     // Six more names of a megabyte each, which no record uses, come first in the dictionary.
     let count = u16::from_be_bytes([drawing[dictionary], drawing[dictionary + 1]]);
@@ -463,8 +484,17 @@ fn a_long_trailer_is_left_out_and_a_long_dictionary_is_read_to_its_end() {
         named.push(0);
     }
     named.extend(&drawing[dictionary + 4..]);
-    let (read_back, offsets) = in_parts(&named, 12);
-    assert_eq!((read_back.as_ref(), offsets), (Ok(&whole), vec![12, dictionary as u64, dictionary as u64]));
+    let (read_back, parts) = with_parts(&named, 12);
+    let at = dictionary as u64;
+    assert_eq!((read_back.as_ref(), &parts[1..]), (Ok(&whole), &[(at, 4 << 20), (at, named.len() - dictionary)][..]));
+
+    // A name without an end is told by the first part, and the rest of the file is left out.
+    let mut endless = drawing[..dictionary].to_vec();
+    endless.extend([0, 1, 0, 0, 0, 1]);
+    endless.resize(dictionary + (12 << 20), b'a');
+    let (read_back, parts) = with_parts(&endless, 12);
+    assert_eq!((&read_back, &parts[1..]), (&read(&endless, Limits::default()), &[(at, 4 << 20)][..]));
+    assert_eq!(read_back, Err("the FreeHand file has a name longer than can be read".into()));
 }
 
 #[test]
@@ -636,6 +666,24 @@ fn picture_tie_break_requires_complete_records_with_known_type_ids() {
         assert!(!has_drawing_structure(&file));
         assert!(!may_be_drawing(&file));
     }
+}
+
+/// A list of more records than one chunk may have, as a longer file can hold.
+#[test]
+fn a_drawing_with_the_records_of_several_chunks_has_its_structure() {
+    let count = u32::try_from(Limits::default().max_records + 1).unwrap();
+    let mut after = b"\0\x01\0\0\0\x01MList\0".to_vec();
+    after.extend(count.to_be_bytes());
+    for _ in 0..count {
+        after.extend(1u16.to_be_bytes());
+    }
+    let file = synth::envelope(9, &[0, 0], &after);
+    assert!(has_drawing_structure(&file));
+    assert!(may_be_drawing(&file[..file.len() - 2]) && !has_drawing_structure(&file[..file.len() - 2]));
+    let refused = "the FreeHand file claims more records than can be read";
+    assert_eq!(message(&file), refused);
+    let two = read(&file, Limits::default().for_chunks(2)).unwrap_err().to_string();
+    assert_ne!(two, refused, "two chunks may have them");
 }
 
 #[test]

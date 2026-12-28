@@ -99,11 +99,16 @@ pub(super) fn takes_parts(name: &str, head: &[u8], len: u64, p: &Value) -> bool 
 /// Whether the bytes past the first ones, `head`, of the file `name` of `len` bytes may show a built-in
 /// format. One of at most [`import::MAX_INPUT_BYTES`] is read whole to look for it, as for an importer
 /// that is handed the whole file. A larger file may be a ZIP archive with its directory at the end,
-/// a FreeHand drawing with a late header, or a legacy CDR drawing starting with `WL` with records
-/// that end past the first 64 KiB.
+/// a FreeHand drawing with a late header, a legacy CDR drawing starting with `WL` with records
+/// that end past the first 64 KiB, or an HP-GL plot after a printer prolog of that length.
 fn undecided(name: &str, head: &[u8], len: u64) -> bool {
     let freehand = || head.starts_with(&[0x1C]) || detect(name, head).is_some_and(|f| f.id == "freehand");
-    len > head.len() as u64 && (len <= import::MAX_INPUT_BYTES as u64 || head.starts_with(b"PK\x03\x04") || head.starts_with(b"WL") || freehand())
+    len > head.len() as u64
+        && (len <= import::MAX_INPUT_BYTES as u64
+            || head.starts_with(b"PK\x03\x04")
+            || head.starts_with(b"WL")
+            || vectorcraft_cad::hpgl::ends_in_prolog(head)
+            || freehand())
 }
 
 /// An extension alone is a weak FreeHand match. Decide before decoding so a damaged
@@ -173,7 +178,7 @@ fn failed(mode: Mode, name: &str, e: impl std::fmt::Display) -> EngineError {
 }
 
 /// How much of a file [`detect`] is given: more than its content checks read.
-const SNIFF_BYTES: usize = 64 << 10;
+pub(crate) const SNIFF_BYTES: usize = 64 << 10;
 
 /// Refuses `document.open`'s `dataBase64` in `p` before it is decoded when it holds a file past
 /// [`import::MAX_INPUT_BYTES`] that only an importer reads, by the rule of `read_path`.
@@ -223,6 +228,9 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
     if explicit {
         return read_for_importer(path, mode);
     }
+    if mode == Mode::Place {
+        crate::cmd::place::document::check_placed_file(path, cmd)?;
+    }
     if !importer_reads(&extension(path), mode) {
         return super::access::read_file_with(path, true, Some(mode));
     }
@@ -258,21 +266,49 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
     super::read_file(path)
 }
 
-/// The VectorCraft document that `path` of `file.place`'s params `p` names, left on disk when it is
-/// placed as an editable copy (`link` false): its reader takes parts of it ([`super::opens_in_parts`]).
-/// `None` for any other file, which [`place_bytes`] reads: a placed document that stays linked holds
-/// its whole file, an importer that `importer` names is handed it, and a file with the name of a text
-/// file is placed as text.
+/// The file that `path` of `file.place`'s params `p` names, left on disk because its reader takes parts of it
+/// ([`super::opens_in_parts`]): a DXF or DWG drawing, an HP-GL plot or a metafile of more than
+/// [`MAX_HELD_DRAWING`] bytes ([`stays_on_disk`]), or a VectorCraft document placed as an editable copy (`link` false). `None` for any other file, which [`place_bytes`]
+/// reads: a placed document that stays linked holds its whole file, an importer that `importer` names is
+/// handed it, and a file with the name of a text file is placed as text.
 pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
     use crate::cmd::place::{document::is_native, opens_as_text};
-    let Some(path) = str_param(p, "path").filter(|_| !bool_or(p, "link", true)) else { return Ok(None) };
-    // A layer comp is an error for a file of these formats, which the read of the whole file reports.
-    if named(p, cmd)?.is_some() || p.get("layerComp").is_some_and(|v| !v.is_null()) {
+    let Some(path) = str_param(p, "path") else { return Ok(None) };
+    let copy = !bool_or(p, "link", true);
+    // Only a large drawing is left on disk whatever `link` says.
+    if !copy && super::file_stamp(path).is_none_or(|(size, _)| size <= MAX_HELD_DRAWING) {
         return Ok(None);
     }
+    if named(p, cmd)?.is_some() {
+        return Ok(None);
+    }
+    let Some(file) = super::access::open_document_file(path)?.filter(|file| !opens_as_text(path, file.head())) else { return Ok(None) };
+    let large = file.len() > MAX_HELD_DRAWING;
     // The name alone doesn't tell a native file from a zipped `.cdr` drawing, whose directory is at its end.
-    let native = |head: &[u8]| !opens_as_text(path, head) && super::load::read_in_parts(path, head).is_some() && is_native(path, head);
-    Ok(super::reader::in_parts(path, &Value::Null)?.filter(|file| native(file.head())))
+    let takes = match super::load::read_in_parts(path, file.head()) {
+        Some(format) if stays_on_disk(format.id) => large,
+        Some(_) => copy && is_native(path, file.head()),
+        // An importer that places files of this extension has a size limit of its own.
+        None => large && !importer_reads(&extension(path), Mode::Place) && super::load::past_head(path, &file)?.is_some_and(|f| stays_on_disk(f.id)),
+    };
+    Ok(takes.then_some(file))
+}
+
+/// The most bytes of a DXF or DWG drawing that Place, and the import options that Open and Place ask for, hold
+/// in memory (64 MiB), and of an HP-GL plot or a metafile that Place holds: a larger one stays on disk,
+/// where its reader takes it in parts. A larger text file stays there too until the options that Open asks
+/// for are confirmed.
+pub const MAX_HELD_DRAWING: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+
+/// Whether `format` is the id of a DXF or DWG drawing's format.
+pub(crate) fn is_drawing(format: &str) -> bool {
+    format == "dxf" || super::reads_as_dwg(format)
+}
+
+/// Whether Place leaves a file of more than [`MAX_HELD_DRAWING`] bytes of the format with the id `format`
+/// on disk: a drawing, an HP-GL plot, or an EMF, WMF, PICT or CGM picture.
+fn stays_on_disk(format: &str) -> bool {
+    is_drawing(format) || matches!(format, "hpgl" | "emf" | "wmf" | "pict" | "cgm")
 }
 
 /// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for
