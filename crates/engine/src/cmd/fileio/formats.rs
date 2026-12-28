@@ -5,6 +5,7 @@ use super::{
 };
 
 pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
+use vectorcraft_import::load::raster_image_from;
 use vectorcraft_text_import as text_import;
 
 use super::reader::Reader;
@@ -663,11 +664,11 @@ pub const FORMATS: &[Format] = &[
     // Pixar picture files, read by `pxrread` and stored as PNG; exports don't write them.
     reader("pxr", "Pixar", &["pxr"], "image/x-pixar", true, Reader::WholeFile),
     // JP2 and raw codestreams are decoded to PNG; JPX composition is not supported.
-    reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true, Reader::WholeFile),
+    reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true, Reader::Image(raster_image_from)),
     // HEVC-coded HEIF still images, decoded to PNG; image sequences are not read.
-    reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true, Reader::WholeFile),
+    reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true, Reader::Image(raster_image_from)),
     // AV1-coded AVIF still images, decoded to PNG; an image sequence opens as its still image.
-    reader("avif", "AVIF", &["avif"], "image/avif", true, Reader::WholeFile),
+    reader("avif", "AVIF", &["avif"], "image/avif", true, Reader::Image(raster_image_from)),
     // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG; exports write lossless files.
     Format {
         id: "jxl",
@@ -678,7 +679,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS],
-        reader: Reader::WholeFile,
+        reader: Reader::Image(raster_image_from),
     },
     // `.cdr` drawings of versions 1 to 27 (`WL` files, RIFF files from version 3, and the ZIP packages of 14 on), read by
     // `craft-cdr`; a `.cdt` template opens as a new untitled document. Exports don't write

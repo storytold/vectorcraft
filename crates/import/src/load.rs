@@ -8,6 +8,7 @@ use craft_geom::Affine;
 use craft_image_codecs::Format as ImageFormat;
 use vectorcraft_color::{Color, Paint, Swatch, cms};
 use vectorcraft_doc::png_rows::{LARGE_IMAGE_BYTES, Samples, png_by_rows};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::effects::pixel::LoadedTexture;
 
@@ -65,7 +66,7 @@ pub(super) fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format,
 }
 
 pub use vectorcraft_doc::MAX_RASTER_ALLOC;
-use vectorcraft_doc::{raster_allowance, too_large_to_draw};
+use vectorcraft_doc::{allowance_for_len, raster_allowance, too_large_to_draw};
 
 /// What to say of encoded image `bytes` that need more than [`vectorcraft_render::image_allowance`] to decode,
 /// counted as RGBA (4 bytes a pixel) or as the decoder gives them when that is more (its header
@@ -169,6 +170,64 @@ pub fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage
     read_raster(file, Some(file), u64::MAX)
 }
 
+/// [`raster_image`] of the file `source`. For a JPEG XL container on disk, the reader first scans box
+/// headers throughout the file. It reads the codestream a piece at a time until the first frame is
+/// loaded, and may read some bytes past that frame. Boxed JPEG 2000, HEIF and AVIF files on disk can be read in parts
+/// ([`super::boxparts`]). A bare JPEG 2000 codestream, a HEIF or AVIF file with tables the reader
+/// cannot interpret, and other files are read whole. [`raster_allowance`] uses the whole file size.
+/// The caller calls [`Source::finish`] after the read, even if it fails.
+pub fn raster_image_from(source: Source<'_>) -> Result<RasterImage> {
+    let head = source.head();
+    if matches!(source, Source::File(_)) {
+        let allowance = allowance_for_len(usize::try_from(source.len()).unwrap_or(usize::MAX));
+        if jxlread::is_jxl(head) {
+            return jxl_image(source, super::ppi::jxl(source)?, allowance);
+        }
+        let parts = if super::jp2read::is_jpeg2000(head) {
+            super::boxparts::jpeg2000(source)?
+        } else if is_box_image(head) {
+            super::boxparts::primary_image(source)?
+        } else {
+            None
+        };
+        if let Some(parts) = parts {
+            return box_image(&parts, super::ppi::resolution(&parts), allowance);
+        }
+    }
+    match source.whole()? {
+        Source::Shared(file) => raster_image_shared(file),
+        file => raster_image(file.head()),
+    }
+}
+
+/// The JPEG XL image `source`, of resolution `ppi`, decoded within `allowance` bytes.
+fn jxl_image(source: Source<'_>, ppi: Option<(f64, f64)>, allowance: u64) -> Result<RasterImage> {
+    let (img, icc, orientation) = jxlread::decode_source(source, allowance)?;
+    as_png(img, icc, jxlread::oriented_resolution(ppi, orientation))
+}
+
+/// Whether `bytes` start as a file that [`box_image`] reads.
+fn is_box_image(bytes: &[u8]) -> bool {
+    super::jp2read::is_jpeg2000(bytes) || super::heifread::is_heif(bytes) || super::avifread::is_avif(bytes)
+}
+
+/// The JPEG 2000, HEIF or AVIF image `bytes`, of resolution `ppi`, decoded within `allowance` bytes.
+fn box_image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Result<RasterImage> {
+    if super::jp2read::is_jpeg2000(bytes) {
+        let (img, icc) = super::jp2read::decode(bytes, allowance).map_err(err)?;
+        return samples_png(img.into(), icc, ppi);
+    }
+    if super::heifread::is_heif(bytes) {
+        // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
+        let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
+        let (img, icc) = super::heifread::decode(bytes, allowance).map_err(err)?;
+        return samples_png(img.into(), icc, ppi);
+    }
+    // The resolution is read from the EXIF item the decoder finds, with the container's turn.
+    let (img, avif_ppi) = super::avifread::decode(bytes, allowance).map_err(err)?;
+    as_png(img, None, avif_ppi)
+}
+
 /// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy,
 /// read within `most` bytes when [`raster_allowance`] is more.
 fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
@@ -192,23 +251,10 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
         };
     }
     if jxlread::is_jxl(bytes) {
-        let (img, icc, orientation) = jxlread::decode(bytes, allowance).map_err(err)?;
-        return as_png(img, icc, jxlread::oriented_resolution(ppi, orientation));
+        return jxl_image(Source::Borrowed(bytes), ppi, allowance);
     }
-    if super::jp2read::is_jpeg2000(bytes) {
-        let (img, icc) = super::jp2read::decode(bytes, allowance).map_err(err)?;
-        return samples_png(img.into(), icc, ppi);
-    }
-    if super::heifread::is_heif(bytes) {
-        // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
-        let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
-        let (img, icc) = super::heifread::decode(bytes, allowance).map_err(err)?;
-        return samples_png(img.into(), icc, ppi);
-    }
-    if super::avifread::is_avif(bytes) {
-        // The resolution is read from the EXIF item the decoder finds, with the container's turn.
-        let (img, avif_ppi) = super::avifread::decode(bytes, allowance).map_err(err)?;
-        return as_png(img, None, avif_ppi);
+    if is_box_image(bytes) {
+        return box_image(bytes, ppi, allowance);
     }
     if super::pxrread::is_pxr(bytes) {
         return as_png(super::pxrread::decode(bytes, allowance).map_err(err)?, None, ppi);

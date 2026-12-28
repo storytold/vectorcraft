@@ -105,6 +105,152 @@ fn a_format_that_is_read_whole_opens_from_disk_as_from_memory() {
     assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap());
 }
 
+/// How much data that no decoder uses [`images_with_other_data`] adds.
+const OTHER_DATA: usize = 8 << 20;
+
+const JXL_HEADER: &[u8] = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ";
+const JP2: &[u8] = include_bytes!("../../../tests/fixtures/jpeg2000/checker-300ppi.jp2");
+
+fn boxed(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    [&(data.len() as u32 + 8).to_be_bytes()[..], kind, data].concat()
+}
+
+/// A 30 by 20 pixel JPEG XL codestream.
+fn jxl_codestream() -> Vec<u8> {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 30, "height": 20})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+    let jxl = s.execute("document.serialize", &json!({"format": "jxl", "scale": 1})).unwrap();
+    vectorcraft_format::base64_decode(jxl["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// An image file of each format whose decoder is given parts of it, with [`OTHER_DATA`] in a box after
+/// the image: its format and name, and the file.
+fn images_with_other_data() -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let bare = jxl_codestream();
+    let contained = [JXL_HEADER, &boxed(b"jxlc", &bare)].concat();
+    let mut files = vec![("jpeg2000", "art.jp2", JP2.to_vec()), ("jxl", "bare.jxl", bare), ("jxl", "art.jxl", contained)];
+    if cfg!(feature = "heif") {
+        files.push(("heif", "art.heic", include_bytes!("../../../tests/fixtures/heif/wide-rotated-300x150.heic").to_vec()));
+        files.push(("heif", "grid.heic", include_bytes!("../../../tests/fixtures/heif/quadrants-grid.heic").to_vec()));
+    }
+    if cfg!(feature = "avif") {
+        files.push(("avif", "art.avif", include_bytes!("../../../tests/fixtures/avif/wide-rotated-300x150.avif").to_vec()));
+        files.push(("avif", "alpha.avif", include_bytes!("../../../tests/fixtures/avif/quadrants-alpha.avif").to_vec()));
+    }
+    for (.., file) in &mut files {
+        file.extend(boxed(b"free", &vec![0; OTHER_DATA]));
+    }
+    files
+}
+
+/// An image opens from disk as it does from memory, without the data its decoder doesn't use.
+#[test]
+fn images_open_from_disk_without_the_data_after_them() {
+    let dir = TempDir::new("reader-images");
+    for (id, name, bytes) in images_with_other_data() {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let path = path.to_string_lossy();
+        let reported = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let seen = reported.clone();
+        let sink: ProgressSink = std::rc::Rc::new(move |read, _, what| {
+            if what == READ_STEP {
+                seen.borrow_mut().push(read);
+            }
+        });
+        let mut s = Session::new();
+        let files = scope(&CancelToken::new(), Some(sink), || read_whole(&mut s, "document.open", json!({"path": path})));
+        assert_eq!(files, [""; 0], "{name}");
+        // The end of the read is reported, and before it no more than the first part of the file.
+        let mut reported = reported.take();
+        assert_eq!(reported.pop(), Some(bytes.len() as u64), "{name}");
+        assert!(reported.iter().max() < Some(&(OTHER_DATA as u64 / 2)), "{name}: {reported:?}");
+
+        let memory = load_with(&path, &bytes, &LoadOptions::default()).unwrap();
+        assert_eq!(memory.format.id, id, "{name}");
+        let (disk, memory) = (&s.doc().unwrap().doc, &memory.doc);
+        assert_eq!(disk.artboards[0].rect, memory.artboards[0].rect, "{name}");
+        assert_eq!(disk.images.keys().collect::<Vec<_>>(), memory.images.keys().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+/// JPEG XL Exif data for 144 by 72 pixels per inch.
+fn jxl_exif() -> Vec<u8> {
+    let mut exif = vec![0, 0, 0, 0, b'I', b'I', b'*', 0, 8, 0, 0, 0, 3, 0];
+    for (tag, kind, value) in [(282u16, 5u16, 50u32), (283, 5, 58), (296, 3, 2)] {
+        exif.extend(tag.to_le_bytes());
+        exif.extend(kind.to_le_bytes());
+        exif.extend(1u32.to_le_bytes());
+        exif.extend(value.to_le_bytes());
+    }
+    for value in [0u32, 144, 1, 72, 1] {
+        exif.extend(value.to_le_bytes());
+    }
+    exif
+}
+
+#[test]
+fn jpeg_xl_resolution_after_a_skipped_box_sizes_the_document() {
+    let file = [JXL_HEADER, &boxed(b"free", &vec![0; HEAD]), &boxed(b"Exif", &jxl_exif()), &boxed(b"jxlc", &jxl_codestream())].concat();
+    let dir = TempDir::new("reader-jxl-exif");
+    let path = dir.join("resolved.jxl");
+    std::fs::write(&path, file).unwrap();
+    let mut s = Session::new();
+    assert_eq!(read_whole(&mut s, "document.open", json!({"path": path.to_string_lossy()})), [""; 0]);
+    let rect = s.doc().unwrap().doc.artboards[0].rect;
+    assert_eq!((rect.width(), rect.height()), (15.0, 20.0));
+}
+
+#[test]
+fn a_raw_jpeg_2000_codestream_opens_from_disk_as_from_memory() {
+    let bytes = include_bytes!("../../../tests/fixtures/jpeg2000/checker-raw.j2k");
+    let dir = TempDir::new("reader-j2k");
+    let path = dir.join("checker-raw.j2k");
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_string_lossy();
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"path": path})).unwrap();
+    let memory = load_with(&path, bytes, &LoadOptions::default()).unwrap();
+    assert_eq!(opened["format"], "jpeg2000");
+    let disk = &s.doc().unwrap().doc;
+    assert_eq!(disk.images.len(), 1);
+    assert_eq!(disk.images.keys().collect::<Vec<_>>(), memory.doc.images.keys().collect::<Vec<_>>());
+}
+
+/// A damaged image file is refused from disk and from memory.
+#[test]
+fn a_damaged_image_file_is_refused_from_disk() {
+    let dir = TempDir::new("reader-damaged");
+    for (id, name, mut bytes) in images_with_other_data() {
+        // The last quarter of the image is missing.
+        bytes.truncate((bytes.len() - OTHER_DATA - 8) / 4 * 3);
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let read = load_source_with(name, reader::Source::File(&file), &LoadOptions::default());
+        let error = read.err().unwrap_or_else(|| panic!("{id}: {name} opened from disk"));
+        let memory = load_with(name, &bytes, &LoadOptions::default());
+        assert_ne!(error.to_string(), SourceError::Changed.to_string(), "{id}: {name}");
+        assert!(memory.is_err(), "{id}: {name}");
+    }
+}
+
+#[test]
+fn a_canceled_read_of_an_image_on_disk_is_a_cancel() {
+    let dir = TempDir::new("reader-cancel");
+    let token = CancelToken::new();
+    token.cancel();
+    for (_, name, bytes) in images_with_other_data() {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let read = scope(&token, None, || load_source_with(name, reader::Source::File(&file), &LoadOptions::default()));
+        assert!(matches!(read, Err(EngineError::Cancelled)), "{name}: {:?}", read.err());
+        assert!(!file.is_held_whole(), "{name}");
+    }
+}
+
 /// A file that changes or goes while it is read opens nothing, and says why.
 #[test]
 fn a_file_that_changes_while_it_opens_opens_no_document() {
@@ -125,6 +271,30 @@ fn a_file_that_changes_while_it_opens_opens_no_document() {
         assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
         assert_eq!(s.documents().len(), 0);
     }
+}
+
+#[test]
+fn an_image_that_changes_during_its_partial_read_opens_no_document() {
+    let dir = TempDir::new("reader-changed-image");
+    let path = dir.join("art.jxl");
+    // Exif is read before decoding. The free box is skipped.
+    let mut exif = jxl_exif();
+    exif.resize(2 << 20, 0);
+    let file = [JXL_HEADER, &boxed(b"jxlc", &jxl_codestream()), &boxed(b"Exif", &exif), &boxed(b"free", &vec![0; 2 * HEAD])].concat();
+    std::fs::write(&path, &file).unwrap();
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = changed.clone();
+    let at = path.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |read, total, what| {
+        if what == READ_STEP && read < total && !seen.replace(true) {
+            std::fs::File::options().write(true).open(&at).unwrap().set_len(total - 1).unwrap();
+        }
+    });
+    let mut s = Session::new();
+    let opened = scope(&CancelToken::new(), Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy()})));
+    assert!(changed.get());
+    assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.documents().len(), 0);
 }
 
 #[test]

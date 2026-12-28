@@ -1667,6 +1667,15 @@ pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> 
     detect(name, head).filter(|format| format.reader.takes_parts())
 }
 
+/// The image of the raster image file `source`, read by the reader of `format`. A file on disk that
+/// changed during the read is an error.
+fn image_of(format: &Format, source: FileSource<'_>) -> Result<RasterImage> {
+    let Reader::Image(read) = format.reader else { return FileBytes::at_hand(source).raster_image() };
+    let image = read(source);
+    source.finish()?;
+    image
+}
+
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
 /// color settings `through` where they can't be kept. Without them, a raster image file's go through
 /// the working settings and a drawing's through the active ones.
@@ -1705,7 +1714,8 @@ fn load_through(
     let mut inks = None;
     let mut layers_unread = false;
     let (mut doc, mut warnings, restored) = match format.id {
-        // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
+        // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]),
+        // except the raster images that [`Reader::Image`] reads.
         _ if let Reader::Source(read) = format.reader => {
             let result = read(source, &Reading { name, options: opts });
             source.finish()?;
@@ -2065,7 +2075,7 @@ fn load_through(
             (doc, warnings, false)
         }
         _ if format.raster => {
-            let mut img = noting_inks(&mut inks, &raster_inks, || file.raster_image())?;
+            let mut img = noting_inks(&mut inks, &raster_inks, || image_of(format, source))?;
             let note = img.note.take();
             icc_left_out = img.icc_left_out;
             (image_doc(&title, img)?, note.into_iter().collect(), false)

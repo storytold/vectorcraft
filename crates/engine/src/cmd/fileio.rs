@@ -154,7 +154,7 @@ pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_
 pub(crate) use psdread::SpotError;
 pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
-pub use reader::{FileInput, OpenFile, Read, ReadSource, Reader, Reading, opens_in_parts};
+pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Reading, opens_in_parts};
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
 pub use save::{
