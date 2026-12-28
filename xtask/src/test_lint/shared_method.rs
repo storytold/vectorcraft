@@ -7,26 +7,31 @@
 //! Unlike the other rules, this one reads every file at every run and fails on every hit, also in lines
 //! that a change leaves alone, and an `allow` comment does not exempt one. A function that has to keep the
 //! direct call goes into [`Row::keeps`]. An entry whose function no longer has the call fails the check too,
-//! so the list only gets shorter.
+//! so the list only gets shorter. Places that are older than their row and still have to move go into
+//! [`Row::older`], with their number in each function: one more fails the check, and one less does too until
+//! the number is lowered.
 //!
 //! The rule reads code: a name in a comment or a string is no hit. It follows the imports of the file
 //! (`use craft_doc::pcraft_layer_rgba as layer;`), `crate::`, `self::` and `super::`. It does not follow a
-//! name that another file exports again, so a row lists each path that a function has.
+//! name that another file exports again, so a row lists each path that a function has. It does not follow a
+//! `type` that renames another one either.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+use super::counted_rows::impl_head;
 use super::double_borrow::has_left;
-use super::flow::{Callable, KEYWORDS, callables};
+use super::flow::{Callable, KEYWORDS, arguments, callables, type_path};
+use super::hand_caption::captions;
 use super::loops::shipped;
 use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_list};
 use super::{
-    CfgSpan, File, angle_end, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides, enclosing_block, enclosing_open,
-    inline_module_name, inline_modules, is_assignment, is_ident, matching, module_cfgs, norm, opens_angle, parallel, pattern_binds, read_small,
-    shadow_binding, skip_turbofish, skip_ws, with_root_routes, words,
+    CfgSpan, File, angle_end, associated_item_header, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides, enclosing_block,
+    enclosing_open, inline_module_name, inline_modules, is_assignment, is_ident, matching, module_cfgs, norm, opens_angle, parallel, pattern_binds,
+    read_small, shadow_binding, skip_turbofish, skip_ws, with_root_routes, words,
 };
 
 /// Where the rows are, for the messages.
@@ -40,8 +45,11 @@ struct Row {
     /// What goes around the method:
     /// - `a::b::name`: a function or a constant, called or passed on as a value;
     /// - `.name()`: a call of a method of that name, whatever its type is;
+    /// - `.name(_, _)`: such a call with as many arguments as there are `_`;
     /// - `a.b =`: an assignment to that field, also one such as `+=`. With a dot at the start, `.a.b =`, the
-    ///   `a` is a field too, and no local of that name.
+    ///   `a` is a field too, and no local of that name;
+    /// - `Type::new(caption) before its control`: a caption that a widget of that name draws right before the
+    ///   control with the same caption ([`captions`]).
     calls: &'static [&'static str],
     /// The start of the paths of the files that the row applies to.
     within: &'static [&'static str],
@@ -53,14 +61,27 @@ struct Row {
     reason: &'static str,
     /// The functions that keep the direct call. The shared method itself is one of them.
     keeps: &'static [Keep],
+    /// The direct calls that are older than the row and still have to move to the shared method.
+    older: &'static [Older],
 }
 
 /// A function that keeps a direct call.
 struct Keep {
     file: &'static str,
+    /// Its name with any inline modules in the file and the type of its `impl`, such as `cpu::App::status`. The
+    /// type is written as in the `impl`, so a function of `impl a::App` is `a::App::status`.
     function: &'static str,
     /// Why it does, or the item that moves it.
     why: &'static str,
+}
+
+/// A function with direct calls that are older than their row.
+struct Older {
+    file: &'static str,
+    /// Its name as in [`Keep::function`].
+    function: &'static str,
+    /// How many of the row's calls it has.
+    places: usize,
 }
 
 const ROWS: &[Row] = &[
@@ -71,15 +92,15 @@ const ROWS: &[Row] = &[
         instead: "`VectorcraftApp::status(text)`",
         reason: "it counts the message so a job that ends later does not replace it, and clears the previous message's command warnings, print details, and reveal error",
         keeps: &[
-            Keep { file: "crates/ui-egui/src/app/commands.rs", function: "status", why: "it is the shared method" },
+            Keep { file: "crates/ui-egui/src/app/commands.rs", function: "VectorcraftApp::status", why: "it is the shared method" },
             Keep {
                 file: "crates/ui-egui/src/app/commands.rs",
-                function: "set_command_error",
+                function: "VectorcraftApp::set_command_error",
                 why: "a job whose callback runs the command puts its own label before the error while no message is counted",
             },
             Keep {
                 file: "crates/ui-egui/src/app/commands.rs",
-                function: "refresh_replace_font_warning",
+                function: "VectorcraftApp::refresh_replace_font_warning",
                 why: "it shortens the warning that is shown, which is no new message",
             },
             Keep {
@@ -98,6 +119,7 @@ const ROWS: &[Row] = &[
                 why: "it can repeat the warning of a live edit, which the next edit clears while no other message is counted",
             },
         ],
+        older: &[],
     },
     Row {
         calls: &["craft_doc::pcraft_layer_rgba", "craft_doc::pcraft_layer_rgba_with_cancel"],
@@ -106,7 +128,72 @@ const ROWS: &[Row] = &[
         instead: "`craft_doc::PcraftLayers`",
         reason: "the function opens the file and reads its list of layers again for each layer",
         keeps: &[],
+        older: &[],
     },
+    Row {
+        calls: &["Text::new(caption) before its control"],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`Field::new(caption)` around the control (`FieldLayout::Above` places the caption over it), in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side",
+        reason: "a caption that is placed by hand does not line up with the captions and controls of the other fields",
+        keeps: &[Keep {
+            file: "crates/ui-egui/src/panels/doc_info.rs",
+            function: "row",
+            why: "it is the shared row for a value to read, which stands at the end of the row or wraps under its label",
+        }],
+        older: OLDER_CAPTIONS,
+    },
+    Row {
+        calls: &["egui::Grid::new", ".columns(_, _)", ".columns_const()", "egui::Ui::columns", "egui::Ui::columns_const"],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`craft::ui::layout_components::Grid`",
+        reason: "it puts its cells one under another where they do not fit beside each other",
+        keeps: &[],
+        older: &[Older { file: "crates/ui-egui/src/dialogs/script_run.rs", function: "ScriptPrint::show", places: 1 }],
+    },
+];
+
+/// The captions that were placed by hand before their row.
+const OLDER_CAPTIONS: &[Older] = &[
+    Older { file: "crates/ui-dialogs/src/composite_fonts/sample.rs", function: "show", places: 1 },
+    Older { file: "crates/ui-dialogs/src/export_for_screens.rs", function: "pdf_mode", places: 1 },
+    Older { file: "crates/ui-dialogs/src/screen_extended.rs", function: "export_preset_row", places: 1 },
+    Older { file: "crates/ui-dialogs/src/screen_extended.rs", function: "folders_row", places: 1 },
+    Older { file: "crates/ui-dialogs/src/screen_extended.rs", function: "platform_row", places: 1 },
+    Older { file: "crates/ui-dialogs/src/screen_formats.rs", function: "settings", places: 2 },
+    Older { file: "crates/ui-dialogs/src/three_d_materials.rs", function: "library", places: 1 },
+    Older { file: "crates/ui-egui/src/dialogs/brush_art_options.rs", function: "tiles_cells", places: 1 },
+    Older { file: "crates/ui-egui/src/dialogs/bullets_numbering.rs", function: "BulletsDialog::bullet_tab", places: 1 },
+    Older { file: "crates/ui-egui/src/dialogs/bullets_numbering.rs", function: "BulletsDialog::number_tab", places: 1 },
+    Older { file: "crates/ui-egui/src/dialogs/kinsoku_sets.rs", function: "KinsokuDialog::body", places: 2 },
+    Older { file: "crates/ui-egui/src/dialogs/tracing_presets.rs", function: "Manager::show", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_number", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_slider", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_text", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio.rs", function: "character_sets_ui", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio.rs", function: "coverage_ui", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio.rs", function: "linked_metrics_ui", places: 2 },
+    Older { file: "crates/ui-egui/src/font_studio.rs", function: "listed_number", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/kerning_classes.rs", function: "class_fields", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/kerning_classes.rs", function: "pair_fields", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/optical_masters.rs", function: "instance_fields", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/optical_masters.rs", function: "master_fields", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/vertical_writing.rs", function: "glyph_fields", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::assign_artboards", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::glyphs", places: 1 },
+    Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::spacing", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "body", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "contour_fields", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "draw_radios", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "draw_row", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "host_fields", places: 2 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "method_select", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "midpoints_select", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "presets_picker", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "spread_select", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "type_row", places: 1 },
+    Older { file: "crates/ui-egui/src/panels/separations.rs", function: "assign_rows", places: 1 },
 ];
 
 /// Fails when code goes around a shared method, or a function that keeps a direct call no longer has it.
@@ -168,15 +255,34 @@ impl Row {
     }
 }
 
-/// A line for each direct call that no row keeps and for each entry that keeps nothing.
+/// The entry of [`Row::older`] for the function of `direct`, and how many of the row's calls it has now.
+fn older_entry<'a>(rows: &'a [Row], found: &[Direct], direct: &Direct) -> Option<(&'a Older, usize)> {
+    let older = rows[direct.row].older.iter().find(|older| direct.path == older.file && direct.function == older.function)?;
+    Some((older, older.count(direct.row, found)))
+}
+
+impl Older {
+    /// How many calls of the row `row` the function has.
+    fn count(&self, row: usize, found: &[Direct]) -> usize {
+        found.iter().filter(|direct| direct.row == row && direct.path == self.file && direct.function == self.function).count()
+    }
+}
+
+/// A line for each direct call that no row keeps or has as an older one, for each entry that keeps nothing and
+/// for each number of older calls that is too high.
 fn problems(rows: &[Row], found: &[Direct]) -> Vec<String> {
     let mut problems: Vec<String> = found
         .iter()
         .filter(|direct| !direct.is_kept(rows))
-        .map(|direct| {
+        .filter_map(|direct| {
+            let older = match older_entry(rows, found, direct) {
+                Some((older, count)) if count <= older.places => return None,
+                Some((older, count)) => format!(" ({count} in this function, {} of them older than the rule)", older.places),
+                None => String::new(),
+            };
             let Row { instead, reason, .. } = &rows[direct.row];
             let place = if direct.function.is_empty() { String::new() } else { format!(" in `{}`", direct.function) };
-            format!("{}:{}: [shared-method]{place}: `{}`: use {instead}: {reason}", direct.path, direct.line, direct.call)
+            Some(format!("{}:{}: [shared-method]{place}: `{}`{older}: use {instead}: {reason}", direct.path, direct.line, direct.call))
         })
         .collect();
     if !problems.is_empty() {
@@ -190,6 +296,19 @@ fn problems(rows: &[Row], found: &[Direct]) -> Vec<String> {
                 keep.function, keep.file, keep.why
             ));
         }
+        for older in row.older {
+            let count = older.count(index, found);
+            if count < older.places {
+                let change = if count == 0 { "remove its entry".to_owned() } else { format!("lower its number to {count}") };
+                problems.push(format!(
+                    "{TABLE}: [shared-method] `{}` of {} has {count} of the {} older places with `{}`: {change}",
+                    older.function,
+                    older.file,
+                    older.places,
+                    row.calls.join("`, `")
+                ));
+            }
+        }
     }
     problems
 }
@@ -197,8 +316,11 @@ fn problems(rows: &[Row], found: &[Direct]) -> Vec<String> {
 /// What a text of [`Row::calls`] names.
 enum Call {
     Path(Vec<&'static str>),
-    Method(&'static str),
+    /// A name, and the number of arguments when the text gives one.
+    Method(&'static str, Option<usize>),
     Assigned(Vec<&'static str>),
+    /// The name of the widget that draws the caption.
+    Caption(&'static str),
 }
 
 impl Call {
@@ -206,8 +328,12 @@ impl Call {
         if let Some(fields) = text.strip_suffix(" =") {
             return Call::Assigned(fields.split('.').collect());
         }
-        match text.strip_prefix('.').and_then(|name| name.strip_suffix("()")) {
-            Some(name) => Call::Method(name),
+        if let Some(widget) = text.strip_suffix("::new(caption) before its control") {
+            return Call::Caption(widget);
+        }
+        match text.strip_prefix('.').and_then(|call| call.strip_suffix(')')).and_then(|call| call.split_once('(')) {
+            Some((name, "")) => Call::Method(name, None),
+            Some((name, arguments)) => Call::Method(name, Some(arguments.split(", ").count())),
             None => Call::Path(text.split("::").collect()),
         }
     }
@@ -215,8 +341,12 @@ impl Call {
     /// The names that a file with the call holds.
     fn names(&self) -> Vec<&'static str> {
         match self {
-            Call::Path(path) => path.last().copied().into_iter().collect(),
-            Call::Method(name) => vec![name],
+            // The function of a type comes with the type, which has a capital: `egui::Grid::new`.
+            Call::Path(path) => match path.as_slice() {
+                [.., owner, name] if owner.starts_with(|c: char| c.is_ascii_uppercase()) => vec![owner, name],
+                path => path.last().copied().into_iter().collect(),
+            },
+            Call::Method(name, _) | Call::Caption(name) => vec![name],
             Call::Assigned(fields) => fields.iter().copied().filter(|field| !field.is_empty()).collect(),
         }
     }
@@ -227,7 +357,11 @@ impl Call {
             Call::Path(target) => {
                 Names { m, functions, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
             }
-            Call::Method(name) => words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_method_call(m, name, at)).collect(),
+            Call::Method(name, count) => {
+                let has_count = |at: usize| count.is_none_or(|count| arguments(m, at).len() == count);
+                words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_method_call(m, name, at) && has_count(at)).collect()
+            }
+            Call::Caption(widget) => captions(m, file.src, widget),
             Call::Assigned(fields) => {
                 let Some(field) = fields.last() else { return vec![] };
                 words(m, field.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_assigned(m, fields, at)).collect()
@@ -267,10 +401,18 @@ fn direct_calls(rows: &[Row], path: &str, src: &str, preds: &[String]) -> Vec<Di
             call: text,
             path: path.to_owned(),
             line: file.lines.of(at),
-            function: function_around(&functions, at).map(|own| own.name.clone()).unwrap_or_default(),
+            function: function_around(&functions, at).map(|own| full_name(&file.m, own)).unwrap_or_default(),
         }));
     }
     found
+}
+
+/// The name of a function with its inline modules and the type of its `impl`.
+fn full_name(m: &[u8], own: &Callable) -> String {
+    let mut path = inline_modules(m, own.span.0);
+    path.extend(impl_head(m, own.span.0).map(|head| type_path(m, head)));
+    path.push(own.name.clone());
+    path.join("::")
 }
 
 /// The innermost function that has `at` in its body.
@@ -454,20 +596,27 @@ impl Names<'_> {
         }
         let named: Vec<&Import> = self.imports.iter().filter(|i| &i.name == first && self.sees(at, i)).collect();
         // The import of the innermost block hides the ones around it.
-        if let Some(block) = named.iter().map(|i| i.block).max() {
+        let declared = self.declared(first, at, !rest.is_empty());
+        // An item that a block inside of that one declares hides the import.
+        let is_seen = |block: &Option<usize>| declared.is_none_or(|(start, _)| start <= start_of(*block));
+        if let Some(block) = named.iter().map(|i| i.block).max().filter(is_seen) {
             return named.into_iter().filter(|i| i.block == block).any(|i| {
                 let full = [&i.path, rest].concat();
                 // The path in `use craft_doc;` starts at the crate, and so does the one in `use ::craft_doc::Limits;`.
                 if i.absolute || i.path.first() == Some(first) { full == target } else { self.leads(&full, i.span.0, target, steps, false) }
             });
         }
-        let is_here = path.len() == 1 && self.declares(first, at);
+        // A type or a value of a block is no item of the module. A `mod` of a block can import the target.
+        let is_of_a_block = declared.is_some_and(|(start, own)| {
+            !ends_with_word(self.m[..own].trim_ascii_end(), "mod")
+                && start.checked_sub(1).is_some_and(|open| inline_module_name(&self.m[..open]).is_none())
+        });
         // A module of that name hides the crate from a path without a leading `::`.
-        path == target && !self.declares_module(first, at)
-            || self.is_item([&module, path].concat(), target, steps)
+        path == target && declared.is_none()
+            || !is_of_a_block && self.is_item([&module, path].concat(), target, steps)
             || globs
-                && !is_here
-                && self.imports.iter().filter(|i| i.name == "*" && self.sees(at, i)).any(|i| {
+                // An item hides what a `*` brings into its own block and into the ones around it.
+                && self.imports.iter().filter(|i| i.name == "*" && self.sees(at, i) && declared.is_none_or(|(start, _)| start < start_of(i.block))).any(|i| {
                     let full = [&i.path, path].concat();
                     if i.absolute { full == target } else { self.leads(&full, i.span.0, target, steps, false) }
                 })
@@ -490,7 +639,7 @@ impl Names<'_> {
                 }
                 i.name == "*"
                     && leads(inside)
-                    && !(if rest.is_empty() { self.declares(first, from) } else { self.declares_module(first, from) })
+                    && self.declared(first, from, !rest.is_empty()).is_none()
                     && !self.imports.iter().any(|named| named.name == *first && self.is_of_a_module(named) && self.module_at(named.span.0) == module)
             })
     }
@@ -511,35 +660,47 @@ impl Names<'_> {
         import.block.is_none_or(|open| inline_module_name(&self.m[..open]).is_some())
     }
 
-    /// Whether the code at `at` sees a `mod name` of its module or of a block around it.
-    fn declares_module(&self, name: &str, at: usize) -> bool {
+    /// Where the innermost block starts that declares an item `name` which the code at `at` sees, as
+    /// [`start_of`] gives it, and where the name is in the declaration. The item is a type or a module when the
+    /// path `goes_on` after the name, and a value when it does not.
+    fn declared(&self, name: &str, at: usize, goes_on: bool) -> Option<(usize, usize)> {
         let m = self.m;
-        let sees = |&own: &usize| {
-            ends_with_word(m[..own].trim_ascii_end(), "mod")
-                && enclosing_block(m, own).is_none_or(|(open, _)| open < at && matching(m, open).is_some_and(|close| at < close))
-                && self.module_at(own) == self.module_at(at)
-        };
-        words(m, name.as_bytes(), 0, m.len()).iter().any(sees)
-    }
-
-    /// Whether the module around `at` declares a value named `name`.
-    fn declares(&self, name: &str, at: usize) -> bool {
         let module = self.module_at(at);
-        let own = |&own: &usize| {
-            let before = self.m[..own].trim_ascii_end();
-            let after = self.m[own + name.len()..].trim_ascii_start();
-            let value = ends_with_word(before, "fn")
-                || after.starts_with(b":")
-                    && (ends_with_word(before, "const")
-                        || ends_with_word(before, "static")
-                        || before.strip_suffix(b"mut").is_some_and(|before| ends_with_word(before.trim_ascii_end(), "static")))
-                || ends_with_word(before, "struct") && matches!(after.first(), Some(b'(' | b';'));
-            value
-                && enclosing_block(self.m, own).is_none_or(|(open, _)| inline_module_name(&self.m[..open]).is_some())
-                && self.module_at(own) == module
+        let is_declared = |own: usize| if goes_on { declares_type(m, own) } else { declares_value(m, name, own) };
+        let block = |own: usize| {
+            let Some((open, start)) = enclosing_block(m, own) else { return Some(start_of(None)) };
+            let is_seen = open < at && matching(m, open).is_some_and(|close| at < close);
+            // `Self::` leads to an item of an `impl` or a trait, the name alone does not.
+            (is_seen && associated_item_header(&m[start..open]).is_none()).then_some(start_of(Some(open)))
         };
-        words(self.m, name.as_bytes(), 0, self.m.len()).iter().any(own)
+        let own = words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&own| is_declared(own) && self.module_at(own) == module);
+        own.filter_map(|own| Some((block(own)?, own))).max()
     }
+}
+
+/// Where the code in the braces that open at `block` starts, or the code of the file for `None`.
+fn start_of(block: Option<usize>) -> usize {
+    block.map_or(0, |open| open + 1)
+}
+
+/// Whether the name at `own` is the one that a type or a module gets there.
+fn declares_type(m: &[u8], own: usize) -> bool {
+    let before = m[..own].trim_ascii_end();
+    ["mod", "struct", "enum", "union", "trait", "type"].iter().any(|word| ends_with_word(before, word))
+}
+
+/// Whether the `name` at `own` is the one that a function, a constant or a constructor gets there.
+fn declares_value(m: &[u8], name: &str, own: usize) -> bool {
+    let before = m[..own].trim_ascii_end();
+    let after = m[own + name.len()..].trim_ascii_start();
+    // The `const` of a generic parameter (`fn rows<const N: usize>`) declares nothing around its item.
+    let is_const = ends_with_word(before, "const") && !matches!(before[..before.len() - "const".len()].trim_ascii_end().last(), Some(b'<' | b','));
+    ends_with_word(before, "fn")
+        || after.starts_with(b":")
+            && (is_const
+                || ends_with_word(before, "static")
+                || before.strip_suffix(b"mut").is_some_and(|before| ends_with_word(before.trim_ascii_end(), "static")))
+        || ends_with_word(before, "struct") && matches!(after.first(), Some(b'(' | b';'))
 }
 
 /// The path of the module that the file at `path` is: `vectorcraft_engine::cmd::fileio` for
@@ -560,7 +721,7 @@ fn file_module(path: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::super::{git, run};
-    use super::{Call, Direct, Keep, Row, TABLE, check, check_rows, direct_calls, is_ident, problems};
+    use super::{Call, Direct, Keep, Older, Row, TABLE, check, check_rows, direct_calls, is_ident, problems};
 
     const ROWS: &[Row] = &[
         Row {
@@ -569,7 +730,8 @@ mod tests {
             tests: false,
             instead: "`status(text)`",
             reason: "it counts the message",
-            keeps: &[Keep { file: "crates/ui-egui/src/app.rs", function: "status", why: "it is the shared method" }],
+            keeps: &[Keep { file: "crates/ui-egui/src/app.rs", function: "App::status", why: "it is the shared method" }],
+            older: &[],
         },
         Row {
             calls: &["craft_doc::layer", "vectorcraft_doc::pixels::MAX"],
@@ -578,6 +740,7 @@ mod tests {
             instead: "`Layers`",
             reason: "it reads the list once",
             keeps: &[],
+            older: &[],
         },
         Row {
             calls: &[".guess()", "r.limit ="],
@@ -586,8 +749,27 @@ mod tests {
             instead: "`format`",
             reason: "it reads every format",
             keeps: &[],
+            older: &[],
         },
     ];
+
+    /// The row for layouts, with two older places in `form`.
+    const LAYOUT: &[Row] = &[Row {
+        calls: &[
+            "Text::new(caption) before its control",
+            "egui::Grid::new",
+            ".columns(_, _)",
+            ".columns_const()",
+            "egui::Ui::columns",
+            "egui::Ui::columns_const",
+        ],
+        within: &["crates/ui-egui/"],
+        tests: false,
+        instead: "`Field`",
+        reason: "it lines up",
+        keeps: &[],
+        older: &[Older { file: "crates/ui-egui/src/form.rs", function: "form", places: 2 }],
+    }];
 
     /// The line of each hit in `src` at `path`.
     fn lines(path: &str, src: &str) -> Vec<usize> {
@@ -600,7 +782,8 @@ mod tests {
         }
         match Call::of(text) {
             Call::Path(parts) => parts.into_iter().all(ident),
-            Call::Method(name) => ident(name),
+            Call::Method(name, count) => ident(name) && count.is_none_or(|count| text.ends_with(&format!("({})", vec!["_"; count].join(", ")))),
+            Call::Caption(widget) => ident(widget),
             Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
         }
     }
@@ -616,10 +799,10 @@ mod tests {
 
     #[test]
     fn malformed_call_forms_are_rejected() {
-        for valid in ["a::b::name", ".guess()", "a.b =", ".a.b ="] {
+        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b =", ".a.b =", "Text::new(caption) before its control"] {
             assert!(has_call_form(valid), "{valid}");
         }
-        for invalid in ["", ".guess", "a.b", "a::", "a::2b", ".()", "a.b=", "..a.b =", "a. ="] {
+        for invalid in ["", ".guess", ".guess(_,_)", ".guess(a)", "a.b", "a::", "a::2b", ".()", "a.b=", "..a.b =", "a. =", "Text::new(caption)"] {
             assert!(!has_call_form(invalid), "{invalid}");
         }
     }
@@ -723,6 +906,76 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_made_by_hand_is_found() {
+        let src = "use craft::ui::layout_components::Grid;\nfn form(ui: &mut Ui) {\n    egui::Grid::new(\"a\").show(ui, rows);\n    ui.columns(2, |cells| rows(cells));\n    Table::new(\"b\").columns(wide).show(ui);\n    Grid::new(&WIDTHS).show(ui, rows);\n    Text::new(name).show(ui);\n    TextField::new(name, bind).show(ui);\n    egui::Ui::columns(ui, 2, draw); egui::Ui::columns_const(ui, draw);\n    ui.columns_const(draw);\n}\n";
+        let found = |src: &str| direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", src, &[]).iter().map(|direct| direct.line).collect::<Vec<_>>();
+        assert_eq!(found(src), [7, 3, 4, 10, 9, 9]);
+        let imported = src.replace("craft::ui::layout_components::Grid", "egui::Grid");
+        assert_eq!(found(&imported), [7, 3, 6, 4, 10, 9, 9]);
+    }
+
+    #[test]
+    fn the_older_places_of_a_function_can_only_get_fewer() {
+        let told = |captions: usize| {
+            let src = format!(
+                "fn form(ui: &mut Ui) {{\n{}}}\n",
+                "    Text::new(name).show(ui);\n    TextField::new(name, bind).show(ui);\n".repeat(captions)
+            );
+            problems(LAYOUT, &direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", &src, &[]))
+        };
+        assert_eq!(told(2), [""; 0]);
+        let more = told(3);
+        assert_eq!(more.len(), 4, "each place and how to keep one: {more:?}");
+        assert_eq!(
+            more[1],
+            "crates/ui-egui/src/form.rs:4: [shared-method] in `form`: `Text::new(caption) before its control` (3 in this function, 2 of them older than the rule): use `Field`: it lines up"
+        );
+        let fewer = told(1);
+        assert_eq!(fewer.len(), 1, "{fewer:?}");
+        assert!(fewer[0].contains("has 1 of the 2 older places") && fewer[0].ends_with("lower its number to 1"), "{fewer:?}");
+        let fewer = told(0);
+        assert_eq!(fewer.len(), 1, "{fewer:?}");
+        assert!(
+            fewer[0].contains("`form` of crates/ui-egui/src/form.rs has 0 of the 2 older places") && fewer[0].ends_with("remove its entry"),
+            "{fewer:?}"
+        );
+        let method =
+            "impl Panel {\n    fn form(ui: &mut Ui) {\n        Text::new(name).show(ui);\n        TextField::new(name, bind).show(ui);\n    }\n}\n";
+        let found = |src: &str| direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", src, &[]);
+        let moved = problems(LAYOUT, &found(method));
+        assert_eq!(moved.len(), 3, "a function of a type is another function: {moved:?}");
+        assert!(moved[0].contains("in `Panel::form`"), "{moved:?}");
+        assert_eq!(found(&format!("mod cpu {{\n{method}}}\n"))[0].function, "cpu::Panel::form");
+        let functions = |head: &str| found(&method.replacen("impl Panel", head, 1)).into_iter().map(|direct| direct.function).collect::<Vec<_>>();
+        assert_eq!(functions("impl a::Panel"), ["a::Panel::form"]);
+        assert_eq!(functions("impl<T> Show for b::Panel<T> where T: Copy"), ["b::Panel::form"], "another type of that name");
+    }
+
+    #[test]
+    fn an_item_of_the_file_hides_a_name_of_a_glob_import() {
+        let found = |src: &str| direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", src, &[]).iter().map(|direct| direct.line).collect::<Vec<_>>();
+        let own = "struct Grid;\nimpl Grid {\n    fn new() -> Self { Self }\n}\n";
+        assert_eq!(found(&format!("use egui::*;\n{own}fn f() {{\n    Grid::new();\n    egui::Grid::new(1);\n}}\n")), [8]);
+        assert_eq!(found("mod a {\n    pub use egui::*;\n    pub enum Grid {}\n}\nfn f() {\n    a::Grid::new();\n}\n"), [0; 0]);
+        for import in ["use egui::*;", "use egui::Grid;"] {
+            let src = format!("{import}\nfn f() {{\n    struct Grid;\n    Grid::new();\n}}\nfn g() {{\n    Grid::new(1);\n}}\n");
+            assert_eq!(found(&src), [7], "{import}");
+        }
+        let nearer = "struct Grid;\nfn f() {\n    use egui::*;\n    Grid::new(1);\n}\n";
+        assert_eq!(found(nearer), [4], "the import is in a block inside of the module with the type");
+        let innermost = "use egui::Grid;\nfn f() {\n    struct Grid;\n    {\n        use egui::*;\n        Grid::new(1);\n    }\n}\n";
+        assert_eq!(found(innermost), [6], "the import is in a block inside of the one with the type");
+        let module = "fn f() {\n    mod layout {\n        pub use egui::Grid;\n    }\n    layout::Grid::new(1);\n}\n";
+        assert_eq!(found(module), [5], "a module in a block");
+        let associated = "use egui::*;\nimpl Show for Row {\n    type Grid = u8;\n    fn f() {\n        Grid::new(1);\n    }\n}\n";
+        assert_eq!(found(associated), [5], "the type of the `impl` is `Self::Grid`");
+        let value = "use craft_doc::*;\nfn f() {\n    fn layer(n: u8) {}\n    layer(1);\n}\nfn g() {\n    layer(1);\n}\n";
+        assert_eq!(lines("crates/engine/src/cmd.rs", value), [7], "a function in a block");
+        let parameter = "use craft_doc::*;\nfn rows<const N: u8, const layer: u8>() {}\nfn f() {\n    layer(1);\n}\n";
+        assert_eq!(lines("crates/engine/src/cmd.rs", parameter), [4], "a generic parameter of another function");
+    }
+
+    #[test]
     fn other_names_are_not_found() {
         let cases = [
             "fn layer(n: u8) {}\nfn f() {\n    layer(1);\n}\n",
@@ -787,7 +1040,7 @@ mod tests {
 
         std::fs::write(root.join(parent), "#[cfg(test)]\nmod app;\n").unwrap();
         let failed = check().unwrap_err();
-        assert!(failed.contains(&format!("`status` of {kept} no longer has `.ui.status =`")), "{failed}");
+        assert!(failed.contains(&format!("`App::status` of {kept} no longer has `.ui.status =`")), "{failed}");
     }
 
     const SHARED_HIT: &str = "crates/x/src/lib.rs:2: [shared-method] in `read_layer`: `craft_doc::pcraft_layer_rgba`";
@@ -844,13 +1097,13 @@ mod tests {
         let found = direct_calls(ROWS, "crates/ui-egui/src/app.rs", kept, &[]);
         let hit =
             |line, function: &str| Direct { row: 0, call: ".ui.status =", path: "crates/ui-egui/src/app.rs".into(), line, function: function.into() };
-        assert_eq!(found, [hit(3, "status"), hit(6, "f")]);
+        assert_eq!(found, [hit(3, "App::status"), hit(6, "App::f")]);
         let told = problems(ROWS, &found);
         assert_eq!(told.len(), 2, "the hit and how to keep one: {told:?}");
-        assert_eq!(told[0], "crates/ui-egui/src/app.rs:6: [shared-method] in `f`: `.ui.status =`: use `status(text)`: it counts the message");
+        assert_eq!(told[0], "crates/ui-egui/src/app.rs:6: [shared-method] in `App::f`: `.ui.status =`: use `status(text)`: it counts the message");
         assert_eq!(problems(ROWS, &found[..1]), [""; 0]);
         let unused = problems(ROWS, &[]);
         assert_eq!(unused.len(), 1, "{unused:?}");
-        assert!(unused[0].contains("`status` of crates/ui-egui/src/app.rs no longer has `.ui.status =`"), "{unused:?}");
+        assert!(unused[0].contains("`App::status` of crates/ui-egui/src/app.rs no longer has `.ui.status =`"), "{unused:?}");
     }
 }

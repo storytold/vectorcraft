@@ -340,6 +340,7 @@ mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod hand_caption;
 mod held_wait;
 pub mod icons;
 mod inexact_turn;
@@ -13027,11 +13028,20 @@ fn turbofish_head(before: &[u8]) -> &[u8] {
         return before;
     }
     let mut depth = 0usize;
-    for i in (0..before.len()).rev() {
-        match before[i] {
-            b'>' => depth += 1,
-            b'<' if depth == 1 => return before[..i].trim_ascii_end().strip_suffix(b"::").map_or(before, <[u8]>::trim_ascii_end),
+    let mut i = before.len();
+    while let Some(at) = i.checked_sub(1) {
+        i = at;
+        match before[at] {
+            // The arrow of `run::<fn() -> u8>` closes nothing.
+            b'>' if !before[..at].ends_with(b"-") => depth += 1,
+            b'<' if depth == 1 => return before[..at].trim_ascii_end().strip_suffix(b"::").map_or(before, <[u8]>::trim_ascii_end),
             b'<' => depth = depth.saturating_sub(1),
+            // The operators in a const block (`{ 1 << 2 }`) are no angle brackets.
+            b')' | b']' | b'}' => match enclosing_open(before, at) {
+                Some(open) => i = open,
+                None => return before,
+            },
+            b'(' | b'[' | b'{' => return before,
             _ => {}
         }
     }

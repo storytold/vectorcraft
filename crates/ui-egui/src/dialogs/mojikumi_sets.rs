@@ -603,8 +603,9 @@ impl MojikumiDialog {
         entries.extend(self.keys.keys().zip(&self.drafts).map(|(key, draft)| Entry::new(Base::Own(key), custom_mojikumi_label(&draft.set.name))));
         let mut duplicate = false;
         Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Based on:")).show(ui);
-            if let Some(base) = Select::new(tl!("Based on:"), Bind::given(self.base), &entries).show(ui).events.committed().copied() {
+            let picked = Field::new(tl!("Based on:"))
+                .show(ui, |ui, _| Select::new(tl!("Based on:"), Bind::given(self.base), &entries).show(ui).events.committed().copied());
+            if let Some(base) = picked.inner.flatten() {
                 self.base = base;
                 self.edited();
             }
