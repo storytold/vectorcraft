@@ -849,8 +849,7 @@ impl<'o> Art<'o> {
         };
         if is_own || (self.own_path.is_none() && self.own.is_none() && is_alike()) {
             self.own = Some(self.files.len());
-        }
-        if let Some(credit) = credit {
+        } else if let Some(credit) = credit {
             credit.keep();
         }
         Some(file)
@@ -1307,6 +1306,22 @@ mod tests {
 
     #[test]
     #[cfg(not(target_family = "wasm"))]
+    fn a_link_to_the_imported_svg_without_a_known_path_counts_it_once() {
+        let svg = format!(r##"<svg xmlns="{SVG_NS}"><defs><rect id="art" width="1" height="1"/></defs><use href="own.svg#art"/></svg>"##);
+        let folder = std::env::temp_dir();
+        let read = |path: &str| Some((svg.as_bytes().to_vec(), LinkInfo::new(path)));
+        let opts = ImportOptions { folder: folder.to_str(), file: None, read: Some(&read) };
+        chunks::with_chunks_of(svg.len() as u64, u64::MAX, || {
+            chunks::reading(&svg, || {
+                let (joined, _) = joined(&svg, &opts).unwrap();
+                assert!(joined.contains(r##"href="#art""##));
+                assert_eq!(chunks::most(1), 1);
+            });
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
     fn a_linked_svgz_rejected_for_memory_adds_its_text_when_retried() {
         use vectorcraft_doc::source::with_free;
 
@@ -1318,11 +1333,13 @@ mod tests {
         chunks::with_chunks_of(svg.len() as u64, u64::MAX, || {
             chunks::reading("<svg/>", || {
                 let mut art = Art::new("", &opts);
-                art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64;
-                let mut fits = |free| with_free(Some(free), None, || art.read("/art/sheet.svgz", "sheet.svgz".to_string(), false).is_some());
-                assert!(!fits(0));
+                art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64 + 1;
+                let fits =
+                    |art: &mut Art<'_>, free| with_free(Some(free), None, || art.read("/art/sheet.svgz", "sheet.svgz".to_string(), false).is_some());
+                assert!(!fits(&mut art, 0));
+                assert_eq!(art.spent, Cost::default());
                 assert_eq!((chunks::most(1), chunks::most_unpacked()), (1, crate::MAX_SVGZ));
-                assert!(fits(u64::MAX));
+                assert!(fits(&mut art, u64::MAX));
                 assert_eq!(chunks::most(1), 2);
             });
         });

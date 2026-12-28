@@ -3473,13 +3473,13 @@ be read, and with the warning of a shown one when it or its pixels can't. Import
 other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
 others give no warning.
 An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of copied styles, 50,000,000 selector tests, 256 SVG
-images, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each
-64 MB of the SVG's text or each 999,999 start and end tags in it, whichever gives the higher limit. An SVGZ file may unpack to 512 MB
-for each 4 MB of it. The text of each SVG file that `<image>` or `<use>` links to, and the files that an SVG file shown by `<image>`
-links to in turn, count once as part of the SVG's text, so a short SVG that shows a long file gets the limits of that length. Each 4 MB
-of linked SVGZ files past the first 4 MB lets them unpack to 512 MB more. In the web app the limits hold for the whole file, with
-500,000 elements and objects. An SVG may have 4,000,000 style sheet parts (selectors, declarations and values) for each chunk. Installed
-memory or a container's memory limit can lower the element limit. Beyond one chunk's limits, only elements, copied styles, style sheet
+images, and 512 MB each for SVG image text and data URLs. They hold for each 64 MB of SVG text or 999,999 start and end tags,
+whichever gives the higher limit. SVG files linked by `<image>` or `<use>`, and the files that a linked SVG image shows, count
+once toward that length. An SVGZ import can unpack 512 MB for each 4 MB of its file. SVGZ images can unpack to 512 MB for
+each chunk, together. The text that linked SVGZ files unpack to does not raise that limit. Each 4 MB of their bytes, or part of
+it, past the first 4 MB raises it by 512 MB. In the web app the limits hold for the whole file, with 500,000 elements
+and objects. An SVG may have 4,000,000 style sheet parts (selectors, declarations and values) for each chunk. Installed memory or a
+container's memory limit can lower the element limit. Beyond one chunk's limits, only elements, copied styles, style sheet
 parts, and text or bytes kept in memory require free memory. Selector tests, object counts, and image counts use the per-chunk limits
 alone. If the required memory is unavailable, the SVG is refused with
 `there isn't enough memory to read the file`, or an image is left out with a warning.

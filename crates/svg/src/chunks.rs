@@ -155,8 +155,9 @@ pub(crate) fn add_file(id: Arc<str>, bytes: &[u8]) -> Option<FileCredit> {
     Some(FileCredit { before: Some(before), id, is_packed })
 }
 
-/// The length that a linked file adds to the drawing being imported ([`add_file`]). Dropping it before
-/// [`FileCredit::keep`] takes the length back, with that of every file counted since.
+/// The length that a linked file adds to the drawing being imported ([`add_file`]). Dropping the credit
+/// restores the totals from before the file and lets only that file be counted again. Keep the credit
+/// before counting another file.
 pub(crate) struct FileCredit {
     before: Option<Drawing>,
     id: Arc<str>,
@@ -165,7 +166,7 @@ pub(crate) struct FileCredit {
 }
 
 impl FileCredit {
-    /// Keeps the length: the file is read. Call it before the files it links to are read.
+    /// Keeps the file's length in the totals.
     pub(crate) fn keep(mut self) {
         self.before = None;
     }

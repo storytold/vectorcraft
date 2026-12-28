@@ -88,6 +88,11 @@ pub(in crate::import) const EXTRA_CHANNELS: &str = "extra channels of TIFF image
 /// The warning for files linked from filters that the filters can't hold.
 pub(in crate::import) const LINKED_FROM_FILTER: &str = "images linked from filters were left out: a filter shows only the images it holds";
 
+/// The warning for a linked SVG file that is shown without the files it links to, as its elements or styles
+/// were past the import's limits when it was read.
+const SKIPPED_LINKS: &str =
+    "images linked from linked SVG files were left out: the SVG files that link to them were past the import's limits when they were read";
+
 /// What a data URL's key starts with, the URL's number following it.
 const DATA_URL_KEY: &str = "vectorcraft-data-url-";
 
@@ -466,6 +471,8 @@ struct SvgFile {
     text: Arc<str>,
     /// What usvg gets for each href its own `<image>` elements link to.
     sources: HashMap<String, Source>,
+    /// Image links skipped when measuring the file failed.
+    skipped_links: HashSet<Arc<str>>,
 }
 
 /// What was read of the files `<use>` elements link to ([`linked_uses`](super::linked_uses)), which
@@ -1001,8 +1008,18 @@ impl Files {
             Ok(cost) => reading.measured = reading.measured.add(cost),
             Err(e) => {
                 reading.measured = reading.measured.add(tests);
-                reading.placed |= matches!(e, SvgError::TooDeep(_));
-                return Outcome::shown(Source::Svg(svg));
+                if matches!(e, SvgError::TooDeep(_)) {
+                    reading.placed = true;
+                    return Outcome::shown(Source::Svg(svg));
+                }
+                let skipped_links =
+                    xml.descendants().filter(|n| n.has_tag_name("image")).filter_map(file_href).filter(|h| links_to_file(h)).map(Arc::from).collect();
+                return Outcome::shown(Source::Svg(Arc::new(SvgFile {
+                    id: svg.id.clone(),
+                    text: svg.text.clone(),
+                    sources: HashMap::new(),
+                    skipped_links,
+                })));
             }
         }
         let Some(height) = depth::height(&xml, left) else {
@@ -1015,7 +1032,7 @@ impl Files {
         let sources = self.links_of(&text, &xml, folder.as_deref(), Some(inside + height), &mut edits, reading);
         reading.active.pop();
         let text = Arc::from(edits.apply(&text).as_ref());
-        Outcome::shown(Source::Svg(Arc::new(SvgFile { id: svg.id.clone(), text, sources })))
+        Outcome::shown(Source::Svg(Arc::new(SvgFile { id: svg.id.clone(), text, sources, skipped_links: HashSet::new() })))
     }
 
     /// What usvg gets for `file` (`bytes`, linked by `link`): a raster as [`shown`] gives it
@@ -1029,7 +1046,14 @@ impl Files {
                 Err(SvgError::NoMemory) => return Err(TooLarge),
                 Err(_) => return Ok(None),
             };
-            let svg = || Source::Svg(Arc::new(SvgFile { id: identity(file), text: Arc::from(text.as_ref()), sources: HashMap::new() }));
+            let svg = || {
+                Source::Svg(Arc::new(SvgFile {
+                    id: identity(file),
+                    text: Arc::from(text.as_ref()),
+                    sources: HashMap::new(),
+                    skipped_links: HashSet::new(),
+                }))
+            };
             return Ok(text.contains("<svg").then(svg));
         };
         let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
@@ -1124,9 +1148,11 @@ impl Files {
 
     /// Does the linked SVG file usvg is reading leave out `link` past the limits on reading its links?
     fn is_capped_link(&self, link: &Arc<str>) -> bool {
-        self.within
-            .lock()
-            .is_ok_and(|w| w.last().and_then(Option::as_ref).is_some_and(|file| self.capped_links.contains(&(file.id.clone(), link.clone()))))
+        self.within.lock().is_ok_and(|w| {
+            w.last()
+                .and_then(Option::as_ref)
+                .is_some_and(|file| file.skipped_links.contains(link) || self.capped_links.contains(&(file.id.clone(), link.clone())))
+        })
     }
 
     /// The link of the image whose data usvg got as `kind`.
@@ -1785,6 +1811,7 @@ impl Files {
         let inside = reuse.into_images(usage);
         self.depth.store(used + height, Ordering::Relaxed);
         let file_id = file.as_ref().map(|f| f.id.clone());
+        let skipped_links = file.as_ref().is_some_and(|file| !file.skipped_links.is_empty());
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
         // usvg's `Tree::from_data_nested`, except that hrefs to files go to the resolver.
         let nested = usvg::Options {
@@ -1818,6 +1845,12 @@ impl Files {
             self.set_spent(budget::Cost { tests: after.tests, rule_tests: after.rule_tests, searched: after.searched, ..spent });
             return None;
         };
+        if skipped_links
+            && let Ok(mut warnings) = self.changes.lock()
+            && !warnings.iter().any(|w| w == SKIPPED_LINKS)
+        {
+            warnings.push(SKIPPED_LINKS.into());
+        }
         self.note_text(text);
         self.note_outside(&keyed, file_id, outside);
         if let Ok(mut all) = self.groups.lock() {
@@ -2457,6 +2490,39 @@ mod tests {
         let served = [("a.svg", chain.into_bytes()), ("b.svg", linking(&["b.png"])), ("a.png", png()), ("b.png", png())];
         let (log, _) = read_links(&["a.svg", "b.svg"], &served, 0, 0);
         assert_eq!(log, ["a.svg", "b.svg", "b.png"]);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn skipped_links_warn_when_a_later_file_makes_room_to_show_the_svg() {
+        use vectorcraft_doc::source::with_free;
+
+        let style = ";".repeat(budget::MAX_STYLE_PARTS + 1);
+        let a = doc(&format!(r#"<rect width="1" height="1" style="{style}"/><image href="a.png" width="1" height="1"/>"#));
+        let root = "<svg/>";
+        let chunk = (root.len() + a.len()) as u64;
+        let served = [("a.svg", a.into_bytes()), ("b.svg", doc(r#"<rect width="1" height="1"/>"#).into_bytes()), ("a.png", png())];
+        for (hrefs, shown) in [(&["a.svg"][..], false), (&["a.svg", "b.svg"][..], true)] {
+            with_free(Some(u64::MAX), None, || {
+                chunks::with_chunks_of(chunk, u64::MAX, || {
+                    chunks::reading(root, || {
+                        let (log, files) = read_links(hrefs, &served, 0, 0);
+                        assert_eq!(log.as_slice(), hrefs);
+                        assert!(files.left_out().is_empty());
+                        let opts = usvg::Options { max_style_parts: budget::max_style_parts(), ..usvg::Options::default() };
+                        let image = (files.resolver(2).resolve_string)("a.svg", &opts);
+                        assert_eq!(matches!(image, Some(ImageKind::SVG(_))), shown);
+                        if shown {
+                            assert_eq!(files.left_out(), [SKIPPED_LINKS]);
+                            assert!(files.refused().is_none());
+                        } else {
+                            assert!(files.left_out().is_empty());
+                            assert!(matches!(files.refused(), Some(SvgError::TooManyStyles(budget::MAX_STYLE_PARTS))));
+                        }
+                    });
+                });
+            });
+        }
     }
 
     fn png() -> Vec<u8> {
@@ -3560,6 +3626,37 @@ mod tests {
         assert!(shown && refused.is_none(), "{refused:?}");
         let (shown, refused) = read(budget::MAX_STYLE_PARTS - 1);
         assert!(!shown && matches!(refused, Some(SvgError::TooManyStyles(budget::MAX_STYLE_PARTS))), "{refused:?}");
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn an_svg_image_without_memory_for_its_written_styles_is_left_out() {
+        use vectorcraft_doc::source::with_free;
+
+        let mixes = crate::export::MIXES;
+        let style = ";".repeat(budget::MAX_STYLE_PARTS - 1);
+        let svg = doc(&format!(r#"<g><g {mixes}="true" style="{style}"/></g><g><g><rect width="1" height="1"/></g></g>"#));
+        let bytes = Arc::new(svg.into_bytes());
+        for (free, memory) in [(0, true), (u64::MAX, false)] {
+            chunks::with_at_least(2, || {
+                chunks::reading("<svg/>", || {
+                    with_free(Some(free), None, || {
+                        let files = Files::default();
+                        // The original fits in four levels. The added clip path needs five.
+                        let resolver = files.resolver(MAX_ELEMENT_DEPTH - 4);
+                        let opts = usvg::Options { max_style_parts: budget::max_style_parts(), ..usvg::Options::default() };
+                        assert!((resolver.resolve_data)("image/svg+xml", bytes.clone(), &opts).is_none());
+                        assert!(files.refused().is_none());
+                        let notes = files.left_out();
+                        assert_eq!(notes.len(), 1, "{notes:?}");
+                        assert_eq!(files.too_deep.load(Ordering::Relaxed), !memory, "{notes:?}");
+                        if memory {
+                            assert_eq!(notes, ["images were left out: they are too large for the available memory"]);
+                        }
+                    });
+                });
+            });
+        }
     }
 
     /// An SVG image whose style sheets, all their texts read as one for what is written in it, have more
