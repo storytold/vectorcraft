@@ -10262,6 +10262,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "tiff",
  "tiny-skia 0.12.0",
  "vectorcraft-affinity",

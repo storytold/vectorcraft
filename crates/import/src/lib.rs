@@ -8,6 +8,7 @@
 //! - `pcraftread`: `.pcraft` documents as one image.
 //! - `pcxread`, `pxrread`, `tgaread`, `jp2read`, `jxlread`, `heifread`, `avifread`: one image format
 //!   each.
+//! - `in_order`: BMP, Targa, PCX and Pixar files on disk, read a part at a time.
 //! - `ppi`: the resolution an image file declares; `pngtext`: a PNG's text.
 //! - `affinity`: Affinity documents; `freehand`: FreeHand drawings.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with 32-bit
@@ -22,6 +23,7 @@ pub mod avifread;
 pub mod cdr;
 pub mod freehand;
 pub mod heifread;
+pub mod in_order;
 pub mod jp2read;
 pub mod jxlread;
 pub mod load;
@@ -38,6 +40,7 @@ pub mod pxrread;
 #[cfg(feature = "test-access")]
 pub mod test_access;
 pub mod tgaread;
+mod window;
 
 #[cfg(test)]
 mod tests;
