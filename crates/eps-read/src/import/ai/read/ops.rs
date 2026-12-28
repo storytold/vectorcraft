@@ -4094,7 +4094,8 @@ fn effect_on_art(object: &Node, appearance: &Appearance, look: &Node, paints: &S
 }
 
 /// Is `shape` the box that a Convert to Shape effect with `params` gives a path with bounds `path`,
-/// both at `k` times the scale of `params`?
+/// both at `k` times the scale of `params`? A relative size that takes off more than the path has
+/// gives a side of 0, as the effect draws it.
 fn is_box_of(shape: Rect, path: Rect, params: &serde_json::Value, k: f64) -> bool {
     let length = |key: &str| params[key].as_f64().unwrap_or(0.0) * k;
     let (w, h) = if params["relative"].as_bool() == Some(false) {
@@ -4120,9 +4121,10 @@ struct LookPaints {
 }
 
 impl LookPaints {
-    /// Adds what `n`, in drawn look `look`, draws.
+    /// Adds what `n`, in drawn look `look`, draws. Nothing at 0% opacity in the look draws; the look's
+    /// own opacity is the object's.
     fn add(&mut self, n: &Node, look: &Node, paints: &StylePaints) {
-        if paints.copied(n) || !(n.visible || !look.visible) {
+        if !paints.drawn_in(look, n) || (n.id != look.id && n.opacity <= 0.0) {
             return;
         }
         match &n.kind {
