@@ -321,9 +321,9 @@ fn recording_app() -> (String, std::thread::JoinHandle<Vec<Value>>) {
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut seen = vec![];
-        for line in BufReader::new(stream).lines() {
+        for line in BufReader::new(&stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {}})).unwrap();
             // The connection's token comes first; the calls after it are recorded.
