@@ -405,6 +405,28 @@ fn raised_and_lowered_characters_stay_in_their_line_shifted_off_its_baseline() {
     assert!(t[0].runs[1..].iter().all(|r| r.style.baseline_shift == 0.0));
 }
 
+/// Slanted type whose widths aren't the font's is spaced by its gaps and its length. A raised glyph is
+/// drawn further along by the slant, which is no part of either: the type is spaced as without the rise.
+#[test]
+fn text_rise_on_slanted_type_is_no_part_of_the_gap_before_it() {
+    let tracking = |rise: &str| {
+        let content = format!("BT /F1 28 Tf 1 0 0.6 1 10 25 Tm [(A) -250] TJ {rise} Ts (A) Tj ET");
+        let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 1", &content);
+        let t = texts(&open_as(&bytes, TextAs::Text));
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["A A"], "{rise}");
+        t[0].runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.tracking)).collect::<Vec<_>>()
+    };
+    let level = tracking("0");
+    assert_eq!(level.len(), 3);
+    // The gap is a quarter em, which is less than Inter's space.
+    assert!((level[1] + 31.0).abs() <= 1.0, "{level:?}");
+    for rise in ["4", "-4"] {
+        let shifted = tracking(rise);
+        assert_eq!(shifted.len(), level.len(), "{rise}");
+        assert!(shifted.iter().zip(&level).all(|(a, b)| (a - b).abs() <= 1.0), "{rise}: {shifted:?}, not {level:?}");
+    }
+}
+
 /// Lines wrapped in a frame (area type, as an editor writes it: each line placed with `T*` or `Td`)
 /// come back as one area type object whose glyphs are where the lines' were: aligned left, or
 /// justified with word spacing (`Tw`) on each wrapped line.

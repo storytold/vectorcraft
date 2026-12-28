@@ -3369,8 +3369,8 @@ pub fn painted(n: &Node) -> Option<Rect> {
     let no_symbols = Document::new(0.0, 0.0);
     let symbols = no_symbols.symbol_boxes();
     let brushed = vectorcraft_brush::reach_within(&symbols, n) > 0.0;
-    let reshaped = if brushed { vectorcraft_render::painted_bounds_with(&symbols, n) } else { vectorcraft_render::effect_bounds(&symbols, n) };
-    craft_geom::union_opt(Some(b), reshaped)
+    let measure = if brushed { vectorcraft_render::painted_bounds_with } else { vectorcraft_render::effect_bounds };
+    craft_geom::union_opt(Some(b), vectorcraft_render::bounds_within_limit(&symbols, n, measure))
 }
 
 /// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.
@@ -3440,7 +3440,7 @@ pub(super) fn container_carry(symbols: &SymbolBoxes, n: &Node, grid: effects::Pi
 /// effects of its members and those of its fills and strokes paint past them. Those of a fill or
 /// stroke run on `bounds`.
 pub(super) fn effects_bounds(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, bounds: Rect) -> Rect {
-    vectorcraft_render::effect_source_bounds(symbols, n).filter(finite).map_or(bounds, |b| bounds.union(b))
+    vectorcraft_render::bounds_within_limit(symbols, n, vectorcraft_render::effect_source_bounds).filter(finite).map_or(bounds, |b| bounds.union(b))
 }
 
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on

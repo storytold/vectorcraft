@@ -1527,7 +1527,10 @@ fn count_artboard_pass() {
 /// ([`Document::artboard_has_art`]) that aren't locked, but artboard 1 when every artboard is one
 /// of them (a document keeps one, as Delete Artboards keeps artboard 1).
 pub(crate) fn empty_artboards(d: &Document) -> Vec<usize> {
-    let mut empty: Vec<usize> = d.artboards.iter().enumerate().filter(|(_, a)| !a.locked && !d.artboard_has_art(a.rect)).map(|(i, _)| i).collect();
+    let symbols = d.symbol_boxes();
+    let mut empty: Vec<usize> = vectorcraft_render::with_path_brush_hits(&symbols, |brush| {
+        d.artboards.iter().enumerate().filter(|(_, a)| !a.locked && !d.artboard_has_art_with(&symbols, a.rect, brush)).map(|(i, _)| i).collect()
+    });
     if empty.len() == d.artboards.len() {
         empty.retain(|&i| i != 0);
     }
@@ -1539,7 +1542,11 @@ pub(crate) fn empty_artboards(d: &Document) -> Vec<usize> {
 /// artboard is empty, all but artboard 1 go). [`Document::any_artboard_without_art`] finds an
 /// artboard away from every path without measuring along the paths.
 fn any_empty_artboards(d: &Document) -> bool {
-    d.artboards.len() > 1 && d.any_artboard_without_art(d.artboards.iter().filter(|a| !a.locked).map(|a| a.rect))
+    let boards = d.artboards.iter().filter(|a| !a.locked).map(|a| a.rect);
+    d.artboards.len() > 1 && {
+        let symbols = d.symbol_boxes();
+        vectorcraft_render::with_path_brush_hits(&symbols, |brush| d.any_artboard_without_art_with(&symbols, boards, brush))
+    }
 }
 
 fn has_empty_artboards(s: &Session) -> std::result::Result<(), String> {

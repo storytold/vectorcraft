@@ -74,6 +74,14 @@ fn a_page_of_the_arts_bounds_leaves_out_non_printing_layers_in_symbols() {
     let all = bounds(&doc, true);
     assert!(all.width() > 290.0 && all.height() > 290.0, "{all:?}");
 
+    // Scale about the center of the whole symbol, then crop to the printing path.
+    doc.node_mut(id).unwrap().appearance.effects[0].params = json!({"scaleH": 200.0});
+    let printing = Rect::new(-145.0, 10.0, -105.0, 30.0);
+    assert_eq!(bounds(&doc, false), printing);
+    assert_eq!(bounds(&doc, true), Rect::new(-145.0, 10.0, 475.0, 320.0));
+    assert_eq!(super::export_art_bounds(&doc, "hpgl"), Some(printing));
+    doc.node_mut(id).unwrap().appearance.effects[0].params = json!({"moveH": 0.0});
+
     // With 9-slice guides too.
     doc.set_symbol_nine_slice("Mixed", Some(vectorcraft_doc::SymbolNineSlice::default()));
     let printed = bounds(&doc, false);

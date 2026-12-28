@@ -11,7 +11,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Shared};
 use vectorcraft_effects::RasterFx;
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
-use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard, render_region};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120">{body}</svg>"#)
@@ -103,10 +103,15 @@ fn art(d: &Document) -> Vec<&Node> {
 
 /// The SVG rendered by resvg on white at 1 px/pt.
 fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
+    resvg_render_at(svg, w, h, 1.0)
+}
+
+/// The SVG rendered by resvg on white at `scale` px/pt.
+fn resvg_render_at(svg: &str, w: u32, h: u32, scale: f32) -> Image {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
     pm.fill(resvg::tiny_skia::Color::WHITE);
-    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
     Image { width: w, height: h, rgba: pm.data().to_vec() }
 }
 
@@ -642,6 +647,35 @@ fn drop_shadow_chains_become_drop_shadows() {
     }
 }
 
+#[test]
+fn boosted_solid_silhouettes_and_dilated_shadows_stay_filters() {
+    let solid = r#"<feComponentTransfer in="SourceAlpha" result="solid"><feFuncA type="linear" slope="255"/></feComponentTransfer>"#;
+    let dilate = r#"<feMorphology in="SourceAlpha" operator="dilate" radius="0.25" result="grown"/>"#;
+    let offset = r#"<feOffset dx="4" dy="5"/>"#;
+    for (first, input, movement, gain, id) in [
+        ("", "SourceAlpha", offset, 2, "stylize.dropShadow"),
+        ("", "SourceAlpha", "", 2, "stylize.outerGlow"),
+        (solid, "solid", offset, 2, "svg.filter"),
+        (solid, "solid", "", 2, "svg.filter"),
+        (dilate, "grown", offset, 1, "svg.filter"),
+    ] {
+        let body = format!(
+            r##"<defs><filter id="s">{first}<feGaussianBlur in="{input}" stdDeviation="2"/>{movement}<feColorMatrix values="0 0 0 0 1  0 0 0 0 0  0 0 0 0 0  0 0 0 {gain} 0" result="c"/><feMerge><feMergeNode in="c"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="40" fill="#08f" fill-opacity="0.5" filter="url(#s)"/>"##
+        );
+        let (d, w) = open(&body);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(matches!(effects(&d).as_slice(), [e] if e.id == id), "{first} {movement} {gain}");
+        if id == "svg.filter" {
+            let (d, w) = open(&body.replace("url(#s)", "blur(2px) url(#s)"));
+            assert!(w.is_empty(), "{w:?}");
+            let fx = effects(&d);
+            let expected = if movement.is_empty() { "stylize.outerGlow" } else { "stylize.dropShadow" };
+            assert!(matches!(fx.as_slice(), [blur, paint] if blur.id == "blur.gaussian" && paint.id == expected), "{fx:?}");
+            assert_eq!(fx[1].params["opacity"], json!(100.0), "{fx:?}");
+        }
+    }
+}
+
 /// A proportional RGB filter is not additive Darkness. A fully black shadow remains
 /// recognizable, while other proportional transforms are kept as SVG filters rather than
 /// misrepresented.
@@ -855,6 +889,18 @@ fn exported_effects_import_as_the_same_effects() {
         vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#ffffff", "source": "edge", "mode": "normal"}))],
         vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#00ff00", "source": "center", "mode": "multiply"}))],
         vec![fx("stylize.feather", json!({"radius": 4.0}))],
+        vec![fx("stylize.feather", json!({"radius": 0.0}))],
+        vec![fx("stylize.feather", json!({"radius": 0.03}))],
+        vec![fx("stylize.feather", json!({"radius": 237.31}))],
+        vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.feather", json!({"radius": 4.0}))],
+        vec![fx("blur.gaussian", json!({"radius": 0.1, "linear": true})), fx("stylize.feather", json!({"radius": 900.0}))],
+        vec![
+            fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0})),
+            fx("blur.gaussian", json!({"radius": 3.0})),
+            fx("stylize.feather", json!({"radius": 4.0})),
+            fx("stylize.outerGlow", json!({"blur": 8.0})),
+        ],
+        vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("blur.gaussian", json!({"radius": 5.0})), fx("stylize.feather", json!({"radius": 4.0}))],
         // Stacked: the first innermost.
         vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0}))],
     ];
@@ -869,6 +915,493 @@ fn exported_effects_import_as_the_same_effects() {
         let got = vectorcraft_effects::raster_effects(&art(&back)[0].appearance.effects);
         assert_eq!(got, vectorcraft_effects::raster_effects(&effects), "{effects:?}");
     }
+}
+
+/// A Feather filter as earlier versions wrote it.
+#[test]
+fn an_older_exports_feather_filter_becomes_the_effect() {
+    let written = r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="5" result="soft"/><feComposite in="SourceGraphic" in2="soft" operator="in" result="f"/><feComposite in="f" in2="SourceAlpha" operator="in"/></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" filter="url(#f)"/>"##;
+    let (d, w) = open(written);
+    assert!(w.is_empty(), "{w:?}");
+    let fx = vectorcraft_effects::raster_effects(&art(&d)[0].appearance.effects);
+    assert!(matches!(fx.as_slice(), [RasterFx::Feather { radius, wide: false }] if *radius == 10.0), "{fx:?}");
+    let unclipped = written.replace(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#, "");
+    assert_ne!(unclipped, written);
+    let (d, w) = open(&unclipped);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(matches!(effects(&d).as_slice(), [e] if e.id == "stylize.feather"));
+    let clipped_again = written.replace("</filter>", r#"<feComposite in2="SourceAlpha" operator="in"/></filter>"#);
+    let (d, w) = open(&clipped_again);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(matches!(effects(&d).as_slice(), [e] if e.id == "svg.filter"));
+}
+
+/// The Feather our export writes fades along a solid silhouette. Without that step the filter leaves
+/// nothing of faint art, which a Feather doesn't do: it stays the SVG filter it is.
+#[test]
+fn a_feather_filter_without_its_solid_step_stays_a_filter() {
+    let mut d =
+        faded_square(1.0, BlendMode::Normal, &[Effect { id: "stylize.feather".into(), params: json!({"radius": 10.0}), visible: true }], false);
+    let id = art(&d)[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.3;
+    let written = export(&d, &ExportOptions::default());
+    let without = written.replace("in=\"shape\"", "in=\"SourceAlpha\"");
+    assert_ne!(written, without);
+    for (svg, id) in [(&written, "stylize.feather"), (&without, "svg.filter")] {
+        let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+        assert!(matches!(read.as_slice(), [e] if e.id == id), "{read:?}: {svg}");
+    }
+}
+
+/// Changes to the Feather's blur, silhouette, or clip stay in the SVG filter.
+#[test]
+fn a_feather_filter_that_changes_the_fade_stays_a_filter() {
+    let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 4.0}), visible: true };
+    let written = export(&faded_square(1.0, BlendMode::Normal, &[feather], false), &ExportOptions::default());
+    let own = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2"/>"#;
+    let linear = written.replace(own, &own.replace("/>", " color-interpolation-filters=\"linearRGB\"/>"));
+    let twice = written.replace(own, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/><feGaussianBlur stdDeviation="2"/>"#);
+    // A last step that shows only the left half of the square.
+    let cut = written.replace(r#"in2="fade" operator="in"/>"#, r#"in2="fade" operator="in" x="70" y="30" width="30" height="60"/>"#);
+    let unclipped =
+        written.replace(r#"<feComposite in="steps" in2="shape" operator="in" result="fade"/>"#, "").replace(r#"in2="fade""#, r#"in2="steps""#);
+    let clipped_again = written.replace("</filter>", r#"<feComposite in2="SourceAlpha" operator="in"/></filter>"#);
+    let grown = written.replacen(
+        r#"<feGaussianBlur in="shape""#,
+        r#"<feMorphology in="shape" operator="dilate" radius="0.25" result="grown"/><feGaussianBlur in="grown""#,
+        1,
+    );
+    for (svg, id) in [
+        (&written, "stylize.feather"),
+        (&linear, "svg.filter"),
+        (&twice, "svg.filter"),
+        (&cut, "svg.filter"),
+        (&unclipped, "svg.filter"),
+        (&clipped_again, "svg.filter"),
+        (&grown, "svg.filter"),
+    ] {
+        assert_eq!(svg == &written, id == "stylize.feather", "{svg}");
+        let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+        assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id], "{svg}");
+    }
+    // A style sheet for filter steps rules out the filter effect. Import says that it leaves the filter out.
+    let styled = cut.replace("<defs>", "<style>feOffset { color: red }</style><defs>");
+    assert_ne!(styled, cut);
+    let (back, warnings) = import_with_report(&styled).unwrap();
+    let read = art(&back);
+    assert!(!read.is_empty() && read.iter().all(|n| n.appearance.effects.is_empty()), "{styled}");
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("drawn without it")), "{warnings:?}");
+}
+
+/// Blurs must fit the live radii, and each fade step of a Feather and its own blur must match their share.
+#[test]
+fn a_filter_with_unrepresentable_deviations_stays_a_filter() {
+    let effect = Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true };
+    let feather = export(&faded_square(1.0, BlendMode::Normal, &[effect], false), &ExportOptions::default());
+    let changed = |svg: &str, from: &str, to: &str| {
+        let modified = svg.replace(from, to);
+        assert_ne!(modified, svg);
+        modified
+    };
+    // A filter's own deviations are at most 500: twice as large in the drawing, these are past the live radii.
+    let doubled = |svg: &str| {
+        let root = svg.find("<svg").unwrap();
+        let (head, body) = svg.split_at(root + svg[root..].find('>').unwrap() + 1);
+        format!("{head}<g transform=\"scale(2)\">{}", changed(body, "</svg>", "</g></svg>"))
+    };
+    let feather_radius = feather
+        .replace("stdDeviation=\"1\"", "stdDeviation=\"100\"")
+        .replace("stdDeviation=\"2\"", "stdDeviation=\"200\"")
+        .replace("stdDeviation=\"4\"", "stdDeviation=\"400\"");
+    assert_ne!(feather_radius, feather);
+    let feather_radius = doubled(&feather_radius);
+    let own_blur =
+        changed(&feather, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="4"/>"#, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="4.01"/>"#);
+    let middle = changed(&feather, r#"<feGaussianBlur in="shape" stdDeviation="2"/>"#, r#"<feGaussianBlur in="shape" stdDeviation="2.002"/>"#);
+    let read = |svg: &str| {
+        let back = import(svg).unwrap();
+        art(&back).iter().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.clone())).collect::<Vec<_>>()
+    };
+    for svg in [&feather_radius, &own_blur, &middle] {
+        assert_eq!(read(svg), ["svg.filter"], "{svg}");
+    }
+    // The other effects have the same largest blur.
+    for (id, params) in [
+        ("blur.gaussian", json!({"radius": 8.0})),
+        ("stylize.dropShadow", json!({"blur": 8.0, "mode": "normal"})),
+        ("stylize.dropShadow", json!({"blur": 8.0, "mode": "normal", "shade": "darkness", "darkness": 40.0})),
+        ("stylize.outerGlow", json!({"blur": 8.0, "mode": "normal"})),
+        ("stylize.innerGlow", json!({"blur": 8.0, "mode": "normal"})),
+    ] {
+        let effect = Effect { id: id.into(), params, visible: true };
+        let mut d = faded_square(1.0, BlendMode::Normal, &[effect], false);
+        // An Outer Glow's growth by a quarter of a raster pixel stays small enough to read when doubled.
+        d.raster_effects_ppi = 300.0;
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(read(&doubled(&svg)), [id], "{svg}");
+        let wide = doubled(&changed(&svg, "stdDeviation=\"4\"", "stdDeviation=\"400\""));
+        assert_eq!(read(&wide), ["svg.filter"], "{wide}");
+    }
+}
+
+#[test]
+fn an_oversized_blur_uses_the_live_limit_when_the_filter_cannot_be_kept() {
+    let body = r##"<defs><filter id="b"><feGaussianBlur stdDeviation="400"/></filter></defs><rect x="50" y="30" width="60" height="40" transform="scale(2)" filter="url(#b)"/>"##;
+    let (d, w) = open(body);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(matches!(effects(&d).as_slice(), [e] if e.id == "svg.filter"));
+    let (d, w) = open(&format!("<style>feGaussianBlur {{ color: red }}</style>{body}"));
+    assert!(w.is_empty(), "{w:?}");
+    let fx = vectorcraft_effects::raster_effects(&effects(&d));
+    assert!(matches!(fx.as_slice(), [RasterFx::GaussianBlur { radius, .. }] if *radius == vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS), "{fx:?}");
+}
+
+/// A Feather leaves a narrow slot in the art clear. A blur listed before it fills the slot, and the
+/// Feather then fades only the outer edge of the blurred art, in the file as on the canvas.
+#[test]
+fn a_feather_leaves_a_narrow_slot_clear_until_a_blur_before_it_fills_the_slot() {
+    let slotted = |effects: &[Effect]| {
+        let mut d = faded_square(1.0, BlendMode::Normal, effects, false);
+        let id = art(&d)[0].id;
+        let path = d.node_mut(id).unwrap().path_data_mut().unwrap();
+        *path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 20H99.5V100H50Z M100.5 20H150V100H100.5Z").unwrap());
+        d
+    };
+    let scale = 4.0;
+    let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true };
+    let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 6.0}), visible: true };
+    let filled = slotted(&[blur, feather.clone()]);
+    let canvas = render_region(&filled, filled.artboards[0].rect, scale);
+    let exported = resvg_render_at(&export(&filled, &ExportOptions::default()), canvas.width, canvas.height, scale as f32);
+    let ([c, ..], [e, ..]) = (canvas.over_white(400, 240), exported.over_white(400, 240));
+    assert!(c < 60 && c.abs_diff(e) <= 12, "the blurred art covers the slot: canvas {c}, file {e}");
+    let d = slotted(&[feather]);
+    let svg = export(&d, &ExportOptions::default());
+    let canvas = render_region(&d, d.artboards[0].rect, scale);
+    let draw = |s| resvg_render_at(s, canvas.width, canvas.height, scale as f32);
+    let exported = draw(&svg);
+    for image in [&canvas, &exported] {
+        assert_eq!(image.over_white(400, 240), [255; 3], "the slot is clear");
+        assert_ne!(image.over_white(360, 240), [255; 3], "the art is visible beside the slot");
+    }
+    let unclipped =
+        svg.replace(r#" result="steps""#, r#" result="fade""#).replace(r#"<feComposite in="steps" in2="shape" operator="in" result="fade"/>"#, "");
+    assert_ne!(draw(&unclipped).over_white(400, 240), [255; 3]);
+    let back = import(&unclipped).unwrap();
+    let read: Vec<_> = art(&back).iter().flat_map(|n| n.appearance.effects.iter()).collect();
+    assert!(matches!(read.as_slice(), [e] if e.id == "svg.filter"));
+}
+
+/// A blur on a fill or member whose look isn't drawn changes nothing of the Feather around it.
+#[test]
+fn a_blur_that_is_not_drawn_leaves_the_feather_around_it_alone() {
+    let blurred = |mut n: Node| {
+        let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true };
+        n.appearance.fill_mut().unwrap().effects.push(blur);
+        n
+    };
+    let square = || {
+        let shape = shapes::rectangle(Rect::new(70.0, 30.0, 130.0, 90.0));
+        Node::path(vectorcraft_doc::NodeId(0), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let drawn = |mut n: Node| {
+        let mut d = Document::new(200.0, 120.0);
+        n.id = d.alloc_id();
+        n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 20.0}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        resvg_render(&export(&d, &ExportOptions::default()), 200, 120)
+    };
+    let group = |members: Vec<Node>| {
+        let members = members.into_iter().zip(100..).map(|(n, id)| Arc::new(Node { id: vectorcraft_doc::NodeId(id), ..n })).collect();
+        Node::group(vectorcraft_doc::NodeId(0), members)
+    };
+    // A compound path draws its own fill along its members' shapes, and nothing of the members' look.
+    let compound = |member: Node| {
+        let member = Arc::new(Node { id: vectorcraft_doc::NodeId(200), ..member });
+        let kind = NodeKind::Compound { children: vec![member], rule: craft_geom::FillRule::NonZero };
+        let mut n = Node::new(vectorcraft_doc::NodeId(0), kind);
+        n.appearance = square().appearance;
+        n
+    };
+    let member_blurred = || {
+        let mut n = blurred(square());
+        n.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true });
+        n
+    };
+    let mut two_fills = square();
+    let mut hidden = blurred(square()).appearance.items.remove(0);
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut hidden {
+        f.visible = false;
+    }
+    two_fills.appearance.items.push(hidden);
+    let mut hidden = blurred(square());
+    hidden.visible = false;
+    let mut empty = Node::path(vectorcraft_doc::NodeId(300), craft_geom::PathData::default(), Appearance::default());
+    empty.appearance = member_blurred().appearance;
+    let zero_child = Node { id: vectorcraft_doc::NodeId(300), ..member_blurred() };
+    let mut zero_member = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(zero_child)]);
+    zero_member.opacity = 0.0004;
+    let mut zero_fill = blurred(square());
+    zero_fill.appearance.fill_mut().unwrap().opacity = 0.0004;
+    let mut zero_items = square();
+    zero_items.appearance.items.extend(zero_fill.appearance.items.clone());
+    let mut zero_stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    zero_stroke.opacity = 0.0004;
+    zero_stroke.effects = zero_fill.appearance.items[0].effects().clone();
+    let mut zero_strokes = square();
+    zero_strokes.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(zero_stroke));
+    for (what, plain, with) in [
+        ("a hidden fill", square(), two_fills),
+        ("a hidden member", group(vec![square()]), group(vec![square(), hidden])),
+        ("a member without a path", group(vec![square()]), group(vec![square(), empty])),
+        ("a member whose opacity rounds to zero", group(vec![square()]), group(vec![square(), zero_member])),
+        ("a fill whose opacity rounds to zero", square(), zero_items),
+        ("a stroke whose opacity rounds to zero", square(), zero_strokes),
+        ("a member of a compound path", compound(square()), compound(member_blurred())),
+        ("a compound path in a group", group(vec![compound(square())]), group(vec![compound(member_blurred())])),
+    ] {
+        let (plain, with) = (drawn(plain), drawn(with));
+        assert!(plain.ink() > 100);
+        assert_eq!(vectorcraft_testkit::raster::perceptual_diff(&plain, &with, 2.0).bad_pixels, 0, "a blur on {what}");
+    }
+    let differ = vectorcraft_testkit::raster::perceptual_diff(&drawn(compound(square())), &drawn(blurred(compound(square()))), 2.0).bad_pixels;
+    assert!(differ > 0, "the compound path's own blur is drawn");
+}
+
+/// A Feather over a pattern whose art is blurred fades by raw alpha, which keeps the art's halo faint.
+#[test]
+fn feather_sees_blur_in_the_art_of_a_pattern() {
+    let fx = |id: &str| Effect { id: id.into(), params: json!({"radius": 8.0}), visible: true };
+    for on_fill in [false, true] {
+        for blurred in [false, true] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+            if blurred {
+                tile.appearance.effects.push(fx("blur.gaussian"));
+            }
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", vec![tile.into()]));
+            let paint = Paint::Pattern { pattern: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 30.0, 150.0, 90.0)), Appearance::basic(paint, Paint::None, 0.0));
+            let effects = if on_fill { &mut n.appearance.fill_mut().unwrap().effects } else { &mut n.appearance.effects };
+            effects.push(fx("stylize.feather"));
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let svg = export(&d, &ExportOptions::default());
+            assert_eq!(svg.contains(r#"result="shape""#), !blurred, "{on_fill}: {svg}");
+        }
+    }
+}
+
+#[test]
+fn feather_and_inner_glow_see_blur_in_drawn_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let fx = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    for on_stroke in [false, true] {
+        for blurred in [false, true] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            tile.appearance.fill_mut().unwrap().opacity = 0.4;
+            if blurred {
+                tile.appearance.effects.push(fx("blur.gaussian", json!({"radius": 8.0})));
+            }
+            let brush = Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art: tile, ..Default::default() }) };
+            vectorcraft_brush::store(&mut d, &[brush]);
+            let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 60H150").unwrap());
+            let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+            n.appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+            let id = n.id;
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            for effect in [fx("stylize.feather", json!({"radius": 8.0})), fx("stylize.innerGlow", json!({"blur": 8.0}))] {
+                let n = d.node_mut(id).unwrap();
+                let target = if on_stroke { &mut n.appearance.stroke_mut().unwrap().effects } else { &mut n.appearance.effects };
+                let feather = effect.id == "stylize.feather";
+                *target = vec![effect];
+                let svg = export(&d, &ExportOptions::default());
+                if feather {
+                    assert_eq!(svg.contains(r#"result="shape""#), !blurred, "{on_stroke}: {svg}");
+                } else {
+                    assert_eq!(glow_gains(&svg), if blurred { &[][..] } else { &["255"][..] }, "{on_stroke}: {svg}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_inner_glow_uses_only_the_drawn_brush_tiles() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    for closed in [true, false] {
+        let mut d = Document::new(200.0, 120.0);
+        let side = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut start = side.clone();
+        start.id = d.alloc_id();
+        start.appearance.fill_mut().unwrap().opacity = 0.4;
+        let brush = Brush { name: "Tiles".into(), kind: BrushKind::Pattern(PatternBrush { side, start: Some(start), ..Default::default() }) };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let path = if closed { "M50 40H150V80H50Z" } else { "M50 60H150" };
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg(path).unwrap());
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Tiles".into());
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 8.0}), visible: true });
+        let id = n.id;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        for on_stroke in [false, true] {
+            if on_stroke {
+                let n = d.node_mut(id).unwrap();
+                let effects = std::mem::take(&mut n.appearance.effects);
+                n.appearance.stroke_mut().unwrap().effects = effects;
+            }
+            let svg = export(&d, &ExportOptions::default());
+            let gains = glow_gains(&svg);
+            if closed {
+                assert!(gains.is_empty(), "{on_stroke}: {svg}");
+            } else {
+                assert_eq!(gains, ["255"], "{on_stroke}: {svg}");
+            }
+        }
+    }
+}
+
+#[test]
+fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
+    let fx = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let halos = [75.0, 0.0].into_iter().flat_map(|opacity| {
+        let shadow = fx("stylize.dropShadow", json!({"blur": 4.0, "x": 8.0, "opacity": opacity}));
+        [(opacity, shadow), (opacity, fx("stylize.outerGlow", json!({"blur": 4.0, "opacity": opacity})))]
+    });
+    for (opacity, halo) in halos {
+        for where_ in ["object", "fill", "stroke", "member"] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut n = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(50.0, 30.0, 150.0, 90.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0),
+            );
+            match where_ {
+                "fill" => n.appearance.fill_mut().unwrap().effects.push(halo.clone()),
+                "stroke" => n.appearance.stroke_mut().unwrap().effects.push(halo.clone()),
+                "member" => {
+                    n.appearance.effects.push(halo.clone());
+                    n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                }
+                _ => n.appearance.effects.push(halo.clone()),
+            }
+            n.appearance.effects.push(fx("stylize.feather", json!({"radius": 8.0})));
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let svg = export(&d, &ExportOptions::default());
+            // After the object's own shadow or glow, the Feather fades the outline of all that it painted.
+            // One at zero opacity paints nothing.
+            let solid = where_ == "object" || opacity == 0.0;
+            assert_eq!(svg.contains(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#), !solid, "{where_}, {opacity}: {svg}");
+            assert_eq!(svg.contains(r#"result="shape""#), solid, "{where_}, {opacity}: {svg}");
+        }
+    }
+}
+
+/// A blur in an inline graphic counts as one in the type that holds it: a Feather on the type is written
+/// as over any other blur in its object, and not when the graphic has none.
+#[test]
+fn a_feather_on_type_sees_the_blur_of_its_inline_graphics() {
+    use vectorcraft_doc::{CharStyle, InlineArt, NodeId, Symbol, TextObject, TextRun};
+    let written = |blur: f64| {
+        let mut d = Document::new(200.0, 120.0);
+        let shape = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mut art = Node::path(NodeId(1), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({ "radius": blur }), visible: true });
+        d.symbols.push(Symbol { dynamic: false, name: "Soft".into(), art: Arc::new(art) });
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "I", CharStyle { size: 40.0, ..Default::default() });
+        t.runs.push(TextRun { text: vectorcraft_doc::text::INLINE_CHAR.to_string(), inline: Some(InlineArt::new("Soft")), ..t.runs[0].clone() });
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        export(&d, &ExportOptions::default())
+    };
+    let (sharp, blurred) = (written(0.0), written(8.0));
+    assert!(sharp.contains("slope=\"255\""), "a solid silhouette: {sharp}");
+    assert!(!blurred.contains("slope=\"255\""), "the blur's halo isn't made solid: {blurred}");
+}
+
+/// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
+/// there, in the file as on the canvas.
+#[test]
+fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let feather = |radius: f64| fx("stylize.feather", json!({ "radius": radius }));
+    let glow = fx("stylize.innerGlow", json!({"blur": 20.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": "edge"}));
+    let blur = |radius: f64| fx("blur.gaussian", json!({ "radius": radius }));
+    // The square's width, its fill's opacity and its effects.
+    let cases = [
+        ("a feather", 80.0, 1.0, vec![feather(20.0)]),
+        ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)]),
+        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)]),
+        ("a feather on a blur as wide", 80.0, 1.0, vec![blur(8.0), feather(8.0)]),
+        ("a feather on a blur between two of radius 0", 80.0, 1.0, vec![blur(0.0), blur(8.0), blur(0.0), feather(8.0)]),
+        ("a feather on a wider blur of narrow art", 20.0, 1.0, vec![blur(40.0), feather(5.0)]),
+        ("an inner glow", 80.0, 1.0, vec![glow]),
+        // Narrow art fades out more than on the canvas, but not whole.
+        ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)]),
+    ];
+    let far: Vec<_> = cases.into_iter().filter_map(|(what, width, opacity, effects)| far_from_canvas(what, width, opacity, effects)).collect();
+    assert_eq!(far, Vec::<String>::new());
+}
+
+/// Each effect works on what the effects listed before it paint, in the file as on the canvas.
+#[test]
+fn exported_effects_draw_in_the_listed_order_as_on_the_canvas() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let feather = || fx("stylize.feather", json!({"radius": 8.0}));
+    let blur = || fx("blur.gaussian", json!({"radius": 8.0}));
+    let shadow = || fx("stylize.dropShadow", json!({"x": 12.0, "y": 0.0, "blur": 4.0, "opacity": 100.0, "color": "#ff0000", "mode": "normal"}));
+    let outer = || fx("stylize.outerGlow", json!({"blur": 8.0, "opacity": 100.0, "color": "#ff0000", "mode": "normal"}));
+    let inner = || fx("stylize.innerGlow", json!({"blur": 8.0, "opacity": 100.0, "color": "#ffff00", "mode": "normal", "source": "edge"}));
+    let cases = [
+        ("shadow, feather", vec![shadow(), feather()]),
+        ("feather, shadow", vec![feather(), shadow()]),
+        ("outer glow, feather", vec![outer(), feather()]),
+        ("feather, outer glow", vec![feather(), outer()]),
+        ("inner glow, feather", vec![inner(), feather()]),
+        ("feather, inner glow", vec![feather(), inner()]),
+        ("feather, feather", vec![feather(), feather()]),
+        ("shadow, blur", vec![shadow(), blur()]),
+        ("blur, shadow", vec![blur(), shadow()]),
+        ("outer glow, blur", vec![outer(), blur()]),
+        ("blur, outer glow", vec![blur(), outer()]),
+        ("inner glow, blur", vec![inner(), blur()]),
+        ("blur, inner glow", vec![blur(), inner()]),
+        ("shadow, inner glow", vec![shadow(), inner()]),
+        ("inner glow, shadow", vec![inner(), shadow()]),
+        ("shadow, blur, feather", vec![shadow(), blur(), feather()]),
+    ];
+    let far = |(what, effects): (&str, Vec<Effect>)| {
+        [1.0, 0.5].into_iter().filter_map(move |opacity| far_from_canvas(what, 80.0, opacity, effects.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(cases.into_iter().flat_map(far).collect::<Vec<_>>(), Vec::<String>::new());
+}
+
+/// Where a square `width` points wide, with `effects` and a fill of `opacity`, looks furthest apart on
+/// the canvas and in the exported file along a line across it, when a channel is off by more than 25.
+fn far_from_canvas(what: &str, width: f64, opacity: f32, effects: Vec<Effect>) -> Option<String> {
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 20.0, 50.0 + width, 100.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), Paint::None, 0.0),
+    );
+    n.appearance.fill_mut().unwrap().opacity = opacity;
+    n.appearance.effects = effects;
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    // Four pixels to a point: at one, the small blurs of a narrow fade are too coarse to compare.
+    let scale = 4.0;
+    let canvas = render_region(&d, d.artboards[0].rect, scale);
+    let exported = resvg_render_at(&export(&d, &ExportOptions::default()), canvas.width, canvas.height, scale as f32);
+    let apart = |x| {
+        let (c, e) = (canvas.over_white(x, 240), exported.over_white(x, 240));
+        let most = c.iter().zip(e).map(|(c, e)| c.abs_diff(e)).max().unwrap();
+        (most, x, c, e)
+    };
+    let (most, x, c, e) = (100..640).map(apart).max_by_key(|(most, ..)| *most).unwrap();
+    assert!((100..640).any(|x| canvas.over_white(x, 240) != [255; 3]), "{what}: the art is drawn");
+    (most > 25).then(|| format!("{what}, fill {opacity}, {} pt: canvas {c:?}, file {e:?}", f64::from(x) / scale))
 }
 
 #[test]
@@ -912,6 +1445,389 @@ fn an_exported_outer_glow_round_faint_art_draws_as_the_canvas_does() {
     d.insert(Some(l), 0, n).unwrap();
     let svg = export(&d, &ExportOptions::default());
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 40.0, 0.02);
+}
+
+#[test]
+fn exported_inner_glows_follow_the_shape_of_translucent_fill() {
+    for (source, opacity) in [("edge", 0.5), ("center", 0.5), ("edge", 1.0), ("center", 1.0)] {
+        for on_fill in [false, true] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut n = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 100.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+            );
+            let effect = Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"blur": 12.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": source}),
+                visible: true,
+            };
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.opacity = opacity;
+            if on_fill {
+                fill.effects.push(effect.clone());
+            } else {
+                n.appearance.effects.push(effect.clone());
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let out = export(&d, &ExportOptions::default());
+            let canvas = render_artboard(&d);
+            let exported = resvg_render(&out, 200, 120);
+            for (name, img) in [("canvas", &canvas), ("SVG", &exported)] {
+                let blue = img.over_white(100, 60)[2];
+                let edge = img.over_white(51, 60)[2];
+                if source == "edge" {
+                    assert!(blue > 245, "{name}, {source}, fill {opacity}, row {on_fill}: glow tints the interior: {blue}");
+                    assert!(edge.saturating_add(10) < blue, "{name}, {source}, fill {opacity}, row {on_fill}: no glow at the edge: {edge}");
+                } else {
+                    assert!(blue < 10, "{name}, {source}, fill {opacity}, row {on_fill}: weak center glow: {blue}");
+                    assert!(edge > blue.saturating_add(10), "{name}, {source}, fill {opacity}, row {on_fill}: no falloff at the edge: {edge}");
+                }
+                assert_eq!(img.over_white(20, 60), [255; 3], "{name}, {source}, fill {opacity}: outside the shape");
+            }
+            if !on_fill {
+                let (back, w) = import_with_report(&out).unwrap();
+                assert!(w.is_empty(), "{w:?}");
+                assert_eq!(vectorcraft_effects::raster_effects(&effects(&back)), vectorcraft_effects::raster_effects(&[effect]));
+            }
+        }
+    }
+}
+
+/// An Inner Glow filter as earlier versions wrote it, and as it is written after a blur. With a second
+/// clip, which fades the soft edges of the glow once more, it stays the SVG filter it is.
+#[test]
+fn an_older_exports_inner_glow_filter_reopens_live() {
+    let written = r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feComponentTransfer in="SourceAlpha"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer><feGaussianBlur stdDeviation="3" result="glow"/><feFlood flood-color="#ffff00" flood-opacity="0.6"/><feComposite in2="glow" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="paint"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" fill-opacity="0.4" filter="url(#f)"/>"##;
+    let clip = r#"<feComposite in2="SourceAlpha" operator="in" result="paint"/>"#;
+    let twice = written.replace(clip, &format!(r#"<feComposite in2="SourceAlpha" operator="in"/>{clip}"#));
+    assert_ne!(twice, written);
+    let grown = written.replace(
+        r#"<feComponentTransfer in="SourceAlpha">"#,
+        r#"<feMorphology in="SourceAlpha" operator="dilate" radius="0.25"/><feComponentTransfer>"#,
+    );
+    assert_ne!(grown, written);
+    for (body, id) in [(written, "stylize.innerGlow"), (&twice, "svg.filter"), (&grown, "svg.filter")] {
+        let (d, warnings) = open(body);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let read: Vec<_> = art(&d).iter().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.as_str())).collect();
+        assert_eq!(read, [id], "{body}");
+    }
+}
+
+#[test]
+fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
+    for source in ["center", "edge"] {
+        let mut exported = Vec::new();
+        let mut translucent = String::new();
+        for opacity in [1.0, 0.5, 0.33333] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut n = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(50.75, 20.0, 150.75, 100.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+            );
+            n.appearance.fill_mut().unwrap().opacity = opacity;
+            n.appearance.effects.push(Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"blur": 12.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": source}),
+                visible: true,
+            });
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let out = export(&d, &ExportOptions::default());
+            let image = resvg_render(&out, 200, 120);
+            // White and blue both have a full blue channel, so blue lost here measures only
+            // yellow glow coverage, which should not depend on opacity of the blue fill.
+            exported.push(image.over_white(50, 60)[2]);
+            assert_eq!(image.over_white(49, 60), [255; 3]);
+            if opacity == 0.5 {
+                translucent = out;
+            }
+        }
+        assert!(
+            exported[0] < 255 && exported[1..].iter().all(|&v| exported[0].abs_diff(v) <= 12),
+            "{source}: blue at the fractionally covered pixel, opaque vs. translucent: {exported:?}"
+        );
+        let (back, w) = import_with_report(&translucent).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(effects(&back).iter().any(|e| e.id == "stylize.innerGlow"));
+        // A second clip multiplies fractional coverage again, so it is not a native Inner Glow.
+        let repeated = translucent.replace(
+            r#"<feComposite in2="silhouette" operator="in" result="paint"/>"#,
+            r#"<feComposite in2="silhouette" operator="in" result="once"/><feComposite in="once" in2="silhouette" operator="in" result="paint"/>"#,
+        );
+        assert_ne!(repeated, translucent);
+        assert!(resvg_render(&repeated, 200, 120).over_white(50, 60)[2] > exported[1]);
+        // Missing or mismatched gains and altered clips keep their SVG filter.
+        let unmarked = translucent.replace(r#" data-vc-glow-gain="2""#, "");
+        let strengthened = |svg: &str| {
+            let changed = svg.replace(
+                r##"<feFlood flood-color="#ffff00" flood-opacity="1"/><feComposite in2="glow" operator="in"/>"##,
+                r#"<feColorMatrix in="glow" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 0  0 0 0 2 0"/>"#,
+            );
+            assert_ne!(changed, svg);
+            changed
+        };
+        for other in [
+            unmarked.clone(),
+            translucent.replace("data-vc-glow-gain=\"2\"", "data-vc-glow-gain=\"two\""),
+            translucent.replace("data-vc-glow-gain=\"2\"", "data-vc-glow-gain=\"NaN\""),
+            translucent.replace("slope=\"2\"", "slope=\"3\""),
+            translucent.replacen("<feComponentTransfer", r#"<feFlood flood-opacity="0"/><feComponentTransfer"#, 1),
+            translucent.replace("in2=\"silhouette\" operator=\"in\" result=\"paint\"", "in2=\"SourceAlpha\" operator=\"in\" result=\"paint\""),
+            repeated,
+            // Unclipped and below the art, as an Outer Glow is.
+            translucent
+                .replace(
+                    r#"<feComposite in2="glow" operator="in"/><feComposite in2="silhouette" operator="in" result="paint"/>"#,
+                    r#"<feComposite in2="glow" operator="in" result="paint"/>"#,
+                )
+                .replace(
+                    r#"<feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/>"#,
+                    r#"<feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/>"#,
+                ),
+            // Twice as strong as the silhouette: opacity can't say that.
+            strengthened(&translucent),
+            strengthened(&unmarked.replace(r#"slope="2""#, r#"slope="255""#)),
+        ] {
+            assert_ne!(other, translucent);
+            let (back, w) = import_with_report(&other).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            assert!(art(&back).iter().any(|n| n.appearance.effects.iter().any(|e| e.id == "svg.filter")));
+            assert!(!art(&back).iter().any(|n| n.appearance.effects.iter().any(|e| e.id == "stylize.innerGlow")));
+        }
+        for gain in [255, 256] {
+            let solid = unmarked.replace(r#"slope="2""#, &format!(r#"slope="{gain}""#));
+            let (back, warnings) = import_with_report(&solid).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(effects(&back).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.innerGlow"]);
+            let raw_clip = solid.replace(r#"in2="silhouette" operator="in" result="paint""#, r#"in2="SourceAlpha" operator="in" result="paint""#);
+            let (back, warnings) = import_with_report(&raw_clip).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let read: Vec<_> = art(&back).iter().flat_map(|n| n.appearance.effects.iter()).collect();
+            assert!(matches!(read.as_slice(), [e] if e.id == "svg.filter"), "{raw_clip}");
+            let clear = raw_clip.replace(r#"flood-opacity="1""#, r#"flood-opacity="0""#);
+            assert_ne!(clear, raw_clip);
+            let (back, warnings) = import_with_report(&clear).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(matches!(effects(&back).as_slice(), [e] if e.id == "stylize.innerGlow"), "{clear}");
+        }
+    }
+}
+
+/// What each Inner Glow filter in `svg` multiplies the object's alpha by, the outermost filter first.
+fn glow_gains(svg: &str) -> Vec<&str> {
+    let step = r#"<feComponentTransfer in="SourceAlpha" result="silhouette"><feFuncA type="linear" slope=""#;
+    svg.split(step).skip(1).filter_map(|rest| rest.split('"').next()).collect()
+}
+
+/// An Inner Glow follows the outline of groups, strokes and gradients that aren't opaque too, in the
+/// file as on the canvas, and the file reopens with the live effect.
+#[test]
+fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::NodeId;
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let square = |opacity: f32| {
+        let look = Appearance::basic(Paint::solid(blue), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(100), shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 100.0)), look);
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        n
+    };
+    let mut member = square(0.5);
+    member.opacity = 0.5;
+    let faint_group = Node::group(NodeId(0), vec![Arc::new(member)]);
+    let mut stroked = square(0.5);
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(blue), 2.0);
+    stroke.opacity = 0.25;
+    stroked.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    let mut outside = stroked.clone();
+    if let Some(vectorcraft_doc::AppearanceItem::Stroke(s)) = outside.appearance.items.last_mut() {
+        s.align = vectorcraft_doc::StrokeAlign::Outside;
+    }
+    let faded = |least: f32| {
+        let mut n = square(1.0);
+        let stops = vec![GradientStop::new(0.0, blue), GradientStop { opacity: least, ..GradientStop::new(1.0, blue) }];
+        let gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        n.appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(gradient));
+        n
+    };
+    let mut dithered = faded(0.5);
+    if let Paint::Gradient(g) = &mut dithered.appearance.fill_mut().unwrap().paint {
+        g.gradient.dither = true;
+    }
+    let clear = GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, blue) }).to_vec(),
+    ));
+    let mut clear_fill = square(0.5);
+    let mut fill = clear_fill.appearance.fill_mut().unwrap().clone();
+    fill.paint = Paint::Gradient(Box::new(clear.clone()));
+    clear_fill.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+    let mut clear_stroke = square(0.5);
+    let stroke = vectorcraft_doc::StrokeLayer::new(Paint::Gradient(Box::new(clear)), 2.0);
+    clear_stroke.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    for (what, n, gain) in [
+        ("a gradient drawn as an image", dithered, "255"),
+        ("a group", faint_group, "4"),
+        ("a fill and a stroke", stroked, "4"),
+        ("a stroke outside its path", outside, "4"),
+        ("a gradient", faded(0.5), "2"),
+        ("a gradient that fades out", faded(0.0), "255"),
+        ("a transparent gradient fill", clear_fill, "2"),
+        ("a transparent gradient stroke", clear_stroke, "2"),
+    ] {
+        for source in ["edge", "center"] {
+            let glow = Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"blur": 12.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": source}),
+                visible: true,
+            };
+            let mut d = Document::new(200.0, 120.0);
+            let mut n = n.clone();
+            n.id = d.alloc_id();
+            n.appearance.effects = vec![glow.clone()];
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let svg = export(&d, &ExportOptions::default());
+            assert_eq!(glow_gains(&svg), [gain], "{what}: {svg}");
+            let (canvas, exported) = (render_artboard(&d), resvg_render(&svg, 200, 120));
+            for x in 60..140 {
+                let (c, e) = (canvas.over_white(x, 60), exported.over_white(x, 60));
+                let most = (0..3).map(|i| c[i].abs_diff(e[i])).max().unwrap();
+                assert!(most <= 25, "{what}, {source}, {x} pt: canvas {c:?}, file {e:?}");
+            }
+            let (back, w) = import_with_report(&svg).unwrap();
+            assert!(w.is_empty(), "{what}: {w:?}");
+            let read: Vec<Effect> = art(&back).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+            assert_eq!(vectorcraft_effects::raster_effects(&read), vectorcraft_effects::raster_effects(&[glow]), "{what}: {svg}");
+        }
+    }
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 12.0}), visible: true };
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = faded(0.0);
+    n.id = d.alloc_id();
+    n.appearance.effects = vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true }, glow];
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    assert!(glow_gains(&svg).is_empty(), "{svg}");
+    let (back, warnings) = import_with_report(&svg).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let read: Vec<_> = art(&back).into_iter().rev().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.as_str())).collect();
+    assert_eq!(read, ["stylize.feather", "stylize.innerGlow"]);
+}
+
+/// Exported Inner Glows reopen as live effects and follow the exported silhouette where it can be
+/// recovered from the alpha.
+#[test]
+fn exported_inner_glows_reopen_and_follow_recoverable_silhouettes() {
+    use vectorcraft_doc::{CharStyle, Knockout, NodeId, OpacityMask, Symbol, TextObject};
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let glow = || fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#ffff00", "mode": "normal", "source": "edge"}));
+    let blur = || fx("blur.gaussian", json!({"radius": 4.0}));
+    let shadow = || fx("stylize.dropShadow", json!({"x": 5.0, "y": 5.0, "blur": 4.0, "color": "#000000", "opacity": 60.0, "mode": "normal"}));
+    let square = |opacity: f32, effects: Vec<Effect>| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(100), shapes::rectangle(Rect::new(70.75, 30.0, 130.0, 90.0)), look);
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        n.appearance.effects = effects;
+        n
+    };
+    let group = |members: Vec<Node>| {
+        let members = members.into_iter().zip(100..).map(|(n, id)| Arc::new(Node { id: NodeId(id), ..n })).collect();
+        let mut g = Node::group(NodeId(0), members);
+        g.appearance.effects = vec![glow()];
+        g
+    };
+    let mut clear_shadow = shadow();
+    clear_shadow.params["opacity"] = json!(0.0);
+    let hidden = Node { visible: false, ..square(0.1, vec![]) };
+    let mut empty = Node::path(NodeId(100), craft_geom::PathData::default(), Appearance::default());
+    empty.appearance = square(0.1, vec![]).appearance;
+    let mut masked = square(1.0, vec![]);
+    let mut mask_art = square(0.5, vec![]);
+    mask_art.appearance.fill_mut().unwrap().paint = Paint::solid(Color::WHITE);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask_art, true)));
+    let mut type_ = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "I", CharStyle::default()))));
+    type_.appearance = square(0.5, vec![glow()]).appearance;
+    let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Faint".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance.effects = vec![glow()];
+    let mut upper = Node::path(NodeId(100), shapes::rectangle(Rect::new(90.75, 30.0, 150.0, 90.0)), square(1.0, vec![]).appearance.into_inner());
+    upper.opacity = 0.4;
+    let mut knockout = group(vec![square(1.0, vec![]), upper]);
+    knockout.knockout = Knockout::On;
+    let mut faint_edge = 0;
+    for (what, n) in [
+        ("an opaque fill", square(1.0, vec![glow()])),
+        ("a faint fill", square(0.4, vec![glow()])),
+        ("a fill whose opacity rounds down at a tie", square(0.0625, vec![glow()])),
+        ("a fill too faint for a gain of its own", square(0.002, vec![glow()])),
+        ("a second glow", square(0.5, vec![glow(), glow()])),
+        ("a glow after a blur", square(0.5, vec![blur(), glow()])),
+        ("a blurred member", group(vec![square(0.5, vec![blur()])])),
+        ("a glow after a shadow", square(0.5, vec![shadow(), glow()])),
+        ("a member with a shadow at zero opacity", group(vec![square(0.4, vec![clear_shadow])])),
+        ("a hidden member", group(vec![square(0.4, vec![]), hidden])),
+        ("a member without a path", group(vec![square(0.4, vec![]), empty])),
+        ("a masked member", group(vec![masked])),
+        ("a knockout group", knockout),
+        ("type", type_),
+        ("a symbol", instance),
+    ] {
+        let mut d = Document::new(200.0, 120.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Faint".into(), art: Arc::new(square(0.5, vec![])) });
+        let n = Node { id: d.alloc_id(), ..n };
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        // Read member effects before their group's effects, as when import folds the group into its member.
+        let live = |doc: &Document| {
+            let effects: Vec<_> = art(doc).into_iter().rev().flat_map(|n| n.appearance.effects.clone()).collect();
+            let raster = vectorcraft_effects::raster_effects(&effects);
+            assert_eq!(raster.len(), effects.len(), "{what}: {effects:?}");
+            raster
+        };
+        let (back, warnings) = import_with_report(&svg).unwrap();
+        assert!(warnings.is_empty(), "{what}: {warnings:?}");
+        assert_eq!(live(&back), live(&d), "{what}: {svg}");
+
+        if matches!(what, "type" | "a symbol" | "a glow after a shadow") {
+            continue;
+        }
+        let image = resvg_render(&svg, 200, 120);
+        let pixel = |x| image.over_white(x, 60);
+        let middle = pixel(110);
+        if what == "a glow after a blur" {
+            // The glow follows the alpha of the blurred fill, so it colors the middle too.
+            assert!(glow_gains(&svg).is_empty(), "{svg}");
+            let canvas = render_artboard(&d).over_white(110, 60);
+            assert!(middle[0] > middle[2] + 20, "{what}: the glow tints the middle: {middle:?}");
+            assert!(middle.iter().zip(canvas).all(|(e, c)| e.abs_diff(c) <= 12), "{what}: canvas {canvas:?}, file {middle:?}");
+            continue;
+        }
+        assert!(middle[0].abs_diff(middle[2]) <= 2, "{what}: the glow tints the middle: {middle:?}");
+        match what {
+            "a faint fill" => {
+                assert!(pixel(72)[0] > pixel(72)[2], "{what}: the glow should tint the edge");
+                faint_edge = pixel(70)[2];
+            }
+            "a member with a shadow at zero opacity" | "a hidden member" | "a member without a path" => {
+                assert!(pixel(70)[2].abs_diff(faint_edge) <= 2, "{what}: the edge coverage changed");
+            }
+            "a blurred member" => {
+                let (outside, rim, inside) = (pixel(66)[2], pixel(68)[2], pixel(72)[2]);
+                assert!(outside > rim && rim > inside, "{what}: the edge should fade gradually: {:?}", [outside, rim, inside]);
+            }
+            "a masked member" => {
+                assert!(0 < middle[2] && middle[2] < 255, "{what}: the mask should leave the fill partly visible");
+                assert!(pixel(72)[0] > pixel(72)[2], "{what}: the glow should tint the edge");
+            }
+            "a knockout group" => {
+                assert!(pixel(80)[2] < middle[2] && middle[2].abs_diff(pixel(140)[2]) <= 2, "{what}: the lower square shows through");
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A blue square of `opacity` and `blend` with `effects`, over a yellow square as large as it when
@@ -1203,6 +2119,115 @@ fn an_exported_svg_drop_shadow_is_svg_1_1_and_draws_as_the_canvas_does() {
     assert!(w.is_empty(), "{w:?}");
     assert_eq!(effects(&back).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"]);
     assert_similar(&canvas, &render_artboard(&back), 40.0, 0.02);
+}
+
+#[test]
+fn a_group_filter_paints_at_full_opacity_over_its_translucent_child() {
+    let source = svg(r##"<defs><filter id="f"><feFlood flood-color="#0040ff"/></filter></defs>
+        <g filter="url(#f)"><rect x="40" y="20" width="60" height="50" opacity="0.5"/></g>"##);
+    let (doc, warnings) = import_with_report(&source).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let actual = render_artboard(&doc).over_white(65, 45);
+    let expected = resvg_render(&source, 200, 120).over_white(65, 45);
+    let [red, green, blue] = actual;
+    let [expected_red, expected_green, expected_blue] = expected;
+    assert!(red.abs_diff(expected_red) < 8, "red: {actual:?} != {expected:?}");
+    assert!(green.abs_diff(expected_green) < 8, "green: {actual:?} != {expected:?}");
+    assert!(blue.abs_diff(expected_blue) < 8, "blue: {actual:?} != {expected:?}");
+}
+
+#[test]
+fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
+    let body = r##"<defs>
+        <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+          <feDropShadow dx="50" dy="0" stdDeviation="2" flood-color="blue"/>
+        </filter>
+        <filter id="outer" filterUnits="userSpaceOnUse" OUTER_REGION>
+          <feGaussianBlur stdDeviation="1"/>
+        </filter>
+        </defs>
+        <g filter="url(#outer)"><g id="Faded" opacity="0.5">
+          <rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>
+        </g></g>"##;
+    let (doc, warnings) = open(&body.replace("OUTER_REGION", r#"x="10" y="0" width="90" height="120""#));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let image = render_artboard(&doc);
+    let [r, g, b] = image.over_white(95, 50);
+    assert!(r < 220 && g < 220 && b > 240, "shadow inside the region: {r}, {g}, {b}");
+    assert_eq!(image.over_white(105, 50), [255, 255, 255], "shadow outside the region");
+
+    // The region has room for the rightward shadow, with less room to the left.
+    let (doc, warnings) = open(&body.replace("OUTER_REGION", r#"x="20" y="0" width="110" height="120""#));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let id = art(&doc)[0].id;
+    assert_eq!(
+        doc.bounds_of(&[id], false),
+        Some(Rect::new(40.0, 40.0, 60.0, 60.0)),
+        "a region that contains the paint leaves tight selection bounds"
+    );
+}
+
+#[test]
+fn an_opacity_mask_region_clips_a_retained_childs_shadow() {
+    // The filters' own regions have room for all they paint, so only the mask's region cuts.
+    let (doc, warnings) = open(
+        r##"<defs>
+        <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+          <feDropShadow dx="50" dy="0" stdDeviation="2"/>
+        </filter>
+        <filter id="outer" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+          <feGaussianBlur stdDeviation="1"/>
+        </filter>
+        <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="120">
+          <rect x="5" y="5" width="10" height="10"/>
+          <g filter="url(#outer)"><g id="Faded" opacity="0.5">
+            <rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>
+          </g></g>
+        </mask></defs>
+        <rect width="200" height="120" mask="url(#m)"/>"##,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let image = render_artboard(&doc);
+    assert!(image.over_white(95, 50)[0] < 230, "the shadow shows inside the mask region");
+    assert_eq!(image.over_white(105, 50), [255, 255, 255], "the mask region cuts the shadow");
+}
+
+/// Only the alpha of an alpha mask's art counts (<https://www.w3.org/TR/css-masking-1/#the-mask-type>),
+/// so its black shadows and glows show the masked object as white ones would, whatever their blend mode.
+#[test]
+fn shadows_and_glows_in_an_alpha_mask_count_by_their_alpha() {
+    let shadow = r#"<feDropShadow dx="50" dy="0" stdDeviation="2"/>"#;
+    // The object's own colors with all of them taken away.
+    let darkness = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2"/><feOffset dx="50"/><feComponentTransfer result="p"><feFuncR type="linear" slope="0"/><feFuncG type="linear" slope="0"/><feFuncB type="linear" slope="0"/></feComponentTransfer><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let outer = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="4" result="b"/><feFlood flood-color="black"/><feComposite in2="b" operator="in" result="p"/><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let inner = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="2" result="b"/><feFlood flood-color="black"/><feComposite in2="b" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="p"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="p"/></feMerge>"#;
+    // The shadow lies at x 90 to 110, its left half over a rectangle of the mask.
+    for (id, blend, filter, points) in [
+        ("stylize.dropShadow", "normal", shadow, [(95, 50), (105, 50)]),
+        ("stylize.dropShadow", "difference", shadow, [(95, 50), (105, 50)]),
+        ("stylize.dropShadow", "normal", darkness, [(95, 50), (105, 50)]),
+        ("stylize.outerGlow", "normal", outer, [(38, 50), (62, 50)]),
+        ("stylize.innerGlow", "normal", inner, [(50, 50), (55, 50)]),
+    ] {
+        let body = format!(
+            r##"<defs><filter id="f" data-vc-blend="{blend}" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320" color-interpolation-filters="sRGB">{filter}</filter>
+            <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+              <rect x="90" y="40" width="10" height="20"/><rect x="40" y="40" width="20" height="20" filter="url(#f)"/>
+            </mask></defs><rect width="200" height="120" mask="url(#m)"/>"##
+        );
+        let (doc, warnings) = open(&body);
+        assert!(warnings.is_empty(), "{id} {blend}: {warnings:?}");
+        let mut ids = vec![];
+        let mask = art(&doc)[0].extras().mask.as_ref().expect("a mask");
+        mask.art.walk(&mut |n| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(ids, [id], "{blend}");
+        let (canvas, reference) = (render_artboard(&doc), resvg_render(&svg(&body), 200, 120));
+        for (x, y) in points {
+            let (got, want) = (canvas.over_white(x, y)[0], reference.over_white(x, y)[0]);
+            assert!(want < 200, "{id} {blend} shows at {x}, {y}: {want}");
+            assert!(got.abs_diff(want) <= 16, "{id} {blend} at {x}, {y}: {got}, want {want}");
+        }
+    }
 }
 
 #[test]

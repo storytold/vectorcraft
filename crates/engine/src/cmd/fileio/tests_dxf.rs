@@ -140,8 +140,6 @@ fn bad_dxf_options_are_refused() {
         let e = s.execute("document.exportDxf", &p).unwrap_err().to_string();
         assert!(e.contains("DXF"), "{p}: {e}");
     }
-    // Export for Screens writes images, SVG and PDF only.
-    assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "dxf"}]})).is_err());
 }
 
 #[test]

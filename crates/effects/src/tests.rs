@@ -3121,6 +3121,27 @@ fn scribble_produces_filled_outline_inside_bounds() {
     assert_eq!(out, run("stylize.scribble", json!({}), &square()));
 }
 
+/// A positive angle turns the lines counterclockwise from level: they rise to the right at 30, the
+/// default, and fall at -30.
+#[test]
+fn scribble_lines_turn_counterclockwise() {
+    // One straight line across the square.
+    let one = json!({"spacing": 200, "strokeWidth": 1, "curviness": 0, "overlapVariation": 0, "spacingVariation": 0});
+    for (angle, rises) in [(Some(30.0), true), (None, true), (Some(-30.0), false)] {
+        let mut params = one.clone();
+        if let Some(angle) = angle {
+            params["angle"] = json!(angle);
+        }
+        let line = run("stylize.scribble", params, &square());
+        let points: Vec<Point> = line.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| a.p).collect();
+        let left = points.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let right = points.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        assert!(right.x - left.x > 50.0, "{angle:?}: {left:?} to {right:?}");
+        // The page is y down.
+        assert_eq!(right.y < left.y, rises, "{angle:?}: {left:?} to {right:?}");
+    }
+}
+
 #[test]
 fn scribble_variations_are_separate() {
     // At 0° the lines run along x: the Path Overlap variation moves their ends in x only, the
