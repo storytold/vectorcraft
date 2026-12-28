@@ -1055,16 +1055,16 @@ pub(crate) struct LinkedFile {
     pub links: Vec<ShownLink>,
     /// The file name of the stored path.
     pub name: String,
-    /// For a file whose bytes are [`LinkedBytes::Held`], the hash of the content the document holds of
-    /// it, else the hash the link keeps of the file as last read.
+    /// `None` for [`LinkedBytes::Unread`]. For [`LinkedBytes::Held`], the hash of the content the
+    /// document holds, else the hash the link recorded, else `None`.
     pub held_hash: Option<String>,
     /// Where the file is, which may be next to the current document after a move.
     /// Nested links must be resolved against this folder, not the obsolete original path.
     pub found_path: Option<String>,
     /// Where [`Self::read`] takes its bytes from.
     pub bytes: LinkedBytes,
-    /// The number of the first of `links` among the document's links. [`linked_files`] gives its files,
-    /// and [`Self::held_versions`] its own, in this order.
+    /// The number of the first of `links` in the order [`linked_files`] visits them. It visits each
+    /// stored path and content group with its relative paths.
     pub first: usize,
     /// The number of each of `links`, in their order, and what the document holds for it.
     held: Vec<(usize, Rc<HeldFile>)>,

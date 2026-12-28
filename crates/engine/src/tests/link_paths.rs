@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::cmd::fileio::touched;
-use crate::tests_links::{BLUE, Folder, RED, image, open, place, png, session, write};
+use crate::tests_links::{BLUE, Folder, RED, image, open, place, png, save, session, write};
 use crate::*;
 
 /// Paths to other computers (and, on Unix, a local file written as one: `//tmp/…`, which Linux
@@ -918,6 +918,35 @@ fn package_reads_no_file_past_the_limit_of_copies() {
     assert_eq!((&r["links"], reads), (&json!(5), 5), "{r}");
 }
 
+#[test]
+fn package_counts_a_placed_document_while_collecting_its_links() {
+    use crate::cmd::package::COPIES_ALLOWED;
+    let dir = Folder::new("package-nested-limit");
+    let mut part = session();
+    for (name, color) in [("red.png", RED), ("blue.png", BLUE)] {
+        let path = dir.file(name);
+        write(&path, &png(8, 8, color));
+        place(&mut part, &path);
+    }
+    let path = dir.file("part.vectorcraft");
+    save(&mut part, &path);
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let params = json!({"folder": dir.file("out"), "copyFonts": false, "report": false});
+
+    COPIES_ALLOWED.set(Some(2));
+    let r = s.execute("file.package", &params);
+    COPIES_ALLOWED.set(None);
+    assert!(r.unwrap_err().to_string().contains("package dependencies in smaller parts"));
+
+    COPIES_ALLOWED.set(Some(3));
+    let r = s.execute("file.package", &params);
+    COPIES_ALLOWED.set(None);
+    let r = r.unwrap();
+    assert_eq!(r["links"], 3, "{r}");
+}
+
 /// A file that is there but can't be read is tried once for all the stored paths that lead to it, and
 /// takes no place within the limit of copies when the document holds only a preview of it.
 #[cfg(unix)]
@@ -929,7 +958,7 @@ fn package_reports_an_unreadable_file_when_no_more_can_be_copied() {
     let mut s = session();
     write(&dir.file("ok/pic.png"), &png(8, 8, BLUE));
     write(&dir.file("a/x.png"), &png(600, 300, RED));
-    // The readable file is the bottom object's, so it is copied first.
+    // The readable file has the first link visited.
     place(&mut s, &dir.file("ok/pic.png"));
     for path in [STALE, r"\\192.0.2.1\other\x.png"] {
         let id = place(&mut s, &dir.file("a/x.png"));
@@ -957,10 +986,9 @@ fn package_reports_an_unreadable_file_when_no_more_can_be_copied() {
     }
 }
 
-/// The copies of files with one name are numbered in the order of the objects that show them, also
-/// when a file between them stands between two versions held of one file that is missing or can't be read.
+/// Copies with one name are numbered in link visit order, including held versions of a file.
 #[test]
-fn package_numbers_held_versions_in_the_order_of_their_objects() {
+fn package_numbers_held_versions_in_link_visit_order() {
     let dir = Folder::new("package-held-order");
     let (gone, other) = (dir.file("x.png"), dir.file("other/x.png"));
     let green = [0, 255, 0];
@@ -992,14 +1020,18 @@ fn package_numbers_held_versions_in_the_order_of_their_objects() {
     check(&mut s, "missing");
 }
 
-/// Writes a PDF of `page` pages with type in `font` on the last one to `dir/relative`.
-fn write_typed_pdf(dir: &Folder, relative: &str, page: u32, font: &str) {
+/// Writes a PDF with one page per entry in `fonts`. `None` leaves the page blank.
+fn write_typed_pdf(dir: &Folder, relative: &str, fonts: &[Option<&str>]) {
     let mut art = session();
-    for _ in 1..page {
-        art.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 300})).unwrap();
+    for (page, font) in fonts.iter().enumerate() {
+        let x = page * 1000;
+        if page > 0 {
+            art.execute("artboard.new", &json!({"x": x, "y": 0, "width": 400, "height": 300})).unwrap();
+        }
+        if let Some(font) = font {
+            art.execute("text.create", &json!({"x": x + 10, "y": 40, "text": "Page", "font": font})).unwrap();
+        }
     }
-    let x = if page == 1 { 10 } else { 1010 };
-    art.execute("text.create", &json!({"x": x, "y": 40, "text": "Page", "font": font})).unwrap();
     let pdf = art.execute("document.serialize", &json!({"format": "pdf", "preserveEditing": false})).unwrap();
     write(&dir.file(relative), &vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap());
 }
@@ -1021,16 +1053,35 @@ fn place_by_relative(s: &mut Session, dir: &Folder, relative: &str, page: u32) {
 #[test]
 fn package_reads_a_file_that_two_stored_paths_lead_to_once() {
     let dir = Folder::new("package-fonts-one-read");
-    write_typed_pdf(&dir, "a/x.pdf", 1, "SourceSans3-Regular");
+    write_typed_pdf(&dir, "a/x.pdf", &[Some("SourceSans3-Regular"), Some("SourceSans3-Semibold")]);
     let mut s = session();
     s.execute("file.place", &json!({"path": dir.file("a/x.pdf"), "page": 1})).unwrap();
-    place_by_relative(&mut s, &dir, "a/x.pdf", 1);
+    place_by_relative(&mut s, &dir, "a/x.pdf", 2);
     s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
     for (copy_links, links) in [(true, 1), (false, 0)] {
-        let params = json!({"copyLinks": copy_links, "report": false});
+        let params = json!({"copyLinks": copy_links, "copyFonts": true, "report": false});
         let (r, reads) = reads_of("x.pdf", || s.execute("file.package", &params).unwrap());
-        assert_eq!((&r["links"], &r["fonts"], reads), (&json!(links), &json!(1), 1), "copyLinks {copy_links}: {r}");
+        assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"], reads), (&json!(links), &json!(2), &json!([]), 1), "copyLinks {copy_links}: {r}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn package_reads_fonts_from_the_held_bytes_of_an_unreadable_pdf() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Folder::new("package-fonts-unreadable");
+    write_typed_pdf(&dir, "a/x.pdf", &[Some("SourceSans3-Regular")]);
+    let mut s = session();
+    place_by_relative(&mut s, &dir, "a/x.pdf", 1);
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let path = dir.file("a/x.pdf");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can still read the file.
+    if std::fs::read(&path).is_ok() {
+        return;
+    }
+    let r = s.execute("file.package", &json!({"copyLinks": false, "copyFonts": true, "report": false})).unwrap();
+    assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"]), (&json!(0), &json!(1), &json!([])), "{r}");
 }
 
 /// The fonts of placed pages are read from the file each object finds, with and without its copy.
@@ -1038,8 +1089,8 @@ fn package_reads_a_file_that_two_stored_paths_lead_to_once() {
 fn package_reads_the_fonts_of_the_page_each_object_finds() {
     let dir = Folder::new("package-fonts-per-relative");
     let mut s = session();
-    for (relative, page, font) in [("a/x.pdf", 1, "SourceSans3-Regular"), ("b/x.pdf", 2, "SourceSans3-Semibold")] {
-        write_typed_pdf(&dir, relative, page, font);
+    for (relative, page, fonts) in [("a/x.pdf", 1, &[Some("SourceSans3-Regular")][..]), ("b/x.pdf", 2, &[None, Some("SourceSans3-Semibold")][..])] {
+        write_typed_pdf(&dir, relative, fonts);
         place_by_relative(&mut s, &dir, relative, page);
     }
     s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));

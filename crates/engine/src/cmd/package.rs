@@ -445,8 +445,9 @@ impl<'a> Collector<'a> {
         if let (None, Some(path)) = (&bytes, &file.found_path) {
             self.unreadable.insert(path.clone());
         }
-        // A file that can't be read takes no copy.
-        if bytes.is_some() && self.copies.len() >= max_copies() {
+        // Count finished copies and placed documents still being collected. The root takes no slot.
+        let reserved = self.copies.len() + self.visiting.len().saturating_sub(1);
+        if bytes.is_some() && reserved >= max_copies() {
             return Err(bad(C, format!("more than {MAX_COPIES} linked files: package dependencies in smaller parts")));
         }
         Ok(bytes)
@@ -493,7 +494,7 @@ impl<'a> Collector<'a> {
         }
         if self.opts.copy_links {
             heading(&mut lines, "LINKED FILES");
-            // In the order of their first links, which decides the names of the copies.
+            // Assign copy names in the order linked_files visits the first link for each file.
             let mut files: BTreeMap<usize, LinkedFile> = linked_files(doc, base).into_iter().map(|file| (file.first, file)).collect();
             while let Some((_, file)) = files.pop_first() {
                 let pages = pages_placed(&placed, &file.links);
