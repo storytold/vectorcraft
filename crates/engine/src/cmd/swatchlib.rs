@@ -180,6 +180,9 @@ struct Extra<L> {
     lib: Arc<L>,
 }
 
+/// Why the log says a User Defined library file is skipped that can be read but holds no library.
+const DAMAGED_LIBRARY: &str = "it is damaged or not a library of this kind";
+
 /// A kind of library that lives in files ([`Libraries`]).
 pub trait LibraryFile: Sized {
     /// The extensions of its files (lower case).
@@ -255,16 +258,25 @@ impl<L: LibraryFile> Libraries<L> {
         self.rescan();
     }
 
-    /// Re-read the library files of the user library folder (unreadable ones are skipped). The
-    /// folder is the app's own: automation roots don't apply to it ([`crate::file_access`]). Each
-    /// file is read inside [`crate::guard::catch_panic`], and a file whose reading panics is
-    /// skipped too. A file with the same bytes keeps its parsed library. A file this session saved,
-    /// whose bytes are no longer the ones written, is forgotten ([`Libraries::write`]); a missing
-    /// file is left remembered until it is back.
+    /// Re-read the library files of the user library folder (unreadable ones are skipped, and the
+    /// log names each with the reason). The folder is the app's own: automation roots don't apply to
+    /// it ([`crate::file_access`]). Each file is read inside [`crate::guard::catch_panic`], and a file
+    /// whose reading panics is skipped too. A file with the same bytes keeps its parsed library. A
+    /// file this session saved, whose bytes are no longer the ones written, is forgotten
+    /// ([`Libraries::write`]); a missing file is left remembered until it is back.
     pub fn rescan(&mut self) {
+        for (file, why) in self.rescan_files() {
+            log::warn!("Skipping library `{file}`: {why}");
+        }
+    }
+
+    /// [`Libraries::rescan`] → the name of each file that is skipped, with the reason. Neither says
+    /// where the folder is, which can have the user's name in it, or what the file holds.
+    fn rescan_files(&mut self) -> Vec<(String, String)> {
+        let mut skipped = vec![];
         let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
         let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
-        let Some(dir) = self.user_dir.clone() else { return };
+        let Some(dir) = self.user_dir.clone() else { return skipped };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
             let known = previous.remove(&path);
@@ -273,14 +285,21 @@ impl<L: LibraryFile> Libraries<L> {
                 crate::file_access::unconfined(|| {
                     let same = known.as_ref().map(|(hash, _)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
                     if let Some(hash) = same {
-                        return Some((hash, vec![]));
+                        return Ok((hash, vec![]));
                     }
-                    let bytes = read_file(&path).ok()?;
-                    Some((Sha256::digest(&bytes).into(), bytes))
+                    let bytes = read_file(&path).map_err(|e| e.to_string())?;
+                    Ok((Sha256::digest(&bytes).into(), bytes))
                 })
             };
-            let read: Option<([u8; 32], Vec<u8>)> = crate::guard::catch_panic(read).ok().flatten();
-            let Some((hash, bytes)) = read else { continue };
+            let read: std::result::Result<([u8; 32], Vec<u8>), String> = crate::guard::catch_panic(read).flatten();
+            let (hash, bytes) = match read {
+                Ok(read) => read,
+                Err(why) => {
+                    let why = why.replace(&path, &file);
+                    skipped.push((file, why));
+                    continue;
+                }
+            };
             let id = format!("user/{file}").to_lowercase();
             // Compared before parsing, so a file that no longer reads as a library is forgotten too.
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
@@ -290,13 +309,18 @@ impl<L: LibraryFile> Libraries<L> {
                 Some((old_hash, lib)) if old_hash == hash => lib,
                 _ => {
                     let parsed = || L::read(&bytes, stem(&file)).ok();
-                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
+                    // The reader's own error can quote what the file holds.
+                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else {
+                        skipped.push((file, DAMAGED_LIBRARY.into()));
+                        continue;
+                    };
                     Arc::new(lib)
                 }
             };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
             self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
         }
+        skipped
     }
 
     /// The User Defined and loaded libraries, in menu order.
@@ -2013,6 +2037,29 @@ mod tests {
             b.push(from.to_string(), to.to_string());
         }
         b
+    }
+
+    /// A damaged file and one that can't be read are each skipped with their name and the reason, which
+    /// don't give the folder away, and the other libraries load.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_skipped_user_library_is_named_with_the_reason() {
+        use vectorcraft_doc::{StyleLibrary, style_libs};
+
+        let dir = vectorcraft_testkit::TempDir::new("swatchlib-skipped");
+        let path = |file: &str| dir.join(file).to_string_lossy().into_owned();
+        let good = style_libs::write(&StyleLibrary { name: "Warm".into(), ..StyleLibrary::default() });
+        std::fs::write(path("Good.vcstyles"), good).unwrap();
+        std::fs::write(path("Damaged.vcstyles"), b"not a style library").unwrap();
+        // A folder with a library's name can't be read as a file.
+        std::fs::create_dir(path("Folder.vcstyles")).unwrap();
+        let mut libraries = Libraries::<StyleLibrary> { user_dir: Some(path("")), ..Libraries::default() };
+        let skipped = libraries.rescan_files();
+        let [(damaged, why), (folder, unread)] = skipped.as_slice() else { panic!("two files are skipped: {skipped:?}") };
+        assert_eq!((damaged.as_str(), folder.as_str()), ("Damaged.vcstyles", "Folder.vcstyles"));
+        assert_eq!(why, DAMAGED_LIBRARY);
+        assert_eq!(unread, "Folder.vcstyles: not a file");
+        assert_eq!(libraries.infos().map(|info| info.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
     }
 
     /// The first swatch of the name that fits comes out, and the last of the list takes its place

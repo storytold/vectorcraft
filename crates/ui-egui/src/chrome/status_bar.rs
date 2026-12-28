@@ -743,7 +743,8 @@ struct BarMessage {
     text: String,
     /// What the hover lists instead of the whole text ([`status_hover`]).
     hover: Option<String>,
-    /// Whether the crash log notice comes first.
+    /// Whether the crash log notice comes first and no progress shares the bar. Progress can leave the message little
+    /// room, so the notice counts as drawn once the work has ended.
     crash_notice: bool,
 }
 
@@ -756,16 +757,11 @@ fn bar_message(app: &VectorcraftApp, busy: &[&str]) -> Option<BarMessage> {
         return Some(BarMessage {
             text: status_message(app),
             hover: status_hover(app),
-            crash_notice: app.ui.status_starts_with(notices, EARLIER_SESSION_ERROR),
+            crash_notice: busy.is_empty() && app.ui.status_starts_with(notices, EARLIER_SESSION_ERROR),
         });
     }
     let notices = crate::start_notices::beside_progress(&app.ui);
-    (!notices.is_empty()).then(|| BarMessage {
-        text: crate::i18n::msg_list(notices),
-        hover: None,
-        // The progress can leave the notices little room, so the crash log notice counts once the work has ended.
-        crash_notice: false,
-    })
+    (!notices.is_empty()).then(|| BarMessage { text: crate::i18n::msg_list(notices), hover: None, crash_notice: false })
 }
 
 /// Draws the message ([`bar_message`]), when there is one, and returns the space it takes.
@@ -1312,6 +1308,37 @@ mod tests {
                 assert_eq!(drawn(&panel), None);
             }
         });
+    }
+
+    /// A command's message that follows the crash log notice while a script runs has the progress beside it, so the
+    /// notice counts as drawn once the script has ended.
+    #[test]
+    fn the_crash_log_notice_before_a_message_waits_for_the_script() {
+        use crate::troubleshooting::{EARLIER_SESSION_ERROR, earlier_session_error, earlier_session_error_drawn};
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        earlier_session_error(&mut app);
+        crate::start_notices::keep(&mut app);
+        note_status_before_work(&mut app);
+        app.session.script_frames = true;
+        app.run("script.run", json!({"source": "1", "name": "startup.js"})).unwrap();
+        app.status("A command's message");
+        crate::start_notices::files_asked(&mut app);
+        let crash_notice = |app: &VectorcraftApp, busy: &[&str]| {
+            let message = bar_message(app, busy).expect("a message");
+            assert_eq!(message.text, format!("{EARLIER_SESSION_ERROR}; A command's message"));
+            message.crash_notice
+        };
+        let busy = busy_labels(&app);
+        assert_eq!(busy.len(), 1, "{busy:?}");
+        assert!(!crash_notice(&app, &busy), "beside the script's progress");
+        assert!(crash_notice(&app, &[]), "after the script");
+
+        let mut panel = Panel::new(app, shell_status_bar);
+        panel.room(egui::vec2(1600.0, 300.0));
+        panel.frame();
+        assert_eq!(panel.painted("Running a script…").len(), 1, "{:?}", panel.texts());
+        assert_eq!(panel.ctx().data_mut(|d| d.remove_temp::<bool>(earlier_session_error_drawn())), None);
     }
 
     thread_local! {

@@ -460,7 +460,7 @@ mod tests {
         let read = |files: &[(&str, &str)], most: usize| {
             let zip = zip::store(files).unwrap();
             let zip = Archive::open(&zip, MAX_FILES).unwrap();
-            let mut room = Room { most, left: most, settings: None };
+            let mut room = Room { most, left: most, first: most, settings: None };
             let numbering = read(&zip, MAIN, &doc, &mut room, "test");
             (numbering.rule(0).start, numbering.unread().is_some(), room.left)
         };

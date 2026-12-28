@@ -9,7 +9,7 @@ use vectorcraft_doc::inks::{spot_color, swatch_ink};
 use crate::spots::stops_need_color_mix;
 
 use super::analysis::{container_carry, draws_image, has_effects, has_outward_contour, masked, reach};
-use super::replaced::ReplacedArt;
+use super::replaced::{ClipArea, ReplacedArt};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, blends_inks, cmyk_planes, composite, effects, node_path,
     planes_cmyk, po, shapes,
@@ -596,8 +596,7 @@ impl Builder<'_> {
             let mut art = ReplacedArt::filling(shape.path.clone(), shape.rule)?;
             let mut clip = self.clip_of[i];
             while let Some(c) = clip {
-                let outline = clips.entry(c).or_insert_with(|| Arc::new(self.shapes[c].path.clone()));
-                art = art.inside(outline, self.shapes[c].rule)?;
+                art = art.inside(clips.entry(c).or_insert_with(|| ClipArea::new(self.shapes[c].path.clone(), self.shapes[c].rule)))?;
                 clip = self.clip_of[c];
             }
             Some(art)
@@ -802,8 +801,8 @@ impl Builder<'_> {
         if !over_art.contains(&true) {
             return vec![];
         }
-        let silhouette = Arc::new(silhouette.cloned().unwrap_or_else(|| self.silhouette(elems).0));
-        self.replaced(&over_art).into_iter().filter_map(|art| art.inside(&silhouette, FillRule::NonZero)).collect()
+        let silhouette = silhouette.cloned().unwrap_or_else(|| self.silhouette(elems).0);
+        ClipArea::new(silhouette, FillRule::NonZero).cut(self.replaced(&over_art))
     }
 
     /// Whether each shape can leave parts of its area open, including when knockout art erases it.

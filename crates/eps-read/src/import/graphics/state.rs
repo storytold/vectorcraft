@@ -344,7 +344,7 @@ fn plus_since(now: (usize, usize), from: (usize, usize), to: (usize, usize)) -> 
     (now.0 + to.0.saturating_sub(from.0), now.1 + to.1.saturating_sub(from.1))
 }
 
-fn sane(r: Rect) -> bool {
+pub(super) fn sane(r: Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= LIMIT)
 }
 

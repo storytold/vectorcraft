@@ -59,7 +59,7 @@ pub struct ActionStudioUi {
     pub seen: u64,
     /// A group playback stepping through its entries, one at a time.
     pub playing: Option<LivePlaying>,
-    /// The number of entries played, pending announcement. The panel announces it in its own
+    /// The number of entries played since the last announcement. The panel announces it in its own
     /// window after drawing. If the panel is hidden, `advance_playback` announces it.
     pub played: Option<usize>,
     /// A command-type pause change to announce in the panel's window after drawing.
@@ -71,10 +71,11 @@ fn played_text(count: usize) -> String {
     if count == 1 { tl!("1 item played").to_string() } else { crate::i18n::fmt(tl!("{n} items played"), &[("n", &count.to_string())]) }
 }
 
-/// Queues a nonzero playback count for announcement and requests a repaint when a UI context is available.
+/// Adds a nonzero playback count to the one waiting to be announced and requests a repaint when a UI context is
+/// available.
 fn queue_played(app: &mut VectorcraftApp, count: usize) {
     if count > 0 {
-        app.ui.action_studio_ui.played = Some(count);
+        *app.ui.action_studio_ui.played.get_or_insert(0) += count;
         if let Some(ctx) = app.ui_ctx.as_ref() {
             ctx.request_repaint();
         }
@@ -2126,17 +2127,7 @@ mod tests {
     fn opening_the_panel_keeps_the_documents_playback() {
         let (mut app, group) = grouped_app();
         app.ui.action_playback.speed = PlaybackSpeed::Step;
-        let entries: Vec<u64> = app
-            .session
-            .active()
-            .unwrap()
-            .action_studio
-            .nodes
-            .iter()
-            .filter_map(|node| if let LiveNode::Group(g) = node { Some(&g.children) } else { None })
-            .flatten()
-            .map(|entry| entry.id)
-            .collect();
+        let entries: Vec<u64> = app.session.active().unwrap().action_studio.find_group(group).unwrap().children.iter().map(|e| e.id).collect();
         assert_eq!(entries.len(), 2);
         app.run(PLAY_ENTRY, json!({ "id": group })).unwrap();
         let mut panel = Panel::new(app, show);
@@ -2497,6 +2488,34 @@ mod tests {
         assert_eq!(played_text(3), "3 items played");
     }
 
+    #[test]
+    fn playback_reports_placed_file_notes_in_the_status_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("placed.svg");
+        // The import keeps the filter as a live effect, except on art skewed as far as this.
+        std::fs::write(
+            &file,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+                <filter id="noise"><feTurbulence baseFrequency="0.05"/></filter>
+                <rect x="0.1" y="0.02" width="0.06" height="0.06" transform="skewX(89.95)" filter="url(#noise)"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+        run(&mut app, "actionStudio.setRecording", json!({"paused": false}));
+        let placed = app.session.execute("file.place", &json!({"path": file, "link": false})).unwrap();
+        let warning = placed["warnings"].as_array().unwrap().iter().find_map(|note| note.as_str().filter(|text| text.contains("feTurbulence")));
+        let warning = warning.expect("the placed SVG reports its unsupported filter");
+        let entry = entry_ids(&app, "file.place")[0];
+        app.ui.action_playback.speed = PlaybackSpeed::Accelerated;
+        app.ui.status.clear();
+
+        super::play(&mut app, entry);
+
+        assert!(app.ui.status.contains(warning), "placement note appears after playing the entry: {}", app.ui.status);
+    }
+
     /// An app whose list holds one open group of two entries, "First step" and "Second step", and
     /// the group's id.
     fn grouped_app() -> (VectorcraftApp, u64) {
@@ -2598,6 +2617,23 @@ mod tests {
             !panel.take_said().iter().any(|said| said == &single_played || said.ends_with(" items played")),
             "failed playback has no completion announcement"
         );
+    }
+
+    /// Playbacks that end before the panel is drawn again are announced as one count.
+    #[test]
+    fn playbacks_that_end_in_one_frame_are_counted_together() {
+        let (app, _) = grouped_app();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.take_said();
+        queue_played(&mut panel.app(), 1);
+        queue_played(&mut panel.app(), 2);
+        panel.frame();
+        let counts = [1, 2, 3].map(played_text);
+        let said: Vec<String> = panel.take_said().into_iter().filter(|said| counts.contains(said)).collect();
+        assert_eq!(said, [played_text(3)]);
+        panel.frame();
+        assert_eq!(panel.app().ui.action_studio_ui.played, None, "announced once");
     }
 
     fn record_broken_step(app: &mut VectorcraftApp) -> u64 {

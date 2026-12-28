@@ -1810,6 +1810,12 @@ pub(crate) struct PlacedProof {
     source_art: Option<crate::proof::Prepared>,
 }
 
+pub(crate) struct CompositeProof {
+    read: Weak<ReadDocument>,
+    /// None when preparation uses the original art unchanged.
+    doc: Option<Arc<Document>>,
+}
+
 /// What the art an effect or a live object makes of `a` is drawn with when `a` shows a placed
 /// document: the document of `symbols` with the resources of the files read
 /// ([`SymbolBoxes::placed_resources`]). `None` when `a` shows no placed document or the document of
@@ -1869,11 +1875,12 @@ impl Renderer {
     /// that call it are on the stack once for each file placed in another.
     #[inline(never)]
     fn with_resources_of(&mut self, mut doc: Arc<Document>, f: &Frame, draw: impl FnOnce(&mut Self, &Frame)) {
-        fn boxes(doc: &Option<Arc<Document>>) -> Option<SymbolBoxes<'_>> {
-            doc.as_deref().map(|d| d.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush))
+        fn boxes(doc: &Option<Arc<Document>>, darkens_files: bool) -> Option<SymbolBoxes<'_>> {
+            doc.as_deref().map(|d| d.symbol_boxes().quick().with_darkened_files(darkens_files).with_brush_check(vectorcraft_brush::is_brush))
         }
         let mut sources = [f.unseparated, f.bitmap_source, f.mask_source].map(|s| s.and_then(SymbolBoxes::placed_resources));
-        if crate::proof::overprints(f.opts) {
+        let overprints = self.mask_art_depth == 0 && crate::proof::overprints(f.opts);
+        if overprints {
             proof_mounted_resources(&mut doc, f.symbols.document(), f.opts, &mut self.mounted_proof_art, false);
             if let (Some(bitmap), Some(base)) = (&mut sources[1], f.bitmap_source) {
                 proof_mounted_resources(bitmap, base.document(), f.opts, &mut self.mounted_proof_source_art, true);
@@ -1882,10 +1889,10 @@ impl Renderer {
         let symbols = doc
             .symbol_boxes()
             .quick()
-            .with_darkened_files(crate::proof::separates(f.opts))
+            .with_darkened_files(overprints)
             .with_brush_plate(f.brush_plate.is_some_and(|plate| !plate.is_postscript()))
             .with_brush_check(vectorcraft_brush::is_brush);
-        let [unseparated, bitmap_source, mask_source] = sources.each_ref().map(boxes);
+        let [unseparated, bitmap_source, mask_source] = [boxes(&sources[0], false), boxes(&sources[1], true), boxes(&sources[2], false)];
         let frame = Frame {
             doc: &doc,
             symbols: &symbols,
@@ -2004,6 +2011,7 @@ impl Renderer {
         let mut bitmap_source_doc = None;
         let mut child_plates = None;
         let separates = crate::proof::separates(f.opts);
+        let overprints = self.mask_art_depth == 0 && crate::proof::overprints(f.opts);
         if separates {
             let kept = self.placed_proof_art.entry(p.key.clone()).or_default();
             kept.stamp = self.stamp;
@@ -2027,6 +2035,8 @@ impl Renderer {
             }
             child_plates = crate::proof::plate_lut_kept(f.opts, source.as_deref().unwrap_or(&e.doc), kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
+        } else if overprints {
+            proof_doc = self.composite_placed_proof(&e, f.opts);
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
@@ -2034,12 +2044,14 @@ impl Renderer {
         let symbols = doc
             .symbol_boxes()
             .quick()
-            .with_darkened_files(separates)
+            .with_darkened_files(overprints)
             .with_brush_plate(f.brush_plate.is_some_and(|plate| !plate.is_postscript()))
             .with_brush_check(vectorcraft_brush::is_brush);
         let visible = m.inverse().transform_rect_bbox(f.visible);
         let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
-        let bitmap_source = bitmap_source_doc.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
+        let bitmap_source = bitmap_source_doc
+            .as_deref()
+            .map(|doc| doc.symbol_boxes().quick().with_darkened_files(true).with_brush_check(vectorcraft_brush::is_brush));
         let inner = Frame {
             exact_pans: true,
             doc,
@@ -2065,6 +2077,57 @@ impl Renderer {
         let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
         self.draw_art_inside(ctx, f, &inner, n, (&p.key, art));
         self.clear_placed_input_addresses(input_keys);
+        if !separates && proof_doc.is_some() {
+            // The cache can evict this document, or its size may have kept it out of the cache.
+            self.brushes.forget_document();
+        }
+    }
+
+    /// Prepare composite overprints with the file's own swatches, reusing unchanged node identities.
+    fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, opts: &RenderOptions) -> Option<Arc<Document>> {
+        let key = Arc::as_ptr(read) as usize;
+        let weak = Arc::downgrade(read);
+        if let Some(kept) = self.frame_placed_composite_proof.as_ref().filter(|kept| Weak::ptr_eq(&kept.read, &weak)) {
+            return kept.doc.clone();
+        }
+        if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, |kept| Weak::ptr_eq(&kept.read, &weak)) {
+            return kept.doc.clone();
+        }
+
+        let mut file = (*read.doc).clone();
+        file.drop_editable_read();
+        file.layers = vec![read.art.clone()];
+        let doc = match crate::proof::prepare(&file, opts, &mut None) {
+            std::borrow::Cow::Owned(prepared) => Some(Arc::new(prepared)),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        // A weak reference keeps the read's allocation, even after its contents have been dropped.
+        let overhead = size_of::<ReadDocument>() + size_of::<CompositeProof>() + size_of::<usize>();
+        let bytes = doc.as_ref().map_or(Some(overhead), |doc| {
+            // The estimate cannot follow every document kept by the proof.
+            if doc.retains_unmeasured_proof_art() {
+                return None;
+            }
+            let mut empty = Document::new(1.0, 1.0);
+            empty.layers.clear();
+            // retained_bytes counts the image records. Count each shared pixel or source buffer once.
+            let mut seen = HashSet::new();
+            let buffers = doc.images.values().flat_map(|blob| blob.proxy.iter().chain([&blob.bytes]));
+            Some(
+                buffers
+                    .filter(|buffer| seen.insert(Arc::as_ptr(buffer)))
+                    .map(|buffer| buffer.capacity())
+                    .fold(overhead.saturating_add(doc.retained_bytes(&empty)), usize::saturating_add),
+            )
+        });
+        if let Some(bytes) = bytes.filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET)
+            && self.placed_composite_proof.insert(key, CompositeProof { read: weak.clone(), doc: doc.clone() }, bytes, self.stamp)
+        {
+            return doc;
+        }
+        // Keep at most one proof outside the byte budget, even when this frame fills the cache.
+        self.frame_placed_composite_proof = Some(CompositeProof { read: weak, doc: doc.clone() });
+        doc
     }
 
     /// Draw `art`, that of the placed document `n` of file `key` in frame `f`, in frame `inner`. The

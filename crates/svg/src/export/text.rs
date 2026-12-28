@@ -6,6 +6,8 @@ use super::{
     css, css_string, fmt_num,
 };
 
+use std::borrow::Cow;
+
 use crate::import::FACE;
 use vectorcraft_text::DecorationMetrics;
 
@@ -371,17 +373,18 @@ impl Writer<'_> {
     /// can't find by its name. `None` when no glyph comes from such a font, or when the file embeds
     /// it with every one of those glyphs: the font's license allows embedding it as a subset (such a
     /// font is one: [`FontFace::embedding`]), no glyph has color art, and none stands for several
-    /// characters (subsets hold no ligatures or other layout features).
-    fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<&'static str> {
+    /// characters (subsets hold no ligatures or other layout features). A warning about the license
+    /// names the font.
+    fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<Cow<'static, str>> {
         use vectorcraft_text::embed::Embedding;
         t.file_fonts.as_ref()?;
         let mut glyphs = lay.glyphs.iter().filter(|g| db.is_file_font(g.font_id)).peekable();
         glyphs.peek()?;
         if !self.opts.embed_fonts {
-            return Some("type in a font only the document carries is exported as outlines, which can't be edited as text");
+            return Some("type in a font only the document carries is exported as outlines, which can't be edited as text".into());
         }
         if self.tiny() {
-            return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts");
+            return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts".into());
         }
         let plain = t.plain_text();
         // The license of each font once: neighboring glyphs mostly share one.
@@ -393,14 +396,17 @@ impl Writer<'_> {
             };
             license = Some((g.font_id, embedding));
             if embedding == Embedding::Forbidden {
-                return Some("type in a font only the document carries is exported as outlines: the font's license doesn't allow embedding");
+                let font = db.face_by_id(g.font_id).map_or_else(|| "a font".to_string(), |f| format!("the font {} {} that", f.family, f.style));
+                return Some(
+                    format!("type in {font} only the document carries is exported as outlines: the font's license doesn't allow embedding").into(),
+                );
             }
             if g.image.is_some() || g.colour.is_some() {
-                return Some("type in a font only the document carries is exported as outlines: color glyphs are not embedded");
+                return Some("type in a font only the document carries is exported as outlines: color glyphs are not embedded".into());
             }
             if plain.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()) {
                 return Some(
-                    "type in a font only the document carries is exported as outlines: its ligatures and combined characters are not embedded",
+                    "type in a font only the document carries is exported as outlines: its ligatures and combined characters are not embedded".into(),
                 );
             }
         }
@@ -545,7 +551,7 @@ impl Writer<'_> {
                 return self.text_outlines(n, t, lay);
             };
             if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
-                self.warn(why);
+                self.warn(&why);
                 return self.text_outlines(n, t, lay);
             }
             if let Some(why) = embedded.then(|| self.left_out_font(FontDb::global(), lay)).flatten() {
@@ -671,7 +677,7 @@ impl Writer<'_> {
         };
         // Last, so type outlined for a reason above names that reason alone.
         if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
-            self.warn(why);
+            self.warn(&why);
             return self.text_outlines(n, t, lay);
         }
         if let Some((path, start)) = on_path {

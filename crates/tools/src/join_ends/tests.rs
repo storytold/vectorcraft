@@ -477,6 +477,123 @@ fn locked_and_hidden_paths_and_guides_are_left_alone() {
     }
 }
 
+/// A path in a blend key that is drawn turned is not continued, joined or redrawn, also where the turn
+/// leaves its end in place and while it is selected: what the tool adds would be drawn turned too.
+#[test]
+fn a_path_in_a_turned_key_is_left_alone() {
+    let mut d = Document::new(500.0, 500.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(60.0, 60.0, 140.0, 140.0));
+    let square = Node::path(d.alloc_id(), square, Appearance::default_art());
+    let line = d.alloc_id();
+    let art = Node::path(line, craft_geom::shapes::line((100.0, 100.0).into(), (130.0, 100.0).into()), Appearance::default_art());
+    let key = Node::group(d.alloc_id(), vec![square.into(), art.into()]);
+    crate::testutil::add_turned_blend_key(&mut d, key);
+    let p = paint();
+    let mut picked = Selection::default();
+    picked.set([line]);
+    for s in [Selection::default(), picked.clone()] {
+        let cx = plain(&d, &s, &p);
+        for id in TOOLS {
+            for path in [[(100.0, 100.0), (240.0, 150.0), (240.0, 220.0)], [(240.0, 220.0), (240.0, 150.0), (100.0, 100.0)]] {
+                let (v, _) = drag(tool(id, true).as_mut(), &cx, &path, Mods::default());
+                assert_eq!((v.get("join"), v.get("extend"), v.get("connect")), (None, None, None), "{id}: {v}");
+            }
+        }
+    }
+    let cx = plain(&d, &picked, &p);
+    for id in ["pencil", "paintbrush"] {
+        let mut t = tool(id, false);
+        t.set_option("editWithin", &json!(6));
+        let (v, _) = drag(t.as_mut(), &cx, &[(100.0, 100.0), (240.0, 150.0), (240.0, 220.0)], Mods::default());
+        assert_eq!(v.get("extend"), None, "{id}: {v}");
+        let (v, _) = drag(t.as_mut(), &cx, &[(115.0, 100.0), (120.0, 108.0), (126.0, 101.0)], Mods::default());
+        assert_eq!(v.get("redraw"), None, "{id}: {v}");
+    }
+    // A plain selected path is redrawn from there.
+    let (d, [a, _]) = two_paths();
+    picked.set([a]);
+    let mut t = tool("pencil", false);
+    t.set_option("editWithin", &json!(6));
+    let (v, _) = drag(t.as_mut(), &plain(&d, &picked, &p), &[(130.0, 100.0), (140.0, 108.0), (160.0, 101.0)], Mods::default());
+    assert_eq!(v["redraw"]["id"], json!(a.0), "{v}");
+}
+
+/// The end of a path in a turned key does not hide the end of another path at the same place, below it.
+#[test]
+fn an_end_below_one_in_a_turned_key_is_taken() {
+    let (mut d, [a, _]) = two_paths();
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(60.0, 60.0, 140.0, 140.0));
+    let square = Node::path(d.alloc_id(), square, Appearance::default());
+    let line = d.alloc_id();
+    let art = Node::path(line, craft_geom::shapes::line((100.0, 100.0).into(), (130.0, 100.0).into()), Appearance::default_art());
+    let key = Node::group(d.alloc_id(), vec![square.into(), art.into()]);
+    crate::testutil::add_turned_blend_key(&mut d, key);
+    let p = paint();
+    let mut picked = Selection::default();
+    picked.set([line]);
+    let end = json!({"id": a.0, "end": "start"});
+    for s in [Selection::default(), picked] {
+        let cx = plain(&d, &s, &p);
+        let (v, _) = drag(tool("lineSegment", true).as_mut(), &cx, &[(100.0, 100.0), (60.0, 300.0), (50.0, 400.0)], Mods::default());
+        assert_eq!(v["joinStart"], end, "{v}");
+        let (v, _) = drag(tool("pencil", true).as_mut(), &cx, &[(100.0, 100.0), (60.0, 300.0), (50.0, 400.0)], Mods::default());
+        assert_eq!(v["extend"], end, "{v}");
+        // From the other path's lower end.
+        let (v, _) = drag(tool("lineSegment", true).as_mut(), &cx, &[(300.0, 200.0), (200.0, 180.0), (100.0, 100.0)], Mods::default());
+        assert_eq!(v["joinEnd"], end, "{v}");
+    }
+}
+
+/// `join` turned off while a stroke is drawn leaves the stroke on the subpath it continues.
+#[test]
+fn turning_the_option_off_during_a_stroke_keeps_its_subpath() {
+    let (mut d, [a, b]) = two_paths();
+    let second = d.node(b).unwrap().path_data().unwrap().subpaths[0].clone();
+    d.remove(b).unwrap();
+    d.node_mut(a).unwrap().path_data_mut().unwrap().subpaths.push(second);
+    let (s, p) = (Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    for id in ["pencil", "paintbrush"] {
+        let mut t = tool(id, true);
+        send(t.as_mut(), &cx, PointerKind::Down, (200.0, 100.0), Mods::default());
+        send(t.as_mut(), &cx, PointerKind::Drag, (240.0, 250.0), Mods::default());
+        t.set_option(super::OPTION, &json!(false));
+        let mut acts = send(t.as_mut(), &cx, PointerKind::Drag, (200.0, 300.0), Mods::default());
+        acts.extend(send(t.as_mut(), &cx, PointerKind::Up, (200.0, 300.0), Mods::default()));
+        let (_, v) = drawn(&acts).expect("a stroke");
+        assert_eq!(v["extend"], json!({"id": a.0, "end": "end", "subpath": 0}), "{id}: {v}");
+    }
+}
+
+/// An end at the pointer that the tool cannot take, here one off the line's direction and one of the path
+/// already drawn on, does not hide the end at the place the grid gives.
+#[test]
+fn an_end_at_the_snapped_place_is_taken_when_the_one_at_the_pointer_is_not() {
+    let p = paint();
+    let set_ends = |d: &mut Document, id: NodeId, ends: [(f64, f64); 2]| {
+        let line = craft_geom::shapes::line(ends[0].into(), ends[1].into());
+        *d.node_mut(id).unwrap().path_data_mut().unwrap() = line;
+    };
+    let (mut d, [a, b]) = two_paths();
+    (d.grid.spacing, d.grid.subdivisions) = (100.0, 1);
+    set_ends(&mut d, a, [(100.0, 0.0), (40.0, 50.0)]);
+    set_ends(&mut d, b, [(100.0, 4.0), (100.0, 200.0)]);
+    let s = Selection::default();
+    let cx = ToolContext { snap_to_grid: true, force_snap_to_grid: true, ..plain(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Mods::default() };
+    let (v, _) = drag(tool("lineSegment", true).as_mut(), &cx, &[(400.0, 0.0), (200.0, 2.0), (100.0, 4.0)], shift);
+    assert_eq!((ends(&v), v["joinEnd"].clone()), ([400.0, 0.0, 100.0, 0.0], json!({"id": a.0, "end": "start"})), "{v}");
+
+    let (mut d, [a, b]) = two_paths();
+    (d.grid.spacing, d.grid.subdivisions) = (50.0, 1);
+    let other = craft_geom::shapes::line((300.0, 108.0).into(), (420.0, 230.0).into()).subpaths[0].clone();
+    d.node_mut(a).unwrap().path_data_mut().unwrap().subpaths.push(other);
+    let cx = ToolContext { snap_to_grid: true, force_snap_to_grid: true, ..plain(&d, &s, &p) };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let (v, _) = drag(tool("pencil", true).as_mut(), &cx, &[(200.0, 108.0), (300.0, 108.0)], alt);
+    assert_eq!((v["extend"]["id"].clone(), v["connect"]["id"].clone()), (json!(a.0), json!(b.0)), "{v}");
+}
+
 /// An end of a subpath that is not the path's last open one is named with its index.
 #[test]
 fn an_end_of_an_earlier_subpath_is_named_with_its_index() {

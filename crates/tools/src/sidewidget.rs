@@ -140,6 +140,8 @@ pub struct SideDrag {
     /// The count last sent (the polygon's until the drag changes it).
     sides: u32,
     at: Point,
+    /// The document's revision that `widget` and `bx` were read from.
+    revision: (u64, u64),
 }
 
 impl SideDrag {
@@ -151,7 +153,19 @@ impl SideDrag {
     /// Start a drag when the press `ev` is on the side widget of the selection.
     pub fn hit(cx: &ToolContext, ev: &PointerEvent) -> Option<Self> {
         let (widget, bx) = SideWidget::at(cx, ev.pos)?;
-        Some(Self { widget, bx, start: ev.pos, moved: false, began: false, sides: widget.sides, at: ev.pos })
+        Some(Self { widget, bx, start: ev.pos, moved: false, began: false, sides: widget.sides, at: ev.pos, revision: cx.revision })
+    }
+
+    /// Before the count first changes, reads the shape again when the document changed since the press
+    /// (an edit the press entered, [`crate::Tool::press_shown`], or a command), so the drag counts from
+    /// the sides it has now. False when it shows no widget anymore.
+    fn settle(&mut self, cx: &ToolContext) -> bool {
+        if self.began || self.revision == cx.revision {
+            return true;
+        }
+        let Some((widget, bx)) = SideWidget::for_tool(cx).filter(|(w, _)| w.id == self.widget.id) else { return false };
+        (self.widget, self.bx, self.sides, self.revision) = (widget, bx, widget.sides, cx.revision);
+        true
     }
 
     /// A pointer position that is not finite leaves the count and the readout as they are. A drag
@@ -161,12 +175,10 @@ impl SideDrag {
             return vec![];
         }
         self.at = p;
-        if !self.moved {
-            if p.distance(self.start) < cx.tol(3.0) {
-                return vec![];
-            }
-            self.moved = true;
+        if !self.moved && p.distance(self.start) < cx.tol(3.0) || !self.settle(cx) {
+            return vec![];
         }
+        self.moved = true;
         let down = (self.bx.to_local(p).y - self.bx.to_local(self.start).y) * cx.zoom;
         let steps = (down / STEP_PX).trunc();
         if steps.is_nan() {
@@ -562,6 +574,38 @@ mod tests {
             t.pointer(&c, &ev(PointerKind::Up, at(24.0))),
             vec![Action::Preview("object.setLiveShape".into(), json!({ "id": id.0, "sides": 7 })), Action::Commit]
         );
+    }
+
+    /// An edit that the press enters, or a command before the drag, changes the count: the drag goes on
+    /// from the new one, and sends nothing once the polygon is no longer selected.
+    #[test]
+    fn a_drag_counts_from_the_sides_a_change_after_the_press_left() {
+        let place = Affine::translate((300.0, 300.0));
+        let ((d, id, s), (edited, same, _)) = (polygon_doc(5, place), polygon_doc(8, place));
+        assert_eq!(id, same);
+        let p = paint();
+        let shown = cx(&d, &s, &p);
+        let now = ToolContext { revision: (0, 1), ..cx(&edited, &s, &p) };
+        let none = Selection::default();
+        let deselected = ToolContext { revision: (0, 1), ..cx(&edited, &none, &p) };
+        let (w, _) = SideWidget::for_tool(&shown).unwrap();
+        let (press, to) = (ev(PointerKind::Down, w.at), w.at + craft_geom::Vec2::new(0.0, 13.0));
+        let tools: [Box<dyn Tool>; 2] = [Box::new(SelectionTool::default()), Box::new(crate::shape::ShapeTool::new("polygon"))];
+        for mut t in tools {
+            assert_eq!(t.pointer(&shown, &press), vec![]);
+            assert_eq!(sides_of(&t.pointer(&now, &ev(PointerKind::Drag, to))), [9], "{}", t.id());
+            // Back at the start, the polygon has the count that the change gave it.
+            assert_eq!(sides_of(&t.pointer(&now, &ev(PointerKind::Drag, w.at))), [8], "{}", t.id());
+            assert_eq!(t.pointer(&now, &ev(PointerKind::Up, w.at)), vec![Action::Cancel], "{}", t.id());
+
+            assert_eq!(t.pointer(&shown, &press), vec![]);
+            assert_eq!(t.pointer(&deselected, &ev(PointerKind::Drag, to)), vec![], "{}", t.id());
+            assert_eq!(t.pointer(&deselected, &ev(PointerKind::Up, to)), vec![], "{}", t.id());
+        }
+        let mut t = SelectionTool::default();
+        assert_eq!(t.press_shown(&shown, &now, &press), vec![]);
+        assert_eq!(sides_of(&t.pointer(&now, &ev(PointerKind::Drag, to))), [9]);
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, to)), vec![Action::Commit]);
     }
 
     /// A double-click on the widget with the Selection tool does nothing to the artwork under it.
