@@ -1921,7 +1921,8 @@ fn length_fields_show_the_document_units_decimals() {
 }
 
 /// With Smaller Steps for X, Y, W and H in Large Units on, the Up arrow moves the fields by 0.1 cm and by 1 mm in the
-/// panel, the Control bar and the Artboard tool's fields. With it off, the default, both units step by 1.
+/// panel, the Control bar and the Artboard tool's fields. With it off, the default, both units step by 1. The rulers are
+/// the document's: on its own ruler an artboard keeps its X wherever it moves.
 #[test]
 fn the_length_fields_step_by_their_units_own_step_with_the_preference_on() {
     use craft::ui::contract::Role;
@@ -1940,6 +1941,7 @@ fn the_length_fields_step_by_their_units_own_step_with_the_preference_on() {
         for (on, units, step) in [(false, "Centimeters", 1.0), (true, "Centimeters", 0.1), (true, "Millimeters", 1.0)] {
             let mut app = new_app();
             app.run("document.setUnits", json!({"units": units})).unwrap();
+            app.run("view.globalRulers", json!({"global": true})).unwrap();
             app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
             app.run("tool.select", json!({"tool": tool})).unwrap();
             set_pref(&mut app, "transformUnitSteps", on);

@@ -62,7 +62,8 @@ fn closed_by_a_person(s: &mut Session) -> u64 {
     uid
 }
 
-/// Document `uid` reopened, which no longer saves to its item: Save changes no library.
+/// Document `uid` reopened, which no longer saves to its item: Save changes no library and gives the
+/// bytes of a new file.
 fn reopened_without_its_item(s: &mut Session, uid: u64) {
     assert!(s.closed_item_lost(uid));
     s.reopen_closed(uid).unwrap();
@@ -71,7 +72,8 @@ fn reopened_without_its_item(s: &mut Session, uid: u64) {
     assert!(s.libraries.edited_in(st).is_none(), "it saves to no item");
     assert!(st.is_dirty(), "it counts as not saved");
     let (items, saves) = (kept(s), s.libraries.saves());
-    refused(s);
+    let saved = run(s, "document.save", json!({}));
+    assert!(saved.get("item").is_none() && saved["dataBase64"].is_string(), "the drawing for a new file");
     assert_eq!((kept(s), s.libraries.saves()), (items, saves));
 }
 
