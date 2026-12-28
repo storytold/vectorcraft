@@ -888,6 +888,16 @@ pub(super) fn in_range(path: &PathData) -> bool {
     path.control_bounds().is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
 }
 
+/// Whether every one of `objects`, the curves and groups of curves a `.cmx` file holds, is [`in_range`]
+/// where `to_doc` maps it, as [`Builder::objects`] needs it to keep them.
+pub(super) fn all_in_range(objects: &[cd::Object], to_doc: Affine) -> bool {
+    objects.iter().all(|o| match o {
+        cd::Object::Shape(s) => outline_of(&s.geometry, to_doc * affine(&s.matrix)).is_none_or(|(path, _)| in_range(&path)),
+        cd::Object::Group { objects, .. } | cd::Object::Clip { objects, .. } => all_in_range(objects, to_doc),
+        cd::Object::Image(_) | cd::Object::Text(_) => true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

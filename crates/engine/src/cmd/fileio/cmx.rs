@@ -39,8 +39,7 @@ const LEFT_OUT: &str = "art the file can't hold was left out";
 const DASH_OFFSETS: &str = "dash offsets are left out: dashes start at the start of each path";
 const ALIGNED_DASHES: &str = "dashes aligned to corners and path ends are written as plain dashes";
 const MITER_LIMITS: &str = "miter limits are left out: mitered corners open again with a miter limit of 10";
-const OPENS_IN_PART: &str =
-    "the file has more pages, layers, objects or points than VectorCraft can open here, so parts of it are left out when it is opened again";
+const OPENS_IN_PART: &str = "the file has more pages, layers, objects or points than VectorCraft can open here, or art too far from its first page, so parts of it are left out when it is opened again";
 
 /// Encode `doc` as CMX: one file with a page for the chosen artboard (default the first), or with
 /// `use_artboards` a page for each chosen artboard (default all), in the order they are chosen.
@@ -356,6 +355,27 @@ mod tests {
             let [(_, bytes)] = enc.files.as_slice() else { panic!("{} files", enc.files.len()) };
             assert_eq!(craft_cdr::read_cmx(bytes, Limits::default()).unwrap().pages.len(), pages);
             assert_eq!(cdr::import_cmx(bytes).unwrap().0.artboards.len() < pages, named, "{pages} pages");
+        }
+    }
+
+    /// The export of pages that all fit, with art that crosses the right edge of each, has the warning when
+    /// the art of the last page reaches past the document's range, and the import leaves only that out.
+    #[test]
+    fn art_past_the_range_of_the_document_is_named() {
+        for (x, named) in [(100, false), (159_960, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 100, "height": 30})).unwrap();
+            let mut doc = Document::clone(&s.doc().unwrap().doc);
+            let mut board = doc.artboards[0].clone();
+            board.rect.x1 = board.rect.x0 + 159_965.0;
+            doc.artboards = vec![board; 25];
+            let enc = encode(&doc, format("cmx").unwrap(), &json!({}), Some(true)).unwrap();
+            assert_eq!(enc.warnings.iter().any(|w| w == OPENS_IN_PART), named, "at {x}: {:?}", enc.warnings);
+            let [(_, bytes)] = enc.files.as_slice() else { panic!("{} files", enc.files.len()) };
+            let opened = cdr::import_cmx(bytes).unwrap().0;
+            let rectangles = if named { 24 } else { 25 };
+            assert_eq!((opened.artboards.len(), opened.native_read_size().1), (25, 4 * rectangles), "at {x}");
         }
     }
 }

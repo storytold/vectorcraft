@@ -336,8 +336,15 @@ pub(crate) fn import_cmx_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result
 }
 
 /// Whether the import of the `.cmx` file that `craft_cdr::write_cmx` makes of `d` keeps every page and
-/// layer. `d` holds only what the file will hold: no hidden layers. This frees its art.
+/// layer, and has all the art in the document's range. `d` holds only what the file will hold: no hidden
+/// layers, and only curves and groups of curves. This frees its art.
 pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
+    // The import of the pages without their art finds a page that has no place here.
+    let placed = place_pages(&d).placed;
+    let mut art = d.pages.iter().zip(&placed).flat_map(|(page, p)| page.layers.iter().map(move |l| (&l.objects, p.to_doc)));
+    if !art.all(|(objects, to_doc)| shapes::all_in_range(objects, to_doc)) {
+        return false;
+    }
     for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {
         l.objects = Vec::new();
     }
