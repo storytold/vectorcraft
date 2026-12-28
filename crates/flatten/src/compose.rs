@@ -220,11 +220,7 @@ impl RegionSpots {
     /// The spot inks in the region of `elems` that `sources` cover; `None` without any.
     pub(super) fn of(elems: &[Elem], sources: &[usize]) -> Option<Self> {
         fn visit(elems: &[Elem], sources: &[usize], inks: &mut BTreeSet<usize>, by_plate: &mut bool) {
-            for e in elems.iter().filter(|e| e.opacity > 0.0) {
-                let next = sources.partition_point(|s| *s < e.shapes.start);
-                if sources.get(next).is_none_or(|s| *s >= e.shapes.end) {
-                    continue;
-                }
+            for e in in_region(elems, sources).filter(|e| e.opacity > 0.0) {
                 let inside = |shape: &usize| sources.binary_search(shape).is_ok();
                 match &e.body {
                     Body::Fills { shape, fills } if inside(shape) => {
@@ -779,7 +775,7 @@ impl Builder<'_> {
 
     /// [`Self::erasing`] for the members of a group, a knockout group or not.
     fn mark_erasing(&self, elems: &[Elem], knockout: bool, erasing: &mut [bool]) {
-        let elems = if knockout { knockout_elements(elems) } else { elems.iter().collect() };
+        let elems = if knockout { knockout_elements(elems, None) } else { elems.iter().collect() };
         let mut below = PieceBackdrop::default();
         for e in elems {
             let piece_erases = below.erased_by(e.warp_piece.as_deref());
@@ -1538,12 +1534,46 @@ pub(super) const CLEAR: Px = [0.0; 4];
 
 pub const WHITE: Px = [1.0; 4];
 
+/// `list` without those that `left_out` holds for, which are the first ones. It looks at few when they
+/// are few, however long the list is.
+fn without_first<T>(list: &[T], left_out: impl Fn(&T) -> bool) -> &[T] {
+    let mut end = 1;
+    while list.get(end - 1).is_some_and(&left_out) {
+        end *= 2;
+    }
+    // The one before `end / 2` is left out, and the one before `end` isn't, if there is one.
+    let from = end / 2;
+    let within = list.get(from..end.min(list.len())).unwrap_or_default();
+    list.get(from + within.partition_point(left_out)..).unwrap_or_default()
+}
+
+/// Those of `elems`, the members of one group, that have one of the shapes `sources` (ascending), in
+/// paint order. The others draw nothing in the region that these cover. Long runs of the others are
+/// skipped without looking at each one. This needs the members in the order one [`Builder`] made them:
+/// their ranges of shapes then ascend and do not overlap.
+fn in_region<'a>(elems: &'a [Elem], sources: &[usize]) -> impl Iterator<Item = &'a Elem> {
+    let (mut rest, mut sources) = (elems, sources);
+    std::iter::from_fn(move || {
+        loop {
+            let start = rest.first()?.shapes.start;
+            sources = without_first(sources, |s| *s < start);
+            let source = *sources.first()?;
+            rest = without_first(rest, |e| e.shapes.end <= source);
+            let (e, later) = rest.split_first()?;
+            if e.shapes.contains(&source) {
+                rest = later;
+                return Some(e);
+            }
+        }
+    })
+}
+
 /// Whether the visible paints in a region composite smoothly along a gradient.
 pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
     fn stack(elems: &[Elem], sources: &[usize]) -> Option<(bool, bool)> {
         let inside = |shape| sources.binary_search(&shape).is_ok();
         let mut result: Option<(bool, bool)> = None;
-        for e in elems.iter().filter(|e| e.opacity > 0.0) {
+        for e in in_region(elems, sources).filter(|e| e.opacity > 0.0) {
             let (safe, opaque) = match &e.body {
                 Body::Fills { shape, fills } if inside(*shape) => {
                     fills.iter().filter(|f| f.opacity > 0.0).fold((true, false), |(safe, opaque), f| {
@@ -1592,18 +1622,21 @@ impl ShownFills {
     }
 }
 
-/// The elements of a knockout group in paint order, through neutral groups.
-fn knockout_elements(children: &[Elem]) -> Vec<&Elem> {
-    fn push<'a>(children: &'a [Elem], out: &mut Vec<&'a Elem>) {
-        for c in children {
-            match &c.body {
-                Body::Group { children, .. } if c.pass_through => push(children, out),
-                _ => out.push(c),
-            }
+/// The elements of a knockout group in paint order, through neutral groups: with `sources`, those in the
+/// region that these shapes cover ([`in_region`]).
+fn knockout_elements<'a>(children: &'a [Elem], sources: Option<&[usize]>) -> Vec<&'a Elem> {
+    fn push<'a>(children: &'a [Elem], sources: Option<&[usize]>, out: &mut Vec<&'a Elem>) {
+        let add = |c: &'a Elem| match &c.body {
+            Body::Group { children, .. } if c.pass_through => push(children, sources, out),
+            _ => out.push(c),
+        };
+        match sources {
+            Some(sources) => in_region(children, sources).for_each(add),
+            None => children.iter().for_each(add),
         }
     }
     let mut elements = vec![];
-    push(children, &mut elements);
+    push(children, sources, &mut elements);
     elements
 }
 
@@ -1616,7 +1649,11 @@ impl Builder<'_> {
 
     /// [`Self::shown_fills`] of the members of a group, a knockout group or not.
     fn fills_shown(&self, elems: &[Elem], sources: &[usize], knockout: bool) -> Option<ShownFills> {
-        if knockout { self.stack_fills(knockout_elements(elems), sources, true) } else { self.stack_fills(elems, sources, false) }
+        if knockout {
+            self.stack_fills(knockout_elements(elems, Some(sources)), sources, true)
+        } else {
+            self.stack_fills(in_region(elems, sources), sources, false)
+        }
     }
 
     /// What shows as each element in paint order draws or erases fills.
@@ -1692,6 +1729,9 @@ pub(super) struct Composer<'a> {
     /// How many times the contents of a group were composited.
     #[cfg(test)]
     groups_drawn: usize,
+    /// How many times an object was drawn.
+    #[cfg(test)]
+    elems_drawn: usize,
 }
 
 /// A group drawn over nothing: the group, whether its children knock each other out, and whether
@@ -1711,6 +1751,8 @@ impl<'a> Composer<'a> {
             alone: HashMap::new(),
             #[cfg(test)]
             groups_drawn: 0,
+            #[cfg(test)]
+            elems_drawn: 0,
         }
     }
 
@@ -1740,16 +1782,21 @@ impl<'a> Composer<'a> {
         self.sources.binary_search(&shape).is_ok()
     }
 
-    /// `elems` (paint order) composited over `start`.
+    /// `elems` composited over `start`. They are in paint order and made by one [`Builder`] in that order,
+    /// so that their shapes ascend: [`in_region`] finds those that [`Self::sources`] cover by them.
     pub(super) fn eval(&mut self, elems: &'a [Elem], start: Px) -> Px {
         self.alone.clear();
-        elems.iter().fold(start, |acc, e| self.draw(e, acc, false, false, false))
+        in_region(elems, self.sources).fold(start, |acc, e| self.draw(e, acc, false, false, false))
     }
 
     /// `e` drawn over backdrop `b` inside a group that knocks out when `enclosing`. `as_shape`
     /// draws it as its knockout shape (full object opacity); `nested` is drawing inside a layer,
     /// where a non-isolated group can't copy its backdrop and is drawn isolated.
     fn draw(&mut self, e: &'a Elem, b: Px, enclosing: bool, as_shape: bool, nested: bool) -> Px {
+        #[cfg(test)]
+        {
+            self.elems_drawn += 1;
+        }
         let opacity = if as_shape { 1.0 } else { e.opacity };
         let ko = matches!(e.body, Body::Group { .. }) && e.knockout.resolve(enclosing);
         if opacity >= 1.0 && e.blend == BlendMode::Normal && !e.isolate && !ko {
@@ -1812,7 +1859,7 @@ impl<'a> Composer<'a> {
                 if ko {
                     self.knockout(children, b, backdrop)
                 } else {
-                    children.iter().fold(b, |acc, c| self.draw(c, acc, false, false, nested))
+                    in_region(children, self.sources).fold(b, |acc, c| self.draw(c, acc, false, false, nested))
                 }
             }
             _ => b,
@@ -1829,7 +1876,7 @@ impl<'a> Composer<'a> {
     fn knockout(&mut self, children: &'a [Elem], b: Px, backdrop: Option<Px>) -> Px {
         let mut acc = premul(b);
         self.repeats += 1;
-        for c in knockout_elements(children) {
+        for c in knockout_elements(children, Some(self.sources)) {
             let s = self.knockout_coverage(c);
             let own = match backdrop {
                 Some(b0) => {
@@ -1966,6 +2013,122 @@ mod tests {
         // around it, and once over nothing.
         let drawn = nested(12, multiply).1;
         assert!(drawn <= 12 * 12, "{drawn} groups composited");
+    }
+
+    /// The first ones of a list are left out in few looks: three when it is one, as in a stack of objects
+    /// that all cover a region, and far fewer than the list holds when it is many.
+    #[test]
+    fn the_first_ones_are_left_out_in_few_looks() {
+        for len in [0, 1, 2, 3, 7, 1000] {
+            let list: Vec<usize> = (0..len).collect();
+            for out in [0, 1, 2, 3, 5, 700, 999, 1000] {
+                let looks = std::cell::Cell::new(0);
+                let rest = without_first(&list, |v| {
+                    looks.set(looks.get() + 1);
+                    *v < out
+                });
+                assert_eq!(rest, list.get(out..).unwrap_or_default(), "{out} of {len}");
+                let most = if out <= 1 { 3 } else { 24 };
+                assert!(looks.get() <= most, "{out} of {len}: {} looks", looks.get());
+            }
+        }
+    }
+
+    /// The members with a shape in a region are found in paint order, also past shapes that belong to none
+    /// of them: before the first one, between two and after the last one.
+    #[test]
+    fn members_in_a_region_are_found_past_shapes_of_none() {
+        let mut builder = Builder::default();
+        let square = |id: u64| {
+            let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), paint))
+        };
+        let group = Arc::new(Node::group(NodeId(9), (6..9).map(square).collect()));
+        let made: Vec<Elem> = (0..6).map(square).chain([group]).filter_map(|n| builder.elem(&n)).collect();
+        // The squares 1, 2 and 4, and the group, whose shapes are 6 to 8.
+        let elems: Vec<Elem> = made.into_iter().enumerate().filter(|(i, _)| [1, 2, 4, 6].contains(i)).map(|(_, e)| e).collect();
+        let cases: [(&[usize], &[usize]); _] =
+            [(&[0, 3, 4], &[4]), (&[0, 1, 3, 5, 7, 8], &[1, 6]), (&[1, 2, 4, 6], &[1, 2, 4, 6]), (&[0, 3, 5, 9], &[]), (&[], &[])];
+        for (sources, found) in cases {
+            let starts: Vec<usize> = in_region(&elems, sources).map(|e| e.shapes.start).collect();
+            assert_eq!(starts, found, "{sources:?}");
+        }
+    }
+
+    /// A region composites the objects that cover it, and no other ones: in a row of see-through squares,
+    /// in a group of any kind and with a square over all of them.
+    #[test]
+    fn a_region_draws_only_the_objects_that_cover_it() {
+        let square = |id: u64, r: Rect| {
+            let paint = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), shapes::rectangle(r), paint);
+            n.opacity = 0.5;
+            Arc::new(n)
+        };
+        type Tweak = fn(&mut Node);
+        let tweaks: [(&str, Tweak); _] = [
+            ("a plain group", |_| {}),
+            ("a see-through group", |g| g.opacity = 0.5),
+            ("a knockout group", |g| g.knockout = Knockout::On),
+            ("a group that blends", |g| g.blend = BlendMode::Multiply),
+        ];
+        // The red squares take up the shapes 0 to 99, and the one over all of them 100.
+        let row = || (0..100_u32).map(|i| square(u64::from(i) + 1, Rect::new(f64::from(i), 0.0, f64::from(i) + 0.5, 1.0)));
+        for (what, tweak) in tweaks {
+            let composited = |children: Vec<Arc<Node>>, sources: &[usize]| {
+                let mut group = Node::group(NodeId(200), children);
+                tweak(&mut group);
+                let mut builder = Builder::default();
+                let elems = [builder.elem(&group).unwrap()];
+                let mut c = Composer::new(sources);
+                let px = c.eval(&elems, CLEAR);
+                let shown = builder.shown_fills(&elems, sources).is_some();
+                (px, shown, c.elems_drawn)
+            };
+            let over = || square(101, Rect::new(0.0, 0.0, 100.0, 1.0));
+            let alone = composited(vec![square(1, Rect::new(0.0, 0.0, 0.5, 1.0)), over()], &[0, 1]);
+            assert!(alone.0[3] > 0.0 && alone.1, "{what}: {alone:?}");
+            for at in [0, 57, 99] {
+                assert_eq!(composited(row().chain([over()]).collect(), &[at, 100]), alone, "{what}, square {at}");
+            }
+            let (px, shown, drawn) = composited(row().collect(), &[]);
+            assert_eq!((px, shown, drawn), (CLEAR, false, 0), "{what}, beside the squares");
+        }
+    }
+
+    /// In each region of a knockout group, the top one of the elements that cover it shows, also from a
+    /// neutral group in it, and art at 0% opacity erases only where it lies.
+    #[test]
+    fn a_knockout_group_composites_the_elements_of_its_neutral_groups_in_each_region() {
+        let square = |id: u64, color: Color| {
+            let paint = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), paint)
+        };
+        let (blue, red, green) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+        let mut clear = square(4, red);
+        clear.opacity = 0.0;
+        let neutral = Node::group(NodeId(5), vec![Arc::new(square(2, red)), Arc::new(square(3, green))]);
+        let mut group = Node::group(NodeId(6), [square(1, blue), neutral, clear].into_iter().map(Arc::new).collect());
+        group.knockout = Knockout::On;
+        let mut builder = Builder::default();
+        let elems = [builder.elem(&group).unwrap()];
+        // The shapes: blue 0, red 1, green 2 and the clear one 3.
+        let Body::Group { children, .. } = &elems[0].body else { panic!("a group") };
+        let starts = |sources: Option<&[usize]>| knockout_elements(children, sources).iter().map(|e| e.shapes.start).collect::<Vec<_>>();
+        assert_eq!(starts(None), [0, 1, 2, 3]);
+        assert_eq!(starts(Some(&[0, 2])), [0, 2]);
+        let cases: [(&[usize], Px, bool); _] = [
+            (&[0], [0.0, 0.0, 1.0, 1.0], false),
+            (&[0, 1], [1.0, 0.0, 0.0, 1.0], false),
+            (&[0, 2], [0.0, 1.0, 0.0, 1.0], false),
+            (&[0, 1, 2], [0.0, 1.0, 0.0, 1.0], false),
+            (&[0, 2, 3], CLEAR, true),
+            (&[0, 3], CLEAR, true),
+        ];
+        for (sources, px, erased) in cases {
+            assert_eq!(Composer::new(sources).eval(&elems, CLEAR), px, "{sources:?}");
+            assert_eq!(builder.shown_fills(&elems, sources).map(|shown| shown.erased), Some(erased), "{sources:?}");
+        }
     }
 
     fn spot_swatch(name: &str, color: Color) -> vectorcraft_color::Swatch {

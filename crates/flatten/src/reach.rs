@@ -133,6 +133,13 @@ pub(super) fn meet(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// `items`, `most` at most, in a list that is made only once and never moved to a larger one.
+fn with_room<T>(most: usize, items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut list = Vec::with_capacity(most);
+    list.extend(items);
+    list
+}
+
 /// Takes `n` of `work`. When there is less, all of it is used up.
 fn spend(work: &mut usize, n: usize) -> bool {
     let left = work.checked_sub(n);
@@ -1113,7 +1120,10 @@ impl Outline {
             Some(Own { a: l.a, b: l.b, whole: straight || ![before, line, next].contains(&i) })
         };
         match &self.cells {
-            Some(cells) => cells.near(window, work).into_iter().filter_map(own).collect(),
+            Some(cells) => {
+                let near = cells.near(window, work);
+                with_room(near.len(), near.into_iter().filter_map(own))
+            }
             None => {
                 spend(work, self.lines.len());
                 (0..self.lines.len()).filter_map(own).collect()
@@ -1138,6 +1148,12 @@ impl Outline {
         let ((p, p_out), (q, q_out)) = (self.side(curve, from.t), self.side(curve, to.t));
         let base = p.distance(q);
         let length = base.max((p + p_out * from.depth).distance(q + q_out * to.depth));
+        let even = length <= STEP && (from.depth - to.depth).abs() <= STEP / 4.0;
+        // What is in the way is looked at only where the stretch can be divided.
+        if (near.walls.is_empty() && near.own.is_empty()) || base <= FINE || *work == 0 || even {
+            places.push(to);
+            return;
+        }
         let far = REACH + walls.margin + STEP;
         // A line that is further than the reach from the places that far out is nearer to none of
         // what the edge reaches.
@@ -1147,10 +1163,9 @@ impl Outline {
         let nearer = |o: &Own| meet(window, Rect::from_points(o.a, o.b)) && apart((o.a, o.b), out) < FREE;
         let near = Ahead {
             walls: if near.walls.is_empty() { vec![] } else { meeting(&near.walls, Rect::from_points(p, q).inflate(far, far), work) },
-            own: near.own.iter().copied().filter(nearer).collect(),
+            own: with_room(near.own.len(), near.own.iter().copied().filter(nearer)),
         };
-        let even = length <= STEP && (from.depth - to.depth).abs() <= STEP / 4.0;
-        if (near.walls.is_empty() && near.own.is_empty()) || base <= FINE || *work == 0 || even {
+        if (near.walls.is_empty() && near.own.is_empty()) || *work == 0 {
             places.push(to);
             return;
         }
@@ -1392,6 +1407,32 @@ mod tests {
             }
             assert!(near > 0, "{what}: some edges come near others");
             assert!(4 * ahead < 3 * all, "{what}: {ahead} lines of {all}");
+        }
+    }
+
+    /// A stretch short enough to stay whole is kept without a look at what is ahead of it, and a longer
+    /// one is divided until its parts are that short, or until the work runs out.
+    #[test]
+    fn a_short_stretch_is_not_compared_with_what_is_ahead() {
+        let outline = Outline::new(&shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), MAX_LINES).unwrap();
+        let l = &outline.lines[0];
+        let (p, out) = outline.side(l.curve, 0.5);
+        let across = Vec2::new(-out.y, out.x) * 0.5;
+        let (a, b) = (p + out - across, p + out + across);
+        for (what, lines, outer) in [("its own lines", 50, 0), ("walls", 0, 50), ("both", 50, 50)] {
+            let walls = Walls::new(vec![(a, b); outer], 0.25);
+            let near = Ahead { walls: walls.walls.clone(), own: vec![Own { a, b, whole: true }; lines] };
+            // How many places are added, and the work that is left.
+            let measured = |to: f64, mut work: usize| {
+                let ends = [0.0, to].map(|t| outline.place(l.curve, t, &walls, &near, &mut { usize::MAX }));
+                let mut places = vec![];
+                outline.measure(l.curve, ends[0], ends[1], &walls, &near, &mut places, &mut work);
+                (places.len(), work)
+            };
+            assert_eq!(measured(STEP / 2.0, 10), (1, 10), "{what}, a short stretch");
+            let (places, left) = measured(1.5 * STEP, 1000);
+            assert!(places == 2 && left < 1000, "{what}, a longer one: {places} places, {left} left");
+            assert_eq!(measured(1.5 * STEP, 10), (1, 0), "{what}, a longer one with too little work");
         }
     }
 
