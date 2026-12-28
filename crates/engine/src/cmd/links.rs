@@ -2085,9 +2085,7 @@ fn install_read(d: &mut Document, ids: &[NodeId], read: Read, force: Option<Pres
     let shown = also.map(Group::showing);
     match read {
         Read::Image(r) => install(d, ids, r, force, shown.as_ref()),
-        Read::Document(link, src) => {
-            install_document(d, ids, &link, &src, force, shown.as_ref(), also.and_then(|g| g.matched.as_deref()))
-        }
+        Read::Document(link, src) => install_document(d, ids, &link, &src, force, shown.as_ref(), also.and_then(|g| g.matched.as_deref())),
     }
 }
 
