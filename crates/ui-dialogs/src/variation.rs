@@ -2,7 +2,8 @@
 //! the brush options' scatter rows): the value with its menu of modes, then the Variation field the menu's
 //! modes other than Fixed take.
 
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::behavior::EditEvents;
+use craft::ui::contract::{Bind, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel};
 use craft::ui::form::{Field, Help};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param};
@@ -27,8 +28,11 @@ pub fn variation_param(
 ) -> Param {
     let (mode_key, var_key) = (format!("{key}Mode"), format!("{key}Variation"));
     let keys = [mode_key.clone(), var_key.clone()];
-    Param::custom(key, label, move |ui, fields, _| {
-        variation_rows(ui, fields, (key, &mode_key, &var_key), (unit, decimals as usize), (range, variation), offered)
+    let caption = label.trim_end_matches([':', '：', ' ', '\u{a0}']);
+    Param::custom(key, label, move |ui, fields, cx| {
+        let (shown, edits) = variation_rows(ui, fields, (key, &mode_key, &var_key, caption), (unit, decimals as usize), (range, variation), offered);
+        cx.gesture(&edits);
+        shown
     })
     .companions(keys)
 }
@@ -39,22 +43,25 @@ pub fn zero_variation_help(field: Field<'_>, varies: bool, spread: f64) -> Field
     if varies && spread == 0.0 { field.help(Help::Text(tl!("At a Variation of 0, the value does not change.").into())) } else { field }
 }
 
-/// Draws the rows of [`variation_param`] over `fields` and writes back what the user changed.
+/// Draws the rows of [`variation_param`] over `fields` and writes back what the user changed. Returns the edits of its
+/// two number fields too.
 fn variation_rows(
     ui: &mut Ui,
     fields: &mut DialogFields,
-    (key, mode_key, var_key): (&str, &str, &str),
+    (key, mode_key, var_key, caption): (&str, &str, &str, &str),
     (unit, decimals): (UnitKind, usize),
     (range, variation): ((f64, f64), (f64, f64)),
     offered: &[Variation],
-) -> Response {
+) -> (Response, EditEvents<Option<f64>>) {
     let mode_at = fields.text(mode_key).and_then(Variation::parse).and_then(|m| offered.iter().position(|o| *o == m)).unwrap_or_default();
     let mode = offered.get(mode_at).copied().unwrap_or_default();
     let entries: Vec<Entry<usize>> = offered.iter().enumerate().map(|(i, m)| Entry::new(i, m.label())).collect();
     let (value, spread) = (fields.number(key).unwrap_or(range.0), fields.number(var_key).unwrap_or(0.0));
     let (mut set_value, mut set_mode, mut set_spread) = (None, None, None);
-    let field = |label: &str, shown: f64, (lo, hi): (f64, f64), enabled: bool, salt: &str, ui: &mut Ui| {
-        NumberField::new(label.to_owned(), Bind::given(Some(shown)))
+    let mut edits = EditEvents::new();
+    let name = |label: &str| format!("{caption} {label}");
+    let mut field = |label: &str, shown: f64, (lo, hi): (f64, f64), enabled: bool, salt: &str, ui: &mut Ui| {
+        let events = NumberField::new(name(label), Bind::given(Some(shown)))
             .range(lo..=hi)
             .unit_kind(unit)
             .fixed_decimals(decimals)
@@ -62,18 +69,20 @@ fn variation_rows(
             .id_salt(salt.to_owned())
             .show(ui)
             .edit
-            .events
-            .landed()
-            .and_then(|typed| typed.to_owned())
+            .events;
+        let landed = events.landed().and_then(|typed| typed.to_owned());
+        edits.extend(events);
+        landed
     };
     let shown = Stack::new().fill_width().show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            if let Some(picked) = Select::new(tl!("Mode"), Bind::given(mode_at), &entries).id_salt("mode").show(ui).events.committed() {
+            if let Some(picked) = Select::new(name(tl!("Mode")), Bind::given(mode_at), &entries).id_salt("mode").show(ui).events.committed() {
                 set_mode = offered.get(*picked).copied();
             }
             set_value = field(tl!("Value"), value, range, true, "value", ui);
         });
-        zero_variation_help(Field::new(tl!("Variation:")).id_salt("variation"), mode != Variation::Fixed, spread).show(ui, |ui, _| {
+        let variation_field = Field::new(tl!("Variation:")).side(SideLabel::new().role(FieldLabelRole::Describes)).id_salt("variation");
+        zero_variation_help(variation_field, mode != Variation::Fixed, spread).show(ui, |ui, _| {
             set_spread = field(tl!("Variation"), spread, variation, mode != Variation::Fixed, "spread", ui);
         });
     });
@@ -86,5 +95,5 @@ fn variation_rows(
     if let Some(v) = set_spread {
         fields.set(var_key, FieldValue::Number(v));
     }
-    shown.output
+    (shown.output, edits)
 }

@@ -47,6 +47,12 @@ pub struct PropertiesUi {
     pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+    /// The values of the tool's option rows during an edit that has not ended.
+    rows_draft: Option<tool_rows::RowsDraft>,
+    /// What the tool's option rows remember beside the saved options.
+    remembered: tool_rows::Remembered,
+    /// The values the tool's option rows showed last.
+    last_shown: Option<tool_rows::LastShown>,
 }
 
 impl PropertiesUi {
@@ -54,6 +60,7 @@ impl PropertiesUi {
     pub(crate) fn memo_pending(&self) -> bool {
         self.focus_selection.is_some()
             || self.tool_draft.is_some()
+            || self.rows_draft.is_some()
             || self.global_edit_open
             || self.more_options_open
             || self.grid_options_open
@@ -704,6 +711,7 @@ mod document_sections;
 mod grid_options;
 mod object_sections;
 mod selection_sections;
+mod tool_rows;
 mod tool_section;
 mod transform_section;
 mod type_sections;
