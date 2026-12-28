@@ -3,6 +3,7 @@ use vectorcraft_ui_egui::VectorcraftApp;
 
 mod tests {
     use super::*;
+    use craft::host::PickKind;
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
 
@@ -46,6 +47,28 @@ mod tests {
         panel.reveal(last);
         panel.frame();
         assert!(is_whole(&panel, last), "the dialog scrolls to the option");
+    }
+
+    /// The buttons under a manager's list go on in a second line in a narrow window, and work there.
+    #[test]
+    fn the_last_button_wraps_and_exports_in_a_narrow_window() {
+        for command in ["ui.printPresetsDialog", "ui.perspectivePresetsDialog"] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            let picker = crate::tests::picks::scripted(&mut app);
+            app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.exact_window(egui::vec2(420.0, 1200.0));
+            panel.app().run(command, json!({})).unwrap();
+            for _ in 0..4 {
+                panel.frame();
+            }
+            let (first, last) = (panel.rect_role("New…", Role::BUTTON), panel.rect_role("Export…", Role::BUTTON));
+            assert!(last.top() >= first.bottom(), "{command}: {first:?} {last:?}");
+            panel.click_role("Export…", Role::BUTTON);
+            panel.frame();
+            let kinds: Vec<PickKind> = picker.requests().into_iter().map(|request| request.kind).collect();
+            assert_eq!(kinds, [PickKind::Save], "{command}");
+        }
     }
 
     #[test]
