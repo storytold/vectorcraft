@@ -2,7 +2,7 @@
 
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::Role;
-use craft::ui::patterns::whats_new::WhatsNewCommand;
+use craft::ui::patterns::whats_new::{WhatsNewCommand, set_dot_enabled};
 use craft::ui::runtime::commands::resolve;
 use egui::vec2;
 use serde_json::json;
@@ -285,8 +285,12 @@ fn a_command_no_menu_has_opens_nothing() {
 #[test]
 fn the_command_takes_no_parameters() {
     let mut app = app();
-    assert!(app.run(COMMAND, json!({"section": "Files"})).is_err());
-    assert!(!app.whats_new.open);
+    for params in [json!({"section": "Files"}), json!([]), json!("Files"), json!(1)] {
+        assert!(app.run(COMMAND, params.clone()).is_err(), "{params}");
+        assert!(!app.whats_new.open, "{params}");
+    }
+    assert!(app.run(COMMAND, Value::Null).is_ok());
+    assert!(app.whats_new.open);
 }
 
 /// The material library lists a drawing's materials, so with no drawing open Show Me says to open one.
@@ -362,19 +366,24 @@ fn the_first_pass_has_no_key_for_the_entries() {
     assert_eq!(state_key(&app), None);
 }
 
-/// A context that keeps its settings in memory, as in the browser, has no record of the entries seen. A new one after
-/// the graphics were lost has none unread if the last one had none.
+/// Replacing a context preserves whether the entries were seen.
 #[test]
 fn entries_seen_before_the_graphics_were_lost_stay_seen() {
-    let mut app = app();
-    for (first_start, unread) in [(true, false), (false, false)] {
-        app.ui.first_start |= first_start;
-        let ctx = crate::testing::ui_context();
-        app.adopt_context(&ctx);
-        for _ in 0..2 {
-            ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui)).textures_delta.clear();
+    for first_start in [true, false] {
+        let mut app = app();
+        app.ui.first_start = first_start;
+        for context in 1..=2 {
+            let ctx = crate::testing::ui_context();
+            app.adopt_context(&ctx);
+            for _ in 0..2 {
+                ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui)).textures_delta.clear();
+            }
+            assert!(!app.whats_new.open);
+            let entries = listed(&mut app).entries().len();
+            assert!(entries > 0);
+            let expected = if first_start { 0 } else { entries };
+            assert_eq!(state_key(&app).map(|(count, _)| count), Some(expected), "first start: {first_start}, context: {context}");
         }
-        assert_eq!(state_key(&app).map(|(count, _)| count > 0), Some(unread), "first start: {first_start}");
     }
 }
 
@@ -415,6 +424,21 @@ fn the_bell_has_a_dot_until_the_list_has_shown() {
         panel.frame();
     }
     assert!(!dot(&panel), "a shown list is read");
+}
+
+#[test]
+fn turning_off_the_dot_keeps_the_unread_count() {
+    crate::i18n::set_current(Lang::EN);
+    let mut panel = Panel::showing(app(), |app, ui| {
+        set_dot_enabled(ui.ctx(), false);
+        app.ui(ui);
+    });
+    panel.exact_window(vec2(1600.0, 1000.0));
+    panel.frame();
+    let unread = listed(&mut panel.app()).entries().len();
+    assert!(unread > 0);
+    assert_eq!(state_key(&panel.app()), Some((unread, false)));
+    assert!(!IconButton::shows_marker(&resolve(panel.ctx(), WhatsNewCommand::Open)));
 }
 
 #[test]

@@ -60,6 +60,27 @@ fn learn_locate_tool_rejects_a_missing_or_unknown_tool() {
     }
 }
 
+#[test]
+fn learn_locate_tool_expands_a_minimized_toolbar_or_strip() {
+    use crate::{custom_toolbars, panel_docking, toolbar};
+
+    let mut app = app();
+    app.run("file.new", json!({})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
+
+    let strip = toolbar::strip_id(&toolbar::Owner::Tools, "pen");
+    let custom = custom_toolbars::panel_id(custom_toolbars::find(&app.ui, "Mine").unwrap().id);
+    for (panel, tool, location) in [(toolbar::TOOLS, "gradient", "toolbar"), (&strip, "addAnchor", "strip"), (&custom, "artboard", "toolbar")] {
+        app.run("window.panel.minimize", json!({"panel": panel, "minimized": true})).unwrap();
+        assert!(panel_docking::group_minimized(panel_docking::layout_of(&app.ui), panel), "{panel}");
+        let reply = app.run("learn.locateTool", json!({"tool": tool})).unwrap();
+        assert_eq!(reply["location"], location, "{panel}");
+        assert!(panel_docking::panel_body_shown(&app, panel), "{panel}");
+    }
+}
+
 /// With the toolbars hidden by Presentation Mode or by Tab, nothing can be marked: the reply says
 /// so and the screen stays as it is.
 #[test]

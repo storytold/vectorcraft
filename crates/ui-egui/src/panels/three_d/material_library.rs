@@ -330,6 +330,7 @@ pub(super) fn refresh(app: &mut VectorcraftApp) {
     app.three_d.library.installed = Some(entries.iter().filter_map(|e| Some((e["id"].as_str()?.into(), e["name"].as_str()?.into()))).collect());
 }
 
+/// Show the material library for the active document.
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
         return crate::panels::empty_state(ui, "dc-cube", tl!("No document"), tl!("Open a document to use its materials."));

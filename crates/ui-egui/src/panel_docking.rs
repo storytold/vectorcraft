@@ -1239,11 +1239,17 @@ pub(crate) fn reveal_tool_panel(app: &mut VectorcraftApp, panel: &str) -> Result
     } else {
         reveal_panel(app, panel)?
     };
+    expand_group(app, panel)?;
+    Ok(shown)
+}
+
+/// Expand the group holding `panel` if it is minimized.
+pub(crate) fn expand_group(app: &mut VectorcraftApp, panel: &str) -> Result<(), String> {
     if group_minimized(layout_of(&app.ui), panel) {
         let ctx = app.ui_ctx.clone();
         apply(app, ctx.as_ref(), vec![Action::set_minimized(panel.to_owned(), false)])?;
     }
-    Ok(shown)
+    Ok(())
 }
 
 /// `window.collapseDock {collapsed?}`: collapse every dock column of panels to icons, or expand the
