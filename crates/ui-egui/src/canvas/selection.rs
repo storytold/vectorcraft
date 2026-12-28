@@ -1526,6 +1526,25 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
         app.canvas.hover_outline.clear();
     }
+    if kind == BodyKind::Live
+        && current
+        && app.ui.find_replace_art_panel.highlight_active
+        && !app.ui.find_replace_art_panel.highlighted_ids.is_empty()
+    {
+        let hides = ViewHides::of(app);
+        let symbols = st.doc.symbol_boxes();
+        let mut combined = craft_geom::BezPath::new();
+        for &raw in app.ui.find_replace_art_panel.highlighted_ids.iter().take(500) {
+            if let Some(node) = st.doc.node(NodeId(raw)) {
+                combined.extend(node_outline(node, &symbols, hides));
+            }
+        }
+        if !combined.elements().is_empty() {
+            HoverOutline::new("Find match highlight", Some(HoverShape::Path(combined)))
+                .color(DataColor::new(Color32::from_rgb(255, 140, 0)))
+                .show_at(ui, rect);
+        }
+    }
     let view = view_key(app, st, tool, tool_points);
     if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
         // A temporary deselection paints no marks. Keep the last selection's marks only
