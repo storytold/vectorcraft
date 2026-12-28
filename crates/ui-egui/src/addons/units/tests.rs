@@ -10,7 +10,7 @@ use serde_json::json;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol, Unit};
 use vectorcraft_engine::Session;
 
-use super::{Converter, Side, apply, document_now, from_selection, show};
+use super::{Converter, NARROW_PANEL, Side, apply, document_now, from_selection, show};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
@@ -78,6 +78,45 @@ fn copy_writes_the_value_with_or_without_its_unit() {
     assert_eq!(st.copied(Unit::Inches).as_deref(), Some("1 in"));
     assert_eq!(st.copied(Unit::Millimeters), Some(Unit::Millimeters.format(72.0)));
     assert_eq!(Converter::default().copied(Unit::Points), None, "nothing to copy before a length");
+}
+
+/// A field keeps its focus and draft when the panel becomes too narrow for two columns.
+#[test]
+fn a_field_keeps_the_focus_when_the_panel_becomes_narrow() {
+    let mut panel = Panel::new(app(), show);
+    panel.room(egui::vec2(NARROW_PANEL + 20.0, 1600.0)).frame();
+    panel.focus_role("Picas", craft::ui::contract::Role::SPIN_BUTTON);
+    let focused = panel.ctx().memory(|memory| memory.focused()).expect("a field has the focus");
+    // NumberField applies arithmetic expressions only on commit.
+    panel.type_text("2*3");
+    panel.room(egui::vec2(NARROW_PANEL - 20.0, 1600.0)).frame();
+    panel.frame();
+    assert_eq!(panel.ctx().memory(|memory| memory.focused()), Some(focused));
+    assert_eq!(panel.app().addon_panels.units.points, None);
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let points = panel.app().addon_panels.units.points;
+    assert!(points.is_some_and(|points| near(points, 72.0)), "{points:?}");
+}
+
+/// In a narrow panel, a field's copy button puts its own unit's value on the clipboard. A copy the clipboard refuses
+/// shows its error in the status line.
+#[test]
+fn a_fields_copy_button_copies_the_value_of_its_unit() {
+    let refusing = crate::Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
+    for (services, copied) in [(crate::tests_sysclip::fake_clipboard_services(), Some("6")), (refusing, None)] {
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(NARROW_PANEL - 20.0, 1600.0)).frame();
+        panel.app().addon_panels.units.points = Some(72.0);
+        panel.frame();
+        panel.click("Copy Picas");
+        let mut app = panel.app();
+        match copied {
+            Some(text) => assert_eq!(app.written_clipboard_text().as_deref(), Some(text)),
+            None => assert_ne!(app.ui.status, "", "the refused copy shows its error"),
+        }
+    }
 }
 
 /// Apply `st` with the Transform panel's shared reference point at `reference`.

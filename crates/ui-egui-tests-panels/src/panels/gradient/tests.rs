@@ -2629,24 +2629,15 @@ fn the_gradient_panel_stays_inside_its_dock_column() {
 fn the_gradient_rows_wrap_in_a_narrow_panel() {
     /// How far Freeform Gradient reaches past the panel's right edge at the narrowest width.
     const TYPE_OVERFLOW: f32 = 2.0;
-    let names = [
-        "Linear Gradient",
-        "Radial Gradient",
-        "Conic Gradient",
-        "Diamond Gradient",
-        "Edit Gradient",
-        "Method",
-        "Midpoints",
-        "Spread",
-        "Repeats",
-        "Opacity",
-        "Location",
-        "Delete Stop",
-    ];
+    let names = ["Linear Gradient", "Radial Gradient", "Conic Gradient", "Diamond Gradient", "Edit Gradient", "Repeats", "Delete Stop"];
+    // These controls have the translation of their caption, "Étendue" in French.
+    let captions = ["Method:", "Midpoints:", "Spread:", "Opacity:", "Location:"];
     for lang in ["en", "fr"] {
-        let asked: Vec<&str> = names.iter().copied().chain(["Freeform Gradient"]).collect();
+        let asked: Vec<&str> = names.iter().chain(&captions).copied().chain(["Freeform Gradient"]).collect();
         let panel = shown(lang, Place::Floating(crate::panel_docking::PANEL_MIN_WIDTH), select_a_stop, &asked);
         let past = panel.past_named(&names);
+        assert!(past.is_empty(), "past the panel in {lang}: {past:?}");
+        let past = panel.past(panel.captioned(&captions));
         assert!(past.is_empty(), "past the panel in {lang}: {past:?}");
         for freeform in panel.rects("Freeform Gradient") {
             let inside = freeform.left() >= panel.body.left() - 0.5 && freeform.right() <= panel.body.right() + TYPE_OVERFLOW + 0.5;
@@ -2655,20 +2646,18 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
     }
 }
 
-/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
+/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons. A
+/// name stands for the captioned field, as high as its caption and control together, and for the control in it: their
+/// middles differ when the caption is above the control.
 #[test]
 fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 4] = [
-        &["Method:", "Method"],
-        &["Midpoints:", "Midpoints"],
-        &["Spread:", "Spread", "Repeats"],
-        &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"],
-    ];
+    let rows: [&[&str]; 4] = [&["Method"], &["Midpoints"], &["Spread", "Repeats"], &["Opacity", "Location", "Delete Stop"]];
     let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {
         let middles = panel.middles(row);
         assert!(middles.len() >= 2, "{row:?}: {middles:?}");
+        assert!(middles.len() > row.len(), "{row:?}: {middles:?}");
         assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
     }
     let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);

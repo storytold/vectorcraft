@@ -14,6 +14,66 @@ fn halftone_inline_editor_normalizes_stored_style_case() {
     assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
 }
 
+/// The row of a new Outline Stroke, Scribble or Convert to Shape edits `onArt` for a path, and for two
+/// paths that differ in their fill. With a group, whose effect doesn't take the option, the row leaves
+/// it out.
+#[test]
+fn the_on_art_row_shows_where_every_selected_object_takes_it() {
+    for effect in ["path.outlineStroke", "stylize.scribble", "convertToShape.ellipse"] {
+        check_on_art_row(effect);
+    }
+}
+
+fn check_on_art_row(effect: &str) {
+    let mut app = app_with_a_selected_rectangle();
+    let path = node(&app).id.0;
+    let rect =
+        |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let other = rect(&mut app, 60);
+    app.run("paint.setFill", json!({"ids": [other], "color": "#ff0000"})).unwrap();
+    let member = rect(&mut app, 90);
+    let group = app.run("object.group", json!({"ids": [member]})).unwrap()["id"].clone();
+    app.run("effect.apply", json!({"ids": [path, other, group], "effect": effect, "item": null})).unwrap();
+    for (ids, shown) in [(json!([path]), true), (json!([path, other]), true), (json!([path, group]), false)] {
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let mix = mixed(&app);
+        assert_eq!(mix.is_some(), ids.as_array().unwrap().len() > 1, "{ids}");
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        let rows = editor_rows(&app, &e, &row_values(&app, mix.as_ref(), None, 0, &e));
+        assert_eq!(rows.iter().filter(|row| row.key == "onArt").count(), usize::from(shown), "{effect} {ids}");
+    }
+}
+
+/// The checkbox shows off for an effect that stores no `onArt`, and turns the option on and off again.
+/// Two paths, one without the option and one with it off, share the row.
+#[test]
+fn the_on_art_checkbox_edits_an_effect_that_stores_no_option() {
+    let label = "Apply to Fills and Strokes";
+    for effect in ["path.outlineStroke", "stylize.scribble", "convertToShape.ellipse"] {
+        let mut app = app_with_a_selected_rectangle();
+        let path = node(&app).id;
+        let other = app.run("shape.rectangle", json!({"x": 60, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("effect.apply", json!({"ids": [path.0], "effect": effect, "item": null, "defaultOnArt": false})).unwrap();
+        app.run("effect.apply", json!({"ids": [other], "effect": effect, "item": null, "params": {"onArt": false}})).unwrap();
+        let option = |app: &VectorcraftApp, id: NodeId| {
+            let doc = &app.session.active().unwrap().doc;
+            doc.node(id).unwrap().appearance.effects[0].params.get("onArt").cloned()
+        };
+        assert_eq!(option(&app, path), None, "{effect}");
+        app.run("select.set", json!({"ids": [path.0, other]})).unwrap();
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        assert_eq!(row_values(&app, mixed(&app).as_ref(), None, 0, &e).get("onArt"), Some(&json!(false)), "{effect}");
+
+        app.run("select.set", json!({"ids": [path.0]})).unwrap();
+        app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+        let mut panel = Panel::new(app, show);
+        for on in [true, false] {
+            panel.click(label);
+            assert_eq!(option(&panel.app(), path), Some(json!(on)), "{effect}");
+        }
+    }
+}
+
 #[test]
 fn activating_shared_contents_selects_members_of_both_groups() {
     let mut app = app_with_a_selected_rectangle();

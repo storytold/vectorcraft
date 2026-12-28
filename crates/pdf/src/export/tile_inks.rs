@@ -239,12 +239,12 @@ impl Exporter<'_> {
                 let Some(area) = self.painted_box(n) else { return Some(()) };
                 drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)) });
             }
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !painted => {
-                // A clipping path's stroke is painted over the art it clips.
-                if n.clips() && children.first().is_some_and(|c| c.clip_paint().stroke.is_some()) {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if !painted => {
+                // A clipping path's stroke is painted over the art it clips, and its fill under it.
+                if n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some()) {
                     return None;
                 }
-                children.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
+                n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = self.instance(n, symbol, *xf, found)?;
@@ -413,14 +413,12 @@ impl Exporter<'_> {
         }
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.find_rows(n, found),
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }
-                if n.has_default_transparency() && !n.appearance.items.iter().any(paints) =>
-            {
-                // A clipping path's stroke is painted over the art it clips.
-                if n.clips() && children.first().is_some_and(|c| c.clip_paint().stroke.is_some()) {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if n.has_default_transparency() && !n.appearance.items.iter().any(paints) => {
+                // A clipping path's stroke is painted over the art it clips, and its fill under it.
+                if n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some()) {
                     return None;
                 }
-                children.iter().try_for_each(|c| self.find_painted(c, found, level + 1))
+                n.children_over_clipping_path().try_for_each(|c| self.find_painted(c, found, level + 1))
             }
             NodeKind::SymbolInstance { symbol, xf } if n.has_default_transparency() => {
                 let art = self.instance(n, symbol, *xf, found)?;

@@ -314,6 +314,30 @@ fn a_symbol_that_holds_itself_is_written_once() {
     }
 }
 
+/// A see-through instance of a symbol in that symbol's own knockout group is left out with its opacity
+/// mask, so an image missing from that mask doesn't leave out the object the whole art masks. An
+/// instance of another symbol keeps its mask, which the missing image makes unwritable.
+#[test]
+fn the_mask_of_a_symbol_inside_itself_is_left_out_of_knockout_masks() {
+    for (shown, left_out) in [("Loop", false), ("Other", true)] {
+        let square = rect_node(Rect::new(10.0, 10.0, 50.0, 30.0), Color::BLACK);
+        let mut inside = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: shown.into(), xf: Affine::IDENTITY });
+        inside.opacity = 0.5;
+        let image = missing_image(Affine::new([10.0, 0.0, 0.0, 10.0, 10.0, 10.0]));
+        inside.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(image, true)));
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square.clone()), Arc::new(inside)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        let mut d = doc(100.0, 100.0);
+        for (name, art) in [("Loop", group), ("Other", square)] {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let mask = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::IDENTITY });
+        let (warnings, paths) = vectorcraft_testkit::with_stack(8 << 20, || wide_mask_report(d, mask));
+        let missing = warnings.iter().any(|w| w == "an image couldn't be decoded and is missing from the picture");
+        assert_eq!((missing, paths), (left_out, if left_out { 1 } else { 2 }), "an instance of {shown}: {warnings:?}");
+    }
+}
+
 /// 2,000 symbols, then two named "Mark" (a red square, then a blue one), with an instance of
 /// "Mark" at (25, 25) and, in a knockout group above a green square, a half-opaque one at (70, 70).
 /// With `second` the blue square's symbol is named that instead.

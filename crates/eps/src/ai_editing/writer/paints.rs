@@ -17,7 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, Patte
 use super::folds::{Fold, NestedForm, TileForm};
 use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
-use crate::ai_ops::{self, average, tile_flip, unit, written_places};
+use crate::ai_ops::{self, average, tile_flip, unit, written_inverts, written_placement};
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
@@ -1233,7 +1233,7 @@ impl Writer<'_> {
             .filter(|p| p.used)
             .take(crate::import::MAX_PATTERNS)
             .find(|p| p.name == name)
-            .is_some_and(|p| written_places(self.to_art * xf * tile_flip(p.tile.height())))
+            .is_some_and(|p| written_placement(xf, self.to_art, p.tile.height()).is_some())
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
@@ -1266,15 +1266,15 @@ impl Writer<'_> {
 
     /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
     /// (y up, the lower left corner of its definition's box its origin) to the art's. `None` for a
-    /// pattern that no definition holds, and for a matrix that is flat, or not finite, as it is written.
+    /// pattern that no definition holds, and for a matrix that is not finite, or that writing it makes
+    /// flat. One that is flat already is written: the pattern paints nothing.
     /// The reader takes the box's height from the definition's header, so the height as written places
     /// it. Before the definition is written, the height its box will have takes its place.
     pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
         let h = self.patterns.tile(name).or_else(|| self.pattern_cell(name))?.height();
-        let m = self.to_art * xf * tile_flip(h);
-        // Keep a definition's reference readable after serialization; a singular or rounded-flat
-        // paint must not make the reader discard the entire symbol that contains it.
-        written_places(m).then_some(m)
+        // Keep a definition's reference readable after serialization; a rounded-flat paint must not
+        // make the reader discard the entire symbol that contains it.
+        written_placement(xf, self.to_art, h)
     }
 
     /// The box of pattern `name`'s definition as its header holds it ([`written_tile`]): its tile or one
@@ -1289,14 +1289,14 @@ impl Writer<'_> {
     }
 
     /// Can the patterns of `ap`'s fills and strokes paint those of an art style: each can be defined
-    /// ([`Self::pattern_writable`]) and placed ([`Self::pattern_matrix`]), and the definitions fit
+    /// ([`Self::pattern_writable`]) and placed ([`Self::pattern_matrix`], not flat), and the definitions fit
     /// ([`PatternDefs::fit`]), none having fallen short with no more room now ([`Self::stays_short`])?
     /// Defines nothing.
     pub(super) fn style_patterns_fit(&self, ap: &vectorcraft_doc::Appearance) -> bool {
         let mut names = BTreeSet::new();
         for item in &ap.items {
             if let Paint::Pattern { pattern, xf } = item.paint() {
-                if !self.pattern_writable(pattern) || self.pattern_matrix(pattern, *xf).is_none() {
+                if !self.pattern_writable(pattern) || !self.pattern_matrix(pattern, *xf).is_some_and(written_inverts) {
                     return false;
                 }
                 names.insert(pattern.as_str());
@@ -1391,7 +1391,7 @@ impl Writer<'_> {
             Paint::Pattern { pattern, xf } if self.define_pattern(pattern).is_ok() => {
                 let flip = tile_flip(self.patterns.tile(pattern).map_or(0.0, |t| t.height()));
                 let mut placed = flip * *xf * flip;
-                if !written_places(placed) {
+                if !written_inverts(placed) {
                     self.warn(SWATCH_PLACEMENT);
                     placed = Affine::IDENTITY;
                 }

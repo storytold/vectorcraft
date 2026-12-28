@@ -1,6 +1,8 @@
 //! What an imported drawing may hold so that its saved document opens again.
 
 use craft_cdr::Warning;
+use vectorcraft_doc::Node;
+use vectorcraft_doc::appearance::{AppearanceItem, Arrowhead};
 use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
 use vectorcraft_doc::node::MAX_READ_NODES;
 
@@ -9,16 +11,33 @@ use super::shapes::Builder;
 /// How many anchors and objects the document may still get.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Room {
-    /// Anchors of paths, clipping paths, masks, guide paths, text frames, text paths, pattern art
-    /// and arrowheads.
+    /// Anchors of paths, clipping paths, masks, guide paths, text frames, text paths, pattern art,
+    /// arrowheads and the paths of blends.
     pub(super) anchors: usize,
-    /// Ruler guides, layer objects including text and bitmaps, masks, and pattern art. Layers are excluded.
+    /// Ruler guides, layer objects including text, bitmaps and blends, masks, and pattern art. Layers are excluded.
     pub(super) objects: usize,
 }
 
 impl Room {
     /// What a saved document is read with, less the objects that [`super::MAX_LAYERS`] layers take.
     pub(super) const FULL: Room = Room { anchors: MAX_READ_ANCHORS, objects: MAX_READ_NODES - super::MAX_LAYERS };
+
+    /// What a copy of `n` takes, with the objects in it, its opacity mask and its arrowheads.
+    pub(super) fn of(n: &Node) -> Room {
+        let heads = n.appearance.items.iter().flat_map(|item| match item {
+            AppearanceItem::Stroke(l) => [l.start_arrow.as_ref(), l.end_arrow.as_ref()],
+            AppearanceItem::Fill(_) => [None, None],
+        });
+        let head_anchors = heads.flatten().map(|head| if let Arrowhead::Custom(c) = head { c.path.anchor_count() } else { 0 });
+        let own = Room { anchors: head_anchors.fold(n.own_anchors(), usize::saturating_add), objects: 1 };
+        let mask = n.extras().mask.as_deref().map(|mask| Room::of(&mask.art));
+        n.children().into_iter().flatten().map(|c| Room::of(c)).chain(mask).fold(own, Room::and)
+    }
+
+    /// This room and `other` together.
+    fn and(self, other: Room) -> Room {
+        Room { anchors: self.anchors.saturating_add(other.anchors), objects: self.objects.saturating_add(other.objects) }
+    }
 }
 
 impl Builder {
@@ -34,16 +53,21 @@ impl Builder {
         self.room = Room { anchors, objects };
         true
     }
+
+    /// Gives back `room` that [`Self::take_room`] took for something the document does not get.
+    pub(super) fn give_back(&mut self, room: Room) {
+        self.room = self.room.and(room);
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use craft_cdr::model as cd;
     use vectorcraft_doc::geom::path::with_anchor_budget;
     use vectorcraft_doc::node::with_node_budget;
-    use vectorcraft_doc::{Document, Node, NodeKind};
+    use vectorcraft_doc::{Document, NodeKind};
 
     use super::*;
 
@@ -90,7 +114,7 @@ mod tests {
     }
 
     /// Whether `doc` reads back with at most `anchors` anchors and `objects` objects.
-    fn reads_within(doc: &Document, anchors: usize, objects: usize) -> bool {
+    pub(in super::super) fn reads_within(doc: &Document, anchors: usize, objects: usize) -> bool {
         let mut saved = doc.clone();
         saved.guides_to_saved();
         let json = serde_json::to_string(&saved).unwrap();
@@ -102,12 +126,14 @@ mod tests {
     #[test]
     fn a_drawing_takes_what_its_saved_document_is_read_with() {
         let guide = |angle: f64| cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle, hidden: false };
+        let hidden = |angle: f64| cd::Guideline { hidden: true, ..guide(angle) };
         let group = cd::Object::Group { objects: vec![curve(5), curve(7)], flags: cd::Flags::default() };
         for (what, objects, guides, takes) in [
             ("group", vec![group], vec![], (12, 3)),
             ("clip", vec![clipped(true)], vec![], (18, 5)),
             ("arrowhead", vec![arrow()], vec![], (5, 1)),
             ("guides", vec![curve(2)], vec![guide(0.0), guide(90.0), guide(45.0)], (4, 4)),
+            ("hidden guides", vec![curve(2)], vec![hidden(0.0), hidden(90.0), hidden(45.0)], (4, 4)),
         ] {
             let mut b = Builder::new();
             let doc = b.document(&drawing(objects, guides));
@@ -119,6 +145,23 @@ mod tests {
             assert!(!reads_within(&doc, anchors, objects - 1), "{what}: objects");
             assert!(!b.notes.contains(&Warning::TooDeep), "{what}");
         }
+    }
+
+    /// The room of a copy is what the object itself took, its opacity mask included.
+    #[test]
+    fn a_copy_takes_the_room_of_its_object() {
+        let group = cd::Object::Group { objects: vec![curve(5), arrow(), clipped(true)], flags: cd::Flags::default() };
+        let mut b = Builder::new();
+        let nodes = b.objects(&[group], kurbo::Affine::IDENTITY);
+        let [node] = nodes.as_slice() else { panic!("{nodes:?}") };
+        let room = Room::of(node);
+        assert_eq!(room, Room { anchors: 28, objects: 8 });
+        b.give_back(room);
+        assert_eq!(b.room, Room::FULL);
+
+        let mut masked = Node::clone(node);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(node), true)));
+        assert_eq!(Room::of(&masked), room.and(room));
     }
 
     /// The anchor counts of the paths in `nodes`, bottom to top.
@@ -268,5 +311,70 @@ mod tests {
         assert_eq!(doc.layers.len(), max_layers);
         assert_eq!(b.room, Room::FULL);
         assert_eq!(b.notes, [Warning::TooDeep]);
+    }
+
+    /// Hidden guides that are left out, for want of a layer or of room, take none from a shape read
+    /// after them.
+    #[test]
+    fn hidden_guides_leave_the_room_to_the_shapes_shown() {
+        for (what, more_layers) in [("no layer left", super::super::MAX_LAYERS - 1), ("no room left", 1)] {
+            for angle in [0.0, 45.0] {
+                // The first layer is read last.
+                let mut d = drawing(vec![curve(2)], vec![]);
+                d.pages[0].layers.extend((0..more_layers).map(|i| cd::Layer {
+                    name: format!("L{i}"),
+                    kind: cd::LayerKind::Drawing,
+                    flags: cd::Flags::default(),
+                    objects: vec![],
+                    guides: vec![],
+                }));
+                d.pages[0].layers.last_mut().unwrap().guides.push(cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle, hidden: true });
+                let mut b = Builder::new();
+                b.room = Room { anchors: 2, objects: 1 };
+                let doc = b.document(&d);
+                assert_eq!(doc.layers.len(), more_layers + 1, "{what}, {angle} degrees");
+                let art: Vec<Arc<Node>> = doc.layers.iter().filter_map(|l| l.children()).flatten().cloned().collect();
+                assert_eq!(anchor_counts(&art), [2], "{what}, {angle} degrees");
+                assert_eq!((b.room, b.notes), (Room { anchors: 0, objects: 0 }, vec![Warning::TooDeep]), "{what}, {angle} degrees");
+            }
+        }
+    }
+
+    /// As many hidden guides as a document may have leave a place for a guide shown that is read after
+    /// them.
+    #[test]
+    fn hidden_guides_leave_the_number_of_guides_to_those_shown() {
+        let most = super::super::MAX_GUIDES;
+        let guide = |hidden: bool| cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 0.0, hidden };
+        let guides = (0..=most).map(|i| guide(i < most)).collect();
+        let mut b = Builder::new();
+        let doc = b.document(&drawing(vec![curve(2)], guides));
+        let counts: Vec<(bool, usize)> = doc
+            .layers
+            .iter()
+            .map(|l| (l.visible, l.children().into_iter().flatten().filter(|n| matches!(n.kind, NodeKind::RulerGuide { .. })).count()))
+            .collect();
+        assert_eq!(counts, [(true, 1), (false, most - 1)]);
+        assert_eq!(b.notes, [Warning::TooDeep]);
+    }
+
+    /// With a place for one hidden guide, a hidden guide path whose anchors have no room leaves it to a
+    /// ruler guide.
+    #[test]
+    fn a_hidden_guide_path_without_room_leaves_its_place_to_a_ruler_guide() {
+        let shown = super::super::MAX_GUIDES - 1;
+        let guide = |angle: f64, hidden: bool| cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle, hidden };
+        for (anchors, paths, rulers) in [(3, 0, 1), (4, 1, 0)] {
+            let mut guides = vec![guide(45.0, true), guide(0.0, true)];
+            guides.extend((0..shown).map(|_| guide(0.0, false)));
+            let mut b = Builder::new();
+            // The curve takes two anchors and one object.
+            b.room = Room { anchors, objects: shown + 3 };
+            let doc = b.document(&drawing(vec![curve(2)], guides));
+            let hidden: Vec<&Arc<Node>> = doc.layers.iter().filter(|l| !l.visible).filter_map(|l| l.children()).flatten().collect();
+            let made = hidden.iter().filter(|n| matches!(n.kind, NodeKind::RulerGuide { .. })).count();
+            assert_eq!((hidden.len() - made, made), (paths, rulers), "{anchors} anchors");
+            assert_eq!(b.notes, [Warning::TooDeep], "{anchors} anchors");
+        }
     }
 }

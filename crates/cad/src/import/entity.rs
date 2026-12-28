@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use craft_geom::{Affine, Point, Vec2};
 use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
-use vectorcraft_doc::Justify;
+use vectorcraft_doc::{Justify, cancel};
 
 use craft_dxf::acis;
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
@@ -352,6 +352,10 @@ impl Converter {
     pub fn items(&mut self, records: &[EntityRecord<'_>]) -> Vec<Item> {
         let mut out = Vec::new();
         for e in records {
+            // The import fails once it is done here ([`super::build::Build::run`]).
+            if cancel::is_cancelled() {
+                break;
+            }
             let m = model::Entity::read(e);
             // Invisible entities.
             if !m.common.visible {

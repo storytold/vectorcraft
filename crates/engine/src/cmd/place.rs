@@ -63,6 +63,7 @@ use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_color::cms::{self, Cms};
+use vectorcraft_doc::source::Source as FileSource;
 use vectorcraft_doc::source_icc::InkSource;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
 pub(crate) use vectorcraft_engine_art::placed;
@@ -75,7 +76,7 @@ use vectorcraft_text_import::{doc, docx, rtf, text};
 use super::clipboard::{layer_has_look, layer_looks};
 use super::fileio::dxfimport::KeptXrefs;
 pub(crate) use super::fileio::ppi::pt_per_px;
-use super::fileio::{self, Format, RasterImage};
+use super::fileio::{self, Format, LoadOptions, RasterImage, Read, Reader, Reading};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
     switch_or,
@@ -84,6 +85,7 @@ use crate::{EngineError, Interaction};
 
 const PLACE: &str = "file.place";
 const QUEUE: &str = "file.place.queue";
+const OPEN: &str = "document.open";
 /// The error of a file read apart from the session while another document is active, or after the
 /// document it was read for closed ([`Session::place_read`], [`Session::place_queue_read`]).
 const NOT_ACTIVE: &str = "the document it was prepared for is no longer active";
@@ -218,7 +220,7 @@ fn load_sliced(
     cmd: &str,
     board: Option<Rect>,
     link_pdf: bool,
-    given: Option<&Arc<Vec<u8>>>,
+    given: Option<Given<'_>>,
     limit: f64,
     xrefs: Option<&KeptXrefs>,
 ) -> Result<(Loaded, PsdPlaceInfo)> {
@@ -324,32 +326,59 @@ pub fn hpgl_cursor_click_at_full_size(p: &mut Value) {
     }
 }
 
-/// The story of the text, RTF or Word file `name` holding `bytes`, with its format and warnings; a
-/// text file is decoded with the `text` options of `p` (errors of command `cmd`). `None` when the
-/// file is none of these.
-fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
-    // An Affinity file is recognised by its signature, whatever its name says.
-    if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
-        let text = text::import(bytes, text_options::parse(p, cmd)?, cmd)?;
-        return Ok(Some((text::Story::plain(text), &fileio::TEXT_FILE, vec![])));
+/// The kinds of files whose text File › Place sets as type and File › Open opens as a document.
+#[derive(Clone, Copy)]
+enum TextFile {
+    Text,
+    Rtf,
+    Docx,
+    Doc,
+}
+
+impl TextFile {
+    /// The kind of the file `file` named `name`; `None` when it is none of these.
+    fn of(name: &str, file: FileSource<'_>) -> Result<Option<Self>> {
+        // An Affinity file is recognised by its signature, whatever its name says.
+        if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(file.head()) {
+            return Ok(Some(Self::Text));
+        }
+        // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
+        if rtf::is_rtf(file)? {
+            return Ok(Some(Self::Rtf));
+        }
+        // A Word document is recognized by its name or by its package's `word/document.xml`.
+        if docx::is_docx(name, file)? {
+            return Ok(Some(Self::Docx));
+        }
+        // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
+        // stream.
+        Ok(doc::is_doc(name, file)?.then_some(Self::Doc))
     }
-    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
-    if rtf::is_rtf(bytes) {
-        let (story, warnings) = rtf::import(bytes, cmd)?;
-        return Ok(Some((story, &fileio::RTF_FILE, warnings)));
+
+    fn format(self) -> &'static Format {
+        match self {
+            Self::Text => &fileio::TEXT_FILE,
+            Self::Rtf => &fileio::RTF_FILE,
+            Self::Docx => &fileio::DOCX_FILE,
+            Self::Doc => &fileio::DOC_FILE,
+        }
     }
-    // A Word document is recognized by its name or by its package's `word/document.xml`.
-    if docx::is_docx(name, bytes) {
-        let (story, warnings) = docx::import(bytes, pictures::READERS, cmd)?;
-        return Ok(Some((story, &fileio::DOCX_FILE, warnings)));
+
+    /// The story of `file` and what was left out of it or changed; a text file is decoded as `options`
+    /// say (errors of command `cmd`).
+    fn story(self, file: FileSource<'_>, options: text::TextOptions, cmd: &str) -> Result<(text::Story, Vec<String>)> {
+        match self {
+            Self::Text => Ok((text::Story::plain(text::import(file, options, cmd)?), vec![])),
+            Self::Rtf => rtf::import(rtf::bytes(file, cmd)?, cmd),
+            Self::Docx => docx::import(file, pictures::READERS, cmd),
+            Self::Doc => doc::import(file, pictures::READERS, cmd),
+        }
     }
-    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
-    // stream.
-    if doc::is_doc(name, bytes) {
-        let (story, warnings) = doc::import(bytes, pictures::READERS, cmd)?;
-        return Ok(Some((story, &fileio::DOC_FILE, warnings)));
+
+    /// The `text` options of `p` for command `cmd`, which only a text file has.
+    fn options(self, p: &Value, cmd: &str) -> Result<text::TextOptions> {
+        if matches!(self, Self::Text) { text_options::parse(p, cmd) } else { Ok(text::TextOptions::default()) }
     }
-    Ok(None)
 }
 
 /// Whether File › Open reads the file `name` holding `bytes` as a text, RTF or Word document: its
@@ -364,36 +393,87 @@ pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
     fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) && !pdf && !vectorcraft_affinity::is_affinity(bytes)
 }
 
+/// Whether the file `name`, which starts with `head`, can be left on disk for the readers of text, RTF
+/// and Word files: File › Open reads it as text ([`opens_as_text`]), and it is a text file or starts as
+/// an RTF or Word file does. Another file with the name of one may have options to ask for or a size
+/// limit of its own.
+pub(super) fn text_in_parts(name: &str, head: &[u8]) -> bool {
+    opens_as_text(name, head)
+        && (fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str())
+            || rtf::may_be_rtf(head)
+            || fileio::zip::is_zip(head)
+            || doc::is_compound_file(head))
+}
+
 /// The size of the document File › Open makes of a text, RTF or Word file: a letter page.
 const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
 
-/// File › Open of the text, RTF or Word file `name` holding `bytes` (`document.open`, whose params
-/// `p` give a text file's `text` options): a new letter-size document whose first layer holds the
-/// file's text as area type, in a frame 36 pt inside the artboard, as File › Place sets it, with
-/// the file's format and warnings. `None` when the file's extension is not one of
-/// [`fileio::TEXT_DOCUMENT_EXTS`], when it starts with a PDF or Affinity signature
-/// ([`opens_as_text`]), or when its content is none of these files.
-pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Option<(Document, &'static Format, Vec<String>)>> {
-    const C: &str = "document.open";
-    if !opens_as_text(name, bytes) {
+/// File › Open of the text, RTF or Word file `file` named `name` (`document.open`, whose params `p`
+/// give a text file's `text` options and `opts` the other ones), with its format, whose reader reads
+/// it. `None` when the file's extension is not one of [`fileio::TEXT_DOCUMENT_EXTS`], when it starts
+/// with a PDF or Affinity signature ([`opens_as_text`]), or when its content is none of these files.
+pub(crate) fn text_document(name: &str, file: FileSource<'_>, p: &Value, opts: &LoadOptions) -> Result<Option<(Read, &'static Format)>> {
+    if !opens_as_text(name, file.head()) {
         return Ok(None);
     }
-    let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };
+    let Some(kind) = TextFile::of(name, file)? else { return Ok(None) };
+    let format = kind.format();
+    let Reader::Source(read) = format.reader else { return Err(bad(OPEN, format!("the {} format has no reader", format.label))) };
+    let options = LoadOptions { text: kind.options(p, OPEN)?, ..opts.clone() };
+    // What the readers of raster images set, which a text file has nothing of.
+    let (icc_left_out, stores_rgb, layers_unread) = Default::default();
+    let reading = Reading {
+        name,
+        options: &options,
+        // The caller notes the inks of a Word file's pictures.
+        through: None,
+        icc_left_out: &icc_left_out,
+        stores_rgb: &stores_rgb,
+        layers_unread: &layers_unread,
+    };
+    Ok(Some((read(file, &reading)?, format)))
+}
+
+/// Reads a text file as a document of its text ([`read_text_file`]).
+pub(super) fn read_txt(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Text, file, reading)
+}
+
+/// Reads an RTF file as a document of its text ([`read_text_file`]).
+pub(super) fn read_rtf(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Rtf, file, reading)
+}
+
+/// Reads a Word document as a document of its text ([`read_text_file`]).
+pub(super) fn read_docx(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Docx, file, reading)
+}
+
+/// Reads a Word 97-2003 document as a document of its text ([`read_text_file`]).
+pub(super) fn read_doc(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Doc, file, reading)
+}
+
+/// `file` as a new letter-size document whose first layer holds the file's text as area type, in a
+/// frame 36 pt inside the artboard, as File › Place sets it.
+fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    let name = fileio::file_name(reading.name);
+    let (story, warnings) = kind.story(file, reading.options.text, OPEN)?;
     // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
-    if format.id == rtf::FORMAT.id && !rtf::is_complete(bytes) {
-        return Err(bad(C, format!("`{}` is damaged: it ends inside an RTF group", fileio::file_name(name))));
+    if matches!(kind, TextFile::Rtf) && !rtf::is_complete(rtf::bytes(file, OPEN)?) {
+        return Err(bad(OPEN, format!("`{name}` is damaged: it ends inside an RTF group")));
     }
     if story.plain_text().trim().is_empty() {
-        return Err(bad(C, format!("`{}` has no text to open", fileio::file_name(name))));
+        return Err(bad(OPEN, format!("`{name}` has no text to open")));
     }
-    let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
-    let frame = text_frame(d.artboards.first().map(|a| a.rect));
-    let node = story_node(&mut d, story, frame)?;
+    let mut doc = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
+    let frame = text_frame(doc.artboards.first().map(|a| a.rect));
+    let node = story_node(&mut doc, story, frame)?;
     let node = placed(node, Affine::translate(frame.origin().to_vec2()));
-    let layer = d.layers.first().map(|l| l.id);
-    d.insert(layer, usize::MAX, node)?;
-    d.title = fileio::file_name(name);
-    Ok(Some((d, format, warnings)))
+    let layer = doc.layers.first().map(|l| l.id);
+    doc.insert(layer, usize::MAX, node)?;
+    doc.title = name;
+    Ok(Read::of(doc, warnings))
 }
 
 /// Place a PSD's selected layers or its merged raster, carrying spot plates and slices.
@@ -435,8 +515,7 @@ fn load_psd_art(
         }
         embed = true;
         let comp = fileio::psd_chosen_comp(&src.bytes, opts.layer_comp.as_ref()).map_err(|e| bad(cmd, e))?;
-        let ppi = fileio::ppi::resolution(&src.bytes);
-        let spots = if comp.is_some() { Ok(None) } else { fileio::psd_spot_image(&src.bytes, ppi, &cms::active()) };
+        let spots = if comp.is_some() { Ok(None) } else { fileio::psd_spot_image(&src.bytes, &cms::active()) };
         match spots {
             Ok(Some(mut img)) => {
                 let (sx, sy) = pt_per_px(img.ppi);
@@ -455,8 +534,7 @@ fn load_psd_art(
                 unread.push(error.note());
                 if matches!(error, fileio::SpotError::Damaged(_)) {
                     let has_layers = fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0);
-                    merged_psd =
-                        Some(if has_layers { fileio::psd_composite_before_layers(&src.bytes, ppi) } else { fileio::psd_composite(&src.bytes, ppi) });
+                    merged_psd = Some(if has_layers { fileio::psd_composite_before_layers(&src.bytes) } else { fileio::psd_composite(&src.bytes) });
                     if has_layers && matches!(&merged_psd, Some(Ok(_))) {
                         unread.push(fileio::PSD_MERGED_AFTER_SPOT_DAMAGE.into());
                     }
@@ -500,7 +578,7 @@ fn load_psd_art(
     let img = match merged_psd {
         Some(Ok(img)) => img,
         // `unread` has the note about the spot channels already.
-        _ if spots_left_out => fileio::psd_composite(&src.bytes, fileio::ppi::resolution(&src.bytes))?,
+        _ if spots_left_out => fileio::psd_composite(&src.bytes)?,
         _ => fileio::raster_image(&src.bytes)?,
     };
     let (sx, sy) = pt_per_px(img.ppi);
@@ -519,11 +597,78 @@ fn load_psd_art(
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
 /// file's slices go to `slices`. A file an importer plug-in places (the one `importer` names, or one
-/// no built-in format reads) is read by it ([`plugin_art`]). `given`: the bytes of the file `p`'s
-/// `path` names, read already ([`PlaceJob::with_bytes`]). `placed`: the transform an HP-GL plot
-/// takes once its center is at the origin, when `apply` knows it, else [`hpgl_placed`]'s. `xrefs` keeps
-/// the external references of a drawing laid out on `board`, which is read again when that changes.
+/// no built-in format reads) is read by it ([`plugin_art`]). `given`: the file `p`'s `path` names, read
+/// or opened already. `placed`: the transform an HP-GL plot takes once its center is at the origin, when
+/// `apply` knows it, else [`hpgl_placed`]'s. `xrefs` keeps the external references of a drawing laid
+/// out on `board`, which is read again when that changes.
 fn load_into(
+    p: &Value,
+    cmd: &str,
+    board: Option<Rect>,
+    link_pdf: bool,
+    given: Option<Given<'_>>,
+    psd: &mut PsdPlaceInfo,
+    layout: (Option<Affine>, f64, Option<&KeptXrefs>),
+) -> Result<Loaded> {
+    let bytes = match given {
+        Some(Given::File(file)) => return native_copy(p, cmd, file),
+        Some(Given::Bytes(bytes)) => Some(bytes),
+        None => match fileio::importer::place_in_parts(p, cmd)? {
+            Some(file) => return native_copy(p, cmd, &file),
+            None => None,
+        },
+    };
+    load_whole(p, cmd, board, link_pdf, bytes, psd, layout)
+}
+
+/// The file that the `path` of `file.place`'s params names, before it is decoded.
+#[derive(Clone, Copy)]
+enum Given<'a> {
+    /// Its bytes ([`PlaceJob::with_bytes`]).
+    Bytes(&'a Arc<Vec<u8>>),
+    /// The file on disk, whose reader takes parts of it ([`fileio::importer::place_in_parts`]).
+    File(&'a fileio::OpenFile),
+}
+
+/// The `page` of `file.place`'s params `p` (1 without one).
+fn page_param(p: &Value, cmd: &str) -> Result<usize> {
+    let Some(v) = p.get("page") else { return Ok(1) };
+    let page = v.as_u64().filter(|n| (1..=100_000).contains(n)).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))?;
+    Ok(page as usize)
+}
+
+/// Fails when `crop` is one of the boxes that only PDF pages have.
+fn check_crop(crop: CropTo, cmd: &str) -> Result<()> {
+    if matches!(crop, CropTo::Crop | CropTo::Bounding) {
+        return Ok(());
+    }
+    Err(bad(cmd, format!("crop `{}`: only PDF pages have art, trim, bleed and media boxes; use \"crop\" or \"bounding\"", crop.id())))
+}
+
+/// The VectorCraft document `file`, which `p` names, as an editable copy. Its reader takes the parts it
+/// needs.
+fn native_copy(p: &Value, cmd: &str, file: &fileio::OpenFile) -> Result<Loaded> {
+    let path = str_param(p, "path").ok_or_else(|| bad(cmd, "give path"))?;
+    // The roots in force now still apply to a file opened earlier.
+    #[cfg(not(target_arch = "wasm32"))]
+    fileio::may_read(path)?;
+    let name = fileio::file_name(path);
+    let format = fileio::detect(path, file.head()).ok_or_else(|| bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads")))?;
+    let page = page_param(p, cmd)?;
+    let crop = fileio::LoadOptions::from_params(cmd, p)?.crop;
+    check_crop(crop, cmd)?;
+    let a = document::native_art(path, FileSource::File(file), page as u32, crop == CropTo::Bounding, cmd)?;
+    Ok(editable_copy(name, format, a))
+}
+
+/// The art `a` of the VectorCraft document `name`, placed without a link.
+fn editable_copy(name: String, format: &'static Format, a: document::DocumentArt) -> Loaded {
+    let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
+    Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None }
+}
+
+/// [`load_into`] for a file held whole: `given`, or read now.
+fn load_whole(
     p: &Value,
     cmd: &str,
     board: Option<Rect>,
@@ -545,7 +690,10 @@ fn load_into(
         }
         return plugin_art(name, &src, &plugin, p, cmd);
     }
-    if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
+    let file = FileSource::Borrowed(&src.bytes);
+    if let Some(kind) = TextFile::of(src.name, file)? {
+        let format = kind.format();
+        let (story, warnings) = kind.story(file, kind.options(p, cmd)?, cmd)?;
         if story.plain_text().trim().is_empty() {
             return Err(bad(cmd, format!("`{name}` has no text to place")));
         }
@@ -560,10 +708,7 @@ fn load_into(
     let Some(format) = format else {
         return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
     };
-    let page = match p.get("page") {
-        None => 1,
-        Some(v) => v.as_u64().filter(|n| (1..=100_000).contains(n)).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))? as usize,
-    };
+    let page = page_param(p, cmd)?;
     let mut opts = fileio::LoadOptions::from_params(cmd, p)?;
     if let Some(b) = board
         && p.get("dxf").and_then(|d| d.get("fitTo")).is_none()
@@ -572,11 +717,8 @@ fn load_into(
     }
     // PostScript .ai files are read like EPS.
     let pdf = matches!(format.id, "pdf" | "ai" | "ait") && !vectorcraft_pdf::is_postscript(&src.bytes);
-    if !pdf && !matches!(opts.crop, CropTo::Crop | CropTo::Bounding) {
-        return Err(bad(
-            cmd,
-            format!("crop `{}`: only PDF pages have art, trim, bleed and media boxes; use \"crop\" or \"bounding\"", opts.crop.id()),
-        ));
+    if !pdf {
+        check_crop(opts.crop, cmd)?;
     }
     let crop = opts.crop != CropTo::Bounding;
     // A DCS file stays linked to its file, which its plates print from; its parameters are checked
@@ -606,8 +748,7 @@ fn load_into(
             });
         }
         let a = document::document_art(src.name, &src.bytes, src.path, page, !crop, PageBox::Crop, cmd)?;
-        let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
-        return Ok(Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None });
+        return Ok(editable_copy(name, format, a));
     }
     if matches!(format.id, "psd" | "psb") {
         return load_psd_art(name, format, &src, p, cmd, &opts, psd);
@@ -1350,16 +1491,16 @@ fn needs_guides(n: &Node) -> bool {
 fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
     let keep_guides = keep_guides || needs_guides(n);
     let mut kept: Option<Vec<Arc<Node>>> = None;
-    let (children, clip) = match &n.kind {
-        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => (&children[..], *clip),
-        NodeKind::Intertwine { children } => (&children[..], false),
-        _ => (&[][..], false),
+    let children = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => &children[..],
+        _ => &[][..],
     };
-    let stays = usize::from(clip || n.extras().shaper.is_some());
-    for (index, child) in children.iter().enumerate().skip(stays) {
-        if (child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child)) {
+    let stays = n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0));
+    for (index, child) in children.iter().enumerate() {
+        let looked_at = Some(index) != stays;
+        if looked_at && ((child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child))) {
             kept.get_or_insert_with(|| children[..index].to_vec());
-        } else if let Some(new) = without_left_out(child, keep_guides) {
+        } else if let Some(new) = looked_at.then(|| without_left_out(child, keep_guides)).flatten() {
             kept.get_or_insert_with(|| children[..index].to_vec()).push(Arc::new(new));
         } else if let Some(kept) = &mut kept {
             kept.push(child.clone());
@@ -1428,6 +1569,8 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
             return Ok(node);
         }
     };
+    // Clipping paths go on top of the art they clip, as in an opened document.
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(l.name);
     Ok(node)
 }
@@ -1450,6 +1593,8 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
         children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
     }
     let mut node = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+    // Clipping paths go on top of the art they clip, as in an opened document.
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(name);
     Ok(node)
 }
@@ -1516,12 +1661,12 @@ fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image
 /// raster or DCS image (`new_image`), except a DCS file's plates; else `old` itself.
 fn replace_measured<'a>(d: &Document, old: &'a Node, new_image: bool) -> &'a Node {
     match &old.kind {
-        NodeKind::Group { children, clip: true } if new_image => match &children[..] {
-            [path, image] if matches!(path.kind, NodeKind::Path { clipping: true, .. }) => match &image.kind {
+        NodeKind::Group { children, clip: true } if new_image => match super::links::lone_clip(children) {
+            Some((_, _, image)) => match &image.kind {
                 NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| !b.is_separated() || b.is_psd_separated()) => image,
                 _ => old,
             },
-            _ => old,
+            None => old,
         },
         _ => old,
     }
@@ -1562,7 +1707,9 @@ fn with_corners(mut node: Node, q: [Point; 4]) -> Option<Node> {
     match &mut node.kind {
         NodeKind::Image(_) => node.set_image_corners(q).ok()?,
         NodeKind::Group { children, clip: true } => {
-            let [path, image] = &mut children[..] else { return None };
+            let clip = vectorcraft_doc::clipping_path_in(children)?;
+            let [a, b] = &mut children[..] else { return None };
+            let (path, image) = if clip == 0 { (a, b) } else { (b, a) };
             let image = Arc::make_mut(image);
             let NodeKind::Image(im) = &image.kind else { return None };
             if !Homography::affine_is_invertible(im.xf) {
@@ -1613,6 +1760,10 @@ pub struct PlaceJob {
     /// until the file is placed, or those [`PlaceJob::read`] read, which it keeps only when inks of an
     /// image became RGB and for an HP-GL plot, whose pages are chosen again where it is placed.
     bytes: Option<Arc<Vec<u8>>>,
+    /// The file `path` names, which [`PlaceJob::read`] left on disk
+    /// ([`fileio::importer::place_in_parts`]). It is kept only when inks of an image became RGB. When the
+    /// file has changed by the time it is decoded again, the art keeps the colors it has.
+    file: Option<fileio::OpenFile>,
     /// Whether [`Self::read`] reads the bytes at `path`.
     read_path_bytes: bool,
     /// The bytes [`PlaceJob::read`] read of a drawing that placing it can read again
@@ -1682,10 +1833,16 @@ impl PlaceJob {
         let given = self.bytes.is_some();
         if !given {
             self.stamp = str_param(&self.params, "path").and_then(fileio::source_stamp);
-            self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?;
+            self.file = fileio::importer::place_in_parts(&self.params, PLACE)?;
+            if self.file.is_none() {
+                self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?;
+            }
             self.read_path_bytes = self.bytes.is_some();
         }
         let (loaded, psd, inks) = self.decode()?;
+        if inks.is_none() {
+            self.file = None;
+        }
         if !given && inks.is_none() && loaded.format.id != "hpgl" {
             self.first_bytes = self.bytes.take().filter(|_| loaded.board.is_some());
         }
@@ -1698,7 +1855,8 @@ impl PlaceJob {
     /// the colors those have. A linked placed document gives none: its art is kept apart from the color
     /// settings, and reading the file again gives the same art.
     fn decode(&self) -> Result<(Loaded, PsdPlaceInfo, Option<fileio::InkColors>)> {
-        let read = || load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_ref(), self.limit, Some(&self.xrefs));
+        let given = self.file.as_ref().map(Given::File).or(self.bytes.as_ref().map(Given::Bytes));
+        let read = || load_sliced(&self.params, PLACE, self.target, true, given, self.limit, Some(&self.xrefs));
         let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
         let (mut loaded, psd) = read?;
         if let Some(link) = &mut loaded.link {
@@ -1734,7 +1892,8 @@ impl PlaceJob {
         let through = super::colormgmt::doc_cms(doc);
         let read = |bytes: Option<&Arc<Vec<u8>>>| {
             let read = cms::with_active(Arc::clone(&through), || {
-                load_into(&self.params, PLACE, target, true, bytes, &mut PsdPlaceInfo::default(), (placed, limit, Some(&self.xrefs)))
+                let given = bytes.map(Given::Bytes);
+                load_into(&self.params, PLACE, target, true, given, &mut PsdPlaceInfo::default(), (placed, limit, Some(&self.xrefs)))
             });
             crate::cancel::check()?;
             read
@@ -1828,6 +1987,7 @@ impl PlaceRead {
     #[cfg(test)]
     pub(crate) fn with_file_now(mut self, bytes: Vec<u8>) -> Self {
         self.job.bytes = Some(fileio::share_file(bytes));
+        self.job.file = None;
         self
     }
 
@@ -2175,6 +2335,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         limit,
         policies,
         bytes: None,
+        file: None,
         read_path_bytes: false,
         first_bytes: None,
         xrefs: KeptXrefs::default(),
@@ -2367,6 +2528,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     }
     let vector = matches!(loaded.art, Art::Vector { .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
+        // Read before the replaced object goes: whether it is the clipping path of its clip.
+        let clipped_by = old.filter(|old| d.parent_of(*old).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == *old));
         // The replaced object goes first, so the names that it gives for missing graph designs are free.
         let replaced = match old {
             Some(old) => {
@@ -2399,6 +2562,11 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             node.geometric_bounds_with(&symbols)
         }
         .unwrap_or_default();
+        // Art placed for a clipping path clips in its place.
+        if let Some(path) = clipped_by {
+            node.set_clipping_path(true);
+            d.clipping_replacements.push((path, node.id));
+        }
         let id = d.insert(into, index, node)?;
         super::links::note_new_links(d, id);
         // `parent` is no tracing before the art goes in (`art_parent`); an image first in an
@@ -2423,7 +2591,10 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     // take.
     if file_clipped {
         let image = s.doc()?.doc.node(id).and_then(|n| match &n.kind {
-            NodeKind::Group { children, clip: true } => children.get(1).filter(|c| matches!(c.kind, NodeKind::Image(_))).map(|c| c.id),
+            NodeKind::Group { children, clip: true } => vectorcraft_doc::split_clipping_path(children)
+                .and_then(|(_, mut clipped)| clipped.next())
+                .filter(|c| matches!(c.kind, NodeKind::Image(_)))
+                .map(|c| c.id),
             _ => None,
         });
         if let Some(image) = image {

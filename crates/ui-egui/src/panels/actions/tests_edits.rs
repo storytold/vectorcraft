@@ -759,3 +759,13 @@ fn view_and_window_steps_are_named_by_their_menu_items() {
         assert_eq!(host.step_label(&ActionStep::new(command, params.clone())), want, "{command} {params}");
     }
 }
+
+/// The step of a panel that the Window menu lists in a submenu is named by the path in the layout the menu has.
+#[test]
+fn a_window_step_follows_the_layout_of_the_window_menu() {
+    let mut app = new_app();
+    let step = ActionStep::new("window.panel", json!({"panel": "colorGuide", "toggle": true}));
+    assert_eq!(ActionHost::of(&mut app).step_label(&step), "Window › Color Tools › Color Guide");
+    app.run("window.panelsInOneList", json!({})).unwrap();
+    assert_eq!(ActionHost::of(&mut app).step_label(&step), "Window › Color Guide");
+}
