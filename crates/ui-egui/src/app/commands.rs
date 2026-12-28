@@ -38,6 +38,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     if matches!(
         id,
         "cut.export"
+            | "cut.exportPdfs"
             | "dataset.next"
             | "dataset.prev"
             | "dataset.select"
@@ -637,11 +638,9 @@ impl VectorcraftApp {
     fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool, ended: &mut Vec<String>) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
         // Save validates its parameters before it can apply a draft. In debug builds, validate
-        // the app's other calls here too (#1442). Saved steps keep their historical keys.
-        if (cfg!(debug_assertions) || saving_draft)
-            && !self.session.replaying()
-            && let Err(e) = menus::check_params(&self.session, id, &params)
-        {
+        // the app's other calls here too (#1442); in other builds, and for saved
+        // steps, which keep their historical keys, only the files they name.
+        if let Err(e) = menus::check_call(&self.session, id, &params, cfg!(debug_assertions) || saving_draft) {
             if id == "file.newProfiles.applyDefaults" {
                 self.set_profile_defaults_status(&e);
             }
@@ -911,6 +910,7 @@ impl VectorcraftApp {
             self.ui.status = error.to_string();
             // New also when it repeats the message from before the work in progress.
             self.ui.status_before_work = None;
+            crate::start_notices::error_shown(&mut self.ui);
             self.ui.profile_defaults_warning = None;
             if id == "script.run" {
                 crate::script_runs::keep_failure_name(self);
@@ -1112,6 +1112,24 @@ impl VectorcraftApp {
         self.status(warnings.join("; "));
         if warnings.len() > 1 {
             self.ui.status_command_warnings = Some((self.ui.status.clone(), warnings.iter().map(|note| (*note).to_owned()).collect()));
+        }
+    }
+
+    /// Show `notice` before the message the status bar shows now, so a start with several notices keeps all of them.
+    /// The status bar cuts a line that does not fit at its end and shows the whole of it on hover. Only the message's
+    /// text is kept, without the list of notes a save, an open or a script gave with it.
+    pub fn status_first(&mut self, notice: impl Into<String>) {
+        let mut notices = self.status_parts();
+        notices.insert(0, notice.into());
+        self.status_with_command_warnings(&notices.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    /// The notices the status bar shows now ([`Self::status_first`]), or its one message; none when it is empty.
+    pub(crate) fn status_parts(&self) -> Vec<String> {
+        match &self.ui.status_command_warnings {
+            Some((status, notices)) if *status == self.ui.status => notices.clone(),
+            _ if self.ui.status.is_empty() => Vec::new(),
+            _ => vec![self.ui.status.clone()],
         }
     }
 

@@ -3,8 +3,10 @@
 //! not an undo step, and is not saved with the document. These commands are not journaled: an
 //! action or a replay naming entries by id would name another document's list.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
-use vectorcraft_doc::Lock;
+use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
 
@@ -16,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Action Studio List",
             [],
             None,
-            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
+            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?, ranOnStroke?: id of the preceding hand-drawn stroke entry that the command ran on}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
             has_doc,
             list
         ),
@@ -278,6 +280,119 @@ fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
 /// recorded step flattens so playback treats it as the recorded run did.
 const STEP_FLAGS: [&str; 3] = ["standalonePaints", crate::cmd::fileio::RESTORED_SELECTION, crate::cmd::fileio::KEEP_NEW_ART_PAINTS];
 
+/// `command` with `params`, drawn by hand while Select Newly Drawn Objects is off, as the list
+/// records it with the preference on. The list leaves selection changes out, so the entries after a
+/// drawing act on the new art only when the drawing selects it. The `select: false` of a drawing
+/// and the steps that select the prior art again go, and a shape trail becomes the batch it was.
+pub(crate) fn selecting_new_art(command: &str, mut params: Value) -> (&str, Value) {
+    let command = if command == "shape.drawTrail" { "command.batch" } else { command };
+    if command != "command.batch" {
+        crate::tooling::select_on_shape_draw(command, &mut params);
+    } else if let Some(steps) = params.get_mut("commands").and_then(Value::as_array_mut) {
+        steps.retain(|step| step[crate::cmd::fileio::RESTORED_SELECTION] != true);
+        // A step of its own (`standalonePaints`) is a drawing on show or a command run on it. The
+        // restoring steps put its selection back, so any `select: false` in it is the command's own.
+        for step in steps.iter_mut().filter(|step| step["standalonePaints"] != true) {
+            let id = step["command"].as_str().unwrap_or_default().to_string();
+            if let Some(params) = step.get_mut("params") {
+                crate::tooling::select_on_shape_draw(&id, params);
+            }
+        }
+    }
+    (command, params)
+}
+
+/// The commands of the tools with a Keep Selected option: the Pencil, the Paintbrush and the Blob Brush.
+const STROKES: [&str; 3] = ["path.freehand", "brush.freehand", "path.blob"];
+
+/// Is `command` with `params` a stroke that leaves its art unselected (Keep Selected off)?
+pub(crate) fn is_unselected_stroke(command: &str, params: &Value) -> bool {
+    STROKES.contains(&command) && params["keepSelected"] == false
+}
+
+/// The art a stroke command drew or changed.
+pub(crate) fn stroke_art(command: &str, result: &Value) -> Option<NodeId> {
+    result.get("id").filter(|_| STROKES.contains(&command)).and_then(Value::as_u64).map(NodeId)
+}
+
+/// A recorded hand-drawn stroke with Keep Selected off.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingStroke {
+    /// The stroke's entry in the list.
+    pub(crate) entry: u64,
+    /// The object the stroke drew or changed.
+    pub(crate) art: NodeId,
+}
+
+/// How a selection holds a stroke's art.
+enum StrokeSelection {
+    Alone,
+    WithOthers,
+    Unselected,
+}
+
+/// The selection of the newest recorded stroke before a command ran.
+pub(crate) struct StrokeSelectionSnapshot {
+    doc_uid: u64,
+    entry: u64,
+    /// The stroke's art and the groups and layer it is in.
+    holders: Vec<NodeId>,
+    selection: StrokeSelection,
+}
+
+impl StrokeSelectionSnapshot {
+    /// Capture how the starting selection includes the pending stroke, if it is the newest entry.
+    pub(crate) fn capture(st: &crate::DocState, doc: &Document, selection: &Selection) -> Option<Self> {
+        let stroke = st.pending_stroke.as_ref().filter(|stroke| st.action_studio.is_newest_entry(stroke.entry))?;
+        let holders = doc.ancestry(stroke.art)?;
+        let selection = if selection.objects == [stroke.art] {
+            StrokeSelection::Alone
+        } else if selection.contains_object(doc, stroke.art) {
+            StrokeSelection::WithOthers
+        } else {
+            StrokeSelection::Unselected
+        };
+        Some(Self { doc_uid: st.uid, entry: stroke.entry, holders, selection })
+    }
+
+    /// Return the stroke's entry if the command ran on it and it is still the newest entry.
+    pub(crate) fn entry_for(self, st: &crate::DocState, command: &str, params: &Value) -> Option<u64> {
+        let drops_target = matches!(self.selection, StrokeSelection::WithOthers) && merges_only_with_selection(command, params);
+        let ran_on = !drops_target && self.targeted_by(command, params);
+        (ran_on && self.doc_uid == st.uid && st.action_studio.is_newest_entry(self.entry)).then_some(self.entry)
+    }
+
+    /// Did `command` with `params`, or a step of it when it is a batch, run on the stroke? One with
+    /// `ids` or a numeric `id` ran on those objects, whatever was selected, and one with
+    /// `defaultsOnly` ran on none.
+    fn targeted_by(&self, command: &str, params: &Value) -> bool {
+        if command == "command.batch" {
+            let steps = params["commands"].as_array().map_or(&[][..], Vec::as_slice);
+            return steps.iter().any(|step| self.targeted_by(step["command"].as_str().unwrap_or_default(), &step["params"]));
+        }
+        if super::paint::asks_defaults_only(params) {
+            return false;
+        }
+        let holds = |id: &Value| id.as_u64().is_some_and(|id| self.holders.contains(&NodeId(id)));
+        match (&params["ids"], &params["id"]) {
+            (Value::Array(ids), _) => ids.iter().any(holds),
+            (_, id @ Value::Number(_)) => holds(id),
+            _ => !matches!(self.selection, StrokeSelection::Unselected),
+        }
+    }
+}
+
+/// Merging only with the selection needs the stroke picked alone so playback preserves the merge target.
+fn merges_only_with_selection(command: &str, params: &Value) -> bool {
+    match command {
+        "path.blob" => params["mergeOnlySelection"] == true,
+        "command.batch" => params["commands"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| step["command"].as_str().is_some_and(|command| merges_only_with_selection(command, &step["params"])))
+        }),
+        _ => false,
+    }
+}
+
 /// What a recorded `command.batch` carries into the steps it flattens into. Restrictions
 /// combine with each nested batch's own as the runner combines them: file access ANDs (an
 /// outer `false` confines every step), save-path requirements OR. The artboard is the
@@ -414,7 +529,7 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
 /// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
 /// resolves the recorded batch's artboard into each step's own parameter, as the batch
 /// runner would resolve its outer artboard at playback.
-fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
+fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<Value> {
     fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<Value>) {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
         if command != "command.batch" {
@@ -488,10 +603,27 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
             }
         }
     }
+    let mut later_marks = HashSet::new();
+    let selecting: Vec<_> = steps
+        .iter()
+        .rev()
+        .map(|entry| {
+            let selects = later_marks.remove(&entry.id) && matches!(entry.params["keepSelected"], Value::Null | Value::Bool(false));
+            later_marks.extend(entry.ran_on_stroke);
+            selects
+        })
+        .collect();
     let mut out = Vec::new();
     let carry = Carry { file_access: true, require_save_path: false, artboard: None };
-    for (command, params) in steps {
-        expand(s, json!({ "command": command, "params": params }), &carry, &mut out);
+    for (entry, selects) in steps.iter().zip(selecting.into_iter().rev()) {
+        let mut params = entry.params.clone();
+        if selects && let Some(fields) = params.as_object_mut() {
+            fields.insert("keepSelected".into(), Value::Bool(true));
+            if fields.get("select").and_then(Value::as_bool) == Some(false) {
+                fields.remove("select");
+            }
+        }
+        expand(s, json!({ "command": entry.command, "params": params }), &carry, &mut out);
     }
     out
 }
@@ -549,9 +681,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let id = u64_req(p, "id", C)?;
     let live = &s.doc()?.action_studio;
     let (name, steps) = if let Some(entry) = live.find_entry(id) {
-        (entry.name.clone(), live.steps(id))
+        (entry.name.clone(), live.entries_to_play(id))
     } else if let Some(group) = live.find_group(id) {
-        (group.name.clone(), live.steps(id))
+        (group.name.clone(), live.entries_to_play(id))
     } else {
         return Err(bad(C, format!("no Action Studio item {id}")));
     };
@@ -573,7 +705,7 @@ fn steps(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Action Studio item {id}")));
     };
-    let steps = flattened_steps(s, live.steps(id));
+    let steps = flattened_steps(s, live.entries_to_play(id));
     Ok(json!({ "name": name, "steps": steps }))
 }
 

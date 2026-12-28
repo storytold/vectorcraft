@@ -244,6 +244,8 @@ pub struct Session {
     /// Set while saved steps play ([`Session::replay`]): [`Session::execute`] then takes keys the
     /// command's params description doesn't name instead of refusing them.
     replaying: bool,
+    /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
+    drawn_by_hand: bool,
     /// Set when a command that draws a shape was journaled outside saved steps
     /// ([`Session::take_shape_drawn`]).
     shape_drawn: bool,
@@ -736,6 +738,9 @@ pub struct Session {
     /// [`Session::deferred_transform_box`]); cleared when the preview params change or the
     /// interaction ends.
     pub(crate) deferred_overlay_cache: Option<tooling::DeferredFeedback>,
+    /// The outlines of the art as it was before the drag in progress, kept between frames
+    /// ([`Session::overlays`]).
+    pub(crate) original_outlines: Option<tooling::OriginalOutlines>,
     /// The walker threads a folder search starts; `None`: [`cmd::findfiles::threads`]. Tests set
     /// it.
     pub search_threads: Option<usize>,

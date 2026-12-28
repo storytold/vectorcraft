@@ -523,6 +523,16 @@ fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
     assert!(stored["commands"][0]["params"].get("originRel").is_some(), "direct batch keeps originRel: {stored}");
 }
 
+/// An action leaves out the paths a drag moved with the selected ones, and their references with them:
+/// a reference to an id that is not there stops the playback.
+#[test]
+fn values_only_a_replay_reads_leave_a_step_with_their_references() {
+    let mut step = json!({ "dx": 5, "dy": 0, "ids": [1], "with": [{ "id": 2, "anchors": [[0, 0]] }],
+        "pickedArt": { "/ids/0": "a:0/2", "/with/0/id": "a:1/2" } });
+    crate::command_sets::strip_replay_only("path.moveAnchors", &mut step);
+    assert_eq!(step, json!({ "dx": 5, "dy": 0, "ids": [1], "pickedArt": { "/ids/0": "a:0/2" } }));
+}
+
 /// A played move acts on the selection, without the ids it was recorded with or their references.
 #[test]
 fn a_batch_with_references_to_new_art_plays_back_on_the_selection() {
@@ -654,6 +664,52 @@ fn played_corner_scale_keeps_second_objects_fixed_corner_in_place() {
     let after4 = s.doc().unwrap().doc.bounds_of(&[NodeId(fourth)], false).unwrap();
     assert!((after4.x0 - 500.0).abs() < 1e-6 && (after4.y0 - 500.0).abs() < 1e-6, "matrix scale fixed corner stayed at (500, 500): {after4:?}");
     assert!((after4.width() - 80.0).abs() < 1e-6 && (after4.height() - 120.0).abs() < 1e-6, "{after4:?}");
+}
+
+/// Drawings lose the `select: false` they run with while Select Newly Drawn Objects is off, and a
+/// batch loses the steps that select the prior art again. Other params and commands stay.
+#[test]
+fn drawings_are_recorded_selecting_their_art() {
+    let rect = |select: Value| json!({ "command": "shape.rectangle", "params": { "x": 1, "select": select } });
+    let drawn = json!({ "command": "shape.rectangle", "params": { "x": 1 } });
+    let pick = json!({ "command": "select.set", "params": { "ids": [7] } });
+    let restored = json!({ "command": "select.set", "params": { "ids": [7] }, "restoredSelection": true });
+    let mut own = rect(json!(false));
+    own["standalonePaints"] = json!(true);
+    for (command, params, recorded_command, recorded) in [
+        ("command.batch", json!({ "commands": [own] }), "command.batch", json!({ "commands": [own] })),
+        ("shape.spiral", json!({ "cx": 1, "select": false }), "shape.spiral", json!({ "cx": 1 })),
+        ("shape.spiral", json!({ "cx": 1, "select": true }), "shape.spiral", json!({ "cx": 1, "select": true })),
+        ("perspective.draw", rect(json!(false)), "perspective.draw", drawn.clone()),
+        ("document.find", json!({ "select": false }), "document.find", json!({ "select": false })),
+        ("shape.drawTrail", json!({ "commands": [drawn, drawn] }), "command.batch", json!({ "commands": [drawn, drawn] })),
+        ("command.batch", json!({ "commands": [rect(json!(false)), pick, restored] }), "command.batch", json!({ "commands": [drawn, pick] })),
+    ] {
+        assert_eq!(crate::cmd::actionstudio::selecting_new_art(command, params), (recorded_command, recorded));
+    }
+}
+
+/// A drawing command run directly keeps its `select: false` and `keepSelected: false`, with Select
+/// Newly Drawn Objects on or off.
+#[test]
+fn a_direct_drawing_is_recorded_with_its_own_selection_params() {
+    for select_new in [true, false] {
+        let mut s = session_with_doc();
+        s.prefs.select_newly_drawn_objects = select_new;
+        s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60, "select": false })).unwrap();
+        let entry = entry_id(&mut s, "shape.rectangle");
+        let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
+        assert_eq!(steps["steps"][0]["params"]["select"], json!(false), "select new: {select_new}");
+        let blob = s.execute("path.blob", &json!({ "points": [[100, 100], [150, 100]], "keepSelected": false })).unwrap()["id"].clone();
+        let entry = entry_id(&mut s, "path.blob");
+        let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
+        assert_eq!(steps["steps"][0]["params"]["keepSelected"], json!(false), "select new: {select_new}");
+        // A command run on it does not link to it, as one does to a stroke drawn by hand.
+        s.execute("select.set", &json!({ "ids": [blob] })).unwrap();
+        s.execute("object.move", &json!({ "dx": 10, "dy": 0 })).unwrap();
+        let moved = entry_id(&mut s, "object.move");
+        assert_eq!(s.doc().unwrap().action_studio.find_entry(moved).unwrap().ran_on_stroke, None, "select new: {select_new}");
+    }
 }
 
 #[test]

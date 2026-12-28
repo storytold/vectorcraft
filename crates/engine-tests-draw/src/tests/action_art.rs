@@ -182,6 +182,70 @@ fn steps_that_name_new_art_in_their_own_params_play_on_the_art_of_the_run() {
     assert_eq!(bounds(&play, new).x0, bounds(&s, newest(&s)).x0);
 }
 
+/// A dragged handle, a line that continues a path and a connector name their objects inside other
+/// params: playback acts on the ones of the run, not on the art with the recorded ids.
+#[test]
+fn steps_that_name_new_art_inside_other_params_play_on_the_art_of_the_run() {
+    let (mut s, _) = seeded();
+    let steps = recorded(&mut s, |s| {
+        let mut make = |command: &str, params: Value| s.execute(command, &params).unwrap()["id"].as_u64();
+        let curve = make("path.create", json!({"d": "M100 100 C100 150 200 150 200 100"})).unwrap();
+        make("path.moveHandles", json!({"handles": [{"id": curve, "anchor": 0, "which": "out"}], "dx": 0, "dy": 40}));
+        let end = json!({"id": curve, "end": "end"});
+        make("shape.line", json!({"x1": 200, "y1": 100, "x2": 260, "y2": 100, "join": true, "joinStart": end}));
+        let shape = make("shape.rectangle", json!({"x": 100, "y": 200, "width": 40, "height": 40})).unwrap();
+        make("connector.create", json!({"start": [300, 300], "end": {"object": shape, "port": "right"}}));
+    });
+    let places: Vec<String> =
+        steps.iter().filter_map(|(_, params)| params.get(PICKED_ART)?.as_object()).flat_map(|picked| picked.keys().cloned()).collect();
+    assert_eq!(places, ["/handles/0/id", "/joinStart/id", "/end/object"]);
+
+    // The bounds of the first layer's objects from number `from` on.
+    let drawn = |s: &Session, from: usize| -> Vec<Rect> {
+        s.doc().unwrap().doc.layers[0].children().unwrap()[from..].iter().map(|n| n.geometric_bounds().unwrap()).collect()
+    };
+    let (mut play, _) = other_document();
+    let (there, earlier) = (objects(&play), drawn(&play, 0));
+    play.replay("command.batch", &batch(&steps)).unwrap();
+    assert_eq!(objects(&play), there + 3, "the curve with its line, the rectangle and the connector");
+    assert_eq!(drawn(&play, there), drawn(&s, 1));
+    assert_eq!(drawn(&play, 0)[..there], earlier, "other art stays");
+    let children = play.doc().unwrap().doc.layers[0].children().unwrap();
+    let bound = children[there + 2].extras().connector.and_then(|connector| connector.end).unwrap();
+    assert_eq!(bound.object, children[there + 1].id);
+}
+
+/// A user slice is no object of the layers, but it has an id that a later step can name.
+#[test]
+fn a_step_that_names_a_new_slice_plays_on_the_slice_of_the_run() {
+    let (mut s, _) = seeded();
+    let steps = recorded(&mut s, |s| {
+        let slice = s.execute("object.slice.create", &json!({"x": 100, "y": 100, "width": 50, "height": 40})).unwrap()["id"].clone();
+        s.execute("object.slice.move", &json!({"slices": [slice], "dx": 30, "dy": 0})).unwrap();
+    });
+    assert!(steps[picking(&steps)].1[PICKED_ART]["/slices/0"].is_string());
+
+    let (mut play, _) = other_document();
+    play.replay("command.batch", &batch(&steps)).unwrap();
+    let rects = |s: &Session| s.doc().unwrap().doc.slices.iter().map(|slice| slice.rect).collect::<Vec<_>>();
+    assert_eq!(rects(&play), [Rect::new(130.0, 100.0, 180.0, 140.0)]);
+    assert_eq!(rects(&play), rects(&s));
+}
+
+/// A list can name art from before the recording beside new art, as in a drag of the handles of two
+/// paths: the step then keeps its recorded ids.
+#[test]
+fn a_step_that_also_names_older_art_in_a_list_keeps_its_recorded_ids() {
+    let (mut s, seed) = seeded();
+    let steps = recorded(&mut s, |s| {
+        let drawn = draw_rectangle(s);
+        let handles = [seed, drawn].map(|id| json!({"id": id.0, "anchor": 0, "which": "out"}));
+        s.execute("path.moveHandles", &json!({"handles": handles, "dx": 5, "dy": 5})).unwrap();
+    });
+    let (_, params) = steps.iter().find(|(command, _)| command == "path.moveHandles").unwrap();
+    assert!(params.get(PICKED_ART).is_none(), "{params}");
+}
+
 /// Objects inside a group that the action made are named by their place among them.
 #[test]
 fn a_pick_inside_a_group_of_new_art_plays_on_the_same_object_of_the_run() {
@@ -450,6 +514,36 @@ fn the_art_of_a_batch_that_visits_another_document_is_kept() {
     let (mut play, _) = two_documents(other_document());
     play.replay("command.batch", &batch(&steps)).unwrap();
     assert_eq!((selected(&play), bounds(&play, newest(&play)).x0), (vec![newest(&play)], 140.0));
+}
+
+/// Canceling an undo group takes only its own steps out of a batch that also drew in another
+/// document: a later step still finds the art of the step that stays.
+#[test]
+fn a_batch_keeps_the_art_of_its_other_steps_when_an_undo_group_is_canceled() {
+    let (mut s, _) = seeded();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let there = objects(&s);
+    let steps = recorded(&mut s, |s| {
+        s.begin_undo_group();
+        let rect = json!({"x": 30, "y": 30, "width": 20, "height": 20, "select": false});
+        let commands = json!([
+            {"command": "shape.rectangle", "params": rect},
+            {"command": "document.activate", "params": {"index": 1}},
+            {"command": "shape.rectangle", "params": rect}
+        ]);
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        s.end_undo_group(true);
+        let kept = newest(s);
+        select(s, &[kept]);
+    });
+    let first = s.documents()[0].doc.layers[0].children().map_or(0, |c| c.len());
+    assert_eq!(first, there, "the cancel takes the first rectangle back");
+    let (_, params) = steps.iter().find(|(command, _)| command == "command.batch").unwrap();
+    let drew: Vec<&Value> = params["commands"].as_array().unwrap().iter().filter(|step| step["command"] == "shape.rectangle").collect();
+    assert_eq!(drew.len(), 1, "{params}");
+    let mark = drew[0]["params"][MADE_ART][0].as_str().unwrap();
+    assert_eq!(steps[picking(&steps)].1[PICKED_ART], json!({"/ids/0": format!("{mark}:0/1")}));
 }
 
 /// The ids of a drop are those of the document it copies from.

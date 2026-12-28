@@ -28,14 +28,28 @@ pub const PICKED_ART: &str = "pickedArt";
 /// The params that hold one object id, and those that hold a list of them.
 const ID_KEYS: [&str; 2] = ["id", "member"];
 const ID_LIST_KEYS: [&str; 4] = ["ids", "range", "slices", crate::cmd::select::RESTORED_NEW_ART];
+/// The params that hold a list of objects with an `id` each: the points, handles and paths a step acts on.
+const ITEM_LIST_KEYS: [&str; 5] = ["items", "handles", "with", "points", "meshPoints"];
 const OPERAND_KEYS: [&str; 7] = ["target", "group", "layer", "path", "parent", "source", "boundary"];
+/// The operands that are an object holding one id, and that id's key: the paths a drawing tool
+/// continues, joins or redraws, the type a paste goes into, and the shapes a connector binds to.
+const OPERAND_OBJECT_KEYS: [(&str, &str); 8] = [
+    ("connect", "id"),
+    ("extend", "id"),
+    ("redraw", "id"),
+    ("joinStart", "id"),
+    ("joinEnd", "id"),
+    ("into", "id"),
+    ("start", "object"),
+    ("end", "object"),
+];
 
 /// The most bytes one entry of [`PICKED_ART`] adds to an action set file, with the mark it needs on
 /// the step that made the art, and the most that the step's other lines for it add.
 const REFERENCE_BYTES: usize = 300;
 
 /// The objects a step made that are still in the document, in the order they were made: those in art
-/// that was there before, and those inside them.
+/// that was there before, with the user slices, and those inside them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct NewArt {
     roots: Vec<u64>,
@@ -43,7 +57,7 @@ pub(crate) struct NewArt {
 }
 
 impl NewArt {
-    /// The objects of `doc` with an id from `base` on that `skip` does not hold.
+    /// The objects and user slices of `doc` with an id from `base` on that `skip` does not hold.
     fn since(doc: &Document, base: u64, skip: &HashSet<u64>) -> Self {
         fn collect(nodes: &[Arc<Node>], inside: bool, is_new: &impl Fn(u64) -> bool, out: &mut NewArt) {
             for node in nodes {
@@ -58,7 +72,9 @@ impl NewArt {
         }
         let mut out = Self::default();
         if doc.peek_next_id() > base {
-            collect(&doc.layers, false, &|id| id >= base && !skip.contains(&id), &mut out);
+            let is_new = |id: u64| id >= base && !skip.contains(&id);
+            collect(&doc.layers, false, &is_new, &mut out);
+            out.roots.extend(doc.slices.iter().map(|slice| slice.id.0).filter(|&id| is_new(id)));
             out.roots.sort_unstable();
             out.inner.sort_unstable();
         }
@@ -120,6 +136,14 @@ impl EntryArt {
         let ids = |art: &NewArt| (art.roots.capacity() + art.inner.capacity()) * std::mem::size_of::<u64>();
         let steps = self.steps.iter().map(|step| step.mark.capacity() + ids(&step.art)).sum::<usize>();
         ids(&self.art) + self.steps.capacity() * std::mem::size_of::<BatchStepArt>() + steps
+    }
+
+    /// The art of the steps still in a `command.batch` that was rewritten to `params` without some of
+    /// its steps. What the batch made as a whole is left out: its objects are those of its steps.
+    pub(crate) fn of_kept_steps(&self, params: &Value) -> Self {
+        let marks: HashSet<&str> = batch_commands("command.batch", params).iter().flat_map(|step| marks_of(&step["params"])).collect();
+        let steps = self.steps.iter().filter(|step| marks.contains(step.mark.as_str())).cloned().collect();
+        Self { doc: self.doc, art: NewArt::default(), steps }
     }
 }
 
@@ -307,9 +331,12 @@ fn id_places(command: &str, params: &Value) -> Vec<(String, u64)> {
         let ids = params.get(key).and_then(Value::as_array).into_iter().flatten().enumerate();
         ids.filter_map(|(i, id)| Some((format!("/{key}/{i}"), id.as_u64()?))).collect::<Vec<_>>()
     };
-    let items = params.get("items").and_then(Value::as_array).into_iter().flatten().enumerate();
-    let items = items.filter_map(|(i, item)| Some((format!("/items/{i}/id"), item.get("id")?.as_u64()?)));
-    ID_KEYS.into_iter().filter_map(|key| single_id(params, key)).chain(ID_LIST_KEYS.into_iter().flat_map(list)).chain(items).collect()
+    let items = |key: &str| {
+        let items = params.get(key).and_then(Value::as_array).into_iter().flatten().enumerate();
+        items.filter_map(|(i, item)| Some((format!("/{key}/{i}/id"), item.get("id")?.as_u64()?))).collect::<Vec<_>>()
+    };
+    let single = ID_KEYS.into_iter().filter_map(|key| single_id(params, key));
+    single.chain(ID_LIST_KEYS.into_iter().flat_map(list)).chain(ITEM_LIST_KEYS.into_iter().flat_map(items)).collect()
 }
 
 /// Whether the command uses a numeric operand as an id of artwork or a layer.
@@ -326,10 +353,15 @@ fn art_operand(command: &str, key: &str) -> bool {
 
 /// The JSON pointers and values of the step's single object and layer operands.
 fn operand_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item = (String, u64)> + 'a {
-    OPERAND_KEYS
+    let plain = OPERAND_KEYS
         .into_iter()
         .filter(move |key| names_document_art(command, params) && art_operand(command, key))
-        .filter_map(|key| single_id(params, key))
+        .filter_map(|key| single_id(params, key));
+    let objects = OPERAND_OBJECT_KEYS
+        .into_iter()
+        .filter(move |_| names_document_art(command, params))
+        .filter_map(move |(key, id)| Some((format!("/{key}/{id}"), params.get(key)?.get(id)?.as_u64()?)));
+    plain.chain(objects)
 }
 
 /// Marks each of `steps`, the entries of `journal` that an action records with their numbers, that
