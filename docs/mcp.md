@@ -28778,7 +28778,8 @@ number-only rows retain their behavior. A panel that requires sliders declares `
 See [Panel controls](plugins.md#panels) for the bounds and typing policy. No new permission or command authority is
 granted by the slider. A tool plug-in, whose manifest declares `api: 8`
 ([plug-ins](plugins.md#tools)), adds the tool its `plugin.list` entry names in `tool`, `plugin.<id>`, which
-`ui.tool.list` lists in its last group: `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
+`ui.tool.list` lists in its last group, with that id as its `icon` when the plug-in
+[draws its icon itself](plugins.md#a-tools-own-icon): `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
 parameters, keeping the ones not named, and `pointer_gesture` draws with it. A `move` event reaches a tool whose
 manifest declares `api: 10` and lists `ui.hover` ([hover events](plugins.md#hover-events-api-level-10)). At `api: 10` a gesture may also transform the whole selection,
 as `object.transform` does ([transforming the selection](plugins.md#transforming-the-selection-api-level-10)). What a

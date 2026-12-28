@@ -144,6 +144,8 @@ pub fn info(p: &Plugin) -> Option<&'static ToolInfo> {
     }
     let icon = m.icon.as_deref().and_then(|i| plugin::ICONS.iter().copied().find(|k| *k == i)).or_else(|| plugin::ICONS.first().copied())?;
     let id = tool_id(&m.id);
+    // The icon a tool draws itself goes by the tool's id.
+    let icon = if m.icon_svg.is_some() { id } else { icon };
     let name = display_name(&m.name);
     let label = if !name.chars().any(shows) {
         id
@@ -1649,6 +1651,18 @@ mod tests {
         assert!(crate::catalog::all_tools().all(|t| !t.id.starts_with(PREFIX)), "the built-in tools stay as they are");
         let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
         assert_eq!(crate::create("plugin.tools.listed").cursor(&cx(&d, &s, &p), Point::ZERO, Mods::default()), Cursor::Pen);
+    }
+
+    /// A tool that draws its own icon has its id as the icon's name, and the named icon again once
+    /// a version without the drawing takes its place.
+    #[test]
+    fn a_tool_with_its_own_icon_names_it_after_itself() {
+        let svg = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="teal"/></svg>"#;
+        let icon = || crate::tool_info("plugin.tools.drawn").unwrap().icon;
+        answering("tools.drawn", json!({"icon": "star", "iconSvg": svg}), &[("down", "{}")]);
+        assert_eq!(icon(), "plugin.tools.drawn");
+        answering("tools.drawn", json!({"icon": "star"}), &[("down", "{}")]);
+        assert_eq!(icon(), "star");
     }
 
     #[test]
