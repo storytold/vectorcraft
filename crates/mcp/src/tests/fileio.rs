@@ -261,6 +261,7 @@ fn a_tool_path_that_is_not_a_string_is_refused() {
     // The type is checked before Save looks for a document.
     let save = json!({"command": "file.save", "params": {"path": wrong}});
     assert!(Headless::new().call("engine.execute", save).unwrap_err().contains("`path` must be a string"));
+    assert_eq!(Headless::new().call("app.save", json!({"path": wrong})).unwrap_err(), "`path` must be a string");
     assert_eq!(std::fs::read(&own).unwrap(), before, "the document's own file is not written");
     assert_eq!(h.session.documents().len(), 1);
 }

@@ -491,8 +491,9 @@ impl Headless {
     /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
     /// or text item is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
+        let path = opt_text(p, "path")?;
         let st = self.session.active().ok_or("no document")?;
-        let needs_path = opt_text(p, "path")?.is_none() && st.path.is_none();
+        let needs_path = path.is_none() && st.path.is_none();
         if needs_path && !saves_library_graphic(&self.session, SaveMode::Save, p) {
             return Err("missing `path` (document was never saved)".into());
         }

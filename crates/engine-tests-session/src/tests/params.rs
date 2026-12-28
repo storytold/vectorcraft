@@ -142,6 +142,7 @@ fn every_command_refuses_a_file_of_the_wrong_type() {
         ("document.psdInfo", json!({"dataBase64": list}), "`dataBase64` must be a string"),
         ("swatch.library.load", json!({"data": list}), "`data` must be a string"),
         ("dataset.import", json!({"path": "a.csv", "csv": 5}), "`csv` must be a string"),
+        ("clipboard.importSvg", json!({"svg": 5, "dataBase64": "AAAA"}), "`svg` must be a string"),
         ("variable.loadLibrary", json!({"path": "a.xml", "xml": 5}), "`xml` must be a string"),
         ("file.place.queue", json!({"paths": "a.svg", "files": []}), "`paths` must be a list"),
     ] {
@@ -156,6 +157,16 @@ fn every_command_refuses_a_file_of_the_wrong_type() {
     ] {
         assert!(check_params(id, &params).is_ok(), "{id} {params}");
     }
+}
+
+#[test]
+fn a_null_path_opens_inline_svg() {
+    let mut s = Session::new();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#;
+    let params = json!({"path": null, "name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    let opened = s.execute("document.open", &params).unwrap();
+    assert_eq!(opened["format"], "svg");
+    assert_eq!(s.documents().len(), 1);
 }
 
 /// A plug-in command takes a number as its `path` when its manifest says so.
@@ -194,6 +205,21 @@ fn a_save_does_not_run_with_a_path_that_is_a_list() {
         assert!(st.is_dirty(), "{id}");
         assert_eq!(st.doc, before, "{id}: no step ran");
     }
+}
+
+#[test]
+fn a_replayed_save_with_a_path_that_is_a_list_preserves_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("replay-save-path-type");
+    let path = dir.join("own.vectorcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+
+    let error = s.replay("document.save", &json!({"path": [dir.join("x.vectorcraft")]})).unwrap_err().to_string();
+    assert!(error.contains("`path` must be a string"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 /// An export's options: a key no format reads is refused, at the top level and in the PDF objects,

@@ -290,10 +290,13 @@ pub(crate) fn within_asked_roots<T>(
     vectorcraft_engine::file_access::confine(Some(&roots), || run(app))
 }
 
-/// The files `paths` lists in `file.place`'s params `p`: none when it is left out, and an error when one of them is not a
-/// string.
+/// Reads `file.place`'s `paths` as a list of strings. Returns `None` for a missing or null value and an error for other types.
 fn given_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
-    let Some(list) = p.get("paths").and_then(Value::as_array) else { return Ok(None) };
+    let list = match p.get("paths") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("`paths` must be a list".into()),
+    };
     let paths: Option<Vec<String>> = list.iter().map(|path| path.as_str().map(str::to_owned)).collect();
     paths.map(Some).ok_or_else(|| "paths must be strings".into())
 }

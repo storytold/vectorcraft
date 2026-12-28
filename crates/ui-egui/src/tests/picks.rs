@@ -202,6 +202,17 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
     }
 }
 
+#[test]
+fn direct_place_refuses_paths_that_are_not_a_list() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let error = crate::place::run(&mut app, &json!({"paths": "a.svg"})).unwrap_err();
+    assert_eq!(error, "`paths` must be a list");
+    assert!(picker.requests().is_empty());
+    assert!(open_dialogs(&app).is_empty());
+}
+
 /// Save as PDF with View PDF after Saving, asked for by automation without a path: the save panel
 /// it opened answers as automation's, so the PDF is written but not opened in the viewer, even
 /// when a person picked the file. The person's own Save as PDF opens it.

@@ -109,7 +109,6 @@ fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> 
     }
 }
 
-/// Handle a UI command. `None` = not a UI command (the engine handles it).
 /// `params` has only keys the params description of engine command `id` names, or the parameter
 /// error naming the one it doesn't (#1442). The keys of the UI's own commands aren't checked yet: their
 /// descriptions haven't been audited against what they read. A `path` or another file value of theirs

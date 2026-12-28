@@ -513,9 +513,10 @@ impl Session {
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
         // as it runs, against the document the steps before it left (the effects `effect.setParams`
-        // edits). Saved steps played with `replay` aren't checked.
-        if !self.replaying {
-            self.check_params(id, params)?;
+        // edits). Replay accepts old keys and checks file value types, allowing null.
+        match self.replaying {
+            true => cmd::params::check_file_values(id, spec.params, params)?,
+            false => self.check_params(id, params)?,
         }
         // A command with a parameter schema runs only with params that pass it, and with the
         // defaults of omitted values filled in; the journal keeps the params as given. Saved steps

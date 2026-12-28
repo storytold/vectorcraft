@@ -338,6 +338,14 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(none.prepare_place(&p).err().map(|e| e.to_string()), err(none.execute("file.place", &p)));
     let q = json!({"files": [p]});
     assert_eq!(none.prepare_place_queue(&q).err().map(|e| e.to_string()), err(none.execute("file.place.queue", &q)));
+    let mut s = session();
+    let wrong_paths = json!({"paths": "red.png", "files": [p]});
+    let wrong_files = json!({"paths": ["red.png"], "files": p});
+    for (q, message) in [(wrong_paths, "`paths` must be a list"), (wrong_files, "`files` must be a list")] {
+        let expected = s.execute("file.place.queue", &q).unwrap_err().to_string();
+        assert!(expected.contains(message), "{expected}");
+        assert_eq!(s.prepare_place_queue(&q).err().map(|e| e.to_string()), Some(expected));
+    }
 }
 
 /// A read image that is larger than the room it is given is made smaller, a smaller one keeps its size, and a place with
