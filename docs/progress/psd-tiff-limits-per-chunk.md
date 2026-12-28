@@ -1,0 +1,1 @@
+PSD, PSB and TIFF import: the limits on a PSD file's decoded layer pixels, slices, layer comps and combined vector mask points, and on a TIFF's strips and tiles, hold for each chunk of the file, so a file of any size opens while there is free memory. The web app keeps them for the whole file. Headline numbers unchanged.

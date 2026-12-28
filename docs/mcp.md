@@ -22553,7 +22553,7 @@ is long enough for the size it declares; 512 MiB in the web app;
 don't fit. The image decoder reads gray BigTIFFs with extra channels within the usual allowance. An image with a side over
 65,535 pixels is drawn within 2 GiB at most, whatever its format), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
 reduced size"; the document keeps the whole file) or, when it can't be read that way or has more pixels than the
-allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance, or without them for a TIFF refused for how it is laid out, such as one of more than 2,097,152 strips or tiles); `document.open` and `file.place` say the same in their `warnings`, which also count a TIFF's extra channels that aren't shown: those besides one alpha channel, but return an error for a TIFF file refused for its layout; an image of at most 134,217,728 pixels, 33,554,432 in the web app, never has a `note` in `links.list`, also when its TIFF is refused for its layout). `links.info {id?}` is the Link Info: `image.info`'s fields plus
+allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance, or without them for a TIFF refused for how it is laid out, such as one of more than 2,097,152 strips or tiles whose tables the file doesn't hold whole or don't fit the free memory, of more than 8,388,608, or of more than 524,288 in the web app); `document.open` and `file.place` say the same in their `warnings`, which also count a TIFF's extra channels that aren't shown: those besides one alpha channel, but return an error for a TIFF file refused for its layout; an image of at most 134,217,728 pixels, 33,554,432 in the web app, never has a `note` in `links.list`, also when its TIFF is refused for its layout). `links.info {id?}` is the Link Info: `image.info`'s fields plus
 `status`, `format`, the file's `ppi` and the `effectivePpi`, `scale` (% of 100%), `rotation` (degrees,
 counter-clockwise), `placement` and, for a linked file, `fileName`, `location`, `fileSize`, `created`, `modified`.
 With automation read roots, a file outside them has no `path` or `found` in `links.list` and `links.check`, and no
@@ -24644,6 +24644,9 @@ in version 6 and in the descriptor of versions 7 and 8. The rest are VectorCraft
 - Slices the file generated automatically are left out: the document lays out its own auto slices around the
   others. A slice wholly outside the canvas, or without a size, is left out with a warning, and so are slices that
   can't be read; the file's art comes in either way. A file without slices brings no warning.
+- The desktop app reads slices and layer comps in chunks of 10,000. Each additional chunk requires known free
+  memory. Each slice or comp descriptor is limited to 200,000 values. The web app limits each file to 10,000
+  slices and 10,000 layer comps and applies the 200,000-value limit to the whole list.
 
 In the app, File › Open of a PSD or PSB file with two or more layers, or with slices, shows PSD Import Options:
 Convert Layers to Objects (with Import Hidden Layers) or Flatten Layers to a Single Image, and Import Slices, which
@@ -24781,8 +24784,13 @@ The rest are VectorCraft's own rules:
   with a warning, and when the merged image can't be read either, the file is refused with an error.
 
 Each layer's pixels must fit the memory allowed for one image, and the pixels of all the layers and masks, with the
-canvases the merges make, must together fit eight times that; a file past either limit opens as its merged image,
-with a warning. A merge being tried may use the whole of that limit beyond what was read before it. The pixels and
+canvases the merges make, must together fit eight times that for each chunk of them. A file has as many chunks as
+data of its size can hold, one in the web app. Past the first chunk, each layer read, including CMYK transparency,
+and each canvas allocation requires known free memory. Visibility scans have their own allowance of the same
+size. Past their first chunk, they also require known free memory for each read. When these scans run out of
+room, the importer treats the remaining layers as drawing and warns that adjustments and knockouts may be
+affected. When the layer data or canvases exceed their limits or available memory, the file opens as its merged
+image with a warning. A merge being tried may use the whole of that limit beyond what was read before it. The pixels and
 canvases of merges that aren't made, including knockouts that turn out to cut nothing, then count against a second
 limit of the same size instead. The
 canvases one step of a merge holds at once must also fit the memory allowed for one image; when they don't, the

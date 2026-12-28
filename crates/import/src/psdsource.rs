@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use vectorcraft_doc::cmyk::{TooLarge, copied, zeroed};
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::source::{Chunks, Source, SourceError};
 
 use super::psdread::{Header, TRUNCATED, header};
 
@@ -59,8 +59,19 @@ impl<'a> PsdSource<'a> {
 
     /// [`vectorcraft_doc::raster_allowance`] of the file: the most memory decoding it may take.
     pub fn raster_allowance(&self) -> u64 {
+        vectorcraft_doc::allowance_for_len(usize::try_from(self.bytes_of_pixels()).unwrap_or(usize::MAX))
+    }
+
+    /// The chunks of at most `limit` bytes of decoded pixels that data of the file's size can stand for:
+    /// at least one, and one in the web app.
+    pub(super) fn chunks(&self, limit: u64) -> Chunks {
+        Chunks::of(vectorcraft_doc::most_decoded(self.bytes_of_pixels()), limit)
+    }
+
+    /// The size of the file, times the pixels that each byte of its samples holds.
+    fn bytes_of_pixels(&self) -> u64 {
         let pixels_per_byte = if self.header().is_ok_and(|h| h.depth == 1) { 8 } else { 1 };
-        vectorcraft_doc::allowance_for_len(usize::try_from(self.read.len.saturating_mul(pixels_per_byte)).unwrap_or(usize::MAX))
+        self.read.len.saturating_mul(pixels_per_byte)
     }
 }
 

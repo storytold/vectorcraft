@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::ops::Range;
 
-use crate::cmyk::{MAX_TIFF_CHUNKS, zeroed};
+use crate::cmyk::{chunk_tables_fit, zeroed};
 use crate::source::{Source, SourceError};
 use crate::tiff_page::{MAX_DIRECTORIES, MAX_ENTRIES, MAX_SUB_IFDS, shown_page, type_size};
 
@@ -302,7 +302,10 @@ impl<'a> Tables<'a> {
         if offsets.count != lengths.count {
             return Ok(None);
         }
-        let (offsets, lengths) = (self.values(offsets, MAX_TIFF_CHUNKS)?, self.values(lengths, MAX_TIFF_CHUNKS)?);
+        if !chunk_tables_fit(offsets.count) {
+            return Err(Stop::Whole);
+        }
+        let (offsets, lengths) = (self.values(offsets, offsets.count)?, self.values(lengths, lengths.count)?);
         let end = self.source.len();
         let mut spans = Vec::new();
         for (at, len) in offsets.into_iter().zip(lengths).filter(|&(_, len)| len != 0) {
