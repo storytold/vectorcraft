@@ -155,6 +155,48 @@ fn a_trap_takes_no_ink_from_an_object_that_is_not_opaque() {
     }
 }
 
+/// Another selected object outside a group at 50% does not change the trap between two objects in it, and an
+/// object at 0% does not keep a trap away.
+#[test]
+fn a_trap_in_a_group_does_not_depend_on_what_else_is_selected() {
+    let (mut s, a, b) = abutting();
+    let mut add = |x: f64, y: f64, opacity: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("fill", |d, _| {
+            let n = d.node_mut(NodeId(id)).unwrap();
+            n.appearance.set_fill(Paint::solid(YELLOW));
+            n.opacity = opacity as f32;
+            Ok(())
+        })
+        .unwrap();
+        id
+    };
+    let (ground, far) = (add(50.0, 0.0, 1.0), add(200.0, 200.0, 1.0));
+    s.execute("select.set", &json!({"ids": [ground]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({"ids": [ground, a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    let mut count = |ids: &[u64], group_opacity: f32, blue: f32, ground_opacity: f32| {
+        s.edit("opacity", |d, _| {
+            for (id, opacity) in [(group, group_opacity), (b, blue), (NodeId(ground), ground_opacity)] {
+                d.node_mut(id).unwrap().opacity = opacity;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).ok().map_or(0, |r| traps(&s, &r).len());
+        if made > 0 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        made
+    };
+    for ids in [vec![ground, a.0, b.0], vec![ground, a.0, b.0, far]] {
+        assert_eq!(count(&ids, 0.5, 1.0, 1.0), 1, "the blue hides the yellow below it: {ids:?}");
+        assert_eq!(count(&ids, 0.5, 0.5, 1.0), 0, "that yellow shows through the blue: {ids:?}");
+        assert_eq!(count(&ids, 0.5, 0.5, 0.0), 1, "that yellow is not drawn: {ids:?}");
+    }
+}
+
 #[test]
 fn no_adjoining_edges_is_a_clear_error_that_changes_nothing() {
     let (mut s, a, b) = abutting();

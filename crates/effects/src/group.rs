@@ -2975,14 +2975,15 @@ fn pathfinder_pieces(
             };
             taken_in = true;
             // The shapes have the opacity and blend mode of the groups around them, but not their masks.
-            let mut masked = HashSet::new();
-            stack.iter().for_each(|n| crate::trap::masked_members(n, &mut masked));
+            let mut masked = HashMap::new();
+            stack.iter().for_each(|n| crate::trap::add_masked(n, crate::trap::Cover::Opaque, &mut masked));
             let (from, srcs): (Vec<&Node>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
                 .filter_map(|l| {
                     let (path, rule) = geometry(l)?;
                     let source = crate::trap::TrapSource::of(path, rule, l, &l.appearance, doc);
-                    Some((l, crate::trap::TrapSource { opaque: source.opaque && !masked.contains(&l.id), ..source }))
+                    let cover = source.cover.max(masked.get(&l.id).copied().unwrap_or_default());
+                    Some((l, crate::trap::TrapSource { cover, ..source }))
                 })
                 .unzip();
             let options = crate::trap::TrapOptions::from_params(&e.params);

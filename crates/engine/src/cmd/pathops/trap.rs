@@ -10,7 +10,7 @@ use craft_geom::{FillRule, PathData};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
-use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, see_through, trap_appearance, try_traps_between};
+use vectorcraft_render::effects::trap::{Cover, TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
@@ -24,7 +24,9 @@ struct Step {
     opacity: f64,
     /// Whether it [`changes_members_look`].
     look: bool,
-    /// Whether the art below shows through it ([`see_through`]).
+    /// How it shows the art below it.
+    cover: Cover,
+    /// Whether it is at 0% opacity.
     clear: bool,
     /// Whether traps [`stay_outside`].
     closed: bool,
@@ -46,7 +48,8 @@ impl Step {
             id: n.id,
             opacity: if group && !shape { f64::from(n.opacity) } else { 1.0 },
             look: group && changes_members_look(n),
-            clear: see_through(n),
+            cover: Cover::of(n),
+            clear: n.opacity <= 0.0,
             closed: group && stay_outside(n),
             fixed: !group,
             clip: n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned(),
@@ -264,6 +267,17 @@ impl TrapArt {
         common.get(..self.open(common))?.iter().rev().copied().find(|s| self.clips(*s))
     }
 
+    /// How the objects around the shape at `shape` in `shapes` show the art below them, without those that also
+    /// hold the traps between the shapes at `a` and `b`, which change these with the shapes.
+    fn cover_around(&self, shape: usize, (a, b): (usize, usize)) -> Cover {
+        let (a, b) = (self.place(a), self.place(b));
+        let common = a.get(..shared(a, b)).unwrap_or_default();
+        let inside = common.get(..self.open(common)).unwrap_or_default();
+        let place = self.place(shape);
+        let steps = place.iter().skip(shared(inside, place)).filter_map(|s| self.steps.get(*s));
+        steps.map(|s| s.cover).max().unwrap_or_default()
+    }
+
     /// The shapes to make the traps from: one [`Scope`] for each [`Self::clip_around`] a pair of them.
     /// A clip group shows only what is inside its clipping path, but it clips the traps inside it as
     /// well, so those are made from the whole shapes in it, whatever else is selected. Shapes that
@@ -278,8 +292,11 @@ impl TrapArt {
         let mut regions = Regions::new();
         for (i, (shape, _)) in self.shapes.iter().enumerate() {
             let Some(whole) = node_path(shape) else { continue };
-            let source = trap_source(d, shape, (&whole.0, whole.1));
             let place = self.place(i);
+            let mut source = trap_source(d, shape, (&whole.0, whole.1));
+            if place.iter().filter_map(|s| self.steps.get(*s)).any(|s| s.clear) {
+                source.fill = Paint::None;
+            }
             let clips = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
             for (clip, below) in [(None, 0)].into_iter().chain(clips) {
                 let Some(scope) = scopes.get_mut(&clip) else { continue };
@@ -288,16 +305,6 @@ impl TrapArt {
                     scope.sources.push(TrapSource { path, rule, ..source.clone() });
                     scope.shapes.push(i);
                 }
-            }
-        }
-        for scope in scopes.values_mut() {
-            // The groups that all of them and the traps between them are inside change those together.
-            let mut places = scope.shapes.iter().map(|i| self.place(*i));
-            let first = places.next().unwrap_or_default();
-            let common = places.fold(first.len(), |n, place| n.min(shared(first, place)));
-            let inside = self.open(first.get(..common).unwrap_or_default());
-            for (source, i) in scope.sources.iter_mut().zip(&scope.shapes) {
-                source.opaque &= !(inside..self.place(*i).len()).any(|at| self.step_at(self.place(*i), at).is_some_and(|s| s.clear));
             }
         }
         Ok(scopes.into_values().collect())
@@ -336,7 +343,11 @@ impl TrapArt {
         for Scope { clip, sources, shapes } in scopes {
             let shape = |source: usize| shapes.get(source).copied();
             let here = |a, b| shape(a).zip(shape(b)).is_some_and(|(a, b)| self.clip_around(a, b) == *clip);
-            for piece in try_traps_between(sources, options, here)? {
+            let around = |source, (a, b)| match (shape(source), shape(a), shape(b)) {
+                (Some(source), Some(a), Some(b)) => self.cover_around(source, (a, b)),
+                _ => Cover::Opaque,
+            };
+            for piece in try_traps_between(sources, options, here, around)? {
                 let (Some(from), Some(into)) = (shape(piece.from), shape(piece.into)) else { continue };
                 out.push(TrapPiece { from, into, ..piece });
             }

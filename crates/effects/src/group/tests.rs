@@ -195,6 +195,14 @@ fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
     let masked: Change = |n| n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*sq(9, 10.0, Color::WHITE)).clone(), true)));
     let feathered: Change = |n| n.appearance.effects.push(effect("stylize.feather", serde_json::json!({})));
     let faded: Change = |n| n.appearance.fill_mut().unwrap().opacity = 0.5;
+    // A fill of the group itself, on a path of its own for its effect.
+    let own: Change = |n| {
+        let fill = n.appearance.fill_paint();
+        n.appearance.set_fill(Paint::None);
+        *n = Node::group(NodeId(3), vec![Arc::new(n.clone())]);
+        n.appearance.set_fill(fill);
+        n.appearance.fill_mut().unwrap().effects.push(effect("path.offsetPath", serde_json::json!({"offset": 1})));
+    };
     let whole = [0.2, 1.0, 0.5, 0.2];
     let added = [0.2, 0.0, 0.0, 0.0];
     for (what, changes, want) in [
@@ -207,6 +215,8 @@ fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
         ("in a masked group", vec![around, masked], added),
         ("feathered", vec![feathered], added),
         ("in a feathered group", vec![around, feathered], added),
+        ("the fill of a group", vec![own], whole),
+        ("the fill of a masked group", vec![own, masked], added),
     ] {
         let mut member = (*sq(2, 10.0, orange)).clone();
         changes.into_iter().for_each(|change| change(&mut member));

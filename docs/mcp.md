@@ -14735,10 +14735,11 @@ shape's own opacity does not change the trap.
 
 A trap of one solid color into another only adds ink to the art it is made from. Where the color it lies on is CMYK or
 gray and has as much of one of its inks, the trap is a process color with the most of each ink that either has. Where
-that color is RGB or Lab, or the art below shows through its fill or object or a raster effect such as Feather changes it, the trap leaves such an ink out. An edge where the trap adds nothing gets none: between yellow
+that color is RGB or Lab, or the art below shows through its fill or object or Feather fades it, the trap leaves such an ink out. An object that another raster effect changes gets no solid trap on it, as its ink is not known. An edge where the trap adds nothing gets none: between yellow
 and a red with as much yellow, unless `reverseTraps` spreads the red, and one with paper white either way. A trap of an
 RGB or Lab color keeps its own color, because its plates depend on the conversion. On an object that overprints or that the art below shows through, a trap
-keeps clear of the objects below it that have more of an ink, but the command looks only at the selected ones. In PDF/A-2
+keeps clear of the objects below it that have more of an ink, and of those whose ink mixes there by Multiply or another
+blend mode or that a raster effect changes, but the command looks only at the selected ones. The command goes by the order of the objects also in an Intertwine group, and by the color of a fill without the color adjustments of the object. An object at 0% opacity takes no part. In PDF/A-2
 files, which are written without overprint mode 1, a trap still replaces the process inks it doesn't have. When the command finds no
 other edge, it fails with "no edges of different colours meet".
 
