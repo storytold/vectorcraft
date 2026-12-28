@@ -125,10 +125,11 @@ impl FileInput {
 }
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
-/// a reader that takes parts of it, so its caller can leave it on disk ([`FileInput::File`]). `false`
-/// for a file that import options, an importer plug-in or the text readers may take: those are handed
-/// the whole file. A file with a [`Reader::Excerpt`] reader is the exception: its caller leaves it on
-/// disk when `p` picks pages of it, and reads all of it otherwise.
+/// a reader that accepts the file on disk ([`FileInput::File`]). The reader can still read the whole
+/// file, as with `pages: "all"`.
+///
+/// Import options, importer plug-ins and text readers generally require the whole file up front.
+/// For a [`Reader::Excerpt`] reader, the caller leaves the file on disk when `p` picks pages.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     let reader = load::read_in_parts(name, head).map(|format| format.reader);
     let in_parts = match reader {
@@ -139,8 +140,8 @@ pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     in_parts && !crate::cmd::place::opens_as_text(name, head)
 }
 
-/// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader takes
-/// parts of it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options, `whole`
+/// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader accepts
+/// it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options, `whole`
 /// runs first so it can check the importer's size limit before opening the file, unless they pick
 /// pages without naming an importer.
 pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {

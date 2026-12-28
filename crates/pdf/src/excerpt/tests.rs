@@ -52,7 +52,9 @@ fn on_disk<T>(bytes: &[u8], use_file: impl FnOnce(&OpenFile) -> T) -> T {
 /// The excerpt of a file with `bytes` for `pages`.
 fn excerpt_of(bytes: &[u8], pages: &[usize]) -> Option<Vec<u8>> {
     on_disk(bytes, |file| {
-        let excerpt = excerpt(Source::File(file), |_| Some(pages.to_vec())).unwrap();
+        let source = Source::File(file);
+        let excerpt = excerpt(source, |_| Some(pages.to_vec())).unwrap();
+        source.finish().unwrap();
         assert!(!file.is_held_whole());
         excerpt
     })
@@ -164,6 +166,43 @@ fn the_newest_revision_of_a_page_is_read() {
     assert_eq!(imported(&part, 0), imported(&file, 0));
 }
 
+/// An escaped structural key can change the meaning of a dictionary in the whole-file reader.
+#[test]
+fn escaped_page_tree_keys_have_no_excerpt() {
+    let tree = |keys: &str| updated(two_pages(), &[(2, format!("<< /Type /Pages {keys} /Count 2 >>"))]);
+    let plain = tree("/Kids [3 0 R 5 0 R] /Extra#20Name null");
+    let part = excerpt_of(&plain, &[0]).unwrap();
+    assert_eq!(imported(&part, 0), imported(&plain, 0));
+
+    let escaped = tree("/Kids [3 0 R 5 0 R] /Ki#64s [5 0 R 3 0 R]");
+    assert_eq!(excerpt_of(&escaped, &[0]), None);
+}
+
+/// The excerpt's cross-reference stream leaves a missing content reference unresolved.
+#[test]
+fn a_missing_content_object_keeps_its_number_free() {
+    let first = first_extra(2);
+    let missing = first + 3;
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [4 0 R {missing} 0 R] /Resources << /XObject << /Im {first} 0 R >> >> >>"
+    );
+    let file = updated(two_pages(), &[(3, page)]);
+    let part = excerpt_of(&file, &[0]).unwrap();
+    let table = Table::read(Source::Borrowed(&part), MAX_ENTRIES).unwrap();
+    assert_eq!(table.places.get(&(missing as u32)), None);
+    assert_eq!(table.places.keys().next_back().copied(), Some(missing as u32 + 1));
+}
+
+/// The size of a classic section covers every object number listed in that section.
+#[test]
+fn a_classic_table_needs_a_valid_size() {
+    let mut file = two_pages();
+    let size = b"/Size 10";
+    let at = file.windows(size.len()).position(|bytes| bytes == size).unwrap();
+    file.splice(at..at + size.len(), b"/Size 1".iter().copied());
+    assert_eq!(excerpt_of(&file, &[0]), None);
+}
+
 /// A repeated section offset or a new generation of an existing object requires a whole-file read.
 #[test]
 fn repeated_sections_and_conflicting_generations_have_no_excerpt() {
@@ -172,7 +211,7 @@ fn repeated_sections_and_conflicting_generations_have_no_excerpt() {
     let trailer_end = rfind(&file, b">>").unwrap();
     let newer = file.len() + "/Prev 0000000000 ".len();
     file.splice(trailer_end..trailer_end, format!("/Prev {newer:010} ").bytes());
-    append_free_section(&mut file, true, &format!("/Prev {older}"));
+    append_free_section(&mut file, true, 10, &format!("/Prev {older}"));
     write!(file, "startxref\n{newer}\n%%EOF\n").unwrap();
     assert_eq!(excerpt_of(&file, &[0]), None);
 
@@ -284,6 +323,19 @@ fn pages_in_an_object_stream_are_read() {
     assert_eq!(imported(&part, 1), imported(&file, 1));
 }
 
+/// A compressed entry must point to the index of its own object.
+#[test]
+fn a_compressed_entry_at_another_objects_index_has_no_excerpt() {
+    let file = compressed(PNG_XREF, |rows| {
+        let mut rows = rows.to_vec();
+        // The last byte of each predicted row gives the change in the index.
+        rows[3 * 7 + 6] = 2;
+        rows[4 * 7 + 6] = 0;
+        deflated(&rows)
+    });
+    assert_eq!(excerpt_of(&file, &[0]), None);
+}
+
 /// An explicit cross-reference index still needs a valid size that covers its rows.
 #[test]
 fn an_explicit_index_needs_a_valid_size() {
@@ -330,24 +382,24 @@ fn free_rows_count_toward_the_limit_across_sections() {
     for (older_stream, newer_stream) in [(false, false), (true, true), (false, true), (true, false)] {
         let mut file = b"%PDF-1.5\n".to_vec();
         let older = file.len();
-        append_free_section(&mut file, older_stream, "");
+        append_free_section(&mut file, older_stream, 4, "");
         let newer = file.len();
-        append_free_section(&mut file, newer_stream, &format!("/Prev {older}"));
+        append_free_section(&mut file, newer_stream, 4, &format!("/Prev {older}"));
         write!(file, "startxref\n{newer}\n%%EOF\n").unwrap();
         let read = |limit| Table::read(Source::Borrowed(&file), limit).ok().map(|table| table.places.len());
         assert_eq!((read(1), read(3), read(4)), (None, None, Some(0)), "{older_stream}, {newer_stream}");
     }
 }
 
-fn append_free_section(file: &mut Vec<u8>, stream: bool, prev: &str) {
+fn append_free_section(file: &mut Vec<u8>, stream: bool, size: u32, prev: &str) {
     if stream {
         write!(
             file,
-            "3 0 obj\n<< /Type /XRef /Size 4 /Index [0 1 2 1] /W [1 0 0] /Root 1 0 R /Length 2 {prev} >>\nstream\n\0\0\nendstream\nendobj\n"
+            "3 0 obj\n<< /Type /XRef /Size {size} /Index [0 1 2 1] /W [1 0 0] /Root 1 0 R /Length 2 {prev} >>\nstream\n\0\0\nendstream\nendobj\n"
         )
         .unwrap();
     } else {
-        write!(file, "xref\n0 1\n0000000000 65535 f \n2 1\n0000000000 00000 f \ntrailer\n<< /Size 4 /Root 1 0 R {prev} >>\n").unwrap();
+        write!(file, "xref\n0 1\n0000000000 65535 f \n2 1\n0000000000 00000 f \ntrailer\n<< /Size {size} /Root 1 0 R {prev} >>\n").unwrap();
     }
 }
 

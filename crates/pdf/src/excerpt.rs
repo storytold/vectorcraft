@@ -87,6 +87,7 @@ type Step<T> = Result<T, Stop>;
 /// `Ok(None)` requests a whole-file read when `pick` returns `None` or an index past the last page,
 /// the file is encrypted, damaged or short, or the excerpt would leave out less than an eighth.
 /// `Err` reports a source error and should be returned to the caller.
+/// The caller calls [`Source::finish`] before using the bytes to check whether the file changed.
 pub fn excerpt(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Result<Option<Vec<u8>>, SourceError> {
     let excerpt = match read(file, pick) {
         Ok(bytes) => Some(bytes),
@@ -113,7 +114,7 @@ fn read(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Ste
         bodies.push((body, limit));
     }
     unpack(file, &table, &bodies, &mut objects)?;
-    let (mut kept, mut size) = (vec![], 0u64);
+    let mut kept = vec![];
     let images = images_drawn(&table, &objects, pick)?;
     for (row, (body, limit)) in bodies.into_iter().enumerate() {
         check_row(row)?;
@@ -122,15 +123,10 @@ fn read(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Ste
             Some(stream) if stream.image && !images.contains(&body.number) && stream.length(&table, &objects)? >= MIN_LEFT_OUT => Some(stream),
             _ => None,
         };
-        let keep = Kept { number: body.number, start: body.start, end, left_out };
-        size = size.saturating_add(keep.len());
-        kept.push(keep);
-    }
-    if size > len - len / 8 {
-        return Err(Stop::Whole);
+        kept.push(Kept { number: body.number, start: body.start, end, left_out });
     }
     kept.sort_by_key(|k| k.start);
-    write(file, version, &table, &kept, size)
+    write(file, version, &table, &kept, &objects)
 }
 
 /// `len` bytes at `at`.
@@ -185,11 +181,10 @@ impl Trailer {
     /// `None` for one that is damaged, and for that of an encrypted file or of one whose table has a
     /// stream beside it.
     fn of(dict: &Obj<'_>) -> Option<Self> {
-        // A key with an escape could be any of those looked for.
-        if matches!(dict, Obj::Dict { entries, .. } if entries.iter().any(|(key, _)| key.contains(&b'#'))) {
-            return None;
-        }
-        if dict.get(b"Encrypt").is_some() || dict.get(b"XRefStm").is_some() || repeats(dict, &[b"Root", b"Info", b"Prev"]) {
+        if repeats(dict, &[b"Root", b"Info", b"Prev", b"Encrypt", b"XRefStm", b"Size"])
+            || dict.get(b"Encrypt").is_some()
+            || dict.get(b"XRefStm").is_some()
+        {
             return None;
         }
         let info = match dict.get(b"Info") {
@@ -213,10 +208,29 @@ fn reference(dict: &Obj<'_>, key: &[u8]) -> Option<Id> {
     }
 }
 
-/// Whether the dictionary `dict` has one of `keys` twice. Readers differ on which value counts.
+/// Whether `dict` repeats or escapes any of `keys`. Readers differ on which value counts.
 fn repeats(dict: &Obj<'_>, keys: &[&[u8]]) -> bool {
     let Obj::Dict { entries, .. } = dict else { return false };
     keys.iter().any(|key| entries.iter().filter(|(k, _)| k == key).count() > 1)
+        || entries.iter().any(|(key, _)| key.contains(&b'#') && unescape_key(key).is_some_and(|key| keys.contains(&key.as_slice())))
+}
+
+/// The bytes of a dictionary key after decoding its hexadecimal name escapes.
+fn unescape_key(mut key: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::new();
+    while let Some((&byte, rest)) = key.split_first() {
+        if byte == b'#' {
+            let [high, low, rest @ ..] = rest else { return None };
+            let high = char::from(*high).to_digit(16)? as u8;
+            let low = char::from(*low).to_digit(16)? as u8;
+            decoded.push((high << 4) | low);
+            key = rest;
+        } else {
+            decoded.push(byte);
+            key = rest;
+        }
+    }
+    Some(decoded)
 }
 
 /// One cross-reference section: the objects in use it places, and its trailer.
@@ -337,17 +351,21 @@ fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
         _ => None,
     };
     let mut places = vec![];
+    let mut listed_end = 0;
     loop {
         let mut look = lx.clone();
         if let (Tok::Word(b"trailer"), ..) = look.next()? {
-            let trailer = Trailer::of(&look.object(0)?).ok_or(Stop::Whole);
-            return Some(trailer.map(|trailer| Section { places, trailer, rows_left }));
+            let dict = look.object(0)?;
+            let trailer =
+                dict.get(b"Size").and_then(whole_number).filter(|size| *size > 0 && u64::from(*size) >= listed_end).and_then(|_| Trailer::of(&dict));
+            return Some(trailer.map(|trailer| Section { places, trailer, rows_left }).ok_or(Stop::Whole));
         }
         let (first, count) = (number(&mut lx)?.0, number(&mut lx)?.0);
         let Some(remaining) = usize::try_from(count).ok().and_then(|count| rows_left.checked_sub(count)) else {
             return Some(Err(Stop::Whole));
         };
         rows_left = remaining;
+        listed_end = listed_end.max(first.saturating_add(count));
         let mut row = None;
         for (index, i) in (0..count).enumerate() {
             if let Err(e) = check_row(index) {
@@ -382,7 +400,7 @@ struct Layout {
 
 impl Layout {
     fn of(dict: &Obj<'_>) -> Option<Self> {
-        if !is_named(dict, b"Type", b"XRef") || repeats(dict, &[b"W", b"Index", b"Size"]) {
+        if !is_named(dict, b"Type", b"XRef") || repeats(dict, &[b"Type", b"Length", b"W", b"Index"]) {
             return None;
         }
         let numbers = |key: &[u8]| match dict.get(key) {
@@ -480,7 +498,7 @@ struct Coding {
 impl Coding {
     /// `None` for an encoding that isn't read here.
     fn of(dict: &Obj<'_>) -> Option<Self> {
-        if repeats(dict, &[b"Filter", b"DecodeParms"]) || dict.get(b"F").is_some() || dict.get(b"DP").is_some() {
+        if repeats(dict, &[b"Filter", b"DecodeParms", b"F", b"DP"]) || dict.get(b"F").is_some() || dict.get(b"DP").is_some() {
             return None;
         }
         let flate = is_named(dict, b"Filter", b"FlateDecode");
@@ -489,7 +507,7 @@ impl Coding {
         }
         let row = match dict.get(b"DecodeParms") {
             None => None,
-            Some(parms @ Obj::Dict { .. }) => {
+            Some(parms @ Obj::Dict { .. }) if !repeats(parms, &[b"Predictor", b"Colors", b"BitsPerComponent", b"Columns"]) => {
                 let number = |key: &[u8], default| parms.get(key).map_or(Some(default), whole_number);
                 match (number(b"Predictor", 1)?, number(b"Colors", 1)?, number(b"BitsPerComponent", 8)?) {
                     (1, ..) => None,
@@ -918,18 +936,29 @@ impl Kept {
 }
 
 /// The excerpt with the objects `kept`, using at least PDF 1.5 for its cross-reference stream.
-fn write(file: Source<'_>, version: &[u8], table: &Table, kept: &[Kept], size: u64) -> Step<Vec<u8>> {
-    // The reader takes 32-bit offsets from a cross-reference stream.
-    let room = size.saturating_add(table.places.len() as u64 * 32).saturating_add(1 << 10);
-    let room = u32::try_from(room).ok().and_then(|room| usize::try_from(room).ok()).ok_or(Stop::Whole)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(room).map_err(|_| SourceError::Memory)?;
+fn write(file: Source<'_>, version: &[u8], table: &Table, kept: &[Kept], objects: &Objects) -> Step<Vec<u8>> {
     let version = if matches!(version, [b'%', b'P', b'D', b'F', b'-', b'1', b'.', b'0'..=b'4']) { &b"%PDF-1.5"[..] } else { version };
-    out.extend_from_slice(version);
-    out.extend_from_slice(b"\n%\xE2\xE3\xCF\xD3\n");
+    let marker = b"\n%\xE2\xE3\xCF\xD3\n";
+    let mut start = (version.len() + marker.len()) as u64;
     let mut offsets = HashMap::new();
+    // The reader takes 32-bit offsets from a cross-reference stream.
+    for (row, object) in kept.iter().enumerate() {
+        check_row(row)?;
+        offsets.insert(object.number, u32::try_from(start).map_err(|_| Stop::Whole)?);
+        start = start.saturating_add(object.len());
+    }
+    let tail = write_table(table, offsets, objects, u32::try_from(start).map_err(|_| Stop::Whole)?).ok_or(Stop::Whole)?;
+    let size = start + tail.len() as u64;
+    let len = file.len();
+    if size > len - len / 8 {
+        return Err(Stop::Whole);
+    }
+    let mut out = Vec::new();
+    let room = usize::try_from(size).map_err(|_| Stop::Whole)?;
+    out.try_reserve_exact(room).map_err(|_| SourceError::Memory)?;
+    out.extend_from_slice(version);
+    out.extend_from_slice(marker);
     for object in kept {
-        offsets.insert(object.number, out.len());
         match &object.left_out {
             Some(stream) => {
                 copy(file, object.start, stream.length_at.0, &mut out)?;
@@ -941,7 +970,7 @@ fn write(file: Source<'_>, version: &[u8], table: &Table, kept: &[Kept], size: u
         }
         out.push(b'\n');
     }
-    write_table(table, offsets, &mut out).ok_or(Stop::Whole)?;
+    out.extend_from_slice(&tail);
     Ok(out)
 }
 
@@ -952,18 +981,18 @@ fn copy(file: Source<'_>, from: u64, to: u64, out: &mut Vec<u8>) -> Step<()> {
     if read as u64 == len { Ok(()) } else { Err(Stop::Whole) }
 }
 
-/// Adds the cross-reference stream of the excerpt, whose objects are at `offsets`.
-fn write_table(table: &Table, mut offsets: HashMap<u32, usize>, out: &mut Vec<u8>) -> Option<()> {
-    let own = table.places.keys().next_back()?.checked_add(1)?;
+/// The excerpt's cross-reference stream at `start`, with its objects at `offsets`.
+fn write_table(table: &Table, mut offsets: HashMap<u32, u32>, objects: &Objects, start: u32) -> Option<Vec<u8>> {
+    let refs = objects.values().flat_map(|object| object.refs.iter().copied());
+    let own = refs.chain(table.places.keys().next_back().copied()).max()?.checked_add(1)?;
     let size = own.checked_add(1).filter(|size| i32::try_from(*size).is_ok())?;
-    let start = out.len();
     offsets.insert(own, start);
     let mut places = table.places.clone();
     places.insert(own, Place::At { offset: 0, generation: 0 });
     let (mut rows, mut runs): (Vec<u8>, Vec<(u32, u32)>) = (vec![], vec![]);
     for (number, place) in places {
         let (kind, second, third) = match place {
-            Place::At { generation, .. } => (1, u32::try_from(*offsets.get(&number)?).ok()?, u32::from(generation)),
+            Place::At { generation, .. } => (1, *offsets.get(&number)?, u32::from(generation)),
             Place::In { stream, index } => (2, stream, index),
         };
         rows.push(kind);
@@ -978,11 +1007,10 @@ fn write_table(table: &Table, mut offsets: HashMap<u32, usize>, out: &mut Vec<u8
     let info = table.info.map_or_else(String::new, |(number, generation)| format!("/Info {number} {generation} R"));
     let (root, root_generation) = table.root;
     let len = rows.len();
-    out.extend_from_slice(
+    let mut out =
         format!("{own} 0 obj\n<</Type/XRef/Size {size}/W[1 4 4]/Index[{index}]/Root {root} {root_generation} R{info}/Length {len}>>\nstream\n")
-            .as_bytes(),
-    );
+            .into_bytes();
     out.extend_from_slice(&rows);
     out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n").as_bytes());
-    Some(())
+    Some(out)
 }
