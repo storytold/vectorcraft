@@ -140,11 +140,12 @@ fn a_gradient_along_a_stroke_between_two_spot_inks_looks_as_on_the_canvas() {
     }
 }
 
-/// A CMYK document with the RGB spot inks "Red" and "Azure", and a gradient of `kind` between them
+/// A CMYK document with the RGB spot inks "Ember" and "Harbor", and a gradient of `kind` between them
 /// over the page.
 fn rgb_inks_in_cmyk(kind: GradientKind, dither: bool) -> (Document, Paint) {
     let mut d = Document::new_with_mode(120.0, 80.0, ColorMode::Cmyk);
-    let stops = [("Red", 0.0, Color::rgb8(255, 0, 0)), ("Azure", 1.0, Color::rgb8(0, 160, 255))].map(|(name, at, color)| {
+    let stops = [("Ember", 0.0, Color::rgb8(255, 0, 0)), ("Harbor", 1.0, Color::rgb8(0, 160, 255))].map(|(name, at, color)| {
+        assert!(d.swatch(name).is_none(), "a link to {name} finds the default swatch first");
         d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
         GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
     });
