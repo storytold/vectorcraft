@@ -2712,7 +2712,7 @@ impl Writer<'_> {
         {
             return None;
         }
-        if !g.transparency_matches(orig) || !g.appearance_on(orig).approx_eq(&orig.appearance) || filled_even_odd(orig) {
+        if !g.transparency_matches(orig) || !g.appearance_on(orig).is_style_of(&orig.appearance) || filled_even_odd(orig) {
             return None;
         }
         if patterned && !self.styles.panel.contains_key(&id) {

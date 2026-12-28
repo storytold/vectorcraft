@@ -28298,6 +28298,9 @@ fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_lo
         assert_eq!(style_looks(&back), style_looks(&doc));
         assert_eq!(art_looks(&back), art_looks(&doc));
         assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), Some("Filled"));
+        let again = read_back(&back);
+        assert_eq!(art_looks(&again), art_looks(&back));
+        assert_eq!(linked_style(&again, &again.layers[0].children().unwrap()[0]), Some("Filled"));
     }
 }
 

@@ -2267,10 +2267,21 @@ fn item_shows(item: &AppearanceItem) -> bool {
 /// hundredth of a point and a ten-thousandth of the longer gradient's length)? Radial ones may give the
 /// same ellipse by different points of it. Linear ones must also run the same way, to a few degrees,
 /// however short they are: past its ends, a ramp paints everything on either side of it.
-pub(super) fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+    let length = |g: &vectorcraft_color::gradient::GradientPaint| g.geom.map_or(0.0, |geom| geom.length());
+    same_place_within(a, b, 1e-2 + 1e-4 * length(a).max(length(b)))
+}
+
+/// Compare against a fitted gradient before dropping an explicit placement. The tolerance covers
+/// the file matrix's coordinate rounding, including large-canvas scaling, without growing with
+/// the length of the gradient.
+pub(super) fn same_fitted_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+    same_place_within(a, b, 1e-3)
+}
+
+fn same_place_within(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint, within: f64) -> bool {
     let radial = a.gradient.kind != vectorcraft_color::gradient::GradientKind::Linear;
     let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() && a.angle == b.angle };
-    let within = 1e-2 + 1e-4 * a.length().max(b.length());
     let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
     let focal = match (a.focal, b.focal) {
         (Some(p), Some(q)) => near(p, q),

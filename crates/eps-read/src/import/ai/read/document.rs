@@ -2,7 +2,7 @@ use super::super::{brush, plates};
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::ops::{appearance_from_art_style, same_place};
+use super::ops::{appearance_from_art_style, same_fitted_place};
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
 use super::types::{APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
@@ -3248,7 +3248,7 @@ fn fit_style_gradients(n: &Node, style: &Appearance, appearance: &mut Appearance
             && actual.is_placed()
         {
             expected.pin(bounds);
-            if !same_place(expected, actual) {
+            if !same_fitted_place(expected, actual) {
                 return false;
             }
             expected.geom = actual.geom;
@@ -3972,6 +3972,34 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_large_linked_gradient_keeps_a_placement_beyond_file_rounding() {
+        use super::*;
+        use craft_geom::{Vec2, shapes};
+        use vectorcraft_color::{Gradient, GradientPaint};
+
+        let bounds = Rect::new(0.0, 0.0, 100_000.0, 100.0);
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let style = Appearance::basic(gradient, Paint::None, 0.0);
+        let n = Node::path(NodeId(1), shapes::rectangle(bounds), style.clone());
+        let placed = |shift| {
+            let mut appearance = style.clone();
+            appearance.pin_gradients(bounds);
+            let Paint::Gradient(g) = appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+            let geom = g.geom.as_mut().unwrap();
+            geom.start += Vec2::new(shift, 0.0);
+            geom.end += Vec2::new(shift, 0.0);
+            appearance
+        };
+
+        let mut exact = placed(0.0002);
+        assert!(fit_style_gradients(&n, &style, &mut exact));
+        assert_eq!(exact, style);
+        let mut offset = placed(5.0);
+        assert!(!fit_style_gradients(&n, &style, &mut offset));
+        assert_eq!(offset, placed(5.0));
+    }
+
     use super::*;
     use std::rc::Rc;
 
