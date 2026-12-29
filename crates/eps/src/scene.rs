@@ -2046,7 +2046,9 @@ impl<'a> Scene<'a> {
             }
             let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
             if fonts.is_none() {
-                self.fill(outlined.fill_with_stroke(), FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                if !run.style.fill.is_none() {
+                    self.fill(outlined.fill_with_stroke(), FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                }
             } else {
                 self.show(&shown, &run.style.fill, overprint);
                 if !art.elements().is_empty() {
@@ -2071,13 +2073,13 @@ impl<'a> Scene<'a> {
         if items.is_empty() {
             return;
         }
-        let filled = all.fill_with_stroke();
+        let filled = std::cell::LazyCell::new(|| all.fill_with_stroke());
         for item in items.iter().filter(|i| i.opacity() > 0.0) {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible && !fl.paint.is_none() => {
                     self.note_item(fl.opacity, fl.blend);
                     let overprint = self.overprints(fl.overprint, &fl.paint);
-                    self.fill(filled, FillRule::NonZero, &fl.paint, tb, overprint);
+                    self.fill(*filled, FillRule::NonZero, &fl.paint, tb, overprint);
                 }
                 AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 && st.width.is_finite() => {
                     self.stroke(all.stroke(), FillRule::NonZero, st, tb);
