@@ -6,10 +6,11 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, Node, NodeId, TextWrap};
 use vectorcraft_flatten::wraps::holds_wrap;
 pub(super) use vectorcraft_flatten::wraps::{
-    WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects, warn_dropped,
-    with_dropped, wrapped_units, wraps_clip_region,
+    WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects, stops_joining,
+    warn_dropped, with_dropped, wrapped_units, wraps_clip_region,
 };
 
+use super::intertwine::fit_expanded_wraps;
 use super::textwrap::WrapRefreshBudget;
 
 /// The options type runs around all the art of `objects` with. `None` when they differ or some of
@@ -68,20 +69,39 @@ pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[Nod
     dropped
 }
 
-/// Remove the paths made only for text wrap when their parent group loses its wrap options.
-pub(super) fn remove_unused_wrap_paths(d: &mut Document, covered: &HashSet<NodeId>) -> crate::Result<()> {
-    let mut unused = Vec::new();
+/// Takes text wrap options off flattened art, as far as the edit from `before` to `d` needs it to fit the
+/// work limit. A Repeat that became its copies is a group with the id and the options it had, and such
+/// groups lose theirs first. The objects `made` lose theirs only when the edit does not fit without those
+/// of the groups. The paths `covered`, which are there only for type to run around, go when the group
+/// around them has no options. Says whether an object among `made` lost its options.
+pub(super) fn fit_flattened_wraps(before: &Document, d: &mut Document, made: &[NodeId], covered: &HashSet<NodeId>) -> crate::Result<bool> {
+    let layers: Vec<NodeId> = before.layers.iter().map(|layer| layer.id).collect();
+    fit_expanded_wraps(before, d, &layers)?;
+    let dropped = drop_costly_wraps(before, d, made, covered);
+    if dropped {
+        fit_expanded_wraps(before, d, &layers)?;
+    }
+    if !covered.is_empty() {
+        remove_unused_wrap_paths(d, covered);
+    }
+    Ok(dropped)
+}
+
+/// Removes the paths `covered` from the groups that have no text wrap options.
+fn remove_unused_wrap_paths(d: &mut Document, covered: &HashSet<NodeId>) {
+    let mut around = Vec::new();
     for layer in &d.layers {
         layer.walk(&mut |n| {
-            if n.extras().wrap.is_none() {
-                unused.extend(n.children().into_iter().flatten().map(|child| child.id).filter(|id| covered.contains(id)));
+            if n.extras().wrap.is_none() && n.children().into_iter().flatten().any(|c| covered.contains(&c.id)) {
+                around.push(n.id);
             }
         });
     }
-    for id in unused {
-        d.remove(id)?;
+    for id in around {
+        if let Some(members) = d.node_mut(id).and_then(Node::children_mut) {
+            members.retain(|c| !covered.contains(&c.id));
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -94,10 +114,9 @@ mod tests {
     use vectorcraft_flatten::wraps::on_copy;
 
     use super::{
-        WRAPS_DROPPED, drop_costly_wraps, note_dropped, pieces_keep, remove_unused_wrap_paths, shared_by_all, shared_by_wrap_objects, warn_dropped,
+        WRAPS_DROPPED, drop_costly_wraps, fit_flattened_wraps, note_dropped, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped,
         with_dropped, wraps_whole,
     };
-    use crate::cmd::intertwine::fit_expanded_wraps;
     use crate::cmd::textwrap::FitLimit;
     use crate::{NodeId, Session};
 
@@ -792,26 +811,61 @@ mod tests {
         }
     }
 
-    /// Type can only run closer to a group when its pieces are few enough to join. Expand Brush Strokes keeps a
-    /// negative offset up to that size and drops the options with a warning past it.
+    /// Expand Appearance and Delete Brush with Expand Strokes finish when wrapping the type below around the
+    /// brush art is too much work. The art then has no options, and the command warns.
+    #[test]
+    fn brush_art_of_expand_appearance_and_delete_brush_drops_a_text_wrap_past_the_work_limit() {
+        for command in ["effect.expandAppearance", "brush.delete"] {
+            for (limit, kept) in [(MAX_WRAP_WORK, true), (20, false)] {
+                let case = format!("{command}, {limit}");
+                let (mut s, t) = page();
+                let id = rectangle(&mut s, [0, 100, 100, 100], "#336699", false, None);
+                run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": [id]}));
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": NEAR.offset}));
+                let params = if command == "brush.delete" { json!({"name": "10 pt. Oval", "expandStrokes": true}) } else { json!({"ids": [id]}) };
+                let made = {
+                    let _limit = FitLimit::set(limit);
+                    run(&mut s, command, params)
+                };
+                let group = node(&s, id);
+                assert!(group.children().is_some_and(|children| children.len() > 1), "{case}: the filled shape and its brush art");
+                let found: Vec<TextWrap> = wraps(&group).into_iter().map(|(wrap, _)| wrap).collect();
+                assert_eq!(found, kept.then_some(NEAR).into_iter().collect::<Vec<_>>(), "{case}");
+                assert_eq!(starts(&s, t).is_empty(), !kept, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Type can only run closer to a group when its pieces are few enough to join. The commands that expand
+    /// brush strokes keep a negative offset up to that size and drop the options with a warning past it.
     #[test]
     fn expanded_brush_strokes_drop_a_negative_offset_when_their_pieces_are_too_many_to_join() {
         let wrap = TextWrap { offset: -2.0, invert: false };
-        // The filled triangles alone have 804 anchors and subpaths in the second case.
-        for (count, kept) in [(1, true), (201, false)] {
-            let (mut s, ids) = wrapped(|d| vec![filled(d, count)]);
-            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
-            run(&mut s, "object.textWrap.options", json!({"ids": ids, "offset": wrap.offset, "invert": wrap.invert}));
-            let made = run(&mut s, "object.expandBrush", json!({"ids": ids}));
-            let group = node(&s, made["ids"][0].as_u64().unwrap());
-            let children = group.children().unwrap();
-            assert_eq!(children.len(), 2);
-            let units = wrap_outline_units(&group);
-            assert!(units < MAX_TAKEN_WRAP, "{count}: {units}");
-            assert_eq!(units <= 800, kept, "{count}: {units}");
-            assert_eq!(top_wraps(&s), [kept.then_some(wrap)]);
-            assert!(children.iter().all(|child| !child.holds_text_wrap()));
-            assert_warns(&made, !kept, &count.to_string());
+        let oval = "10 pt. Oval";
+        let commands = [
+            ("object.expandBrush", json!({})),
+            ("effect.expandAppearance", json!({})),
+            ("brush.delete", json!({"name": oval, "expandStrokes": true})),
+        ];
+        for (command, params) in commands {
+            // The art of 100 triangles is too large to join, and within the limit for keeping other options.
+            for (count, kept) in [(1, true), (100, false)] {
+                let case = format!("{command}, {count}");
+                let (mut s, ids) = wrapped(|d| vec![filled(d, count)]);
+                run(&mut s, "brush.apply", json!({"name": oval, "ids": ids}));
+                run(&mut s, "object.textWrap.options", json!({"ids": ids, "offset": wrap.offset, "invert": wrap.invert}));
+                let made = run(&mut s, command, params.clone());
+                let group = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+                let children = group.children().unwrap();
+                assert!(children.len() > 1, "{case}: the filled triangles and their brush art");
+                let units = wrap_outline_units(&group);
+                assert!(units < MAX_TAKEN_WRAP, "{case}: {units}");
+                assert_eq!(units <= 800, kept, "{case}: {units}");
+                assert_eq!(top_wraps(&s), [kept.then_some(wrap)], "{case}");
+                assert_eq!(children.iter().filter(|child| child.holds_text_wrap()).count(), 0, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
         }
     }
 
@@ -864,9 +918,9 @@ mod tests {
             d.insert(layer, at + 1, Node::group(repeat, vec![around.into()])).unwrap();
 
             let _limit = FitLimit::set(limit);
-            fit_expanded_wraps(&before, &mut d, &[repeat]).unwrap();
+            let (_, dropped) = with_dropped(|| fit_flattened_wraps(&before, &mut d, &[wrapped], &HashSet::from([covered]))).unwrap();
+            assert_eq!(dropped, !kept);
             assert_eq!(d.node(wrapped).unwrap().extras().wrap, kept.then_some(NEAR));
-            remove_unused_wrap_paths(&mut d, &HashSet::from([covered])).unwrap();
             assert_eq!(d.node(covered).is_some(), kept);
             assert!(d.node(other).is_some());
         }
