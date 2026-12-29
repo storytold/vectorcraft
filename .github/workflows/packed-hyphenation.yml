@@ -96,3 +96,5 @@ jobs:
         record_units -p vectorcraft-pdf --lib
         cargo test --locked -p vectorcraft-pdf --lib realtext::line_break_hyphens -- --nocapture
         cargo test --locked -p vectorcraft-pdf --lib realtext::rfc93_packed_regional_pdf_de_ch -- --ignored --nocapture
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block

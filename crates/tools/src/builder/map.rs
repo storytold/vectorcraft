@@ -706,18 +706,6 @@ fn turned(mut path: PathData, count: i32) -> PathData {
     path
 }
 
-/// A merge computed on another thread for a Shape Builder click or drag
-/// ([`Tool::shape_builder_merge`]): the map, what the gesture touched and the inputs it was
-/// computed from, and the result. `shapeBuilder.merge` takes the result when it would compute the
-/// same.
-pub struct PreparedMerge {
-    pub map: Arc<BuilderMap>,
-    pub touched: Touched,
-    pub gap: f64,
-    pub inputs: Vec<MergeInput>,
-    pub geometry: MergeGeometry,
-}
-
 /// The regions, line pieces and edges a Shape Builder gesture has touched, in the order touched.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Touched {
