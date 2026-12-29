@@ -5119,7 +5119,11 @@ pub(crate) mod tests {
         let found = std::thread::scope(|threads| {
             let scan = threads.spawn(|| host.placed_swatches(PlacedFiles::Every));
             // The turn and the list of files being read hold one each, and a caller that waits holds one.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while Arc::strong_count(&turn.unread) < 3 && !scan.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    panic!("the scan neither waits for the read nor ends");
+                }
                 std::thread::yield_now();
             }
             assert!(!scan.is_finished(), "the scan waits");
