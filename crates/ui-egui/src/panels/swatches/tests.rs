@@ -741,6 +741,24 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
 }
 
+/// A radial gradient dragged from an object onto the panel makes a swatch with its aspect ratio and with its focal point
+/// at the same place in the ellipse.
+#[test]
+fn a_gradient_dropped_on_the_panel_keeps_its_aspect_ratio_and_focal_point() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    let gradient = json!({"kind": "radial", "start": [25, 25], "end": [50, 25], "aspect": 50, "focal": [30, 25]});
+    app.run("paint.setFill", json!({"gradient": gradient})).unwrap();
+    let dragged = crate::panels::current_paints(&app).0;
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
+    dropped_below(&mut app, PanelDrag::paint_from(dragged, source), none());
+    let Paint::Gradient(made) = newest_swatch(&app).paint else { panic!("a gradient swatch: {}", app.ui.status) };
+    let on = made.resolve(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0));
+    let focal = on.focal.expect("the focal point");
+    let along = (focal - on.start).hypot() / (on.end - on.start).hypot();
+    assert!((on.aspect - 0.5).abs() < 1e-9 && (along - 0.2).abs() < 1e-9, "{on:?}");
+}
+
 /// A pattern dragged from the Fill/Stroke proxy of another document onto the panel, or a pattern swatch row held from
 /// its panel, adds that document's pattern with its swatch, not a swatch of this document's pattern of the same name;
 /// dropped again, it adds nothing; Alt-dropped on this document's pattern swatch, that swatch takes it.

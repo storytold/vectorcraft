@@ -1039,7 +1039,7 @@ impl FillDraft {
         match self {
             Self::Solid(ramp) => *ramp,
             // Applying the last gradient fits it to each object, discarding its old placement.
-            Self::Mixed => GradientPaint { geom: None, freeform: None, ..app.session.last_gradient.clone() },
+            Self::Mixed => GradientPaint { geom: None, shape: None, freeform: None, ..app.session.last_gradient.clone() },
         }
     }
 }

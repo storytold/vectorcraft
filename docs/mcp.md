@@ -3054,8 +3054,8 @@ rows, as the `appearance.*` commands store them, and the fill, stroke, stroke we
 stroke alignment and overprint of its characters when all of its characters show them alike. A gradient on the characters is
 stored without its placement (its vector and freeform points), and each label fits it to its own box when the graph is
 drawn again, a radial, conic or diamond one with its aspect ratio and focal point. `paint.setGradientGeom` stores no
-vector there, and the `paint.freeform.*` edits store no points. A stroke weight and dashes are stored as the label shows them, also on a label that was
-scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
+vector there, and the `paint.freeform.*` edits store no points. A stroke weight and dashes are stored as the label shows
+them, also on a label that was scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
 a pie with Legends in Wedges, a fill a command sets on the legend labels is drawn on every wedge, black included, until
 that command is undone; a size, font or stroke change does not set one. Before that, their fill is stored only when
 every legend label the command reaches ends up with the same fill. The recolor commands also need to be given the legend
@@ -3140,7 +3140,8 @@ equal to a kind's default stroke (0.5 pt black for axis lines and tick marks, 0.
 an edit of a hidden row that leaves the topmost visible rows as they were stores nothing. When one command reaches
 several lines of one kind, the frontmost line in
 paint order sets what the kind keeps, whatever order the `ids` are in. A gradient is stored without its placement, and
-each line fits it when the graph is drawn again. The graph saves the rows as `axisRows` and `ringRows` in its label
+each line fits it when the graph is drawn again, a radial, conic or diamond one with its aspect ratio and focal point.
+The graph saves the rows as `axisRows` and `ringRows` in its label
 styles. Other stroke options (caps, joins, miter limit, alignment, dashes and arrowheads), rows below the topmost one of
 each kind, and effects are not stored, so a dash set on a line is drawn solid again.
 
@@ -12587,7 +12588,8 @@ there when the graph is drawn again; this rule is VectorCraft's own. With `item`
 topmost visible one of its kind, the graph stores nothing, and neither does it for a row without paint, such as the fill
 of a line. `edit.colors.overprintBlack` and `addon.color.printFixes` store the overprint they change on a mark's,
 line's or label's fill or stroke, and only when that fill or stroke shows the paint the graph stores for it or draws by
-default, whatever the other one shows. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
+default, whatever the other one shows. A gradient with the stored stops counts as the stored paint, whatever its vector,
+aspect ratio and focal point. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
 have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by

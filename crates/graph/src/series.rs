@@ -2501,18 +2501,16 @@ pub fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, bool)]) ->
 }
 
 /// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
-/// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
-/// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
-/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and
-/// so does the gray that Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black
-/// counts only when it is what the color settings of `doc` make of RGB black.
+/// placement, aspect ratio and focal point, which the overprint does not depend on.
+///
+/// Document Color Mode and Convert to Grayscale convert the default black and grays that the art shows like any color,
+/// and those a graph keeps in black ink not at all or to the other color mode's: the RGB default converted
+/// ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and so does the gray that
+/// Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black counts only when it is
+/// what the color settings of `doc` make of RGB black.
 fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
     if super::unplaced(kept) == super::unplaced(shown) {
-        // Two gradients that fit their art can still differ in the aspect ratio and focal point they have on it.
-        return match (kept, shown) {
-            (Paint::Gradient(kept), Paint::Gradient(shown)) if kept.geom.is_none() && shown.geom.is_none() => kept.shape == shown.shape,
-            _ => true,
-        };
+        return true;
     }
     let default = match kept {
         Paint::Solid { color, swatch: None, .. } => rgb_default(color),

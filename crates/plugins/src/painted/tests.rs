@@ -339,6 +339,20 @@ fn gradient_settings_out_of_range_are_taken_as_given() {
     let given = GivenGradients::of(&fills);
     let read = |fills: &Value| decode_with(&out(json!([{"path": square(), "fills": fills}])), Scope::Object, FillRule::NonZero, None, &given);
     assert_eq!(read(&json!(fills)).unwrap()[0].fills.as_ref(), Some(&fills));
+    // The aspect that a gradient without a vector keeps for each object is taken as given too.
+    let fitted = |aspect: f64| {
+        let Paint::Gradient(mut g) = conic(aspect) else { panic!("a gradient") };
+        g.shape = g.geom.take();
+        Paint::Gradient(g)
+    };
+    let shapes = GivenGradients::of(&[fitted(-0.001)]);
+    let read_shape = |aspect: f64| {
+        let bytes = out(json!([{"path": square(), "fills": [fitted(aspect)]}]));
+        decode_with(&bytes, Scope::Object, FillRule::NonZero, None, &shapes)
+    };
+    assert_eq!(read_shape(-0.001).unwrap()[0].fills.as_deref(), Some([fitted(-0.001)].as_slice()));
+    let err = read_shape(-0.002).unwrap_err().to_string();
+    assert!(err.contains("shape.aspect"), "{err}");
     // Read back as JavaScript writes a mirrored flat conic, and with the last digit of a limit
     // changed, they are the ones given again.
     let most = *GradientGeom::ASPECT_RANGE.end();

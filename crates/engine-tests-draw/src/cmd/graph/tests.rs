@@ -8906,6 +8906,33 @@ fn a_gradient_swatch_on_a_label_keeps_its_aspect_ratio_on_each_label() {
     }
 }
 
+/// The aspect ratio that `paint.setGradientGeom` gives the gradient of a label's whole text, and that of a gradient picked
+/// from other type with the Eyedropper, are kept for every label of the kind.
+#[test]
+fn an_edited_or_picked_gradient_on_a_label_keeps_its_aspect_ratio_on_each_label() {
+    for picked in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let label = text_id(&s, id, "Axes", "4");
+        if picked {
+            let src = NodeId(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "x", "size": 14})).unwrap()["id"].as_u64().unwrap());
+            s.execute("paint.setFill", &json!({"ids": [src.0], "gradient": {"kind": "radial", "aspect": 50}})).unwrap();
+            s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [label.0]})).unwrap();
+        } else {
+            s.select_tool("type", crate::ViewInfo::default()).unwrap();
+            s.set_tool_option("textSelection", &json!({"id": label.0, "start": 0, "end": 1}));
+            s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": false})).unwrap();
+            s.execute("paint.setGradientGeom", &json!({"aspect": 50, "stroke": false})).unwrap();
+            s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+        }
+        label_looks(&mut s, id);
+        let Paint::Gradient(g) = label_run_style(&s, id, "Axes", "0").fill else { panic!("picked {picked}: no gradient") };
+        let on = g.resolve(craft_geom::Rect::new(0.0, 0.0, 30.0, 10.0));
+        assert!((on.aspect - 0.5).abs() < 1e-9, "picked {picked}: {on:?}");
+    }
+}
+
 /// A graphic style applied to a label is kept with the label's rows for its kind.
 #[test]
 fn a_graphic_style_on_a_label_is_kept_for_its_kind() {
