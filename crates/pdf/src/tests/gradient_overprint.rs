@@ -1319,7 +1319,7 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
         ("a gradient", vec![square(0.0, 10.0, paint(spot_ramp("Under")))], vec![under]),
         ("a pattern with an uncolorized brush", vec![square(0.0, 10.0, pattern_paint("Dots"))], vec![under]),
         ("a pattern with a tinted brush", vec![square(0.0, 10.0, pattern_paint("Tinted dots"))], vec!["/Cyan/Magenta/Yellow/Black/Other"]),
-        ("an ink only in a clear mesh patch", vec![mesh], vec![]),
+        ("an ink only in a clear mesh patch", vec![mesh], vec![PROCESS]),
         ("an effect label matching a swatch name", vec![moved], vec![under]),
         ("a hidden object beside it", vec![part_hidden], vec![under]),
         ("a fill at 0% opacity", vec![clear], vec![]),
@@ -1343,6 +1343,39 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
             d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new(name, vec![Arc::new(dot)]) });
         }
         d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(square(0.0, 10.0, full("Under"))), dynamic: false });
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(pdf.contains("/ShadingType 2"), "{case}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");
+    }
+}
+
+/// The own fills of the members of a compound path are not drawn, nor are those in a group that is a clipping
+/// path. The steps of a blend show the ink of its hidden keys.
+#[test]
+fn a_covering_gradient_names_only_the_inks_that_groups_of_covered_objects_draw() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let under = || Arc::new(square(0.0, 8.0, full("Under")));
+    let yellow = || Arc::new(square(2.0, 4.0, Paint::solid(YELLOW)));
+    let mut ring = Node::new(NodeId(0), NodeKind::Compound { children: vec![under(), yellow()], rule: craft_geom::FillRule::EvenOdd });
+    ring.appearance = Appearance::basic(Paint::solid(YELLOW), Paint::None, 0.0).into();
+    let clipped = |clip: Arc<Node>| Node::new(NodeId(0), NodeKind::Group { children: vec![clip, yellow()], clip: true });
+    let hidden_key = |at: f64| {
+        let mut key = square(at, 2.0, full("Under"));
+        key.visible = false;
+        Arc::new(key)
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let steps = Node::new(NodeId(0), NodeKind::Blend { children: vec![hidden_key(0.0), hidden_key(6.0)], spec });
+    let covered = "/Cyan/Magenta/Yellow/Black/Under";
+    for (case, art, inks) in [
+        ("the members of a compound path", ring, vec![]),
+        ("a group as the clipping path", clipped(Arc::new(Node::group(NodeId(0), vec![under()]))), vec![]),
+        ("a filled clipping path", clipped(under()), vec![covered]),
+        ("the hidden keys of a blend", steps, vec![covered]),
+    ] {
+        let mut d = art_over(vec![square(0.0, 10.0, pattern_paint("Tile"))], square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under"]);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", vec![Arc::new(art)]) });
         let pdf = text(&export_with_report(&d, &options()).unwrap());
         assert!(pdf.contains("/ShadingType 2"), "{case}: {pdf}");
         assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");

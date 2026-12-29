@@ -7,8 +7,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use vectorcraft_brush::{BrushKind, Colorization, colorize};
+use vectorcraft_brush::{Brush, BrushKind, Colorization, colorize};
 use vectorcraft_doc::ImageBlob;
+use vectorcraft_doc::live::shows_hidden_members;
 use vectorcraft_doc::pattern::{MAX_SEARCHED_TILE_LEVELS as MAX_LEVELS, MAX_SEARCHED_TILE_OBJECTS as MAX_VISITED};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 
@@ -37,6 +38,9 @@ pub(super) struct SpotInks {
     all: Option<InkSet>,
     /// The inks of the patterns and symbols searched so far, by address.
     known: HashMap<usize, InkSet>,
+    /// For each brush that recolors its art, by address, the last stroke paint searched and the inks of the
+    /// art in it. The brush is held, so that its address stays in use.
+    recolored: HashMap<usize, (Arc<Brush>, Paint, InkSet)>,
     visited: usize,
 }
 
@@ -151,18 +155,34 @@ impl SpotInks {
             inks |= self.settings(ex.doc, &e.params);
         }
         if let Some(brush) = brush {
-            let mode = brush.kind.colorization();
-            let art = brush.art().into_iter().filter(|n| shows(n));
-            inks |= if mode == Colorization::None {
-                self.nodes(ex, art, level + 1)
-            } else {
-                art.fold(0, |inks, n| {
-                    let mut recolored = n.clone();
-                    colorize(&mut recolored, mode, i.paint());
-                    inks | self.nodes(ex, [&recolored], level + 1)
-                })
-            };
+            inks |= self.brush_art(ex, &brush, i.paint(), level);
         }
+        inks
+    }
+
+    /// The inks of the art of `brush` on a stroke of `paint`.
+    fn brush_art(&mut self, ex: &Exporter, brush: &Arc<Brush>, paint: &Paint, level: usize) -> InkSet {
+        let mode = brush.kind.colorization();
+        let art = brush.art().into_iter().filter(|n| shows(n));
+        if mode == Colorization::None {
+            return self.nodes(ex, art, level + 1);
+        }
+        let key = Arc::as_ptr(brush).addr();
+        if let Some((_, known, inks)) = self.recolored.get(&key)
+            && known == paint
+        {
+            return *inks;
+        }
+        let inks = art.fold(0, |inks, n| {
+            // Past the limit the art is not copied.
+            if self.visited > MAX_VISITED {
+                return inks | self.every(ex.doc);
+            }
+            let mut recolored = n.clone();
+            colorize(&mut recolored, mode, paint);
+            inks | self.nodes(ex, [&recolored], level + 1)
+        });
+        self.recolored.insert(key, (Arc::clone(brush), paint.clone(), inks));
         inks
     }
 
@@ -191,20 +211,30 @@ impl SpotInks {
             return 0;
         }
         let mut objects = vec![];
-        if level > MAX_LEVELS || !art.into_iter().all(|n| self.add_shown(n, &mut objects)) {
+        if level > MAX_LEVELS || !art.into_iter().all(|n| self.add_shown(n, &mut objects, false)) {
             return self.every(ex.doc);
         }
         objects.into_iter().fold(0, |inks, m| inks | self.object(ex, m, level))
     }
 
     /// Adds `n` and the objects in it that are drawn to `objects`. Returns `false` once past the limit.
-    fn add_shown<'n>(&mut self, n: &'n Node, objects: &mut Vec<&'n Node>) -> bool {
+    /// A compound path paints its members with its own fills and strokes, and only some objects paint as a
+    /// clipping path ([`Node::clip_paint`]). The steps of a blend can show its hidden keys, also when `n` is
+    /// a member of one (`in_blend`).
+    fn add_shown<'n>(&mut self, n: &'n Node, objects: &mut Vec<&'n Node>, in_blend: bool) -> bool {
         self.visited = self.visited.saturating_add(1);
         if self.visited > MAX_VISITED {
             return false;
         }
         objects.push(n);
-        n.children().into_iter().flatten().filter(|c| shows(c)).all(|c| self.add_shown(c, objects))
+        if matches!(n.kind, NodeKind::Compound { .. }) {
+            return true;
+        }
+        let (clip, blended) = (n.clipping_path_index(), shows_hidden_members(n, in_blend));
+        let members = n.children().into_iter().flatten().enumerate();
+        let paints = |at: usize, c: &Node| Some(at) != clip || c.paints_as_clip() || c.clips_as_type();
+        let mut drawn = members.filter(|(at, c)| (blended || shows(c)) && paints(*at, c));
+        drawn.all(|(_, c)| self.add_shown(c, objects, blended))
     }
 
     /// The inks of object `n`, without those of the objects in it.
