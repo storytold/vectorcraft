@@ -12544,8 +12544,14 @@ pattern tiles too large for a PDF pattern, when the stroke or fill is below 100%
 art of the same stroke or tiles, every one there that is not set to overprint itself knocks out.
 A gradient with a spot color along a stroke is written in process colors where the stroke has no
 spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
-warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
-colors use all four process inks. These are VectorCraft's own rules.
+warning. The parts in other inks than the ones they overlap knock out those parts instead of adding their inks to them.
+Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
+colors use all four process inks. In other files, solid colors that are written in RGB or Lab, grays in an RGB document,
+and CMYK colors and grays that are written with a color profile (`output.profiles: "all"`) knock out the process inks
+below them, with a warning. An object, group or layer below 100% opacity, or with a blend mode, lets the overprinting
+paint in it keep the inks below the object. With Isolate Blending (`isolate`) it does not, and the paint overprints only inside it.
+Brush art below 100% opacity on an overprinting stroke keeps the inks below too, or knocks out with a warning when the
+art isolates blending. These are VectorCraft's own rules.
 In a PDF/A file every image colored with a spot color or [Registration] is written in process
 colors without the spot inks, whether or not it overprints, and an overprinting spot, gray or CMYK color knocks out the
 art below it, each with a warning. The previews and printed separations show a colorized image knocking out when it has

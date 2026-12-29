@@ -1637,6 +1637,7 @@ impl Exporter<'_> {
             (0, Isolation::None)
         } else {
             let whole = self.object_group(n, mask.is_some(), knockout);
+            let whole = self.open_to_overprints(s, n, page, whole);
             transparency(s, &self.symbols, n, page, whole, knockout)
         };
         let outer_cover = self.inkless_covers;
@@ -2622,7 +2623,7 @@ impl Exporter<'_> {
         let translucent = opacity < 1.0;
         let masked = self.masks_instances(inks, opacity);
         let opacity = if masked {
-            self.push_constant_mask(s, page, opacity);
+            self.push_paint_opacity(s, page, opacity, true);
             1.0
         } else {
             opacity
@@ -2901,7 +2902,7 @@ impl Exporter<'_> {
         // left to overprint: the opacity of an overprinting one is a mask around the fill.
         let masked = inks.is_some() && opacity < 1.0;
         let opacity = if masked {
-            self.push_constant_mask(s, page, opacity);
+            self.push_paint_opacity(s, page, opacity, true);
             1.0
         } else {
             opacity
@@ -3246,10 +3247,14 @@ impl Exporter<'_> {
                     pushes += 1;
                 } else if outlines.len() > 1 && self.blends_in_group(s) {
                     // They take the blend mode of the stroke, or of its object, once too.
-                    if overprint.asked() {
+                    let asked = overprint.asked();
+                    if asked && covers(s, page) {
                         // The inks below stay in a group that does not isolate.
                         self.push_constant_mask(s, page, 1.0);
                     } else {
+                        if asked {
+                            self.warn(OPACITY_KNOCKS_OUT);
+                        }
                         s.push_isolated();
                     }
                     pushes += 1;
@@ -3327,9 +3332,11 @@ impl Exporter<'_> {
     }
 
     /// Whether a paint in blend mode `mode`, drawn next, overprints what is below it: it is in a form or
-    /// a pattern cell marked to overprint and does not blend. Ask before opening its blend mode or clip.
+    /// a pattern cell marked to overprint and has no blend mode of its own, nor one of a fill or stroke around
+    /// it. The mode of its object blends what the overprint gives. Ask before opening its blend mode or clip.
     pub(super) fn overprints_on(&self, s: &Surface, mode: BlendMode) -> bool {
-        self.overprint && self.tiles_overprint && mode == BlendMode::Normal && !s.compositing().blends
+        let blends = s.compositing().blends && self.overprint_blends;
+        self.overprint && self.tiles_overprint && mode == BlendMode::Normal && !blends
     }
 
     /// Whether what is drawn next on `s` blends as a whole only in a group, which the file can hold.
@@ -3416,9 +3423,11 @@ impl Exporter<'_> {
             }
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
             // Opaque slices overlap, in color spaces of their own, and would add their inks there.
-            let covers = masked && ws.slices.len() > 1;
+            let adds = |ex: &Self| ex.holds_groups() && opaque_paint(&st.paint) && ex.slices_differ_in_inks(&ws.slices);
+            let covers = ws.slices.len() > 1 && (masked || (overprints && !translucent && inks.is_none() && adds(self)));
             if covers {
                 s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
+                self.masked = true;
             }
             self.gradient_slices(s, &ws.slices, (inks, translucent), page, shown);
             if covers {
@@ -3619,7 +3628,7 @@ fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, wh
     }
     let mut isolation = Isolation::None;
     if n.opacity < 1.0 || whole != Whole::No {
-        if whole == Whole::Open || (!n.isolate && n.blends_through_in(symbols)) {
+        if (whole == Whole::Open || (!n.isolate && n.blends_through_in(symbols))) && covers(s, page) {
             // Not isolated: blending inside reaches the art below the group. The writer's own group
             // with neither attribute is a plain form, whose parts each take the blend mode.
             let alpha = constant_mask(s, page, n.opacity);
@@ -3997,8 +4006,12 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         if self.members(n, depth) {
             return true;
         }
-        // What the objects that [`transparency`] draws in an isolated group hold does not mix.
-        let isolates = isolates(self.symbols, n);
+        // What the objects that [`transparency`] draws in an isolated group hold does not mix. Overprinting
+        // in a see-through object that does not isolate opens a group that starts from the art below it
+        // ([`Exporter::open_to_overprints`]).
+        let overprints = self.mixes && (!self.blends || vectorcraft_doc::overprint::any_overprints(n));
+        let opens = overprints && !n.isolate && self.overprints && !self.ungrouped;
+        let isolates = isolates(self.symbols, n) && !opens;
         let grouped = n.opacity < 1.0 || draws_members(n) || self.blends || !self.overprints || !self.ungrouped;
         if isolates && !mixes && grouped {
             self.mixes = false;
@@ -4735,6 +4748,42 @@ mod tests {
             surface.finish();
             written.finish();
             assert_eq!(exporter.warnings.contains(&OPACITY_KNOCKS_OUT.to_string()), !masked, "shear {shear}");
+        }
+    }
+
+    /// A see-through object and a see-through pattern fill keep their groups in such a space too, and warn.
+    #[test]
+    fn a_see_through_object_and_pattern_fill_keep_their_groups_where_a_mask_cannot_cover_the_page() {
+        let square = |fill: Paint| {
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), look);
+            n.appearance.fill_mut().unwrap().overprint = true;
+            n
+        };
+        let cyan = || Paint::solid(vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut d = Document::new(20.0, 20.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(square(cyan()))]));
+        let mut object = square(cyan());
+        object.opacity = 0.5;
+        let mut tiled = square(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+        tiled.appearance.fill_mut().unwrap().opacity = 0.5;
+        let settings = crate::PdfSettings::default();
+        for (case, n) in [("the object", object), ("the pattern fill", tiled)] {
+            for (shear, warnings) in [(1.0, 0), (1e8, 1)] {
+                let mut exporter = Exporter::new(&d, &settings);
+                exporter.overprint = true;
+                let mut pdf = krilla::Document::new();
+                let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(20.0, 20.0).unwrap());
+                let mut surface = Surface::page(written.surface(), 20.0);
+                surface.push_transform(&xf(Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0])));
+                exporter.node(&mut surface, &n, Rect::new(0.0, 0.0, 20.0, 20.0), true);
+                surface.pop();
+                surface.finish();
+                written.finish();
+                let warned = exporter.warnings.iter().filter(|w| *w == OPACITY_KNOCKS_OUT).count();
+                assert_eq!(warned, warnings, "{case}, shear {shear}: {:?}", exporter.warnings);
+            }
         }
     }
 

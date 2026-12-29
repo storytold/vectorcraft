@@ -422,14 +422,16 @@ fn overprinting(fill: Color) -> Document {
 }
 
 /// The uncompressed export of `d` with `v`: the overprinting graphics states it defines, and the
-/// forms that set one.
+/// forms that set one. The only warning about them is that their RGB colors knock out.
 fn overprints(d: &Document, v: Value) -> (usize, usize) {
     let mut v = v;
     v["compression"] = json!({"compressText": false});
     let r = export(d, v);
-    assert!(r.warnings.iter().all(|w| !w.contains("overprint")), "{:?}", r.warnings);
     let text = String::from_utf8_lossy(&r.bytes).into_owned();
-    (text.matches("/Type/ExtGState/OP true/op true/OPM 1").count(), text.matches("stream\n/VCop gs\n").count())
+    let states = text.matches("/Type/ExtGState/OP true/op true/OPM 1").count();
+    let warnings: Vec<_> = r.warnings.iter().filter(|w| w.contains("overprint")).collect();
+    assert_eq!(warnings, vec![crate::export::SOLIDS_KNOCK_OUT; states]);
+    (states, text.matches("stream\n/VCop gs\n").count())
 }
 
 #[test]

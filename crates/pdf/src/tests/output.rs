@@ -2216,6 +2216,44 @@ fn a_cmyk_destination_tags_converted_images_and_colors_as_profiles_says() {
     }
 }
 
+/// Only a DeviceCMYK color or a spot ink leaves the inks below an overprinting solid paint. The export
+/// warns once about paints in other colors.
+#[test]
+fn overprinting_colors_that_are_no_ink_values_knock_out_with_a_warning() {
+    use crate::export::{PDFA_KNOCKS_OUT, SOLIDS_KNOCK_OUT};
+    let (cyan, red, gray) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0), Color::gray(0.5));
+    let written = |mode: ColorMode, paint: Paint, overprint: bool, set: Value| {
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = mode;
+        d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(red), global: true, spot: true });
+        let l = d.layers[0].id;
+        for x in [10.0, 50.0] {
+            let look = Appearance::basic(paint.clone(), Paint::None, 0.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), look);
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            d.insert(Some(l), 0, n).unwrap();
+        }
+        let r = standard_pdf(&d, set);
+        [SOLIDS_KNOCK_OUT, PDFA_KNOCKS_OUT].map(|warning| r.warnings.iter().filter(|w| *w == warning).count())
+    };
+    let (rgb, cmyk) = (ColorMode::Rgb, ColorMode::Cmyk);
+    let ink = Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 };
+    let (plain, tagged) = (json!({}), json!({"output": {"profiles": "all"}}));
+    for (case, mode, paint, overprint, set, warnings) in [
+        ("RGB in an RGB document", rgb, Paint::solid(red), true, plain.clone(), [1, 0]),
+        ("RGB that knocks out", rgb, Paint::solid(red), false, plain.clone(), [0, 0]),
+        ("a gray in an RGB document", rgb, Paint::solid(gray), true, plain.clone(), [1, 0]),
+        ("CMYK in an RGB document", rgb, Paint::solid(cyan), true, plain.clone(), [0, 0]),
+        ("a spot ink in an RGB document", rgb, ink, true, plain.clone(), [0, 0]),
+        ("RGB separated in a CMYK document", cmyk, Paint::solid(red), true, plain.clone(), [0, 0]),
+        ("a gray in a CMYK document", cmyk, Paint::solid(gray), true, plain, [0, 0]),
+        ("CMYK with a profile", cmyk, Paint::solid(cyan), true, tagged, [1, 0]),
+        ("RGB in PDF/A", rgb, Paint::solid(red), true, json!({"standard": "pdfA2b"}), [0, 1]),
+    ] {
+        assert_eq!(written(mode, paint, overprint, set), warnings, "{case}");
+    }
+}
+
 /// An overprinting solid gray is written as black ink in a CMYK file: a DeviceGray one would knock out
 /// the other inks below it, as only DeviceCMYK colors overprint with `/OPM 1` (#15139).
 #[test]
