@@ -67,6 +67,7 @@ pub(super) struct Snapping<'a, 'd> {
     /// Whether all that the art paints counts ([`Renderer::painted_object`]). In a clipping path, only
     /// what it clips by does.
     pub(super) painted: bool,
+    pub(super) solid_dashes: bool,
     /// Whether a compound shape or a Pathfinder effect takes the art as shapes, without the images of its
     /// Rasterize effects.
     pub(super) cut: bool,
@@ -78,7 +79,18 @@ pub(super) struct Snapping<'a, 'd> {
 impl<'a, 'd> Snapping<'a, 'd> {
     pub(super) fn new(symbols: &'a SymbolBoxes<'d>, grids: Option<&'a MemberGrids>) -> Self {
         let left = Some(vectorcraft_doc::live::MAX_GENERATED);
-        Self { symbols, grids, frame: None, placed: None, slice_boxes: None, slice_cells: None, painted: false, cut: false, left }
+        Self {
+            symbols,
+            grids,
+            frame: None,
+            placed: None,
+            slice_boxes: None,
+            slice_cells: None,
+            painted: false,
+            solid_dashes: false,
+            cut: false,
+            left,
+        }
     }
 }
 
@@ -786,8 +798,11 @@ impl Renderer {
         }
         let paint = self.clip_letters_paint(f, a)?;
         let (stage, maps) = self.placed_type(f, &paint)?;
-        let grid = self.placed_type_grid(f, &stage, &maps).filter(|grid| grid.1 == AntiAlias::Type)?;
-        let grids = MemberGrids::from([(art_in_type_grid(&stage, grid.0), grid)]);
+        let placed = self.placed_type_grids(f, &stage, &maps)?;
+        if placed.iter().all(|(grid, _)| grid.1 != AntiAlias::Type) {
+            return None;
+        }
+        let grids: MemberGrids = placed.iter().map(|(grid, _)| (art_in_type_grid(&stage, grid.0), *grid)).collect();
         let key = art_in_view(a, f.view);
         if let Some((node, region, fallback, inlines, _, drawn)) = self.snapped_clips.get(&key, self.stamp)
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
@@ -801,13 +816,18 @@ impl Renderer {
         }
         let inlines = InlineSizes::of(f.doc, a);
         let (region, fallback) = effects::stroke::with_lobe_fallback(|| {
-            let letters = self.clip_on_grid(f.doc, &stage, Some(grid))?;
-            Some(Arc::new(effects::placed_outline(&letters, &maps)))
+            let mut placements = effects::OutlinePlacements::default();
+            let mut outlines = Vec::with_capacity(placed.len());
+            for (grid, maps) in &placed {
+                let letters = self.clip_on_grid(f.doc, &stage, Some(*grid))?;
+                outlines.push(placements.place(&letters, maps));
+            }
+            fx::united(&stage, &outlines).map(Arc::new)
         });
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
         let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
         let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;
-        self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback, inlines, grid.1, grids), bytes, self.stamp);
+        self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback, inlines, AntiAlias::Type, grids), bytes, self.stamp);
         region
     }
 

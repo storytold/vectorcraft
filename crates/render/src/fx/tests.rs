@@ -3732,7 +3732,7 @@ fn the_outline_of_nested_placed_images_stays_within_the_limit() {
         .map(|(id, params)| Effect { id: id.into(), params, visible: true })
         .collect();
         d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
-        let (outline, _) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+        let (outline, _) = super::bounds::image_outline(&d.symbol_boxes(), &path, false).unwrap();
         outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count()
     };
     assert_eq!(subpaths(10), 11 * 11);
@@ -3777,7 +3777,7 @@ fn the_outline_of_overlapping_placed_images_covers_every_place() {
             d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
             let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
             assert_eq!(maps.len(), 10);
-            let (placed, placed_rule) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+            let (placed, placed_rule) = super::bounds::image_outline(&d.symbol_boxes(), &path, false).unwrap();
             assert_eq!(placed_rule, FillRule::NonZero, "art {at}, reflected {reflect}");
             let filled = |p: Point| match (rule, outline.winding(p)) {
                 (FillRule::NonZero, w) => w != 0,
@@ -3818,7 +3818,7 @@ fn the_outline_of_nested_placed_images_covers_every_place() {
             .collect();
     d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
     let symbols = d.symbol_boxes();
-    let feathered = super::bounds::image_outline(&symbols, &path).unwrap();
+    let feathered = super::bounds::image_outline(&symbols, &path, false).unwrap();
     let mask = super::bounds::drawn_outline(&symbols, &path).unwrap();
     for (name, (placed, rule)) in [("feather", feathered), ("mask", mask)] {
         assert_eq!(rule, FillRule::NonZero, "{name}");
@@ -3858,7 +3858,7 @@ fn the_outline_of_placed_images_is_where_the_images_are() {
         .collect();
         d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
         let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
-        let (outline, rule) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+        let (outline, rule) = super::bounds::image_outline(&d.symbol_boxes(), &path, false).unwrap();
         assert_eq!(rule, FillRule::NonZero);
         let subpaths = outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
         // The box of the art, 10..30 pt, in the lowest and the top place that the outline holds.
@@ -3964,7 +3964,7 @@ fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
     .collect();
     d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
     let symbols = d.symbol_boxes();
-    let (feathered, _) = super::bounds::image_outline(&symbols, &path).unwrap();
+    let (feathered, _) = super::bounds::image_outline(&symbols, &path, false).unwrap();
     let (mask, _) = super::bounds::drawn_outline(&symbols, &path).unwrap();
     for (name, outline) in [("feather", feathered), ("mask", mask)] {
         // The art, 5 pt to the right, and its shadow 10 pt past it, in whole pixels.
@@ -9630,8 +9630,7 @@ fn a_clipping_path_of_rasterized_type_clips_to_the_letters_where_a_transform_mov
 }
 
 /// A clipping path of type whose Rasterize image is over its limits clips to the letters on the frame's
-/// pixels in one place of the image and in places a whole number of pixels apart. In places on different
-/// parts of a pixel it clips to the letters before they move.
+/// pixels in every place of the image, also where the places are on different parts of a pixel.
 #[test]
 fn a_clipping_path_of_type_with_an_image_over_its_limits_clips_to_the_letters_in_each_place() {
     use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
@@ -9640,11 +9639,12 @@ fn a_clipping_path_of_type_with_an_image_over_its_limits_clips_to_the_letters_in
     let _fonts = fonts_steady();
     let opts = page_options(crate::AntiAlias::Type);
     let cases = [
-        ("one place", json!({"moveV": 7}), true),
-        ("places whole pixels apart", json!({"moveH": 26, "copies": 1}), true),
-        ("places half a pixel apart", json!({"moveH": 26.5, "copies": 1}), false),
+        ("one place", json!({"moveV": 7})),
+        ("places whole pixels apart", json!({"moveH": 26, "copies": 1})),
+        // Both letters start on the pixels 10 and 37.
+        ("places on different parts of a pixel", json!({"moveH": 26.6, "copies": 1})),
     ];
-    for (name, transform, follows) in cases {
+    for (name, transform) in cases {
         let draw = |x: f64, y: f64| {
             let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
             let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(x, y), "H", style), Point::ZERO, &[]);
@@ -9668,8 +9668,35 @@ fn a_clipping_path_of_type_with_an_image_over_its_limits_clips_to_the_letters_in
         assert!(RASTERIZED_FROM_FRAME.get() > from_frame, "{name}: the image is drawn at the frame's resolution");
         assert!(most_off(&whole, &next) > 40, "{name}: the clipped art shows in the letter");
         let off = most_off(&between, &whole);
-        assert_eq!(off <= 4, follows, "{name}: the clipped art in a pixel is {off} levels off that of the letter on whole pixels");
+        assert!(off <= 4, "{name}: the clipped art in a pixel is {off} levels off that of the letter on whole pixels");
     }
+}
+
+/// Inner Glow on a group cuts to the letters as they are drawn in each place of a type member's Rasterize
+/// image that is over its limits, where the places are on different parts of a pixel.
+#[test]
+fn inner_glow_on_a_group_cuts_to_type_in_places_on_different_parts_of_a_pixel() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+
+    let _fonts = fonts_steady();
+    let [glow, _] = outline_effects();
+    let opts = page_options(crate::AntiAlias::Type);
+    let draw = |x: f64, y: f64| {
+        let copied = ("distort.transform", json!({"moveH": 26.6, "copies": 1}));
+        let d = in_group(type_page(Point::new(x, y), "H", false, &[point_pixels("type", false), copied]), glow.clone());
+        Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts).pixels
+    };
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let (between, whole, next) = with_fonts_unchanged(|| {
+        let budget = RASTERIZE_BUDGET.replace(50.0);
+        let drawn = (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0));
+        RASTERIZE_BUDGET.set(budget);
+        drawn
+    });
+    assert!(RASTERIZED_FROM_FRAME.get() > from_frame, "the image is drawn at the frame's resolution");
+    assert!(most_off(&whole, &next) > 40, "the letters show");
+    let off = most_off(&between, &whole);
+    assert!(off <= 4, "a pixel is {off} levels off that of the letters on whole pixels");
 }
 
 /// Output clips to the fill's image grid when the text paints a fill, and to the stroke's grid
@@ -9985,6 +10012,7 @@ fn a_kept_raster_keeps_the_objects_inside_crop_marks_of_its_members() {
             (unused, draw(&mut r, &glowing), draw(&mut Renderer::new(), &glowing))
         });
         assert!(unused.iter().max().unwrap() < &256, "the art that no frame used is dropped, in a repeat {in_repeat}: {unused:?} are left");
+        assert_eq!(unused[1] > 0, in_repeat, "the copies of the repeat count as used and are kept: {unused:?} are left");
         assert!(again == new, "the glow ends where a new renderer ends it, in a repeat {in_repeat}");
     }
 }
@@ -11832,6 +11860,231 @@ fn inner_glow_on_a_group_reaches_the_edges_of_images_on_white() {
         let corner = image.pixel(x, 33);
         assert_eq!(corner[3] > 128, paints, "{name}: whether the image has a background in its corner: {corner:?}");
         assert_eq!(corner[0] > corner[1].saturating_add(32), paints, "{name}: whether the corner glows: {corner:?}");
+    }
+}
+
+/// `d`, a page with one path, with the effects of the path on its fill, or `stroked` on a black stroke of
+/// 1 pt in the place of the fill.
+fn effects_on_row(mut d: Document, stroked: bool) -> Document {
+    let path = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+    let effects = std::mem::take(&mut path.appearance.effects);
+    if stroked {
+        path.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        path.appearance.stroke_mut().unwrap().effects = effects;
+    } else {
+        path.appearance.fill_mut().unwrap().effects = effects;
+    }
+    d
+}
+
+/// `d`, a page with one object, with `effect` after the object's own effects.
+fn with_effect(mut d: Document, (id, params): (&str, serde_json::Value)) -> Document {
+    let object = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+    object.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+    d
+}
+
+/// Inner Glow on a path, and on a group around it, reaches the corner of the image on white that a
+/// Rasterize effect on the path's fill or stroke makes, also for a compound path, a symbol instance and
+/// the copies of a repeat. An image without a background keeps the outline of the shape.
+#[test]
+fn inner_glow_reaches_the_edges_of_images_on_white_of_fills_and_strokes() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let [glow, _] = outline_effects();
+    let page = |background: &str, stroked: bool| {
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": background});
+        effects_on_row(rasterized_triangle(raster, &[]), stroked)
+    };
+    let with = |mut d: Document, make: &dyn Fn(&mut Document, Arc<Node>) -> Arc<Node>| {
+        let member = Arc::clone(&d.layers[0].children().unwrap()[0]);
+        let made = make(&mut d, member);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = made;
+        d
+    };
+    let compound = |d: &mut Document, member: Arc<Node>| {
+        let mut shape = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::clone(&member)], rule: Default::default() });
+        shape.appearance = member.appearance.clone();
+        Arc::new(shape)
+    };
+    let instance = |d: &mut Document, member: Arc<Node>| {
+        d.symbols.push(Symbol { dynamic: false, name: "Triangle".into(), art: member });
+        Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: Affine::IDENTITY }))
+    };
+    let copies = |d: &mut Document, member: Arc<Node>| repeated(d, member, 20.0);
+    let widened = |stroked| with_effect(page("white", stroked), ("path.offsetPath", json!({"offset": 0.5})));
+    let mut cases = vec![];
+    for (row, stroked) in [("a fill", false), ("a stroke", true)] {
+        let group = |d: Document| in_group(d, glow.clone());
+        cases.extend([
+            (format!("{row}, on the path"), with_effect(page("white", stroked), glow.clone()), true),
+            (format!("{row}, on the group"), group(page("white", stroked)), true),
+            (format!("{row} of a compound path"), group(with(page("white", stroked), &compound)), true),
+            (format!("{row} in a symbol instance"), group(with(page("white", stroked), &instance)), true),
+            (format!("{row} in a repeat"), group(with(page("white", stroked), &copies)), true),
+            (format!("{row} of an offset path"), group(widened(stroked)), true),
+            (format!("{row} without a background, on the path"), with_effect(page("transparent", stroked), glow.clone()), false),
+            (format!("{row} without a background, on the group"), group(page("transparent", stroked)), false),
+        ]);
+    }
+    for (name, d, paints) in cases {
+        let image = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art));
+        let corner = image.pixel(20, 33);
+        assert_eq!(corner[3] > 128, paints, "{name}: whether the image has a background in its corner: {corner:?}");
+        assert_eq!(corner[0] > corner[1].saturating_add(32), paints, "{name}: whether the corner glows: {corner:?}");
+    }
+}
+
+/// The measured white image of a brushed stroke follows the pixels of its offset path.
+#[test]
+fn the_white_image_of_a_brushed_stroke_follows_its_offset_path() {
+    use craft_geom::Shape;
+
+    let mut d = Document::new(60.0, 60.0);
+    let brush = "3 pt. Round";
+    assert!(vectorcraft_brush::library(&d).iter().any(|b| b.name == brush));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = look.stroke_mut().unwrap();
+    stroke.brush = Some(brush.into());
+    stroke.effects = vec![
+        Effect { id: "path.offsetPath".into(), params: json!({"offset": 6, "joins": "miter"}), visible: true },
+        Effect {
+            id: "rasterize".into(),
+            params: json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2}),
+            visible: true,
+        },
+    ];
+    let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), look);
+    d.insert(Some(d.layers[0].id), 0, path).unwrap();
+    let path = &d.layers[0].children().unwrap()[0];
+    let (outline, _) = super::path_outline_with_images(&d.symbol_boxes(), path, false).unwrap();
+    let measured = outline.bounding_box();
+    let image = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art));
+    let painted = image
+        .pixels
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(_, rgba)| rgba[3] > 127)
+        .map(|(i, _)| {
+            let (x, y) = ((i % 60) as f64, (i / 60) as f64);
+            Rect::new(x, y, x + 1.0, y + 1.0)
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap();
+    let difference = [measured.x0 - painted.x0, measured.y0 - painted.y0, measured.x1 - painted.x1, measured.y1 - painted.y1];
+    assert!(difference.iter().all(|edge| edge.abs() <= 1.0), "the outline {measured:?} follows the pixels {painted:?}");
+}
+
+/// Inner Glow on an open path, and on a group around it, reaches the end of the image on white of the path's
+/// dashed stroke, where a gap ends the line, in a frame that draws dashed lines as solid lines.
+/// The outline follows that image when Transform places a clipped raster of the path.
+#[test]
+fn inner_glow_reaches_the_image_on_white_of_a_stroke_whose_dashes_are_drawn_solid() {
+    use craft_geom::{BezPath, FillRule, Shape};
+
+    let [glow, _] = outline_effects();
+    let mut d = Document::new(60.0, 60.0);
+    let mut line = BezPath::new();
+    line.move_to((10.0, 30.0));
+    line.line_to((50.0, 30.0));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    let stroke = look.stroke_mut().unwrap();
+    stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![20.0, 100.0], ..Default::default() });
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+    stroke.effects = vec![Effect { id: "rasterize".into(), params: raster, visible: true }];
+    let path = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&line), look);
+    d.insert(Some(d.layers[0].id), 0, path).unwrap();
+    let placed = with_effect(
+        with_effect(d.clone(), ("rasterize", json!({"background": "transparent", "clippingMask": true}))),
+        ("distort.transform", json!({"moveH": 5})),
+    );
+    let symbols = placed.symbol_boxes();
+    let path = &placed.layers[0].children().unwrap()[0];
+    let covers_end = |(outline, rule): (BezPath, FillRule)| {
+        let winding = outline.winding(Point::new(54.0, 33.0));
+        if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+    };
+    for solid_dashes in [false, true] {
+        let path_outline = super::path_outline_with_images(&symbols, path, solid_dashes).unwrap();
+        let object_outline = super::drawn_outline_in(&symbols, path, crate::view_items::ViewItems::EXPORT, solid_dashes).unwrap();
+        assert_eq!(covers_end(path_outline), solid_dashes, "the placed path outline follows the stroke");
+        assert_eq!(covers_end(object_outline), solid_dashes, "the placed object outline follows the stroke");
+    }
+    for (name, d) in [("the path", with_effect(d.clone(), glow.clone())), ("the group", in_group(d, glow))] {
+        let mut kept = Renderer::new();
+        let mut end = |solid_dashes| {
+            let opts = RenderOptions { solid_dashes, ..page_options(crate::AntiAlias::Art) };
+            kept.render(&d, 60, 60, Affine::IDENTITY, &opts).pixel(49, 30)
+        };
+        assert_eq!(end(false)[3], 0, "on {name}: the image ends with the first dash");
+        let solid = end(true);
+        assert!(solid[0] > solid[1].saturating_add(32), "on {name}: the end of the longer image glows: {solid:?}");
+    }
+}
+
+/// Inner Glow on type, and on a group around it, reaches the corner of the image on white that a Rasterize
+/// effect on the fill of the type makes.
+#[test]
+fn inner_glow_reaches_the_edges_of_images_on_white_of_the_fill_of_type() {
+    let _fonts = fonts_steady();
+    let [glow, _] = outline_effects();
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 4});
+    let mut d = type_page(Point::new(10.37, 40.61), "H", false, &[]);
+    let object = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+    let mut fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::BLACK)));
+    fill.effects_mut().push(Effect { id: "rasterize".into(), params: raster, visible: true });
+    object.appearance.items = vec![fill];
+    for anti_alias in [crate::AntiAlias::Type, crate::AntiAlias::Art] {
+        let draw = |d: &Document| Renderer::new().render(d, 60, 60, Affine::IDENTITY, &page_options(anti_alias));
+        let pixels = with_fonts_unchanged(|| [draw(&d), draw(&with_effect(d.clone(), glow.clone())), draw(&in_group(d.clone(), glow.clone()))]);
+        // The first pixel of the image in the middle row of the letter is left of the letter.
+        let x = (0..60).find(|x| pixels[0].pixel(*x, 30)[3] == 255).unwrap();
+        assert_eq!(pixels[0].pixel(x, 30), [255; 4], "{anti_alias:?}: the image has a white margin");
+        for (name, image) in [("the type", &pixels[1]), ("the group", &pixels[2])] {
+            let edge = image.pixel(x, 30);
+            assert!(edge[3] > 128 && edge[0] > edge[1].saturating_add(32), "{anti_alias:?}, on {name}: the edge of the image glows: {edge:?}");
+        }
+    }
+}
+
+/// The selection highlight of a path follows its shape and leaves out the box of its fill's image on
+/// white, which the outline that raster effects cut to has.
+#[test]
+fn the_highlight_of_a_path_leaves_out_the_images_of_its_fill() {
+    use craft_geom::Shape;
+
+    let still = effects_on_row(rasterized_triangle(json!({"background": "white"}), &[]), false);
+    let image = with_effect(still.clone(), ("rasterize", json!({"background": "transparent"})));
+    let moved = with_effect(image, ("distort.transform", json!({"moveH": 7})));
+    for (name, d, x) in [("a path", still, 0.0), ("a path whose image is moved", moved, 7.0)] {
+        let path = &d.layers[0].children().unwrap()[0];
+        let corner = Point::new(x + 20.5, 33.5);
+        let (cut, _) = crate::drawn_outline(&d, path).unwrap();
+        assert!(cut.contains(corner), "{name}: raster effects cut to the image: {cut:?}");
+        let (mut left, mut shown) = (10_000, vec![]);
+        super::drawn_outlines(&d, &d.symbol_boxes(), path, &mut left, &mut shown).unwrap();
+        let [shape] = &shown[..] else { panic!("one outline: {shown:?}") };
+        assert!(shape.contains(Point::new(x + 33.0, 21.0)) && !shape.contains(corner), "{name}: the highlight is a triangle: {shape:?}");
+    }
+}
+
+/// A renderer that drew Inner Glow or Feather on a path whose fill is an image on white follows a change of
+/// the document's raster effects resolution, which the size of the image depends on.
+#[test]
+fn effects_on_a_path_follow_the_raster_effects_resolution_of_the_image_of_its_fill() {
+    for effect in outline_effects() {
+        let name = effect.0;
+        let mut d = with_effect(effects_on_row(rasterized_triangle(json!({"background": "white"}), &[]), false), effect);
+        d.raster_effects_ppi = 72.0;
+        let draw = |r: &mut Renderer, d: &Document| r.render(d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels;
+        let mut kept = Renderer::new();
+        let before = draw(&mut kept, &d);
+        // Pixels of 4 pt make the image 16 pt wide, not 14.
+        d.raster_effects_ppi = 18.0;
+        let after = draw(&mut kept, &d);
+        let fresh = draw(&mut Renderer::new(), &d);
+        assert!(most_off(&before, &fresh) > 100, "{name}: the image is larger");
+        assert!(after == fresh, "{name}: the kept renderer draws the page of a new one");
     }
 }
 

@@ -512,6 +512,23 @@ fn has_raster_clip(fx: &[RasterFx]) -> bool {
     drawn_rasterize(fx).iter().any(|fx| matches!(fx, RasterFx::Rasterize(z) if z.clipping_mask))
 }
 
+/// Whether a Rasterize effect in `fx` makes an image on white that later effects cut to
+/// ([`crate::white_image_outline`]).
+fn makes_white_image(fx: &[RasterFx]) -> bool {
+    fx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if r.white && !r.clipping_mask))
+}
+
+/// Whether a member of `n`, at any depth, or a fill or stroke of `n` or of a member has an effect that makes
+/// an image on white ([`makes_white_image`]).
+fn holds_white_image(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| {
+        let white = |fx: &[Effect]| fx.iter().any(|e| e.id == crate::RASTERIZE) && makes_white_image(&raster_effects_of(fx, c.id.0));
+        holds = holds || (!std::ptr::eq(c, n) && white(&c.appearance.effects)) || c.appearance.items.iter().any(|i| white(i.effects()));
+    });
+    holds
+}
+
 /// Whether measuring `fx` needs [`RasterBounds::extent`]: one of the effects the renderer draws can
 /// paint where its input has no pixels, as a Rasterize on white paints its whole image, or is a
 /// Radial Blur, whose center and reach follow the size of that area.
@@ -2582,15 +2599,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if !has_raster_clip(fx) || cuts_to_stroke(n) || item.is_some_and(|item| !item.is_fill()) {
             return None;
         }
-        // A 3D effect clips to the outline of the projected art.
-        if !self.projects(n)
-            && let Some((path, _)) = leaf_geometry(n)
-        {
-            let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
-            let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
-            let ctx = ctx.after(&carry);
-            let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
-            return Some(g.to_bezpath());
+        if let Some(mut g) = self.leaf_clip(n, item) {
+            if item.is_none() {
+                self.add_images(n, &mut |(image, _)| g.extend(image.iter()));
+            }
+            return Some(g);
         }
         // The images that a [`placed_image_group`] places, whose members have the group's id, are the
         // outline of the group. The copies of art that each carry raster effects have that id as well.
@@ -2606,7 +2619,108 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return images;
         }
         let art = self.art_of(n);
-        crate::clip_outline(art.as_deref().unwrap_or(n)).map(|(g, _)| g)
+        let art = art.as_deref().unwrap_or(n);
+        let (mut g, _) = crate::clip_outline(art)?;
+        self.add_images(n, &mut |(image, _)| g.extend(image.iter()));
+        Some(g)
+    }
+
+    /// The path of path or compound path `n`, or of its fill or stroke `item`, with the geometry effects.
+    /// `None` for any other object and for one that a 3D effect draws, which clips to the outline of the
+    /// projected art.
+    fn leaf_clip(&self, n: &Node, item: Option<&AppearanceItem>) -> Option<BezPath> {
+        if self.projects(n) {
+            return None;
+        }
+        let (path, _) = leaf_geometry(n)?;
+        let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
+        let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let ctx = ctx.after(&carry);
+        let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
+        Some(g.to_bezpath())
+    }
+
+    /// The boxes of the images on white that Rasterize effects make of the fills and strokes of path or
+    /// compound path `n`.
+    fn row_images(&self, n: &Node) -> Vec<BezPath> {
+        let mut images = vec![];
+        let ppi = self.symbols.document().raster_ppi();
+        let ran = self.ran(n);
+        let shown = ran.as_deref().unwrap_or(n);
+        for (j, (item, shown_item)) in n.appearance.items.iter().zip(&shown.appearance.items).enumerate() {
+            let list = item_effects_in(&shown.appearance.effects, shown_item.effects(), n.id.0);
+            if !draws(item) || !makes_white_image(&raster_effects_of(&list, n.id.0)) {
+                continue;
+            }
+            let alone = self.with_items(n, Items::One(j), || with_item_alone(n, item));
+            images.extend(crate::white_image_outline(&list, self.item_box(&alone), ppi, n.id.0).map(|(image, _)| image));
+        }
+        images
+    }
+
+    /// Gives `add` the outlines of the images on white that Rasterize effects make in `n` and of the images
+    /// that Transform effects place in it: those of the fills and strokes of a path, compound path or type,
+    /// and those of the members of a group or layer, at any depth, where they are placed. Nothing for an
+    /// object that holds no image on white ([`holds_white_image`]).
+    fn add_images(&self, n: &Node, add: &mut dyn FnMut((BezPath, FillRule))) {
+        if holds_white_image(n) {
+            self.add_held_images(n, add);
+        }
+    }
+
+    /// [`Self::add_images`] of `n` or a member, in an object that holds an image on white.
+    fn add_held_images(&self, n: &Node, add: &mut dyn FnMut((BezPath, FillRule))) {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            let white = |i: &AppearanceItem| makes_white_image(&raster_effects_of(i.effects(), n.id.0));
+            let rows = n.appearance.items.iter().any(white);
+            // The outlines of the type have its fills and strokes, with their effects.
+            if let Some(art) = rows.then(|| self.live_art(n)).flatten().filter(|art| !matches!(art.kind, NodeKind::Text(_))) {
+                self.add_held_images(&art, add);
+            }
+            return;
+        }
+        if leaf_geometry(n).is_some() && !self.projects(n) {
+            self.row_images(n).into_iter().for_each(|image| add((image, FillRule::NonZero)));
+            return;
+        }
+        // Member image stages keep their own geometry until placement.
+        let drawn = self.own_art(n).map(|(art, _)| art).or_else(|| match n.kind {
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => self.live_art(n),
+            _ => None,
+        });
+        let n = drawn.as_ref().unwrap_or(n);
+        let (NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. }) = &n.kind else { return };
+        for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible && !c.is_guide()) {
+            if self.placed_group(c).is_some()
+                || makes_white_image(&raster_effects_of(&c.appearance.effects, c.id.0))
+                || self.raster_stage(c).is_some()
+            {
+                if let Some((outline, maps)) = self.apart(|| self.image_places(c)).flatten() {
+                    add(crate::placed_outline(&outline, &maps));
+                }
+                continue;
+            }
+            self.add_held_images(c, add);
+        }
+    }
+
+    /// The stage's art and raster image outlines as one area.
+    fn stage_outline(&self, stage: &Node) -> Option<(BezPath, FillRule)> {
+        let art = if leaf_geometry(stage).is_some() { None } else { self.art_of(stage) };
+        let outline = crate::clip_outline(art.as_deref().unwrap_or(stage))?;
+        Some(self.with_white_images(stage, outline))
+    }
+
+    /// The union of an art outline and its images on white.
+    fn with_white_images(&self, n: &Node, outline: (BezPath, FillRule)) -> (BezPath, FillRule) {
+        let area = |(path, rule): (BezPath, FillRule)| Arc::new(Self::filled_image_area(n.id, PathData::from_bezpath(&path), rule));
+        let mut images = vec![];
+        self.add_images(n, &mut |image| images.push(area(image)));
+        if images.is_empty() {
+            return outline;
+        }
+        images.push(area(outline.clone()));
+        crate::geometric_clip_outline(&Node::group(n.id, images)).unwrap_or(outline)
     }
 
     /// The contours, for measuring, of what raster effects on `n`, a path, type, an image or a symbol instance, clip to
@@ -2623,7 +2737,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn images_together(&self, group: &Node) -> Option<(BezPath, FillRule)> {
         crate::members_outline(group, &|c| match self.image_places(c) {
             Some((outline, maps)) => Some(crate::placed_outline(&outline, &maps)),
-            None => crate::clip_outline(self.art_of(c).as_deref().unwrap_or(c)),
+            None => crate::clip_outline(self.art_of(c).as_deref().unwrap_or(c)).map(|outline| self.with_white_images(c, outline)),
         })
     }
 
@@ -2649,11 +2763,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             });
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
-            let outline = || match leaf_geometry(node) {
-                Some(_) => crate::clip_outline(node),
-                None => crate::clip_outline(self.art_of(node).as_deref().unwrap_or(node)),
-            };
-            let (outline, inner) = self.image_places(node).or_else(|| Some((outline()?, vec![Affine::IDENTITY])))?;
+            let (outline, inner) = self.image_places(node).or_else(|| Some((self.stage_outline(node)?, vec![Affine::IDENTITY])))?;
             return Some((outline, crate::nested_places(maps, &inner)));
         }
         white(n)
@@ -2812,7 +2922,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
             // The object stack clips to the filled path, including when only a stroke paints.
             let outline = self.raster_clip(n, None, &object)?;
             let bounds = self.image_bounds(n)?;
-            let area = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
+            let filled = |outline: &BezPath, rule| Self::filled_image_area(n.id, PathData::from_bezpath(outline), rule);
+            // The images on white of fills and strokes cover the path's own holes.
+            let own = self.leaf_clip(n, None);
+            let images = if own.is_some() { self.row_images(n) } else { vec![] };
+            let area = match own.filter(|_| !images.is_empty()) {
+                Some(own) => {
+                    let images = images.iter().map(|image| filled(image, FillRule::NonZero));
+                    Node::group(n.id, std::iter::once(filled(&own, rule)).chain(images).map(Arc::new).collect())
+                }
+                None => filled(&outline, rule),
+            };
             if bounds.contains_rect(outline.bounding_box()) {
                 return Some(area);
             }
@@ -4951,6 +5071,109 @@ mod tests {
             let mut made = vec![];
             areas.walk(&mut |c| made.extend(c.path_data().map(|p| Budget::of(p).anchors)));
             assert_eq!(made, [drawn; 64], "{anchors} anchors");
+        }
+    }
+
+    /// Rasterize with Create Clipping Mask on an object is measured with the boxes of the images on white
+    /// in the object, including a member beside a placed image and a reflected repeat copy.
+    /// A hidden member and an image without a background add none.
+    #[test]
+    fn a_clipped_rasterize_is_measured_with_the_white_images_in_its_object() {
+        use vectorcraft_doc::color::Color;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let image = |background: &str| {
+            let params = serde_json::json!({"useDocumentResolution": false, "resolution": 72, "background": background, "addAround": 8});
+            effect(crate::RASTERIZE, params)
+        };
+        let square = |id: u64, own: Vec<Effect>, on_fill: Vec<Effect>| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), look);
+            n.appearance.effects = own;
+            *n.appearance.items[0].effects_mut() = on_fill;
+            n
+        };
+        let group = |member: Node| Node::group(NodeId(9), vec![Arc::new(member)]);
+        let mut hidden = square(2, vec![image("white")], vec![]);
+        hidden.visible = false;
+        let mut inner = group(square(1, vec![image("white")], vec![]));
+        inner.id = NodeId(8);
+        let mut beside = group(square(1, vec![], vec![]));
+        beside.children_mut().unwrap().push(Arc::new(hidden));
+        let mut scaled = square(
+            1,
+            vec![image("transparent"), effect("distort.transform", serde_json::json!({"scaleH": 200, "scaleV": 200, "reference": 4}))],
+            vec![image("white")],
+        );
+        if let NodeKind::Path { path, rule, .. } = &mut scaled.kind {
+            *rule = FillRule::EvenOdd;
+            path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(110.0, 110.0, 130.0, 130.0)).subpaths);
+        }
+        let moved = square(9, vec![image("transparent"), effect("distort.transform", serde_json::json!({"moveH": 50}))], vec![]);
+        let beside_placed = Node::group(NodeId(9), vec![Arc::new(moved), Arc::new(square(9, vec![], vec![image("white")]))]);
+        let repeated = Node::new(
+            NodeId(3),
+            NodeKind::Repeat(vectorcraft_doc::RepeatSpec {
+                kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(100.0, 0.0) },
+                source: vec![Arc::new(square(1, vec![], vec![image("white")]))],
+            }),
+        );
+        let cases = [
+            ("the fill of a path", square(1, vec![], vec![image("white")]), 8.0),
+            ("a member", group(square(1, vec![image("white")], vec![])), 8.0),
+            ("the fill of a member", group(square(1, vec![], vec![image("white")])), 8.0),
+            ("the fill of a member rasterized and scaled", group(scaled.clone()), 36.0),
+            ("a member in a group", group(inner), 8.0),
+            ("a hidden member", beside, 0.0),
+            ("a fill without a background", square(1, vec![], vec![image("transparent")]), 0.0),
+            ("a fill beside a placed image", beside_placed, 8.0),
+            ("the fill of a reflected repeat copy", group(repeated), 48.0),
+        ];
+        let doc = Document::new(300.0, 300.0);
+        let symbols = doc.symbol_boxes();
+        let ((outline, rule), maps) = Drawn::new(&symbols).image_places(&scaled).unwrap();
+        let (outline, rule) = crate::placed_outline(&(outline, rule), &maps);
+        for point in [Point::new(70.0, 120.0), Point::new(90.0, 90.0), Point::new(120.0, 120.0)] {
+            let winding = outline.winding(point);
+            let inside = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+            assert!(inside, "the placed white image covers {point:?}");
+        }
+        for (name, mut n, around) in cases {
+            n.appearance.effects.push(effect(crate::RASTERIZE, serde_json::json!({"background": "transparent", "clippingMask": true})));
+            let fx = raster_effects_of(&n.appearance.effects, n.id.0);
+            let b = Drawn::new(&symbols).raster_clip(&n, None, &fx).unwrap().bounding_box();
+            let left = 100.0 - b.x0;
+            assert!((left - around).abs() <= 1.0, "{name}: the clip starts {left} pt left of the square");
+        }
+    }
+
+    /// The pointer finds a moved image in the hole of an even-odd path whose fill is an image on white,
+    /// which covers the hole.
+    #[test]
+    fn the_area_of_a_clipped_image_covers_the_hole_under_a_fills_white_image() {
+        use vectorcraft_doc::color::Color;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut ring = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0));
+        ring.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(110.0, 110.0, 130.0, 130.0)).subpaths);
+        let mut n = Node::path(NodeId(1), ring, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        n.appearance.effects = vec![
+            effect(crate::RASTERIZE, serde_json::json!({"background": "white", "clippingMask": true})),
+            effect("distort.transform", serde_json::json!({"moveH": 60})),
+        ];
+        let doc = Document::new(300.0, 300.0);
+        let symbols = doc.symbol_boxes();
+        let hole = Point::new(180.0, 120.0);
+        for (background, covered) in [("transparent", false), ("white", true)] {
+            *n.appearance.items[0].effects_mut() = vec![effect(crate::RASTERIZE, serde_json::json!({"background": background}))];
+            let areas = placed_image_areas(&symbols, &n).unwrap();
+            let (outline, rule) = crate::clip_outline(&areas).unwrap();
+            let winding = outline.winding(hole);
+            let inside = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+            assert_eq!(inside, covered, "a fill with a {background} background");
         }
     }
 

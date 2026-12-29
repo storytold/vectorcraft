@@ -142,9 +142,13 @@ pub(crate) type ArtInTypeGrid = (usize, [u64; 4], [i64; 2]);
 /// Rasterize effect of their own.
 pub(crate) type MemberGrids = std::collections::HashMap<ArtInTypeGrid, (Affine, AntiAlias)>;
 
-/// Type (kept alive), the type that its Rasterize image is made of, the places that Transform effects
-/// put the image in, and the view and edge smoothing that draws its letters.
-pub(crate) type PlacedType = (Arc<Node>, Arc<Node>, Arc<[Affine]>, (Affine, AntiAlias));
+/// Each view and edge smoothing that draws the letters of a placed Rasterize image, and the places it
+/// draws them in ([`crate::Renderer::placed_type_grids`]).
+pub(crate) type PlacedGrids = Vec<((Affine, AntiAlias), Vec<Affine>)>;
+
+/// Type (kept alive), the type that its Rasterize image is made of, and the places that Transform effects
+/// put the image in.
+pub(crate) type PlacedType = (Arc<Node>, Arc<Node>, PlacedGrids);
 
 /// What draws the type of the members of a group on pixels of its own.
 #[derive(Default)]
