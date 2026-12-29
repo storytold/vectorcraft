@@ -17,11 +17,9 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-#[cfg(test)]
-use vectorcraft_doc::Node;
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
-use vectorcraft_doc::{CharStyle, Document, LabelStyles, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+use vectorcraft_doc::{CharStyle, Document, LabelStyles, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
 pub(crate) use vectorcraft_flatten::families::{each_node_with_text_mut, each_text_mut};
 use vectorcraft_text::edit::restyle_paragraphs;
 

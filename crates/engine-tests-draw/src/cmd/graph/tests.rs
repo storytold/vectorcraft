@@ -432,6 +432,59 @@ fn gradient_edits_skip_characters_of_generated_design_art() {
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }
 
+/// Overprint edits of selected type paths leave out the type of a graph design in a series, and an aligned `item` is
+/// still a row of that type when it comes first. `attributes.info` reads the type paths an edit changes, and the graph
+/// design's own when no other type path is selected.
+#[test]
+fn overprint_of_type_paths_leaves_a_graph_designs_type_out() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, StrokeLayer};
+    let (mut s, art) = generated_area_text_design();
+    let made = s.execute("text.create", &json!({"x": 600, "y": 700, "text": "Own", "size": 20, "area": {"width": 120, "height": 40}})).unwrap();
+    let frame = NodeId(made["id"].as_u64().unwrap());
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    let fill = |overprint| AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(black()) });
+    let stroke = || AppearanceItem::Stroke(StrokeLayer::new(black(), 2.0));
+    s.edit("Paint the type paths", |doc, _| {
+        for (id, items) in [(art, vec![fill(true), stroke()]), (frame, vec![stroke(), fill(false)])] {
+            let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(Appearance { items, ..Default::default() }));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let overprints = |s: &Session, id: NodeId| -> Vec<bool> {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+        t.type_path_paint.as_deref().unwrap().items.iter().map(|item| item.overprint()).collect()
+    };
+    let info = |s: &mut Session| {
+        let info = s.execute("attributes.info", &json!({})).unwrap();
+        [info["overprintFill"].clone(), info["overprintStroke"].clone()]
+    };
+
+    s.execute("select.typePath", &json!({"ids": [art.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    for (cmd, p) in [
+        ("object.setOverprint", json!({"fill": false, "stroke": true})),
+        ("attributes.set", json!({"overprintFill": false, "overprintStroke": true})),
+    ] {
+        s.execute(cmd, &p).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{cmd}");
+    }
+    assert_eq!(info(&mut s), [json!(true), json!(false)], "the rows of the graph design's type");
+
+    s.execute("select.typePath", &json!({"ids": [art.0, frame.0]})).unwrap();
+    assert_eq!(info(&mut s), [json!(false), json!(false)], "the rows of the other type path alone");
+    assert_eq!(s.execute("object.setOverprint", &json!({"stroke": true})).unwrap()["changed"], json!(1));
+    assert_eq!((overprints(&s, art), overprints(&s, frame)), (vec![true, false], vec![true, false]), "the stroke of the frame");
+    assert_eq!(info(&mut s), [json!(false), json!(true)]);
+
+    let aligned = json!({"ids": [art.0, frame.0], "typePaths": true, "item": 0, "aligned": true, "fill": true});
+    assert_eq!(s.execute("object.setOverprint", &aligned).unwrap()["changed"], json!(1));
+    assert_eq!((overprints(&s, art), overprints(&s, frame)), (vec![true, false], vec![true, true]), "the frame's only fill");
+}
+
 #[test]
 fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
     let (mut s, _, _, art, _) = design_art();
