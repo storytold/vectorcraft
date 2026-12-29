@@ -606,13 +606,15 @@ impl Renderer {
                 (image, x0, y0)
             }
         };
-        ctx.set_transform(grid.inverse() * Affine::translate((ox, oy)));
+        let place = grid.inverse() * Affine::translate((ox, oy));
+        ctx.set_transform(place);
         // The pixmap maps onto the rect pixel for pixel, each one on a pixel of the output.
         ctx.reset_paint_transform();
         let sampler = peniko::ImageSampler { quality: peniko::ImageQuality::Low, ..Default::default() };
-        let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
+        let rect = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
         ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(image), sampler });
-        ctx.fill_rect(&Rect::new(0.0, 0.0, iw, ih));
+        ctx.fill_rect(&rect);
+        self.count_image(ctx, place, &rect);
         ctx.set_transform(Affine::IDENTITY);
         true
     }
@@ -804,6 +806,7 @@ impl Renderer {
         ctx.set_transform(f.view * xf);
         ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
         ctx.fill_rect(&image.rect());
+        self.count_image(ctx, f.view * xf, &image.rect());
         ctx.reset_paint_transform();
     }
 }
