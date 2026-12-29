@@ -2351,24 +2351,31 @@ fn sampled_paint_checks_the_effects_in_symbol_art() {
     }
 }
 
+/// The own stroke of a Repeat in the art of a sampled symbol is dropped, and pastes as an image only when
+/// the faces of a 3D effect follow it.
 #[test]
-fn a_sampled_symbol_with_an_outlined_repeat_copies_as_an_image() {
+fn a_sampled_symbol_with_an_outlined_repeat_copies_as_an_image_with_a_3d_effect() {
     use crate::tests_persp_select::images_and_paths;
-    use vectorcraft_doc::{RepeatSpec, Symbol};
+    use vectorcraft_doc::Symbol;
 
-    let mut inner = Node::new(NodeId(11), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(10, 0.0).into()], 3, Some(40.0))));
-    inner.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
-    inner.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
-    let badge = Node::group(NodeId(20), vec![inner.into()]);
-    let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
-    let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
-    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
-    let root = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![instance.into()], 3, Some(90.0))));
-    let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
+    for solid in [false, true] {
+        let [_, (_, repeat)] = blend_and_repeat();
+        let mut inner = with_outlined_stroke(repeat);
+        if solid {
+            inner.appearance.effects.push(flat_rotation());
+        }
+        let badge = Node::group(NodeId(20), vec![inner.into()]);
+        let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
+        let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let root = Node::new(NodeId(31), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![instance.into()], 3, Some(90.0))));
+        let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
 
-    let (back, _) = round_trip(&clip);
-    assert_eq!(back.nodes.len(), 1);
-    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1);
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (usize::from(solid), !solid), "3D effect: {solid}, {paths} paths");
+    }
 }
 
 #[test]
