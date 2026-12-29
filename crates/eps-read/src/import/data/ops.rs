@@ -132,7 +132,7 @@ const MAX_PIXELS: usize = 1 << 26;
 const DEPTHS: [u8; 6] = [1, 2, 4, 8, 12, 16];
 
 /// Why an image is missing.
-const TOO_LARGE: &str = "images too large to read were left out";
+pub(crate) const TOO_LARGE: &str = "images too large to read were left out";
 /// Why an image is at a lower resolution than the file's.
 const REDUCED: &str = "images of more than 67 million pixels were read at a lower resolution";
 
@@ -709,6 +709,27 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// How many bytes are left in the file that waiting filters are over: `from`, or else the
+    /// program's own file.
+    fn left_in(&mut self, from: Option<&Rc<RefCell<Stream>>>) -> Option<usize> {
+        let Some(from) = from else { return Some(self.lex.data_left()) };
+        match &*from.borrow() {
+            Stream::Buf { data, pos, .. } => Some(data.len().saturating_sub(*pos)),
+            Stream::Current => Some(self.lex.data_left()),
+            Stream::Pending { .. } => None,
+        }
+    }
+
+    /// Put the filters `chain` over `from` back in file `f`, whose decode failed, so that its data
+    /// can still be skipped. `before` is what [`Self::left_in`] gave before the decode. When a filter
+    /// read its data before a later one failed, `from` is past that data: `f` stays empty then, as
+    /// [`Self::materialize`] leaves it, and what follows the data isn't read as more of it.
+    fn put_back(&mut self, f: &Rc<RefCell<Stream>>, chain: Vec<Filter>, from: Option<Rc<RefCell<Stream>>>, before: Option<usize>) {
+        if self.left_in(from.as_ref()) == before {
+            *f.borrow_mut() = Stream::Pending { chain, from };
+        }
+    }
+
     /// [`Self::skip_data`] for the data of file `f`.
     fn skip_file(&mut self, f: &Rc<RefCell<Stream>>, n: usize) {
         let (chain, from) = match &mut *f.borrow_mut() {
@@ -727,20 +748,11 @@ impl Interp<'_> {
         let delimited = chain.iter().take_while(|c| matches!(&*c.name, "ASCIIHexDecode" | "ASCII85Decode" | "SubFileDecode")).count();
         let head = chain.get(..delimited.max(1)).unwrap_or_default().to_vec();
         *f.borrow_mut() = Stream::Pending { chain: head, from: from.clone() };
-        // How much of the file the filters are over is left.
-        let left = |me: &mut Self| match &from {
-            None => Some(me.lex.data_left()),
-            Some(r) => match &*r.borrow() {
-                Stream::Buf { data, pos, .. } => Some(data.len().saturating_sub(*pos)),
-                Stream::Current => Some(me.lex.data_left()),
-                Stream::Pending { .. } => None,
-            },
-        };
-        let before = left(self);
+        let before = self.left_in(from.as_ref());
         if self.materialize(f).is_err() {
             // A filter that read its data before a later one failed has the file past that data,
             // where reading the image would leave it: the file is empty from there.
-            if left(self) != before {
+            if self.left_in(from.as_ref()) != before {
                 *f.borrow_mut() = Stream::Buf { data: vec![], pos: 0, rgb: None };
                 return;
             }
@@ -807,8 +819,12 @@ impl Interp<'_> {
             None
         } else {
             *f.borrow_mut() = Stream::Pending { chain: head.to_vec(), from: from.clone() };
+            let before = self.left_in(from.as_ref());
             if let Err(e) = self.materialize(f) {
-                *f.borrow_mut() = Stream::Pending { chain, from };
+                // Past a limit the image is left out and its data skipped; any other error is the program's.
+                if matches!(e, PsError::Limit(_)) {
+                    self.put_back(f, chain, from, before);
+                }
                 return Err(e);
             }
             match std::mem::replace(&mut *f.borrow_mut(), Stream::Buf { data: vec![], pos: 0, rgb: None }) {
@@ -1221,20 +1237,25 @@ impl Interp<'_> {
         Ok(Spec { w, h, bpc, space, decode: vec![], matrix, sources, mask_color: None, stencil, interpolate: None })
     }
 
-    /// Decode the filters image source `f` waits to run. `false` when the decoded data is past
-    /// what the reader holds and the image is `reduced` (read at a lower resolution): a decode that
-    /// fails leaves the file empty (`materialize`), but such an image is left out with its data
-    /// still to skip, so its filters are put back for that.
+    /// Decode the filters image source `f` waits to run. `false` when that goes past a limit (the
+    /// decoded data the reader holds, the program's memory or its operations) and the image is
+    /// `reduced` (read at a lower resolution): a decode that fails leaves the file empty
+    /// (`materialize`), but such an image is left out with its data to skip, so its filters are put
+    /// back for that unless one of them has read the data ([`Self::put_back`]).
     fn decode_source(&mut self, f: &Rc<RefCell<Stream>>, reduced: bool) -> Res<bool> {
         let pending = match &*f.borrow() {
             Stream::Pending { chain, from } => Some((chain.clone(), from.clone())),
             _ => None,
         };
+        let pending = pending.map(|(chain, from)| {
+            let before = self.left_in(from.as_ref());
+            (chain, from, before)
+        });
         match self.materialize(f) {
             Ok(()) => Ok(true),
             Err(PsError::Limit(_)) if reduced => {
-                if let Some((chain, from)) = pending {
-                    *f.borrow_mut() = Stream::Pending { chain, from };
+                if let Some((chain, from, before)) = pending {
+                    self.put_back(f, chain, from, before);
                 }
                 Ok(false)
             }
