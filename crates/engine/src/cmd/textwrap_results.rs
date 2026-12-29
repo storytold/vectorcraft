@@ -70,10 +70,16 @@ pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[Nod
 
 /// Remove the paths made only for text wrap when their parent group loses its wrap options.
 pub(super) fn remove_unused_wrap_paths(d: &mut Document, covered: &HashSet<NodeId>) -> crate::Result<()> {
-    for &id in covered {
-        if d.parent_of(id).and_then(|parent| d.node(parent)).is_some_and(|parent| parent.extras().wrap.is_none()) {
-            d.remove(id)?;
-        }
+    let mut unused = Vec::new();
+    for layer in &d.layers {
+        layer.walk(&mut |n| {
+            if n.extras().wrap.is_none() {
+                unused.extend(n.children().into_iter().flatten().map(|child| child.id).filter(|id| covered.contains(id)));
+            }
+        });
+    }
+    for id in unused {
+        d.remove(id)?;
     }
     Ok(())
 }
