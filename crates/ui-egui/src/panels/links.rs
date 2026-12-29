@@ -426,8 +426,35 @@ pub(crate) fn updated_status(n: usize) -> String {
     crate::i18n::msg_n(n as u64, "Updated {n} image", "Updated {n} images", &[])
 }
 
-pub(crate) fn update_reply_status(reply: &Value) -> String {
-    with_warnings(updated_status(reply["updated"].as_array().map_or(0, Vec::len)), reply)
+/// Update Link for images and placed documents `ids`: the status bar says how many were read again. Their
+/// files are read off the UI thread ([`crate::placing::update`]), except in the browser.
+pub(crate) fn update(app: &mut VectorcraftApp, ids: Vec<u64>) {
+    let done = crate::placing::update(app, json!({ "ids": ids }), |app, p| {
+        let r = app.run("links.update", p);
+        report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
+        Ok(())
+    });
+    say_failure(app, done);
+}
+
+/// `links.update` with `p` from a menu, a shortcut, a toolbar, Production Preflight or the question about
+/// modified links: Update Link without the count. The command shows what it warns of in the status bar.
+pub(crate) fn update_from_menu(app: &mut VectorcraftApp, p: Value) -> Result<(), String> {
+    crate::placing::update(app, p, |app, p| app.run("links.update", p).map(drop))
+}
+
+/// Runs `links.embed` or `links.update` with `p` from a menu, a shortcut or a toolbar, which read their
+/// files off the UI thread → whether `id` is one of them.
+pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
+    match id {
+        "links.embed" => embed_from_menu(app, p.clone()),
+        "links.update" => {
+            let done = update_from_menu(app, p.clone());
+            say_failure(app, done);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The status bar's line `status` with the `warnings` of a command's reply after it.
@@ -1023,10 +1050,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
                 go_to(app, id);
             }
         }
-        Act::Update => {
-            let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
-        }
+        Act::Update => update(app, f.modified()),
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),
         Act::Embed => embed_images(app, f.embeddable()),

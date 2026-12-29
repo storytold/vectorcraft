@@ -58,9 +58,12 @@ use super::{
 };
 
 mod relink_files;
+mod update_files;
 
 pub use relink_files::{RelinkCall, RelinkJob, RelinkRead};
 use relink_files::{RelinkFailure, RelinkFile, RelinkTarget};
+use update_files::{FilePlaces, FileToUpdate, Updated};
+pub use update_files::{UpdateJob, UpdateRead};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -426,10 +429,22 @@ fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
 fn groups_by_file(d: &Document, ids: Option<&[NodeId]>, base: LinkBase, include: impl Fn(&Group) -> bool) -> Vec<Group> {
     let mut all = groups(d, None);
     all.retain(&include);
-    // Only the files of the objects asked for are looked for.
+    let places = places_of(&with_other_relatives(d, &all, ids), base);
+    if ids.is_none() && places.is_empty() { all } else { groups_apart(d, ids, &places).into_iter().filter(include).collect() }
+}
+
+/// The groups among `all` of `d` whose objects have different stored relative paths, which can lead to
+/// different files. With `ids`, only the groups with a path of one of these objects.
+fn with_other_relatives<'a>(d: &Document, all: &'a [Group], ids: Option<&[NodeId]>) -> Vec<&'a Group> {
     let asked: Option<BTreeSet<String>> = ids.map(|ids| groups(d, Some(ids)).into_iter().map(|g| g.link.path).collect());
+    all.iter().filter(|g| !g.other_relatives.is_empty() && asked.as_ref().is_none_or(|paths| paths.contains(&g.link.path))).collect()
+}
+
+/// The files that the links of `groups` lead to from `base`, without those of a group whose file is at
+/// its stored path.
+fn places_of(groups: &[&Group], base: LinkBase) -> Places {
     let mut places = Places::new();
-    for g in all.iter().filter(|g| !g.other_relatives.is_empty() && asked.as_ref().is_none_or(|paths| paths.contains(&g.link.path))) {
+    for g in groups {
         let found = located_path(&g.link, base);
         let stored = fileio::document_path(&g.link.path, base.doc).ok();
         // The file at the stored path is every object's.
@@ -441,7 +456,7 @@ fn groups_by_file(d: &Document, ids: Option<&[NodeId]>, base: LinkBase, include:
             places.entry((link.path.clone(), link.relative.clone())).or_insert_with(|| located_path(&link, base));
         }
     }
-    if ids.is_none() && places.is_empty() { all } else { groups_apart(d, ids, &places).into_iter().filter(include).collect() }
+    places
 }
 
 /// [`groups`], with a group for each stored relative path of the objects of one path and content. No
@@ -639,7 +654,7 @@ impl<'a> LinkBase<'a> {
 
 /// The files an open document's links are looked for from ([`LinkBase::of`]), for work done once
 /// the document can have changed or closed. The default is that of a document without a file.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkPaths {
     path: Option<String>,
     from: Option<String>,
@@ -2464,18 +2479,27 @@ impl Read {
 
 /// The file at `f` read for group `g` of `d`: its image, or the artboard or page `g` shows.
 fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut ImageReads) -> Result<Read> {
-    if let Some((bounding, page_box)) = g.document
-        && !(is_unread(d, &g.link, &g.key, true) && is_dcs_file(f))
-    {
-        if !f.has_room() {
-            return Err(bad(cmd, format!("`{}`: {}", fileio::file_name(&f.path), super::place::document::no_room())));
-        }
-        let bytes = f.read()?;
-        let page = g.link.page.unwrap_or(1);
-        let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
-        return Ok(Read::Document(f.link(&bytes, &g.link), src));
+    let unread = g.document.is_some() && is_unread(d, &g.link, &g.key, true);
+    if let Some(page) = read_page(f, g, unread, cmd)? {
+        return Ok(page);
     }
     read_image(f, &g.link, Some(&ShownInks::in_document(d, g.own_profile)), reads).map(Read::Image)
+}
+
+/// The artboard or page that the placed documents of `g` show, read from the file at `f`. `None` for a
+/// group of images, and for a DCS file that was never read (`unread`), which is read as an image.
+fn read_page(f: &mut Found, g: &Group, unread: bool, cmd: &str) -> Result<Option<Read>> {
+    let Some((bounding, page_box)) = g.document else { return Ok(None) };
+    if unread && is_dcs_file(f) {
+        return Ok(None);
+    }
+    if !f.has_room() {
+        return Err(bad(cmd, format!("`{}`: {}", fileio::file_name(&f.path), super::place::document::no_room())));
+    }
+    let bytes = f.read()?;
+    let page = g.link.page.unwrap_or(1);
+    let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
+    Ok(Some(Read::Document(f.link(&bytes, &g.link), src)))
 }
 
 /// Objects `ids` show what was read (see [`install`], [`install_document`]), and with `also`, the
@@ -4597,9 +4621,9 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
         // A file that can't be read leaves what its objects show: links.check reports it.
         if found.found_elsewhere {
             let roots = caller_roots(&s.documents()[i]);
-            let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links))));
+            let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links)), None));
         } else {
-            let _ = update_where(s, None, Some(&path), None);
+            let _ = update_where(s, None, Some(&path), None, None);
         }
     }
     s.active = back;
@@ -4876,7 +4900,8 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
-    update_where(s, ids_param(p, "ids", "links.update")?, None, None)
+    let ahead = s.update_hand_off.take();
+    update_where(s, ids_param(p, "ids", update_files::CMD)?, None, None, ahead)
 }
 
 /// Does an image read again for group `g` show its inks through the CMYK profile its file embeds?
@@ -4914,31 +4939,38 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
 /// changed or show their preview), or with `path`, for the placed documents of the file at `path`
 /// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
 /// show the same content are read again too, of the placed documents there only those with a link in
-/// `matched` when it is given.
-fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>, matched: Option<Arc<StoredLinks>>) -> Result<Value> {
+/// `matched` when it is given. The files that `ahead` holds are not read again.
+fn update_where(
+    s: &mut Session,
+    ids: Option<Vec<NodeId>>,
+    path: Option<&str>,
+    matched: Option<Arc<StoredLinks>>,
+    ahead: Option<UpdateRead>,
+) -> Result<Value> {
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
     let mut warnings = vec![];
     let mut read_notes = LinkReadNotes::default();
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
-    let groups = groups_by_file(&st.doc, ids.as_deref(), LinkBase::of(st), |g| path.is_none_or(|p| g.document.is_some() && g.link.path == p));
-    for mut g in groups {
-        g.matched.clone_from(&matched);
-        vectorcraft_doc::cancel::check()?;
-        match probe(&g, LinkBase::of(st)) {
-            (Status::Missing, _) | (_, None) => missing.extend(ids_json(&g.ids)),
-            // Unchanged and showing the file: nothing to read unless asked for.
-            (Status::Ok, Some(_)) if !asked && !stale(&st.doc, &g) => {}
-            // Unreadable as an image (or a document) counts as missing.
-            (_, Some(mut f)) => match read_for(&st.doc, &mut f, &g, "links.update", &mut image_reads) {
-                Ok(read) => match read.with_plate_names() {
-                    Ok(read) => reads.push((g, read)),
-                    Err(e) => warnings.push(e.to_string()),
-                },
-                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                Err(_) => missing.extend(ids_json(&g.ids)),
-            },
+    let policies = fileio::ImagePolicies::of(&st.doc);
+    let mut ahead = ahead.filter(|read| read.follows(st, &policies, ids.as_deref()));
+    let included = |g: &Group| path.is_none_or(|p| g.document.is_some() && g.link.path == p);
+    let places = match &mut ahead {
+        Some(ahead) => ahead.take_places(),
+        None => FilePlaces::find(&st.doc, ids.as_deref(), LinkBase::of(st), &included),
+    };
+    for mut file in FileToUpdate::all(&st.doc, ids.as_deref(), &places, &policies, &included) {
+        let updated = match ahead.as_mut().and_then(|ahead| ahead.take(&file)) {
+            Some(updated) => updated,
+            None => file.read(LinkBase::of(st), asked, &mut image_reads)?,
+        };
+        file.group.matched.clone_from(&matched);
+        match updated {
+            Updated::Missing => missing.extend(ids_json(&file.group.ids)),
+            Updated::Unchanged => {}
+            Updated::Read(read) => reads.push((file.group, *read)),
+            Updated::Refused(why) => warnings.push(why),
         }
     }
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
@@ -6063,6 +6095,11 @@ fn same_link(a: &LinkGiven, b: &LinkGiven) -> bool {
 pub struct EmbedLinks(Vec<(NodeId, LinkGiven)>);
 
 impl EmbedLinks {
+    /// The links of `ids` in the document's art (`doc`).
+    fn of(doc: &Document, ids: impl Iterator<Item = NodeId>) -> Self {
+        Self(ids.filter_map(|id| Some((id, link_given(doc, id)?))).collect())
+    }
+
     /// How many linked objects the job embeds.
     pub fn count(&self) -> usize {
         self.0.len()
@@ -6072,6 +6109,11 @@ impl EmbedLinks {
     /// the job was made ([`Session::still_linked`]).
     fn left(&self, doc: &Document) -> Vec<NodeId> {
         self.0.iter().filter(|(id, given)| link_given(doc, *id).is_some_and(|now| same_link(&now, given))).map(|(id, _)| *id).collect()
+    }
+
+    /// The objects that still have their links in `st`.
+    fn left_in(&self, st: &crate::DocState) -> Vec<NodeId> {
+        self.left(&with_brush_art(&st.doc))
     }
 }
 
@@ -7020,7 +7062,7 @@ impl Session {
             1 => names.pop_first()?.1,
             n => format!("{n} images"),
         };
-        let links = EmbedLinks(ids.iter().filter_map(|id| Some((*id, link_given(&doc, *id)?))).collect());
+        let links = EmbedLinks::of(&doc, ids.iter().copied());
         let shown = EmbedShown::of(st, &doc, images);
         Some(EmbedJob { ids, links, name, shown, policies })
     }
@@ -7038,15 +7080,14 @@ impl Session {
     /// same path after its file changed, is left out, also once it is relinked to the first file; it
     /// counts again only when the relink is undone.
     pub fn still_linked(&self, links: &EmbedLinks) -> Vec<u64> {
-        self.active().map_or_else(Vec::new, |st| ids_json(&links.left(&with_brush_art(&st.doc))))
+        self.active().map_or_else(Vec::new, |st| ids_json(&links.left_in(st)))
     }
 
     /// The links that the objects `ids` of the active document have now.
     pub fn links_of(&self, ids: &[Value]) -> EmbedLinks {
         let Some(st) = self.active() else { return EmbedLinks(vec![]) };
-        let doc = with_brush_art(&st.doc);
         let ids = ids.iter().filter_map(Value::as_u64).map(NodeId);
-        EmbedLinks(ids.filter_map(|id| Some((id, link_given(&doc, id)?))).collect())
+        EmbedLinks::of(&with_brush_art(&st.doc), ids)
     }
 
     /// The objects of `links` that were deleted or linked to other files since ([`Self::still_linked`]).

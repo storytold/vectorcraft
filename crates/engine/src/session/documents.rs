@@ -254,6 +254,7 @@ impl Session {
             art_hand_off: None,
             embed_hand_off: None,
             relink_hand_off: None,
+            update_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
             concept: Default::default(),

@@ -506,6 +506,121 @@ fn a_relink_stopped_while_its_file_is_read_changes_nothing() {
     assert!(app.placing.pending.is_empty() && state(&app) != before, "automation relinks at once");
 }
 
+/// An [`app`] with a picture placed linked whose file, in the folder of `test`, then holds another
+/// picture → the app, the image's id and the file's path.
+fn updating_app(test: &str, background: bool) -> (VectorcraftApp, u64, String) {
+    let mut app = app(background);
+    let path = saved(test, "photo.png", &picture(Png, 20, 10));
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id, saved(test, "photo.png", &picture(Png, 30, 30)))
+}
+
+/// The pixel width of image `id`.
+fn pixel_width(app: &VectorcraftApp, id: u64) -> u32 {
+    match &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Image(im) => im.width,
+        _ => panic!("an image"),
+    }
+}
+
+/// OK of the question about modified links for image `id`.
+fn ok_update_question(app: &mut VectorcraftApp, id: u64) {
+    crate::dialogs::confirm::ask_in_document(app, "Update Modified Links", "", "links.update", json!({ "ids": [id] }));
+    let question = open_dialogs(app).last().unwrap().id;
+    answer_dialog(app, question, &[], true);
+}
+
+/// Update Link in the Links panel, `links.update` from a menu and OK of the question about modified links
+/// read and decode the file off the UI thread, then update as at once, in one undo step.
+#[test]
+fn a_file_is_read_off_the_ui_thread_to_update_a_link() {
+    if !crate::testing::in_own_process("placing::tests::a_file_is_read_off_the_ui_thread_to_update_a_link") {
+        return;
+    }
+    type Update = fn(&mut VectorcraftApp, u64);
+    let ways: [Update; _] = [
+        |app, id| crate::panels::links::update(app, vec![id]),
+        |app, id| crate::menus::invoke(app, "links.update", json!({ "ids": [id] })),
+        ok_update_question,
+    ];
+    for (n, update) in ways.into_iter().enumerate() {
+        let (mut at_once, id, _) = updating_app("update", false);
+        update(&mut at_once, id);
+        assert!(at_once.placing.pending.is_empty(), "way {n}");
+        assert_eq!(pixel_width(&at_once, id), 30, "way {n}: updated at once");
+
+        let (mut app, id, path) = updating_app("update", true);
+        let before = state(&app);
+        update(&mut app, id);
+        assert_eq!((app.placing.pending.len(), app.ui.status.as_str()), (1, "Updating photo.png…"), "way {n}");
+        assert!(state(&app) == before, "way {n}: nothing is updated until the file is read");
+        wait(&mut app);
+        // The command does not read the file again: it holds no picture any more.
+        std::fs::write(&path, b"no picture").unwrap();
+        placed(&mut app);
+        assert!(!app.ui.status.starts_with("Updating"), "way {n}: {}", app.ui.status);
+        assert!(state(&app).0 == state(&at_once).0, "way {n}: updated as at once");
+        assert_eq!(state(&app).2, before.2 + 1, "way {n}: one undo step");
+    }
+}
+
+/// An update that is canceled, or whose image is deleted or relinked or document closed while its file is
+/// read, updates nothing. `links.update` from automation runs at once.
+#[test]
+fn an_update_stopped_while_its_file_is_read_changes_nothing() {
+    let (mut app, id, _) = updating_app("update-stopped", true);
+    let before = state(&app);
+    crate::panels::links::update(&mut app, vec![id]);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    poll(&mut app);
+    assert!(state(&app) == before && app.ui.status.is_empty(), "canceled: {}", app.ui.status);
+
+    let other = saved("update-other", "other.png", &picture(Png, 50, 40));
+    crate::panels::links::update(&mut app, vec![id]);
+    app.run("links.relink", json!({"ids": [id], "path": other})).unwrap();
+    let relinked = state(&app);
+    settled(&mut app);
+    assert!(state(&app) == relinked, "relinked: {}", app.ui.status);
+
+    crate::panels::links::update(&mut app, vec![id]);
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    let cleared = state(&app);
+    settled(&mut app);
+    assert!(state(&app) == cleared, "deleted: {}", app.ui.status);
+
+    let (mut app, id, _) = updating_app("update-stopped", true);
+    crate::panels::links::update(&mut app, vec![id]);
+    app.session.execute("file.close", &json!({})).unwrap();
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't update photo.png: the document was closed");
+
+    let (mut app, id, _) = updating_app("update-stopped", true);
+    app.run("links.update", json!({"ids": [id]})).unwrap();
+    assert!(app.placing.pending.is_empty(), "automation updates at once");
+    assert_eq!(pixel_width(&app, id), 30);
+}
+
+/// An image that automation updated from a newer file while Update Link read the earlier one keeps the
+/// newer pixels: the file is read again off the UI thread first.
+#[test]
+fn a_link_updated_while_its_file_is_read_is_read_again_off_the_ui_thread() {
+    let (mut app, id, _) = updating_app("update-again", true);
+    crate::panels::links::update(&mut app, vec![id]);
+    wait(&mut app);
+    saved("update-again", "photo.png", &picture(Png, 40, 40));
+    app.run("links.update", json!({"ids": [id]})).unwrap();
+    let p = &mut app.placing.pending[0];
+    p.ready = p.done.try_recv().ok();
+    assert!(decode_again(&mut app), "the file is read again on the thread that reads placed files");
+    wait(&mut app);
+    let p = &mut app.placing.pending[0];
+    p.ready = p.done.try_recv().ok();
+    assert!(p.ready.as_ref().is_some_and(Result::is_ok), "the file was read");
+    assert!(!decode_again(&mut app), "it is read again once");
+    placed(&mut app);
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (40, "Updated 1 image"));
+}
+
 /// The document is assigned another profile after a paste of another Craft app's objects was decoded
 /// and before it runs. The document then has the profile the objects were copied with, so their colors
 /// keep the numbers they were copied with. A conversion through the document's earlier profile changes them.

@@ -1243,6 +1243,9 @@ files off the UI thread: the dialog closes, `ui.inspect` lists the files in `pla
 read, for the objects that are still there. `file.cancelPlace` drops them, and ends the questions of
 `missingLinks` as its Cancel does. Otherwise the status bar says how many images were relinked or why a file can't be
 read. `engine.execute` `links.relink` reads its files at once.
+Update Link in the Links panel (`ui.links.update`), the menus and Production Preflight reads its files off the UI
+thread in the same way, and so does OK of the question about modified links. `engine.execute` `links.update` reads them
+at once.
 The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the first selected image's
 `links.info`; `links.editOriginal` and `links.reveal` (Edit › Edit Original, Show in Folder) hand the linked file to
 the system and return `{path}`, the place where the file was found. Edit Original opens only a regular file whose extension is a format `document.open`
