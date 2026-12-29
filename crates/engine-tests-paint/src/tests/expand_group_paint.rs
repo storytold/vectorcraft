@@ -684,14 +684,22 @@ fn outlining_type_in_a_painted_group_keeps_its_look() {
 }
 
 /// The letters of plain type are the shapes that the group paints before and after, so its stroke stays.
+/// Stretched type whose only strokes are on spaces has no outlines of strokes either.
 #[test]
 fn outlining_plain_type_leaves_the_groups_stroke() {
-    let [(_, mut text), _] = type_with_more_than_letters(102);
-    let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+    let [(_, mut plain), (_, mut spaced)] = type_with_more_than_letters(102);
+    let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
     t.type_path_paint = None;
-    let mut s = holding(vec![painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(text)])], &[102]);
-    command_keeps_shapes(&mut s, "type.createOutlines", json!({}), &[], "plain type");
-    assert_eq!(node(&s, NodeId(100)).appearance.items, red_stroke().items);
+    let NodeKind::Text(t) = &mut spaced.kind else { panic!("type") };
+    let mut spaces = t.runs[0].clone();
+    spaces.text = "  ".into();
+    t.runs[0].style.stroke = Paint::None;
+    t.runs.push(spaces);
+    for (what, text) in [("plain type", plain), ("stroked spaces", spaced)] {
+        let mut s = holding(vec![painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(text)])], &[102]);
+        command_keeps_shapes(&mut s, "type.createOutlines", json!({}), &[], what);
+        assert_eq!(node(&s, NodeId(100)).appearance.items, red_stroke().items, "{what}");
+    }
 }
 
 /// The effect on the group moves its stroke with the members, so the stroke can't be a path and the type

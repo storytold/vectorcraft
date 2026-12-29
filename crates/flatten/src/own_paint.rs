@@ -178,7 +178,7 @@ pub fn outlines_add_shapes(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
     let layout = || vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     n.type_path_shape().is_some()
-        || (!effects::is_similarity(t.xf) && t.runs.iter().any(|r| r.style.has_stroke()))
+        || (!effects::is_similarity(t.xf) && effects::has_stroked_letters(t))
         || layout().glyphs.iter().any(|g| g.colour.is_some())
 }
 
