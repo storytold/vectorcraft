@@ -1,0 +1,1 @@
+Native files read kind-first fill and stroke rows directly into their typed fields. Reordered and positional rows retain the buffered reader, and fields that depend on buffering keep their existing rounding and validation.

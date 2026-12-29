@@ -13,16 +13,20 @@ use vectorcraft_doc::{CharStyle, Composer, Justify, Node, NodeKind, ParaStyle, T
 /// whose characters use only the attributes a type layer carries ([`carried`]) in solid colours
 /// with whole-number tracking, each drawn with its own font (no fallback font), without strokes or
 /// inline graphics, whose paragraphs set only an alignment ([`flat`]) and run left to right, and
-/// without System Layout, Optical Margin Alignment, ruby, an appearance of its own, effects or an
+/// without System Layout, whole-point advances counted in another width than 1 pt
+/// ([`TextObject::whole_width`]), Optical Margin Alignment, ruby, an appearance of its own, effects or an
 /// opacity mask. Other type stays pixels.
 pub(super) fn editable(n: &Node) -> Option<&TextObject> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let text = t.plain_text();
     let has_cjk = text.chars().any(cjk);
     let flat = |p: &ParaStyle| flat(p, has_cjk);
+    // The type layer leaves out a run without text.
+    let mut runs = t.runs.iter().filter(|r| !r.text.is_empty());
     let plain = matches!(t.kind, TextKind::Point)
         && !text.is_empty()
         && !t.system_layout
+        && t.whole_widths().is_none_or(|width| width == 1.0)
         && !t.optical_margin
         && t.ruby.is_empty()
         && !t.stacks_warichu()
@@ -33,27 +37,26 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
         && n.appearance.effects.is_empty()
         && n.extras().mask.is_none()
         && !crate::fx::has_object_fx(n)
-        && t.runs
-            .iter()
-            .all(|r| r.inline.is_none() && matches!(r.style.fill, Paint::Solid { .. }) && matches!(r.style.stroke, Paint::None) && carried(&r.style))
         // A type layer's tracking is a whole number of thousandths of an em.
-        && t.runs.iter().all(|r| r.style.tracking.fract() == 0.0)
-        // The type layer names one font per run: a character its font lacks would be drawn with
-        // another. Breaks, joiners and variation selectors draw no glyph of their own (as the
-        // shaper's `drawn_chars` counts them).
-        && t.runs.iter().all(|r| face(&r.style).is_some_and(|f| r.text.chars().all(|c| !drawn(c) || f.covers(c))));
+        && runs.clone().all(|r| {
+            r.inline.is_none()
+                && matches!(r.style.fill, Paint::Solid { .. })
+                && matches!(r.style.stroke, Paint::None)
+                && carried(&r.style)
+                && r.style.tracking.fract() == 0.0
+        })
+        // The type layer names one font per run: a character its font lacks (a capital, in All
+        // Caps) would be drawn with another. Breaks, joiners and variation selectors draw no glyph
+        // of their own, nor does a mark that its letter composes with into a letter the font has.
+        && runs.all(|r| face(&r.style).is_some())
+        && vectorcraft_text::undrawn_in_runs(&t.runs, face).is_empty();
     plain.then_some(&**t)
 }
 
-/// Does `c` need a glyph of its own: not a control character (tab, line or paragraph break), a
-/// line separator, a joiner or a variation selector?
-fn drawn(c: char) -> bool {
-    !(c.is_control() || matches!(c, '\u{200C}' | '\u{200D}' | '\u{2028}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'))
-}
-
-/// The face the text of style `s` is drawn with: its font version when that is installed.
+/// The face the text of style `s` is drawn with: its font version when that is installed. `None`
+/// when its family isn't available and another family's face draws it.
 fn face(s: &CharStyle) -> Option<std::sync::Arc<vectorcraft_text::FontFace>> {
-    vectorcraft_text::FontDb::global().face_version(&s.font_family, &s.font_style, s.font_version.as_deref())
+    vectorcraft_text::FontDb::global().own_face_version(&s.font_family, &s.font_style, s.font_version.as_deref())
 }
 
 /// Does paragraph `p` set only its alignment, the others being at their defaults (no indents,
@@ -101,6 +104,8 @@ fn carried(s: &CharStyle) -> bool {
         font_family: s.font_family.clone(),
         font_style: s.font_style.clone(),
         font_version: s.font_version.clone(),
+        // Type that keeps a file's font name is written in the face it is drawn in.
+        font_postscript: s.font_postscript.clone(),
         size: s.size,
         leading: s.leading,
         tracking: s.tracking,
@@ -121,6 +126,7 @@ fn carried(s: &CharStyle) -> bool {
         underline: s.underline,
         strikethrough: s.strikethrough,
         all_caps: s.all_caps,
+        new_type: s.new_type,
         ..CharStyle::default()
     };
     only == *s

@@ -1,0 +1,185 @@
+//! The text wrap options of art that takes the place of several objects.
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
+use vectorcraft_doc::{Node, NodeKind, TextWrap};
+
+use crate::Result;
+
+/// The warning of a command whose art goes without the text wrap options of its sources because of
+/// a limit on the work of wrapping type around it: the outline limit of [`Node::take_text_wrap`],
+/// [`pieces_keep`] or the wrap budget of an edit.
+pub const WRAPS_DROPPED: &str = "Text Wrap: wrapping text around the new art would take too much work, so text wrap options were removed from it";
+
+thread_local! {
+    /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
+    static DROPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Note for [`with_dropped`] that art put in the document goes without its source's text wrap
+/// options when `dropped`, what [`Node::take_text_wrap`] returned for it.
+pub fn note_dropped(dropped: bool) {
+    DROPPED.set(DROPPED.get() || dropped);
+}
+
+/// What `run` returns, and whether it noted a loss of text wrap options ([`note_dropped`]). A loss
+/// also counts for a `with_dropped` around this one. When `run` fails, its edit is undone and its
+/// losses do not count.
+pub fn with_dropped<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    let outer = DROPPED.replace(false);
+    let out = run();
+    let dropped = DROPPED.replace(outer);
+    let out = out?;
+    note_dropped(dropped);
+    Ok((out, dropped))
+}
+
+/// What `run` returns. `run` changes a copy of the document, so the losses it notes
+/// ([`note_dropped`]) do not count.
+pub fn on_copy<T>(run: impl FnOnce() -> T) -> T {
+    let outer = DROPPED.get();
+    let out = run();
+    DROPPED.set(outer);
+    out
+}
+
+/// Append a warning to the joined text and the list of individual warnings.
+pub fn append_warning(reply: &mut Value, warning: &str) {
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(before) if !before.is_empty() => json!(format!("{before}; {warning}")),
+        _ => json!(warning),
+    };
+    if let Some(details) = reply["warningDetails"].as_array_mut() {
+        details.push(json!(warning));
+    } else {
+        reply["warningDetails"] = json!([warning]);
+    }
+}
+
+/// Append [`WRAPS_DROPPED`] to both warning fields when `dropped` and it is absent from `warningDetails`.
+pub fn warn_dropped(reply: &mut Value, dropped: bool) {
+    if dropped && !reply["warningDetails"].as_array().is_some_and(|details| details.iter().any(|detail| detail == WRAPS_DROPPED)) {
+        append_warning(reply, WRAPS_DROPPED);
+    }
+}
+
+/// Whether type looks for wrap objects inside `n`: only groups and layers hold any.
+pub fn holds_objects(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+}
+
+/// The options type runs around `n` itself with. A layer has none.
+fn own_wrap(n: &Node) -> Option<TextWrap> {
+    n.extras().wrap.filter(|_| !n.is_layer())
+}
+
+/// Whether `n` is a wrap object that type runs around.
+pub fn is_wrap_object(n: &Node) -> bool {
+    own_wrap(n).is_some()
+}
+
+/// Calls `f` with the visible wrap objects in `n` that type runs around: `n` itself, or the
+/// outermost ones in its groups and layers.
+fn each_wrap_object<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
+    if !n.visible {
+        return;
+    }
+    if is_wrap_object(n) {
+        f(n);
+    } else if holds_objects(n) {
+        n.children().into_iter().flatten().for_each(|c| each_wrap_object(c, f));
+    }
+}
+
+/// Whether type runs around `n` or something in it.
+pub fn shows_wrap_object(n: &Node) -> bool {
+    n.visible && (is_wrap_object(n) || (holds_objects(n) && n.children().into_iter().flatten().any(|c| shows_wrap_object(c))))
+}
+
+/// The options that every wrap object in `art` has. `None` when they differ or there is no wrap
+/// object.
+pub fn shared_by_wrap_objects<'a>(art: impl IntoIterator<Item = &'a Node>) -> Option<TextWrap> {
+    let (mut first, mut same) = (None, true);
+    for n in art {
+        each_wrap_object(n, &mut |w| same &= *first.get_or_insert(w.extras().wrap) == w.extras().wrap);
+    }
+    first.flatten().filter(|_| same)
+}
+
+/// Whether type runs around all of the region that clipping path `n` clips to: around `n` itself,
+/// around each of its members that clip, or around one of them when `n` clips to where they overlap,
+/// which lies in each.
+pub fn wraps_clip_region(n: &Node) -> bool {
+    wraps_clip_part(n, n.clips_by_overlap())
+}
+
+/// [`wraps_clip_region`] of a clipping path or part of one. Only the members of a clipping path as a
+/// whole can clip to their `overlap`: groups inside it clip to all of theirs.
+fn wraps_clip_part(n: &Node, overlap: bool) -> bool {
+    if !n.visible || is_wrap_object(n) || !holds_objects(n) {
+        return n.visible && is_wrap_object(n);
+    }
+    let children = n.children().map(Vec::as_slice).unwrap_or_default();
+    if n.clips() {
+        return n.clipping_path().is_some_and(|c| wraps_clip_part(c, overlap));
+    }
+    let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_part(c, false));
+    if overlap { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
+}
+
+/// How much the outlines that type takes from the wrap objects in `art` hold, in anchors and
+/// subpaths.
+pub fn wrapped_units<'a>(art: impl IntoIterator<Item = &'a Node>) -> usize {
+    let mut units = 0usize;
+    for n in art {
+        each_wrap_object(n, &mut |w| units = units.saturating_add(wrap_outline_units(w)));
+    }
+    units
+}
+
+/// The most anchors and subpaths that the pieces of a group have for type to run around their joined
+/// area. Past it, layout takes the box of the group without a negative offset, or one piece of it
+/// with Invert Wrap. The groups that type in one frame runs around share the work of joining, so
+/// layout can do the same for a smaller group next to others.
+const MAX_JOINED_UNITS: usize = 800;
+
+/// Whether a group of `pieces` keeps the options `wrap` of sources whose outlines hold
+/// `source_units` anchors and subpaths. Pieces with more than the sources and [`MAX_TAKEN_WRAP`] do
+/// not, nor do pieces that type would not run into, or inside, as it does with the sources.
+pub fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) -> bool {
+    let units = pieces.iter().fold(0usize, |sum, n| sum.saturating_add(wrap_outline_units(n)));
+    let joins = || units <= MAX_JOINED_UNITS || pieces.iter().map(|n| wrap_members(n).len()).sum::<usize>() < 2;
+    units <= source_units.max(MAX_TAKEN_WRAP) && (!(wrap.invert || wrap.offset < 0.0) || joins())
+}
+
+pub fn holds_wrap(n: &Node) -> bool {
+    n.extras().wrap.is_some() || n.children().into_iter().flatten().any(|c| holds_wrap(c))
+}
+
+/// Gives `n` the options `wrap`, or none, and takes those of everything in it.
+pub fn set_wrap_alone(n: &mut Node, wrap: Option<TextWrap>) {
+    if holds_wrap(n) {
+        clear_wraps(n);
+    }
+    if wrap.is_some() {
+        n.extras_mut().wrap = wrap;
+    }
+}
+
+fn clear_wraps(n: &mut Node) {
+    if n.extras().wrap.is_some() {
+        n.extras_mut().wrap = None;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| holds_wrap(c)) {
+        clear_wraps(Arc::make_mut(c));
+    }
+}
+
+/// Gives `plain`, the art that `source` is drawn as, the options type runs around `source` with.
+/// Nothing in it has any: type does not run around the objects in the symbol of an instance.
+pub fn carry_wrap(source: &Node, plain: &mut Node) {
+    set_wrap_alone(plain, own_wrap(source));
+}

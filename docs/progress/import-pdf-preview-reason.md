@@ -1,0 +1,1 @@
+Import PDF and Place PDF: a page that can't be read shows why it has no preview, under the choices, until another page is shown. `ui.inspect` gives the reason as `previewError`. Before, the preview was empty without a reason (`a_page_that_cannot_be_read_shows_why_it_has_no_picture`, `the_reason_goes_in_the_frame_that_turns_the_page`). Scores and estimates are unchanged.

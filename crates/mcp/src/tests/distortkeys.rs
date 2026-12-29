@@ -1,6 +1,7 @@
 //! `press_key` with the Width and Puppet Warp tools: Delete and Backspace reach the selected width
 //! point or pin, and clear the selected art when the tool has nothing selected. Cmd+A while the
-//! Type tool edits selects the text, not the art. Cmd+V with the Circle tool's value box open pastes no art.
+//! Type tool edits selects the text, not the art. Cmd+V, Cmd+A, Cmd+C and Cmd+X with the Circle tool's value box open
+//! leave the art alone.
 
 use serde_json::{Value, json};
 
@@ -127,6 +128,46 @@ fn cmd_a_while_the_type_tool_edits_selects_the_text() {
     assert_eq!(r["command"], "select.all");
     assert_eq!(r["result"], json!({"editing": id, "start": 0, "end": 5}));
     assert_eq!(h.session.doc().unwrap().selection.objects, [vectorcraft_doc::NodeId(id)], "the art selection stays");
+}
+
+/// While the Circle tool's value box shows a value, Cmd+A selects the typed size, so the next digit replaces it, and
+/// selects no art; Cmd+C and Cmd+X fail instead of copying or cutting the selected rectangle.
+#[test]
+fn cmd_a_c_and_x_with_the_circle_tool_s_value_box_open() {
+    let mut h = session();
+    let rect = run(&mut h, "shape.rectangle", json!({"x": 300, "y": 300, "width": 20, "height": 20}))["id"].clone();
+    run(&mut h, "select.set", json!({"ids": [rect]}));
+    click(&mut h, "circle", 100.0, 100.0);
+    ok(&mut h, "press_key", json!({"key": "4"}));
+    assert_eq!(ok(&mut h, "press_key", json!({"key": "A", "mods": {"cmd": true}}))["handledBy"], "tool");
+    for key in ["C", "X"] {
+        let r = call_tool(&mut h, "press_key", &json!({"key": key, "mods": {"cmd": true}}));
+        assert!(r.is_error, "{key}: {r:?}");
+    }
+    assert_eq!(h.session.doc().unwrap().doc.layers[0].children().unwrap().len(), 1, "the rectangle stays");
+    for key in ["7", "Enter"] {
+        ok(&mut h, "press_key", json!({"key": key}));
+    }
+    let st = h.session.doc().unwrap();
+    let id = *st.selection.objects.first().expect("a circle is drawn and selected");
+    let b = st.doc.bounds_of(&[id], false).unwrap();
+    assert!((b.width() - 7.0).abs() < 1e-9, "the 7 replaced the selected 4: {b:?}");
+}
+
+/// With measurement labels off and nothing typed the Circle tool's value box shows no value, so Cmd+A runs the
+/// document's Select All and Cmd+X cuts the selected art.
+#[test]
+fn cmd_a_and_x_with_no_value_shown_act_on_the_art() {
+    let mut h = session();
+    h.session.prefs.measurement_labels = false;
+    let rect = run(&mut h, "shape.rectangle", json!({"x": 300, "y": 300, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+    click(&mut h, "circle", 100.0, 100.0);
+    assert!(h.session.tool_value_box_open());
+    let r = ok(&mut h, "press_key", json!({"key": "A", "mods": {"cmd": true}}));
+    assert_eq!(r["command"], "select.all", "{r}");
+    assert_eq!(h.session.doc().unwrap().selection.objects, [vectorcraft_doc::NodeId(rect)]);
+    ok(&mut h, "press_key", json!({"key": "X", "mods": {"cmd": true}}));
+    assert!(!exists(&h, rect), "the rectangle was cut");
 }
 
 /// While the Circle tool's value box is open, Cmd+V fails instead of pasting objects, and the value stays.

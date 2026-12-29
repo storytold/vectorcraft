@@ -578,6 +578,18 @@ fn art_in_the_bleed_is_kept_and_clipped_to_the_bleed_box() {
     assert!(clips.iter().any(|c| (c.x0 - bleed_doc.x0).abs() < 0.01 && (c.x1 - bleed_doc.x1).abs() < 0.01), "{clips:?} vs {bleed_doc:?}");
 }
 
+/// The box of a PDF layer's form ends where the bleed does, as the art does, not at the paper's edge.
+#[test]
+fn a_layers_form_ends_at_the_bleed() {
+    let bytes = pdf(&doc(), json!({"bleed": {"left": 3}, "marks": {"trim": true}, "createLayers": true}));
+    let (bleed, media) = (page_box(&bytes, CropTo::Bleed), page_box(&bytes, CropTo::Media));
+    assert!(bleed.x0 > media.x0 + 1.0, "the marks lie outside the bleed: {bleed:?} in {media:?}");
+    let text = String::from_utf8_lossy(&bytes);
+    let (form, _) = text.split_once("/VCLayer").expect("the layer's form");
+    let left: f64 = form.rsplit("/BBox[").next().unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(left <= bleed.x0 && bleed.x0 - left < 1.0, "{left} at {bleed:?}");
+}
+
 #[test]
 fn non_printing_layers_are_left_out_unless_asked_for() {
     let mut d = doc();

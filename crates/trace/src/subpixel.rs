@@ -255,12 +255,16 @@ pub(crate) fn outline(
                 (1..=STAIR_MAX).contains(&e.len) && turn(i) * turn(i + 1) < 0 && !(0..=e.len).any(|k| junction((e.first + k) % cracks))
             })
             .collect();
-        let own = |i: usize| (0..edges[i].len).filter_map(|j| steps.get(edges[i].first + j).copied()).collect::<Vec<_>>();
+        let own = |i: usize| {
+            let (first, len) = (edges[i].first, edges[i].len);
+            let steps = &steps;
+            (0..len).filter_map(move |j| steps.get(first + j).copied())
+        };
         // Whether a step's own cracks show under half of the step between the two colors, as a
         // contour does (an edge shows nearly all of it): a staircase that runs on from a contour
         // into an edge is cut there. (Summed in sorted order: the same from either side.)
         let gentle = |i: usize| {
-            let mut near: Vec<f64> = own(i).iter().map(|s| s[0]).filter(|s| !s.is_nan()).collect();
+            let mut near: Vec<f64> = own(i).map(|s| s[0]).filter(|s| !s.is_nan()).collect();
             near.sort_by(f64::total_cmp);
             !near.is_empty() && near.iter().sum::<f64>() < 0.5 * near.len() as f64
         };
@@ -545,12 +549,9 @@ mod tests {
             };
             assert_eq!((inner(&a).contour, inner(&b).contour), (contour, contour), "{low_rows} low rows");
             // The image's border is no contour: its cracks have nothing across them.
-            assert!(
-                a.iter()
-                    .chain(&b)
-                    .filter(|p| p.pts.iter().all(|q| q.x == 0.0 || q.y == 0.0 || q.x == w as f64 || q.y == h as f64))
-                    .all(|p| !p.contour)
-            );
+            let border: Vec<&Piece> =
+                a.iter().chain(&b).filter(|p| p.pts.iter().all(|q| q.x == 0.0 || q.y == 0.0 || q.x == w as f64 || q.y == h as f64)).collect();
+            assert!(!border.is_empty() && border.iter().all(|p| !p.contour));
         }
     }
 
@@ -584,8 +585,10 @@ mod tests {
         assert!(middles.iter().all(|m| pts.contains(m)), "{pts:?}");
         assert!([(4.0, 3.0), (4.0, 6.0), (6.0, 6.0), (6.0, 9.0)].map(Point::from).iter().all(|c| !pts.contains(c)), "{pts:?}");
         // The straight run keeps the corners at both its ends, so it stays straight.
+        // test-lint: allow all-unguarded the 2 points written here
         assert!([(8.0, 9.0), (8.0, 19.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
         // The lower one is a sharp edge: it keeps its corners.
+        // test-lint: allow all-unguarded the 5 points written here
         assert!([(8.0, 19.0), (10.0, 19.0), (10.0, 22.0), (12.0, 22.0), (12.0, 25.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
 
         // Steps longer than STAIR_MAX keep their corners, in a smooth area too.
@@ -593,6 +596,7 @@ mod tests {
         let left: Vec<bool> = (0..w * h).map(|i| i % w < 5 + 10 * (i / w / 10)).collect();
         let pieces = outline(&loop_of(&left, w, h), w, h, &|_| (0.0, 1, [0.1, 0.3, 4.0, 4.0, 4.0]), &grid);
         let pts = &inner(&pieces).pts;
+        // test-lint: allow all-unguarded the 4 points written here
         assert!([(15.0, 10.0), (15.0, 20.0), (25.0, 20.0), (25.0, 30.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
     }
 
@@ -614,9 +618,11 @@ mod tests {
         ours.pts.reverse();
         assert_eq!(ours, theirs);
         let pts = &theirs.pts;
+        // test-lint: allow all-unguarded the 5 points written here
         assert!([(3.0, 3.0), (4.0, 4.5), (9.0, 12.0), (11.0, 15.0), (12.0, 16.5)].map(Point::from).iter().all(|m| pts.contains(m)), "{pts:?}");
         assert!([(4.0, 3.0), (10.0, 15.0)].map(Point::from).iter().all(|c| !pts.contains(c)), "{pts:?}");
         // The corner where the staircase meets the edge's first step stays.
+        // test-lint: allow all-unguarded the 5 points written here
         assert!([(14.0, 18.0), (14.0, 21.0), (16.0, 21.0), (16.0, 24.0), (18.0, 24.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
     }
 
@@ -637,6 +643,7 @@ mod tests {
         ours.pts.reverse();
         assert_eq!(ours, theirs);
         let pts = &theirs.pts;
+        // test-lint: allow all-unguarded the 4 points written here
         assert!([(4.0, 3.0), (4.0, 6.0), (6.0, 6.0), (10.0, 15.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
         assert!([(4.0, 4.5), (9.0, 12.0)].map(Point::from).iter().all(|m| !pts.contains(m)), "{pts:?}");
     }
@@ -666,6 +673,7 @@ mod tests {
         assert_eq!(ours, theirs);
         let pts = &theirs.pts;
         // A step down at x = 4 moves right by 1/8 px; the step across at y = 6 moves up by 1/16 px.
+        // test-lint: allow all-unguarded the 4 points written here
         assert!([(4.125, 4.5), (5.0, 5.9375), (6.125, 7.5), (7.0, 8.9375)].map(Point::from).iter().all(|m| pts.contains(m)), "{pts:?}");
     }
 
@@ -731,6 +739,7 @@ mod tests {
         };
         let left: Vec<bool> = (0..w * h).map(|i| i % w < edge(i / w)).collect();
         for pts in both_sides(&left, w, h, &|_| [0.1, 0.3, 4.0, 4.0, 4.0], &grid) {
+            // test-lint: allow all-unguarded the 4 points written here
             assert!([(2.0, 10.0), (4.0, 10.0), (4.0, 13.0), (14.0, 13.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
             assert!(!pts.contains(&Point::new(4.0, 11.5)), "{pts:?}");
         }
@@ -745,6 +754,7 @@ mod tests {
         let junction_at = |x: i32, y: i32| (x == 8 && y == 10).then(|| Point::new(8.0, 10.0));
         for pts in both_sides(&left, w, h, &|_| [0.1, 0.3, 4.0, 4.0, 4.0], &junction_at) {
             // The step keeps the corners at both its ends; the steps on either side of it are slopes.
+            // test-lint: allow all-unguarded the 5 points written here
             assert!([(8.0, 9.0), (8.0, 10.0), (8.0, 12.0), (5.0, 6.0), (11.0, 15.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
             assert!(!pts.contains(&Point::new(8.0, 10.5)) && !pts.contains(&Point::new(6.0, 6.0)), "{pts:?}");
         }
@@ -761,6 +771,7 @@ mod tests {
             if p / w == q / w && (9..12).contains(&(p / w)) && (p % w).max(q % w) == 8 { EDGE_STEP } else { [0.1, 0.3, 4.0, 4.0, 4.0] }
         };
         for pts in both_sides(&left, w, h, &near, &grid) {
+            // test-lint: allow all-unguarded the 4 points written here
             assert!([(8.0, 9.0), (8.0, 12.0), (5.0, 6.0), (11.0, 15.0)].map(Point::from).iter().all(|c| pts.contains(c)), "{pts:?}");
             assert!(!pts.contains(&Point::new(8.0, 10.5)) && !pts.contains(&Point::new(6.0, 6.0)), "{pts:?}");
         }

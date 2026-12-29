@@ -5,8 +5,9 @@
 //! ([`vectorcraft_render::plugin_overlays`]). Showing them never runs a plug-in, so a slow one
 //! can't stall the interface, and a heavy document's overlays wait for the render worker's frame,
 //! as its art does. The objects are those the frame drew with their plug-ins
-//! ([`vectorcraft_render::plugin_effect_objects`]): Layer Options, Outline view and View › Hide
-//! Template apply to overlays as they do to effects.
+//! ([`PluginEffectObjects`]): Layer Options, Outline view and View › Hide Template apply to overlays
+//! as they do to effects. With no live-effect plug-in installed, nothing shows and no object is
+//! looked at. With one installed, a new document has only the objects that changed looked at.
 //!
 //! An object whose results aren't in the cache (the view hasn't reached it, or the cache has let
 //! them go) shows nothing, and is looked for again when the cache next changes
@@ -23,9 +24,9 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node};
 use vectorcraft_plugins::overlay::Overlay;
-use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::Steps;
 use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+use vectorcraft_render::{PluginEffectObjects, RenderOptions};
 
 /// The overlays of one frame.
 pub struct PluginOverlays {
@@ -39,6 +40,9 @@ pub struct PluginOverlays {
     /// While an object's results weren't in the cache: the cache's generation then
     /// ([`Plugins::generation`]), which these overlays stand for.
     waiting: Option<u64>,
+    /// The objects the frame drew with their plug-ins; `None` while no live-effect plug-in is
+    /// installed.
+    drawn: Option<PluginEffectObjects>,
     /// The objects shown and their overlays, in stacking order.
     objects: Vec<(Arc<Node>, Shown)>,
     /// The objects whose results weren't all in the cache, with what their other effects made
@@ -56,11 +60,15 @@ struct Plugins {
     revision: u64,
     /// [`vectorcraft_plugins::effect::cache_generation`].
     generation: u64,
+    /// Whether a live-effect plug-in is installed ([`vectorcraft_plugins::effect::any_installed`]).
+    live_effects: bool,
 }
 
 impl Plugins {
     fn now() -> Self {
-        Self { revision: vectorcraft_render::effects::plugin_revision(), generation: vectorcraft_plugins::effect::cache_generation() }
+        // The revision first: a plug-in installed after it has another, so these are looked at again.
+        let revision = vectorcraft_render::effects::plugin_revision();
+        Self { revision, generation: vectorcraft_plugins::effect::cache_generation(), live_effects: vectorcraft_plugins::effect::any_installed() }
     }
 }
 
@@ -93,8 +101,11 @@ impl PluginOverlays {
 
     /// The overlays of the frame that drew `doc` with `opts`, as `look` finds them, until they
     /// reach `max_points` points. Unchanged objects reuse effect steps from `old` with the same
-    /// trimming setting, and overlays when the plug-in revision also matches.
+    /// trimming setting, and overlays when the plug-in revision also matches. With no live-effect
+    /// plug-in installed there are none, and no object is looked at.
     fn collect(old: Option<Self>, doc: &Arc<Document>, opts: &RenderOptions, trim: bool, max_points: usize, now: Plugins, look: Look<'_>) -> Self {
+        let was = old.as_ref().and_then(|o| o.drawn.as_ref());
+        let drawn = now.live_effects.then(|| PluginEffectObjects::of_frame(was, doc, opts));
         // Each object by its address: the map holds it, so no other object takes that address.
         let (mut kept, mut looked) = (BTreeMap::new(), BTreeMap::new());
         if let Some(o) = old.filter(|o| o.trim_inner_stroke_lobes == trim) {
@@ -104,7 +115,7 @@ impl PluginOverlays {
             looked = o.looked.into_iter().map(|(n, steps)| (Arc::as_ptr(&n), (n, steps))).collect();
         }
         let (mut objects, mut points, mut waiting) = (Vec::new(), 0usize, Vec::new());
-        for n in vectorcraft_render::plugin_effect_objects(doc, opts) {
+        for n in drawn.iter().flat_map(PluginEffectObjects::objects) {
             if points >= max_points {
                 break;
             }
@@ -131,6 +142,7 @@ impl PluginOverlays {
             trim_inner_stroke_lobes: trim,
             plugins: now.revision,
             waiting: waiting_since,
+            drawn,
             objects,
             looked: waiting,
         }
@@ -160,7 +172,7 @@ mod tests {
 
     use super::*;
 
-    const NOW: Plugins = Plugins { revision: 1, generation: 1 };
+    const NOW: Plugins = Plugins { revision: 1, generation: 1, live_effects: true };
 
     /// A document of three squares, each with the effect of a live-effect plug-in that isn't
     /// installed: `look` stands in for the cache.
@@ -285,5 +297,47 @@ mod tests {
         let (d, _) = three_squares();
         let o = PluginOverlays::collect(None, &d, &RenderOptions::default(), false, 100, NOW, &|_, _| Some(line_at(0.0, 60)));
         assert_eq!((o.objects.len(), o.waiting), (2, None), "60 points, then 120");
+    }
+
+    /// 20 moves of one object among 5,000 look at no object while no live-effect plug-in is
+    /// installed, and at the object and its layer in each move with one installed. Installing one
+    /// between two edits ends that at once: the same document then shows its overlays.
+    #[test]
+    fn no_object_is_looked_at_without_a_live_effect_plug_in() {
+        let (mut d, [first, ..]) = three_squares();
+        let layer = d.layers[0].id;
+        let doc = Arc::make_mut(&mut d);
+        for i in 3..5_000 {
+            let mut n = Node::clone(doc.node(first).unwrap());
+            n.id = doc.alloc_id();
+            n.appearance.effects.clear();
+            doc.insert(Some(layer), i, n).unwrap();
+        }
+        let opts = RenderOptions::default();
+        let shows = |n: &Node, _: &mut Steps| Some(line_at(n.id.0 as f32, 2));
+        // → the last move's overlays, and how many objects the 20 moves looked at.
+        let moves = |d: &mut Arc<Document>, mut o: PluginOverlays, now: Plugins| {
+            let mut visited = 0;
+            for _ in 0..20 {
+                Arc::make_mut(d).node_mut(first).unwrap().transform(craft_geom::Affine::translate((1.0, 0.0)), false);
+                assert!(!o.stands(d, &opts, false, now), "another document");
+                o = PluginOverlays::collect(Some(o), d, &opts, false, 100, now, &shows);
+                visited += o.drawn.as_ref().map_or(0, PluginEffectObjects::visited);
+            }
+            (o, visited)
+        };
+        let none = Plugins { live_effects: false, ..NOW };
+        let o = PluginOverlays::collect(None, &d, &opts, false, 100, none, &shows);
+        let (o, visited) = moves(&mut d, o, none);
+        assert_eq!((visited, starts(&o).len()), (0, 0), "nothing to show, and no object looked at");
+        let installed = Plugins { revision: 2, ..NOW };
+        assert!(!o.stands(&d, &opts, false, installed), "installing a plug-in has them collected again");
+        let o = PluginOverlays::collect(Some(o), &d, &opts, false, 100, installed, &shows);
+        assert_eq!((o.drawn.as_ref().map(PluginEffectObjects::visited), starts(&o).len()), (Some(5_001), 3), "every object, once");
+        let (o, visited) = moves(&mut d, o, installed);
+        assert_eq!((visited, starts(&o).len()), (40, 3), "the object moved and its layer, 20 times");
+        let removed = Plugins { revision: 3, ..none };
+        assert!(!o.stands(&d, &opts, false, removed));
+        assert_eq!(starts(&PluginOverlays::collect(Some(o), &d, &opts, false, 100, removed, &shows)).len(), 0, "none once it is removed");
     }
 }

@@ -118,6 +118,11 @@ impl<'a> Lexer<'a> {
         Self { buf, pos }
     }
 
+    /// Where what was read last ends.
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
     fn peek_byte(&self, ahead: usize) -> Option<u8> {
         self.buf.get(self.pos + ahead).copied()
     }

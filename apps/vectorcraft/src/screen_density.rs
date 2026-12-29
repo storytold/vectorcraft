@@ -755,6 +755,7 @@ mod tests {
         assert_eq!(rig.reads.get(), 2, "tried again");
         rig.finish(sizes(2));
         let full = rig.tick(11.0, true).unwrap_or_else(|| panic!("the densities"));
+        assert_eq!(full.screens.len(), 2, "{full:?}");
         assert!(full.screens.iter().all(|s| s.ppi.ppi().is_some()), "{full:?}");
         rig.tick(30.0, true);
         assert_eq!(rig.reads.get(), 2, "and left alone once every display was read");

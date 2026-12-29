@@ -58,11 +58,10 @@ use egui::{Color32, Rect, Stroke, pos2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_ui_dialogs::drawing_options::{check_param, choice_param};
 
-use super::dxf_options::{check_param, choice_param};
 use super::form;
 use super::host::open_held;
-use crate::panels::actions::WriteSnapshot;
 use crate::{VectorcraftApp, io};
 
 /// The dialog kind of Cut.
@@ -462,11 +461,11 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
             .shown(acceleration.is_some()),
         optional("bladeOffset", tl!("Blade Offset (mm):"), (0.0, 2.0), 0.9, 2).shown(language.blade_offset && !pen),
         optional("toolDepth", tl!("Blade Depth:"), depth.unwrap_or((1.0, 10.0)), depth.map_or(1.0, |r| r.0), 0).shown(depth.is_some()),
-        Param::new("passes", tl!("Passes:"), ParamKind::int(Some(1), Some(10), 1)),
+        Param::new("passes", tl!("Passes:"), ParamKind::int(Some(1), Some(10), 1)).beside_next(),
         number("overcut", tl!("Overcut (mm):"), 0.0, (0.0, 2.0), 2),
         Param::section(tl!("Layout")),
         choice_param("origin", tl!("Place By:"), [("corner", "Top-Left Corner"), ("center", "Center")]),
-        number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2),
+        number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2).beside_next(),
         number("positionY", tl!("Y (mm):"), 0.0, (-100_000.0, 100_000.0), 2).tooltip(if language.id == "hpgl" {
             tl!("Y places the cut down from the media's top edge. HP-GL writes Y up from the media's bottom edge when Media Length is set, else from the cut's bottom edge, so without Media Length Y does not move the cut in the file.")
         } else if language.id.starts_with("camm") {
@@ -844,10 +843,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // `io::run_to_file` writes the bytes itself, so `cut.export` never sees the path: the file the
         // document was read from, when reading it left things out, is refused here as `cut.export` refuses it.
         if let Some(losses) = app.session.active().and_then(|st| fileio::overwrite_losses(st, path, &p)) {
-            let what = fileio::losses_summary(losses);
-            return Err(format!(
-                "{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
-            ));
+            return Err(io::save::lossy_overwrite_error(path, losses));
         }
         p["path"] = json!(path);
         io::run_to_file(app, "cut.export", ext, p, exported)?;
@@ -857,29 +853,34 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // now are the ones written: the panel and the question can answer after another document,
         // or another selection, is active, or after that document has closed.
         let st = app.session.active().ok_or("no document")?;
-        let (uid, source) = (st.uid, fileio::lossy_source(st, &p));
+        let source = fileio::lossy_source(st, &p);
         let at = app.session.journal.len();
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
         // The cutter language comes from the job settings. The picked file's extension does not select it.
         let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
-        io::save::target_path(app, None, ext, move |app, picked| {
-            let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
-                let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
-                io::save::write_reporting(app, &picked, bytes)?;
-                let r = exported(app, picked, reply);
-                // After the status: a recording whose steps no longer fit names its limit there.
-                if let Some(step) = step {
-                    step.journal(app);
-                }
-                r
+        io::save::made_file_path(app, ext, move |app, picked| {
+            let write = |app: &mut VectorcraftApp, picked: String, (bytes, reply, recorded): (Vec<u8>, Value, Option<_>), source| {
+                let write = move |app: &mut VectorcraftApp, path: &str| {
+                    let step = io::export::written_step(app, recorded.as_ref(), path)?;
+                    io::save::write_reporting(app, path, &bytes)?;
+                    Ok(step)
+                };
+                io::save::write_asking_for_source(app, picked, source, write, move |app, path, step| {
+                    let r = exported(app, path, reply);
+                    // After the status: a recording whose steps no longer fit names its limit there.
+                    if let Some(step) = step {
+                        step.journal(app);
+                    }
+                    r
+                })
             };
             let (later, path) = ((bytes.clone(), reply.clone(), recorded.clone()), picked.clone());
-            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1, later.2));
-            if let Some(asked) = io::save::ask_before_losing_then(app, uid, source.as_ref(), &picked, then) {
+            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, later, None));
+            if let Some(asked) = io::save::ask_before_losing_then(app, source.as_ref(), &picked, then) {
                 return Ok(asked);
             }
-            write(app, picked, &bytes, reply, recorded)
+            write(app, picked, (bytes, reply, recorded), source)
         })?;
     }
     remember(app, catalog, fields);
@@ -956,7 +957,8 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(file) = &file {
         vectorcraft_engine::file_access::check_write(file)?;
     }
-    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p, file.as_deref()));
+    let (plan, program) = made.map_err(|e| e.to_string())?;
     let (before_registration_wait, _) = program.split_at_registration();
     if file.is_some() && !before_registration_wait.is_empty() {
         return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());

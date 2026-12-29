@@ -46,6 +46,19 @@ fn blank(img: &Rendered) -> bool {
     img.pixels.as_chunks::<4>().0.iter().all(|[r, g, b, _]| *r > 250 && *g > 250 && *b > 250)
 }
 
+#[test]
+fn an_infinite_canvas_draws_a_large_solid_fill_at_maximum_zoom() {
+    use crate::kurbo::Shape as _;
+    let path = Rect::new(0.0, 0.0, 1_000_000.0, 1_000_000.0).to_path(0.1);
+    let mut doc = doc_with(&path, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))]);
+    doc.canvas = vectorcraft_doc::CanvasKind::Infinite;
+    let center = 500_000.0;
+    let view = Affine::translate((50.0, 50.0)) * Affine::scale(100_000.0) * Affine::translate((-center, -center));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let rendered = Renderer::new().render(&doc, SIZE, SIZE, view, &opts);
+    assert!(inked(&rendered, 50, 50));
+}
+
 /// A horizontal line from x = -`reach` to `reach` at y = 0.
 fn line(reach: f64) -> BezPath {
     let mut bp = BezPath::new();
@@ -72,6 +85,46 @@ fn the_rim_of_a_huge_circle_lands_on_its_pixel_row() {
     }
 }
 
+/// The edge of a contour gradient on a shape of millions of points lands on its pixels at the
+/// closest zoom, at slopes where a rounded far point would move it by tens of pixels: the rim of a
+/// circle for an inward one, and the outer edge past a turned rectangle for an outward one.
+#[test]
+fn the_edge_of_a_huge_contour_gradient_lands_on_its_pixels() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let r = 3.0e6;
+    let shapes = [0.3, 0.8, 1.2].into_iter().flat_map(|angle| {
+        let turn = Affine::rotate(angle);
+        let circle = kurbo::Circle::new((0.0, 0.0), r).to_path(1e-4);
+        let block = turn * kurbo::Rect::new(-r, 0.0, r, 2.0 * r).to_path(0.1);
+        [
+            (angle, circle, ContourDirection::Inward, 1000.0, turn * Point::new(0.0, -r)),
+            (angle, block, ContourDirection::Outward, 10.0, turn * Point::new(1234.5, -10.0)),
+        ]
+    });
+    for (angle, path, direction, distance, edge) in shapes {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(40, 40, 40))];
+        let paint = GradientPaint {
+            contour: Some(ContourGradient { direction, distance, ..Default::default() }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+        };
+        let d = doc_with(&path, vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(paint))))]);
+        let mut renderer = Renderer::new();
+        let img = render(&mut renderer, &d, edge, false);
+        assert_eq!(renderer.stats.contour_fallbacks, 0, "{direction:?}: the gradient is drawn");
+        for along in [-40.0, 0.0, 40.0] {
+            // The pixel `out` pixels past the edge.
+            let at = |out: f64| {
+                let p = Affine::rotate(angle) * Point::new(along, -out) + kurbo::Vec2::splat(f64::from(SIZE) / 2.0);
+                (p.x as u32, p.y as u32)
+            };
+            let (outside, inside) = (at(4.0), at(-4.0));
+            assert!(!inked(&img, outside.0, outside.1), "{direction:?} at {angle}: {outside:?} is outside the edge");
+            assert!(inked(&img, inside.0, inside.1), "{direction:?} at {angle}: {inside:?} is inside the edge");
+        }
+    }
+}
+
 /// How many shapes a render of `d` at `at` cut to the guard band.
 fn cuts(d: &Document, at: Point, zoom: f64) -> usize {
     SHAPES_CUT.with(|c| c.set(0));
@@ -94,6 +147,24 @@ fn only_shapes_far_past_the_view_are_cut() {
     assert_eq!(cuts(&circle, Point::new(0.0, -r), ZOOM), 1);
 }
 
+#[test]
+fn a_live_transformed_fill_uses_the_visible_band_without_moving_its_edge() {
+    let bp = kurbo::Rect::new(0.0, 0.0, 4000.0, 4000.0).to_path(0.1);
+    let mut d = doc_with(&bp, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))]);
+    let layer = d.layers[0].id;
+    std::sync::Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 10}),
+        visible: true,
+    });
+    let at = Point::new(10.0, 20.0);
+    assert!(cuts(&d, at, ZOOM) > 0, "the effected fill is cut near the view");
+    let img = render(&mut Renderer::new(), &d, at, false);
+    let mid = SIZE / 2;
+    assert!(!inked(&img, mid - 1, mid));
+    assert!(inked(&img, mid, mid));
+}
+
 /// A dashed line 8,000 pt long, 3 pt on and 2 pt off from its start, at the closest zoom: the
 /// gap ends at x = 100 and the dash after it ends at x = 103, wherever the view is.
 #[test]
@@ -107,6 +178,26 @@ fn dashes_stay_in_place_as_the_view_pans() {
     assert!(!inked(&at_100, left, mid) && inked(&at_100, right, mid), "a gap, then a dash from x = 100");
     let at_103 = render(&mut r, &d, Point::new(103.0, 0.0), false);
     assert!(inked(&at_103, left, mid) && !inked(&at_103, right, mid), "a dash, then a gap from x = 103");
+}
+
+#[test]
+fn a_live_transformed_stroke_uses_the_visible_band_after_a_pan() {
+    let mut d = doc_with(&line(4000.0), vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.05))]);
+    let layer = d.layers[0].id;
+    std::sync::Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 20}),
+        visible: true,
+    });
+    let at = Point::new(100.0, 20.0);
+    assert!(cuts(&d, at, ZOOM) > 0, "the effected stroke is cut near the view");
+    let mut r = Renderer::new();
+    let first = render(&mut r, &d, at, false);
+    let mid = SIZE / 2;
+    assert!(inked(&first, 10, mid) && inked(&first, SIZE - 10, mid));
+    assert!(!inked(&first, mid, mid - 20) && !inked(&first, mid, mid + 20));
+    let next = Point::new(500.0, 20.0);
+    assert_eq!(render(&mut r, &d, next, false).pixels, first.pixels, "panning along the stroke preserves its placement");
 }
 
 /// A long plain stroke seen at one place, then at another past the guard band at the same zoom:
@@ -179,12 +270,15 @@ fn outline_view_cuts_the_path_drawn_by_a_live_effect() {
         view,
         visible,
         px: 1.0 / ZOOM,
+        coarser: 1.0,
         opts: &opts,
         hidden_inputs: Frame::hidden_inputs(&opts),
         ink: crate::ink::Ink::Display,
         output: view,
         plates: None,
         unseparated: None,
+        bitmap_source: None,
+        mask_source: None,
         unseparated_art: None,
         neutral_editor_marks: false,
         editor_reference: 255,
