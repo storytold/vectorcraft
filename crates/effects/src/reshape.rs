@@ -6052,6 +6052,33 @@ pub(crate) fn clip_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
     probe.geometric_bounds_in(doc)
 }
 
+/// The reference box of an effect on `art`, whose [`clip_bounds`] are `None` because groups in it clip by
+/// the overlap of their members ([`Node::clips_by_overlap`]) and those do not overlap, as a line that
+/// encloses nothing overlaps no other member: the box around the objects that shape the visible members of
+/// such groups ([`Node::clip_shapes`]). The effect reshapes each member on its own, after which they can
+/// overlap. `None` when `art` has no such group or its members have no box.
+pub(crate) fn apart_overlap_bounds(art: &Node) -> Option<Rect> {
+    /// The box around every object that gives `n` a shape to clip by.
+    fn shapes_box(n: &Node) -> Option<Rect> {
+        match &n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+                crate::clip::clip_members(n).fold(None, |bounds, (_, c)| craft_geom::union_opt(bounds, shapes_box(c)))
+            }
+            _ => n.clip_box(None),
+        }
+    }
+    match art.clipping_path() {
+        Some(clip) if clip.clips_by_overlap() => shapes_box(clip),
+        Some(_) => None,
+        // As in the bounds of art, the hidden members of a layer do not count and those of a group do.
+        None => art
+            .editing_children()
+            .iter()
+            .filter(|c| c.visible || !matches!(art.kind, NodeKind::Layer { .. }))
+            .fold(None, |bounds, c| craft_geom::union_opt(bounds, apart_overlap_bounds(c))),
+    }
+}
+
 /// Replace type anywhere inside `n` by its outlines, with its inline graphics when `doc` is
 /// given ([`as_art`]). Type in a clip group's clipping path (all of `n` when `clipping` is set) becomes
 /// its outlines with its visibility and effects ([`clipping_text_outline`]), and its fills and
@@ -8669,7 +8696,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
     // `owner` with the Transform effects left out so far hidden ([`reshape_linked_leaves`]).
     let mut applied = Cow::Borrowed(owner);
     for (i, e) in fx.iter().enumerate() {
-        let measure = |n: &Node| WarpedImages::new().bounds(doc, n);
+        let measure = |n: &Node| WarpedImages::new().reference_bounds(doc, n);
         let Some((measured, bounds)) = measure(&drawn).map(|b| (&drawn, b)).or_else(|| Some((&*art, measure(art)?))) else { break };
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
@@ -9189,7 +9216,7 @@ fn reshape_linked_leaves(
         warped.refuse_unmeasured(art);
         let measure = |art: &Node| {
             let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(doc, letters)) } else { None };
-            letters.or_else(|| warped.bounds(doc, art))
+            letters.or_else(|| warped.reference_bounds(doc, art))
         };
         // Empty outlines (including art emptied by an earlier effect) have nothing left to reshape.
         let Some(bounds) = measure(art) else { break };
@@ -9628,7 +9655,7 @@ impl Step<'_> {
             let before = copy_cost(art);
             let rest = used.minus(before).plus(art.extras().mask.as_deref().map_or(Budget { anchors: 0, lines: 0 }, |k| copy_cost(&k.art)));
             // Art that its own effects left empty has nothing to copy.
-            let empty = art.geometric_bounds().is_none();
+            let empty = art.geometric_bounds().or_else(|| apart_overlap_bounds(art)).is_none();
             let (made, _) = copy_art(art, m, copies, copy_scaling(options), max.minus(rest), &self.room);
             *used = rest.plus(made);
             let short = !empty && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
@@ -9887,7 +9914,8 @@ impl Step<'_> {
         if !groups.is_empty() {
             carry_groups(art, groups, after, &|from, to| crate::Carry::of(&e.id, params, bounds, from, to, seed));
         }
-        let drawn = warped.as_deref().map_or_else(|| clip_bounds(self.doc, art), |w| w.bounds(self.doc, art));
+        let drawn =
+            warped.as_deref().map_or_else(|| clip_bounds(self.doc, art).or_else(|| apart_overlap_bounds(art)), |w| w.reference_bounds(self.doc, art));
         let whole = (follows && !held).then(|| crate::Carry::of(&e.id, params, bounds, Some(bounds), drawn, seed));
         Ran { kept, took, masks, short, whole }
     }
@@ -10634,6 +10662,8 @@ fn copy_art_counting(
     let one = made_nodes.saturating_sub(around);
     let steps = placing_work(&drawn);
     let places = crate::member_images::copy_counts(&drawn);
+    // A later effect can make the members of a clipping overlap meet, so its copies count without an overlap.
+    let bounds = |art: &Node| art.geometric_bounds().or_else(|| apart_overlap_bounds(art));
     let mut placements: Vec<Arc<Node>> = vec![];
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
@@ -10655,7 +10685,7 @@ fn copy_art_counting(
         // Each copy's live geometry effects make a different amount, as the copy and its effects scale.
         let cost = held.plus(live_effects_cost(&copy));
         if !budget.fits(made.plus(cost))
-            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
+            || !bounds(&copy).is_some_and(crate::distort::within_reach)
             || !taken.take(held.anchors)
             || !crate::member_images::places_fit(places.iter().map(|(&id, &count)| (id, count)))
         {
@@ -10667,7 +10697,7 @@ fn copy_art_counting(
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
     }
-    if placements.len() < copies && drawn.geometric_bounds().is_some() && !vectorcraft_doc::live::copies_left_out() {
+    if placements.len() < copies && bounds(&drawn).is_some() && !vectorcraft_doc::live::copies_left_out() {
         crate::note_incomplete_effect();
     }
     // The last copy is the lowest.
@@ -12941,14 +12971,26 @@ impl WarpedImages {
     /// has room for them ([`cut_warped_images`]). The strokes of clipping type outside its clip
     /// are left out, and its symbol instances measured by their art in `doc` ([`clip_bounds`]).
     pub(crate) fn bounds(&self, doc: Option<&Document>, art: &Node) -> Option<Rect> {
+        self.measured(art, |art| clip_bounds(doc, art))
+    }
+
+    /// The reference box of an effect on `art`: its [`Self::bounds`], or without any those of the members
+    /// that do not overlap in the groups it clips by ([`apart_overlap_bounds`]).
+    fn reference_bounds(&self, doc: Option<&Document>, art: &Node) -> Option<Rect> {
+        self.measured(art, |art| clip_bounds(doc, art).or_else(|| apart_overlap_bounds(art)))
+    }
+
+    /// What `measure` gives for `art` with the images this table lists as their pieces, when the art has
+    /// room for them.
+    fn measured(&self, art: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rect> {
         if !self.measures(art) {
-            return clip_bounds(doc, art);
+            return measure(art);
         }
         // The pieces the images would be cut into now: each group of pieces is shown or hidden as
         // its image is, and hidden objects are left out of a layer's bounds.
         let mut probe = art.clone();
         restore_warped_images(&mut probe, self, true);
-        clip_bounds(doc, &probe)
+        measure(&probe)
     }
 
     /// The geometric bounds of image `n`: when this table lists it, measured by the pieces the
