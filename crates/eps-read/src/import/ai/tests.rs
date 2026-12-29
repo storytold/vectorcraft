@@ -16881,6 +16881,24 @@ fn a_path_without_a_drawn_look_takes_its_pattern_or_gradient_stroke() {
 }
 
 #[test]
+fn a_path_without_a_drawn_look_keeps_its_strokes_gradient_layout() {
+    use vectorcraft_doc::StrokeGradientMode::{Across, Along};
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let object = layer(&format!("{square}n\n0 (Stacked) XW\n"));
+    for (kind, mode) in [("1 /Int", Along), ("2 /Int", Across)] {
+        let style = stacked_style(&[graded_stroke_filter(2.0, 0.0, Some(kind))]);
+        let r = read_ok(&format!("{GRADIENT_G}{style}{object}"));
+        let a = art(&r.doc);
+        let [path] = a.as_slice() else { panic!("{a:#?}") };
+        assert!(matches!(path.kind, NodeKind::Path { .. }), "{path:#?}");
+        let strokes = graded_strokes(path);
+        let [(g, layout, _)] = strokes.as_slice() else { panic!("{strokes:?}") };
+        assert_eq!((g.swatch.as_deref(), *layout), (Some("G"), mode));
+        assert!(!r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", r.warnings);
+    }
+}
+
+#[test]
 fn an_unread_pattern_or_brush_leaves_a_path_without_a_drawn_look_unpainted() {
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
     let short_matrix = "0 g\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0] p";
@@ -17805,7 +17823,8 @@ fn listed_styles_replace_the_default_graphic_styles_and_link_their_objects() {
 }
 
 /// A graphic style whose stroke filter paints with a gradient comes in with that gradient on its
-/// stroke, at its angle; a path with the style keeps its drawn look.
+/// stroke, at its angle, laid out as the filter says; a path with the style whose drawn look doesn't have
+/// the gradient keeps that look.
 #[test]
 fn a_graphic_style_with_a_gradient_stroke_comes_in() {
     let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
@@ -17819,6 +17838,16 @@ fn a_graphic_style_with_a_gradient_stroke_comes_in() {
     let stroke = r.doc.graphic_styles[0].appearance.stroke().expect("the style's stroke");
     let Paint::Gradient(g) = &stroke.paint else { panic!("{stroke:?}") };
     assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.angle, g.geom, stroke.width), (GradientKind::Linear, 2, 90.0, None, 2.0));
+    // GUARDS: a style with a gradient along or across its stroke came in with the gradient within it.
+    use vectorcraft_doc::StrokeGradientMode::{Across, Along, Within};
+    for (kind, mode) in [(0, Within), (1, Along), (2, Across)] {
+        let entry =
+            format!("(StrokeStyle) ,\n/Dictionary : /NotRecorded ,\n{kind} /Int (BSGradStrokeType) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n");
+        let laid = rim.replace("(StrokeStyle) ,\n", &entry);
+        let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[laid], &["Rim"]), layer(&styled_square("Rim"))));
+        let stroke = r.doc.graphic_styles[0].appearance.stroke().expect("the style's stroke");
+        assert_eq!((stroke.gradient_mode, matches!(stroke.paint, Paint::Gradient(_))), (mode, true));
+    }
     let graded = |n: &Node| n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
     assert!(!r.doc.any_node(graded), "{:#?}", art(&r.doc));
     assert!(r.doc.any_node(|n| fill(n).color() == Some(Color::rgb(1.0, 0.0, 0.0))), "the drawn look's red square: {:#?}", art(&r.doc));
@@ -19265,6 +19294,165 @@ fn a_path_whose_look_is_images_opens_with_the_effects_on_its_fills_and_strokes()
     // The images don't say where a gradient fill's gradient lies, so the look stays.
     let (kept, drawn) = read_with("Bb\n2 (G) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB", &own);
     assert!(drawn && !matches!(kept.kind, NodeKind::Path { .. }), "{kept:#?}");
+}
+
+/// A stroke filter `width` wide that paints with gradient `G` at `angle` degrees, its layout
+/// (`BSGradStrokeType`) written as `kind`, a value and its type.
+fn graded_stroke_filter(width: f64, angle: f64, kind: Option<&str>) -> String {
+    let entry = |kind| format!("/Dictionary : /NotRecorded ,\n{kind} (BSGradStrokeType) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n");
+    let kind = kind.map_or(String::new(), entry);
+    stroke_filter(width)
+        .replace("0 0 0 1 0 0 0 XA", &format!("1 Bb\n2 (G) 0 0 {angle} 1 1 0 0 1 0 0 1 Bg\n0 BB"))
+        .replace("(StrokeStyle) ,\n", &format!("(StrokeStyle) ,\n{kind}"))
+}
+
+/// The gradient, layout and effects of each stroke of `n` that paints with a gradient.
+fn graded_strokes(n: &Node) -> Vec<(vectorcraft_color::GradientPaint, vectorcraft_doc::StrokeGradientMode, usize)> {
+    let graded = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => match &s.paint {
+            Paint::Gradient(g) => Some((g.as_ref().clone(), s.gradient_mode, s.effects.len())),
+            _ => None,
+        },
+        AppearanceItem::Fill(_) => None,
+    };
+    n.appearance.items.iter().filter_map(graded).collect()
+}
+
+#[test]
+fn a_path_takes_gradients_along_its_strokes_whatever_its_look_holds() {
+    // GUARDS: a gradient along a stroke left the path its drawn look, a group of meshes and images.
+    use vectorcraft_doc::StrokeGradientMode::Along;
+    let raster = raster7("", "[ 60 0 0 60 10 80 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let own = format!("{}n", rect_path(10.0, 20.0, 70.0, 80.0));
+    let read_with = |gradient: &str, stroke: String, own: &str| {
+        let blurred = format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}{};\n /Part ,\n", gaussian_blur(6.0));
+        // Top first: a plain stroke over one with the gradient over a blurred one with it.
+        let r = read_ok(&format!("{}{gradient}{}", stacked_style(&[stroke_filter(1.0), stroke, blurred]), stacked_object(&raster, own)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        (a[0].clone(), r.warnings.iter().any(|w| w.contains("drawn look")))
+    };
+    let along = || graded_stroke_filter(4.0, 0.0, Some("1 /Int"));
+    let (path, drawn) = read_with(GRADIENT_G, along(), &own);
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && !drawn, "{path:#?}");
+    let ring = format!("*u\n{own}\n{}n\n*U", rect_path(30.0, 40.0, 50.0, 60.0));
+    let (compound, drawn) = read_with(GRADIENT_G, along(), &ring);
+    assert!(matches!(&compound.kind, NodeKind::Compound { children, .. } if children.len() == 2) && !drawn, "{compound:#?}");
+    for node in [path, compound] {
+        assert_eq!(node.appearance.items.len(), 3, "{node:#?}");
+        let strokes = graded_strokes(&node);
+        let read: Vec<_> = strokes.iter().map(|(g, mode, effects)| (g.swatch.as_deref(), g.geom.is_none(), *mode, *effects)).collect();
+        assert_eq!(read, [(Some("G"), true, Along, 1), (Some("G"), true, Along, 0)]);
+    }
+    let radial = GRADIENT_G.replace("(G) 0 2 Bd", "(G) 1 2 Bd");
+    let cases = [
+        ("across", GRADIENT_G, graded_stroke_filter(4.0, 0.0, Some("2 /Int"))),
+        ("along at an angle", GRADIENT_G, graded_stroke_filter(4.0, 30.0, Some("1 /Int"))),
+        ("a radial gradient along", radial.as_str(), along()),
+        ("a gradient the file doesn't define", "", along()),
+        ("another layout", GRADIENT_G, graded_stroke_filter(4.0, 0.0, Some("3 /Int"))),
+        ("within, in images", GRADIENT_G, graded_stroke_filter(4.0, 0.0, None)),
+    ];
+    for (what, gradient, stroke) in cases {
+        let (kept, drawn) = read_with(gradient, stroke, &own);
+        assert!(drawn && !matches!(kept.kind, NodeKind::Path { .. }), "{what}: {kept:#?}");
+    }
+}
+
+#[test]
+fn a_visible_stroke_with_a_gradient_across_it_keeps_the_look_only_when_it_paints() {
+    use vectorcraft_doc::StrokeGradientMode::Across;
+    let rect = rect_path(10.0, 20.0, 70.0, 80.0);
+    let object = stacked_object(&format!("{RED}{rect}f\n"), &format!("{rect}n"));
+    let stroke = graded_stroke_filter(4.0, 0.0, Some("2 /Int"));
+    for (opacity, keeps_look) in [(0.0, false), (0.5, true)] {
+        let row = format!(
+            "/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}\
+             /BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+             /BlendStyle : 0 {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n"
+        );
+        let r = read_ok(&format!("{GRADIENT_G}{}{object}", stacked_style(&[row])));
+        let a = art(&r.doc);
+        let [node] = a.as_slice() else { panic!("{a:#?}") };
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), keeps_look, "{opacity}: {node:#?}");
+        let strokes = graded_strokes(node);
+        if keeps_look {
+            assert!(strokes.is_empty(), "{node:#?}");
+        } else {
+            assert!(matches!(node.kind, NodeKind::Path { .. }), "{node:#?}");
+            let [(g, Across, _)] = strokes.as_slice() else { panic!("{strokes:?}") };
+            assert_eq!(g.swatch.as_deref(), Some("G"));
+            let [AppearanceItem::Stroke(s)] = node.appearance.items.as_slice() else { panic!("{node:#?}") };
+            assert!(s.visible && s.opacity == 0.0, "{s:?}");
+        }
+    }
+}
+
+#[test]
+fn a_path_takes_a_gradient_within_its_stroke_where_its_look_places_it_once() {
+    // GUARDS: a gradient within a stroke left the path its drawn look.
+    use vectorcraft_doc::StrokeGradientMode::Within;
+    let graded = |x: f64| format!("Bb\n1 (G) {x} 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let red = format!("{RED}{}f\n", rect_path(20.0, 0.0, 30.0, 10.0));
+    let own = format!("{}n", rect_path(20.0, 0.0, 30.0, 10.0));
+    let read_over = |under: &str, stroke: String, look: &str| {
+        let style = stacked_style(&[stroke, fill_filter(under)]);
+        let a = art(&read_ok(&format!("{style}{GRADIENT_G}{}", stacked_object(look, &own))).doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        graded_strokes(&a[0])
+    };
+    let color = "0 1 1 0 1 0 0 Xa";
+    let stroke = || graded_stroke_filter(2.0, 0.0, None);
+    let placed = read_over(color, stroke(), &format!("{red}{}", graded(20.0)));
+    let [(g, Within, 0)] = placed.as_slice() else { panic!("{placed:?}") };
+    let geom = g.geom.expect("the look's place");
+    assert_eq!((g.swatch.as_deref(), geom.start.x.round(), geom.end.x.round()), (Some("G"), 20.0, 30.0));
+    // A stroke that is off is placed by what the look keeps of it on lines that aren't drawn.
+    let off = || stroke().replacen("1 /Visible", "0 /Visible", 1);
+    let copy = on_hidden_lines(&format!("0 Ae\nu\n{}U\n", graded(50.0)));
+    let hidden = read_over(color, off(), &format!("{red}{copy}"));
+    let [(g, Within, 0)] = hidden.as_slice() else { panic!("{hidden:?}") };
+    assert_eq!(g.geom.map(|geom| geom.start.x.round()), Some(50.0));
+    let ramp = "Bb\n2 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    let along_off = graded_stroke_filter(2.0, 0.0, Some("1 /Int")).replacen("1 /Visible", "0 /Visible", 1);
+    let kept = [
+        ("a look without the gradient", color, stroke(), red.clone()),
+        ("a look with it at two places", color, stroke(), format!("{red}{}{}", graded(20.0), graded(50.0))),
+        ("a fill with it too", ramp, stroke(), graded(20.0)),
+        (
+            "a fill whose gradient only lines that aren't drawn have, under a stroke along the path that is off",
+            ramp,
+            along_off,
+            format!("{red}{copy}"),
+        ),
+        ("a stroke that is off and nowhere in the look", color, off(), red.clone()),
+    ];
+    for (what, under, stroke, look) in kept {
+        let read = read_over(under, stroke, &look);
+        assert!(read.is_empty(), "{what}: {read:?}");
+    }
+}
+
+#[test]
+fn type_keeps_its_look_with_a_gradient_that_shows_along_its_stroke() {
+    // GUARDS: a hidden stroke with a gradient along it came in with the gradient within it.
+    use vectorcraft_doc::StrokeGradientMode::Along;
+    let own = on_hidden_lines("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n");
+    let look = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let object = layer(&format!("0 Ae\nu\n{look}U\n0 1 0 2 0 Xy\n0 0 Xd\n6 () XW\n{own}1 (Stacked) XW\n"));
+    let shown = graded_stroke_filter(2.0, 0.0, Some("1 /Int"));
+    for (stroke, layouts) in [(shown.replacen("1 /Visible", "0 /Visible", 1), vec![Along]), (shown, vec![])] {
+        let r = read_ok(&format!("{GRADIENT_G}{}{object}", stacked_style(&[stroke])));
+        let mut read = vec![];
+        r.doc.walk(|n| {
+            if slot_of(n.name.as_deref()).is_some() {
+                read.extend(graded_strokes(n).into_iter().map(|(_, mode, _)| mode));
+            }
+        });
+        assert_eq!(read, layouts, "{:#?}", art(&r.doc));
+        let red = r.doc.any_node(|n| fill(n).color() == Some(Color::rgb(1.0, 0.0, 0.0)));
+        assert!(red || !layouts.is_empty(), "the drawn look's red square: {:#?}", art(&r.doc));
+    }
 }
 
 #[test]
