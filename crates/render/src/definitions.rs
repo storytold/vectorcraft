@@ -118,6 +118,9 @@ mod tests {
 
     use super::*;
 
+    /// What an edit changes, and the edit.
+    type Edit = (&'static str, fn(&mut Document));
+
     fn square(id: u64, side: f64) -> Arc<Node> {
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look))
@@ -133,7 +136,7 @@ mod tests {
         let ink = Swatch { name: "Ink One".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: false };
         doc.swatches.push(ink);
         let first = DefinitionsKey::of(&doc);
-        let edits: [(&str, fn(&mut Document)); _] = [
+        let edits: [Edit; _] = [
             ("symbol art", |d| d.symbols[0].art = square(1, 20.0)),
             ("pattern art", |d| d.patterns[0].art = vec![square(2, 20.0)]),
             ("spot flag", |d| d.swatch_mut("Ink One").unwrap().spot = true),

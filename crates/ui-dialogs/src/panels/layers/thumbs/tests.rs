@@ -397,6 +397,7 @@ fn rows_are_drawn_again_when_open_paths_stop_being_filled() {
 #[test]
 fn rows_are_drawn_again_when_a_definition_they_draw_changes() {
     use vectorcraft_color::Swatch;
+    type Edit = (&'static str, fn(&mut Document));
     let request = ThumbRequest::for_cell(24.0, 1.0);
     let mut start = with_symbol("Badge", rect(900));
     start.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Checks", vec![Arc::new(rect(901))]));
@@ -406,7 +407,7 @@ fn rows_are_drawn_again_when_a_definition_they_draw_changes() {
     let id = start.alloc_id();
     start.insert(layer, usize::MAX, instance(id.0, "Badge")).unwrap();
     let start = Arc::new(start);
-    let edits: [(&str, fn(&mut Document)); _] = [
+    let edits: [Edit; _] = [
         ("symbol art", |d| d.symbols[0].art = Arc::new(rect(902))),
         ("pattern art", |d| d.patterns[0].art = vec![Arc::new(rect(903))]),
         ("spot flag", |d| d.swatch_mut("Ink One").unwrap().spot = true),
