@@ -1494,7 +1494,7 @@ fn apply_transform(n: &mut Node, spec: &ReplaceSpec, symbols: &SymbolBoxes) {
         let c = bounds.center();
         let v = Vec2::new(c.x, c.y);
         let xf = Affine::translate(v) * craft_geom::rotate_deg(rot) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-v);
-        n.transform(xf, Scaling::default());
+        n.transform(xf, Scaling::default().for_edit());
     }
 }
 

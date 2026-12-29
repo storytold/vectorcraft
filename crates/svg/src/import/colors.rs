@@ -1086,7 +1086,7 @@ const NAMED_LEN: usize = 60;
 
 /// The colors that couldn't be read on elements that have no other, each once, for a warning: one
 /// more than it names.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Unread(Vec<String>);
 
 impl Unread {

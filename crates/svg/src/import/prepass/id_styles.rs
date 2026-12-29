@@ -205,10 +205,11 @@ pub(super) fn preserve_within(
         // The clip path that marks a group takes the place of its own: `none`, which may be `!important`.
         // So do the `display` that shows an undisplayed object and the properties in `replaced`.
         let writes = |what: &str| edits.styles.get(&node.id()).is_some_and(|(_, _, written)| written.contains(what));
-        let (is_marked, is_shown) = (writes(UNCLIPPED), writes(SHOWN));
+        let replaces = |name: &'static str| edits.replaced.contains(&(node.id(), name));
+        let (is_marked, is_shown) = (writes(UNCLIPPED) || replaces("clip-path") || replaces("mask"), writes(SHOWN));
         let is_kept = |declaration: &simplecss::Declaration<'_>| {
             let is_written = match declaration.name {
-                "clip-path" => is_marked,
+                "clip-path" => writes(UNCLIPPED),
                 "display" => is_shown,
                 _ => false,
             };
