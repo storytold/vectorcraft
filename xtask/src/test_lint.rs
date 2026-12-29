@@ -273,6 +273,10 @@
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
 //!
+//! `cleared-cache` also reads code that ships, for work that every frame repeats: a cache of textures that is
+//! emptied when it is full, so a window with more pictures than its limit makes them all again
+//! ([`cleared_cache`]).
+//!
 //! One rule reads code that ships, for a panic that only a busy system shows:
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
 //!   system can start no more threads ([`thread_spawn`]).
@@ -354,6 +358,7 @@ use std::process::{Command, Stdio};
 mod bare_refusal;
 mod cache_key;
 pub mod catalog_rows;
+mod cleared_cache;
 mod clock_step;
 mod color_presence;
 mod command_params;
@@ -579,6 +584,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedNotes,
     EnglishLabel,
+    ClearedCache,
     IdleFrame,
     ComplexType,
     FixedChunks,
@@ -678,6 +684,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedNotes,
         Rule::EnglishLabel,
+        Rule::ClearedCache,
         Rule::IdleFrame,
         Rule::ComplexType,
         Rule::FixedChunks,
@@ -777,6 +784,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::EnglishLabel => "english-label",
+            Rule::ClearedCache => "cleared-cache",
             Rule::IdleFrame => "idle-frame",
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
@@ -1007,6 +1015,9 @@ impl Rule {
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
+            Rule::ClearedCache => {
+                "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::ComplexType => {
                 "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
@@ -1120,7 +1131,8 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes` and
-/// `english-label`, which read the code that ships too.
+/// `english-label`, and of `cleared-cache` when the function starts to make textures, which read the code
+/// that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1138,6 +1150,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedNotes
             | Rule::EnglishLabel
+            | Rule::ClearedCache
             | Rule::IdleFrame
     )
 }
@@ -3859,6 +3872,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
+    hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(complex_type::hits(&file));
     hits.extend(fixed_chunks::hits(&file));

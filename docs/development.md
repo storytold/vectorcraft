@@ -772,6 +772,14 @@ The rule also reports a copy that `.into()` turns into a type that shares its by
 
 The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
 
+### Texture caches emptied when they are full
+
+`cleared-cache` also reads the code that ships. It reports a cache of textures that `if cache.len() > 256 { cache.clear(); }` empties. A window that shows more pictures than the limit then makes all of them again on each frame, also when nobody touches the app. Keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that the frame has not drawn.
+
+The rule reads a list as a texture cache when the function adds a value from `load_texture` or of a type that names a texture to it, or when the file declares it with such a type. It does not find a limit that another function checks, a texture added through `entry`, or a map that is replaced with a new one. When the cache can be emptied, write `// test-lint: allow cleared-cache <reason>` on the line above the `clear()`.
+
+`idle_floating_windows_make_no_textures` in `crates/ui-egui-tests-panels/src/panel_docking/idle_textures.rs` counts the textures that the whole app makes while nobody touches it, with panels and documents in windows of their own.
+
 ### Threads that cannot start
 
 `thread-spawn` also reads the code that ships. It reports `std::thread::spawn` and the `spawn` of a `std::thread::scope`, called or passed on as a value (`jobs.map(thread::spawn)`). Both panic when the system can start no more threads. Start the thread with `std::thread::Builder::new().spawn(…)`, or with `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on the current thread, or report that it cannot be done.
@@ -1020,8 +1028,9 @@ in the code:
 | `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
 | `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
 | `TcpStream::try_clone()` (`disallowed-methods` in `clippy.toml`) | read and write through one handle: `&TcpStream` implements `Read` and `Write`, and `BufReader::get_ref` returns the stream it reads. On Windows, child processes inherit the copy and hold the connection open after it is closed |
+| `egui_extras::install_image_loaders`, `egui::Image::new`, `from_uri` and `from_bytes`, `Ui::image` and `egui::include_image!` (`disallowed-methods` and `disallowed-macros` in `clippy.toml`) | the icons of `craft_ui`, or `egui::Image::from_texture`. egui's loaders judge the age of an image by the passes of one window, so with several windows open they make the same images again on every frame |
 
-The last three also apply to tests and examples.
+The last four also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples
