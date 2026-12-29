@@ -111,7 +111,7 @@ pub(super) struct CutTiles {
 
 impl CutTiles {
     /// How many tiles, pieces, anchors and segments this holds, `None` with an object other than a path in
-    /// flat colors or patterns.
+    /// flat colors or patterns, or with a dashed stroke, a width profile, brush options or effects.
     fn size(&self) -> Option<usize> {
         if !self.pieces.lossy.is_empty() {
             return None;
@@ -184,12 +184,16 @@ impl Piece {
     /// [`CutTiles::size`] of this piece.
     fn size(&self) -> Option<usize> {
         let mut size = self.clips.iter().map(|clip| clip.0.elements().len()).sum::<usize>();
+        let short = |i: &AppearanceItem| {
+            let lists = matches!(i, AppearanceItem::Stroke(st) if st.dash.is_some() || st.profile.is_some() || !st.brush_options.is_empty());
+            !lists && i.effects().is_empty() && !matches!(i.paint(), Paint::Gradient(_))
+        };
         let mut plain = true;
         self.node.walk(&mut |n| {
             plain &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
                 && n.extras().mask.is_none()
                 && n.appearance.effects.is_empty()
-                && !n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
+                && n.appearance.items.iter().all(short);
             size += 1 + n.appearance.items.len() + n.own_anchors();
         });
         plain.then_some(size)
@@ -657,7 +661,7 @@ impl Scene<'_> {
         for piece in pieces {
             piece.seen = offsets.iter().any(|&o| {
                 left = left.saturating_sub(1);
-                left == 0 || share_area(piece.area + def.instance_xf(o).translation(), area, touching)
+                left == 0 || share_area(piece.area, area - def.instance_xf(o).translation(), touching)
             });
         }
     }
@@ -711,8 +715,8 @@ impl Scene<'_> {
             }
             let cut = &arrangements.get(i)?.cut;
             comparisons_left = comparisons_left.checked_sub(cut.uncut.len())?;
-            let at = def.instance_xf(offset).translation();
-            if cut.uncut.iter().any(|&place| share_area(place + at, area, touching)) {
+            let shown = area - def.instance_xf(offset).translation();
+            if cut.uncut.iter().any(|&place| share_area(place, shown, touching)) {
                 return None;
             }
             elements = elements.saturating_add(cut.elements);

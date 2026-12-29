@@ -370,7 +370,9 @@ impl Exporter<'_> {
     /// space.
     #[inline(never)]
     fn shown_tiles_blend(&self, def: &PatternDef, place: TilePlace, area: Rect) -> bool {
-        let shifts: Vec<Vec2> = def.offsets_covering(area).into_iter().map(|o| def.instance_xf(o).translation()).collect();
+        let corner = area.origin().to_vec2();
+        let shifts: Vec<Vec2> = def.offsets_covering(area).into_iter().map(|o| def.instance_xf(o).translation() - corner).collect();
+        let area = area - corner;
         // Where the writer draws an object, and whether it may move it, depends on all of the object's members.
         let drawn_at = |n: &Node| {
             let origin = tile_origin(def.tile, n, &self.symbols);
@@ -468,8 +470,11 @@ impl Exporter<'_> {
             }
             offsets
         };
+        // Compared about the corner of the region, where the boxes keep their size however far the tiles are.
+        let corner = region.origin().to_vec2();
+        let region = region - corner;
         for o in offsets {
-            let shift = def.instance_xf(o).translation();
+            let shift = def.instance_xf(o).translation() - corner;
             for p in &found.painted {
                 let area = (p.area + shift).intersect(region);
                 if area.width() <= touching || area.height() <= touching {
@@ -802,6 +807,10 @@ mod tests {
 
         let d = tiled(vec![bar(0.0, 5.0, cyan()), Node { opacity: 0.5, ..hairline }]);
         assert_eq!(drawn(&d, 1.0, AREAS[0]), (None, true));
+
+        // Far from the origin, where a box as thin as the stroke has no height of its own.
+        let far = Rect::new(20.0, 1e8, 25.0, 1e8 + 10.0);
+        assert_eq!(drawn(&d, 1.0, far), (None, true));
 
         let ex = Exporter::new(&d, &settings);
         let stroke = &d.patterns[0].art[1];
