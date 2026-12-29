@@ -1553,6 +1553,7 @@ impl SaveJob {
     /// those artboards ([`ArtboardNotes`]), and each artboard's file that shows previews of linked
     /// files is named with them, also where the whole document's file does too.
     pub fn encode(&self) -> Result<Encoded> {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
         let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
             let mut enc = self.encode_one(&self.doc)?;
             let drawn = if self.boards.is_empty() { DrawnBoxes::default() } else { DrawnBoxes::of(&self.doc) };
