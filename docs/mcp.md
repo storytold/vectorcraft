@@ -3561,13 +3561,17 @@ a data URL, and one of the `warnings` names the embedded files. A filter holds a
 the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
 raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
 A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
-(`icons.svg#leaf`). The file is read by the rules for `<image>` files, and keeps its own ids and style sheets. The art
+(`icons.svg#leaf`). A link without a fragment (`icon.svg`) shows the whole file, in the `width` and `height` of the
+`<use>` when it has them. The file is read by the rules for `<image>` files, and keeps its own ids and style sheets. The art
 inherits from the `<use>`. The file's own links to other files are followed as long as the shortest way to an element
 goes through at most four files. Those in an object or group whose own `display` is `none` aren't, unless a `<use>` that is shown leads to an element inside it: the links in that element are followed. An SVG opened by `path` is told from a file
 beside it with the same text. With `dataBase64` or pasted text the path isn't known, so the first linked file in the
 SVG's folder with the same text counts as the SVG itself, and a link in it that leads back to itself is left out. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
 the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
-none of that art comes in). A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+linked elements that fit come in, small ones first, found by measuring at most 16 sets of them and importing at most eight
+others). The links (`<a href>`) in art that a `<use>` shows come in with each copy; one whose `<a>` has both a clip path
+and a mask, holds a filter, nests too deeply, is in an XML entity or takes styles that can't be kept is left out, with one
+of the `warnings`. A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
 out and counted too.
 Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
 one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
@@ -9874,6 +9878,15 @@ other object, the command clears the selection.
 
 ## Shaper Groups
 
+By default, clipping masks hide art from `shaper.scribble` and `shaper.select`. A scribble can
+still reach a stroke that shows within `tolerance` across a mask edge. So can a `shaper.select`
+click on an original shape's outline while its group or one of the group's faces is selected.
+Any other click without `source` needs a point that the masks show. With `source: true` the
+click reaches an outline that shows less than 6 points away, whatever `tolerance` is. Pass
+`outline: true` for outline view, where clipping masks hide nothing. A scribble that takes too
+many tests against the outlines of masked art, or that masks cut into too many parts, is refused
+with an error: use fewer points, or pass the `ids` of fewer objects.
+
 `shaper.releaseSource {source, group?}` takes the original shape `source` out of its Shaper Group: the shape becomes a
 path just above the group with its own fill and stroke, and is selected. The group's result is computed again from the
 original shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also
@@ -12138,6 +12151,15 @@ already walks Image Trace. Short agent entry points:
   other groups' edges skipped; the release keeps it as one undo step and Escape before the release cancels it. A drag
   from a press that fills a face fills only faces. With `highlight` off, the face or edge under the pointer is not
   outlined.
+  The Bucket and the Live Paint Selection tool treat what the clipping masks around a Live Paint group hide as empty
+  canvas: a click there takes no face and can reach a Live Paint group below. The frontmost group with a shown face
+  under the pointer takes precedence over groups that only have a nearby edge. An edge counts by its nearest part that
+  shows, also across the edge of a mask, a drag paints only where it shows, and a marquee takes the faces and edges that
+  show in it. `livePaint.fill` and `livePaint.strokeEdge` do the same with `point` and `points`, and a `point` where the
+  masks hide the face, or every edge within `tolerance`, is an error. A `scope` of `connected` or `samePaint` still
+  reaches faces and edges of the group that the masks hide. In outline view, clipping masks hide nothing except on
+  template layers, which the view still draws with their masks. The Bucket sends `outline: true` in outline view
+  (`outline` is false when left out).
   A double-click runs the command a click there runs with `scope: "connected"`, and a triple-click with
   `scope: "samePaint"`; Alt held runs nothing, and so does Cmd/Ctrl (`mods.cmd`), whose presses go to the selection
   tool Cmd lends. With Space held (`mods.space`, the view tools), a press, a

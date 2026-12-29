@@ -475,6 +475,13 @@ pub(in crate::import) struct Spent {
     pub images: HashSet<String>,
 }
 
+impl Clone for Spent {
+    fn clone(&self) -> Self {
+        let unpacked = AtomicU64::new(self.unpacked.load(Ordering::Relaxed));
+        Spent { files: self.files, text: self.text, unpacked, images: self.images.clone() }
+    }
+}
+
 /// The state of [`Files::read`] across the SVG files it reads the links of.
 struct Reading<'a, 'w> {
     opts: &'a ImportOptions<'a>,
