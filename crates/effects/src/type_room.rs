@@ -10,7 +10,7 @@ use craft_geom::{Affine, BezPath, Rect, Shape};
 use vectorcraft_doc::depth::MAX_DEPTH;
 use vectorcraft_doc::live::{generation_refusals, undoing_failed_work, without_second_charge};
 use vectorcraft_doc::symbol_overrides::instance_art;
-use vectorcraft_doc::{Appearance, AppearanceItem, MAX_SYMBOL_NODES, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
+use vectorcraft_doc::{Appearance, AppearanceItem, MAX_INLINE_DEPTH, MAX_SYMBOL_NODES, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout};
 
 use crate::raster::drawn_rasterize;
@@ -179,6 +179,8 @@ struct LiveType<'d> {
     around: Vec<RasterFx>,
     /// The symbols whose art it is in, each inside the one before it.
     inside: Vec<&'d str>,
+    /// How many inline graphics it is in, each inside the one before it.
+    inlines: u32,
 }
 
 /// Finds the type that a drawing draws live. The same type is then measured on more than one pixel grid
@@ -189,12 +191,14 @@ struct FindType<'a, 'd> {
     around: Vec<Vec<RasterFx>>,
     /// The symbols whose art is looked at, each inside the one before it.
     inside: Vec<&'d str>,
+    /// How many inline graphics the art looked at is in, each inside the one before it.
+    inlines: u32,
     found: Vec<LiveType<'d>>,
 }
 
 impl<'a, 'd> FindType<'a, 'd> {
     fn new(drawing: Drawing<'a, 'd>) -> Self {
-        Self { drawing, around: vec![], inside: vec![], found: vec![] }
+        Self { drawing, around: vec![], inside: vec![], inlines: 0, found: vec![] }
     }
 
     /// Calls `add` with the box of what each letter paints that a drawing through `view` moves to whole
@@ -212,7 +216,7 @@ impl<'a, 'd> FindType<'a, 'd> {
         match &n.kind {
             NodeKind::Text(_) => {
                 let around = self.around.iter().rev().flatten().cloned().collect();
-                self.found.push(LiveType { node: n.clone(), around, inside: self.inside.clone() });
+                self.found.push(LiveType { node: n.clone(), around, inside: self.inside.clone(), inlines: self.inlines });
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
@@ -331,6 +335,10 @@ fn moved_letters<'d>(drawing: Drawing<'_, 'd>, live: &LiveType<'d>, view: Affine
     if Arc::make_mut(&mut moved).snap_to_pixels(view * t.xf) {
         moved_glyphs(drawing.symbols, (n, t), (&laid, &moved), add);
     }
+    // Inline graphics deeper than this are not drawn.
+    if live.inlines >= MAX_INLINE_DEPTH {
+        return;
+    }
     for (before, inline) in laid.inlines.iter().zip(&moved.inlines) {
         let Some(art) = t.runs.get(inline.run).and_then(|r| r.inline.as_ref()) else { continue };
         let placement = doc.inline_placement(&art.symbol, t.xf * inline.xf);
@@ -340,7 +348,7 @@ fn moved_letters<'d>(drawing: Drawing<'_, 'd>, live: &LiveType<'d>, view: Affine
         {
             add(b, 1);
         }
-        let mut letters = FindType { inside: live.inside.clone(), ..FindType::new(drawing) };
+        let mut letters = FindType { inside: live.inside.clone(), inlines: live.inlines + 1, ..FindType::new(drawing) };
         letters.each(&instance);
         letters.moved(view, &mut |letter, depth| add(letter, depth + 1));
     }
@@ -422,34 +430,64 @@ mod tests {
         });
     }
 
+    /// Type with no letters of its own that shows an inline symbol, whose art is a square and type of the
+    /// same kind, down to a letter in the innermost of `levels` symbols.
+    fn nested_inline_type(doc: &mut Document, levels: u32) -> Arc<Node> {
+        use craft_geom::{Point, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::text::{InlineArt, TextRun};
+
+        let style = |size: f64| CharStyle { font_family: "Source Sans 3".into(), size, ..Default::default() };
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 50.0)), black));
+        let letter = TextObject::point(Point::new(0.51, 40.0), "H", style(33.0));
+        let mut art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(letter))));
+        for level in 0..levels {
+            let name = format!("Level {level}");
+            let group = Arc::new(Node::group(doc.alloc_id(), vec![Arc::clone(&square), art]));
+            doc.symbols.push(Symbol { dynamic: false, name: name.as_str().into(), art: group });
+            let style = style(doc.symbol_art_bounds(&name).unwrap().height());
+            let mut t = TextObject::point(Point::new(0.51, 40.0), "", style.clone());
+            t.runs = vec![TextRun::inline(InlineArt::new(&name), style)];
+            doc.resolve_text_inline(&mut t);
+            art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))));
+        }
+        art
+    }
+
+    /// Inline symbols are measured as deep as they are drawn: one inside [`MAX_INLINE_DEPTH`] others
+    /// draws nothing and needs no room.
+    #[test]
+    fn inline_symbols_past_the_depth_that_is_drawn_need_no_room() {
+        if vectorcraft_text::CRAFT_FONTS.is_empty() {
+            eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+            return;
+        }
+        for (levels, measured) in [(MAX_INLINE_DEPTH - 1, MAX_INLINE_DEPTH - 1), (MAX_INLINE_DEPTH + 2, MAX_INLINE_DEPTH)] {
+            let mut doc = Document::new(60.0, 80.0);
+            let art = nested_inline_type(&mut doc, levels);
+            let symbols = doc.symbol_boxes();
+            let placed = Cell::new(0);
+            let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed });
+            live.member(&art);
+            let mut deepest = 0;
+            live.moved(Affine::IDENTITY, &mut |_, depth| deepest = deepest.max(depth));
+            assert_eq!(deepest, measured, "the depth measured of {levels} nested inline symbols");
+        }
+    }
+
     /// An image that grows twice for a letter in nested inline symbols finds that letter each time, with
     /// room for the objects of the symbols once.
     #[test]
     fn each_pass_has_the_same_room_for_inline_symbols() {
-        use craft_geom::{Point, shapes};
         use serde_json::json;
-        use vectorcraft_color::{Color, Paint};
-        use vectorcraft_doc::text::{InlineArt, TextRun};
 
         if vectorcraft_text::CRAFT_FONTS.is_empty() {
             eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
             return;
         }
         let mut doc = Document::new(60.0, 80.0);
-        let style = |size: f64| CharStyle { font_family: "Source Sans 3".into(), size, ..Default::default() };
-        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-        let square = Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 50.0)), black));
-        let letter = TextObject::point(Point::new(0.51, 40.0), "H", style(33.0));
-        let mut art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(letter))));
-        for name in ["Letter", "Inner"] {
-            let group = Arc::new(Node::group(doc.alloc_id(), vec![Arc::clone(&square), art]));
-            doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: group });
-            let style = style(doc.symbol_art_bounds(name).unwrap().height());
-            let mut t = TextObject::point(Point::new(0.51, 40.0), "", style.clone());
-            t.runs = vec![TextRun::inline(InlineArt::new(name), style)];
-            doc.resolve_text_inline(&mut t);
-            art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))));
-        }
+        let art = nested_inline_type(&mut doc, 2);
         let effect = vectorcraft_doc::Effect {
             id: RASTERIZE.into(),
             params: json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type"}),

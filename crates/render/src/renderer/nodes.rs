@@ -926,6 +926,7 @@ impl Renderer {
             let outline = snapped_outline(t, text_snap(grid, t)?)?;
             let mut glyphs = Node::path(art.id, PathData::from_bezpath(&outline), Appearance::default());
             glyphs.visible = art.visible;
+            glyphs.set_clipping_path(art.is_clipping_path());
             return Some(glyphs);
         }
         if draws_copies(art) {
@@ -964,6 +965,7 @@ impl Renderer {
                 *fill_rule = rule;
             }
             glyphs.visible = art.visible;
+            glyphs.set_clipping_path(art.is_clipping_path());
             return Some(glyphs);
         }
         let own = match snap.grids {
@@ -1001,6 +1003,7 @@ impl Renderer {
         }
         let mut group = Node::group(a.id, members);
         group.visible = a.visible;
+        group.set_clipping_path(a.is_clipping_path());
         moved.then_some(group)
     }
 

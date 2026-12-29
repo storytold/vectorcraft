@@ -9599,6 +9599,56 @@ fn an_output_clip_of_rasterized_type_uses_the_grid_of_its_clip_paint() {
     assert_eq!(distinct, [true; 2], "the whole text and its clip paint can put the letters on different grids");
 }
 
+/// A clip group whose clipping path is marked and lies above another member clips to the letters of that
+/// path on whole pixels, for live type, for type with a Rasterize image that a Transform effect moves, and
+/// for type in a repeat.
+#[test]
+fn an_outline_on_pixels_clips_to_the_marked_type_above_another_member() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{NodeKind, RepeatKind, RepeatSpec};
+
+    let _fonts = fonts_steady();
+    for case in ["live", "placed image", "repeat"] {
+        let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+        let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(10.37, 40.61), "H", style), Point::ZERO, &[]);
+        let mut group = d.layers[0].children().unwrap()[0].as_ref().clone();
+        let mut clip = group.children().unwrap()[0].as_ref().clone();
+        if case == "placed image" {
+            let (id, params) = point_pixels("type", false);
+            clip.appearance.effects = vec![
+                Effect { id: id.into(), params, visible: true },
+                Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true },
+            ];
+        } else if case == "repeat" {
+            let mut spec = RepeatSpec::grid(vec![Arc::new(clip)], 4.0, 0.0);
+            if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+                (*rows, *cols) = (1, 2);
+            }
+            clip = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        }
+        clip.set_clipping_path(true);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let members = group.children_mut().unwrap();
+        members[0] = Arc::new(clip);
+        members.insert(0, Arc::new(square));
+        with_fonts_unchanged(|| {
+            let area = |art: &Node| {
+                let outline = crate::drawn_outline_on_pixels(&d, art, Affine::IDENTITY, crate::AntiAlias::Type);
+                outline.unwrap_or_else(|| panic!("{case}: there is an outline")).0.bounding_box()
+            };
+            // The same clip group with its clipping path at the bottom.
+            let mut alone = group.clone();
+            alone.children_mut().unwrap().remove(0);
+            let (clipped, letters) = (area(&group), area(&alone));
+            assert!(letters.x0 > 6.0, "{case}: the letters are beside the small square, at {letters:?}");
+            let off = (clipped.origin() - letters.origin()).hypot() + (clipped.x1 - letters.x1).hypot(clipped.y1 - letters.y1);
+            assert!(off < 1e-6, "{case}: the group clips to {clipped:?}, the letters are at {letters:?}");
+        });
+    }
+}
+
 #[test]
 fn an_output_clip_uses_the_glyphs_in_a_transformed_white_rasterize_image() {
     use craft_geom::Shape;
