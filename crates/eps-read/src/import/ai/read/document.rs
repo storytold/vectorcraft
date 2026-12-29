@@ -21,7 +21,8 @@ use vectorcraft_doc::{
     Variables,
 };
 
-/// The note when a variable binding names a group whose type masks went out of it, all of them or all but the first.
+/// The note when a variable binding names a group whose type masks went out of it, all of them or all but the first. Type
+/// masks that paint nothing only need it for a visibility variable, which hides what they clip along with the group.
 const SHARED_TYPE_BINDING: &str = "a variable bound to wraparound text doesn't change all the type used as a mask in it";
 
 /// Does this visible object have wrap options and an outline that type can flow around?
@@ -3085,12 +3086,12 @@ impl<'a> Reader<'a> {
         let text_paints = type_paints.into_iter().map(|(style, paint)| (style, TypePaint::read(paint, &file))).chain(type_gradients).collect();
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
-        if !self.shared_type_stand_ins.is_empty()
-            && bindings
-                .iter()
-                .filter_map(|b| self.xml_ids.get(b.target.as_ref()?).copied().flatten())
-                .any(|id| self.shared_type_stand_ins.contains(&id))
-        {
+        let misses_type = |b: &BindingRef| {
+            let id = b.target.as_ref().and_then(|target| self.xml_ids.get(target).copied().flatten());
+            let hides = || doc.variables.variable(&b.variable).is_some_and(|v| v.kind == VariableKind::Visibility);
+            id.is_some_and(|id| self.shared_type_stand_ins.contains(&id) || (self.unpainted_type_groups.contains(&id) && hides()))
+        };
+        if !(self.shared_type_stand_ins.is_empty() && self.unpainted_type_groups.is_empty()) && bindings.iter().any(misses_type) {
             warnings.push(SHARED_TYPE_BINDING.to_string());
         }
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);

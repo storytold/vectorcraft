@@ -629,6 +629,8 @@ impl<'a> Reader<'a> {
     /// `%AI5_BeginLayer`: a layer opens.
     pub(super) fn begin_layer(&mut self) -> Result<(), String> {
         self.multi_mask_layer_starts()?;
+        // Type in a sublayer can wrap around what is above it in the layer that holds the sublayer.
+        self.type_in_layer &= self.frames.iter().any(|f| matches!(f.kind, Kind::Layer(_)));
         self.open(Kind::Layer(Box::default()), false)?;
         self.multi_mask_go_on();
         Ok(())
@@ -4314,7 +4316,7 @@ fn styled(
             return None;
         }
     }
-    heads_placed(object, look, appearance, paints.space)
+    heads_placed(object, look, appearance, paints.space, outlines)
 }
 
 /// Drawn look `look` of path `object`, whose only shown geometry effect in `appearance` is Zig Zag,
@@ -4529,18 +4531,40 @@ fn reshapes(e: &Effect) -> bool {
 /// every side). `None` for another object or an appearance that paints nothing.
 fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
     let (path, rule) = whole_path(object)?;
+    path_painted_bounds(&path, rule, appearance)
+}
+
+/// [`painted_bounds`] for the outline `path`, filled by `rule`.
+fn path_painted_bounds(path: &PathData, rule: FillRule, appearance: &Appearance) -> Option<Rect> {
     let mut out = None;
     for item in &appearance.items {
         let painted = match item {
             AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => path.drawn_bounds(false),
             AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => {
-                vectorcraft_effects::stroke::outline_region_untrimmed(&path, rule, s).bounds()
+                vectorcraft_effects::stroke::outline_region_untrimmed(path, rule, s).bounds()
             }
             _ => None,
         };
         out = craft_geom::union_opt(out, painted);
     }
     out
+}
+
+/// Does an effect other than Transform that shows in `appearance` reshape its object or a fill or stroke
+/// of it?
+fn reshaped(appearance: &Appearance) -> bool {
+    let reshapes = |e: &Effect| e.visible && e.id != "distort.transform" && vectorcraft_effects::is_geometry(&e.id);
+    appearance.effects.iter().any(reshapes) || appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::has_geometry(i.effects()))
+}
+
+/// How Transform `e`, when it shows, moves its object and how many copies it makes, or `None` where it
+/// does more than move it. Whether patterns move along makes no difference to where the object is.
+fn moves_only(e: &Effect) -> Option<(Vec2, usize)> {
+    let mut effect = e.clone();
+    if let Some(p) = effect.params.as_object_mut() {
+        p.insert("patterns".into(), false.into());
+    }
+    vectorcraft_effects::transform_translation(&effect)
 }
 
 /// What an object that paints `bounds` draws with the Transforms of `appearance` that only move it: the
@@ -4550,35 +4574,64 @@ fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
 /// stroke of it: the arrowheads on its copies are then not compared one by one with its drawn look
 /// ([`crate::import::ai::envelope::copied_alike`]).
 fn moved_bounds(bounds: Rect, appearance: &Appearance) -> Rect {
-    let reshapes = |e: &Effect| e.visible && e.id != "distort.transform" && vectorcraft_effects::is_geometry(&e.id);
-    let reshaped =
-        appearance.effects.iter().any(reshapes) || appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::has_geometry(i.effects()));
-    if reshaped && crate::import::ai::envelope::copies(appearance) > 0 {
+    if reshaped(appearance) && crate::import::ai::envelope::copies(appearance) > 0 {
         return bounds;
     }
-    appearance.effects.iter().fold(bounds, |bounds, e| {
-        let mut effect = e.clone();
-        // Whether patterns move along makes no difference to where the object is.
-        if let Some(p) = effect.params.as_object_mut() {
-            p.insert("patterns".into(), false.into());
-        }
-        match vectorcraft_effects::transform_translation(&effect) {
-            Some((step, 0)) => bounds + step,
-            Some((step, copies)) => bounds.union(bounds + step * copies as f64),
-            None => bounds,
-        }
+    appearance.effects.iter().fold(bounds, |bounds, e| match moves_only(e) {
+        Some((step, 0)) => bounds + step,
+        Some((step, copies)) => bounds.union(bounds + step * copies as f64),
+        None => bounds,
+    })
+}
+
+/// The places of `object` and its copies, with what its strokes scale by at each
+/// ([`vectorcraft_effects::transform_places`]), where a Transform of `appearance` scales, rotates or
+/// reflects the copies. An empty list uses [`moved_bounds`] for moves or reshaped objects.
+/// `None` if placement fails or exceeds the budget for finding the places and painting every copy
+/// for both placements of the arrowheads.
+fn turned_places(object: &Node, appearance: &Appearance, checks: &mut OutlineChecks) -> Option<Vec<(Affine, f64)>> {
+    use crate::import::ai::envelope::{copies, painted_work};
+    let places = copies(appearance).saturating_add(1);
+    let turns = |e: &Effect| e.visible && e.id == "distort.transform" && moves_only(e).is_none();
+    if places == 1 || !appearance.effects.iter().any(turns) || reshaped(appearance) {
+        return Some(Vec::new());
+    }
+    let (path, _) = whole_path(object)?;
+    // Each effect measures the outline at every place, and each copy is made once more below.
+    let measured = path.anchor_count().saturating_add(1).saturating_mul(appearance.effects.len().saturating_add(1));
+    checks.left.lines = checks.left.lines.checked_sub(measured.saturating_mul(places))?;
+    let mut live = object.clone();
+    live.appearance = appearance.clone().into();
+    let places = vectorcraft_effects::transform_places(&live, places)?;
+    // A longer copy has more dashes along it.
+    for (map, by) in &places {
+        let mut scaled = appearance.clone();
+        scaled.scale_strokes(*by);
+        let work = painted_work(&Node::path(object.id, path.transformed(*map), Appearance::default()), &scaled);
+        checks.left.lines = checks.left.lines.checked_sub(work.saturating_mul(2))?;
+    }
+    Some(places)
+}
+
+/// What path or compound path `object` paints with `appearance` at all of `places` ([`turned_places`]).
+fn placed_bounds(object: &Node, appearance: &Appearance, places: &[(Affine, f64)]) -> Option<Rect> {
+    let (path, rule) = whole_path(object)?;
+    places.iter().fold(None, |all, (map, by)| {
+        let mut scaled = appearance.clone();
+        scaled.scale_strokes(*by);
+        craft_geom::union_opt(all, path_painted_bounds(&path.transformed(*map), rule, &scaled))
     })
 }
 
 /// `appearance` (on `object`, whose drawn look is `look`, in a space `space` takes to the
 /// document) with its strokes' arrowheads placed as the look draws them: the tips on the ends of
 /// the path, or past them by the line's length under each head (Extend), whichever gives the
-/// object, moved and copied as its Transform effects say ([`moved_bounds`]), the look's bounds
-/// within a quarter of the least distance a head moves between the two (at least 0.05 pt, at most
-/// 0.5 pt). `None` when neither does (the file draws the heads elsewhere: on other subpaths, say),
-/// or when both do and any head moves 0.2 pt or more between them (the bounds can't tell which the
-/// file draws).
-fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: Affine) -> Option<Appearance> {
+/// object, moved and copied as its Transform effects say ([`moved_bounds`], [`turned_places`]), the
+/// look's bounds within a quarter of the least distance a head moves between the two (at least
+/// 0.05 pt, at most 0.5 pt). `None` when neither does (the file draws the heads elsewhere: on other
+/// subpaths, say), or when both do and any head moves 0.2 pt or more between them (the bounds can't
+/// tell which the file draws). Measuring turned copies is taken from what `checks` has left.
+fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: Affine, checks: &mut OutlineChecks) -> Option<Appearance> {
     let k = space.determinant().abs().sqrt();
     let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
     // How far each head moves between the placements (its line's length under it): the least and
@@ -4601,16 +4654,21 @@ fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: A
     // those heads, or with them elsewhere, is off by more.
     let tolerance = (shift / 4.0).clamp(0.05, 0.5);
     let mut fits = vec![];
+    let at_scale = |appearance: &Appearance| {
+        let mut scaled = appearance.clone();
+        scaled.scale_strokes(k);
+        scaled.scale_effects(k, vectorcraft_effects::scale_effect);
+        scaled
+    };
+    let places = turned_places(object, &at_scale(&appearance), checks)?;
     for align in [ArrowAlign::Tip, ArrowAlign::Extend] {
         for item in &mut appearance.items {
             if let AppearanceItem::Stroke(s) = item {
                 s.arrow_align = align;
             }
         }
-        let mut scaled = appearance.clone();
-        scaled.scale_strokes(k);
-        scaled.scale_effects(k, vectorcraft_effects::scale_effect);
-        let got = moved_bounds(painted_bounds(object, &scaled)?, &scaled);
+        let scaled = at_scale(&appearance);
+        let got = if places.is_empty() { moved_bounds(painted_bounds(object, &scaled)?, &scaled) } else { placed_bounds(object, &scaled, &places)? };
         let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().fold(0.0f64, |m, d| m.max(d.abs()));
         if off <= tolerance {
             fits.push(align);
@@ -6522,8 +6580,91 @@ mod tests {
             Node::path(NodeId(2), shapes::rectangle(want), Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0));
         let stray = SubPath::new(vec![craft_geom::Anchor::corner(Point::new(50.0, 200.0))], false);
         let object = Node::path(NodeId(3), PathData::new(vec![line, stray]), appearance.clone());
-        let placed = heads_placed(&object, &look, appearance, Affine::IDENTITY).expect("the heads fit the look");
+        let checks = &mut OutlineChecks::new();
+        let placed = heads_placed(&object, &look, appearance, Affine::IDENTITY, checks).expect("the heads fit the look");
         assert!(placed.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip)));
+    }
+
+    /// Copies that a Transform scales, rotates or reflects are measured where they are drawn, their
+    /// strokes scaled when the effect scales them, and what that takes comes from the import's limit:
+    /// with one line too few left, or copies past counting, the arrowheads aren't placed.
+    #[test]
+    fn arrowheads_on_turned_copies_are_placed_within_the_limit() {
+        use craft_geom::{Point, SubPath};
+        use vectorcraft_doc::{ArrowAlign, Arrowhead, CustomArrowhead, StrokeLayer};
+        let wedge = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
+        let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false));
+        let arrowed = |copies: u64, scaled: bool| {
+            let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK), 2.0);
+            stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(CustomArrowhead::new("Wedge".into(), wedge.clone()).with_stop(2.0))));
+            stroke.arrow_align = ArrowAlign::Tip;
+            let params = serde_json::json!({ "scaleH": 200.0, "scaleV": 200.0, "moveV": 40.0, "copies": copies, "strokes": scaled });
+            let effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+            Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() }
+        };
+        let look_of_copy = |scaled: bool| {
+            let plain = Appearance { effects: vec![], ..arrowed(1, scaled) };
+            let mut larger = plain.clone();
+            larger.scale_strokes(if scaled { 2.0 } else { 1.0 });
+            // About the center of the line, then 40 pt down.
+            let copy = PathData::single(SubPath::polyline(&[Point::new(-50.0, 90.0), Point::new(150.0, 90.0)], false));
+            let first = path_painted_bounds(&line, FillRule::NonZero, &plain).unwrap();
+            let both = first.union(path_painted_bounds(&copy, FillRule::NonZero, &larger).unwrap());
+            let black = Paint::solid(vectorcraft_doc::color::Color::BLACK);
+            Node::path(NodeId(2), shapes::rectangle(both), Appearance::basic(black, Paint::None, 0.0))
+        };
+        let object = |appearance: &Appearance| Node::path(NodeId(3), line.clone(), appearance.clone());
+        for scaled in [false, true] {
+            let appearance = arrowed(1, scaled);
+            let object = object(&appearance);
+            let needed = {
+                let mut checks = OutlineChecks::new();
+                let all = checks.left.lines;
+                let placed = heads_placed(&object, &look_of_copy(scaled), appearance.clone(), Affine::IDENTITY, &mut checks);
+                let placed = placed.expect("the copy is measured where it is");
+                assert!(placed.items.iter().all(|i| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip)), "{scaled}");
+                all - checks.left.lines
+            };
+            assert!(needed > 0, "{scaled}");
+            for (lines, fits) in [(needed, true), (needed - 1, false)] {
+                let mut checks = OutlineChecks { left: OutlineWork { lines, pairs: 0 }, ..OutlineChecks::default() };
+                let placed = heads_placed(&object, &look_of_copy(scaled), appearance.clone(), Affine::IDENTITY, &mut checks);
+                assert_eq!((placed.is_some(), checks.left.lines == 0), (fits, fits), "{scaled}, {lines} left");
+            }
+            assert!(heads_placed(&object, &look_of_copy(!scaled), appearance, Affine::IDENTITY, &mut OutlineChecks::new()).is_none(), "{scaled}");
+        }
+        // The centered copy fits inside the original's painted bounds.
+        let mut smaller = arrowed(1, true);
+        smaller.effects[0].params["scaleH"] = serde_json::json!(50.0);
+        smaller.effects[0].params["scaleV"] = serde_json::json!(50.0);
+        smaller.effects[0].params["moveV"] = serde_json::json!(0.0);
+        let bounds = path_painted_bounds(&line, FillRule::NonZero, &smaller).unwrap();
+        let black = Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        let look = Node::path(NodeId(2), shapes::rectangle(bounds), Appearance::basic(black, Paint::None, 0.0));
+        let centered = object(&smaller);
+        assert!(heads_placed(&centered, &look, smaller.clone(), Affine::IDENTITY, &mut OutlineChecks::new()).is_some());
+        let mut checks = OutlineChecks { left: OutlineWork { lines: 0, pairs: 0 }, ..OutlineChecks::default() };
+        assert!(heads_placed(&centered, &look, smaller, Affine::IDENTITY, &mut checks).is_none());
+
+        let mut many = arrowed(1000, false);
+        many.effects = vec![many.effects[0].clone(); 7];
+        let mut checks = OutlineChecks::new();
+        let all = checks.left.lines;
+        assert!(turned_places(&object(&many), &many, &mut checks).is_none());
+        assert_eq!(checks.left.lines, all, "no place is worked out");
+        // A copy ten times as long has ten times the dashes along it, unless they are as much longer.
+        let dashed = |scaled: bool| {
+            let mut appearance = arrowed(1, scaled);
+            appearance.effects[0].params["scaleH"] = serde_json::json!(1000.0);
+            appearance.effects[0].params["scaleV"] = serde_json::json!(1000.0);
+            if let AppearanceItem::Stroke(s) = &mut appearance.items[0] {
+                s.dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false });
+            }
+            let mut checks = OutlineChecks::new();
+            assert_eq!(turned_places(&object(&appearance), &appearance, &mut checks).map(|p| p.len()), Some(2));
+            all - checks.left.lines
+        };
+        assert!(dashed(false) > dashed(true) + 1000);
     }
 
     /// The outline check works from one budget for the object: a look of the outline drawn twice

@@ -317,6 +317,7 @@ impl<'a> Reader<'a> {
             Some(s) => format!("{TEXT_SLOT}{s}:{frame}"),
             None => TEXT_SLOT.to_string(),
         });
+        self.type_in_layer = true;
         // The type takes the state's transparency, as a path does; an `Xy` after it sets the slot's own.
         n.opacity = gs.opacity;
         n.blend = gs.blend;

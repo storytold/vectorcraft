@@ -1804,6 +1804,7 @@ impl Reader<'_> {
             }
             // The story of linked areas is all in the first frame, which places its patterns.
             super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
+            self.type_in_layer |= matches!(obj.kind, TextKind::Area { .. });
             let mut node = self.new_node(NodeKind::Text(Box::new(obj)), &t.gs);
             node.opacity = t.gs.opacity;
             node.blend = t.gs.blend;

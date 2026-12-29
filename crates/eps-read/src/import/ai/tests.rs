@@ -10891,11 +10891,13 @@ fn legacy_wraparound_type_used_as_a_mask_names_the_first_linked_frame() {
 fn legacy_wraparound_type_masks_warn_when_a_binding_reaches_only_the_first_type() {
     use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
 
-    let attributes =
-        [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Str("Copy")), ("docRef", XmlValue::Raw("/XMLUIDREF : (Group) ;"))];
-    let variable = xml_node(1, "variable", XmlValue::Str(""), &attributes, &[]);
-    let set = xml_element("variableSet", &[], &[xml_element("variables", &[], &[variable])]);
-    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let bound = |kind: &'static str| {
+        let attributes = [("trait", XmlValue::Str(kind)), ("varName", XmlValue::Str("Copy")), ("docRef", XmlValue::Raw("/XMLUIDREF : (Group) ;"))];
+        let variable = xml_node(1, "variable", XmlValue::Str(""), &attributes, &[]);
+        let set = xml_element("variableSet", &[], &[xml_element("variables", &[], &[variable])]);
+        variable_library_data(&xml_element("variableSets", &[], &[set]))
+    };
+    let (library, visibility) = (bound("textcontent"), bound("visibility"));
     let dict = wrap_dictionary(&["/XMLUID : (Group) ; (AI10_ArtUID) ,"]);
     let square = masked(20.0);
     let area = wrapped_area("7");
@@ -10917,8 +10919,9 @@ fn legacy_wraparound_type_masks_warn_when_a_binding_reaches_only_the_first_type(
         assert_eq!(r.bindings.first().and_then(|b| b.target.as_deref()), (!library.is_empty()).then_some("Group"));
         assert_eq!(r.warnings.iter().any(|w| w == note), warns, "{:?}", r.warnings);
     }
-    // With other objects in it the group keeps the id, and the paint of the type is beside it.
-    for (mode, warns) in [("4", true), ("7", false)] {
+    // With other objects in it the group keeps the id, and the paint of the type is beside it. A variable that hides the
+    // group leaves type that paints nothing clipping.
+    for (library, mode, warns) in [(&library, "4", true), (&library, "7", false), (&visibility, "4", true), (&visibility, "7", true)] {
         let body = format!("{library}{}q\n*w\n{}{square}*W\n{dict}{square}Q\n{END7}", begin7("A", 0), wrapped_area(mode));
         let r = read7(&body);
         let a = art(&r.doc);
@@ -20984,6 +20987,53 @@ fn an_arrowed_line_whose_transform_does_more_than_move_it_is_live_only_with_a_co
     }
 }
 
+/// A line with an arrowhead whose Transform scales, rotates or reflects its copies past the line's own
+/// bounds is live where the file draws each copy there with its head, and keeps its drawn look where a
+/// copy has no head or lies elsewhere.
+#[test]
+fn an_arrowed_line_whose_turned_copies_reach_past_its_bounds_is_live() {
+    use vectorcraft_doc::ArrowAlign;
+    // The line drawn from `a` to `b`, its head's tip `past` pt past it (`None`: with no head).
+    let line = |a: Point, b: Point, past: Option<f64>| {
+        let along = (b - a) / (b - a).hypot();
+        let tip = b + along * past.unwrap_or(0.0);
+        let end = if past.is_some() { tip - along * 4.0 } else { b };
+        let shaft = format!("0 0 0 1 0 0 0 XA\n2 w\n{} {} m\n{} {} l\nS\n", a.x, a.y, end.x, end.y);
+        let (back, side) = (tip - along * 6.0, kurbo::Vec2::new(-along.y, along.x) * 3.0);
+        let (left, right) = (back + side, back - side);
+        let head = format!("0 0 0 1 0 0 0 Xa\n{} {} m\n{} {} l\n{} {} l\nf\n", left.x, left.y, tip.x, tip.y, right.x, right.y);
+        if past.is_some() { shaft + &head } else { shaft }
+    };
+    let ends = |from: f64, to: f64| (Point::new(from, 50.0), Point::new(to, 50.0));
+    let original = ends(0.0, 100.0);
+    let quarter_turn = format!("{} /Real (rotate_Radians) ,\n", std::f64::consts::FRAC_PI_2);
+    let (wider, mirrored) = ("1.5 /Real (scaleH_Factor) ,\n", "1 /Bool (reflectX) ,\n");
+    let upright = (Point::new(50.0, 0.0), Point::new(50.0, 100.0));
+    for (what, keys, copies, past, align) in [
+        ("scaled", copied(1, 0.0) + wider, vec![ends(-25.0, 125.0)], 0.0, ArrowAlign::Tip),
+        ("scaled twice", copied(2, 0.0) + wider, vec![ends(-62.5, 162.5), ends(-25.0, 125.0)], 0.0, ArrowAlign::Tip),
+        ("rotated", copied(1, 0.0) + &quarter_turn, vec![upright], 0.0, ArrowAlign::Tip),
+        ("reflected", copied(1, -130.0) + mirrored, vec![ends(-30.0, -130.0)], 0.0, ArrowAlign::Tip),
+        ("reflected, the heads past the ends", copied(1, -130.0) + mirrored, vec![ends(-30.0, -130.0)], 4.0, ArrowAlign::Extend),
+    ] {
+        let look = |heads: bool, copies: &[(Point, Point)]| {
+            let drawn: String = copies.iter().map(|(a, b)| line(*a, *b, heads.then_some(past))).collect();
+            drawn + &line(original.0, original.1, Some(past))
+        };
+        let (object, s) = arrowed(&read_ok(&transformed_arrow(&keys, &look(true, &copies))));
+        assert_eq!((s.end_arrow.is_some(), s.arrow_align), (true, align), "{what}");
+        let [e] = object.appearance.effects.as_slice() else { panic!("{what}: {:?}", object.appearance) };
+        assert_eq!((e.id.as_str(), e.params["copies"].as_u64()), ("distort.transform", Some(copies.len() as u64)), "{what}");
+        keeps_the_look(&format!("{what}, no head on the copies"), &transformed_arrow(&keys, &look(false, &copies)));
+        let elsewhere: Vec<_> = copies.iter().map(|(a, b)| (*a + kurbo::Vec2::new(20.0, 0.0), *b + kurbo::Vec2::new(20.0, 0.0))).collect();
+        keeps_the_look(&format!("{what}, the copies elsewhere"), &transformed_arrow(&keys, &look(true, &elsewhere)));
+    }
+    // Heads that face each other don't reach the bounds, which can't tell where they are drawn.
+    let (from, to) = ends(230.0, 130.0);
+    let facing = line(from, to, Some(0.0)) + &line(original.0, original.1, Some(0.0));
+    keeps_the_look("reflected, the heads inside the bounds", &transformed_arrow(&(copied(1, 130.0) + mirrored), &facing));
+}
+
 /// In an opacity mask, an arrowed line whose Transform makes a copy is the object where it draws as its
 /// look, also once the layers are compared with the page, and its look where the copy has no head.
 #[test]
@@ -21922,6 +21972,79 @@ fn wrap_objects_that_leave_with_their_group_keep_no_later_type_from_clipping() {
         let (clip, _) = clip_and_art(&a[0]);
         assert!(matches!(clip.kind, NodeKind::Text(_)), "{what}: {clip:?}");
         assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// A live blend takes the text wrap options of its drawn steps' group, or those that all the steps share. Steps
+/// with options that differ, or on one of them only, stay as drawn with their own, and so do steps with options
+/// and area type below them. Later area type used as a mask in the same container clips only where nothing wraps it.
+#[test]
+fn a_live_blend_takes_the_text_wrap_options_of_its_drawn_steps() {
+    let plain = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let options = |offset: u32| wrap_dictionary(&[&format!("{offset} /Real (AI11TextWrapOffset) ,")]);
+    // The painting operators and the group's end that are not on `%_` lines are the drawn steps'.
+    let (step, end) = ("\nf\n", "\nU\n9 () XW\n0 Ae\n");
+    assert_eq!((plain.matches(step).count(), plain.matches(end).count()), (5, 1), "{plain}");
+    let on_steps = |offset: u32, count: usize| plain.replacen(step, &format!("{step}{}", options(offset)), count);
+    let on_group = |blend: String| blend.replacen("\nU\n", &format!("\nU\n{}", options(9)), 1);
+    let start = "%_U\n%_9 () XW\nu\n";
+    let (own, rest) = plain.split_once(start).unwrap();
+    let (steps, record) = rest.split_once(end.trim_start_matches('\n')).unwrap();
+    let nested: String = steps.split_inclusive(step).map(|art| format!("u\n{art}{}U\n", options(3))).collect();
+    let nested = format!("{own}{start}{nested}{}{record}", end.trim_start_matches('\n'));
+    let differing = on_steps(3, 5).replacen("3 /Real", "4 /Real", 1);
+    let area = wrapped_area("7");
+    let square = masked(20.0);
+    for (what, blend, live, wrap) in [
+        ("none", plain.clone(), true, None),
+        ("the group", on_group(plain.clone()), true, Some(9.0)),
+        ("every step", on_steps(3, 5), true, Some(3.0)),
+        ("inside each step", nested, true, Some(3.0)),
+        ("the group and one step", on_group(on_steps(3, 1)), true, Some(9.0)),
+        ("one step", on_steps(3, 1), false, None),
+        ("steps that differ", differing, false, None),
+    ] {
+        let (first, warnings) = read_blend(&blend);
+        assert_eq!(matches!(first.kind, NodeKind::Blend { .. }), live, "{what}: {first:?}");
+        assert_eq!(warnings.iter().any(|w| w == super::blend::DRAWN), !live, "{what}: {warnings:?}");
+        assert_eq!(wrap_of(&first).map(|w| w.offset), wrap, "{what}");
+        let wraps = first.shows_text_wrap();
+        assert_eq!(wraps, what != "none", "{what}: {first:?}");
+        let r = legacy_read(&format!("q\n{blend}*w\n{area}{square}*W\nQ\n"));
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), wraps, "{what}: {:?}", r.warnings);
+        // Area type below the blend in its layer wraps around the outline of each step, so they stay. The kind of the
+        // type in a text slot is known once the layers are read, and options wait for it.
+        let (slot, area_slot, area) = (slot_object(0), slot_object(1), wrapped_area("0"));
+        for (type_at, mut r, waits, live) in [
+            ("a slot below", read_ok(&layer(&(slot.clone() + &blend))), wraps, live),
+            ("a slot in the layer below", read_ok(&(layer(&slot) + &layer(&blend))), false, live),
+            ("a slot above", read_ok(&layer(&(blend.clone() + &slot))), false, live),
+            ("point below, area above", read_ok(&layer(&format!("{slot}{blend}{area_slot}"))), wraps, live),
+            ("point below, area in another layer", read_ok(&(layer(&format!("{slot}{blend}")) + &layer(&area_slot))), wraps, live),
+            ("area type below", legacy_read(&(area.clone() + &blend)), wraps, live && !wraps),
+            ("area type above", legacy_read(&(blend.clone() + &area)), false, live),
+        ] {
+            let waiting = std::mem::take(&mut r.typed_blends);
+            assert_eq!(!waiting.is_empty(), waits, "{what}, {type_at}");
+            let slots: Vec<_> = r
+                .doc
+                .layers
+                .iter()
+                .flat_map(|l| l.children().into_iter().flatten())
+                .filter_map(|n| Some((n.id, slot_of(n.name.as_deref())??)))
+                .collect();
+            for (id, story) in slots {
+                let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "Type", Default::default());
+                if story == 1 {
+                    text.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)) };
+                }
+                r.doc.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+            }
+            waiting.settle(&mut r.doc, Some);
+            let mut blends = vec![];
+            r.doc.layers.iter().for_each(|l| l.walk(&mut |n| blends.extend(matches!(n.kind, NodeKind::Blend { .. }).then(|| wrap_of(n)))));
+            assert_eq!(blends.iter().map(|w| w.map(|w| w.offset)).collect::<Vec<_>>(), if live { vec![wrap] } else { vec![] }, "{what}, {type_at}");
+        }
     }
 }
 
@@ -24838,6 +24961,27 @@ fn ready_blends(s: &mut Structure, k: f64, own_size: bool) {
     crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, waiting, steps, k, own_size, &mut s.warnings);
 }
 
+#[test]
+fn drawn_steps_put_back_keep_wrap_on_its_original_objects() {
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let blend = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let options = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    for group_wrap in [false, true] {
+        let body =
+            if group_wrap { blend.replacen("\nU\n", &format!("\nU\n{options}"), 1) } else { blend.replace("\nf\n", &format!("\nf\n{options}")) };
+        let mut s = read_ok(&layer(&body));
+        let live = &art(&s.doc)[0];
+        assert!(matches!(live.kind, NodeKind::Blend { .. }));
+        let wrap = wrap_of(live);
+        assert_eq!(wrap.map(|w| w.offset), Some(3.0));
+        ready_blends(&mut s, 10.0, false);
+        let steps = &art(&s.doc)[0];
+        assert!(matches!(steps.kind, NodeKind::Group { .. }));
+        assert_eq!(wrap_of(steps), wrap.filter(|_| group_wrap));
+        assert!(steps.children().unwrap().iter().all(|step| wrap_of(step) == wrap.filter(|_| !group_wrap)));
+    }
+}
+
 /// On a large canvas (`%AI24_LargeCanvasScale: 10`), a record's distance is at the art's written
 /// scale: it is read ten times as large where the art is, and as written where the art is drawn ten
 /// times as large later. Smooth Color between squares 20 points apart makes 160 steps, and more at
@@ -25441,7 +25585,7 @@ fn a_blend_whose_keys_become_their_steps_keeps_its_own_count() {
     let drawn: Vec<Arc<Node>> = [0, 0, 1].iter().filter_map(|&i| keys.get(i).cloned()).collect();
     let outer = Node::new(s.doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
     assert!(super::blend::same_steps_scaled(&outer.kind, 10.0), "with live keys the count stays");
-    s.drawn_steps.insert(outer.id, drawn);
+    s.drawn_steps.insert(outer.id, drawn, false);
     let back = s.drawn_steps.at_scale(&outer, 10.0).expect("blends that are their steps again");
     assert_eq!(back.children().map(|c| c.len()), Some(3));
     assert_eq!(blends_and_steps(&back), (0, 3));
@@ -25544,7 +25688,7 @@ fn blend_of_groups(s: &mut Structure, parts: [Arc<Node>; 2], steps: usize, turne
         let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
         let inner = Node::new(s.doc.alloc_id(), NodeKind::Blend { children: ends.clone(), spec: Box::new(spec) });
         assert!(!super::same_steps_scaled(&inner.kind, 10.0));
-        s.drawn_steps.insert(inner.id, ends);
+        s.drawn_steps.insert(inner.id, ends, false);
         let mut key = Node::group(s.doc.alloc_id(), vec![Arc::new(inner), part]);
         key.transform(Affine::translate(apart * i as f64), false);
         keys.push(Arc::new(key));
