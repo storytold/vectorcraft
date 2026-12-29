@@ -1267,6 +1267,26 @@ fn kept_row_options_of_the_wrong_type_still_export() {
     }
 }
 
+/// The import of an export presets file leaves out a `flattener` that older versions did not read, and refuses the
+/// options of a drawing that they refused too, without adding any preset of the file.
+#[test]
+fn an_import_refuses_drawing_options_of_the_wrong_type() {
+    let mut s = session(1);
+    let file = |rows: Value| {
+        let presets = json!([{"name": "Good", "settings": {}}, {"name": "Other", "settings": {"formats": rows}}]);
+        json!({"data": json!({"format": "vcexportpresets", "presets": presets}).to_string()})
+    };
+    for (row, key) in
+        [(json!({"format": "dxf", "selectedOnly": "yes"}), "`selectedOnly`"), (json!({"format": "cmx", "useArtboards": 1}), "useArtboards")]
+    {
+        let error = s.execute("document.exportPresets.import", &file(json!([row]))).unwrap_err().to_string();
+        assert!(error.contains("`Other`") && error.contains(key), "{error}");
+        assert_eq!(s.prefs.screen_export_presets.len(), 0, "{row}");
+    }
+    s.execute("document.exportPresets.import", &file(json!([{"format": "eps", "flattener": 5}]))).unwrap();
+    assert_eq!(s.prefs.screen_export_presets[1].settings, *json!({"formats": [{"format": "eps"}]}).as_object().unwrap());
+}
+
 /// A saved step plays without the row values that are refused now, as it did when it was recorded.
 #[test]
 fn a_saved_export_step_plays_without_values_of_the_wrong_type() {

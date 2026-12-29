@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
-use vectorcraft_engine_base::params::given;
+use vectorcraft_engine_base::params::is_reading_saved_step;
 
 use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
@@ -285,19 +285,20 @@ impl FlattenOptions {
     }
 
     /// The options `p` asks for: `preset` (built-in or one of `saved`; default medium) adjusted by
-    /// the option keys given at the top level or in `options`. A null `preset` is an error, except in a
-    /// saved step, where it reads as left out ([`given`]).
+    /// the option keys given at the top level or in `options`. A `preset` that is not a string and
+    /// `options` that are neither an object nor null are errors, except in a saved step, where they read
+    /// as left out.
     pub fn from_params_with(p: &Value, saved: &[FlattenerPreset]) -> std::result::Result<Self, String> {
-        let base = match given(p, "preset") {
+        let base = match p.get("preset") {
             Some(Value::String(name)) => Self::find_preset(name, saved)
                 .ok_or_else(|| format!("unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)"))?,
-            None => Self::default(),
-            Some(_) => return Err("`preset` must be a string".into()),
+            Some(_) if !is_reading_saved_step() => return Err("`preset` must be a string".into()),
+            _ => Self::default(),
         };
         let options = match p.get("options") {
-            None | Some(Value::Null) => None,
             Some(Value::Object(options)) => Some(options),
-            Some(_) => return Err("`options` must be an object".into()),
+            Some(v) if !v.is_null() && !is_reading_saved_step() => return Err("`options` must be an object".into()),
+            _ => None,
         };
         let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
         for src in [p.as_object(), options].into_iter().flatten() {
@@ -833,15 +834,20 @@ mod tests {
         d.insert(Some(layer), 0, n).unwrap();
     }
 
-    /// A saved step with a null `preset` flattens with the default preset, as when it was recorded.
+    /// A saved step flattens without a `preset` or `options` of the wrong type, as when it was recorded.
     #[test]
-    fn a_null_preset_is_left_out_only_in_a_saved_step() {
+    fn a_preset_or_options_of_the_wrong_type_are_left_out_only_in_a_saved_step() {
         use vectorcraft_engine_base::params::reading_saved_step;
 
-        let p = json!({"preset": null, "balance": 40});
-        assert_eq!(FlattenOptions::from_params(&p).unwrap_err(), "`preset` must be a string");
-        let saved = reading_saved_step(true, || FlattenOptions::from_params(&p)).unwrap();
-        assert!(saved == FlattenOptions { balance: 40.0, ..FlattenOptions::default() }, "{saved:?}");
+        for (p, error) in [
+            (json!({"preset": null, "balance": 40}), "`preset` must be a string"),
+            (json!({"preset": 5, "balance": 40}), "`preset` must be a string"),
+            (json!({"options": 5, "balance": 40}), "`options` must be an object"),
+        ] {
+            assert_eq!(FlattenOptions::from_params(&p).unwrap_err(), error);
+            let saved = reading_saved_step(true, || FlattenOptions::from_params(&p)).unwrap();
+            assert!(saved == FlattenOptions { balance: 40.0, ..FlattenOptions::default() }, "{p}: {saved:?}");
+        }
     }
 
     /// Flattening an object draws the tiles of its patterns and its opacity mask, so a group there can

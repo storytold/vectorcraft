@@ -1202,13 +1202,25 @@ fn is_refused_option(format: &str, key: &str, value: &Value) -> bool {
 }
 
 /// Removes values from stored export settings that the settings and row readers refuse.
-pub fn readable_settings(mut settings: Map<String, Value>) -> Map<String, Value> {
+pub fn readable_settings(settings: Map<String, Value>) -> Map<String, Value> {
+    without_values(settings, is_refused_option)
+}
+
+/// The settings of a preset in a file, without the values of the wrong type that earlier versions imported and
+/// did not read. The options of a drawing were always checked, so the import still refuses them.
+fn imported_settings(settings: Map<String, Value>) -> Map<String, Value> {
+    without_values(settings, |format, key, value| key == "flattener" && is_refused_option(format, key, value))
+}
+
+/// `settings` without the names and format settings of the wrong type, and without the options that `refused`
+/// picks by their format, key and value.
+fn without_values(mut settings: Map<String, Value>, refused: impl Fn(&str, &str, &Value) -> bool) -> Map<String, Value> {
     match settings.get_mut("settings") {
         Some(Value::Object(all)) => {
             all.retain(|_, own| own.is_object());
             for (format, own) in all.iter_mut() {
                 if let Some(own) = own.as_object_mut() {
-                    own.retain(|key, value| !is_refused_option(format, key, value));
+                    own.retain(|key, value| !refused(format, key, value));
                 }
             }
         }
@@ -1220,7 +1232,7 @@ pub fn readable_settings(mut settings: Map<String, Value>) -> Map<String, Value>
         let format = row.get("format").and_then(Value::as_str).and_then(super::format).map_or("png", |f| f.id);
         row.retain(|key, value| match key.as_str() {
             "format" | "suffix" | "folder" => value.is_string(),
-            key => !is_refused_option(format, key, value),
+            key => !refused(format, key, value),
         });
     }
     settings
@@ -1488,10 +1500,10 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > MAX_IMPORT {
         return Err(bad(IMPORT, format!("more than {MAX_IMPORT} presets")));
     }
-    // Check the readable settings of every preset before adding any.
+    // Check the settings of every preset before adding any.
     let mut presets = vec![];
     for q in file.presets {
-        let settings = preset_settings(s, IMPORT, &readable_settings(q.settings)).map_err(|e| match e {
+        let settings = preset_settings(s, IMPORT, &imported_settings(q.settings)).map_err(|e| match e {
             EngineError::BadParams { msg, .. } => bad(IMPORT, format!("`{}`: {msg}", q.name)),
             e => e,
         })?;

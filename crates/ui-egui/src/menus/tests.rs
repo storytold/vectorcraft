@@ -12,7 +12,7 @@ include!("../tests/support/menus/tests.rs");
 #[test]
 fn ui_commands_refuse_an_optional_text_of_another_type() {
     use super::run::{UI_NAME_LIST_PARAMS, UI_TEXT_PARAMS, run_ui_command};
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
     app.run("file.new", json!({})).unwrap();
     let cases = [
         (UI_TEXT_PARAMS, &[("ui.brushOptions", "name"), ("tool.select", "tool")][..], [json!(5), json!(["A"])]),
@@ -28,6 +28,7 @@ fn ui_commands_refuse_an_optional_text_of_another_type() {
     }
     assert!(!app.any_dialog_open(), "no dialog opened");
     app.run("ui.printPresetsDialog", json!({"selected": null})).unwrap();
+    assert!(app.any_dialog_open(), "the manager opened");
 }
 
 #[test]
