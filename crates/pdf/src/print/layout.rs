@@ -574,31 +574,45 @@ impl<'a> Blanks<'a> {
         if let Some(&holds) = self.marked_symbols.get(name) {
             return holds;
         }
-        // Each pending name carries the length of its parent path in the depth-first walk.
-        let mut pending = vec![(name.to_owned(), 0)];
-        let mut seen = HashSet::new();
-        let mut path = Vec::new();
-        while let Some((name, depth)) = pending.pop() {
-            if !seen.insert(name.clone()) {
+        // The art of each symbol is walked once, and every symbol reached gets its answer.
+        let mut pending = vec![name.to_owned()];
+        let mut reached = HashSet::new();
+        let mut shown_by: HashMap<String, Vec<String>> = HashMap::new();
+        let mut marked = vec![];
+        while let Some(name) = pending.pop() {
+            if !reached.insert(name.clone()) {
                 continue;
             }
-            path.truncate(depth);
-            path.push(name.clone());
-            let holds = self.marked_symbols.get(&name).copied().unwrap_or_else(|| {
-                self.measure
-                    .symbols
-                    .symbol(&name)
-                    .is_some_and(|symbol| Self::marks_and_symbols(&symbol.art, |child| pending.push((child.to_owned(), depth + 1))))
+            let mut shown = HashSet::new();
+            let mut holds = self.measure.symbols.symbol(&name).is_some_and(|symbol| {
+                Self::marks_and_symbols(&symbol.art, |child| {
+                    shown.insert(child.to_owned());
+                })
             });
             if holds {
-                // Every symbol on this path reaches the marks.
-                self.marked_symbols.extend(path.into_iter().map(|name| (name, true)));
-                return true;
+                marked.push(name);
+                continue;
+            }
+            for child in shown {
+                if let Some(&known) = self.marked_symbols.get(&child) {
+                    holds |= known;
+                } else {
+                    shown_by.entry(child.clone()).or_default().push(name.clone());
+                    pending.push(child);
+                }
+            }
+            if holds {
+                marked.push(name);
             }
         }
-        // An exhausted walk rules out marks for every visited symbol, including cycles.
-        self.marked_symbols.extend(seen.into_iter().map(|name| (name, false)));
-        false
+        self.marked_symbols.extend(reached.into_iter().map(|name| (name, false)));
+        // Crop Marks in a symbol are in each symbol that shows it too.
+        while let Some(name) = marked.pop() {
+            let holders = shown_by.remove(&name);
+            self.marked_symbols.insert(name, true);
+            marked.extend(holders.into_iter().flatten());
+        }
+        self.marked_symbols.get(name) == Some(&true)
     }
 
     /// Does a line of the Crop Marks around `n` reach into `r`? The marks print also where nothing else
@@ -991,4 +1005,42 @@ pub(crate) fn layout(
         return Err(PdfError::BadSetting("nothing to print".into()));
     }
     Ok((pages, grids))
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::{NodeId, Symbol};
+
+    use super::*;
+
+    /// A symbol holds Crop Marks when its art or a symbol it shows has them, also where symbols show one
+    /// another in a circle. One look answers for every symbol that it reaches.
+    #[test]
+    fn symbols_that_show_one_another_are_looked_through_once_for_crop_marks() {
+        let mut doc = Document::new(100.0, 100.0);
+        // "First" and "Second" show each other, and so do "Third" and "Fourth".
+        let shown: [(&str, &[&str]); _] = [
+            ("First", &["Third", "Second"]),
+            ("Second", &["First", "Marked"]),
+            ("Third", &["Fourth"]),
+            ("Fourth", &["Third", "Missing"]),
+            ("Marked", &[]),
+        ];
+        for (name, shows) in shown {
+            let instance =
+                |symbol: &&str| Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: (*symbol).into(), xf: Affine::IDENTITY }));
+            let mut art = Node::group(NodeId(2), shows.iter().map(instance).collect());
+            if name == "Marked" {
+                let marks = Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+                art.appearance = Appearance { effects: vec![marks], ..Appearance::default() }.into();
+            }
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let mut blanks = Blanks::new(&doc);
+        assert!(blanks.symbol_holds_marks("First"));
+        let mut found: Vec<(&str, bool)> = blanks.marked_symbols.iter().map(|(name, &holds)| (name.as_str(), holds)).collect();
+        found.sort_unstable();
+        let want = [("First", true), ("Fourth", false), ("Marked", true), ("Missing", false), ("Second", true), ("Third", false)];
+        assert_eq!(found, want);
+    }
 }
