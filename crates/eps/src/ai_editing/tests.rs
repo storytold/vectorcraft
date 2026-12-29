@@ -2657,8 +2657,8 @@ fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
         let layer = Arc::make_mut(&mut doc.layers[0]);
         let objects = layer.children_mut().unwrap();
         if in_mask {
-            let mask = Arc::make_mut(&mut objects[0]).extras_mut().mask.as_mut().unwrap();
-            link(Arc::make_mut(&mut mask.art));
+            let mut extras = Arc::make_mut(&mut objects[0]).extras_mut();
+            link(Arc::make_mut(&mut extras.mask.as_mut().unwrap().art));
         } else {
             link(Arc::make_mut(&mut objects[1]));
         }
