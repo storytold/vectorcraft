@@ -1430,7 +1430,7 @@ impl Renderer {
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
-                let region = outline.or_else(|| clipped.then(|| self.clip_of(f.doc, art)).flatten());
+                let region = outline.or_else(|| clipped.then(|| self.painted_region(f, art, None)).flatten());
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
@@ -2193,24 +2193,19 @@ impl Renderer {
         grids.all(|(view, anti_alias)| anti_alias == grid.1 && type_grid(view) == shared).then_some(grid)
     }
 
-    /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the
-    /// expected Rasterize grid, or the supplied view and edge smoothing, and the grids kept for the
-    /// members of the content ([`Self::keep_letters_grid`]). `None` leaves [`Content::outline`].
-    pub(super) fn letters_outline(
-        &mut self,
-        doc: &vectorcraft_doc::Document,
-        content: &Content,
-        drawn: LettersGrid,
-    ) -> Option<Arc<(BezPath, FillRule)>> {
+    /// The silhouette of `content` with its painted type and the boxes of its images on white.
+    /// Uses the recorded grid, the expected Rasterize grid, or the supplied view and edge smoothing
+    /// ([`Self::painted_region`]). `None` leaves [`Content::outline`].
+    pub(super) fn letters_outline(&mut self, f: &Frame, content: &Content, drawn: LettersGrid) -> Option<Arc<(BezPath, FillRule)>> {
         let letters = content.letters?;
         let grid = letters.seen.get().or(letters.grid).unwrap_or(drawn);
-        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() {
+        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() && !crate::node_checks::paints_past_clip(letters.art) {
             return None;
         }
         if draws_type_rows(letters.art) {
-            return self.type_rows_region(doc, letters.art, grid);
+            return self.type_rows_region(f.doc, letters.art, grid);
         }
-        self.clip_on_grid(doc, letters.art, Some(grid))
+        self.painted_region(f, letters.art, Some(grid))
     }
 
     /// Paint `content` with raster effects `rfx`, in which Rasterize only comes first, in their drawing
@@ -2649,7 +2644,7 @@ impl Renderer {
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
         // that of brush art that is not only paths, and that of what earlier effects painted.
         let glows = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. }));
-        let snapped = glows.then(|| self.letters_outline(f.doc, content, (f.view, f.opts.anti_alias))).flatten();
+        let snapped = glows.then(|| self.letters_outline(f, content, (f.view, f.opts.anti_alias))).flatten();
         let Some((g, rule)) = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline) else { return };
         let drawn = content.seen_letters_grid();
         let painted = content.part.painted;

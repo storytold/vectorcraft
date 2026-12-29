@@ -2307,8 +2307,8 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as one path filled non-zero.
-/// Empty when finding it takes more steps than are left for 3D geometry.
-fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
+/// Empty when the intersection exceeds the available boolean work budget.
+pub fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
     let paths: Vec<(PathData, FillRule)> = regions.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
     if !spend_boolean_work(paths.iter().map(|(p, _)| p)) {
         return BezPath::new();

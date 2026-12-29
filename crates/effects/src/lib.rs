@@ -108,9 +108,9 @@ pub use bake::{
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
-    clip_paint_effects, clip_paints, clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, knockout_outline_box,
-    knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline, reshaped_clip_outline, shows_linked_stand_in, unread_warp_pieces,
-    warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
+    clip_paint_effects, clip_paints, clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, intersect as intersect_regions,
+    knockout_outline_box, knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline, reshaped_clip_outline, shows_linked_stand_in,
+    unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
 };
 pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
@@ -207,8 +207,8 @@ pub use type_combine::{combined_type_outline, combined_type_pieces};
 pub use type_overlap::glyphs_overlap;
 pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{
-    ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, past_box, placed_type_reach,
-    stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
+    ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, paints_beside_letters, past_box,
+    placed_type_reach, stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
 };
 pub use type_room::{draws_type_live, fits_letters, most_letters_room, outlines_type, with_letters_room, with_letters_room_of};
 pub use util::flag;
