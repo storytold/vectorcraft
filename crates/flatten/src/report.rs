@@ -514,10 +514,49 @@ impl FlattenReport {
 /// for those effects only. Art that draws nothing, and art whose effects make more copies than an export
 /// writes, has the box of its objects without the effects.
 fn drawn_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let drawn = vectorcraft_render::measured_within_limit(symbols, n, vectorcraft_render::drawn_bounds_without_guides_with);
+    let drawn = vectorcraft_render::measured_within_limit(symbols, n, unlimited_box);
     drawn.flatten().or_else(|| n.without_guides().as_ref().unwrap_or(n).visual_bounds_with(symbols))
 }
 
+/// [`drawn_box`] without its limit. `None` when `n` draws nothing.
+fn unlimited_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    vectorcraft_render::drawn_bounds_without_guides_with(symbols, &pathfinder_art(symbols, n))
+}
+
+/// Group or layer `n` of `d` as its effects draw it, evaluated for a measurement.
+fn measure_container(d: &Document, n: &Node) -> Option<Node> {
+    effects::measuring_effects(|| effects::measuring_three_d_members(|| effects::drawn_container(Some(d), n)))
+}
+
+/// `n` with each group and layer in it that has a Pathfinder effect, `n` too, as the art that the effect
+/// leaves. Clipping paths, the art in live objects and groups whose effect can't be evaluated stay as they
+/// are.
+fn pathfinder_art<'a>(symbols: &SymbolBoxes, n: &'a Node) -> Cow<'a, Node> {
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return Cow::Borrowed(n);
+    }
+    let evaluated = if effects::has_pathfinder(n) { measure_container(symbols.document(), n) } else { None };
+    let mut art = evaluated.map_or(Cow::Borrowed(n), Cow::Owned);
+    let clip = art.clipping_path_index();
+    let children = art.children().into_iter().flatten().enumerate();
+    let changed: Vec<(usize, Node)> = children
+        .filter(|(i, _)| Some(*i) != clip)
+        .filter_map(|(i, c)| match pathfinder_art(symbols, c) {
+            Cow::Owned(child) => Some((i, child)),
+            Cow::Borrowed(_) => None,
+        })
+        .collect();
+    if !changed.is_empty()
+        && let Some(children) = art.to_mut().children_mut()
+    {
+        for (i, child) in changed {
+            children[i] = Arc::new(child);
+        }
+    }
+    art
+}
+
+/// Whether `n` is a group or layer with a geometry or Pathfinder effect.
 fn reshapes_members(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && (effects::has_geometry(&n.appearance.effects) || effects::has_pathfinder(n))
 }
@@ -577,10 +616,10 @@ fn reshaped_members(d: &Document, symbols: &SymbolBoxes, ids: &[NodeId]) -> Hash
     for (n, members) in reshaping_holders(d, ids).into_values() {
         let measured = vectorcraft_render::measured_within_limit(symbols, n, |symbols, n| {
             let mut pieces: HashMap<NodeId, Rect> = HashMap::new();
-            let evaluate = |n: &Node| effects::measuring_effects(|| effects::measuring_three_d_members(|| effects::drawn_container(Some(d), n)));
+            let evaluate = |n: &Node| measure_container(d, n);
             if let Some(drawn) = evaluate(n) {
                 visit_member_pieces(&drawn, &members, evaluate, |piece| {
-                    if let Some(b) = vectorcraft_render::drawn_bounds_without_guides_with(symbols, piece) {
+                    if let Some(b) = unlimited_box(symbols, piece) {
                         pieces.entry(piece.id).and_modify(|all| *all = all.union(b)).or_insert(b);
                     }
                 });
@@ -805,6 +844,34 @@ fn a_member_of_a_pathfinder_group_is_measured_by_the_piece_the_effect_leaves() {
     let bounds = highlight.layers[0].visual_bounds_with(&highlight.symbol_boxes()).unwrap();
     let edges = [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(|v| (v * 1000.0).round() / 1000.0);
     assert_eq!(edges, [50.0, 0.0, 70.0, 40.0]);
+}
+
+/// Crop removes the shadow of a member outside the crop and keeps the group's own shadow.
+#[cfg(test)]
+#[test]
+fn a_cropped_group_is_measured_with_only_the_shadow_it_draws() {
+    let doc = Document::new(100.0, 100.0);
+    let square = |id, x| {
+        let shape = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0));
+        Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let shadow = |x| effect("stylize.dropShadow", json!({"x": x, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let mut outside = square(100, 80.0);
+    outside.appearance.effects.push(shadow(200));
+    let mut group = Node::group(NodeId(103), vec![Arc::new(outside), Arc::new(square(101, 0.0)), Arc::new(square(102, 20.0))]);
+    group.appearance.effects.push(effect("pathfinder.crop", json!({"afterPaint": false})));
+    let symbols = doc.symbol_boxes();
+    let edges = |n: &Node| {
+        let b = drawn_box(&symbols, n).unwrap();
+        [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 1000.0).round() / 1000.0)
+    };
+    assert_eq!(edges(&group), [20.0, 0.0, 40.0, 40.0]);
+
+    group.appearance.effects.push(shadow(30));
+    let inner = Node::group(NodeId(104), vec![Arc::new(group)]);
+    let outer = Node::group(NodeId(105), vec![Arc::new(inner)]);
+    assert_eq!(edges(&outer), [-10.0, -30.0, 70.0, 70.0]);
 }
 
 /// Trap keeps the inner group, whose Transform moves the bounds and highlight of its stroked member.
