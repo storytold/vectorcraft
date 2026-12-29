@@ -609,8 +609,11 @@ pub(super) fn live_paint_at_where(doc: &Document, p: Point, opt: HitOptions, tak
 /// paths that the clipping masks in `n` hide. A selected Live Paint group contributes its source
 /// paths. A path that cannot be cut to its masks counts so the command can report why. Cutting many
 /// paths to their masks takes long, so keep the answer where it is needed on each frame.
-pub fn has_live_paint_outline(n: &Node) -> bool {
-    if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| shows_an_outline(c)) } else { shows_an_outline(n) }
+pub fn has_live_paint_outline(doc: &Document, n: &Node) -> bool {
+    if !is_live_paint(n) {
+        return shows_an_outline(doc, n);
+    }
+    sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| shows_an_outline(doc, c))
 }
 
 /// Which members of an object [`collect_members`] collects: paths and compound paths, without guides
@@ -722,7 +725,7 @@ fn mappable(path: &PathData) -> bool {
 pub fn shapes_for<'a>(doc: &'a Document, roots: &[NodeId]) -> (Vec<po::Shape>, Vec<&'a Node>) {
     let mut shown = vec![];
     for n in roots.iter().filter_map(|id| doc.node(*id)) {
-        shown_paths(n, &mut shown);
+        shown_paths(doc, n, &mut shown);
     }
     let shown = shown.into_iter().filter(|s| mappable(&s.path));
     shown.enumerate().map(|(i, s)| (po::Shape::new(s.path, s.rule, i as u64), s.leaf)).unzip()
@@ -744,7 +747,7 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Sh
     let mut used = vec![];
     for l in lv {
         if take.uses(l)
-            && let Some((p, r)) = if take.whole_clip(l) { clip_area(l) } else { node_outline(l) }
+            && let Some((p, r)) = if take.whole_clip(l) { clip_area(doc, l) } else { node_outline(l) }
             && mappable(&p)
         {
             shapes.push(po::Shape::new(p, r, used.len() as u64));

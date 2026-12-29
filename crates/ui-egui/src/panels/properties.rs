@@ -682,7 +682,7 @@ fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
     if let Some((_, shows)) = app.canvas.live_paint_outline.get().filter(|(k, _)| *k == key) {
         return shows;
     }
-    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(vectorcraft_tools::builder::has_live_paint_outline);
+    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(|n| vectorcraft_tools::builder::has_live_paint_outline(&st.doc, n));
     app.canvas.live_paint_outline.set(Some((key, shows)));
     shows
 }

@@ -333,7 +333,7 @@ fn made_leaves(doc: &Document, roots: &[NodeId]) -> LpMade {
     let mut sources = vec![];
     for i in target.into_iter().chain((0..nodes.len()).filter(|i| Some(*i) != target)) {
         let Some(n) = nodes.get(i) else { continue };
-        made_paths(n, &mut sources);
+        made_paths(doc, n, &mut sources);
         if Some(i) == target {
             let draws = |f: &&Arc<Node>| f.visible && f.opacity > 0.0 && (f.appearance.has_drawn_fill() || f.appearance.has_drawn_stroke());
             // Merge fixes a kept unplaced gradient to its fit on the face it comes from.

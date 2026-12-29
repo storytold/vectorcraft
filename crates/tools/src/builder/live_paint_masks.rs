@@ -23,8 +23,21 @@ pub fn live_paint_masks(doc: &Document, group: NodeId, isolation: Option<NodeId>
 
 /// The clipping masks around object `id` in the view `opt`. Type in a mask clips by its glyph outlines, as
 /// it is drawn, so the hole of a letter shows nothing.
-pub(super) fn masks_around(doc: &Document, id: NodeId, opt: HitOptions) -> AncestorClips {
+pub fn masks_around(doc: &Document, id: NodeId, opt: HitOptions) -> AncestorClips {
     AncestorClips::by_type_outlines(doc, id, opt, vectorcraft_effects::clip_outline)
+}
+
+/// What decides which clipping masks are around an object ([`masks_key`]).
+pub type MasksKey = (Option<NodeId>, bool, bool);
+
+/// The key of the clipping masks around object `id` in the view `opt`: objects with one key have the same
+/// masks. It holds the container, whether the object is its clipping path, which the container does not
+/// clip, and whether the object is the isolated one, which is drawn in Preview in a layer whose Preview is
+/// off.
+pub fn masks_key(doc: &Document, id: NodeId, opt: HitOptions) -> MasksKey {
+    let parent = doc.parent_of(id);
+    let clips = parent.and_then(|p| doc.node(p)).and_then(Node::clipping_path).is_some_and(|m| m.id == id);
+    (parent, clips, opt.scope == Some(id))
 }
 
 /// The face of `group` under `p` (front-most) among its faces that are not hidden, where `masks`
@@ -46,12 +59,12 @@ pub fn made_face_shows(doc: &Document, roots: &[NodeId], p: Point, opt: HitOptio
 
 /// The paths that object `n` gives a Live Paint group made or merged from it, as the clipping masks in
 /// it show them ([`shown_paths`]): its source paths when it is a Live Paint group.
-pub(super) fn made_paths<'a>(n: &'a Node, out: &mut Vec<ShownPath<'a>>) {
+pub(super) fn made_paths<'a>(doc: &Document, n: &'a Node, out: &mut Vec<ShownPath<'a>>) {
     if !is_live_paint(n) {
-        return shown_paths(n, out);
+        return shown_paths(doc, n, out);
     }
     for s in sources(n).and_then(|g| g.children()).into_iter().flatten() {
-        shown_paths(s, out);
+        shown_paths(doc, s, out);
     }
 }
 
@@ -112,7 +125,7 @@ impl MadeFaces {
         if !masks.iter().all(AncestorClips::is_empty) {
             for (root, n) in roots.iter().enumerate().filter_map(|(i, r)| Some((i, doc.node(*r)?))) {
                 let mut paths = vec![];
-                made_paths(n, &mut paths);
+                made_paths(doc, n, &mut paths);
                 uncut |= paths.iter().any(|s| s.uncut);
                 found.extend(paths.into_iter().map(|s| MadeSource { root, path: s.path, rule: s.rule }));
             }

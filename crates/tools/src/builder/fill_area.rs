@@ -207,27 +207,25 @@ pub(super) type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
 /// A clipping mask's id and outline: None for a mask that clips to nothing, which hides all it clips.
 pub(super) type Mask = (NodeId, Option<Area>);
 
-/// The clipping mask of `clip`, for cutting paths to it.
-pub(super) fn mask_of(clip: &Node) -> Option<Mask> {
-    let (id, outline) = mask_outline(clip)?;
+/// The clipping mask of `clip`, for cutting paths to it, as [`mask_outline`] reads it.
+pub(super) fn mask_of(doc: &Document, clip: &Node) -> Option<Mask> {
+    let (id, outline) = mask_outline(doc, clip)?;
     Some((id, outline.map(|(path, rule)| Area::new(path, rule))))
 }
 
-/// The clipping mask of object `clip` of `doc`, for cutting paths to it, with the bounds of inline
-/// graphics in its type taken from the document.
+/// The clipping mask of object `clip` of `doc`, as [`mask_of`] gives it.
 pub(super) fn mask_in(doc: &Document, clip: NodeId) -> Option<Mask> {
     #[cfg(test)]
     MASK_LOOKUPS.with(|n| n.set(n.get() + 1));
-    let mask = doc.node(clip)?.clipping_path()?;
-    let resolved = doc.inline_resolved_art(mask);
-    let outline = closed_outline(resolved.as_deref().unwrap_or(mask));
-    Some((mask.id, outline.map(|(path, rule)| Area::new(path, rule))))
+    mask_of(doc, doc.node(clip)?)
 }
 
-/// The id of the clipping mask of `clip`, with its outline and fill rule as [`mask_of`] takes them.
-pub(super) fn mask_outline(clip: &Node) -> Option<(NodeId, Option<(PathData, FillRule)>)> {
+/// The id of the clipping mask of `clip`, with its outline and fill rule. The bounds of inline graphics
+/// in its type come from the symbols of `doc`, so `clip` can also be art that `doc` does not hold yet.
+pub(super) fn mask_outline(doc: &Document, clip: &Node) -> Option<(NodeId, Option<(PathData, FillRule)>)> {
     let mask = clip.clipping_path()?;
-    Some((mask.id, closed_outline(mask)))
+    let resolved = doc.inline_resolved_art(mask);
+    Some((mask.id, closed_outline(resolved.as_deref().unwrap_or(mask))))
 }
 
 /// The outline clipping mask `mask` clips to, with its fill rule. None when it clips to nothing.

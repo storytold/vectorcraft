@@ -111,10 +111,8 @@ pub(super) struct MasksAround<'a> {
     doc: &'a Document,
     opt: HitOptions,
     masks: Vec<AncestorClips>,
-    /// The index in `masks` for a container, whether the object is its clipping path, which the
-    /// container does not clip, and whether the object is the isolated one, which is drawn in Preview
-    /// in a layer whose Preview is off.
-    at: HashMap<(Option<NodeId>, bool, bool), usize>,
+    /// The index in `masks` for the key of an object's masks ([`b::masks_key`]).
+    at: HashMap<b::MasksKey, usize>,
     /// What each of `masks` shows of the one gesture given to [`Self::show_near`].
     stretches: HashMap<usize, Vec<Vec<Point>>>,
 }
@@ -126,10 +124,8 @@ impl<'a> MasksAround<'a> {
     }
 
     fn index(&mut self, id: NodeId) -> usize {
-        let parent = self.doc.parent_of(id);
-        let clips = parent.and_then(|p| self.doc.node(p)).and_then(Node::clipping_path).is_some_and(|m| m.id == id);
-        *self.at.entry((parent, clips, self.opt.scope == Some(id))).or_insert_with(|| {
-            self.masks.push(AncestorClips::new(self.doc, id, self.opt));
+        *self.at.entry(b::masks_key(self.doc, id, self.opt)).or_insert_with(|| {
+            self.masks.push(b::masks_around(self.doc, id, self.opt));
             self.masks.len() - 1
         })
     }

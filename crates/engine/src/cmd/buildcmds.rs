@@ -427,7 +427,7 @@ fn remnant(d: &mut Document, src: &Node, path: PathData, rule: Option<FillRule>)
 /// given.
 fn clip_remnant(d: &mut Document, src: &Node, path: PathData, rule: Option<FillRule>) -> Node {
     let mut n = d.reid_with_connectors(src);
-    let rule = rule.or(b::clip_area(src).map(|a| a.1));
+    let rule = rule.or(b::clip_area(d, src).map(|a| a.1));
     let Some((at, old)) = n.clipping_path_index().and_then(|i| Some((i, Arc::clone(n.children()?.get(i)?)))) else { return n };
     let mut mask = if b::clips_by_own_outline(&old) {
         remnant(d, &old, path, rule)
@@ -1015,11 +1015,12 @@ fn fit_to_edge(row: &mut AppearanceItem, run: Option<(f64, bool, bool, bool)>) {
 
 /// The planar map's inputs from `sources` (paths and compound paths, back → front), with the
 /// style of each. A path in a clip group among the sources is cut to where the clipping path shows
-/// it; a failed cut leaves an empty shape.
-fn source_shapes(sources: &[Arc<Node>]) -> (Vec<po::Shape>, Vec<SourceStyle>) {
+/// it, with inline graphics in clipping type measured from the symbols of `d`; a failed cut leaves an
+/// empty shape.
+fn source_shapes(d: &Document, sources: &[Arc<Node>]) -> (Vec<po::Shape>, Vec<SourceStyle>) {
     let mut shown = vec![];
     for n in sources {
-        b::shown_paths(n, &mut shown);
+        b::shown_paths(d, n, &mut shown);
     }
     let shown = shown.into_iter().filter(|s| !s.path.is_empty() || s.uncut).enumerate();
     shown
@@ -1034,8 +1035,8 @@ fn source_shapes(sources: &[Arc<Node>]) -> (Vec<po::Shape>, Vec<SourceStyle>) {
 const LIVE_PAINT_CUT_FAILED: &str = "Live Paint: could not cut a path to its clipping mask";
 
 /// Read the sources and report any failed clipping cut.
-fn checked_source_shapes(sources: &[Arc<Node>]) -> Result<(Vec<po::Shape>, Vec<SourceStyle>)> {
-    let (shapes, styles) = source_shapes(sources);
+fn checked_source_shapes(d: &Document, sources: &[Arc<Node>]) -> Result<(Vec<po::Shape>, Vec<SourceStyle>)> {
+    let (shapes, styles) = source_shapes(d, sources);
     if shapes.iter().any(|s| s.path.is_empty()) {
         return Err(EngineError::Other(LIVE_PAINT_CUT_FAILED.into()));
     }
@@ -1057,7 +1058,7 @@ fn sb_gaps_too_many() -> EngineError {
 /// Planar map children (sources group, faces, edges) for `sources`; with `max_gap` (Gap
 /// Detection), paint stops at the gaps up to that wide.
 fn build_children(d: &mut Document, sources: Vec<Arc<Node>>, max_gap: Option<f64>) -> Result<(Vec<Arc<Node>>, usize, usize)> {
-    let (shapes, styles) = checked_source_shapes(&sources)?;
+    let (shapes, styles) = checked_source_shapes(d, &sources)?;
     if shapes.is_empty() {
         return Err(EngineError::Other("Live Paint: select paths or compound paths".into()));
     }

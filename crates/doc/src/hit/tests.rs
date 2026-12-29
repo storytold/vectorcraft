@@ -496,6 +496,31 @@ fn masks_by_type_outlines_use_the_given_region_only_for_type() {
     }
 }
 
+/// The start anchors in a clip group follow the region given for the type that clips it, in Preview and
+/// where the group is placed.
+#[test]
+fn placed_start_points_use_the_region_given_for_type() {
+    /// From 100 to 200 pt right of where the type starts.
+    fn beside(clip: &Node) -> Option<(BezPath, FillRule)> {
+        let b = clip.geometric_bounds()?;
+        Some((shapes::rectangle(Rect::new(b.x0 + 100.0, b.y0 - 100.0, b.x0 + 200.0, b.y1)).to_bezpath(), FillRule::NonZero))
+    }
+    let d = Document::new(300.0, 200.0);
+    let mask = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(0.0, 80.0), "O", Default::default()))));
+    let (left, right) = (Point::new(50.0, 20.0), Point::new(150.0, 20.0));
+    let art = Node::path(NodeId(2), shapes::line(left, right), Appearance::default_art());
+    let mut key = Node::group(NodeId(3), vec![Arc::new(mask), Arc::new(art)]);
+    key.set_clips(true);
+    for placement in [craft_geom::Affine::IDENTITY, craft_geom::Affine::translate((500.0, 0.0))] {
+        let picks = |outline, types: Option<TypeSource>| {
+            crate::blend::placed_start_points(&key, HitOptions { outline, ..Default::default() }, types, placement, |_| true)
+        };
+        assert_eq!(picks(false, Some((&d, beside))), [(1, right)], "{placement:?}");
+        assert_eq!(picks(false, None), [], "the frame holds neither point");
+        assert_eq!(picks(true, Some((&d, beside))), [], "Outline view keeps the frame");
+    }
+}
+
 /// The kept region of a type mask follows the document bounds of its inline graphic.
 #[test]
 fn a_type_mask_region_follows_its_inline_graphic_bounds() {
@@ -561,7 +586,7 @@ fn blend_live_masks_evaluate_after_key_placement() {
     let art = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[displayed, plain], false)), Appearance::default_art());
     let placement = Affine::rotate(std::f64::consts::FRAC_PI_2);
     let mut key = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
-    let picks = |key: &Node, outline| crate::blend::placed_start_points(key, HitOptions { outline, ..Default::default() }, placement, |_| true);
+    let picks = |key: &Node, outline| crate::blend::placed_start_points(key, HitOptions { outline, ..Default::default() }, None, placement, |_| true);
     assert!(picks(&key, false).contains(&(4, displayed)), "the displayed live region contains the anchor");
     assert!(!picks(&key, false).contains(&(5, plain)), "moving before rotation would admit this anchor");
     assert!(picks(&key, true).contains(&(5, plain)), "outline uses the placed plain mask");
@@ -598,7 +623,7 @@ fn grouped_mask_anchor_visibility_requires_every_member() {
     for outline in [false, true] {
         let opt = HitOptions { outline, ..Default::default() };
         let clips = AncestorClips::new(&d, art_id, opt);
-        let picks = crate::blend::placed_start_points(d.node(group_id).unwrap(), opt, craft_geom::Affine::IDENTITY, |_| true);
+        let picks = crate::blend::placed_start_points(d.node(group_id).unwrap(), opt, None, craft_geom::Affine::IDENTITY, |_| true);
         let mask = &d.node(group_id).unwrap().children().unwrap()[0];
         let geometric = PreparedClip::new(mask, outline);
         let art_offset = 8;

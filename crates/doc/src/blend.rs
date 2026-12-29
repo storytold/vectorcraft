@@ -4331,16 +4331,26 @@ pub fn start_paths(n: &Node) -> Vec<(&PathData, bool)> {
 /// `scope` makes retained source visibility follow isolation, as in hit testing.
 /// `candidate` limits points before testing masks, for example by displayed picking tolerance.
 pub fn pickable_start_points(n: &Node, outline: bool, scope: Option<NodeId>, candidate: impl Fn(Point) -> bool) -> Vec<(usize, Point)> {
-    placed_start_points(n, crate::hit::HitOptions { outline, scope, ..Default::default() }, Affine::IDENTITY, candidate)
+    placed_start_points(n, crate::hit::HitOptions { outline, scope, ..Default::default() }, None, Affine::IDENTITY, candidate)
 }
 
 /// Pick start anchors with masks evaluated after `placement`, matching displayed live effects.
+/// Type in a mask clips by the region `types` gives, or by its frame without `types` and in Outline view.
+/// In Preview, a mask that a live effect or its members' overlap gives a region
+/// ([`crate::hit::set_clip_region`]) clips by that region instead.
 /// Returned points and indices remain in the key's stored coordinates. Locked paths and open
 /// paths' interior anchors cannot supply starts. Skipped anchors still count toward indices.
-pub fn placed_start_points(n: &Node, opt: crate::hit::HitOptions, placement: Affine, candidate: impl Fn(Point) -> bool) -> Vec<(usize, Point)> {
+pub fn placed_start_points(
+    n: &Node,
+    opt: crate::hit::HitOptions,
+    types: Option<crate::hit::TypeSource>,
+    placement: Affine,
+    candidate: impl Fn(Point) -> bool,
+) -> Vec<(usize, Point)> {
     fn walk(
         n: &Node,
         opt: crate::hit::HitOptions,
+        types: Option<crate::hit::TypeSource>,
         placement: Affine,
         candidate: &impl Fn(Point) -> bool,
         index: &mut usize,
@@ -4361,7 +4371,7 @@ pub fn placed_start_points(n: &Node, opt: crate::hit::HitOptions, placement: Aff
             }
             NodeKind::Compound { children, .. } => {
                 for child in children.iter().filter(|c| c.path_data().is_some()) {
-                    walk(child, opt, placement, candidate, index, out);
+                    walk(child, opt, types, placement, candidate, index, out);
                 }
             }
             NodeKind::Group { children, clip } => {
@@ -4376,7 +4386,7 @@ pub fn placed_start_points(n: &Node, opt: crate::hit::HitOptions, placement: Aff
                     if crate::hit::shaper_hides(n, i, opt.scope) {
                         *index += start_anchor_count(child);
                     } else {
-                        walk(child, opt, placement, candidate, index, out);
+                        walk(child, opt, types, placement, candidate, index, out);
                     }
                     if Some(i) == clip_at {
                         own = from..out.len();
@@ -4385,11 +4395,11 @@ pub fn placed_start_points(n: &Node, opt: crate::hit::HitOptions, placement: Aff
                 if let Some(mask) = clip_at.and_then(|k| children.get(k))
                     && out.len() - begin > own.len()
                 {
-                    let mut placed = (**mask).clone();
+                    let mut placed = mask.clone();
                     if placement != Affine::IDENTITY {
-                        placed.transform(placement, false);
+                        Arc::make_mut(&mut placed).transform(placement, false);
                     }
-                    let mask = crate::hit::PreparedClip::new(&placed, opt.outline);
+                    let mask = crate::hit::PreparedClip::with_types(&placed, opt.outline, types);
                     let found = out.split_off(begin);
                     out.extend(
                         found
@@ -4404,7 +4414,7 @@ pub fn placed_start_points(n: &Node, opt: crate::hit::HitOptions, placement: Aff
         }
     }
     let mut out = vec![];
-    walk(n, opt, placement, &candidate, &mut 0, &mut out);
+    walk(n, opt, types, placement, &candidate, &mut 0, &mut out);
     out
 }
 
@@ -10582,7 +10592,8 @@ mod tests {
         assert!(usable_start(&leaf, 1));
         assert_eq!(pickable_start_points(&leaf, false, None, |_| true).len(), 3);
         assert!(
-            placed_start_points(&leaf, crate::hit::HitOptions { skip_guides: true, ..Default::default() }, Affine::IDENTITY, |_| true).is_empty()
+            placed_start_points(&leaf, crate::hit::HitOptions { skip_guides: true, ..Default::default() }, None, Affine::IDENTITY, |_| true)
+                .is_empty()
         );
     }
 
