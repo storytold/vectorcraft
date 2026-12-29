@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15 (0..50), longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10 (0..50), largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, diameter=100 (1 or more), opacity=50 (% 0..100), brightness=30 (% 0..100), growth=20 (% 0..1000), fuzziness=50 (% 0..100), rays=15 (0..50), longest=300 (% 0..1000), rayFuzziness=100 (% 0..100; a setting outside its range is an error), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10 (0..50), largest=50 (% 0..1000), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -170,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Flare",
             [],
             None,
-            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
+            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare, with the same ranges: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
             has_doc,
             super::flare::edit_flare
         ),
@@ -1323,7 +1323,7 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
 
 /// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
 /// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
+/// percent (0 when absent; past ±[`shapes::GRID_SKEW_MAX`] and null are errors).
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
     let n = count_or(p, count, 5.0, cmd)?;
     let n = super::in_range(n, count, (0.0, 999.0), cmd)? as u32;
@@ -1331,7 +1331,7 @@ fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> 
         None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,
     };
-    Ok((n, skew.clamp(-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX)))
+    Ok((n, super::in_range(skew, key, (-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX), cmd)?))
 }
 
 /// A grid's on/off option `key` (`default` when absent), read by [`switch_or`](super::switch_or).

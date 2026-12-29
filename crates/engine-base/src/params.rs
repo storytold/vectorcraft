@@ -57,6 +57,11 @@ pub fn number_in(p: &Value, key: &str, default: f64, range: (f64, f64), cmd: &st
     if given(p, key).is_none() { Ok(default) } else { in_range(number_or(p, key, default, cmd)?, key, range, cmd) }
 }
 
+/// The number `p` gives for `key`, as [`number_in`] reads it, or `None` when `p` leaves it out.
+pub fn param_in(p: &Value, key: &str, range: (f64, f64), cmd: &str) -> Result<Option<f64>> {
+    given(p, key).map(|_| number_in(p, key, 0.0, range, cmd)).transpose()
+}
+
 /// `v`, which a command was given for `key`, or an error when it is outside `lo` to `hi`: "`{key}`
 /// must be from {lo} to {hi}, not {v}". While a saved step plays, the nearest end is used, as when
 /// the step was recorded. NaN is refused even while a saved step plays. The lower bound `lo` must be at most `hi`.

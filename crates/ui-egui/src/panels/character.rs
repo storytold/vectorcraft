@@ -1993,21 +1993,23 @@ fn rows(app: &VectorcraftApp) -> CharacterRows {
 fn apply(app: &mut VectorcraftApp, change: &CharacterChange) {
     use CharacterChange as C;
     let max_diacritic = vectorcraft_doc::text::MAX_DIACRITIC_POSITION;
+    let max_shift = vectorcraft_doc::text::MAX_BASELINE_SHIFT;
+    // The tracking, kerning and scales stop at the ends of the ranges the commands take.
+    let within = |v: f32, range: std::ops::RangeInclusive<f64>| number(v).clamp(*range.start(), *range.end());
+    let spacing = |v: f32| within(v, vectorcraft_doc::text::CHAR_SPACING);
+    let scale = |v: f32| within(v, vectorcraft_doc::text::CHAR_SCALE);
     match change {
         C::Style(s) => style(app, json!({"style": s})),
         C::Size(v) => style(app, json!({"size": number(*v)})),
         C::Leading(Leading::Auto) => style(app, json!({"leading": "auto"})),
-        C::Leading(Leading::Fixed(v)) => {
-            let range = vectorcraft_doc::text::LEADING;
-            style(app, json!({"leading": number(*v).clamp(*range.start(), *range.end())}));
-        }
-        C::Tracking(v) => style(app, json!({"tracking": number(*v)})),
+        C::Leading(Leading::Fixed(v)) => style(app, json!({"leading": within(*v, vectorcraft_doc::text::LEADING)})),
+        C::Tracking(v) => style(app, json!({"tracking": spacing(*v)})),
         C::Kerning(Kerning::Metrics) => set_kerning(app, json!("auto")),
         C::Kerning(Kerning::Optical) => set_kerning(app, json!("optical")),
-        C::Kerning(Kerning::Manual(v)) => set_kerning(app, json!(number(*v))),
-        C::VerticalScale(v) => format(app, json!({"vScale": number(*v)})),
-        C::HorizontalScale(v) => format(app, json!({"hScale": number(*v)})),
-        C::BaselineShift(v) => format(app, json!({"baselineShift": number(*v)})),
+        C::Kerning(Kerning::Manual(v)) => set_kerning(app, json!(spacing(*v))),
+        C::VerticalScale(v) => format(app, json!({"vScale": scale(*v)})),
+        C::HorizontalScale(v) => format(app, json!({"hScale": scale(*v)})),
+        C::BaselineShift(v) => format(app, json!({"baselineShift": number(*v).clamp(-max_shift, max_shift)})),
         C::Rotation(v) => format(app, json!({"rotation": number(*v)})),
         // The fields stop at the largest value the commands take.
         C::AkiLeft(v) => format(app, json!({"akiLeft": number(*v).min(vectorcraft_doc::text::MAX_AKI)})),

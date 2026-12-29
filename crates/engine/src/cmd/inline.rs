@@ -8,7 +8,7 @@ use vectorcraft_text::edit;
 
 use super::brushsym::current_symbol;
 use super::typecmd::refresh_bounds;
-use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, id_param, str_param};
+use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, id_param, in_range, str_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Insert Inline Symbol",
         ["Type"],
         None,
-        "{id?: text id (default: the text the Type tool edits), at?: byte offset (default: the Type tool's selection, which it replaces; clamped to the text), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} place a document symbol inline in the text as one character (U+FFFC) that flows like a glyph: its art is scaled to `scale` × the font size tall, its vertical centre on the middle of the cap height raised by `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret}",
+        "{id?: text id (default: the text the Type tool edits), at?: byte offset (default: the Type tool's selection, which it replaces; past the end of the text: an error), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} place a document symbol inline in the text as one character (U+FFFC) that flows like a glyph: its art is scaled to `scale` × the font size tall, its vertical centre on the middle of the cap height raised by `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret}",
         has_doc,
         insert_inline
     )]
@@ -66,6 +66,19 @@ thread_local! {
     pub(crate) static FULL_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The length of text `id`, `len` bytes long in the document, once the typing that Real-time Drawing off left
+/// unapplied is applied.
+fn typed_len(s: &Session, id: NodeId, len: usize) -> usize {
+    let Some((command, p)) = s.unapplied_interaction_preview() else { return len };
+    if command != "text.editRange" || p["id"].as_u64() != Some(id.0) {
+        return len;
+    }
+    let at = |key: &str| p[key].as_u64().and_then(|v| usize::try_from(v).ok()).map_or(len, |v| v.min(len));
+    let bytes = |v: &Value| v.as_str().map_or(0, str::len);
+    let typed = p["runs"].as_array().map_or_else(|| bytes(&p["insert"]), |runs| runs.iter().map(|r| bytes(&r["text"])).sum());
+    len - at("end").saturating_sub(at("start")) + typed
+}
+
 fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.insertInline";
     let tool = s.tool_options();
@@ -80,22 +93,27 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let len = edit::runs_len(&t.runs);
     let from_tool = editing == Some(id);
+    let at = match p.get("at") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`at` must be a byte offset"))?),
+    };
     // Where the graphic goes in text `len` bytes long.
     let range = |len: usize| -> Result<(usize, usize)> {
-        Ok(match p.get("at") {
-            None | Some(Value::Null) if from_tool => {
+        Ok(match at {
+            None if from_tool => {
                 let g = |k: &str| tool.get(k).and_then(Value::as_u64).map_or(len, |v| (v as usize).min(len));
                 let (x, y) = (g("start"), g("end"));
                 (x.min(y), x.max(y))
             }
-            None | Some(Value::Null) => (len, len),
-            Some(v) => {
-                let at = v.as_u64().ok_or_else(|| bad(C, "`at` must be a byte offset"))?.min(len as u64) as usize;
+            None => (len, len),
+            Some(at) => {
+                let at = in_range(at as f64, "at", (0.0, len as f64), C)? as usize;
                 (at, at)
             }
         })
     };
-    let (mut a, mut b) = range(len)?;
+    let typing = from_tool && tool.get("typing").and_then(Value::as_bool) == Some(true);
+    let (mut a, mut b) = range(if typing { typed_len(s, id, len) } else { len })?;
     let symbol = match str_param(p, "symbol") {
         Some(n) if doc.symbols.iter().any(|s| s.name == n) => doc.base_symbol(n).to_string(),
         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
@@ -115,14 +133,16 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A typing session ends first: the insertion is a step of its own. Typing that Real-time
     // Drawing off left unapplied is applied first, and the caret is read in the typed text.
-    let typing = tool.get("typing").and_then(Value::as_bool) == Some(true);
-    if typing && from_tool {
+    if typing {
         s.set_tool_option("commitTyping", &Value::Bool(true));
         super::settle_interaction(s)?;
         let NodeKind::Text(t) = &s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?.kind else {
             return Err(bad(C, format!("node {} is not text", id.0)));
         };
-        (a, b) = range(edit::runs_len(&t.runs))?;
+        // Typing can push the end of a threaded frame's text into the next frame. An offset in the text that left is
+        // the end of this frame's.
+        let len = edit::runs_len(&t.runs);
+        (a, b) = range(len).unwrap_or((len, len));
     }
     let caret = s.edit("Insert Inline Symbol", |d, _| {
         let mut art = InlineArt { scale, baseline_shift: shift, ..InlineArt::new(symbol.clone()) };

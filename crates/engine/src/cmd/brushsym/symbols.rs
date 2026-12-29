@@ -1467,7 +1467,7 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let name = resolve_symbol(&st.doc, p, C)?;
     let radius = crate::cmd::number_in(p, "radius", 40.0, (1.0, 2000.0), C)?;
-    let density = number_or(p, "density", DEFAULT_SPRAY_DENSITY, C)?.clamp(1.0, 10.0);
+    let density = crate::cmd::number_in(p, "density", DEFAULT_SPRAY_DENSITY, (1.0, 10.0), C)?;
     let scale = crate::cmd::number_in(p, "scale", 1.0, (0.01, 100.0), C)?;
     let alt = switch_or(p, "alt", false, C)?;
     let modes = spray_modes(p, C)?;

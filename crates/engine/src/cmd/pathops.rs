@@ -256,7 +256,7 @@ pub(crate) fn number_given_in(p: &Value, key: &str, default: f64, range: (f64, f
     number_given(p, key, cmd)?.map_or(Ok(default), |n| super::in_range(n, key, range, cmd))
 }
 
-/// The miter limits an offset takes.
+/// The miter limits a stroke or an offset takes.
 pub(crate) const MITER_LIMITS: (f64, f64) = (1.0, 500.0);
 
 /// The distance `p` gives `cmd` for `key`, or `None` when `p` leaves it out. A string counts only
@@ -3121,7 +3121,7 @@ fn auto_smooth_level_for(s: &Session, roots: &[NodeId], given: bool) -> Result<f
 /// no segment selected is smoothed whole.
 fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.smooth";
-    let level = number_or(p, "level", super::smooth::SMOOTH_DEFAULT_LEVEL, C)?.round().clamp(0.0, 100.0);
+    let level = super::in_range(number_or(p, "level", super::smooth::SMOOTH_DEFAULT_LEVEL, C)?.round(), "level", (0.0, 100.0), C)?;
     let auto = switch_or(p, "auto", false, C)?;
     let given = p.get("ids").is_some_and(|v| !v.is_null());
     let roots = checked_ids_or_selection(s, p, C)?;

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, bool_or, cmd, ids_param};
+use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, bool_or, cmd, ids_param, number_in};
 
 /// The most linked files one search looks for.
 const MAX_LINKS: usize = 1_000;
@@ -167,7 +167,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(state(s));
     }
     let Some(folder) = p.get("folder").filter(|f| !f.is_null()) else { return Ok(state(s)) };
-    let seconds = p.get("maxSeconds").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(60.0).clamp(1.0, 600.0);
+    let seconds = number_in(p, "maxSeconds", 60.0, (1.0, 600.0), C)?;
     // Only checked here: the folder is read on a walker thread.
     let folder = folder
         .as_str()

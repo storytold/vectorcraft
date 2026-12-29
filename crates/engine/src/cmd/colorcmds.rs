@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Saturate…",
             ["Edit", "Edit Colors"],
             None,
-            "{intensity: -100..100 (%; a number outside the range counts as its nearest end), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100) (a CMYK color takes its new inks through the document's CMYK profile, and black ink alone stays as it is), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
+            "{intensity: -100..100 (%; a number outside the range is an error), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100) (a CMYK color takes its new inks through the document's CMYK profile, and black ink alone stays as it is), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
             has_selection,
             saturate
         ),
@@ -1192,8 +1192,9 @@ fn shows_same(ix: &Indexed, rgba: &[u8]) -> bool {
 }
 
 fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = (f64_req(p, "intensity", "edit.colors.saturate")?.clamp(-100.0, 100.0) / 100.0) as f32;
-    recolor(s, p, "edit.colors.saturate", "Saturate", &move |c| {
+    const C: &str = "edit.colors.saturate";
+    let i = (super::in_range(f64_req(p, "intensity", C)?, "intensity", (-100.0, 100.0), C)? / 100.0) as f32;
+    recolor(s, p, C, "Saturate", &move |c| {
         let [h, sat, v] = c.to_hsb();
         let to = (sat * (1.0 + i)).clamp(0.0, 1.0);
         // A color whose saturation stays the same is returned as it is, so it keeps its swatch link.

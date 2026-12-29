@@ -104,8 +104,10 @@ fn saturate_needs_a_number_intensity() {
     let full = fill_of(&s, a).to_hex();
     assert_ne!(full, "#cc6666");
     s.execute("edit.undo", &json!({})).unwrap();
-    s.execute("edit.colors.saturate", &json!({"intensity": 250})).unwrap();
-    assert_eq!(fill_of(&s, a).to_hex(), full, "250 counts as 100");
+    assert!(s.execute("edit.colors.saturate", &json!({"intensity": 250})).is_err());
+    assert_eq!(fill_of(&s, a).to_hex(), "#cc6666");
+    s.replay("edit.colors.saturate", &json!({"intensity": 250})).unwrap();
+    assert_eq!(fill_of(&s, a).to_hex(), full, "250 in a saved step counts as 100");
 }
 
 /// Saturate at 0 leaves every color as it was: a swatch-linked fill keeps its exact color and its link.

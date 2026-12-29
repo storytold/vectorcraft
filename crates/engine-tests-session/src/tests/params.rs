@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
 
+mod limits;
+
 include!("../../../engine/src/tests/support/params.rs");
 
 fn keys(doc: &str) -> Vec<&str> {

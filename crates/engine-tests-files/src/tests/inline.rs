@@ -74,8 +74,13 @@ fn insert_inline_rejects_junk() {
         assert!(s.execute("text.insertInline", &p).is_err(), "{p}");
     }
     assert_eq!(inline_count(&obj(&s, id)), 0);
-    // Offsets past the end are clamped; mid-character offsets land on a boundary.
-    let r = s.execute("text.insertInline", &json!({"id": id.0, "at": 99, "symbol": "Dot"})).unwrap();
+    // An offset past the end is refused, and a saved step puts the symbol at the end.
+    let past = json!({"id": id.0, "at": 99, "symbol": "Dot"});
+    let e = s.execute("text.insertInline", &past).unwrap_err().to_string();
+    assert!(e.contains("`at` must be"), "{e}");
+    assert_eq!(inline_count(&obj(&s, id)), 0);
+    let r = s.replay("text.insertInline", &past).unwrap();
+    // An offset inside a character lands on its boundary.
     assert_eq!(r["caret"], json!(3 + INLINE_CHAR.len_utf8()));
     s.execute("text.insertInline", &json!({"id": id.0, "at": 4, "symbol": "Dot"})).unwrap();
     let t = obj(&s, id);
@@ -138,7 +143,13 @@ fn inserting_while_typing_keeps_the_typing() {
     }
     let id = s.doc().unwrap().selection.objects[0];
     s.tool_text("Pay ", v).unwrap();
-    s.execute("text.insertInline", &json!({})).unwrap();
+    // A refused offset leaves the typing in progress; the offset can lie in the typed text.
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("text.insertInline", &json!({"at": 5})).unwrap_err().to_string();
+    assert!(e.contains("`at` must be from 0 to 4, not 5"), "{e}");
+    assert!(s.typing_in_progress());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("text.insertInline", &json!({"at": 4})).unwrap();
     assert_eq!(obj(&s, id).plain_text(), format!("Pay {INLINE_CHAR}"));
     let labels: Vec<String> = s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect();
     assert_eq!(labels[labels.len() - 2..], ["Typing", "Insert Inline Symbol"], "{labels:?}");

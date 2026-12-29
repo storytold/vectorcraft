@@ -35,7 +35,9 @@ fn rows(lengths: LengthUnits, zone: bool) -> Vec<Param> {
     let on = |param: Param| param.enabled_when(FLAGS[0], FieldValue::Bool(true));
     let count =
         |(key, lo, hi): (&str, i64, i64), label, default, unit| on(Param::new(key, label, ParamKind::int(Some(lo), Some(hi), default)).unit(unit));
-    let zone_row = on(Param::number(NUMBERS[4].0, tl!("Hyphenation Zone:"), 0.0, 1.0, 2).length(lengths).bounds(Some(0.0), None));
+    let zone_row = on(Param::number(NUMBERS[4].0, tl!("Hyphenation Zone:"), 0.0, 1.0, 2)
+        .length(lengths)
+        .bounds(Some(0.0), Some(vectorcraft_doc::text::MAX_PARA_DISTANCE)));
     vec![
         Param::new(FLAGS[0], tl!("Hyphenation"), ParamKind::bool(false)),
         count(NUMBERS[0], tl!("Words Longer Than:"), 5, UnitKind::Letters),

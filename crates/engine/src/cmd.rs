@@ -607,9 +607,19 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{
-    at_least, f64_req, finite_numbers, in_range, number_at_least, number_in, number_or, switch_or, text_or_null, text_param,
+    at_least, f64_req, finite_numbers, in_range, number_at_least, number_in, number_or, param_in, switch_or, text_or_null, text_param,
 };
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
+
+/// The param that a recorded step has when the command kept a size past its limit because the frame or the artboard
+/// had that size already.
+pub(crate) const KEEP_OWN_SIZE: &str = "keepOwnSize";
+
+/// Whether a size past its limit that `p` gives stays when the frame or the artboard has it already: as
+/// [`KEEP_OWN_SIZE`] says, else in a live call and not in a saved step, which uses the limit.
+pub(crate) fn keeps_own_size(p: &Value, cmd: &str) -> Result<bool> {
+    switch_or(p, KEEP_OWN_SIZE, !is_reading_saved_step(), cmd)
+}
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
 /// so the other command takes its default.

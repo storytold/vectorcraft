@@ -5518,7 +5518,11 @@ fn counts_come_back_from_the_dialog_as_floats_and_are_capped() {
     s.execute("graph.setType", &json!({"tickMarks": 3.0, "ticks": 4.0, "categoryTickMarks": 2.6})).unwrap();
     let g = spec(&s, id);
     assert_eq!((g.tick_marks, g.ticks, g.category_tick_marks), (3, 4, 3));
-    s.execute("graph.setType", &json!({"categoryTickMarks": 0, "rightTickMarks": 1e300})).unwrap();
+    // A count past its limit is refused, and a saved step stops at the limit.
+    let past = json!({"categoryTickMarks": 0, "rightTickMarks": 1e300});
+    s.execute("graph.setType", &past).unwrap_err();
+    assert!(spec(&s, id) == g);
+    s.replay("graph.setType", &past).unwrap();
     let g = spec(&s, id);
     assert_eq!((g.category_tick_marks, g.right_tick_marks, g.right_ticks), (1, 20, 0));
     // A negative count is refused.
@@ -7459,7 +7463,8 @@ fn widths_past_100_overlap_and_the_first_row_or_column_goes_in_front() {
     let (a, b) = (marks(&s, id, 0), marks(&s, id, 1));
     assert!(a[0].x1 > b[0].x0, "the columns of a cluster overlap: {:?} {:?}", a[0], b[0]);
     assert!(b[0].x1 > a[1].x0, "and so do the clusters: {:?} {:?}", b[0], a[1]);
-    assert_eq!(s.execute("graph.setType", &json!({"clusterWidth": 5000})).map(|_| spec(&s, id).cluster_width).unwrap(), 1000.0);
+    assert!(s.execute("graph.setType", &json!({"clusterWidth": 5000})).is_err());
+    assert_eq!(s.replay("graph.setType", &json!({"clusterWidth": 5000})).map(|_| spec(&s, id).cluster_width).unwrap(), 1000.0);
     let order = |s: &Session| -> Vec<u32> {
         s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().filter_map(|c| c.extras().series_index).collect()
     };
@@ -10742,10 +10747,11 @@ fn graph_commands_refuse_params_of_the_wrong_type() {
         ("columnWidth", json!("50"), "`columnWidth` must be a number, not \"50\""),
         ("clusterWidth", json!(false), "`clusterWidth` must be a number"),
         ("ticks", json!("5"), "`ticks` must be a number, not \"5\""),
-        ("ticks", json!(-2), "`ticks` must be 0 or more"),
+        ("ticks", json!(-2), "`ticks` must be from 0 to 100, not -2"),
+        ("ticks", json!(-0.4), "`ticks` must be from 0 to 100, not -0.4"),
         ("rightTicks", json!("5"), "`rightTicks` must be a number"),
         ("tickMarks", json!("2"), "`tickMarks` must be a number"),
-        ("rightTickMarks", json!(-1), "`rightTickMarks` must be 0 or more"),
+        ("rightTickMarks", json!(-1), "`rightTickMarks` must be from 1 to 20, not -1"),
         ("categoryTickMarks", json!(true), "`categoryTickMarks` must be a number"),
         ("legend", json!("false"), "`legend` must be true or false"),
         ("markPoints", json!(0), "`markPoints` must be true or false"),

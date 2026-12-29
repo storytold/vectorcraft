@@ -330,7 +330,7 @@ fn backdrop_gradient_controls_copy_size_rotation_and_paint_after_reopen() {
         &s.execute(
             "object.repeater.make",
             &json!({
-                "scaling": "backdropContent", "scaleMin": -5, "scaleMax": 100,
+                "scaling": "backdropContent", "scaleMin": 0, "scaleMax": 100,
                 "rotateByTone": true, "toneRotation": 90, "colorizer": "backdropContent"
             }),
         )

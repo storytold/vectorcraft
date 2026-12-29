@@ -5544,8 +5544,8 @@ commands fail and change nothing, and `appearance.removeItem` removes nothing. A
 `artboard.reorder`, `graphicStyle.move`, `appearance.moveItem`, `appearance.duplicateItem` and `effect.move`) puts
 the item last. A text `start` or `end` is past the end of the text. `object.slice.divide` refuses such a `rows` or
 `columns`, `recolor.reduce` keeps each color in its own row for such a `colors`, and `layer.setProps` refuses such a
-`color`. `object.setBounds` reads a whole-number `reference` past 8 as 8, as `object.transformEach` does.
-For `object.setBounds`, `reference` accepts whole numbers of 0 or more, including floating-point representations
+`color`. `object.setBounds` and `object.transformEach` refuse a `reference` past 8, and a saved step reads one as 8.
+For `object.setBounds`, `reference` accepts whole numbers from 0 to 8, including floating-point representations
 such as `0.0`. Negative, fractional and null values are errors. An omitted `reference` uses the center point, 4.
 These rules apply to both whole objects and directly selected anchors.
 A level or upright line has one side to scale. With `basis` `page`, and for directly selected anchors, that is the
@@ -5652,14 +5652,29 @@ These commands refuse a number outside the range that their params text gives wi
 `horizontalDistortion` and `verticalDistortion` in the warp envelope commands; `highlight` in `object.mesh.create`;
 `miterLimit` in `object.path.offsetPath` and `addon.contour.set`; `cornerAngle` in `object.path.simplify`; `tolerance` in
 `shapeBuilder.merge` and `livePaint.strokeEdge`; the channels and `tint` in `edit.colors.adjustBalance`; `percentage` in
-`edit.colors.overprintBlack`; `radius` and `scale` in `symbol.spray`; `radius` and `intensity` in `symbol.adjust`;
-`spacing` in `type.pathOptions` and `artboard.rearrange`; `thumbnailSize` in `document.pdfInfo`; `rays` and `rings` in
-`shape.flare` and `shape.editFlare`; `reference` in `object.transformEach`; and `leading` and `strokeWidth` in
-`text.setStyle` and `text.setRangeStyle` (`leading` in `text.newTypeStyle` too). For a param that has only a least value the
+`edit.colors.overprintBlack`; `intensity` in `edit.colors.saturate`; `radius`, `scale` and `density` in `symbol.spray`;
+`radius` and `intensity` in `symbol.adjust`; `spacing`, `start` and `end` in `type.pathOptions`; `spacing` in
+`artboard.rearrange`; `thumbnailSize` in `document.pdfInfo`; `rays`, `rings`, `opacity`, `brightness`, `growth`,
+`fuzziness`, `longest`, `rayFuzziness` and `largest` in `shape.flare` and `shape.editFlare`; `reference`, `scaleH`,
+`scaleV`, `moveH` and `moveV` in `object.transformEach`; `reference` in `object.setBounds`; the four skews of
+`shape.rectangularGrid` and `shape.polarGrid`; `level` in `object.path.smooth`; `rows` and `columns` in
+`object.createObjectMosaic`; `scaleMin`, `scaleMax` and `toneRotation` in the Repeater commands; `weight` and
+`miterLimit` in `stroke.set` and in the `strokeOptions` of `text.setRangeStyle`; `arrowScale` in `stroke.setAdvanced`;
+`columnWidth`, `clusterWidth`, `ticks`, `rightTicks` and the three tick mark counts in `graph.setType`; `leading`,
+`tracking` and `strokeWidth` in `text.setStyle`; `leading`, `tracking`, `kerning`, `kerningBefore`, `baselineShift`,
+`hScale`, `vScale` and `strokeWidth` in `text.setRangeStyle` (all but `kerningBefore` and `strokeWidth` in
+`text.newTypeStyle` too);
+`kerning`, `baselineShift`, `hScale`, `vScale`, the indents and spaces, the hyphenation numbers and the justification
+percentages in `text.setFormat`; `rows`, `columns`, `gutter`, `rowGutter`, `inset`, `firstBaselineMin`,
+`fitMinPercent`, `width` and `height` in `text.areaOptions`; `at` in `text.insertInline` (up to the end of the text);
+and `maxSeconds` in `text.findFontFiles` and `links.findFiles`. For a param that has only a least value the
 message is like `` `radius` must be 0 or more, not -5 ``: `radius` in `shape.rectangle`; `tolerance` in
 `object.mesh.create` and `object.mesh.addLine`; `tol` in `path.reshape`;
 `offset`, `length`, `bleed` and `weight` in `object.createTrimMarks`; `spacingX` and `spacingY` in
-`object.createObjectMosaic`; and `width` and `height` in `graph.create` (1 or more). For a numeric count
+`object.createObjectMosaic`; `diameter` in `shape.flare` and `shape.editFlare` (1 or more); and `width` and `height`
+in `graph.create` and `artboard.setProps` (1 or more). `artboard.setProps` and `text.areaOptions` accept a side or a
+length outside the range when the artboard or the frame has it already, and the journal's step of such a call has
+`keepOwnSize: true` when the kept value is a side, so that a replay keeps it too. For a numeric count
 (`sides`, `points`, `segments`, `rays`, `rings`, grid-repeat `rows` and `cols`, or grid dividers) that is fractional or
 negative, the message is like `` `sides` must be a whole number of at least 0, not 2.5 ``. During playback, a number
 outside the range uses the nearest end if it passes the other checks. Fractional or negative counts for shapes, flares and
@@ -5675,7 +5690,8 @@ were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for
 `ticksBetweenLabels`, `firstRowInFront`, `firstColumnInFront`, `filledLines`, `dropShadow` and `legendAcrossTop`;
 `` `type` must be a string `` for `type`, `valueAxis`, the three tick lengths, `prefix`, `suffix`, `rightPrefix`,
 `rightSuffix`, `pieLegend`, `piePosition` and `pieSort`; and `` `ticks` must be a number, not "5" `` (or
-`` `ticks` must be 0 or more `` for a negative number) for `ticks`, `rightTicks` and the three tick mark counts.
+`` `ticks` must be from 0 to 100, not -1 `` for a number outside the range) for `ticks`, `rightTicks` and the three
+tick mark counts.
 `lineWidth`, the Line Width of Draw Filled Lines in points (3 when the graph sets none), takes a number from 0.01 to
 1000 (VectorCraft's own range); `"4"` is refused with `` `lineWidth` must be a number, not "4" ``, and a width below
 0.01 or past 1000 with `` `lineWidth` must be from 0.01 to 1000 pt, not 0 ``. The graph stores a width only when it is
@@ -10757,8 +10773,8 @@ already walks Image Trace. Short agent entry points:
     locked or hidden instance stays where it is. It returns `{ids, count}`: the sets changed and the
     instances moved.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
-    too, which does not use it), a `from` or `to` of `symbol.setDensity` outside 1..10, or no symbol set among its
-    objects, is an error and changes nothing. `symbol.spray` takes a `density` number outside 1..10 as the nearer end.
+    too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside
+    1..10, or no symbol set among its objects, is an error and changes nothing.
   - Average leaves an instance without a size (a scale of 0) as it is; the other methods change it. A stroke that
     changes no instance counts none and adds no undo step.
 - The symbolism tools with Shift held ([the manual](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=199),
@@ -13096,8 +13112,7 @@ it does in place of the original.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
 `addon.color.filter` and `addon.color.applyNearestSwatch` record no undo step when they change nothing, for example
 `edit.colors.invert` with `fill: false` and `stroke: false`, or a Blend whose objects already have the graded fills.
-`edit.colors.saturate` needs `intensity`, a number from -100 to 100 (a number outside the range counts as its nearest
-end). Without one, or with `null`, it answers `` missing number `intensity` ``; with a value that is not a number, such as
+`edit.colors.saturate` needs `intensity`, a number from -100 to 100 (a number outside the range is an error). Without one, or with `null`, it answers `` missing number `intensity` ``; with a value that is not a number, such as
 `"40"`, it answers `` `intensity` must be a number, not "40" ``. Either way it changes nothing.
 The `edit.colors.*` commands other than `edit.colors.toIndexed`, `edit.colors.overprintBlack` and
 `addon.color.filter` answer a `fill`, `stroke`, `includeImages`, `includePatterns`, `convert`, `remove`,
@@ -14096,8 +14111,8 @@ run's) in `stroke.set` terms. `stroke.set` on a group leaves the images and symb
 
 A document symbol can sit in a line of type like a character (beyond Illustrator; like InDesign's inline
 anchored objects), e.g. mana symbols in card rules text. `text.insertInline {id?, at?, symbol?, scale?: 1,
-shift?: 0}` inserts one at byte offset `at` (default: the Type tool's selection, which it replaces) of text `id`
-(default: the text being edited), showing `symbol` (default: the Symbols panel's current symbol) → `{id, caret}`;
+shift?: 0}` inserts one at byte offset `at` (default: the Type tool's selection, which it replaces; past the end of the text: an
+error) of text `id` (default: the text being edited), showing `symbol` (default: the Symbols panel's current symbol) → `{id, caret}`;
 Type → Insert Inline Symbol does the same at the caret. The graphic is one character, U+FFFC, in a run of its own:
 `text.getRange` reports it as `{text: "\uFFFC", style, inline: {symbol, scale, baseline_shift}}`, plain text (and
 copied text) shows U+FFFC, and `text.editRange` with styled `runs` can insert one. Typing over it, Backspace and
@@ -14573,9 +14588,9 @@ allow for rounding, so turning or mirroring a Repeater keeps the copies on the e
 With `scaling: "backdropContent"`, each copy samples the boundary artwork at its center; a center on the edge of the
 sampled area reads the artwork at that edge, and a center outside it reads white. White gives
 `scaleMin` (default 20 percent) and black gives `scaleMax` (default 100 percent), with intermediate
-tones scaled in between. The two percentages are clamped to 0–1000 and the minimum must be at most
+tones scaled in between. The two percentages are from 0 to 1000 (outside, an error) and the minimum must be at most
 the maximum. `rotateByTone: true` adds rotation from zero for white to `toneRotation` for black
-(positive degrees turn clockwise, 45 by default, clamped to −360–360). `colorizer: "backdropContent"` gives each vector
+(positive degrees turn clockwise, 45 by default, from −360 to 360; outside, an error). `colorizer: "backdropContent"` gives each vector
 copy the color it reads. Direct copies and symbol copies both replace gradient paints and paint on type paths.
 `scaling: "none"` and `colorizer: "none"` are the defaults. The boundary is
 sampled over white using the document's color profiles. Release keeps the boundary's appearance.
@@ -26922,7 +26937,7 @@ paragraphs a `start` / `end` range touches), which apply while `hyphenate` is on
 A letter and the combining marks that compose with it count as one letter. In English and the Indian languages each
 character counts.
 
-The letter and line counts are rounded, and every value is clamped to its range. Preferences › Hyphenation › Exceptions still decide the breaks of a
+The letter and line counts are rounded, and a value outside its range is an error. Preferences › Hyphenation › Exceptions still decide the breaks of a
 listed word. The options are saved with the paragraph (`hyphenation` in `para`) only when they differ from the
 defaults, and paragraph styles carry them (`paraStyle.new {attrs: {hyphenation: {words_longer_than: 8}}}`). One undo
 step. `ui.hyphenation` opens the Hyphenation dialog on the values the Paragraph panel shows; OK sends the values that
@@ -27167,7 +27182,7 @@ paragraphs a `start` / `end` range touches), in percent:
   `{min?, desired?, max?}` (the values not given are kept). Desired applies to every line: word spaces are that share
   of the font's word space, each letter followed by another is followed by that share of a word space, and glyphs are
   that wide. A justified line may move them between Minimum and Maximum to fill its measure: word spacing first, then
-  letter spacing, then glyph scaling; past all three its word spaces take the rest. Values are clamped to their range,
+  letter spacing, then glyph scaling; past all three its word spaces take the rest. A value outside its range is an error,
   and Minimum ≤ Desired ≤ Maximum must hold in every paragraph afterwards, or nothing changes and the command fails.
 - `autoLeading` (0 to 500, default 120): the leading of characters whose leading is Auto, as a share of their size.
 - `singleWordJustification` (`"fullJustify"` (default), `"alignLeft"`, `"alignCenter"` or `"alignRight"`): how a

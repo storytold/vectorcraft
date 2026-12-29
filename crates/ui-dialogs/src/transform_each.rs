@@ -569,6 +569,11 @@ pub fn open(app: &mut VectorcraftApp) {
     let shared = shared_size(app, app.session().general_unit());
     let lengths = crate::canvas::general_lengths(app); // PLAN: assumed path of cv.B5b
     let mut f = opening_fields(app, &ctx);
+    // A move kept from a larger canvas can be past the limit of this one.
+    let reach = move_limit.get();
+    for key in ["moveH", "moveV"] {
+        f.set(key, num(&f, key, 0.0).clamp(-reach, reach));
+    }
     for (key, side) in SHARED.into_iter().zip([shared.0, shared.1]) {
         if let Some(side) = side {
             f.set(key, side);

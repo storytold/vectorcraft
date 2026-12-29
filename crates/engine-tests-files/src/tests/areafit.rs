@@ -27,8 +27,10 @@ fn area_options_set_and_report_the_fit() {
     assert!((0.2..1.0).contains(&f), "{f}");
     assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 20.0 });
     assert_eq!(text(&s, id).runs[0].style.size, 12.0, "the stored size stays");
-    // The minimum alone, clamped; the object form; and bad values.
-    s.execute("text.areaOptions", &json!({"fitMinPercent": 3})).unwrap();
+    // The minimum alone, refused past its limit and clamped in a saved step; the object form; and bad values.
+    assert!(s.execute("text.areaOptions", &json!({"fitMinPercent": 3})).is_err());
+    assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 20.0 });
+    s.replay("text.areaOptions", &json!({"fitMinPercent": 3})).unwrap();
     assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 10.0 });
     s.execute("text.areaOptions", &json!({"fit": {"shrinkText": {"minPercent": 95}}})).unwrap();
     assert_eq!(text(&s, id).area.fit, AreaFit::ShrinkText { min_percent: 95.0 });

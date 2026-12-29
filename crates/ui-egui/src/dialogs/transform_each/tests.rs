@@ -88,6 +88,18 @@ fn a_link_that_opens_on_keeps_the_proportions_it_opens_on() {
     assert_eq!(number(&h, "scaleV"), 100.0, "the other scale followed at the proportions it opened on");
 }
 
+/// A move kept from an infinite canvas opens at the farthest move the canvas of this document takes.
+#[test]
+fn a_kept_move_past_the_limit_opens_at_the_limit() {
+    let (app, _) = square_app();
+    let mut h = start(app);
+    let kept = DialogFields::from_pairs([("moveH", FieldValue::Number(12_000_000.0)), ("moveV", FieldValue::Number(-20.0))]);
+    set_saved_value(&h.ctx, &EACH_KEY, Some(kept));
+    open(h.state_mut());
+    h.run_steps(2);
+    assert_eq!((number(&h, "moveH"), number(&h, "moveV")), (10_000_000.0, -20.0));
+}
+
 /// #1732: the dialog opens on the values it was last confirmed with (as Move and Offset Path
 /// do), but never on Copy.
 #[test]

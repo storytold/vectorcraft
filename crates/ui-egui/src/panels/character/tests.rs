@@ -591,6 +591,11 @@ fn a_change_runs_its_commands_with_the_panels_params() {
         ("Size", CharacterChange::Size(24.0), |v| near(v.size, 24.0)),
         ("Leading(Auto)", CharacterChange::Leading(Leading::Auto), |v| matches!(v.leading, Some(Leading::Auto))),
         ("Leading past the maximum", CharacterChange::Leading(Leading::Fixed(6000.0)), |v| matches!(v.leading, Some(Leading::Fixed(5000.0)))),
+        ("Tracking past the maximum", CharacterChange::Tracking(12_000.0), |v| near(v.tracking, 10_000.0)),
+        ("Kerning past the minimum", CharacterChange::Kerning(Kerning::Manual(-2000.0)), |v| matches!(v.kerning, Some(Kerning::Manual(-1000.0)))),
+        ("VerticalScale past the maximum", CharacterChange::VerticalScale(20_000.0), |v| near(v.vertical_scale, 10_000.0)),
+        ("HorizontalScale past the minimum", CharacterChange::HorizontalScale(0.0), |v| near(v.horizontal_scale, 1.0)),
+        ("BaselineShift past the maximum", CharacterChange::BaselineShift(2000.0), |v| near(v.baseline_shift, 1296.0)),
         ("Caps(SmallCaps)", CharacterChange::Caps(Caps::SmallCaps), |v| matches!(v.caps, Some(Caps::SmallCaps))),
         ("Position(Superscript)", CharacterChange::Position(BaselinePosition::Superscript), |v| {
             matches!(v.position, Some(BaselinePosition::Superscript))

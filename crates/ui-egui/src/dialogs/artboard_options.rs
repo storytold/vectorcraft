@@ -629,10 +629,10 @@ fn place_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, s: &Setup, (was, w0, h0
         TextField::new(name.clone(), Bind::bound(&mut v.name)).show(ui);
     });
     if let Some(w) = length_row(ui, tl!("Width:"), "width", v.width, lengths) {
-        v.width = w;
+        v.width = w.max(1.0);
     }
     if let Some(h) = length_row(ui, tl!("Height:"), "height", v.height, lengths) {
-        v.height = h;
+        v.height = h.max(1.0);
     }
     let (w, h) = (v.width, v.height);
     if !picked && (w != w0 || h != h0) {

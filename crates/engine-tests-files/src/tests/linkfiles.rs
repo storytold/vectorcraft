@@ -521,5 +521,11 @@ fn junk_search_params_never_fail_internally() {
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
-    assert!(started > 30, "only {started} searches started");
+    assert!(started > 20, "only {started} searches started");
+    for seconds in [0.5, 601.0] {
+        let e = s.execute("links.findFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`maxSeconds` must be from 1 to 600, not {seconds}")), "{e}");
+    }
+    s.execute("links.findFiles", &json!({"folder": root, "maxSeconds": 600})).unwrap();
+    assert_ne!(finished(&mut s)["state"], "searching");
 }

@@ -193,11 +193,14 @@ fn tool_artboard(app: &VectorcraftApp) -> Option<(usize, Rect)> {
 }
 
 /// Where an artboard goes when the panel sets its X, Y, W or H: the reference point `refi` moves to
-/// the new X/Y or stays put while the size changes (both sides together when `link` is on).
+/// the new X/Y or stays put while the size changes (both sides together when `link` is on). A side
+/// that changes becomes at least 1 pt, the shortest an artboard takes.
 pub fn artboard_rect(r: Rect, refi: usize, x: Option<f64>, y: Option<f64>, w: Option<f64>, h: Option<f64>, link: bool) -> Rect {
     let rp = craft_geom::reference_point(r, refi);
     let (w0, h0) = (r.width(), r.height());
     let (nw, nh) = if link { constrained(w0, h0, w, h) } else { (w.unwrap_or(w0), h.unwrap_or(h0)) };
+    let side = |new: f64, old: f64| if new == old { new } else { new.max(1.0) };
+    let (nw, nh) = (side(nw, w0), side(nh, h0));
     // Where the reference point sits across the box (0, ½ or 1 of each side).
     let fx = if w0 > 1e-9 { (rp.x - r.x0) / w0 } else { 0.0 };
     let fy = if h0 > 1e-9 { (rp.y - r.y0) / h0 } else { 0.0 };

@@ -21,8 +21,8 @@ use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
 use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
-    CommandSpec, EngineError, MaskPixels, Result, Session, at_least, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command,
-    has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, switch_or,
+    CommandSpec, EngineError, MaskPixels, Result, Session, at_least, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, fileio,
+    find_command, has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, -100000..100000, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, up to 10000000, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +; moves up to twice the farthest coordinate of the canvas, at least 10000000; a scale or move past its limit is an error), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
             has_selection,
             transform_each
         ),
@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Object Mosaic…",
             ["Object"],
             None,
-            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles, 0 or more), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
+            "{columns=10, rows=10 (whole numbers 1..1000, outside it an error), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles, 0 or more), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
             has_image,
             object_mosaic
         ),
@@ -648,8 +648,8 @@ pub(crate) fn transform_each_again(s: &mut Session, p: &Value) -> Result<Value> 
 }
 
 /// The params of a Transform Each as Transform Again repeats it: a given `repeaterExtent` as whether it applied, and
-/// without it each Repeater follows its own choice again. A `reference` or `seed` outside its range, which only a
-/// saved step has, is the one the step was run with.
+/// without it each Repeater follows its own choice again. A `reference`, `seed`, scale or move outside its range, which
+/// only a saved step has, is the one the step was run with.
 pub(crate) fn repeated_each_params(p: &Value) -> Value {
     let mut params = p.clone();
     if let Some(params) = params.as_object_mut() {
@@ -667,7 +667,30 @@ pub(crate) fn repeated_each_params(p: &Value) -> Value {
     } else if seed_overflow(p).is_some() {
         params["seed"] = json!(u64::MAX);
     }
+    for (key, limit) in each_limits(bool_or(p, "relative", true)) {
+        if let Some(v) = number(key).filter(|v| v.abs() > limit) {
+            params[key] = json!(limit.copysign(v));
+        }
+    }
     params
+}
+
+/// Transform Each's numbers that have a limit, each with the largest value it takes in either direction, which keeps
+/// coordinates finite. `scaleH` and `scaleV` are percentages when `relative`, otherwise points.
+fn each_limits(relative: bool) -> [(&'static str, f64); 4] {
+    let scale = if relative { 100_000.0 } else { MAX_ABSOLUTE };
+    let reach = transform_each_move_limit(crate::coord_limit());
+    [("scaleH", scale), ("scaleV", scale), ("moveH", reach), ("moveV", reach)]
+}
+
+/// Transform Each's `scaleH`, `scaleV`, `moveH` and `moveV`, `None` for one that `p` leaves out. A number past its
+/// [`each_limits`] is an error.
+fn each_numbers(p: &Value, relative: bool) -> Result<[Option<f64>; 4]> {
+    let mut out = [None; 4];
+    for (slot, (key, limit)) in out.iter_mut().zip(each_limits(relative)) {
+        *slot = param_in(p, key, (-limit, limit), "object.transformEach")?;
+    }
+    Ok(out)
 }
 
 /// The last point of the 9-point grid that Transform Each's `reference` counts from 0.
@@ -710,21 +733,14 @@ fn each_seed(p: &Value) -> Result<u64> {
 /// repeats; a dialog's preview records it as it commits (`Session::commit_interaction`).
 fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let roots = selected_roots(s)?;
-    check_numbers(p, &["scaleH", "scaleV", "moveH", "moveV", "rotate"], "object.transformEach")?;
+    check_numbers(p, &["rotate"], "object.transformEach")?;
     // Relative (the default) scales each object by a percentage of its own size; Absolute
     // (`relative: false`, the dialog's Absolute) takes each object to the width and height given,
     // a side left out staying as it is.
     let relative = switch_or(p, "relative", true, "object.transformEach")?;
-    // Bounded so coordinates stay finite (and the document stays serializable).
-    let given = |key: &str| p.get(key).filter(|v| !v.is_null()).and_then(Value::as_f64).map(|v| v.clamp(-MAX_ABSOLUTE, MAX_ABSOLUTE));
-    let (sh, sv) = if relative {
-        (Some(f64_or(p, "scaleH", 100.0).clamp(-100_000.0, 100_000.0)), Some(f64_or(p, "scaleV", 100.0).clamp(-100_000.0, 100_000.0)))
-    } else {
-        (given("scaleH"), given("scaleV"))
-    };
-    let reach = transform_each_move_limit(crate::coord_limit());
-    let mh = f64_or(p, "moveH", 0.0).clamp(-reach, reach);
-    let mv = f64_or(p, "moveV", 0.0).clamp(-reach, reach);
+    let [sh, sv, mh, mv] = each_numbers(p, relative)?;
+    let (sh, sv) = if relative { (sh.or(Some(100.0)), sv.or(Some(100.0))) } else { (sh, sv) };
+    let (mh, mv) = (mh.unwrap_or(0.0), mv.unwrap_or(0.0));
     let rot = f64_or(p, "rotate", 0.0);
     let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
     let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
@@ -1416,8 +1432,8 @@ fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
     if !st.doc.images.get(&im.key).is_some_and(|b| !b.bytes.is_empty()) {
         return Err(bad(C, "the image has no embedded pixels"));
     }
-    let mut cols = whole_or(p, "columns", 10, C)?.clamp(1, 1000) as u32;
-    let mut rows = whole_or(p, "rows", 10, C)?.clamp(1, 1000) as u32;
+    let count = |key: &str| in_range(whole_or(p, key, 10, C)? as f64, key, (1.0, 1000.0), C).map(|n| n as u32);
+    let (mut cols, mut rows) = (count("columns")?, count("rows")?);
     let gray = switch_or(p, "gray", false, C)?;
     let percentages = switch_or(p, "percentages", false, C)?;
     // A side named "width" (true) or "height" (false), as `constrain` and `useRatio` take it.
