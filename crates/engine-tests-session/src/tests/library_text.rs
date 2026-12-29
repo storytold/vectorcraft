@@ -94,8 +94,8 @@ fn a_text_item_is_placed_without_its_styles() {
     assert!((center.x - 150.0).abs() < 0.01 && (center.y - 120.0).abs() < 0.01, "{center:?}");
 }
 
-/// Placed without styles, the text looks as new type of the document it is placed in does, and is
-/// centered at its size there.
+/// Placed without styles, the text takes the Normal styles and the black of the document it is placed
+/// in, and is centered at its size there.
 #[test]
 fn a_text_item_without_its_styles_takes_the_documents_normal_styles() {
     let (mut s, _) = sale();

@@ -422,12 +422,13 @@ fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Re
             }
             // Font units run y down in the glyph's transform: the bar's top is `offset` above the pen.
             // The pen stands where the glyph does without the font's own offsets, so a bar that a
-            // raised mark starts stays with the letters. A turned glyph's bar stays along the line.
+            // raised mark starts stays with the letters. A turned glyph's bar stays along the line,
+            // and its pen without the lift of the font's pair.
             let xf = g.xf * g.unturned;
-            let pen = xf * g.pivot;
+            let pen = g.pivot + Vec2::new(0.0, g.pair_rise);
             let at = |units: f64| match inline_em {
-                Some(em) => pen.y + units * em / face.units_per_em(),
-                None => (xf * (g.pivot + Vec2::new(0.0, units))).y,
+                Some(em) => (xf * pen).y + units * em / face.units_per_em(),
+                None => (xf * (pen + Vec2::new(0.0, units))).y,
             };
             let (top, bottom) = (at(-offset), at(-offset + thickness));
             let bar = Rect::new(x0, top.min(bottom), x1, top.max(bottom));

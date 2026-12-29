@@ -520,8 +520,8 @@ fn a_pasted_graph_brings_and_follows_its_label_styles_and_paints() {
     assert_eq!(graph_links(&s, ids_of(&v)[0]), (vec!["Brand".to_string(); 4], None, None));
 }
 
-/// Text pasted without formatting looks as new type of the document does: its Normal styles, its
-/// language and its black, whatever a swatch the copied objects use has for a color there.
+/// Text pasted without formatting takes the document's Normal styles, its language and its black,
+/// whatever a swatch the copied objects use has for a color there.
 #[test]
 fn text_pasted_without_formatting_takes_the_documents_normal_styles() {
     let mut s = session();
