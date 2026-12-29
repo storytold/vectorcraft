@@ -9,7 +9,8 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use kurbo::{Affine, Rect, Vec2};
@@ -223,17 +224,30 @@ fn covers(measure: &Measure, n: &Node, r: Rect) -> bool {
     any
 }
 
+/// Most objects inside one another, as symbols in the art of symbols, that [`Blanks`] looks at by the art
+/// they draw for the Crop Marks in them.
+const MAX_MARKED_ART: usize = 8;
+
 /// Finds the regions that no art prints in, for Skip Blank Artboards.
 struct Blanks<'a> {
     doc: &'a Document,
     measure: Measure<'a>,
     /// The objects left to look at. Those past them count as drawing.
     left: usize,
+    /// How many objects inside one another are looked at by the art they draw
+    /// ([`Self::marked_art_draws`]).
+    depth: usize,
+    /// That art and its map to the document, by the object's address. `None` for an object that is
+    /// looked at as a whole.
+    marked: HashMap<*const Node, Option<Rc<(Node, Affine)>>>,
+    /// Whether the art of the symbols looked at holds Crop Marks, by their names.
+    marked_symbols: HashMap<String, bool>,
 }
 
 impl<'a> Blanks<'a> {
     fn new(doc: &'a Document) -> Self {
-        Self { doc, measure: Measure::new(doc), left: vectorcraft_effects::MAX_LOOKED_AT }
+        let left = vectorcraft_effects::MAX_LOOKED_AT;
+        Self { doc, measure: Measure::new(doc), left, depth: 0, marked: HashMap::new(), marked_symbols: HashMap::new() }
     }
 
     /// Does no art draw in `r`? [`has_art`] can count art there that draws nothing, such as fully
@@ -271,8 +285,7 @@ impl<'a> Blanks<'a> {
 
     /// [`Self::draws`] without the opacity mask of `n` itself. The members of layers and groups are
     /// looked at one by one, inside their clipping path. A symbol instance or live object draws
-    /// wherever its box is, also when only Crop Marks inside it draw. So do the copies that a Transform
-    /// effect makes of an object with its marks.
+    /// wherever its box is, unless there are Crop Marks inside it ([`Self::marked_art_draws`]).
     fn draws_unmasked(&mut self, n: &Node, r: Rect) -> bool {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
             return self.draws_in_its_box(n, r);
@@ -319,12 +332,8 @@ impl<'a> Blanks<'a> {
             Some(clip) => {
                 // The clipping path draws only the parts it paints as a clip.
                 let paint = clip.clip_paint();
-                // The document doesn't hold these objects, so what is measured by their addresses
-                // isn't kept.
-                let measured = self.measure.measured.take();
-                let painted = [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.draws(p, r));
-                self.measure.measured.replace(measured);
-                if painted {
+                let parts = [&paint.background, &paint.fill, &paint.stroke];
+                if self.apart(|blanks| parts.into_iter().flatten().any(|p| blanks.draws(p, r))) {
                     return true;
                 }
                 let Some(shown) = clip.clip_box(Some(&self.measure.roomy)).map(|b| b.intersect(r)).filter(|b| b.area() > 0.0) else {
@@ -361,7 +370,222 @@ impl<'a> Blanks<'a> {
                 paint.effects.clone_from(&without_outer_crop_marks(&frame).appearance.effects);
             }
         }
+        if let Some(draws) = self.marked_art_draws(n, &unmarked, r) {
+            return draws;
+        }
         self.reaches(n, r) && self.art_draws(&unmarked)
+    }
+
+    /// Whether the art of `n` draws in `r` when there are Crop Marks inside it: around the objects in a
+    /// live object, layer, group or symbol, and around each copy that a Transform effect makes.
+    /// `unmarked` is `n` without the Crop Marks around all of it. Each object of the art is looked at where
+    /// it is drawn. The art is made once for all the artboards. `None` without such marks, and where the
+    /// art can't be looked at one object at a time.
+    fn marked_art_draws(&mut self, n: &Node, unmarked: &Node, r: Rect) -> Option<bool> {
+        if self.depth >= MAX_MARKED_ART || self.left == 0 {
+            return None;
+        }
+        let (marked, from_cache) = match self.marked.get(&std::ptr::from_ref(n)) {
+            Some(kept) => (kept.clone()?, true),
+            None => {
+                let made = if self.holds_marks(unmarked) {
+                    if self.marked_extent_misses(unmarked, r) {
+                        return Some(false);
+                    }
+                    self.marked_art(unmarked).map(Rc::new)
+                } else {
+                    None
+                };
+                self.marked.insert(n, made.clone());
+                (made?, false)
+            }
+        };
+        let (art, placed) = &*marked;
+        let to_art = placed.inverse();
+        if !to_art.is_finite() {
+            return None;
+        }
+        // The box of `r` in the coordinates of turned or skewed art is larger than `r`.
+        let [a, b, c, d, ..] = placed.as_coeffs();
+        let upright = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+        if !upright && from_cache && self.marked_extent_misses(unmarked, r) {
+            return Some(false);
+        }
+        self.depth += 1;
+        let draws = self.apart(|blanks| blanks.draws(art, to_art.transform_rect_bbox(r)));
+        self.depth -= 1;
+        // Raster effects on the whole object can paint between the evaluated members.
+        Some(draws || ((self.effects_draw(n) || self.effects_draw(art)) && self.reaches(n, r) && self.art_draws(unmarked)))
+    }
+
+    /// Whether the known extent of the art and its Crop Marks misses `r`.
+    fn marked_extent_misses(&self, n: &Node, r: Rect) -> bool {
+        let mut left = vectorcraft_effects::MAX_LOOKED_AT;
+        self.marked_extent(n, 0, &mut left).is_some_and(|b| !overlaps(b, r))
+    }
+
+    /// A conservative box for art and Crop Marks that can be bounded without expanding the artwork.
+    /// Preview bounds leave out standalone marks and can strip marks carried by copies.
+    fn marked_extent(&self, n: &Node, depth: usize, left: &mut usize) -> Option<Rect> {
+        use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
+        use vectorcraft_effects::{CROP_MARKS, transform_translation};
+        *left = left.checked_sub(1)?;
+        if depth >= MAX_MARKED_ART || n.projection().is_some() || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible)) {
+            return None;
+        }
+        let mut b = match &n.kind {
+            NodeKind::Path { .. } if vectorcraft_brush::reach(&self.measure.roomy, n) == 0.0 => n.visual_bounds()?,
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.clips() && !n.appearance.paints_members() => {
+                let mut boxes = children.iter().map(|c| self.marked_extent(c, depth + 1, left));
+                let first = boxes.next()??;
+                boxes.try_fold(first, |b, c| Some(b.union(c?)))?
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let extras = n.extras();
+                if has_own_effects_but(n, &|e| e.id == CROP_MARKS)
+                    || !extras.symbol_overrides.is_empty()
+                    || extras.plate_override_fills.is_some()
+                    || extras.plate_override_strokes.is_some()
+                    || n.art_stroke_scale() != 1.0
+                    || self.doc.symbol_nine_slice(symbol).is_some()
+                {
+                    return None;
+                }
+                let art = &self.measure.symbols.symbol(symbol)?.art;
+                xf.transform_rect_bbox(self.marked_extent(art, depth + 1, left)?)
+            }
+            _ => return None,
+        };
+        for e in n.appearance.effects.iter().filter(|e| e.visible) {
+            if e.id == CROP_MARKS {
+                // Marks on an instance use its document-space visual box.
+                if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    b = b.union(n.visual_bounds_with(&self.measure.symbols)?);
+                }
+                let style = e.params.get("style").and_then(|s| MarkStyle::parse(s.as_str()?)).unwrap_or_default();
+                let reach = TrimMarks::of(style).reach();
+                b = b.inflate(reach, reach);
+            } else {
+                let (step, copies) = transform_translation(e)?;
+                b = b.union(b + step * copies.max(1) as f64);
+            }
+        }
+        [b.x0, b.y0, b.x1, b.y1].into_iter().all(f64::is_finite).then_some(b)
+    }
+
+    /// What `look` gives for objects that the document doesn't hold: what is found by their addresses
+    /// isn't kept.
+    fn apart<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
+        let measured = self.measure.measured.take();
+        let marked = std::mem::take(&mut self.marked);
+        let found = look(self);
+        self.measure.measured.replace(measured);
+        self.marked = marked;
+        found
+    }
+
+    /// The art that `n` draws, for [`Self::marked_art_draws`], and the map from its coordinates to those
+    /// of `n`. The objects made come off [`Self::left`].
+    fn marked_art(&mut self, n: &Node) -> Option<(Node, Affine)> {
+        use vectorcraft_doc::symbol_overrides::{dynamic_art, instance_art};
+        use vectorcraft_effects as effects;
+        let doc = Some(self.doc);
+        let other_art = effects::exports_three_d(n) || effects::has_vector_bevel(n) || effects::addons::halftone::has_halftone(n);
+        if other_art || n.projection().is_some() {
+            return None;
+        }
+        let reshaped = effects::has_geometry(&n.appearance.effects);
+        let plain = !has_own_effects_but(n, &|e| e.id == effects::CROP_MARKS);
+        let symbol = match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => Some((self.measure.symbols.symbol(symbol)?, *xf)),
+            _ => None,
+        };
+        if let Some((symbol, xf)) = symbol.filter(|_| plain) {
+            // The 9-slice guides of a symbol scale parts of its art differently.
+            if self.doc.symbol_nine_slice(&symbol.name).is_some() || !self.spend(symbol.art.count_with_masks()) {
+                return None;
+            }
+            return Some((instance_art(&symbol.art, n), xf));
+        }
+        let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. });
+        if live && plain {
+            let art = effects::measuring_effects(|| effects::expanded_live_group_charged(doc, n, &mut self.left));
+            return art.map(|(art, _)| (art, Affine::IDENTITY));
+        }
+        if !reshaped {
+            return None;
+        }
+        let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+        let made = || {
+            let art = effects::measuring_effects(|| match symbol {
+                Some((symbol, _)) => effects::instance_as_drawn(doc, n, Some(&dynamic_art(&symbol.art, n))),
+                None if container => effects::evaluate_container(doc, n),
+                None => effects::reshape(doc, n, None),
+            });
+            let count = art.as_ref().map_or(0, Node::count_with_masks);
+            (art, count)
+        };
+        let mut art = vectorcraft_doc::live::with_inner_placement_work(&mut self.left, made)?.0?;
+        // The copies in the art have their marks as lines.
+        art.appearance.effects.retain(|e| e.id != effects::CROP_MARKS);
+        Some((art, Affine::IDENTITY))
+    }
+
+    /// Takes `count` objects off [`Self::left`], when that many are left.
+    fn spend(&mut self, count: usize) -> bool {
+        let left = self.left.checked_sub(count);
+        self.left = left.unwrap_or(self.left);
+        left.is_some()
+    }
+
+    /// Whether `n`, an object in it or the art of a symbol that they show has visible Crop Marks.
+    fn holds_marks(&mut self, n: &Node) -> bool {
+        let mut shown = vec![];
+        Self::marks_and_symbols(n, |name| shown.push(name.to_owned())) || shown.iter().any(|name| self.symbol_holds_marks(name))
+    }
+
+    /// Whether the objects in `n` have visible Crop Marks. Calls `show` for each symbol they show.
+    fn marks_and_symbols(n: &Node, mut show: impl FnMut(&str)) -> bool {
+        let mut found = false;
+        n.walk(&mut |c| {
+            found |= vectorcraft_effects::has_crop_marks(c);
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+                show(symbol);
+            }
+        });
+        found
+    }
+
+    /// [`Self::holds_marks`] of the art of symbol `name`.
+    fn symbol_holds_marks(&mut self, name: &str) -> bool {
+        if let Some(&holds) = self.marked_symbols.get(name) {
+            return holds;
+        }
+        // Each pending name carries the length of its parent path in the depth-first walk.
+        let mut pending = vec![(name.to_owned(), 0)];
+        let mut seen = HashSet::new();
+        let mut path = Vec::new();
+        while let Some((name, depth)) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            path.truncate(depth);
+            path.push(name.clone());
+            let holds = self.marked_symbols.get(&name).copied().unwrap_or_else(|| {
+                self.measure
+                    .symbols
+                    .symbol(&name)
+                    .is_some_and(|symbol| Self::marks_and_symbols(&symbol.art, |child| pending.push((child.to_owned(), depth + 1))))
+            });
+            if holds {
+                // Every symbol on this path reaches the marks.
+                self.marked_symbols.extend(path.into_iter().map(|name| (name, true)));
+                return true;
+            }
+        }
+        // An exhausted walk rules out marks for every visited symbol, including cycles.
+        self.marked_symbols.extend(seen.into_iter().map(|name| (name, false)));
+        false
     }
 
     /// Does a line of the Crop Marks around `n` reach into `r`? The marks print also where nothing else
@@ -397,11 +621,11 @@ impl<'a> Blanks<'a> {
     }
 
     fn art_draws(&mut self, n: &Node) -> bool {
-        let Self { doc, measure, left } = self;
+        let Self { doc, measure, left, .. } = self;
         vectorcraft_effects::art_draws(doc, n, false, left, &mut |path, st, left| measure.brushes.art_along(doc, path, st, left))
     }
 
-    /// Do raster effects of the layer or group `n` draw where its art doesn't?
+    /// Do raster effects of `n` draw where its art doesn't?
     fn effects_draw(&mut self, n: &Node) -> bool {
         vectorcraft_effects::raster_effects_draw(self.doc, n, false, &mut self.left, &mut |_, _, _| None)
     }
