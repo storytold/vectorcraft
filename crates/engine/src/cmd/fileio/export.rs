@@ -343,7 +343,8 @@ pub(crate) enum HiddenArtwork {
     /// PDF writes the hidden layers of the document and leaves out other hidden objects, among them the
     /// hidden layers in symbols, patterns and placed files.
     PdfLayers,
-    /// DXF and DWG write hidden layers wherever they are and leave out other hidden objects.
+    /// DXF and DWG write the hidden layers of the document and those in symbols, and leave out other
+    /// hidden objects.
     Layers,
     /// Every hidden object is written.
     Included,

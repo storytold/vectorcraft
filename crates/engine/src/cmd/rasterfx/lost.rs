@@ -4,11 +4,12 @@
 //! limit made coarser than they were asked for.
 
 use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Rect;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
+use vectorcraft_doc::swatches::{node_paints, node_paints_mut, walk_with_masks};
 use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_render::DecodeFailures;
 
@@ -164,12 +165,29 @@ impl LostImages {
         })
     }
 
-    /// The losses of `objects`, and those of pieces that belong to no object of `art`. Those of objects
-    /// in placed files that show in no written art are left out, whatever their ids.
+    /// The losses of `objects`, and those of pieces that belong to no object of `art` or of the placed
+    /// file they were made in. Those of objects in placed files that show in no written art are left
+    /// out, whatever their ids. The objects of a file have ids of the file's own, which can be higher
+    /// than those of `art`.
     fn written<'a>(&'a self, art: &Document, objects: &'a PrintedObjects) -> impl Iterator<Item = &'a DecodeFailures> {
         let first_new_id = art.peek_next_id();
         let shown = move |loss: &ObjectLoss| loss.file.as_ref().is_none_or(|file| !objects.unshown_files.contains(file));
-        let written = move |loss: &&ObjectLoss| shown(loss) && (objects.ids.contains(&loss.id) || loss.id.0 >= first_new_id);
+        let is_new = move |loss: &ObjectLoss| loss.id.0 >= first_new_id && !objects.ids.contains(&loss.id);
+        // The ids that no object of the document has, by the file that the loss is in, without those of
+        // the objects of that file.
+        let mut pieces: HashMap<Option<&'a str>, HashSet<_>> = HashMap::new();
+        for loss in self.by_object.iter().filter(|loss| shown(loss) && is_new(loss)) {
+            pieces.entry(loss.file.as_deref()).or_default().insert(loss.id);
+        }
+        for (file, ids) in &mut pieces {
+            if let Some(Some(art)) = file.and_then(|file| objects.files.get(file)) {
+                walk_with_masks(art, &mut |n| {
+                    ids.remove(&n.id);
+                });
+            }
+        }
+        let is_piece = move |loss: &ObjectLoss| pieces.get(&loss.file.as_deref()).is_some_and(|ids| ids.contains(&loss.id));
+        let written = move |loss: &&ObjectLoss| shown(loss) && (objects.ids.contains(&loss.id) || is_piece(loss));
         self.by_object.iter().filter(written).map(|loss| &loss.images)
     }
 
@@ -387,6 +405,39 @@ mod tests {
             let mut warnings = vec![];
             lost_by(shared, file, Which::All).note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings, expected, "{file:?} over {area:?}");
+        }
+    }
+
+    /// The objects of a placed file have higher ids than the document gives out. A loss of one is noted
+    /// where that object shows. A loss of a piece that is no object of the file is noted where any of
+    /// the file shows.
+    #[test]
+    fn a_loss_in_a_placed_file_with_high_ids_is_noted_where_its_object_shows() {
+        let key = "engine-file-lost-image-high-ids";
+        let mut file = Document::new(100.0, 100.0);
+        let (near, far, piece) = (NodeId(60), NodeId(61), NodeId(95));
+        let art = [(near, 0.0), (far, 60.0)].map(|(id, moved)| {
+            let mut n = blurred_missing_image(&mut file);
+            n.id = id;
+            if let NodeKind::Image(image) = &mut n.kind {
+                image.xf = Affine::translate((10.0 + moved, 10.0 + moved));
+            }
+            n
+        });
+        let (doc, _) = placing(key, 64, file, art.into());
+        assert!(doc.peek_next_id() < near.0);
+
+        let (near_area, far_area) = (Rect::new(0.0, 0.0, 45.0, 45.0), Rect::new(55.0, 55.0, 100.0, 100.0));
+        for (id, area, expected) in [
+            (near, near_area, vec![UNDECODED]),
+            (far, near_area, vec![]),
+            (near, far_area, vec![]),
+            (far, far_area, vec![UNDECODED]),
+            (piece, near_area, vec![UNDECODED]),
+        ] {
+            let mut warnings = vec![];
+            lost_by(id, Some(key), Which::All).note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
+            assert_eq!(warnings, expected, "{id:?} over {area:?}");
         }
     }
 

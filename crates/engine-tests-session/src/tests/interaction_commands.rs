@@ -3503,6 +3503,216 @@ fn a_move_stops_lining_up_with_art_hidden_during_the_drag() {
     }
 }
 
+/// With Select Newly Drawn Objects off, a command during the drag that places a Pen anchor leaves that anchor the Pen's
+/// own pick, so finishing the path selects again what was selected before it. Undo keeps the drag as a step first, and
+/// Redo brings the pick back.
+#[test]
+fn a_command_during_a_pen_drag_leaves_the_new_anchor_the_pens_own_pick() {
+    for real_time in [true, false] {
+        for undoes in [false, true] {
+            let at = format!("real time {real_time}, undoes {undoes}");
+            let (mut s, other) = session(real_time);
+            s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+            s.select_tool("pen", view()).unwrap();
+            for (x, y) in [(300.0, 300.0), (350.0, 300.0)] {
+                pointer(&mut s, PointerKind::Down, x, y);
+                pointer(&mut s, PointerKind::Up, x, y);
+            }
+            let path = s.doc().unwrap().selection.objects[0];
+            pointer(&mut s, PointerKind::Down, 350.0, 350.0);
+            pointer(&mut s, PointerKind::Drag, 370.0, 360.0);
+            if undoes {
+                s.execute("edit.undo", &json!({})).unwrap();
+                s.execute("edit.redo", &json!({})).unwrap();
+            } else {
+                s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+            }
+            pointer(&mut s, PointerKind::Up, 370.0, 360.0);
+            let selection = &s.doc().unwrap().selection;
+            assert_eq!(selection.objects, [path], "{at}");
+            assert_eq!(selection.pen_endpoint.0, Some((path, (0, 2))), "{at}");
+            s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, [], "{at}: nothing was selected before the path");
+        }
+    }
+}
+
+/// A command or a patch that locks the path the Pen is adding to: the drag adds no anchor, also when it goes on.
+#[test]
+fn a_pen_drag_adds_no_anchor_to_a_path_locked_during_it() {
+    for real_time in [true, false] {
+        for patches in [false, true] {
+            let at = format!("real time {real_time}, patch {patches}");
+            let (mut s, _) = session(real_time);
+            s.select_tool("pen", view()).unwrap();
+            for (x, y) in [(300.0, 300.0), (350.0, 300.0)] {
+                pointer(&mut s, PointerKind::Down, x, y);
+                pointer(&mut s, PointerKind::Up, x, y);
+            }
+            let path = s.doc().unwrap().selection.objects[0];
+            let anchors = |s: &Session| s.doc().unwrap().doc.node(path).unwrap().path_data().unwrap().subpaths[0].anchors.len();
+            pointer(&mut s, PointerKind::Down, 350.0, 350.0);
+            pointer(&mut s, PointerKind::Drag, 370.0, 360.0);
+            assert_eq!(anchors(&s), if real_time { 3 } else { 2 }, "{at}");
+            let layer = s.doc().unwrap().doc.layers[0].id;
+            if patches {
+                let patch = lock_layer_patch(&mut s, layer);
+                s.execute("document.patch", &patch).unwrap();
+            } else {
+                s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+            }
+            assert_eq!(anchors(&s), 2, "{at}: the anchor goes at once");
+            pointer(&mut s, PointerKind::Drag, 380.0, 370.0);
+            pointer(&mut s, PointerKind::Up, 380.0, 370.0);
+            assert_eq!(anchors(&s), 2, "{at}");
+        }
+    }
+}
+
+/// A patch that locks one of two objects an Alt-drag copies leaves the other copy's ID replayable.
+#[test]
+fn a_copy_an_alt_drag_makes_again_after_a_patch_replays_with_its_id() {
+    for real_time in [true, false] {
+        for pattern_options in [false, true] {
+            let at = format!("real time {real_time}, pattern options {pattern_options}");
+            let (mut s, target, upper, layer) = squares_on_two_layers(real_time);
+            s.execute("pattern.new", &json!({"name": "Tile"})).unwrap();
+            let alt = |kind, x, y| PointerEvent { mods: Mods { alt: true, ..Mods::default() }, ..PointerEvent::new(kind, x, y) };
+            pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+            s.pointer(&alt(PointerKind::Drag, 140.0, 130.0), view()).unwrap();
+            let mut patch = lock_layer_patch(&mut s, layer);
+            if pattern_options {
+                patch["patterns"] = json!([{"name": "Tile", "hSpacing": 5}]);
+            }
+            s.execute("document.patch", &patch).unwrap();
+            s.pointer(&alt(PointerKind::Up, 140.0, 130.0), view()).unwrap();
+            let copies = s.doc().unwrap().selection.objects.clone();
+            assert_eq!(copies.len(), 1, "{at}: one copy of the unlocked square");
+            assert!(![target, upper].contains(&copies[0]), "{at}");
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            assert_eq!(replayed.doc().unwrap().selection.objects, copies, "{at}");
+            if pattern_options {
+                for session in [&s, &replayed] {
+                    assert_eq!(session.doc().unwrap().doc.pattern("Tile").unwrap().h_spacing, 5.0, "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// With Use Preview Bounds, a command that thickens the stroke of the object being resized leaves the size the drag
+/// asked for, with Real-time Drawing on and off.
+#[test]
+fn a_resize_keeps_its_requested_size_when_a_command_thickens_the_stroke() {
+    for real_time in [true, false] {
+        let (mut s, target, _) = two_squares(real_time);
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        let corner = s.transform_bounds(&[target]).unwrap();
+        pointer(&mut s, PointerKind::Down, corner.x1, corner.y1);
+        pointer(&mut s, PointerKind::Drag, corner.x1 + 40.0, corner.y1 + 20.0);
+        s.execute("stroke.set", &json!({"ids": [target.0], "weight": 11})).unwrap();
+        pointer(&mut s, PointerKind::Up, corner.x1 + 40.0, corner.y1 + 20.0);
+        let size = s.transform_bounds(&[target]).unwrap();
+        let asked = (corner.width() + 40.0, corner.height() + 20.0);
+        assert!((size.width() - asked.0).abs() < 1e-6 && (size.height() - asked.1).abs() < 1e-6, "real time {real_time}: {size:?}, not {asked:?}");
+        let (journaled, params) = s.journal.last().unwrap();
+        assert!(journaled == "object.transform" && params["matrix"].is_array(), "real time {real_time}: {journaled} {params}");
+    }
+}
+
+/// The `document.patch` that locks `layer` and leaves its art as it is.
+fn lock_layer_patch(s: &mut Session, layer: NodeId) -> serde_json::Value {
+    let mut node = s.execute("document.node", &json!({"id": layer.0})).unwrap();
+    node["kind"].as_object_mut().unwrap().remove("children");
+    node["locked"] = json!(true);
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [node]})
+}
+
+/// A patch that locks a layer during a move: the objects on it go back to where they were and are no longer selected,
+/// the others move on, and the journal replays that.
+#[test]
+fn a_move_drag_leaves_alone_what_a_patch_locked() {
+    for (real_time, cancel) in [(true, false), (false, false), (true, true), (false, true)] {
+        for basic in [true, false] {
+            let at = format!("real time {real_time}, basic appearance {basic}, cancel {cancel}");
+            let (mut s, target, _) = two_squares(real_time);
+            s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
+            let layer = NodeId(s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+            let upper = json!({"x": 200, "y": 100, "width": 40, "height": 40});
+            let upper = NodeId(s.execute("shape.rectangle", &upper).unwrap()["id"].as_u64().unwrap());
+            assert_eq!(s.doc().unwrap().doc.layer_containing(upper), Some(layer), "{at}");
+            s.execute("paint.setFill", &json!({"ids": [target.0], "color": "#ff0000"})).unwrap();
+            s.execute("paint.setFill", &json!({"ids": [upper.0], "color": "#00ff00"})).unwrap();
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("select.set", &json!({"ids": [upper.0]})).unwrap();
+            s.execute("select.set", &json!({"ids": [upper.0, target.0]})).unwrap();
+            s.select_tool("selection", view()).unwrap();
+            let left = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0;
+            assert_eq!(s.paint.fill.color().map(|c| c.to_hex()).as_deref(), Some("#00ff00"), "{at}: fill before the drag");
+            pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+            pointer(&mut s, PointerKind::Drag, 140.0, 130.0);
+            let patch = lock_layer_patch(&mut s, layer);
+            s.execute("document.patch", &patch).unwrap();
+            assert_eq!(left(&s, upper), 200.0, "{at}: back in its place at once");
+            assert_eq!(left(&s, target), if real_time { 120.0 } else { 100.0 }, "{at}: the drag goes on");
+            assert_eq!(s.doc().unwrap().selection.objects, [target], "{at}");
+            if cancel {
+                s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            }
+            pointer(&mut s, PointerKind::Up, 140.0, 130.0);
+            let final_left = if cancel { 100.0 } else { 120.0 };
+            assert_eq!((left(&s, target), left(&s, upper)), (final_left, 200.0), "{at}");
+
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            assert_eq!((left(&replayed, target), left(&replayed, upper)), (final_left, 200.0), "{at}: replayed");
+            assert_eq!(replayed.doc().unwrap().selection.objects, [target], "{at}: replayed");
+            let new_fill = |s: &mut Session| {
+                s.execute("select.none", &json!({})).unwrap();
+                let layer = s.doc().unwrap().doc.layer_containing(target).unwrap();
+                s.execute("layer.setCurrent", &json!({"id": layer.0})).unwrap();
+                let square = json!({"x": 300, "y": 300, "width": 20, "height": 20});
+                let drawn = NodeId(s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap());
+                s.doc().unwrap().doc.node(drawn).unwrap().appearance.fill_paint().color().map(|c| c.to_hex())
+            };
+            let expected = if basic { "#00ff00" } else { "#ff0000" };
+            assert_eq!(new_fill(&mut s).as_deref(), Some(expected), "{at}: live fill");
+            assert_eq!(new_fill(&mut replayed).as_deref(), Some(expected), "{at}: replayed fill");
+        }
+    }
+}
+
+/// A handle drag names its flare: when a patch locks the flare's layer, the flare goes back to how it was and the drag
+/// ends without an edit.
+#[test]
+fn a_flare_handle_drag_ends_without_an_edit_when_a_patch_locks_the_flare() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, _) = session(real_time);
+        let flare = json!({"cx": 100, "cy": 100, "x2": 300, "y2": 100, "seed": 7, "ringSeed": 7});
+        let flare = NodeId(s.execute("shape.flare", &flare).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [flare.0]})).unwrap();
+        s.select_tool("flare", view()).unwrap();
+        let drawn = |s: &Session| s.doc().unwrap().doc.node(flare).unwrap().clone();
+        let (before, steps) = (drawn(&s), s.doc().unwrap().history.undo.len());
+        pointer(&mut s, PointerKind::Down, 300.0, 100.0);
+        pointer(&mut s, PointerKind::Drag, 300.0, 160.0);
+        assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().preview.as_ref().unwrap().0, "shape.editFlare", "{at}");
+        assert_eq!(drawn(&s) == before, !real_time, "{at}: a queued preview is not drawn");
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let patch = lock_layer_patch(&mut s, layer);
+        s.execute("document.patch", &patch).unwrap();
+        assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none(), "{at}: the preview has no object left");
+        assert_eq!(drawn(&s), before, "{at}");
+        s.commit_interaction().unwrap();
+        assert_eq!(drawn(&s), before, "{at}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{at}: the drag is no step");
+    }
+}
+
 #[test]
 fn a_rebased_drag_advances_its_baseline_revision() {
     for real_time in [true, false] {
@@ -3520,5 +3730,439 @@ fn a_rebased_drag_advances_its_baseline_revision() {
         assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().revision, rebased, "later previews keep the rebased revision");
         s.cancel_interaction().unwrap();
         assert_eq!(s.doc().unwrap().doc.node(other).unwrap().appearance.stroke().unwrap().width, 3.0);
+    }
+}
+
+fn squares_on_two_layers(real_time: bool) -> (Session, NodeId, NodeId, NodeId) {
+    let (mut s, first, _) = two_squares(real_time);
+    let layer = NodeId(s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+    let square = json!({"x": 200, "y": 100, "width": 40, "height": 40});
+    let second = NodeId(s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [first.0, second.0]})).unwrap();
+    s.select_tool("selection", view()).unwrap();
+    (s, first, second, layer)
+}
+
+#[test]
+fn a_corner_drag_leaves_out_the_shape_locked_during_it() {
+    use vectorcraft_tools::corners::CornerWidgets;
+
+    for real_time in [true, false] {
+        for patches in [true, false] {
+            let at = format!("real time {real_time}, patch {patches}");
+            let (mut s, first, second, layer) = squares_on_two_layers(real_time);
+            s.select_tool("directSelection", view()).unwrap();
+            let node = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().clone();
+            let (before_first, before_second) = (node(&s, first), node(&s, second));
+            let st = s.doc().unwrap();
+            let widgets =
+                CornerWidgets::showing(&st.doc, &st.selection, view().zoom, true, view().corner_widgets, s.prefs.hide_corner_widget_above).unwrap();
+            let grip = widgets.visible().find(|p| p.x < 140.0 && p.y < 120.0).unwrap();
+            pointer(&mut s, PointerKind::Down, grip.x, grip.y);
+            pointer(&mut s, PointerKind::Drag, grip.x, grip.y + 8.0);
+            let preview = &s.doc().unwrap().interaction.as_ref().unwrap().preview;
+            let (cmd, params) = preview.as_ref().unwrap();
+            assert_eq!(cmd, "object.setLiveShape", "{at}");
+            assert_eq!(params["items"].as_array().unwrap().len(), 2, "{at}");
+            if patches {
+                let patch = lock_layer_patch(&mut s, layer);
+                s.execute("document.patch", &patch).unwrap();
+            } else {
+                s.execute("layer.setProps", &json!({"ids": [layer.0], "locked": true})).unwrap();
+            }
+            let (_, params) = s.doc().unwrap().interaction.as_ref().unwrap().preview.as_ref().unwrap();
+            let items = params["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{at}");
+            assert_eq!(items[0]["id"], first.0, "{at}");
+            assert_eq!(node(&s, first) != before_first, real_time, "{at}");
+            assert_eq!(node(&s, second), before_second, "{at}");
+            pointer(&mut s, PointerKind::Drag, grip.x, grip.y + 12.0);
+            pointer(&mut s, PointerKind::Up, grip.x, grip.y + 12.0);
+            assert_ne!(node(&s, first), before_first, "{at}");
+            assert_eq!(node(&s, second), before_second, "{at}");
+        }
+    }
+}
+
+#[test]
+fn a_guide_drag_keeps_moving_the_guide_on_the_editable_layer() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, _) = session(real_time);
+        s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+        let layer = NodeId(s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+        s.execute("guide.add", &json!({"vertical": true, "pos": 200})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0, 1]})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        let guides = s.doc().unwrap().doc.ruler_guides();
+        let (first, second) = (guides[0].id.unwrap(), guides[1].id.unwrap());
+        assert_eq!(guides[1].layer, Some(layer), "{at}");
+        let pos = |s: &Session, id| s.doc().unwrap().doc.ruler_guide(id).unwrap().pos;
+        pointer(&mut s, PointerKind::Down, 100.0, 150.0);
+        pointer(&mut s, PointerKind::Drag, 125.0, 150.0);
+        assert_eq!((pos(&s, first), pos(&s, second)), (125.0, 225.0), "{at}");
+        let patch = lock_layer_patch(&mut s, layer);
+        s.execute("document.patch", &patch).unwrap();
+        assert_eq!((pos(&s, first), pos(&s, second)), (125.0, 200.0), "{at}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.interaction.as_ref().unwrap().selection.guides, [first], "{at}");
+        assert_eq!(st.selection.guides, [first], "{at}");
+        pointer(&mut s, PointerKind::Up, 125.0, 150.0);
+        assert_eq!((pos(&s, first), pos(&s, second)), (125.0, 200.0), "{at}");
+    }
+}
+
+fn symbol_patch(s: &mut Session, source: NodeId) -> serde_json::Value {
+    let art = s.execute("document.node", &json!({"id": source.0})).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "symbols": [{"name": "Square", "art": art}]})
+}
+
+#[test]
+fn a_resize_keeps_its_requested_size_when_a_patch_changes_symbol_bounds() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, larger, smaller) = two_squares(real_time);
+        let patch = symbol_patch(&mut s, smaller);
+        s.execute("document.patch", &patch).unwrap();
+        let placed = s.execute("symbol.place", &json!({"name": "Square", "x": 230, "y": 230})).unwrap();
+        let instance = NodeId(placed["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        let bounds = |s: &Session| s.transform_bounds(&[instance]).unwrap();
+        let before = bounds(&s);
+        let (x, y) = (before.x1 + 30.0, before.y1 + 15.0);
+        let assert_requested_size = |s: &Session| {
+            let size = bounds(s);
+            assert!((size.width() - before.width() - 30.0).abs() < 1e-6, "{at}: {size:?}");
+            assert!((size.height() - before.height() - 15.0).abs() < 1e-6, "{at}: {size:?}");
+        };
+        pointer(&mut s, PointerKind::Down, before.x1, before.y1);
+        pointer(&mut s, PointerKind::Drag, x, y);
+        if real_time {
+            assert_requested_size(&s);
+        }
+        let mut unrelated = s.doc().unwrap().doc.node(smaller).unwrap().clone();
+        unrelated.visible = false;
+        let patch = replace_patch(&mut s, &unrelated);
+        let reply = s.execute("document.patch", &patch).unwrap();
+        assert_eq!(reply["revision"], s.doc().unwrap().revision, "{at}: the measured box stayed the same");
+
+        let patch = symbol_patch(&mut s, larger);
+        let reply = s.execute("document.patch", &patch).unwrap();
+        assert_eq!(reply["revision"].as_u64().unwrap() < s.doc().unwrap().revision, real_time, "{at}");
+        if real_time {
+            assert_requested_size(&s);
+        }
+        pointer(&mut s, PointerKind::Up, x, y);
+        assert_requested_size(&s);
+    }
+}
+
+#[test]
+fn a_resize_with_no_editable_target_ends_without_an_edit() {
+    for real_time in [true, false] {
+        for previewed in [true, false] {
+            let at = format!("real time {real_time}, previewed {previewed}");
+            let (mut s, target, _) = two_squares(real_time);
+            s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+            s.select_tool("selection", view()).unwrap();
+            let before = s.transform_bounds(&[target]).unwrap();
+            let (steps, start) = (s.doc().unwrap().history.undo.len(), s.journal.len());
+            pointer(&mut s, PointerKind::Down, before.x1, before.y1);
+            if previewed {
+                pointer(&mut s, PointerKind::Drag, before.x1 + 20.0, before.y1 + 20.0);
+                assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_some(), "{at}");
+            }
+            let layer = s.doc().unwrap().doc.layers[0].id;
+            let patch = lock_layer_patch(&mut s, layer);
+            let reply = s.execute("document.patch", &patch).unwrap();
+            assert!(reply.get("previewWarning").is_none(), "{at}: {reply}");
+            assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none(), "{at}");
+            for kind in [PointerKind::Drag, PointerKind::Up] {
+                let event = PointerEvent::new(kind, before.x1 + 25.0, before.y1 + 25.0);
+                let ui = s.pointer(&event, view()).unwrap();
+                assert!(!ui.iter().any(|req| matches!(req, UiRequest::Status(_))), "{at}: {ui:?}");
+            }
+            assert!(!s.in_interaction(), "{at}");
+            assert_eq!(s.transform_bounds(&[target]), Some(before), "{at}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{at}");
+            assert!(s.journal.iter().skip(start).all(|(cmd, _)| cmd != "object.setBounds" && cmd != "object.transform"), "{at}");
+        }
+    }
+}
+
+#[test]
+fn a_pen_closing_drag_leaves_a_path_open_when_a_patch_locks_it() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, _) = session(real_time);
+        s.select_tool("pen", view()).unwrap();
+        for (x, y) in [(300.0, 300.0), (350.0, 300.0), (350.0, 350.0)] {
+            pointer(&mut s, PointerKind::Down, x, y);
+            pointer(&mut s, PointerKind::Up, x, y);
+        }
+        let path = s.doc().unwrap().selection.objects[0];
+        let closed = |s: &Session| s.doc().unwrap().doc.node(path).unwrap().path_data().unwrap().subpaths[0].closed;
+        let (steps, start) = (s.doc().unwrap().history.undo.len(), s.journal.len());
+        pointer(&mut s, PointerKind::Down, 300.0, 300.0);
+        pointer(&mut s, PointerKind::Drag, 290.0, 320.0);
+        let preview = &s.doc().unwrap().interaction.as_ref().unwrap().preview;
+        assert_eq!(preview.as_ref().unwrap().0, "path.close", "{at}");
+        assert_eq!(closed(&s), real_time, "{at}");
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let patch = lock_layer_patch(&mut s, layer);
+        s.execute("document.patch", &patch).unwrap();
+        assert!(!closed(&s), "{at}");
+        pointer(&mut s, PointerKind::Drag, 285.0, 325.0);
+        pointer(&mut s, PointerKind::Up, 285.0, 325.0);
+        assert!(!closed(&s), "{at}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{at}");
+        assert!(s.journal.iter().skip(start).all(|(cmd, _)| cmd != "path.close"), "{at}");
+    }
+}
+
+#[test]
+fn a_patch_between_a_resize_press_and_drag_leaves_the_locked_object_unchanged_on_replay() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, first, second, layer) = squares_on_two_layers(real_time);
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        let bounds = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        let before = (bounds(&s, first), bounds(&s, second));
+        let corner = s.transform_bounds(&[first, second]).unwrap();
+        pointer(&mut s, PointerKind::Down, corner.x1, corner.y1);
+        assert!(s.in_interaction(), "{at}: the handle press started the resize");
+        let patch = lock_layer_patch(&mut s, layer);
+        s.execute("document.patch", &patch).unwrap();
+        pointer(&mut s, PointerKind::Drag, corner.x1 + 30.0, corner.y1 + 20.0);
+        pointer(&mut s, PointerKind::Up, corner.x1 + 30.0, corner.y1 + 20.0);
+        let resized = bounds(&s, first);
+        assert!(resized.width() > before.0.width(), "{at}");
+        assert_eq!(bounds(&s, second), before.1, "{at}");
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        assert_eq!((bounds(&replayed, first), bounds(&replayed, second)), (resized, before.1), "{at}");
+        assert_eq!(replayed.doc().unwrap().selection.objects, [first], "{at}");
+    }
+}
+
+#[test]
+fn a_perspective_drag_keeps_moving_or_copying_the_unlocked_art() {
+    use craft_geom::{Point, Vec2};
+    use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
+
+    for real_time in [true, false] {
+        for copy in [false, true] {
+            let at = format!("real time {real_time}, copy {copy}");
+            let (mut s, first) = vectorcraft_engine_test_support::persp_select::persp_session();
+            s.prefs.real_time_drawing = real_time;
+            let layer = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+            let second = s.execute("shape.rectangle", &json!({"x": 570, "y": 380, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+            s.execute("perspective.attach", &json!({"ids": [second], "plane": "right"})).unwrap();
+            s.execute("select.set", &json!({"ids": [first.0, second]})).unwrap();
+            s.select_tool("perspectiveSelection", view()).unwrap();
+
+            let doc = &s.doc().unwrap().doc;
+            let h = PerspectiveGrid::from_doc(doc).unwrap().homography(Plane::Right).unwrap();
+            let inverse = h.inverse().unwrap();
+            let first_path = doc.node(first).unwrap().path_data().unwrap().clone();
+            let second_path = doc.node(NodeId(second)).unwrap().path_data().unwrap().clone();
+            let mut corners = first_path.anchors().map(|(_, _, a)| inverse.apply(a.p).unwrap());
+            let a = corners.next().unwrap();
+            let center = corners.fold(Rect::from_points(a, a), |b, p| b.union_pt(p)).center();
+            let send = |s: &mut Session, kind, dx| {
+                let p = h.apply(center + Vec2::new(dx, 0.0)).unwrap();
+                s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(Mods { alt: copy, ..Mods::default() }), view()).unwrap()
+            };
+            send(&mut s, PointerKind::Down, 0.0);
+            send(&mut s, PointerKind::Drag, 30.0);
+            let preview = |s: &Session| s.doc().unwrap().interaction.as_ref().unwrap().preview.clone().unwrap();
+            assert_eq!(preview(&s).1["ids"].as_array().unwrap().len(), 2, "{at}");
+            let patch = lock_layer_patch(&mut s, NodeId(layer));
+            s.execute("document.patch", &patch).unwrap();
+            send(&mut s, PointerKind::Drag, 50.0);
+            assert_eq!(preview(&s).1["ids"], json!([first.0]), "{at}");
+            let ui = send(&mut s, PointerKind::Up, 80.0);
+            assert!(!ui.iter().any(|r| matches!(r, UiRequest::Status(_))), "{at}: {ui:?}");
+
+            let st = s.doc().unwrap();
+            assert_eq!(st.doc.node(NodeId(second)).unwrap().path_data(), Some(&second_path), "{at}");
+            let ids = &st.selection.objects;
+            assert_eq!(ids.len(), 1, "{at}");
+            assert_eq!(ids[0] != first, copy, "{at}");
+            assert_eq!(st.doc.node(first).unwrap().path_data() == Some(&first_path), copy, "{at}");
+            let moved = st.doc.node(ids[0]).unwrap().path_data().unwrap();
+            for ((_, _, before), (_, _, after)) in first_path.anchors().zip(moved.anchors()) {
+                let offset = |p: Point| inverse.apply(p).unwrap();
+                assert!((offset(after.p) - offset(before.p) - Vec2::new(80.0, 0.0)).hypot() < 1e-6, "{at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_guide_drag_keeps_moving_art_after_its_only_guide_is_locked() {
+    for real_time in [true, false] {
+        let (mut s, art, _) = two_squares(real_time);
+        s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+        let layer = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 300})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        let guide = s.doc().unwrap().doc.ruler_guides()[0].id.unwrap();
+        let positions = |s: &Session| {
+            let doc = &s.doc().unwrap().doc;
+            (doc.node(art).unwrap().geometric_bounds().unwrap().x0, doc.ruler_guide(guide).unwrap().pos)
+        };
+        pointer(&mut s, PointerKind::Down, 300.0, 150.0);
+        pointer(&mut s, PointerKind::Drag, 320.0, 150.0);
+        assert_eq!(positions(&s), (120.0, 320.0), "real time {real_time}");
+        let patch = lock_layer_patch(&mut s, NodeId(layer));
+        s.execute("document.patch", &patch).unwrap();
+        assert_eq!(positions(&s), (120.0, 300.0), "real time {real_time}");
+        pointer(&mut s, PointerKind::Drag, 335.0, 150.0);
+        assert_eq!(positions(&s), (135.0, 300.0), "real time {real_time}");
+        pointer(&mut s, PointerKind::Up, 345.0, 150.0);
+        assert_eq!(positions(&s), (145.0, 300.0), "real time {real_time}");
+
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        assert_eq!(positions(&replayed), positions(&s), "real time {real_time}");
+        assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+    }
+}
+
+#[test]
+fn a_resize_refits_a_symbol_with_equal_bounds_and_a_thicker_inset_stroke() {
+    use vectorcraft_tools::Action;
+
+    for real_time in [true, false] {
+        let (mut s, _) = session(real_time);
+        s.execute("shape.rectangle", &json!({"x": 40, "y": 100, "width": 50, "height": 100})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("object.repeat.grid", &json!({"rows": 1, "cols": 2, "hSpacing": 0})).unwrap();
+        let grid = s.doc().unwrap().selection.objects[0];
+        s.execute("shape.rectangle", &json!({"x": 50, "y": 115, "width": 10, "height": 20})).unwrap();
+        let inset = s.doc().unwrap().selection.objects[0];
+        s.execute("object.group", &json!({"ids": [grid.0, inset.0]})).unwrap();
+        let source = s.doc().unwrap().selection.objects[0];
+        let patch = symbol_patch(&mut s, source);
+        s.execute("document.patch", &patch).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [inset.0], "color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [inset.0], "weight": 10})).unwrap();
+        let instance = s.execute("symbol.place", &json!({"name": "Square", "x": 230, "y": 230})).unwrap()["id"].as_u64().unwrap();
+        let instance = NodeId(instance);
+        s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+
+        let before = s.selection_page_bounds().unwrap();
+        let bounds = |doc: &vectorcraft_doc::Document| [false, true].map(|visual| doc.bounds_of(&[instance], visual));
+        let baseline_boxes = bounds(&s.doc().unwrap().doc);
+        let width = before.width() / 5.0;
+        let request = json!({"width": width, "basis": "page", "reference": 0, "proportional": true, "strokes": false});
+        s.apply_actions(vec![Action::Begin("Resize".into()), Action::Preview("object.setBounds".into(), request)]).unwrap();
+        let patch = symbol_patch(&mut s, source);
+        let reply = s.execute("document.patch", &patch).unwrap();
+        let st = s.doc().unwrap();
+        assert_eq!(reply["revision"].as_u64().unwrap() < st.revision, real_time);
+        let patched = &st.interaction.as_ref().unwrap().doc;
+        assert_eq!(bounds(patched), baseline_boxes, "the unstretched boxes agree");
+        if real_time {
+            assert!((s.selection_page_bounds().unwrap().width() - width).abs() < 1e-6);
+        } else {
+            assert_eq!(s.selection_page_bounds(), Some(before));
+        }
+        s.apply_actions(vec![Action::Commit]).unwrap();
+        let fitted = s.selection_page_bounds().unwrap();
+        assert!((fitted.width() - width).abs() < 1e-6, "{fitted:?}");
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+        assert!(s.selection_page_bounds().unwrap().width() < fitted.width(), "the inset stroke sets the width");
+    }
+}
+
+#[test]
+fn a_preview_with_a_nonexistent_handle_path_is_refused() {
+    use vectorcraft_tools::Action;
+
+    for real_time in [true, false] {
+        let (mut s, path, _) = two_squares(real_time);
+        let before = s.doc().unwrap().doc.clone();
+        let missing = before.peek_next_id();
+        let params = json!({"dx": 5, "dy": 8, "handles": [
+            {"id": path.0, "anchor": 0, "which": "out"},
+            {"id": missing, "anchor": 0, "which": "out"}
+        ]});
+        let mut ui = s.apply_actions(vec![Action::Begin("Reshape".into()), Action::Preview("path.moveHandles".into(), params)]).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        ui.extend(s.apply_actions(vec![Action::Commit]).unwrap());
+        assert!(ui.iter().any(|r| matches!(r, UiRequest::Status(msg) if msg.contains(&missing.to_string()))), "{ui:?}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn the_first_pen_preview_refuses_to_append_to_or_close_a_locked_path() {
+    use vectorcraft_tools::Action;
+
+    for real_time in [true, false] {
+        for cmd in ["path.appendAnchor", "path.close"] {
+            let (mut s, _) = session(real_time);
+            let path = s.execute("shape.line", &json!({"x1": 100, "y1": 100, "x2": 150, "y2": 150})).unwrap()["id"].as_u64().unwrap();
+            s.execute("object.setProps", &json!({"id": path, "locked": true})).unwrap();
+            s.select_tool("pen", view()).unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            let p = if cmd == "path.close" { json!({"id": path, "subpath": 0}) } else { json!({"id": path, "subpath": 0, "x": 180, "y": 160}) };
+            let mut ui = s.apply_actions(vec![Action::Begin("Pen".into()), Action::Preview(cmd.into(), p)]).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+            ui.extend(s.apply_actions(vec![Action::Commit]).unwrap());
+            assert!(ui.iter().any(|r| matches!(r, UiRequest::Status(msg) if msg.contains("hidden or locked"))), "{cmd}: {ui:?}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn an_objects_on_path_reorder_is_dropped_when_its_target_is_locked() {
+    use vectorcraft_tools::objects_on_path::MemberWidget;
+
+    for real_time in [true, false] {
+        let (mut s, member, first) = two_squares(real_time);
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 100, "width": 20, "height": 20})).unwrap();
+        let target = s.doc().unwrap().selection.objects[0];
+        let path = s.execute("shape.line", &json!({"x1": 50, "y1": 300, "x2": 350, "y2": 300})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [first.0, member.0, target.0]})).unwrap();
+        let group = s.execute("object.objectsOnPath.attach", &json!({"path": path})).unwrap()["id"].as_u64().unwrap();
+        let group = NodeId(group);
+        s.execute("object.objectsOnPath.options", &json!({"spacing": 100})).unwrap();
+        s.select_tool("selection", view()).unwrap();
+        let st = s.doc().unwrap();
+        let widgets = MemberWidget::all(&st.doc, &st.selection, view().zoom);
+        let from = widgets.iter().find(|w| w.member == member).unwrap().at;
+        let to = widgets.iter().find(|w| w.member == target).unwrap().at;
+        let order = |s: &Session| {
+            let rec = s.doc().unwrap().doc.node(group).unwrap().extras().objects_on_path.as_deref().unwrap();
+            rec.members.iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        let (before, start) = (order(&s), s.journal.len());
+        pointer(&mut s, PointerKind::Down, from.x, from.y);
+        pointer(&mut s, PointerKind::Drag, to.x, to.y);
+        let preview = s.doc().unwrap().interaction.as_ref().unwrap().preview.as_ref().unwrap();
+        assert_eq!(preview.0, "object.objectsOnPath.moveMember");
+        assert_eq!(preview.1["target"], target.0);
+        assert_eq!(order(&s) != before, real_time);
+
+        // A patch leaves out the target, which the shown reorder moved along the path. A command locks it.
+        s.execute("object.setProps", &json!({"id": target.0, "locked": true})).unwrap();
+        assert_eq!(order(&s), before);
+        assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none());
+        let steps = s.doc().unwrap().history.undo.len();
+        pointer(&mut s, PointerKind::Up, to.x, to.y);
+        assert_eq!(order(&s), before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+        assert!(!journaled(&s, start).iter().any(|cmd| cmd == "object.objectsOnPath.moveMember"));
     }
 }

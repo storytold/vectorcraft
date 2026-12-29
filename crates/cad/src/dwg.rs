@@ -98,11 +98,6 @@ const MAX_KEPT: u64 = 128 << 20;
 /// How much of a drawing is read at a time for its key ([`key_of`]).
 const KEY_STEP: usize = 1 << 20;
 
-/// The largest DWG that one request to the converter holds (8 GiB).
-const MAX_DWG_BYTES: u64 = 8 << 30;
-/// The error of a drawing past [`MAX_DWG_BYTES`].
-pub(crate) const TOO_LARGE: &str = "the DWG drawing is larger than 8 GiB";
-
 /// How much of [`crate::import::STEPS`] the conversion of a DWG drawing takes.
 pub(crate) const CONVERTED: u64 = 400;
 
@@ -301,12 +296,12 @@ fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// Refuses a drawing whose size alone says that it can't be converted, without reading its bytes.
+/// Checks a drawing over 512 MiB without reading its bytes.
+/// The check requires enough free memory for the drawing and keeps 512 MiB (`SPARE_MEMORY`) free.
+/// It also refuses the drawing if the amount of free memory isn't known.
+/// A drawing can still pass this check if a cached conversion exists for a drawing of the same size.
 pub fn check_input_size(source: Source<'_>) -> Result<(), String> {
     let len = source.len();
-    if len > MAX_DWG_BYTES {
-        return Err(TOO_LARGE.into());
-    }
     if needs_more_memory(len) {
         // Allow a key lookup for a cached conversion of the same length.
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -362,12 +357,12 @@ pub fn hold_from(source: Source<'_>) -> Result<Held, String> {
     hold_in(&KEPT, source, convert)
 }
 
-/// The limits for writing a DWG: from 1 GiB of DXF to 8 GiB where the free memory holds it, with the
-/// memory this process holds, the open drawing included, counted as free, so that holding the drawing
-/// does not lower the limit. Where craft-dwg can't read the free memory (it reads it on Linux only)
-/// and [`craft_dwg::MEMORY_ENV`] doesn't give it, the DXF limit is 1 GiB. That variable, when set, is
-/// the whole figure. The worker needs memory of its own, so a DXF within the limit can still fail to
-/// convert. An error for a drawing over a DXF limit under 8 GiB says what was known of the memory.
+/// The limits for writing a DWG: 1 GiB of DXF, and more where the free memory holds it, with the memory
+/// this process holds, the open drawing included, counted as free, so that holding the drawing does not
+/// lower the limit. Where craft-dwg can't read the free memory (it reads it on Linux, macOS and Windows)
+/// and [`craft_dwg::MEMORY_ENV`] doesn't give it, and in 32-bit builds, the DXF limit is 1 GiB. That
+/// variable, when set, is the whole figure. The worker needs memory of its own, so a DXF within the limit
+/// can still fail to convert. The error for a drawing over the DXF limit says what was known of the memory.
 fn saving_limits() -> LimitOptions {
     LimitOptions::for_saving()
 }
@@ -397,10 +392,15 @@ fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted,
     Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
 }
 
+/// What a message of craft-dwg holds when the converter ran out of memory: its own words, and those of its
+/// DWG reader for a part of the drawing.
+const WORKER_NO_MEMORY: [&str; 2] = ["there is not enough memory for ", "failed to allocate "];
+
 /// Why a DWG drawing was not converted.
 fn refusal(e: &StreamError) -> String {
     match e {
         StreamError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => NO_MEMORY.into(),
+        StreamError::Failed(why) if WORKER_NO_MEMORY.iter().any(|words| why.contains(words)) => NO_MEMORY.into(),
         StreamError::Io(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => NO_DISK.into(),
         e => worded(&e.to_string()),
     }
@@ -420,7 +420,7 @@ pub fn writes(version: crate::DxfVersion) -> bool {
 /// # Errors
 ///
 /// When `version` is one a DWG can't be written as, `dxf` is larger than the free memory allows (1 GiB
-/// always is allowed, more than 8 GiB never), or the conversion fails.
+/// always is allowed), the DWG would be larger than 2 GiB, or the conversion fails.
 pub fn from_dxf(dxf: &[u8], version: crate::DxfVersion) -> Result<(Vec<u8>, craft_dwg::Unwritten), String> {
     if !writes(version) {
         return Err(format!("DWG version `{}` can't be written: use {}", version.id(), written_versions()));
@@ -581,6 +581,14 @@ mod tests {
     fn a_drawing_that_does_not_fit_in_memory_says_so() {
         let full = StreamError::Io(std::io::ErrorKind::OutOfMemory.into());
         assert_eq!(refusal(&full), NO_MEMORY);
+        for what in ["reading this file, so the DWG worker stopped", "the result of reading this file", "the DWG worker to hold the drawing"] {
+            let failed = StreamError::Failed(format!("there is not enough memory for {what}; nothing else is affected"));
+            assert_eq!(refusal(&failed), NO_MEMORY, "{what}");
+        }
+        let part = "DWG: failed to allocate 4096 bytes for a section: memory allocation failed";
+        assert_eq!(refusal(&StreamError::Failed(part.into())), NO_MEMORY);
+        let stopped = "the DWG worker stopped while reading this file; nothing else is affected";
+        assert_eq!(refusal(&StreamError::Failed(stopped.into())), stopped);
         assert_eq!(refusal(&StreamError::Io(std::io::ErrorKind::StorageFull.into())), NO_DISK);
         assert!(refusal(&StreamError::Io(std::io::Error::other("no space"))).ends_with("no space"));
     }
@@ -604,15 +612,17 @@ mod tests {
         let path = dir.path().join("plan.dwg");
         std::fs::write(&path, b"AC1015").unwrap();
         let sparse = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        for (len, free, error) in [(StreamLimits::default().max_dwg_bytes + 1, 1 << 30, NO_MEMORY), (MAX_DWG_BYTES + 1, u64::MAX, TOO_LARGE)] {
+        for (len, free) in [(StreamLimits::default().max_dwg_bytes + 1, 1 << 30), ((8 << 30) + 1, 8 << 30)] {
             sparse.set_len(len).unwrap();
             let file = OpenFile::open(&path).unwrap();
             let source = Source::File(&file);
             // Leave one key chunk readable and keep the original length on the open source.
             sparse.set_len(KEY_STEP as u64).unwrap();
             let (held, converted) = with_free(Some(free), None, || (hold_from(source), to_dxf(source)));
-            assert_eq!(held.unwrap_err(), error);
-            assert_eq!(converted.unwrap_err(), error);
+            assert_eq!(held.unwrap_err(), NO_MEMORY);
+            assert_eq!(converted.unwrap_err(), NO_MEMORY);
+            // A drawing of any size is let through where the memory has room for it.
+            assert_eq!(with_free(Some(u64::MAX), None, || check_input_size(source)), Ok(()));
 
             let read = std::rc::Rc::new(std::cell::Cell::new(0));
             let seen = read.clone();
