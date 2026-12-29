@@ -1122,7 +1122,11 @@ store can't raise the generation, VectorCraft logs a warning.
 When the key store can't be reached (it is locked, or a headless Linux session has no Secret Service), no
 `grants.json` grants anything and VectorCraft writes none: an approval lasts for the session only, the module stored
 for the id is not replaced, and `plugin.remove` of a plug-in returns an error and leaves the plug-in installed, as for a
-grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in.
+grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in, when
+the plug-in lists no permissions, and when its module is stored but isn't installed. The error says why the key store
+can't be used. Start or unlock the key store and run `plugin.remove` again. To keep the plug-in from loading at the next
+launch without a key store, run `plugin.setEnabled` with `"enabled": false`; it returns `"saved": true` when the choice
+is stored.
 `plugin.remove` of an id that isn't installed deletes the module stored for it that didn't load, such as one an
 earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
 MAC does not protect against another program running as the same user, which can read the key from the key store or

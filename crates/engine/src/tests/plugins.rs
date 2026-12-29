@@ -3474,24 +3474,27 @@ impl Drop for ThreadKeys {
     }
 }
 
+/// The error of [`UnreachableKeys`].
+const UNREACHABLE_KEYS: &str = "the key store is locked";
+
 /// A key store that is locked or can't be reached.
 struct UnreachableKeys;
 
 impl crate::store::grant_keys::GrantKeyStore for UnreachableKeys {
     fn key(&self) -> std::result::Result<Option<crate::store::grant_keys::GrantKey>, crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 
     fn set_key(&self, _: &crate::store::grant_keys::GrantKey) -> std::result::Result<(), crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 
     fn generation(&self, _: &std::path::Path) -> std::result::Result<Option<u64>, crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 
     fn set_generation(&self, _: &std::path::Path, _: u64) -> std::result::Result<(), crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 }
 
@@ -3723,6 +3726,7 @@ fn an_unreachable_key_store_keeps_approvals_in_the_session() {
     assert_eq!(std::fs::read(&module).unwrap(), wasm, "the store keeps the module its grant covers");
     let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
     assert!(refused.contains(crate::store::GRANT_NOT_REMOVED), "{refused}");
+    assert!(refused.contains(UNREACHABLE_KEYS) && refused.contains(crate::store::START_KEY_STORE), "it says why: {refused}");
     assert_eq!(std::fs::read(&grants).unwrap(), written);
 
     drop(locked);
@@ -3775,10 +3779,41 @@ fn a_removal_the_key_store_cannot_make_last_fails() {
     let locked = ThreadKeys::using(UnreachableKeys);
     let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
     assert!(refused.contains(crate::store::GRANT_NOT_REMOVED), "with a grants file that can't be checked: {refused}");
+    assert!(refused.contains(UNREACHABLE_KEYS) && refused.contains(crate::store::START_KEY_STORE), "it says why: {refused}");
     assert!(vectorcraft_plugins::registry::get(id).is_some() && module.exists(), "the plug-in stays installed");
     drop(locked);
     run(&mut s, "plugin.remove", json!({"id": id}));
     run(&mut s, "plugin.remove", json!({"id": other}));
+}
+
+/// Where the key store can't be reached (a server without one), removing a plug-in that lists no
+/// permissions fails while no grants file was ever written, installed or only stored, and the error
+/// says why and what to do. The removal goes through once the key store can be reached.
+#[test]
+fn a_removal_without_a_key_store_says_why_it_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-store-no-key-store-remove");
+    let id = "test.engine.permissions.nokeystoreremove";
+    let data = vectorcraft_format::base64_encode(&asking(id, "null", &json!({"objects": []})));
+    let expected = format!("{}: {UNREACHABLE_KEYS}. {}", crate::store::GRANT_NOT_REMOVED, crate::store::START_KEY_STORE);
+    let unreachable = ThreadKeys::using(UnreachableKeys);
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    run(&mut s, "plugin.install", json!({"dataBase64": data}));
+    let module = std::path::PathBuf::from(s.stored_plugin_file(id).unwrap());
+    assert!(module.is_file() && !folder.0.join("grants.json").exists(), "the module is stored without a grants file");
+
+    let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
+    assert_eq!(refused, expected);
+    assert!(vectorcraft_plugins::registry::get(id).is_some() && module.is_file(), "the plug-in stays installed");
+
+    vectorcraft_plugins::registry::remove(id);
+    let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
+    assert_eq!(refused, expected, "the same for a stored module that isn't installed");
+    assert!(module.is_file());
+
+    drop(unreachable);
+    assert_eq!(s.execute("plugin.remove", &json!({"id": id})).ok(), Some(json!({"removed": id})));
+    assert!(!module.exists());
 }
 
 /// A stored plug-in that didn't load, because the grants file of an older version doesn't count, and

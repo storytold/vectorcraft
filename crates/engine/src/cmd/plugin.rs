@@ -2045,7 +2045,7 @@ pub(crate) fn keep_installed(s: &Session, turn: &StoreTurn, id: &str, bytes: &[u
     let holds_new = |s: &Session| s.stored_plugin_bytes(id).is_ok_and(|held| held.as_deref() == Some(bytes));
     match grant {
         Some(g) => {
-            if stored && !s.store_grant_in(turn, id, Some(g)) {
+            if stored && s.store_grant_in(turn, id, Some(g)).is_err() {
                 stored = !s.put_back_plugin(turn, id, previous.ok().flatten().as_deref()) && holds_new(s);
             }
         }
@@ -2058,7 +2058,7 @@ pub(crate) fn keep_installed(s: &Session, turn: &StoreTurn, id: &str, bytes: &[u
             // doesn't hold a list approves nothing, and the new module stays; one that can't be
             // opened or read may approve the old bytes once it reads again.
             let writes = s.grant_writes();
-            if stored && !s.store_grant_in(turn, id, None) && s.holds_plugin_grant(id) {
+            if stored && s.store_grant_in(turn, id, None).is_err() && s.holds_plugin_grant(id) {
                 let back = previous.as_ref().is_ok_and(|held| s.put_back_plugin(turn, id, held.as_deref()));
                 stored = !back && holds_new(s);
                 if !back || matches!(previous, Ok(None)) {
@@ -3206,17 +3206,23 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let cant_delete = || format!("plugin.remove: can't delete {}", s.stored_plugin_file(id).unwrap_or_default());
     // Installed again, it asks again. A grant that can't be removed may still approve the module, and
     // so may a grants file that can't be opened or read, or a signed copy of the file put back when
-    // the generation couldn't be raised (the key store can't be reached). Without a plug-in folder
-    // nothing keeps a grant. The stored module is deleted next, while its settings and cache can
-    // still be moved back.
+    // the generation couldn't be raised (the key store can't be reached, and the error then says
+    // so). Without a plug-in folder nothing keeps a grant. The stored module is deleted next, while
+    // its settings and cache can still be moved back.
+    let key_store = std::cell::RefCell::new(None);
     let forget = || {
-        if !s.store_grant_in(&turn, id, None) && s.plugin_dir.is_some() {
+        if s.plugin_dir.is_some()
+            && let Err(e) = s.store_grant_in(&turn, id, None)
+        {
+            if let crate::store::GrantNotStored::KeyStore(why) = e {
+                key_store.replace(Some(why));
+            }
             return false;
         }
         let deleted = !unstore || s.unstore_plugin(&turn, id);
         if !deleted
             && let Some(grant) = kept_grant.clone()
-            && !s.store_grant_in(&turn, id, Some(grant))
+            && s.store_grant_in(&turn, id, Some(grant)).is_err()
         {
             log::warn!("plugin.remove: can't keep the grant of {id}, whose module stays: it asks again at the next launch");
         }
@@ -3235,6 +3241,10 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let failed = failed.map(|e| if module_left.get() && e == crate::store::GRANT_NOT_REMOVED { cant_delete() } else { e });
+    let failed = failed.map(|e| match key_store.take() {
+        Some(why) => format!("{e}: {why}. {}", crate::store::START_KEY_STORE),
+        None => e,
+    });
     if let Some(e) = failed {
         if installed {
             s.attach_plugin_storage(&turn, id);
@@ -3381,7 +3391,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Plug-in",
             [],
             None,
-            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again; when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
+            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again (the error then says why the key store can't be used and what to do); when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
             always,
             remove
         ),
