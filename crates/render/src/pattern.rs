@@ -569,6 +569,9 @@ fn view_can_change(symbols: &SymbolBoxes, art: &[Arc<Node>]) -> bool {
     let answers = art_answers(symbols);
     let kept = |(kind, name): (ArtKind, &str)| answers.view.borrow().get(&kind).and_then(|k| k.get(name).copied());
     own_view_can_change(art, &mut |shown| {
+        if let Some(known) = kept(shown) {
+            return known;
+        }
         let found = vectorcraft_doc::search_shown(shown, kept, |(kind, name), shows| {
             let art = match kind {
                 ArtKind::Symbol => symbols.symbol(name).map(|s| std::slice::from_ref(&s.art)),
