@@ -821,6 +821,10 @@ struct Analyzer<'s, 'a, 'l> {
     includes: Vec<IncludeRef>,
     /// The folders the last `#includepath` named.
     paths: Rc<[String]>,
+    /// Code or an `#include` line was read.
+    code_seen: bool,
+    /// A `#targetengine` or `#engine` line was read.
+    engine_named: bool,
     /// The last construct of later syntax reported, and its line: reported once per line.
     last_newer: Option<(usize, &'s str)>,
 }
@@ -888,6 +892,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             module: false,
             includes: vec![],
             paths,
+            code_seen: false,
+            engine_named: false,
             last_newer: None,
         };
         // The names the global code's function declarations declare are the script's own from the
@@ -945,6 +951,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     fn token(&mut self, mut t: Sig<'s>) {
         self.acc.steps = self.acc.steps.saturating_add(1);
+        self.code_seen = true;
         // An engine statement's name list appears in token history as a semicolon.
         if self.module_check(&t) {
             if is(self.h[0], ";") {
@@ -1949,6 +1956,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let line = self.agg(t.line);
         self.acc.feature(feature, line);
         self.acc.directive(name, d.value, t.line, d.form, self.file);
+        // In the order a run looks: the text of the line, an engine line's place, then the value.
+        let place = if matches!(name, "targetengine" | "engine") { self.engine_line_problem() } else { None };
+        let code = match directives::run_value(d.raw) {
+            Some((value, quote)) => place.or_else(|| directives::refused(name, value, quote).then_some(report::REFUSED_DIRECTIVE)),
+            None => Some(report::REFUSED_DIRECTIVE),
+        };
+        if let Some(code) = code {
+            self.acc.problem(code, Some(t.line), self.file, Some(t.text.trim()));
+        }
+        self.code_seen |= name == "include";
         match name {
             "target" => self.acc.target(d.value, t.line, self.file),
             "include" if self.includes.len() < self.acc.limits.entries => {
@@ -1956,6 +1973,19 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             }
             "includepath" => self.paths = directives::include_paths(d.value).into(),
             _ => {}
+        }
+    }
+
+    /// What is wrong with the place of the `#targetengine` or `#engine` line being read: only the
+    /// script itself has one, once, before its code and `#include` lines.
+    fn engine_line_problem(&mut self) -> Option<&'static str> {
+        let repeated = std::mem::replace(&mut self.engine_named, true);
+        if self.file.is_some() {
+            Some(report::MISPLACED_ENGINE)
+        } else if repeated {
+            Some(report::REPEATED_ENGINE)
+        } else {
+            self.code_seen.then_some(report::MISPLACED_ENGINE)
         }
     }
 

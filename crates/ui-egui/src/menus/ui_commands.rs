@@ -160,7 +160,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} opens the Compare Fonts dialog for the selected text object. {fonts, id?} starts a comparison with 2 to 6 {font, style?} entries and shows copies beside the text on the canvas until one is clicked or the comparison is canceled. If id is omitted, the comparison uses the selected text object. Passing id alone is an error. See text.compareFonts and text.keepFont.",
     ),
-    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
+    (
+        "type.addSessionFonts",
+        "Add Font Files…",
+        "",
+        "{} choose document font files (TTF, OTF, TTC or OTC) in the web app. They are kept in this browser for the next visit and are not sent anywhere; the status line says when the browser could not keep one, which then lasts until the page reloads",
+    ),
+    (
+        "type.addedFonts",
+        "Added Fonts…",
+        "",
+        "{remove?: string} open the list of the font files the browser keeps from Type → Add Font Files and return null. With `remove`, a font's `id` or `all`, start removal without the dialog and return `{background: true, status}`. The status line reports success or failure. In the web app's `addedFonts` dialog, `selected` is a font's `id` or null. Read-only fields are `fonts` (`[{id, name, size}]`), `state` (`reading`, `ready` or `failed`), and `error`. Use Remove for the selected font or Remove All. A removed font stays in use until the page reloads",
+    ),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
@@ -912,6 +923,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Angle Ticks While Rotating",
         "",
         "{} toggle Smart Guides › Angle Ticks While Rotating (the rotationAngleTicks preference); it has no effect while view.smartGuides is off → true when on",
+    ),
+    (
+        "view.smartGuides.rotationTickStep",
+        "Other Angle Tick Step…",
+        "",
+        "{angle?: 1–180} set the degrees between two ticks of Smart Guides › Angle Ticks While Rotating (the rotationTickStep preference, 5 by default); it has no effect while Angle Ticks While Rotating or view.smartGuides is off; omitted reads the step in use → {angle}",
+    ),
+    (
+        "view.smartGuides.rotationShiftStep",
+        "Other Shift Step While Rotating…",
+        "",
+        "{angle?: 1–180} set the degrees a rotation drag with Shift held turns in (the rotationShiftStep preference, 45 by default), with view.smartGuides on or off; omitted reads the step in use → {angle}",
     ),
     (
         "view.smartGuides.rotationLevelGuides",
@@ -2368,7 +2391,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "links.editOriginal",
         "Edit Original",
         "",
-        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it → {path} (where the file was found); edits saved elsewhere show after links.update",
+        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it; a linked library graphic opens as library.editGraphic opens it → {path, warnings?} (where the file was found, and the warnings of opening a library graphic); edits saved elsewhere show after links.update",
     ),
     (
         "links.reveal",
