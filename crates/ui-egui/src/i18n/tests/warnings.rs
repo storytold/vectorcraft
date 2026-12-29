@@ -21,7 +21,16 @@ const LIST_MARKERS: &[&str] = &[
 ];
 
 /// What stands before warnings in a field or command reply, or before the type of a local that holds them.
-const FIELD_MARKERS: &[&str] = &["warnings: ", "warning: ", "[\"warning\"] = ", "[\"warnings\"] = "];
+const FIELD_MARKERS: &[&str] = &[
+    "warnings: ",
+    "warning: ",
+    "[\"warning\"] = ",
+    "[\"warnings\"] = ",
+    "\"warning\":",
+    "\"warnings\":",
+    "\"warning\".into(),",
+    "\"warnings\".into(),",
+];
 
 /// What stands before a warning given to a helper.
 const CALL_MARKERS: &[&str] = &["warn(", "note(", "Note::loss(", "Note::setting("];
@@ -67,9 +76,8 @@ fn warning_literals_in(names: &[&str]) -> BTreeSet<String> {
 }
 
 /// The warnings in `sources`, each one the number of its crate and its text without comments and test modules: the
-/// sentences in what is added to a list of warnings or given to a helper that adds it ([`LIST_MARKERS`],
-/// [`CALL_MARKERS`]), and those in a function that returns warnings ([`makes_warnings`]). A constant or a table stands for
-/// its text, a local for the value it was last given, and a call for the text its function returns.
+/// sentences in warning lists, fields, helper calls, and functions that return warnings ([`makes_warnings`]).
+/// A constant or a table stands for its text, a local for the values it can hold, and a call for the text its function returns.
 fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
     let scan = Scan::new(sources);
     let mut found = Found::default();
@@ -84,16 +92,28 @@ fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
     found.messages
 }
 
-/// The expressions at each of [`LIST_MARKERS`], [`FIELD_MARKERS`] and [`CALL_MARKERS`] in `text`, outside its literals.
+/// The expressions at each marker in `text`. A quoted field marker can start at the opening quote of a literal.
 fn marked(text: &str) -> Vec<&str> {
     let spans = literal_spans(text);
     let at_call = |at: usize| !text[..at].ends_with(is_ident) && !text[..at].ends_with("fn ");
     let lists = LIST_MARKERS.iter().flat_map(|m| text.match_indices(m));
     let calls = CALL_MARKERS.iter().flat_map(|m| text.match_indices(m)).filter(|&(at, _)| at_call(at));
-    let fields = FIELD_MARKERS.iter().flat_map(|m| text.match_indices(m));
+    let at_field = |&(at, marker): &(usize, &str)| {
+        if marker.ends_with(".into(),") && !text[..at].trim_end().ends_with("insert(") {
+            return false;
+        }
+        if marker.starts_with('"') { spans.binary_search_by_key(&at, |&(start, _)| start).is_ok() } else { !within(&spans, at) }
+    };
+    let fields = FIELD_MARKERS.iter().flat_map(|m| text.match_indices(m)).filter(at_field);
     let shown = |&(at, _): &(usize, &str)| !within(&spans, at);
     let whole = lists.chain(calls).filter(shown).map(|(at, m)| statement(&text[at + m.len()..]));
-    whole.chain(fields.filter(shown).filter_map(|(at, m)| arguments(&text[at + m.len()..]).first().copied())).collect()
+    whole.chain(fields.map(|(at, m)| first_argument(&text[at + m.len()..]))).collect()
+}
+
+/// The first value in `text`, up to its first top-level comma or the end of the list.
+fn first_argument(text: &str) -> &str {
+    let (commas, end) = top_level(text);
+    text[..commas.first().copied().unwrap_or(end)].trim()
 }
 
 /// Whether `f` returns warnings: its name is or ends in `warning`, `warnings`, `note` or `notes`, and it returns text.
@@ -206,7 +226,7 @@ impl<'a> Scan<'a> {
         out + rest
     }
 
-    /// Reads what the word `name` at `at` of `expr` stands for: the function it calls, or the value of a local.
+    /// Reads what the word `name` at `at` of `expr` stands for: the function it calls, or the values of a local.
     fn follow(&self, file: usize, expr: &'a str, at: usize, name: &str, found: &mut Found) {
         let after = &expr[at + name.len()..];
         if after.starts_with('(') {
@@ -221,7 +241,7 @@ impl<'a> Scan<'a> {
         } else if !after.starts_with(['!', ':']) && !expr[..at].ends_with('.') {
             let text = self.sources[file].1.as_str();
             let at = expr.as_ptr() as usize - text.as_ptr() as usize + at;
-            if let Some(value) = self.local_value(file, text, at, name) {
+            for value in self.local_values(file, text, at, name) {
                 self.read(file, value, true, found);
             }
         }
@@ -236,27 +256,50 @@ impl<'a> Scan<'a> {
         if in_crate.is_empty() { all.to_vec() } else { in_crate }
     }
 
-    /// What the local `name` holds at `at` of `text`, file `file`'s: the value of the nearest `let` or `for` before it, in
-    /// the same function, whose pattern has the name.
-    fn local_value(&self, file: usize, text: &'a str, at: usize, name: &str) -> Option<&'a str> {
+    /// The values of `name` at `at` in file `file`: its nearest binding in the function and any assignments since it.
+    fn local_values(&self, file: usize, text: &'a str, at: usize, name: &str) -> Vec<&'a str> {
         let starts = self.fns.iter().filter(|f| f.file == file).map(|f| (f.body.as_ptr() as usize - text.as_ptr() as usize, f.body.len()));
-        let start = starts.filter(|&(start, len)| (start..start + len).contains(&at)).map(|(start, _)| start).max()?;
+        let Some(start) = starts.filter(|&(start, len)| (start..start + len).contains(&at)).map(|(start, _)| start).max() else {
+            return Vec::new();
+        };
         let before = &text[start..at];
+        let spans = literal_spans(before);
         let mut bindings: Vec<(usize, &str)> = before.rmatch_indices("let ").chain(before.rmatch_indices("for ")).collect();
         bindings.sort_unstable_by_key(|&(at, _)| std::cmp::Reverse(at));
-        bindings.into_iter().filter(|&(at, _)| !before[..at].ends_with(is_ident)).find_map(|(let_at, keyword)| {
-            let rest = &text[start + let_at + keyword.len()..];
-            let is_let = keyword == "let ";
-            let equals = if is_let { " = " } else { " in " };
-            let end = rest.find(equals)?;
-            if rest[..end].contains(';') || !words(&rest[..end]).any(|(_, word)| word == name) {
-                return None;
-            }
-            let value = &rest[end + equals.len()..];
-            let is_condition = ["if", "while", "&&"].iter().any(|k| before[..let_at].trim_end().ends_with(k));
-            Some(if is_let && !is_condition { statement(value) } else { before_block(value) })
-        })
+        let binding = bindings
+            .into_iter()
+            .filter(|&(at, _)| !before[..at].ends_with(is_ident) && !within(&spans, at))
+            .find_map(|(at, keyword)| binding_value(&text[start..], at, keyword, name));
+        let Some(value) = binding else { return Vec::new() };
+        let after = value.as_ptr() as usize - before.as_ptr() as usize + value.len();
+        let assigned = before.match_indices(name).filter(|&(at, _)| at >= after && !within(&spans, at));
+        std::iter::once(value).chain(assigned.filter_map(|(at, _)| assignment_value(before, at, name.len()))).collect()
     }
+}
+
+/// The value bound to `name` by the `let` or `for` at `at`, if its pattern includes the name.
+fn binding_value<'a>(text: &'a str, at: usize, keyword: &str, name: &str) -> Option<&'a str> {
+    let rest = &text[at + keyword.len()..];
+    let is_let = keyword == "let ";
+    let equals = if is_let { " = " } else { " in " };
+    let end = rest.find(equals)?;
+    if rest[..end].contains(';') || !words(&rest[..end]).any(|(_, word)| word == name) {
+        return None;
+    }
+    let value = &rest[end + equals.len()..];
+    let is_condition = ["if", "while", "&&"].iter().any(|k| text[..at].trim_end().ends_with(k));
+    Some(if is_let && !is_condition { statement(value) } else { before_block(value) })
+}
+
+/// The value assigned to the name at `at`, if the name is a local and the operator is `=`.
+fn assignment_value(text: &str, at: usize, len: usize) -> Option<&str> {
+    let before = &text[..at];
+    let prefix = before.trim_end();
+    if before.ends_with(is_ident) || prefix.ends_with('.') || matches!(prefix.split_whitespace().next_back(), Some("let" | "mut")) {
+        return None;
+    }
+    let value = text[at + len..].trim_start().strip_prefix('=')?;
+    (!value.starts_with(['=', '>'])).then(|| first_argument(value))
 }
 
 /// The names of the constants and statics of `text` that hold strings, alone or in tables, with their values. A table of a
@@ -394,17 +437,21 @@ fn message_shapes_in(catalog: &I18n, lang: Lang, rows: &str) -> BTreeSet<String>
     shapes
 }
 
-/// `template` with `{}` in place of each placeholder. Doubled braces keep their spelling.
+/// `template` with placeholder names numbered by first occurrence. Repeated names keep the same number.
+/// Doubled braces keep their spelling.
 pub(super) fn message_shape(template: &str) -> String {
     let mut shape = String::with_capacity(template.len());
+    let mut numbers = BTreeMap::new();
     let mut rest = template;
     while let Some((before, after)) = rest.split_once('{') {
         shape.push_str(before);
         if let Some(tail) = after.strip_prefix('{') {
             shape.push_str("{{");
             rest = tail;
-        } else if let Some((_, tail)) = after.split_once('}') {
-            shape.push_str("{}");
+        } else if let Some((name, tail)) = after.split_once('}') {
+            let next = numbers.len() + 1;
+            let number = numbers.entry(name).or_insert(next);
+            shape.push_str(&format!("{{{number}}}"));
             rest = tail;
         } else {
             shape.push('{');
@@ -439,6 +486,27 @@ fn read(out: &mut Drawing, n: usize) {
     out.warnings.push(format!("{}: {n}", TOO_DEEP));
     out.warnings.push(format!("{TOO_DEEP} ({n})"));
     reply["warning"] = serde_json::json!("some objects were measured by their bounding box");
+    let reply = json!({ "warning": "some shapes were clipped", "name": "a drawing of its own" });
+    let reply = json!({ "warnings": ["some fills were flattened"], "name": "a drawing of its own" });
+    reply.insert("warning".into(), json!("some masks were dropped"));
+    reply.insert("warnings".into(), json!(["some strokes were outlined"]));
+    out.log(r#"an example: "warning": "this example is not shown", "warnings".into(), "this example is not shown""#);
+    let fallback = Some("the earlier view was used");
+    let mut fallback = Some("the original view was kept");
+    if n > 1 {
+        fallback = Some("the saved view was used");
+    }
+    match n {
+        0 => fallback = Some("the default view was used"),
+        _ => out.log("the view did not change"),
+    }
+    other_fallback = Some("the other view was used");
+    let same = fallback == Some("the compared view was used");
+    out.fallback = Some("the field view was used");
+    out.log(r#"fallback = Some("the logged view was used");"#);
+    if let Some(why) = fallback {
+        out.warnings.insert(0, why.to_string());
+    }
     out.warnings.extend(old.iter().filter(|w| !w.contains("the text of an old warning")).cloned());
     out.log("no warning has this text");
     note("tiles", tl!("The tiles overlap by this much"));
@@ -475,8 +543,15 @@ fn choice_note(kind: &str) -> Option<&'static str> {
         "only the preview was read",
         "page sizes were not read",
         "page {n} is damaged: {_1}",
+        "some fills were flattened",
+        "some masks were dropped",
         "some objects were measured by their bounding box",
+        "some shapes were clipped",
+        "some strokes were outlined",
         "text paths were not read",
+        "the default view was used",
+        "the original view was kept",
+        "the saved view was used",
         "this choice is not kept",
         "{n} clip was cut short",
         "{n} clips were cut short",
@@ -496,7 +571,10 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("cut", "opacity masks are not applied: the art they mask is cut whole"),
         ("engine", vectorcraft_engine::cmd::bristle_strokes::WARNING),
         ("engine", "the CMYK profile the image embeds can't be used ({why}), so its colors were not converted"),
+        ("engine", "the RGB profile the image embeds can't be used ({why}), so its colors were not converted"),
         ("eps-read", "small kana take the spacing of hiragana"),
+        ("eps-read", "the file's layers weren't read ({why}): they hold the art of its page"),
+        ("eps-read", "the file's layers weren't read ({why}): they hold the art of its page, and the layers its page doesn't draw come in empty"),
         ("eps-read", "the file's layers weren't read from its editing data ({why}): they come from its PDF part"),
         (
             "eps-read",
@@ -507,7 +585,9 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ),
         ("import", "{n} adjustment layers were not applied"),
         ("import", "the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one"),
+        ("import", "the profile the file embeds can't be used for its {colors} colors ({why}), so they show as those of a file without one"),
         ("metafile", "character spacing was not applied"),
+        ("svg", "colors that can't be read were left out: {named}"),
         ("svg", "colors that can't be read were left out: {named} and others"),
         ("text-import", "the Word document's drawn shapes were left out"),
     ];
@@ -517,7 +597,7 @@ fn untranslated_report_checks_import_and_export_warnings() {
     }
 }
 
-/// Each accepted message and plural form counts by shape, with literal braces preserved.
+/// Each accepted message and plural form counts by shape, including repeated placeholders and literal braces.
 #[test]
 fn message_shapes_cover_message_rows_and_plural_forms() {
     let shapes = message_shapes();
@@ -530,12 +610,20 @@ fn message_shapes_cover_message_rows_and_plural_forms() {
     // A row without a translation shows nothing, so its forms still need one.
     let rows = "@msgplural\t{n} clip|{n} clips\t{n} Clip|{n} Clips\n\
                 @msgplural\t{n} lens|{n} lenses\n\
+                @msg\tMoved {name} to {name}\t{name} nach {name} verschoben\n\
                 @msg\tpage was skipped: {_1}\tSeite wurde übersprungen: {_1}\n\
                 @msg\tthe {{why}} marker was left out\tdie Markierung {{why}} wurde ausgelassen";
     let (catalog, _) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
     let de = catalog.from_code("de").expect("German offered in the fixture");
     let shapes = message_shapes_in(&catalog, de, rows);
-    assert_eq!(shapes.iter().collect::<Vec<_>>(), ["page was skipped: {}", "the {{why}} marker was left out", "{} clip", "{} clips"]);
+    assert_eq!(
+        shapes.iter().collect::<Vec<_>>(),
+        ["Moved {1} to {1}", "page was skipped: {1}", "the {{why}} marker was left out", "{1} clip", "{1} clips"],
+    );
+    assert!(shapes.contains(&message_shape("Moved {a} to {a}")));
+    let distinct = message_shape("Moved {a} to {b}");
+    assert_eq!(distinct, "Moved {1} to {2}");
+    assert!(!shapes.contains(&distinct));
     assert!(shapes.contains(&message_shape("page was skipped: {why}")));
     assert!(!shapes.contains(&message_shape("the {why} marker was left out")));
 }
