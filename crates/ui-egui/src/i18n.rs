@@ -31,11 +31,13 @@
 // PLAN: crates/ui-egui/Cargo.toml needs `craft-i18n = { workspace = true }`; the manifest is not in
 // this set's Files table.
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use craft::i18n::{CatalogSource, I18n, fmt_plain};
+use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
+use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
 
 pub use craft::i18n::Lang;
 
@@ -93,12 +95,39 @@ fn offered_codes(web: bool, faces: &[&[&str]]) -> Vec<&'static str> {
 const APP_SCRIPTS: &[&str] = &["Latn", "Cyrl", "Grek"];
 
 /// Whether the interface can draw every script craft-i18n lists for language `code`: each is one
-/// of [`APP_SCRIPTS`] or a script that one of `faces` (each face's script tags) is tagged with.
+/// of [`APP_SCRIPTS`] or a script that one of `faces` (each face's script tags) draws for it
+/// ([`face_draws`]).
 fn has_face_for(code: &str, faces: &[&[&str]]) -> bool {
     craft::i18n::scripts(code)
         .iter()
         .map(|s| s.code())
-        .all(|script| APP_SCRIPTS.contains(&script) || faces.iter().any(|tags| tags_cover(tags, script)))
+        .all(|script| APP_SCRIPTS.contains(&script) || faces.iter().any(|tags| face_draws(code, tags, script)))
+}
+
+/// Whether a face tagged `tags` draws the `script` of language `code` ([`tags_cover`]). The Han
+/// characters of Chinese need a Chinese face ([`chinese_tags`]): a Japanese or Korean face lacks
+/// many of them.
+fn face_draws(code: &str, tags: &[&str], script: &str) -> bool {
+    match chinese_tags(code) {
+        Some(wanted) if script == "Hani" => tags.iter().any(|tag| wanted.contains(&base_tag(tag))),
+        _ => tags_cover(tags, script),
+    }
+}
+
+/// The script tags of the faces that draw the Chinese of language `code`, `None` for any other
+/// language. A `Hans` face counts for Traditional Chinese too: Noto Sans CJK SC, the one the web
+/// serves, has the Traditional characters, in their mainland forms.
+fn chinese_tags(code: &str) -> Option<&'static [&'static str]> {
+    match craft::i18n::han(code)? {
+        Han::Simplified => Some(&["Hans"]),
+        Han::Traditional | Han::HongKong => Some(&["Hant", "Hans"]),
+        _ => None,
+    }
+}
+
+/// A script tag without its `-` subtag (`Hant-HK` → `Hant`).
+fn base_tag(tag: &str) -> &str {
+    tag.split('-').next().unwrap_or(tag)
 }
 
 /// Whether a face tagged `tags` draws `script`. A tag matches its script, with or without a `-`
@@ -106,7 +135,7 @@ fn has_face_for(code: &str, faces: &[&[&str]]) -> bool {
 /// `Kore`: Hangul and Han; `Hans` and `Hant`: Han).
 fn tags_cover(tags: &[&str], script: &str) -> bool {
     tags.iter().any(|tag| {
-        let base = tag.split('-').next().unwrap_or(tag);
+        let base = base_tag(tag);
         base == script
             || match base {
                 "Jpan" => matches!(script, "Hani" | "Hira" | "Kana"),
@@ -119,27 +148,160 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 
 /// The script tags of the interface's faces: the embedded craft-fonts faces, and on the web the
 /// faces the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
-/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts.
+/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
+/// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
+    configured_face_scripts(true, &vectorcraft_text::CRAFT_FONTS, served_faces())
+}
+
+/// Catalog membership uses the declared faces, so a failure before the first lookup cannot
+/// permanently remove a language from the catalog. Availability is checked separately each frame.
+fn configured_face_scripts(
+    filter_failed: bool,
+    embedded: &[craft::ui::fonts::EmbeddedFace],
+    served: &[craft::ui::fonts::ServedFace],
+) -> Vec<&'static [&'static str]> {
+    let served = served.iter().map(|f| (f.url, f.scripts));
+    let served = if filter_failed { loaded_served(served) } else { served.map(|(_, scripts)| scripts).collect() };
+    embedded.iter().map(|f| f.scripts).chain(served).collect()
+}
+
+pub(crate) fn served_faces() -> &'static [craft::ui::fonts::ServedFace] {
     #[cfg(target_arch = "wasm32")]
-    let served = vectorcraft_text::SERVED_FONTS.iter().map(|f| f.scripts);
+    {
+        vectorcraft_text::SERVED_FONTS
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let served = std::iter::empty();
-    vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).chain(served).collect()
+    {
+        &[]
+    }
+}
+
+/// The URLs of the served interface faces whose file was fetched in this page, each with whether
+/// its last fetch loaded it.
+static FETCHED_FACES: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+
+/// Counts the interface contexts that fetch served faces: a graphics restart starts another.
+static FACE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The interface context that fetches served faces now. A fetch that ends in a later one must not
+/// be recorded with [`note_served_face`]: its file went to the old context.
+pub fn face_context() -> usize {
+    FACE_CONTEXT.load(Ordering::Relaxed)
+}
+
+/// Record whether the file of the served interface face at `url` loaded. The web shell's font
+/// fetcher calls it for every fetch that ends in the [`face_context`] it began in. While a face's
+/// file has failed, its scripts do not count toward the languages offered
+/// ([`LangExt::for_picker`], [`LangExt::from_pref`]); a later fetch that loads counts them again.
+pub fn note_served_face(url: &'static str, loaded: bool) {
+    let mut fetched = FETCHED_FACES.lock().unwrap_or_else(PoisonError::into_inner);
+    match fetched.iter_mut().find(|(known, _)| *known == url) {
+        Some((_, last)) => *last = loaded,
+        None => fetched.push((url, loaded)),
+    }
+}
+
+/// Start another [`face_context`] and forget which faces have loaded, as it begins without their
+/// files. The failed ones stay known.
+pub(crate) fn new_face_context() {
+    FACE_CONTEXT.fetch_add(1, Ordering::Relaxed);
+    FETCHED_FACES.lock().unwrap_or_else(PoisonError::into_inner).retain(|(_, loaded)| !loaded);
+}
+
+/// The URLs of the served faces whose last fetch loaded them (`loaded`), or failed.
+fn fetched_faces(loaded: bool) -> Vec<&'static str> {
+    let fetched = FETCHED_FACES.lock().unwrap_or_else(PoisonError::into_inner);
+    fetched.iter().filter(|(_, last)| *last == loaded).map(|(url, _)| *url).collect()
+}
+
+/// The script tags of the `served` faces (each its URL and script tags) whose file has not failed
+/// to load ([`note_served_face`]).
+fn loaded_served<'a>(served: impl IntoIterator<Item = (&'a str, &'a [&'a str])>) -> Vec<&'a [&'a str]> {
+    let failed = fetched_faces(false);
+    served.into_iter().filter(|(url, _)| !failed.contains(url)).map(|(_, scripts)| scripts).collect()
+}
+
+/// Whether one of the `served` faces that have loaded maps the name of `lang`, whatever its script
+/// tags. The Chinese face also has Hangul: once it is in the interface fonts, it draws Korean while
+/// the Korean face fails to load, and the font stack no longer asks for that face.
+fn loaded_face_draws(lang: Lang, served: &[craft::ui::fonts::ServedFace]) -> bool {
+    let loaded = fetched_faces(true);
+    served.iter().any(|face| loaded.contains(&face.url) && lang.name().chars().all(|c| face.covers(c)))
+}
+
+/// Text of `lang` that only a face for its script draws: its name, or for Korean and Chinese a
+/// character outside their names, which the web draws without those faces
+/// ([`vectorcraft_text::LANGUAGE_NAME_FACES`]).
+pub(crate) fn retry_text(lang: Lang) -> &'static str {
+    match lang.code() {
+        "ko" => "가",
+        code if chinese_tags(code).is_some() => "们",
+        _ => lang.name(),
+    }
+}
+
+/// Text whose glyphs to request without painting, keeping the loader active even when
+/// English is displayed and Preferences is closed: the [`retry_text`] of the languages that a
+/// failed face draws and no other `served` face does. The loader still owns retry timing and
+/// deduplication.
+pub(crate) fn retry_language_texts(served: &[craft::ui::fonts::ServedFace]) -> Vec<&'static str> {
+    let failed = fetched_faces(false);
+    if failed.is_empty() {
+        return Vec::new();
+    }
+    let rest = loaded_served(served.iter().map(|f| (f.url, f.scripts)));
+    Lang::all()
+        .filter(|lang| {
+            let code = lang.code();
+            let failed_face_draws = |script: &str| served.iter().any(|face| failed.contains(&face.url) && face_draws(code, face.scripts, script));
+            craft::i18n::scripts(code).iter().any(|script| failed_face_draws(script.code())) && !has_face_for(code, &rest)
+        })
+        .map(retry_text)
+        .collect()
+}
+
+/// Whether the interface can draw `lang` now: always on the desktop; on the web, when its faces
+/// (`faces`, as [`interface_face_scripts`] gives them) draw every script of the language.
+fn drawable(lang: Lang, web: bool, faces: &[&[&str]]) -> bool {
+    !web || has_face_for(lang.code(), faces)
+}
+
+/// [`LangExt::for_picker`] with the languages `drawable` accepts. English is always listed.
+fn picker_languages(drawable: impl Fn(Lang) -> bool) -> Vec<Lang> {
+    let mut rest: Vec<Lang> = offered().iter().copied().filter(|l| *l != Lang::EN && drawable(*l)).collect();
+    rest.sort_by_cached_key(|l| name_sort_key(l.name()));
+    std::iter::once(Lang::EN).chain(rest).collect()
+}
+
+/// [`LangExt::from_pref`] with the languages `drawable` accepts: a language it rejects, the system
+/// language included, resolves to English.
+fn pref_language(pref: &str, drawable: impl Fn(Lang) -> bool) -> Lang {
+    let lang = <Lang as LangExt>::from_code(pref).unwrap_or_else(system_lang);
+    if drawable(lang) { lang } else { Lang::EN }
+}
+
+/// [`drawable`] for this build, with the interface's faces as they are now.
+fn drawable_now() -> impl Fn(Lang) -> bool {
+    let web = cfg!(target_arch = "wasm32");
+    let faces = if web { interface_face_scripts() } else { Vec::new() };
+    move |lang| drawable(lang, web, &faces) || loaded_face_draws(lang, served_faces())
 }
 
 /// The one catalog set of the process, built on first use. A catalog is unpacked on the first
 /// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
-    SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), &interface_face_scripts());
-        let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
-        for problem in problems {
-            log::warn!("vectorcraft: interface language catalog: {problem}");
-        }
-        Arc::new(i18n)
-    })
+    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), &vectorcraft_text::CRAFT_FONTS, served_faces())))
+}
+
+fn build_catalogs(web: bool, embedded: &[craft::ui::fonts::EmbeddedFace], served: &[craft::ui::fonts::ServedFace]) -> I18n {
+    let offered = offered_codes(web, &configured_face_scripts(false, embedded, served));
+    let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
+    for problem in problems {
+        log::warn!("vectorcraft: interface language catalog: {problem}");
+    }
+    i18n
 }
 
 /// The app's catalogs, the same for the whole process.
@@ -171,14 +333,16 @@ pub trait LangExt: Sized {
     /// A language by its exact code, if this build offers it.
     fn from_code(code: &str) -> Option<Lang>;
     /// Resolve the `interfaceLanguage` preference: a language code, or `auto` (and anything
-    /// unknown, e.g. a code from a newer version) to follow the system locale.
+    /// unknown, e.g. a code from a newer version) to follow the system locale. On the web, a
+    /// language whose served face failed to load resolves to English.
     fn from_pref(pref: &str) -> Lang;
     /// Every language available in this build.
     fn all() -> impl Iterator<Item = Lang>;
     /// Every available language in the order a picker lists them: English first (the source
     /// language and the fallback), then the rest by their own name with accents folded, so
     /// Čeština sits under C rather than after Z. Names in other scripts follow the Latin ones in
-    /// code point order: Greek, Cyrillic, Arabic, then the CJK languages.
+    /// code point order: Greek, Cyrillic, Arabic, then the CJK languages. On the web, a language
+    /// whose served face failed to load is left out.
     fn for_picker() -> Vec<Lang>;
 }
 
@@ -201,7 +365,7 @@ impl LangExt for Lang {
     }
 
     fn from_pref(pref: &str) -> Lang {
-        <Lang as LangExt>::from_code(pref).unwrap_or_else(system_lang)
+        pref_language(pref, drawable_now())
     }
 
     fn all() -> impl Iterator<Item = Lang> {
@@ -209,9 +373,7 @@ impl LangExt for Lang {
     }
 
     fn for_picker() -> Vec<Lang> {
-        let mut rest: Vec<Lang> = offered().iter().copied().filter(|l| *l != Lang::EN).collect();
-        rest.sort_by_cached_key(|l| name_sort_key(l.name()));
-        std::iter::once(Lang::EN).chain(rest).collect()
+        picker_languages(drawable_now())
     }
 }
 
@@ -241,7 +403,7 @@ static SYSTEM: OnceLock<Lang> = OnceLock::new();
 /// The system language (cached). English when it can't be determined.
 pub fn system_lang() -> Lang {
     // Tests drive the UI by its English labels whatever the developer's locale is.
-    if cfg!(test) {
+    if crate::under_test() {
         return Lang::EN;
     }
     *SYSTEM.get_or_init(|| {
@@ -264,32 +426,48 @@ pub fn set_system_locales<S: AsRef<str>>(tags: &[S]) {
 }
 
 /// Position in [`offered`] of the language the UI is drawn in this frame. The app keeps one
-/// index for the whole process. Unit tests keep one per thread, as `ui_mirror!` keeps the
-/// shortcut and workspace mirrors, so a language one test sets does not change the language of
-/// the tests running beside it on other threads.
+/// index for the whole process. Tests keep one per thread, so a language one test sets does not
+/// change the language of the tests running beside it on other threads.
 fn current_index() -> &'static AtomicUsize {
-    #[cfg(not(test))]
-    {
-        static CURRENT: AtomicUsize = AtomicUsize::new(0);
-        &CURRENT
+    #[cfg(any(test, feature = "testing"))]
+    if crate::under_test() {
+        thread_local!(static OF_THREAD: &'static AtomicUsize = Box::leak(Box::default()));
+        return OF_THREAD.with(|c| *c);
     }
-    #[cfg(test)]
-    {
-        thread_local!(static CURRENT: &'static AtomicUsize = Box::leak(Box::default()));
-        CURRENT.with(|c| *c)
-    }
+    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+    &CURRENT
 }
 
 /// Set the UI language for drawing (the shell calls this once per frame from the preference), so
 /// widgets can translate without every call site carrying a language around.
 pub fn set_current(lang: Lang) {
+    crate::dialogs::install_catalogs();
     let i = offered().iter().position(|l| *l == lang).unwrap_or(0);
     current_index().store(i, Ordering::Relaxed);
 }
 
-/// The language the UI is drawn in.
+/// The language the UI is drawn in, or [`in_language`]'s inside it.
 pub fn current() -> Lang {
-    offered().get(current_index().load(Ordering::Relaxed)).copied().unwrap_or(Lang::EN)
+    IN_LANGUAGE.get().unwrap_or_else(|| offered().get(current_index().load(Ordering::Relaxed)).copied().unwrap_or(Lang::EN))
+}
+
+thread_local! {
+    /// The language of the [`in_language`] call running on this thread.
+    static IN_LANGUAGE: Cell<Option<Lang>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with `lang` as the current language on this thread, for text whose code translates into the current
+/// language, such as the rows of a dialog. Other threads keep the UI's language.
+pub(crate) fn in_language<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
+    /// Puts the outer language back when `f` ends, by a panic too.
+    struct Restore(Option<Lang>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_LANGUAGE.set(self.0);
+        }
+    }
+    let _restore = Restore(IN_LANGUAGE.replace(Some(lang)));
+    f()
 }
 
 /// Does `lang` have a catalog entry for this plain string? (English never does: it is the source.)
@@ -300,6 +478,37 @@ pub fn has(lang: Lang, s: &str) -> bool {
 /// Translate an English UI string into the current language ([`tr`] with [`current`]).
 pub fn t(s: &str) -> &str {
     tr(current(), s)
+}
+
+/// The name of a tool in the UI. A plug-in's name is verbatim, with a localized marker when
+/// its catalog label has one or when it matches a localized built-in label.
+pub fn tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    tool_name_in(i18n(), lang, t)
+}
+
+fn tool_name_in<'a>(catalog: &'a I18n, lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'a, str> {
+    use vectorcraft_tools::plugin_tool::{SUFFIX, plugin_id};
+    if plugin_id(t.id).is_none() {
+        return Cow::Borrowed(catalog.t(lang, t.label));
+    }
+    if t.label == t.id {
+        return Cow::Borrowed(t.id);
+    }
+    let marked = |name| Cow::Owned(fmt(catalog.t(lang, tl_later!("{name} (Plug-in)")), &[("name", name)]));
+    if let Some(name) = t.label.strip_suffix(SUFFIX) {
+        return marked(name);
+    }
+    let name = t.label.to_lowercase();
+    let taken = vectorcraft_tools::catalog::all_tools().any(|b| catalog.t(lang, b.label).to_lowercase() == name);
+    if taken { marked(t.label) } else { Cow::Borrowed(t.label) }
+}
+
+/// The status bar shortens English built-in tool names.
+pub(crate) fn status_tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    if lang == Lang::EN && vectorcraft_tools::plugin_tool::plugin_id(t.id).is_none() {
+        return Cow::Borrowed(t.label.trim_end_matches(" Tool"));
+    }
+    tool_name(lang, t)
 }
 
 /// The words of the native Replace question that a Save panel asks over an existing file, in the
@@ -428,14 +637,145 @@ pub fn numbered_label(lang: Lang, s: &str) -> Cow<'_, str> {
 /// `[x, y] (two numbers)`, or when it fits a template that starts with `[` and an index of digits,
 /// such as an effect's refusal ``[0] `id`: {why}``.
 pub fn message(lang: Lang, s: &str) -> String {
+    message_in(i18n(), lang, s)
+}
+
+fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
+    job_failure(catalog, lang, s).unwrap_or_else(|| message_whole(catalog, lang, s))
+}
+
+/// [`message_in`] without the look for a job's failure ([`job_failure`]).
+fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
+    if let Some(shown) = script_file_message(lang, s) {
+        return shown;
+    }
+    // This is also a UI label. Look it up for display without making the label a nested message template.
+    if s == "No document" {
+        return i18n().message_exact(lang, s).unwrap_or_else(|| tr(lang, s).to_string());
+    }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
-    i18n().message_with(lang, s, &|m, key, value| match key {
+    catalog.message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
+        "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
+        "_1" if matches!(
+            m.english,
+            "Saved to User Defined: {_1}"
+                | "{_1}: not saved, so not closed"
+                | "the preset {_1} is not a grid of that type"
+                | "Imported {what}: {_1}"
+                | "Saving {_1}"
+                | "Saving recovery data for {_1}"
+                | "Exporting {_1}"
+                | "Placing {_1}"
+                | "Packaging {_1}"
+                | "Installed plug-in {_1}"
+                | "the font {_1} is not available"
+                | "The printer {_1} is no longer installed: the script's print jobs were not sent"
+                | "the dialog has no control named {_1}"
+                | "the palette has no control named {_1}"
+        ) =>
+        {
+            Some(value.to_string())
+        }
         "_1" | "_2" => liquify_skip_values(lang, s, m.captures).map(|(tool, kinds)| if key == "_1" { tool } else { kinds }),
-        "ident" => Some(value.to_string()),
+        "path" | "what"
+            if m.english.starts_with("Exported {path}") || m.english.starts_with("Exported {what}") || m.english == "Downloaded {what}" =>
+        {
+            // An export reports either a file path or the number of files written.
+            (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
+        }
+        "e" | "error" | "why" => script_file_message(lang, value),
+        "file" | "folder" | "fonts" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
+        "from" if m.english == "no preset named {from}" => Some(value.to_string()),
+        "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
+        "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
+        "value" if m.english == "script file is not UTF-8 text: {value}" => Some(value.to_string()),
+        "to" if value != "the default printer"
+            && matches!(m.english, "Sent “{title}” to {to}" | "Sent “{title}” to {to}. The spooler replied: {note}") =>
+        {
+            Some(value.to_string())
+        }
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
+/// dropped. A label shows by its exact message row, else by its plain row. The name in
+/// [`crate::sysclip::UNKNOWN_FEATURE`] stays as it is, even when it reads like a message.
+pub(crate) fn note(lang: Lang, s: &str) -> String {
+    note_in(i18n(), lang, s)
+}
+
+fn note_in(catalog: &I18n, lang: Lang, s: &str) -> String {
+    if let Some(before) = crate::sysclip::UNKNOWN_FEATURE.strip_suffix("{name}")
+        && let Some(name) = s.strip_prefix(before)
+    {
+        return catalog.message_keeping(lang, before, name, "");
+    }
+    let exact = catalog.message_exact(lang, s).or_else(|| catalog.get(lang, "", s).map(str::to_string));
+    exact.unwrap_or_else(|| message_in(catalog, lang, s))
+}
+
+/// The first words of the names of the jobs that report `<name> failed: <error>` (`background.rs`, `print.rs`
+/// and `recovery.rs`).
+const JOB_WORDS: [&str; 4] = ["Saving", "Exporting", "Packaging", "Printing"];
+
+/// A job's failure, `Saving Poster.ai failed: <error>`, with the job's name and the error each translated on its
+/// own. Matched whole, it would fit the template of the name (`Saving {_1}`), which keeps the error as part of
+/// the file's name. The line of a job in progress (`Saving Poster.ai…`) and the browser's line for a print it was
+/// handed are not failures, also when the file's own name holds ` failed: ` ([`job_name`]). `None` for any other
+/// message. The name ends at the first ` failed: `, so when such a file's job does fail, the rest of the file's
+/// name is translated with the error.
+fn job_failure(catalog: &I18n, lang: Lang, s: &str) -> Option<String> {
+    const TEMPLATES: [&str; 2] = ["{saving} failed: {e}", "{_1} failed: {e}"];
+    let (job, error) = s.split_once(" failed: ")?;
+    if !JOB_WORDS.contains(&job.split(' ').next()?) {
+        return None;
+    }
+    if s.ends_with('…') || s.ends_with("”: pick the printer in the browser's print dialog") {
+        return Some(job_name(catalog, lang, s));
+    }
+    let (job, error) = (message_whole(catalog, lang, job), message_whole(catalog, lang, error));
+    let template = TEMPLATES.iter().find_map(|t| catalog.get(lang, "@msg", t)).unwrap_or(TEMPLATES[0]);
+    // With isolates, as the catalog fills a message.
+    Some(craft::i18n::fmt(template, &[("saving", &job), ("_1", &job), ("e", &error)]))
+}
+
+/// The name or the line of a job in progress, translated so that a file's own name that holds ` failed: ` does not
+/// fit the template of a failure. A private-use character that the text does not hold stands for those words while
+/// the text is matched, so every character of the file's own name stays as it is.
+fn job_name(catalog: &I18n, lang: Lang, s: &str) -> String {
+    const FAILED: &str = " failed: ";
+    if !s.contains(FAILED) {
+        return message_whole(catalog, lang, s);
+    }
+    // A text that holds all of these characters stays in English.
+    let Some(marker) = ('\u{F0000}'..='\u{FFFFD}').find(|c| !s.contains(*c)) else { return s.to_string() };
+    message_whole(catalog, lang, &s.replace(FAILED, marker.encode_utf8(&mut [0; 4]))).replace(marker, FAILED)
+}
+
+/// File access errors from scripts put the app's reason before the literal path.
+fn script_file_message(lang: Lang, text: &str) -> Option<String> {
+    let (reason, path) = text.split_once(": ")?;
+    if !["Script file ", "Script folder ", "Script document "].iter().any(|prefix| reason.starts_with(prefix)) {
+        return None;
+    }
+    // Keep the existing interpretation in catalogs that already distinguish this older diagnostic.
+    if reason == "Script file access denied"
+        && path.ends_with(" isn't valid text")
+        && i18n().get(lang, "@msg", "Script file access denied: {_1} isn't valid text").is_some()
+    {
+        return None;
+    }
+    for key in ["path", "_1"] {
+        let placeholder = format!("{{{key}}}");
+        if let Some(template) = i18n().get(lang, "@msg", &format!("{reason}: {placeholder}")) {
+            return Some(template.replace(&placeholder, path));
+        }
+    }
+    i18n().message_exact(lang, reason).map(|shown| format!("{shown}: {path}"))
 }
 
 /// The kinds the warning about an SVG's variables that aren't text were left out (the engine's
@@ -486,17 +826,44 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
         }
         rest = after.strip_prefix(", ")?;
     }
-    let join = |context: &str, a: &str, b: &str| {
-        let pattern = "{0}, {1}";
-        fmt_plain(catalog.get(lang, context, pattern).unwrap_or(pattern), &[("0", a), ("1", b)])
+    localized_list(catalog, lang, &entries, "{0}, {1}")
+}
+
+/// The warnings that list settings a library text item does not keep, built in
+/// `crates/engine/src/cmd/library/text.rs`.
+const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
+    "The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings.",
+    "the text item does not keep the {lost} of its object, groups and layers",
+];
+
+/// The catalog context of [`TEXT_ITEM_LOSSES`].
+const TEXT_ITEM_LOSS_CONTEXT: &str = "text-item-loss";
+
+/// Translates a list of text item settings with the engine's commas and final "and".
+fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
+    let translate =
+        |name: &str| TEXT_ITEM_LOSSES.contains(&name).then(|| catalog.get(lang, TEXT_ITEM_LOSS_CONTEXT, name).unwrap_or(name).to_string());
+    let Some((head, last)) = value.rsplit_once(" and ") else { return translate(value) };
+    let entries: Option<Vec<_>> = head.split(", ").chain(std::iter::once(last)).map(translate).collect();
+    localized_list(catalog, lang, &entries?, "{0} and {1}")
+}
+
+/// `entries`, already in `lang`, joined with the catalog's list rows. A missing row joins with a comma, and
+/// before the last entry with `end`.
+fn localized_list(catalog: &I18n, lang: Lang, entries: &[String], end: &str) -> Option<String> {
+    let join = |context: &str, fallback: &str, a: &str, b: &str| {
+        fmt_plain(catalog.get(lang, context, "{0}, {1}").unwrap_or(fallback), &[("0", a), ("1", b)])
     };
-    match entries.as_slice() {
+    match entries {
         [] => None,
         [one] => Some(one.clone()),
-        [a, b] => Some(join("variable-list-two", a, b)),
+        [a, b] => Some(join("variable-list-two", end, a, b)),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold(first.clone(), |acc, w| join("variable-list-middle", &acc, w));
-            Some(join("variable-list-end", &head, last))
+            let head = middle.iter().fold(first.clone(), |acc, w| join("variable-list-middle", "{0}, {1}", &acc, w));
+            Some(join("variable-list-end", end, &head, last))
         }
     }
 }
@@ -546,26 +913,61 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
     Some((catalog.get(lang, "liquify-tool", tool).unwrap_or(tool).to_string(), list))
 }
 
-/// The last answer of [`msg`] or [`msg_keeping`] for `key` in the current language: the status bar
-/// asks for the same message every frame. The memo holds every input the answer reads.
-fn remembered(key: &str, make: impl FnOnce(Lang) -> String) -> String {
-    static LAST: Mutex<Option<(Lang, String, String)>> = Mutex::new(None);
+type LastMessage = Mutex<Option<(Lang, Vec<String>, String)>>;
+
+/// The last answer for `key` in the current language. The status bar asks for the same message every frame.
+fn remembered_in(cache: &LastMessage, key: &[impl AsRef<str>], make: impl FnOnce(Lang) -> String) -> String {
     let lang = current();
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((l, k, out)) = last.as_ref()
         && *l == lang
-        && k == key
+        && k.iter().map(String::as_str).eq(key.iter().map(AsRef::as_ref))
     {
         return out.clone();
     }
     let out = make(lang);
-    *last = Some((lang, key.to_string(), out.clone()));
+    *last = Some((lang, key.iter().map(|part| part.as_ref().to_owned()).collect(), out.clone()));
     out
+}
+
+fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, key, make)
 }
 
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
-    remembered(s, |lang| message(lang, s))
+    remembered(&[s], |lang| message(lang, s))
+}
+
+/// The name of a job in progress (`Saving Poster.ai`) in the current language, remembering the last answer. Unlike
+/// [`msg`], it never reads the name as a failure, also when the file's own name holds ` failed: `.
+pub(crate) fn msg_job(name: &str) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, &[name], |lang| job_name(i18n(), lang, name))
+}
+
+/// Translate each command warning before joining them for display.
+pub(crate) fn msg_list(warnings: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| message(lang, warning)).collect::<Vec<_>>().join("; "))
+}
+
+/// Translate a print receipt and each warning it shows before joining them for display.
+pub(crate) fn msg_print_parts(parts: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, parts, |lang| parts.iter().map(|part| message(lang, part)).collect::<Vec<_>>().join(" — "))
+}
+
+/// Translate an export status and its file-manager error with one status-bar cache entry.
+pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
+    remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
+}
+
+/// Translate a Create Font error for the status bar as the window does, on one line.
+pub(crate) fn msg_font_error(error: &str) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, &[error], |lang| crate::font_studio::error_text(lang, error).replace('\n', " "))
 }
 
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as
@@ -573,13 +975,43 @@ pub fn msg(s: &str) -> String {
 /// when it reads like a message that has a translation. When the translation does not hold the
 /// place of `kept` exactly once, the message is shown in English.
 pub fn message_keeping(lang: Lang, before: &str, kept: &str, after: &str) -> String {
-    i18n().message_keeping(lang, before, kept, after)
+    const MARKER: char = '\u{FFFC}';
+    let english = || format!("{before}{kept}{after}");
+    if before.contains(MARKER) || after.contains(MARKER) {
+        return english();
+    }
+    let shown = message(lang, &format!("{before}{MARKER}{after}"));
+    match shown.split_once(MARKER) {
+        Some((head, tail)) if !tail.contains(MARKER) => format!("{head}{kept}{tail}"),
+        _ => english(),
+    }
 }
 
 /// [`message_keeping`] in the current language, remembering the last translation as [`msg`] does.
 pub fn msg_keeping(before: &str, kept: &str, after: &str) -> String {
     // U+FFFC cannot start a message, so the key never equals one [`msg`] remembers.
-    remembered(&format!("\u{FFFC}{before}\u{FFFC}{kept}\u{FFFC}{after}"), |lang| message_keeping(lang, before, kept, after))
+    remembered(&[before, kept, after], |lang| message_keeping(lang, before, kept, after))
+}
+
+/// Translate a thrown script error around its literal script name and error text.
+pub(crate) fn message_keeping_script_name(lang: Lang, name: &str, before: &str, kept: &str, after: &str) -> String {
+    const NAME: char = '\u{F0000}';
+    let Some(location) = before.strip_prefix(name).filter(|_| !name.is_empty()) else {
+        return message_keeping(lang, before, kept, after);
+    };
+    if before.contains(NAME) || kept.contains(NAME) || after.contains(NAME) {
+        return format!("{before}{kept}{after}");
+    }
+    let shown = message_keeping(lang, &format!("{NAME}{location}"), kept, after);
+    match shown.split_once(NAME) {
+        Some((head, tail)) if !tail.contains(NAME) => format!("{head}{name}{tail}"),
+        _ => format!("{before}{kept}{after}"),
+    }
+}
+
+/// A thrown script error in the current language, cached for redraws.
+pub(crate) fn msg_keeping_script_name(name: &str, before: &str, kept: &str, after: &str) -> String {
+    remembered(&[name, before, kept, after], |lang| message_keeping_script_name(lang, name, before, kept, after))
 }
 
 /// [`trn`] in the current language.
@@ -598,7 +1030,7 @@ pub fn msg_n(n: u64, one: &str, other: &str, args: &[(&str, &str)]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// `name` lowercased with the Latin accents that occur in language names folded away, so a
 /// byte-wise sort reads alphabetically. Other scripts are left as they are.
@@ -624,21 +1056,4 @@ pub fn name_sort_key(name: &str) -> String {
             c => c,
         })
         .collect()
-}
-
-#[cfg(test)]
-mod picker_order_tests {
-    use super::*;
-
-    #[test]
-    fn picker_lists_english_first_then_names_alphabetically() {
-        let order = Lang::for_picker();
-        assert_eq!(order.first().map(|l| l.code()), Some(Lang::EN.code()));
-        assert_eq!(order.len(), Lang::all().count());
-        let keys: Vec<String> = order[1..].iter().map(|l| name_sort_key(l.name())).collect();
-        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
-        assert_eq!(name_sort_key("Čeština"), "cestina");
-        assert_eq!(name_sort_key("Türkçe"), "turkce");
-        assert_eq!(name_sort_key("Łącza"), "lacza");
-    }
 }

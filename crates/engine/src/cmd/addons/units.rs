@@ -6,12 +6,8 @@
 //! panel measures them, in the same units. Its panel and its place in Object › Plug-ins are the
 //! UI's; the panel applies a length to the selection with `object.setBounds`.
 
-#[cfg(test)]
-mod tests;
-
 use serde_json::{Value, json};
-use vectorcraft_doc::{OrientedBox, Unit, arithmetic_signs, finite_in_every_unit};
-use vectorcraft_render::effects;
+use vectorcraft_doc::{Unit, arithmetic_signs, finite_in_every_unit};
 
 use super::super::{CommandSpec, always, bad, cmd, has_selection};
 use crate::{Result, Session};
@@ -42,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Selection Size in Units",
             [],
             None,
-            "{} the selection's width and height as the Transform panel shows them (its bounding box, rotated with rotated objects; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the box around those points), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}}",
+            "{} the selection's width and height as the Transform panel shows them (its bounds square to the page, also when it is rotated; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the combined bounds of those anchors and any objects selected whole), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}, boundsApproximate?: true when measuring the bounds reaches the work limit for transformed geometry or preview effects}",
             has_selection,
             selection_size
         ),
@@ -113,12 +109,10 @@ fn clipped(s: &str) -> String {
 }
 
 fn selection_size(s: &mut Session, _: &Value) -> Result<Value> {
-    let st = s.doc()?;
-    let measure = s.bounds_measure();
-    let b = match effects::preview::anchor_bounds_with(&st.selection, &st.doc, measure) {
-        Some(r) => Some(OrientedBox::aligned(r)),
-        None => s.transform_box(&st.selection.objects),
-    };
-    let b = b.ok_or_else(|| bad(SELECTION_SIZE, "nothing selected"))?;
-    Ok(json!({ "width": in_every_unit(b.rect.width()), "height": in_every_unit(b.rect.height()) }))
+    let measured = s.selection_page_readout().ok_or_else(|| bad(SELECTION_SIZE, "nothing selected"))?;
+    let mut output = json!({ "width": in_every_unit(measured.rect.width()), "height": in_every_unit(measured.rect.height()) });
+    if measured.approximate {
+        output["boundsApproximate"] = json!(true);
+    }
+    Ok(output)
 }

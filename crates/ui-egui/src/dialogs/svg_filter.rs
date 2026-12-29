@@ -141,9 +141,7 @@ enum Kind {
 struct Rows(Vec<(String, Kind)>);
 
 impl Rows {
-    fn of(fields: &DialogFields) -> Rows {
-        let (entries, defaults) = listed_entries(fields);
-        let missing = text(fields, MISSING);
+    fn of(entries: Vec<(String, bool)>, defaults: usize, missing: String) -> Rows {
         let mut rows = Vec::new();
         if !missing.is_empty() {
             rows.push((missing, Kind::Missing));
@@ -183,9 +181,11 @@ fn pressed(ui: &mut egui::Ui, label: &'static str, enabled: bool) -> bool {
 
 /// The list and its buttons. A button sets `__action` for [`pump`], which has the app.
 fn list_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::patterns::form_dialogs::CustomContext) -> egui::Response {
-    let rows = Rows::of(fields);
-    let (entries, _) = listed_entries(fields);
+    let (entries, defaults) = listed_entries(fields);
     let selected = text(fields, SELECTED);
+    let chosen = entries.iter().find(|(name, _)| *name == selected).map(|(_, default)| *default);
+    let held = entries.iter().filter(|(_, default)| !default).count();
+    let rows = Rows::of(entries, defaults, text(fields, MISSING));
     let editing = text(fields, EDITING);
     let idle = editing.is_empty();
     let mut selection = if selected.is_empty() {
@@ -214,8 +214,6 @@ fn list_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::p
                 edit = Some(key);
             }
         }
-        let chosen = entries.iter().find(|(name, _)| *name == selected);
-        let held = entries.iter().filter(|(_, default)| !default).count();
         Row::new().show(ui, |ui, _| {
             if pressed(ui, tl!("New"), idle && held < SvgFilter::MAX) {
                 action = Some("new");
@@ -224,7 +222,7 @@ fn list_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::p
                 action = Some("edit");
             }
             // A default the document holds no copy of has nothing to delete.
-            if pressed(ui, tl!("Delete"), idle && chosen.is_some_and(|(_, default)| !default)) {
+            if pressed(ui, tl!("Delete"), idle && chosen == Some(false)) {
                 action = Some("delete");
             }
             if pressed(ui, tl!("Import…"), idle) {
@@ -500,6 +498,8 @@ mod tests {
     use crate::tests::picks::{answer_dialog, open_dialogs, poll, scripted};
     use vectorcraft_engine::Session;
 
+    include!("../tests/support/dialogs/svg_filter/tests.rs");
+
     const SHIFT: &str = r#"<filter id="Shift"><feOffset dx="3"/></filter>"#;
 
     #[test]
@@ -519,16 +519,6 @@ mod tests {
             assert_eq!(fields(&app)[SELECTED], "café");
             assert_eq!(app.session.active().unwrap().history.undo.len(), 1);
         }
-    }
-
-    fn app() -> VectorcraftApp {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        app
-    }
-
-    fn rect(app: &mut VectorcraftApp) -> u64 {
-        app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap()
     }
 
     /// The fields of the open dialog, as automation lists them.
@@ -639,18 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn the_dialog_draws_its_filters_and_buttons() {
-        let mut app = app();
-        rect(&mut app);
-        let mut p = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-        crate::menus::invoke(&mut p.app(), "ui.svgFilterDialog", json!({}));
-        p.frame();
-        for name in [DEFAULT_FILTERS[0].name, "New", "OK", "Cancel"] {
-            assert!(p.shows(name), "{name} is drawn");
-        }
-    }
-
-    #[test]
     fn opened_for_an_applied_filter_ok_replaces_it() {
         let mut app = app();
         app.session.execute("svgFilter.define", &json!({"xml": SHIFT})).unwrap();
@@ -675,7 +653,6 @@ mod tests {
         answer_dialog(&mut app, dialog, &[(SELECTED, json!("Other"))], false);
         // Deleted: shown as missing, nothing selected, OK off.
         app.session.execute("svgFilter.delete", &json!({"name": "Other"})).unwrap();
-        app.session.execute("svgFilter.apply", &json!({"name": "Other", "index": 0, "item": null, "xml": ""})).ok();
         let gone = vectorcraft_doc::Effect { id: "svg.filter".into(), params: json!({"name": "Gone"}), visible: true };
         app.session
             .edit("Plant", |d, _| {

@@ -1,13 +1,14 @@
 //! Edit → Tracing Presets: every tracing preset in a list (built-in ones in brackets, protected,
-//! then the saved ones) with the selected one's settings under it; New… (a preset starting from
-//! the selected one), Edit… and Delete (saved presets), Import… and Export… (every saved preset).
+//! then the saved ones). The selected preset's settings appear beside the list, or below it in a
+//! narrow window. New… starts from the selected preset, Edit… and Delete act on saved presets,
+//! and Import… and Export… apply to the full set of saved presets.
 //! New… and Edit… open the preset editor (kind `tracingPreset`): its OK saves the preset with
 //! `imageTrace.presets.save` and selects it here, and its Cancel saves nothing. An import whose
 //! file holds presets with the names of saved ones asks whether to replace them (kind
 //! `tracingPresetsReplace`); Cancel keeps the saved ones. The saved presets are the ones the Image
 //! Trace panel, the Control bar and Properties list.
 //!
-//! Fields: `selected` (a preset's name). The editor's: `name`, `params` (the tracing settings, as
+//! Fields: `selected` (a preset's name; one that no preset has is refused). The editor's: `name`, `params` (the tracing settings, as
 //! `imageTrace.presets.save` takes them) and `editing` (the saved preset it edits; empty for a new
 //! one). The question's: `choice`. Opening a `.vctracepresets` file (File › Open, a drop, the
 //! Import… pick) imports it the same way.
@@ -15,13 +16,17 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use craft::behavior::{DisplayOrder, ItemSource, Selection, SelectionChange};
+use craft::behavior::{ColumnWidth, DisplayOrder, ItemSource, Selection, SelectionChange};
 use craft::host::{PickRequest, Picked};
 use craft::ui::buttons::Button;
 use craft::ui::contract::SelectMode;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{
+    Bind, CollectionEvent, FieldLabelRole, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, WrapWidth, clicked,
+};
 use craft::ui::display::{Shade, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::Field;
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow};
 // PLAN: assumed `craft::ui::patterns::form_dialogs::FieldValue` and `craft::ui::runtime::env::Label` paths.
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, PromptChoice, StackDialog, StandardPrompt, dialog_id};
@@ -33,6 +38,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYTES};
 
 use super::host::open_held;
+use super::preset_manager::no_preset;
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::panels::image_trace::rows::{self, RowsData, RowsHost};
@@ -46,6 +52,12 @@ pub(crate) const PRESET_KIND: &str = "tracingPreset";
 
 /// The dialog kind of the question whether an import replaces saved presets of the same names.
 pub(crate) const REPLACE_KIND: &str = "tracingPresetsReplace";
+
+/// The columns of the manager: the list with its buttons, and the selected preset's settings.
+const COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
+
+/// The preset the manager selects when no other is named.
+const DEFAULT: &str = "Default";
 
 /// The rows the preset list shows before it scrolls.
 const LIST_ROWS: u16 = 10;
@@ -61,7 +73,7 @@ enum Action {
 }
 
 /// The presets as list rows, keyed by position.
-struct Labels<'a>(&'a [String]);
+struct Labels<'a>(&'a [Preset]);
 
 impl DisplayOrder<usize> for Labels<'_> {
     fn len(&self) -> usize {
@@ -73,7 +85,7 @@ impl DisplayOrder<usize> for Labels<'_> {
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.0.get(at).map(|name| Cow::Borrowed(name.as_str()))
+        self.0.get(at).map(list_label)
     }
 }
 
@@ -112,7 +124,8 @@ impl StackDialog for Manager {
         if field != "selected" {
             return Err(FieldRefusal::Unknown.message(field));
         }
-        self.selected = value.as_str().map(str::to_owned).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
+        let name = value.as_str().filter(|name| image_trace::find_preset(&self.list.presets, name).is_some());
+        self.selected = name.ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?.to_owned();
         ctx.request_repaint();
         Ok(())
     }
@@ -122,27 +135,31 @@ impl StackDialog for Manager {
         let at = shown(&list.presets, &self.selected);
         let Some(preset) = list.presets.get(at) else { return Some(DialogResult::Cancel) };
         let (builtin, any_saved) = (preset.3, list.presets.iter().any(|p| !p.3));
-        let labels: Vec<String> = list.presets.iter().map(list_label).collect();
+        let labels = Labels(&list.presets);
         let (data, action) = (&self.data, &mut self.action);
         let dialog = Dialog::new(tl!("Tracing Presets")).buttons([FooterButton::new(tl!("Close"), DialogRole::Cancel)]);
         let shown = dialog.show(ui, |ui, _| {
-            // The list and its buttons on the left, the selected preset's name and settings on the right.
-            Row::new().id_salt("presets-body").show(ui, |ui, _| {
+            // The list and its buttons on the left, the selected preset's name and settings on the right, or under the
+            // list in a narrow window.
+            Grid::new(&COLUMNS).cells(CellAlign::Top).id_salt("presets-body").show(ui, |ui, _| {
                 Stack::new().id_salt("presets-list").show(ui, |ui, _| {
-                    Text::new(tl!("Presets:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-                    let out = List::new(tl!("Presets"))
-                        .select(SelectMode::Single)
-                        .max_rows(LIST_ROWS)
-                        .selection(Bind::given(Selection::single(at)))
-                        .show_items(ui, &Labels(&labels), &mut |&k, _| ListRow::new(labels[k].clone()));
-                    for event in out.events {
+                    let side = SideLabel::new().role(FieldLabelRole::Describes);
+                    let shown = Field::new(tl!("Presets:")).layout(FieldLayout::Above).side(side).show(ui, |ui, _| {
+                        List::new(tl!("Presets"))
+                            .select(SelectMode::Single)
+                            .max_rows(LIST_ROWS)
+                            .selection(Bind::given(Selection::single(at)))
+                            .show_items(ui, &labels, &mut |&k, _| ListRow::new(list_label(&list.presets[k]).into_owned()))
+                            .events
+                    });
+                    for event in shown.inner.unwrap_or_default() {
                         if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
                             && let Some(p) = keys.last().and_then(|&k| list.presets.get(k))
                         {
                             *action = Some(Action::Select(p.0.clone()));
                         }
                     }
-                    Row::new().show(ui, |ui, _| {
+                    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
                         let buttons = [
                             (Button::new(tl!("New…")).tooltip(tl!("A new preset starting from the selected one")), Action::New, true),
                             (Button::new(tl!("Edit…")), Action::Edit, !builtin),
@@ -158,7 +175,7 @@ impl StackDialog for Manager {
                     });
                 });
                 Stack::new().id_salt("presets-details").show(ui, |ui, _| {
-                    Text::new(list_label(preset)).role(TypeRole::BodyStrong).show(ui);
+                    Text::new(list_label(preset).into_owned()).role(TypeRole::BodyStrong).show(ui);
                     // The selected preset's settings, as the editor shows them, to read only: edits land in a copy.
                     let mut params = preset.1.clone();
                     // PLAN: the rows components take no `enabled` prop; the scope's `Ui` is disabled for them.
@@ -182,21 +199,37 @@ impl StackDialog for Manager {
     }
 }
 
-/// Open the presets manager on `selected` (default: the first preset, Default).
-pub(crate) fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    let manager = Manager {
-        list: image_trace::presets(app),
-        selected: selected.unwrap_or("Default").to_string(),
-        data: RowsData::of(app),
-        action: None,
-        import_owner: Arc::new(()),
-    };
-    match app.dialogs() {
-        Some(dialogs) => {
-            dialogs.with(|host| host.open(manager));
+/// Open the presets manager on the preset `selected` names (default: [`DEFAULT`]). A value that names no preset is an
+/// error, and nothing opens.
+pub(crate) fn open(app: &mut VectorcraftApp, selected: Option<&Value>) -> Result<(), String> {
+    let list = image_trace::presets(app);
+    let selected = match selected.filter(|value| !value.is_null()) {
+        None => DEFAULT.to_owned(),
+        Some(value) => {
+            let name = value.as_str().ok_or("`selected` must be a preset name")?;
+            image_trace::find_preset(&list.presets, name).ok_or_else(|| no_preset(name))?;
+            name.to_owned()
         }
-        None => app.status("no window".to_string()),
+    };
+    let manager = Manager { list, selected, data: RowsData::of(app), action: None, import_owner: Arc::new(()) };
+    app.dialogs().ok_or("no window")?.with(|host| host.open(manager));
+    Ok(())
+}
+
+/// Gives the open manager the presets as they are now. When a command left no preset of the selected name
+/// ([`image_trace::find_preset`], which ignores case), [`DEFAULT`] is selected.
+pub(super) fn sync(app: &mut VectorcraftApp) {
+    if with_manager(app, |_| ()).is_none() {
+        return;
     }
+    let list = image_trace::presets(app);
+    // The manager was open above, and nothing since closes it.
+    let _ = with_manager(app, |m| {
+        if image_trace::find_preset(&list.presets, &m.selected).is_none() {
+            m.selected = DEFAULT.to_owned();
+        }
+        m.list = list;
+    });
 }
 
 /// Runs `f` on the open manager; `None` while it is closed.
@@ -218,24 +251,23 @@ fn shown(all: &[Preset], selected: &str) -> usize {
 
 /// A preset's name as the list shows it: a built-in one translated and in brackets, a saved one as
 /// the user named it.
-fn list_label(p: &Preset) -> String {
-    if p.3 { format!("[{}]", image_trace::preset_label(&p.0)) } else { p.0.clone() }
+fn list_label(p: &Preset) -> Cow<'_, str> {
+    if p.3 { Cow::Owned(format!("[{}]", image_trace::preset_label(&p.0))) } else { Cow::Borrowed(&p.0) }
 }
 
 /// Once per frame: does what a manager button asked for, keeps the manager's list current, and
 /// acts on the answer of the Replace question.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     answer_replace(app);
-    let Some((action, current)) = with_manager(app, |m| (m.action.take(), m.current())) else { return };
-    if let Some(action) = action {
+    let Some(work) = with_manager(app, |m| m.action.take().map(|action| (action, m.current()))) else { return };
+    if let Some((action, current)) = work {
         if let Err(e) = run(app, action, &current) {
             app.status(e);
         }
         let data = RowsData::of(app);
         let _ = with_manager(app, |m| m.data = data);
     }
-    let list = image_trace::presets(app);
-    let _ = with_manager(app, |m| m.list = list);
+    sync(app);
 }
 
 impl Manager {
@@ -257,7 +289,7 @@ fn run(app: &mut VectorcraftApp, act: Action, current: &str) -> Result<(), Strin
             // The saved preset below it takes its place, else the one above it, else Default.
             let saved = &app.session.prefs.trace_presets;
             let next = i.and_then(|i| saved.get(i).or_else(|| i.checked_sub(1).and_then(|k| saved.get(k)))).map(|p| p.name.clone());
-            select(app, next.as_deref().unwrap_or("Default"));
+            select(app, next.as_deref().unwrap_or(DEFAULT));
         }
         Action::Import => {
             let Some(owner) = with_manager(app, |m| Arc::clone(&m.import_owner)) else { return Ok(()) };
@@ -317,9 +349,11 @@ fn import_file(app: &mut VectorcraftApp, file: &Value) -> Result<(Value, Vec<Val
 }
 
 /// What the Replace question carries back: the file it was asked about, so Replace acts on the
-/// contents the first import checked, and the preset to select afterwards.
+/// contents the first import checked, the names it lists, so Replace imports only those, and the
+/// preset to select afterwards.
 struct ReplaceFile {
     file: Value,
+    names: Vec<Value>,
     first: Option<String>,
     source: ImportSource,
 }
@@ -341,7 +375,7 @@ fn ask_replace(app: &VectorcraftApp, skipped: &[Value], file: Value, source: Imp
     if let Some(dialogs) = app.dialogs() {
         dialogs.with(|host| {
             let over_manager = host.get::<Manager>().is_some_and(|manager| source.matches(manager));
-            let prompt = ReplacePresets(prompt.tag(ReplaceFile { file, first, source }));
+            let prompt = ReplacePresets(prompt.tag(ReplaceFile { file, names: skipped.to_vec(), first, source }));
             if over_manager {
                 host.open_child(prompt, dialog_id(KIND));
             } else {
@@ -351,8 +385,9 @@ fn ask_replace(app: &VectorcraftApp, skipped: &[Value], file: Value, source: Imp
     }
 }
 
-/// Replace: the file imports again, replacing the saved presets of its names, and the manager
-/// selects the first of them.
+/// Replace: the presets the question listed import again from the file, replacing the saved
+/// presets of their names, and the manager selects the first of them. The file's other presets
+/// stay as the first import left them, so one changed or deleted since then is not touched.
 fn answer_replace(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
     // The host lock is released before any command runs.
@@ -360,8 +395,9 @@ fn answer_replace(app: &mut VectorcraftApp) {
     if answer.choice != PromptChoice::Proceed {
         return;
     }
-    let Some(ReplaceFile { mut file, first, source }) = answer.take_tag::<ReplaceFile>() else { return };
+    let Some(ReplaceFile { mut file, names, first, source }) = answer.take_tag::<ReplaceFile>() else { return };
     file["replace"] = json!(true);
+    file["names"] = Value::Array(names);
     match app.run("imageTrace.presets.import", file) {
         Ok(_) => {
             if let Some(first) = first {
@@ -439,7 +475,7 @@ fn open_editor(app: &mut VectorcraftApp, name: &str, edit: bool) -> Result<(), S
                 let found = |p: &&Value| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name));
                 all.iter().find(|p| p["builtIn"] != false && found(p)).or_else(|| all.iter().find(found)).map(|p| p["params"].clone())
             })
-            .ok_or_else(|| format!("no preset named `{name}`"))?;
+            .ok_or_else(|| no_preset(name))?;
         (String::new(), app.session.new_trace_preset_name(), params)
     };
     let ctx = app.ui_ctx.clone().ok_or("no window")?;

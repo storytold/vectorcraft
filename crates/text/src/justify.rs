@@ -61,10 +61,10 @@ pub(crate) fn is_word_space(g: &SGlyph) -> bool {
 /// variation selector, a Mongolian free variation selector or vowel separator, a shorthand or
 /// musical format control, a tag, or the byte order mark. Letter spacing and justification add no
 /// space next to one; the space goes between the visible characters on either side. The
-/// zero-width space stays a line break opportunity ([`SGlyph::is_space`]), and it takes the letter
-/// spacing of the letter before it, which a line that breaks there trims. The Hangul fillers,
-/// which fonts draw with a width, are letters.
-pub(crate) fn is_format_control(ch: char) -> bool {
+/// zero-width space stays a line break opportunity and takes the letter spacing of the letter
+/// before it, which a line that breaks there trims. The Hangul fillers, which fonts draw with a
+/// width, are letters.
+pub fn is_format_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -123,21 +123,31 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
     let mut flex = vec![Flex::default(); sg.len()];
     // The last glyph before `k` that is not a format control, when that glyph may take a letter gap.
     let mut owner: Option<usize> = None;
+    let mut block_start = 0;
     for k in 0..sg.len() {
         let ch = sg[k].ch;
+        let format = is_format_control(ch);
         let zero_width_space = ch == ZERO_WIDTH_SPACE;
-        // Only a glyph that is not a format control, or a zero-width space, looks past the
-        // controls after it, up to the next zero-width space, so each run of controls is passed
-        // over once.
-        let scans = zero_width_space || !is_format_control(ch);
+        // Block membership follows the immediate glyph, even when the letter-gap lookup skips
+        // over the format control that starts a block.
+        if !sg[k].continues_tcy() {
+            block_start = k;
+        }
+        let inside_tcy = sg.get(k + 1).is_some_and(SGlyph::continues_tcy);
+        // A zero-width space or the last control of a Tate-chu-yoko block can carry the preceding
+        // letter's gap. Moving it to the outside of the block keeps the block's own spacing fixed.
+        let trailing_control = format && !inside_tcy && owner.is_some_and(|i| i >= block_start);
+        let carries_gap = zero_width_space || trailing_control;
+        let scans = carries_gap || !format;
         let next =
             if scans { sg.get(k + 1..).and_then(|rest| rest.iter().find(|n| !is_format_control(n.ch) || n.ch == ZERO_WIDTH_SPACE)) } else { None };
-        // A letter followed by a zero-width space takes no gap. The zero-width space takes the
-        // letter's gap instead (the letter's space width, after its glyph scaling), so a line
-        // that breaks there ends without letter spacing.
-        let space_gap = if zero_width_space && continues_word(&sg[k], next) { owner.and_then(|o| sg.get(o)).map(space_width) } else { None };
-        let gap = !zero_width_space && scans && letter_gap(&sg[k], next);
-        if !is_format_control(ch) {
+        let space_gap = if carries_gap && !inside_tcy && !sg[k].keeps_next && continues_word(&sg[k], next) {
+            owner.and_then(|o| sg.get(o)).map(space_width)
+        } else {
+            None
+        };
+        let gap = !format && !inside_tcy && letter_gap(&sg[k], next);
+        if !format {
             owner = None;
         }
         let (Some(g), Some(f)) = (sg.get_mut(k), flex.get_mut(k)) else { continue };
@@ -146,7 +156,7 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
         if g.wari.is_some() {
             continue;
         }
-        if zero_width_space {
+        if carries_gap {
             if let Some(space) = space_gap {
                 g.adv += space * l_des;
                 f.letter = (space * (l_max - l_des).max(0.0), space * (l_des - l_min).max(0.0));
@@ -159,21 +169,27 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
             // The font's word space (with its tracking), set at Desired.
             let base = g.adv - aki;
             g.adv = base * w_des + aki;
+            // The tracking in it scales with it: an aligned line leaves out the last space's.
+            g.tracking *= w_des;
+            if let Some(t) = &mut g.turn {
+                t.cell += t.width * (w_des - 1.0) * 0.5;
+                t.width *= w_des;
+            }
             f.word = (base * (w_max - w_des).max(0.0), base * (w_des - w_min).max(0.0));
             continue;
         }
         if g.is_space() || g.inline.is_some() || g.ch == '\u{2028}' {
             continue;
         }
-        let base = g.adv - aki;
+        let mut base = g.adv - aki;
         if g_des != 1.0 {
-            g.adv = base * g_des + aki;
             g.tracking *= g_des;
-            g.sx *= g_des;
-            g.dx *= g_des;
-            g.kern_shift = (g.kern_shift - g.aki_shift) * g_des + g.aki_shift;
-            // The space Mojikumi took off before the glyph scales with it.
-            g.lead *= g_des;
+            g.scale_across(g_des);
+            // A justified line scales a turned glyph after its rotation, so its range is a share of
+            // the turned width at Desired.
+            if g.turn.is_some() && g_des > 0.0 {
+                base = (g.adv - aki) / g_des;
+            }
         }
         f.width = g.adv - aki;
         f.scale = g_des;

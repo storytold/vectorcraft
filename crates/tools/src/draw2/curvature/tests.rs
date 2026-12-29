@@ -1,6 +1,6 @@
 use super::*;
 use crate::testutil::*;
-use craft_geom::{ParamCurve, PathData};
+use craft_geom::{ParamCurve, PathData, Rect};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
 
 /// The Curvature tool has its own cursor, not the Pen's start-a-path one.
@@ -11,6 +11,22 @@ fn curvature_tool_shows_its_cursor() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     assert_eq!(CurvatureTool::default().cursor(&cx, Point::new(10.0, 10.0), Mods::default()), Cursor::Curvature);
+}
+
+/// Points turned by a quarter with an uneven scale are told from points mirrored across a diagonal.
+#[test]
+fn a_mirror_that_swaps_the_axes_is_not_a_quarter_turn() {
+    let corner = [(100.0, 100.0), (200.0, 100.0), (200.0, 300.0)].map(|(x, y)| (Point::new(x, y), true));
+    let mapped = |to: fn(Point) -> Point| SubPath::polyline(&corner.map(|(p, _)| to(p)), false);
+    assert!(stretched(&mapped(|p| Point::new(-0.5 * p.y, p.x)), &corner, true));
+    assert!(stretched(&mapped(|p| Point::new(0.5 * p.y, -p.x)), &corner, true));
+    assert!(!stretched(&mapped(|p| Point::new(0.5 * p.y, p.x)), &corner, true));
+    assert!(!stretched(&mapped(|p| Point::new(-0.5 * p.y, -p.x)), &corner, true));
+    assert!(stretched(&mapped(|p| Point::new(-0.5 * p.x, p.y)), &corner, false));
+    // The corner drawn from its other end, turned by 180 degrees and halved: its order is the reverse.
+    let halved = [(200.0, 300.0), (200.0, 100.0), (100.0, 100.0)].map(|(x, y)| Point::new(500.0 - 0.5 * x, 500.0 - 0.5 * y));
+    let (_, current) = carried(&SubPath::polyline(&halved, false), &corner, Some(2)).expect("the same corners");
+    assert_eq!(current, Some(0));
 }
 
 #[test]
@@ -44,6 +60,10 @@ fn points_snap_to_smart_guides() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let mut t = CurvatureTool::default();
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 202.0, 99.0));
+    assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "leaving the canvas clears the hover target label");
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 202.0, 99.0));
     assert!(matches!(&a[0], Action::Exec(_, v) if v["points"][0]["x"] == 200.0 && v["points"][0]["y"] == 100.0), "{a:?}");
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
@@ -131,10 +151,159 @@ fn moving_a_smooth_end_gives_it_the_end_handle() {
 }
 
 #[test]
+fn reflow_turns_adjacent_smooth_anchors_and_stops_at_corners() {
+    let points = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0), (450.0, 102.0)];
+    for closed in [false, true] {
+        for corner in [false, true] {
+            let points: Vec<_> = points.iter().enumerate().map(|(i, &(x, y))| (pt(x, y), corner && i == 4)).collect();
+            let original = curvature_spline(&points, closed);
+            let mut edited = original.clone();
+            assert!(curvature_move_reflow(&mut edited, 3, original.anchors[3].p));
+            assert_eq!(edited, original);
+
+            let moved = pt(210.0, 184.0);
+            assert!(curvature_move_reflow(&mut edited, 3, moved));
+            for (i, (before, after)) in original.anchors.iter().zip(&edited.anchors).enumerate() {
+                assert_eq!(after.p, if i == 3 { moved } else { before.p });
+                assert_eq!(after.kind, before.kind);
+            }
+            assert_eq!(edited.segment(0), original.segment(0));
+            assert_ne!(edited.segment(1), original.segment(1));
+            assert_eq!(edited.segment(4) == original.segment(4), corner);
+            assert_eq!(edited.segment(5), original.segment(5));
+            if closed {
+                assert_eq!(edited.segment(6), original.segment(6));
+                let mut across_seam = original.clone();
+                assert!(curvature_move_reflow(&mut across_seam, 0, pt(-18.0, 127.0)));
+                assert_ne!(across_seam.segment(5), original.segment(5));
+                assert_ne!(across_seam.segment(1), original.segment(1));
+                assert_eq!(across_seam.segment(3), original.segment(3));
+            }
+        }
+    }
+}
+
+#[test]
+fn reflow_fits_the_dragged_point_to_the_new_neighbor_tangents() {
+    let original = wave();
+    for q in [pt(130.0, -60.0), pt(200.0, 230.0), pt(280.0, -40.0), pt(325.0, 205.0)] {
+        let mut edited = original.clone();
+        assert!(curvature_move_reflow(&mut edited, 2, q));
+        let (prev, point, next) = (edited.anchors[1], edited.anchors[2], edited.anchors[3]);
+        let (h_in, h_out) = smooth_handles(prev.p, point.p, next.p).unwrap();
+        assert_eq!(point.h_in, fit_to_tangent(point.p, h_in, prev.p, prev.h_out), "dragged to {q:?}");
+        assert_eq!(point.h_out, fit_to_tangent(point.p, h_out, next.p, next.h_in), "dragged to {q:?}");
+    }
+}
+
+#[test]
+fn reflow_keeps_neighbor_handles_continuous_when_nudging_an_authored_path() {
+    let mut path = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -30.0), pt(100.0, 30.0)), Anchor::corner(pt(200.0, 0.0))],
+        false,
+    );
+    let original = path.anchors[1];
+    assert!(curvature_move_reflow(&mut path, 2, pt(200.0, 0.01)));
+    let nudged = path.anchors[1];
+    assert!(nudged.h_in.distance(original.h_in) < 0.05, "{nudged:?}");
+    assert!(nudged.h_out.distance(original.h_out) < 0.05, "{nudged:?}");
+}
+
+#[test]
+fn reflow_keeps_both_handles_on_one_smooth_tangent() {
+    let mut path = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(65.0, 0.0), pt(151.0, 0.0)), Anchor::corner(pt(200.0, 0.0))],
+        false,
+    );
+    assert!(curvature_move_reflow(&mut path, 2, pt(166.0, 55.0)));
+    let a = path.anchors[1];
+    let (left, right) = (a.h_in - a.p, a.h_out - a.p);
+    assert!(collinear(left, right) && left.dot(right) < 0.0, "{a:?}");
+}
+
+#[test]
+fn reflow_separates_coincident_points_without_jumping_the_authored_handles() {
+    let mut path = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(68.0, -5.0), pt(132.0, 5.0)), Anchor::corner(pt(100.0, 0.0))],
+        false,
+    );
+    let before = path.anchors[1];
+    assert!(curvature_move_reflow(&mut path, 2, pt(100.01, 0.0)));
+    let after = path.anchors[1];
+    assert!(after.h_in.distance(before.h_in) < 0.05 && after.h_out.distance(before.h_out) < 0.05, "{after:?}");
+}
+
+#[test]
+fn reflow_preserves_the_stationary_tangent_of_a_closed_two_point_path() {
+    let mut path = SubPath::new(vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -30.0), pt(100.0, 40.0))], true);
+    assert!(curvature_move_reflow(&mut path, 0, pt(-100.0, 0.0)));
+    assert_eq!((path.anchors[1].h_in, path.anchors[1].h_out), (pt(100.0, -60.0), pt(100.0, 80.0)));
+}
+
+#[test]
+fn reflow_keeps_the_outer_handle_continuous_as_two_anchors_meet() {
+    let original = curvature_spline(&[(pt(0.0, 0.0), false), (pt(100.0, 0.0), false), (pt(200.0, 0.0), false)], false);
+    let mut almost = original.clone();
+    assert!(curvature_move_reflow(&mut almost, 2, pt(100.0001, 0.0)));
+    let mut exact = original;
+    assert!(curvature_move_reflow(&mut exact, 2, pt(100.0, 0.0)));
+    let (almost, exact) = (almost.anchors[1], exact.anchors[1]);
+    assert!(exact.h_in.distance(almost.h_in) < 0.01, "{exact:?} vs {almost:?}");
+    assert_eq!(exact.h_out, exact.p);
+}
+
+#[test]
+fn reflow_at_contact_has_the_same_limit_from_different_directions() {
+    let original = curvature_spline(&[(pt(0.0, 0.0), false), (pt(100.0, 0.0), false), (pt(200.0, 0.0), false)], false);
+    let mut at_contact = original.clone();
+    assert!(curvature_move_reflow(&mut at_contact, 2, pt(100.0, 0.0)));
+    for q in [pt(100.0001, 0.0), pt(100.0, 0.0001), pt(100.0, -0.0001)] {
+        let mut nearly = original.clone();
+        assert!(curvature_move_reflow(&mut nearly, 2, q));
+        assert!(at_contact.anchors[1].h_in.distance(nearly.anchors[1].h_in) < 0.01, "{q:?}");
+    }
+}
+
+#[test]
+fn reflow_preserves_a_scripts_authored_handle_angles_on_a_nudge() {
+    let middle = Anchor { p: pt(100.0, 0.0), h_in: pt(65.0, 10.0), h_out: pt(130.0, 25.0), kind: AnchorKind::Smooth };
+    let mut path = SubPath::new(vec![Anchor::corner(pt(0.0, 0.0)), middle, Anchor::corner(pt(200.0, 0.0))], false);
+    assert!(curvature_move_reflow(&mut path, 2, pt(200.0, 0.01)));
+    let after = path.anchors[1];
+    assert!(middle.h_in.distance(after.h_in) < 0.05 && middle.h_out.distance(after.h_out) < 0.05, "{after:?}");
+}
+
+#[test]
+fn reflow_on_either_side_of_an_authored_fold_is_continuous() {
+    let original = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(70.0, 0.0), pt(130.0, 0.0)), Anchor::corner(pt(80.0, 0.0))],
+        false,
+    );
+    let mut above = original.clone();
+    let mut below = original;
+    assert!(curvature_move_reflow(&mut above, 2, pt(70.0, -0.0001)));
+    assert!(curvature_move_reflow(&mut below, 2, pt(70.0, 0.0001)));
+    let (above, below) = (above.anchors[1], below.anchors[1]);
+    assert!(above.h_in.distance(below.h_in) < 0.01 && above.h_out.distance(below.h_out) < 0.01, "{above:?} vs {below:?}");
+}
+
+#[test]
+fn reflow_collapses_neighbor_handles_when_the_path_folds_back() {
+    let mut path = curvature_spline(&[(pt(0.0, 0.0), false), (pt(100.0, 0.0), false), (pt(180.0, 90.0), false)], false);
+    assert!(path.anchors[1].has_in() && path.anchors[1].has_out());
+
+    assert!(curvature_move_reflow(&mut path, 2, pt(40.0, 0.0)));
+    let folded = path.anchors[1];
+    assert_eq!(folded.kind, AnchorKind::Smooth);
+    assert_eq!((folded.h_in, folded.h_out), (folded.p, folded.p));
+}
+
+#[test]
 fn moving_a_corner_without_handles_keeps_its_sides_straight() {
     let (d, id) = doc_with_rect();
     let mut sp = d.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
     assert!(curvature_move(&mut sp, 0, pt(80.0, 70.0)));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (4, 4));
     assert!((0..sp.segment_count()).all(|i| sp.segment_is_line(i)));
     assert_eq!(sp.anchors[0], Anchor::corner(pt(80.0, 70.0)));
 }
@@ -315,6 +484,7 @@ fn a_point_inserted_on_a_line_takes_the_chord_rule_and_drags_smooth() {
     assert!(curvature_move(&mut sp, i, q));
     let m = sp.anchors[i];
     assert_eq!(Some((m.h_in, m.h_out)), smooth_handles(prev, q, next));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (5, 5));
     assert!((2..sp.segment_count()).all(|s| sp.segment_is_line(s)));
 }
 
@@ -486,6 +656,25 @@ fn press(t: &mut CurvatureTool, cx: &ToolContext, x: f64, y: f64, alt: bool) -> 
     a
 }
 
+/// With Snap to Pixel on, Smart Guides label the point that a press takes, of the path being drawn or
+/// of a selected one, not what the whole pixel beside it lines up with.
+#[test]
+fn a_hover_on_a_point_labels_it_with_snap_to_pixel() {
+    let points = [pt(100.0, 100.0), pt(200.0, 150.0)];
+    let (d, id) = doc_with(SubPath::polyline(&points, false));
+    let (s, p) = (selected(id, None), paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let drawing = CurvatureTool { id: Some(id), pts: points.map(|p| (p, false)).to_vec(), ..CurvatureTool::default() };
+    for (mut t, active) in [(drawing, true), (CurvatureTool::default(), false)] {
+        assert_eq!(t.active(&c).is_some(), active);
+        for at in points {
+            t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x + 3.2, at.y + 0.1));
+            let guides = drawn_smart_guides(&t, &c);
+            assert!(matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "active {active}, {at:?}: {guides:?}");
+        }
+    }
+}
+
 /// The op and params of a `path.curvatureEdit` action.
 fn edit_op(a: &Action) -> Option<(&str, &Value)> {
     match a {
@@ -502,14 +691,20 @@ fn a_press_on_a_point_selects_it_and_a_drag_moves_it() {
     let mut t = CurvatureTool::default();
     assert_eq!(t.cursor(&cx, pt(250.0, 81.0), Mods::default()), Cursor::Move);
     assert_eq!(t.cursor(&cx, pt(450.0, 61.0), Mods::default()), Cursor::PenContinue);
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 251.0, 81.0));
+    assert!(t.hover.is_some());
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 251.0, 81.0));
     assert_eq!(a, vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 2]], "mode": "set"}))]);
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 140.0));
     assert_eq!(a[0], Action::Begin("Curvature".into()));
-    let moved = edit_op(&a[1]).map(|(op, v)| (op, v["anchor"].clone(), v["x"].clone(), v["y"].clone()));
-    assert_eq!(moved, Some(("move", json!(2), json!(260.0), json!(140.0))));
+    let (op, moved) = edit_op(&a[1]).unwrap();
+    assert_eq!(op, "move");
+    assert_eq!(moved, &json!({"id": id.0, "subpath": 0, "op": "move", "anchor": 2, "x": 260.0, "y": 140.0, "reflow": true}));
     assert!(t.busy());
+    t.hover_ended(&cx);
+    assert!(t.busy(), "leaving the canvas keeps the active drag");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 140.0)), vec![Action::Commit]);
+    assert!(t.hover.is_none(), "the release clears any stale hover preview");
     // A press without a drag only selects.
     assert_eq!(press(&mut t, &cx, 100.0, 0.0, false).len(), 1);
 }
@@ -616,6 +811,10 @@ fn clicks_go_on_from_a_current_end_and_the_other_end_closes() {
     let from = pt(550.0, 120.0);
     let to = pt(650.0, 60.0);
     assert!(ovs.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &cx.segment_measure_label(from, to))));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "leaving the canvas hides the rubber band and measurement");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+    assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { .. })), "the current path's rubber band returns");
     let a = press(&mut t, &cx, 650.0, 60.0, true);
     assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["from"] == "smooth"), "{a:?}");
     curvature_extend(&mut sp, false, pt(650.0, 60.0), EndCurve::Smooth, false);
@@ -630,6 +829,32 @@ fn clicks_go_on_from_a_current_end_and_the_other_end_closes() {
     let s = selected(id, Some(0));
     let a = press(&mut t, &quiet(&d, &s, &p), -50.0, 150.0, false);
     assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["end"] == "start" && v["from"] == "keep"), "{a:?}");
+}
+
+/// The label stays right of and below the pointer in a view turned with Rotate View, both going on
+/// from the current end of a selected path and while drawing one, also where the grid moves the next
+/// point away from the pointer.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let p = paint();
+    let to = pt(650.0, 60.0);
+    let hover = |mut t: CurvatureTool, c: &ToolContext| -> (Box<dyn Tool>, Point) {
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+        (Box::new(t), to)
+    };
+    for snap_to_grid in [false, true] {
+        let (d, id) = doc_with(wave());
+        let s = selected(id, Some(4));
+        let c = ToolContext { snap_to_grid, ..quiet(&d, &s, &p) };
+        check_label_beside_point("from a selected path's end", &c, |c| hover(CurvatureTool::default(), c));
+        let (d, id) = doc_with(SubPath::polyline(&[pt(100.0, 100.0), pt(200.0, 150.0)], false));
+        let s = selected(id, None);
+        let pts = [(pt(100.0, 100.0), false), (pt(200.0, 150.0), false)];
+        let c = ToolContext { snap_to_grid, ..quiet(&d, &s, &p) };
+        check_label_beside_point("a path being drawn", &c, |c| {
+            hover(CurvatureTool { id: Some(id), pts: pts.to_vec(), ..CurvatureTool::default() }, c)
+        });
+    }
 }
 
 /// With Enable Rubber Band for the Curvature tool off, the preview curve is hidden but
@@ -678,4 +903,28 @@ fn the_measurement_label_shows_with_the_rubber_band_off() {
     // Hovering exactly on the last point measures no segment.
     t.pointer(&off, &PointerEvent::new(PointerKind::Move, from.x, from.y));
     assert!(measure(&t.overlays(&off)).is_empty());
+}
+
+#[test]
+fn anchor_drag_uses_a_stationary_stroke_but_never_its_own() {
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
+    let mut appearance = Appearance::default_art();
+    appearance.stroke_mut().unwrap().width = 10.0;
+    doc.insert(Some(layer), 1, Node::path(moving, path, appearance)).unwrap();
+    let (selection, paint) = (selected(moving, None), paint());
+    for (enabled, x, expected_x) in [(true, 95.5, 95.0), (false, 95.5, 95.5), (true, 405.5, 405.5)] {
+        let cx = ToolContext { snap_to_stroke_edges: enabled, ..cx(&doc, &selection, &paint) };
+        let mut tool = CurvatureTool::default();
+        let y = if x > 400.0 { 337.0 } else { 137.0 };
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
+        let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y));
+        let (op, moved) = actions.iter().find_map(edit_op).expect("Curvature anchor move");
+        assert_eq!(op, "move");
+        let actual = pt(moved["x"].as_f64().unwrap(), moved["y"].as_f64().unwrap());
+        assert!(actual.distance(pt(expected_x, y)) < 1e-6, "{actual:?}");
+    }
 }

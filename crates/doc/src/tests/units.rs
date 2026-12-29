@@ -208,8 +208,8 @@ fn mixed_mul_div() {
     assert_eq!(Unit::Points.parse("10*2/5 px"), Some(Unit::Pixels.to_pt(4.0)));
 }
 
-/// Q and Ha are a quarter of a millimetre each, written back and read in any field, with or
-/// without their suffix.
+/// Q and Ha are a quarter of a millimetre each. The engine parser reads both with or without
+/// a suffix when the default unit matches.
 #[test]
 fn q_and_ha_are_a_quarter_millimetre() {
     for u in [Unit::Q, Unit::Ha] {

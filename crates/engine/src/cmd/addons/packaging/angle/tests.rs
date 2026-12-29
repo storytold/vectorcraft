@@ -1,25 +1,14 @@
 //! Tests for Set Fold Angle: a fold line's own angle, where it is kept, and how the fold uses it.
 
 use serde_json::{Value, json};
+use vectorcraft_addons::packaging::angle::{FOLD_ANCESTRY_SCANS, KEY};
+use vectorcraft_addons::testing::angle::own_angle;
+use vectorcraft_graph::testing::SERIES_COUNT_SCANS;
 
-use super::{KEY, fold_angles, own_angle};
+use super::fold_angles;
 use crate::*;
 
-const SET: &str = "addon.packaging.setFoldAngle";
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
-    s
-}
-
-fn path(s: &mut Session, d: &str) -> u64 {
-    s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap()
-}
-
-fn role(s: &mut Session, role: &str, ids: &[u64]) {
-    s.execute("addon.packaging.setRole", &json!({ "role": role, "ids": ids })).unwrap();
-}
+include!("../../../../tests/support/cmd/addons/packaging/angle/tests.rs");
 
 fn steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
@@ -34,31 +23,6 @@ fn stored(s: &Session, id: u64) -> Option<String> {
     let d = &s.doc().unwrap().doc;
     let n = d.node(NodeId(id)).unwrap();
     n.extras().attrs.as_deref().and_then(|a| a.data.iter().find(|(k, _)| k == KEY).map(|(_, v)| v.clone()))
-}
-
-/// A tray blank: a 100 pt base (x 140 to 240, y 140 to 240) with a 40 pt wall on each side →
-/// (outline, creases: top, right, bottom, left).
-fn tray(s: &mut Session) -> (u64, Vec<u64>) {
-    let outline = path(s, "M140 100 L240 100 L240 140 L280 140 L280 240 L240 240 L240 280 L140 280 L140 240 L100 240 L100 140 L140 140 Z");
-    let creases = vec![path(s, "M140 140 L240 140"), path(s, "M240 140 L240 240"), path(s, "M240 240 L140 240"), path(s, "M140 240 L140 140")];
-    role(s, "cut", &[outline]);
-    role(s, "crease", &creases);
-    s.execute("select.none", &json!({})).unwrap();
-    (outline, creases)
-}
-
-/// Whether panel `p` of a fold is the tray's top wall (y 100 to 140): the middle of the bounds of
-/// its outline's points (absolute moves and lines only) is above the base.
-fn top_wall(p: &Value) -> bool {
-    let d = p["outline"].as_str().unwrap();
-    let n: Vec<f64> = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|t| t.parse().ok()).collect();
-    let ys = n.iter().skip(1).step_by(2).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &t| (lo.min(t), hi.max(t)));
-    (ys.0 + ys.1) / 2.0 < 140.0
-}
-
-fn vector(v: &Value) -> [f64; 3] {
-    let a = v.as_array().unwrap();
-    [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap()]
 }
 
 #[test]
@@ -161,27 +125,60 @@ fn set_fold_angle_is_dimmed_without_a_line_it_can_change() {
 }
 
 #[test]
-fn a_crease_named_in_ids_is_set_after_the_menu_found_none_in_the_selection() {
+fn ordinary_top_level_paths_do_not_scan_fold_ancestry() {
     let mut s = session();
-    let (outline, creases) = tray(&mut s);
-    s.execute("select.set", &json!({"ids": [outline]})).unwrap();
-    assert!((find_command(SET).unwrap().enabled)(&s).is_err(), "a cut line does not fold");
-    let r = s.execute(SET, &json!({"angle": 30, "ids": [creases[0]]})).unwrap();
-    assert_eq!(r["changed"].as_u64(), Some(1), "{r}");
-    assert!((find_command(SET).unwrap().enabled)(&s).is_err(), "the selection is still the cut line");
+    let ids: Vec<u64> = (0..8).map(|y| path(&mut s, &format!("M10 {y} L50 {y}"))).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects.len(), ids.len());
+    FOLD_ANCESTRY_SCANS.set(0);
+
+    let enabled = find_command(SET).unwrap().enabled;
+    assert_eq!(enabled(&s).unwrap_err(), super::NO_FOLD_LINE);
+    assert_eq!(FOLD_ANCESTRY_SCANS.get(), 0, "an ordinary selection needs no fold ancestry scan");
 }
 
 #[test]
-fn the_selection_s_fold_angles_count_a_crease_and_its_selected_group_once() {
+fn fold_angle_summary_scans_the_data_once_for_many_graph_marks() {
     let mut s = session();
-    let (_, creases) = tray(&mut s);
-    s.execute(SET, &json!({"angle": 45, "ids": [creases[0]]})).unwrap();
-    s.execute("select.set", &json!({"ids": [creases[0], creases[1]]})).unwrap();
-    s.execute("object.group", &json!({})).unwrap();
-    let group = s.doc().unwrap().selection.objects[0].0;
-    s.execute("select.set", &json!({"ids": [group, creases[0]]})).unwrap();
-    let f = crate::cmd::selection_fold_angles(&s);
-    assert_eq!((f.lines, f.angle, f.own), (2, None, 1), "{f:?}");
+    let rows: Vec<_> = (1..=12).map(|n| [n, n + 1]).collect();
+    let params = json!({"type": "column", "x": 10, "y": 10, "width": 300, "height": 200, "rows": rows});
+    let result = s.execute("graph.create", &params).unwrap();
+    let graph = result["id"].as_u64().unwrap();
+    s.execute("addon.packaging.setRole", &json!({"role": "crease", "ids": [graph]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    SERIES_COUNT_SCANS.set(0);
+    let angles = fold_angles(doc, &[NodeId(graph)]);
+    assert!(angles.lines >= rows.len());
+    assert_eq!(angles.settable, angles.lines);
+    assert_eq!(SERIES_COUNT_SCANS.get(), 1);
+}
+
+#[test]
+fn a_legacy_fold_swatch_without_a_definition_still_enables_the_menu() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let id = path(&mut s, "M10 10 L50 50");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let enabled = find_command(SET).unwrap().enabled;
+    assert_eq!(enabled(&s).unwrap_err(), super::NO_FOLD_LINE);
+
+    s.edit("Add legacy crease stroke", |d, _| {
+        let stroke = Paint::Solid { color: Color::rgb8(0, 255, 255), swatch: Some("Crease".into()), tint: 1.0 };
+        d.node_mut(NodeId(id)).unwrap().appearance.set_stroke(stroke);
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Crease").is_none());
+    assert_eq!(enabled(&s), Ok(()));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(enabled(&s).unwrap_err(), super::NO_FOLD_LINE);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(enabled(&s), Ok(()));
+    let result = s.execute(SET, &json!({"angle": 35})).unwrap();
+    assert_eq!((&result["ids"], result["changed"].as_u64()), (&json!([id]), Some(1)));
+    assert_eq!(stored(&s, id).as_deref(), Some("35"));
 }
 
 #[test]
@@ -322,67 +319,6 @@ fn native_save_and_preserve_editing_keep_the_angle_and_svg_leaves_it_out() {
     let r = s.execute("addon.packaging.fold", &json!({})).unwrap();
     let angles: Vec<f64> = r["hinges"].as_array().unwrap().iter().map(|h| h["angle"].as_f64().unwrap()).collect();
     assert!(angles.contains(&120.0), "{r}");
-}
-
-#[test]
-fn a_tray_wall_with_its_own_angle_stands_at_that_angle() {
-    let mut s = session();
-    let (_, creases) = tray(&mut s);
-    // The top wall (y 100 to 140) folds at 45°.
-    s.execute(SET, &json!({"angle": 45, "ids": [creases[0]]})).unwrap();
-    let r = s.execute("addon.packaging.fold", &json!({})).unwrap();
-    let base = r["base"].as_u64().unwrap() as usize;
-    let mut angles: Vec<f64> = r["hinges"].as_array().unwrap().iter().map(|h| h["angle"].as_f64().unwrap()).collect();
-    angles.sort_by(f64::total_cmp);
-    assert_eq!(angles, [45.0, 90.0, 90.0, 90.0]);
-    for (i, p) in r["panels"].as_array().unwrap().iter().enumerate().filter(|(i, _)| *i != base) {
-        let z = vector(&p["frame"]["z"]);
-        let top = top_wall(p);
-        let tilt = if top { std::f64::consts::FRAC_1_SQRT_2 } else { 0.0 };
-        assert!((z[2] - tilt).abs() < 1e-9, "panel {i}: {p}");
-    }
-}
-
-#[test]
-fn a_negative_angle_folds_a_crease_toward_the_print() {
-    let mut s = session();
-    let (_, creases) = tray(&mut s);
-    s.execute(SET, &json!({"angle": -90, "ids": [creases[0]]})).unwrap();
-    let r = s.execute("addon.packaging.fold", &json!({})).unwrap();
-    let base = r["base"].as_u64().unwrap() as usize;
-    let mut up = 0;
-    for p in r["panels"].as_array().unwrap().iter().enumerate().filter(|(i, _)| *i != base).map(|(_, p)| p) {
-        // The top wall folds toward the print, so its printed side faces back over the base
-        // (toward -y in the y-up frame); the other walls stand square to the base as before.
-        let top = top_wall(p);
-        let z = vector(&p["frame"]["z"]);
-        if top {
-            assert!((z[1] + 1.0).abs() < 1e-9, "the top wall's print faces the base: {p}");
-            up += 1;
-        } else {
-            assert!(z[2].abs() < 1e-9, "{p}");
-        }
-    }
-    assert_eq!(up, 1);
-}
-
-#[test]
-fn roles_reports_the_angle_the_selected_fold_lines_share() {
-    let mut s = session();
-    let (outline, creases) = tray(&mut s);
-    let r = s.execute("addon.packaging.roles", &json!({"ids": [creases[0], creases[1]]})).unwrap();
-    assert_eq!((r["foldAngle"].as_f64(), r["ownAngles"].as_u64()), (Some(90.0), Some(0)), "the role's angle: {r}");
-    s.execute(SET, &json!({"angle": 30, "ids": [creases[0]]})).unwrap();
-    let r = s.execute("addon.packaging.roles", &json!({"ids": [creases[0], creases[1]]})).unwrap();
-    assert_eq!((r["foldAngle"].clone(), r["ownAngles"].as_u64()), (Value::Null, Some(1)), "they differ: {r}");
-    let r = s.execute("addon.packaging.roles", &json!({"ids": [creases[0], outline]})).unwrap();
-    assert_eq!((r["foldAngle"].as_f64(), r["ownAngles"].as_u64()), (Some(30.0), Some(1)), "a cut line has no angle: {r}");
-    let r = s.execute("addon.packaging.roles", &json!({"ids": [outline]})).unwrap();
-    assert!(r["foldAngle"].is_null(), "{r}");
-    // A partial cut folds at -90° unless it has an angle of its own.
-    role(&mut s, "partialCut", &[creases[2]]);
-    let r = s.execute("addon.packaging.roles", &json!({"ids": [creases[2]]})).unwrap();
-    assert_eq!((r["foldAngle"].as_f64(), r["foldLines"].as_u64()), (Some(-90.0), Some(1)), "{r}");
 }
 
 #[test]

@@ -7,92 +7,33 @@ use super::{COMMAND, KIND, LinkStatusDialog, STATUSES, choose_shown, message, re
 use crate::addons::select::tests::{confirm, host, new_app, set};
 use crate::{VectorcraftApp, menus};
 
-/// A fresh folder for one test (removed when dropped).
-struct Folder(std::path::PathBuf);
-
-impl Folder {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("vectorcraft-ui-select-links-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-    fn file(&self, name: &str, bytes: &[u8]) -> String {
-        let p = self.0.join(name);
-        std::fs::write(&p, bytes).unwrap();
-        p.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A `w` × `h` red PNG.
-fn png(w: u32, h: u32) -> Vec<u8> {
-    let mut out = vec![];
-    {
-        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(w, h, image::Rgba([200, 40, 40, 255]))).into();
-        let (__w, __h) = (__dyn.width(), __dyn.height());
-        let (__layout, __sample, __raw) = match __dyn {
-            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLuma16(b) => (
-                craft_image_codecs::ChannelLayout::Gray,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageLumaA16(b) => (
-                craft_image_codecs::ChannelLayout::GrayA,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgb16(b) => (
-                craft_image_codecs::ChannelLayout::Rgb,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgba16(b) => (
-                craft_image_codecs::ChannelLayout::Rgba,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
-        };
-        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
-        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map(|__b| out.extend_from_slice(&__b))
-    }
-    .unwrap();
-    out
-}
-
-/// A document with `river.png` linked, `harbour.png` linked and then deleted (missing), and
-/// `stamp.png` embedded → (app, river, harbour, stamp).
-fn app(dir: &Folder) -> (VectorcraftApp, u64, u64, u64) {
-    let mut app = new_app();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let place = |app: &mut VectorcraftApp, path: &str, at: [u32; 2], link: bool| {
-        app.run("file.place", json!({"path": path, "at": at, "link": link})).unwrap()["ids"][0].as_u64().unwrap()
-    };
-    let (a, b, c) = (dir.file("river.png", &png(40, 30)), dir.file("harbour.png", &png(30, 20)), dir.file("stamp.png", &png(20, 20)));
-    let river = place(&mut app, &a, [100, 100], true);
-    let harbour = place(&mut app, &b, [300, 100], true);
-    let stamp = place(&mut app, &c, [200, 220], false);
-    std::fs::remove_file(&b).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    (app, river, harbour, stamp)
-}
+include!("../../../tests/support/addons/select/link_status/tests.rs");
 
 /// The selected objects' ids, sorted.
 fn selected(app: &VectorcraftApp) -> Vec<u64> {
     let mut ids: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
     ids.sort_unstable();
     ids
+}
+
+#[test]
+fn selecting_and_clearing_art_do_not_rescan_the_links_menu() {
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 40, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let first = 1.0;
+    refresh(&mut app, first);
+
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(selected(&app).len(), 1);
+    refresh(&mut app, first + 1.0);
+    assert_eq!(app.ui.link_statuses.at, first, "Select All should keep the completed link scan");
+
+    app.run("select.none", json!({})).unwrap();
+    assert!(selected(&app).is_empty());
+    refresh(&mut app, first + 2.0);
+    assert_eq!(app.ui.link_statuses.at, first, "clearing the selection should keep the completed link scan");
 }
 
 #[test]
@@ -238,18 +179,6 @@ fn links_inside_a_symbol_are_left_out_of_selecting_by_status() {
     assert!(!missing.enabled);
     menus::invoke(&mut app, COMMAND, Value::Null);
     assert_eq!(host(&app, |h| h.get::<LinkStatusDialog>().map(|d| d.rows.len())), Some(0), "the dialog lists no row of the symbol");
-}
-
-#[test]
-fn the_dialog_draws_its_images_and_buttons() {
-    let dir = Folder::new("drawn");
-    let (app, ..) = app(&dir);
-    let mut p = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-    menus::invoke(&mut p.app(), COMMAND, Value::Null);
-    p.frame();
-    for name in ["river.png", "harbour.png", "Select", "Cancel"] {
-        assert!(p.shows(name), "{name} is drawn");
-    }
 }
 
 #[test]

@@ -11,112 +11,16 @@ use craft::ui::runtime::commands::CommandStates;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::asset_export::{menu_rows, menu_states, thumb_image};
+use super::asset_export::{menu_rows, menu_states, resolve_export_folder};
 use crate::dialogs::ExportForScreensDialog;
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
+use vectorcraft_ui_dialogs::panels::asset_export::testing::thumb_image;
 
-type Log = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+include!("../tests/support/panels/tests_asset_export.rs");
 
 const SUBFOLDERS: &str = "ui.assetExport.subfolders";
 const OPEN_LOCATION: &str = "ui.assetExport.openLocation";
-const APPLY_PRESET: &str = "ui.assetExport.applyPreset";
-
-/// An app with two unstroked squares; `web` gives it a download service (recorded in the log).
-fn app(web: bool) -> (VectorcraftApp, Log, [u64; 2]) {
-    let log = Log::default();
-    let l = log.clone();
-    let mut services = Services::default();
-    if web {
-        services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
-            l.borrow_mut().push((name.to_string(), bytes.to_vec()));
-            Ok(())
-        }));
-    }
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.session.paint.stroke = vectorcraft_color::Paint::None;
-    let mut rect = |x: f64| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    let ids = [rect(10.0), rect(100.0)];
-    (app, log, ids)
-}
-
-/// The panel over `app`, drawn once so its document state exists.
-fn panel(app: VectorcraftApp) -> Panel {
-    let mut p = Panel::new(app, super::asset_export::show);
-    p.frame();
-    p
-}
-
-fn run(p: &Panel, id: &str, params: Value) -> Value {
-    p.app().run(id, params).unwrap()
-}
-
-fn assets(app: &mut VectorcraftApp) -> Vec<Value> {
-    app.run("assets.list", json!({})).unwrap()["assets"].as_array().unwrap().clone()
-}
-
-/// Draws a row carrying the selected artwork's payload above the Asset Export panel.
-fn art_and_assets(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-    use craft::ui::contract::{ListDrag, ShowCollection as _};
-    use craft::ui::list::{List, ListRow};
-
-    let st = app.session.active().unwrap();
-    let payload = crate::panel_drag::PanelDrag::Art { document: st.uid, reverts: st.reverts, ids: st.selection.objects.clone() };
-    ui.allocate_ui(egui::vec2(ui.available_width(), 80.0), |ui| {
-        let keys = craft::behavior::keyed(&[0_usize], |key: &usize| *key);
-        List::<usize>::new("Artwork")
-            .drag_payload(move |_: &ListDrag<usize>| Some(payload.clone()))
-            .show_items(ui, &keys, &mut |_, _| ListRow::new("Dragged artwork"));
-    });
-    super::asset_export::show(app, ui);
-}
-
-#[test]
-fn asset_export_accepts_artwork_only_from_its_document() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    let mut rectangle = |x| {
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap()
-    };
-    let first = rectangle(10);
-    let second = rectangle(70);
-    assert_eq!(first, second, "the two documents have different artwork with the same local ID");
-    assert!(app.session.set_active(0));
-    let source = app.session.active().unwrap().uid;
-
-    let mut p = Panel::new(app, art_and_assets);
-    let from = p.rect("Dragged artwork").center();
-    let to = p.rect("No assets").center();
-    p.drag_hold_role("Dragged artwork", craft::ui::contract::Role::LIST_ITEM, to - from);
-    let drag = craft::ui::runtime::drag::active::<crate::panel_drag::PanelDrag>(p.ctx());
-    assert!(matches!(drag.as_deref(), Some(crate::panel_drag::PanelDrag::Art { document, .. }) if *document == source));
-    assert!(craft::ui::runtime::drag::mark(p.ctx()).is_some(), "Asset Export accepts the artwork before switching documents");
-    assert!(p.app().session.set_active(1));
-    p.frame();
-    let drag = craft::ui::runtime::drag::active::<crate::panel_drag::PanelDrag>(p.ctx());
-    assert!(matches!(drag.as_deref(), Some(crate::panel_drag::PanelDrag::Art { document, .. }) if *document == source));
-    assert!(craft::ui::runtime::drag::mark(p.ctx()).is_none(), "Asset Export withdraws the drop indicator when the artwork is foreign");
-    p.release();
-    assert!(assets(&mut p.app()).is_empty(), "the foreign drag must never collect the active document's same-ID artwork");
-
-    p.drag("Dragged artwork", "No assets", egui::Modifiers::NONE);
-    let list = assets(&mut p.app());
-    assert_eq!(list.len(), 1, "dropping artwork from the active document still collects it");
-    assert_eq!(list[0]["nodes"], json!([second]));
-}
-
-/// The document's export settings, which the panel and Export for Screens share.
-fn settings(p: &Panel) -> Value {
-    run(p, "document.exportSettings", json!({}))["settings"].clone()
-}
-
-/// The settings of the saved export preset `name`.
-fn saved_preset(p: &Panel, name: &str) -> Value {
-    let app = p.app();
-    let preset = app.session.prefs.screen_export_presets.iter().find(|x| x.name == name).expect("saved");
-    serde_json::to_value(&preset.settings).unwrap()
-}
 
 /// The check of the panel-menu row `id` with `params`; `None` for a row without a check or without a state.
 fn check(p: &Panel, id: &str, params: Value) -> Option<bool> {
@@ -139,27 +43,19 @@ fn has_row(p: &Panel, id: &str, params: Value) -> bool {
     walk(&menu_rows(&p.app()), &CommandRef::with_params(id, params).key())
 }
 
-fn apply_preset(p: &Panel, name: &str) {
-    run(p, APPLY_PRESET, json!({"name": name}));
+/// The params of the panel menu's row for the preset `name` ("" for Custom).
+fn preset_row(name: &str) -> Value {
+    if name.is_empty() { json!({"name": ""}) } else { json!({"name": name, "toggle": true}) }
+}
+
+/// Picks the panel menu's row for the preset `name` ("" for Custom).
+fn pick_preset(p: &Panel, name: &str) {
+    assert!(has_row(p, APPLY_PRESET, preset_row(name)), "the menu lists {name:?}");
+    run(p, APPLY_PRESET, preset_row(name));
 }
 
 fn preset_checked(p: &Panel, name: &str) -> bool {
-    check(p, APPLY_PRESET, json!({"name": name})) == Some(true)
-}
-
-fn save_changes(p: &Panel) {
-    run(p, "ui.assetExport.saveChanges", json!({}));
-}
-
-/// Save As Preset…: the panel's name row, typed into.
-fn save_preset_as(p: &mut Panel, name: &str) {
-    run(p, "ui.assetExport.savePresetAs", json!({}));
-    p.frame();
-    assert!(p.shows("Name:"));
-    p.type_into("Name:", name);
-    if p.shows("Save") {
-        p.click("Save");
-    }
+    check(p, APPLY_PRESET, preset_row(name)) == Some(true)
 }
 
 /// The values of the open Export for Screens dialog.
@@ -182,39 +78,6 @@ fn close_screens(p: &Panel, ok: bool) -> bool {
     }
     crate::dialogs::host::pump(&mut p.app(), &ctx);
     true
-}
-
-/// Delivers the scripted pick's answer to the panel's pending export.
-#[cfg(not(target_arch = "wasm32"))]
-fn finish_pick(p: &Panel) {
-    let ctx = p.ctx().clone();
-    crate::tests::picks::poll(&mut p.app(), &ctx);
-}
-
-/// Picks `to` in the format select named `select` (the first row's "Format", or "3D Format:").
-fn pick_format(p: &mut Panel, select: &str, to: &str) {
-    p.click(select);
-    p.click(to);
-}
-
-fn decoded(format: craft_image_codecs::Format, bytes: &[u8]) -> image::DynamicImage {
-    craft_image_codecs::decode_as(format, bytes)
-        .map(|__cimg| {
-            let (__w, __h) = __cimg.dimensions();
-            match (__cimg.layout(), __cimg.sample_type()) {
-                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
-                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
-                }
-                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
-            }
-        })
-        .unwrap()
 }
 
 #[test]
@@ -242,6 +105,52 @@ fn the_rows_are_the_shared_export_settings() {
     assert_eq!(log[0].0, "Untitled-1.zip");
 }
 
+/// In a document without export settings the panel shows and exports with the settings of the last Export for Screens, as
+/// that window does; a change of the rows starts from them.
+#[test]
+fn a_new_document_takes_the_settings_of_the_last_export_for_screens() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(true));
+    let last = json!({"formats": [{"format": "svg", "scale": "1x", "suffix": "-last"}], "folders": "none", "subfolders": false, "prefix": "x-"});
+    p.app().session.keep_screen_export(last.as_object().unwrap().clone());
+    p.frame();
+    assert!(p.shows_value("-last"), "the open panel shows them");
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(false));
+    p.click("Export");
+    {
+        let log = log.borrow();
+        let [(name, _)] = log.as_slice() else { panic!("one file") };
+        assert!(name.starts_with("x-") && name.ends_with("-last.svg"), "{name}");
+    }
+    p.app().run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    p.frame();
+    p.click("+ Add Scale");
+    let saved = settings(&p);
+    assert_eq!((saved["formats"].as_array().map(Vec::len), &saved["formats"][0]["suffix"]), (Some(2), &json!("-last")), "{saved}");
+}
+
+#[test]
+fn export_resolves_the_picked_document_and_remembered_folders_in_order() {
+    let (mut app, ..) = app(false);
+    let session = &mut app.session;
+    let folder = std::path::absolute("/work/clients").unwrap();
+    let resolve = |session: &Session, picked: Option<String>| resolve_export_folder(session, &session.screen_export_settings(), picked);
+    let last = json!({"folder": "/last", "documentFolder": true});
+    session.keep_screen_export(last.as_object().unwrap().clone());
+    assert_eq!(resolve(session, None).as_deref(), Some("/last"));
+
+    session.active_mut().unwrap().path = Some(folder.join("logo.vectorcraft").to_string_lossy().into_owned());
+    assert_eq!(resolve(session, Some("/picked".into())).as_deref(), Some("/picked"));
+    assert_eq!(resolve(session, None), Some(folder.to_string_lossy().into_owned()));
+
+    session.prefs.last_screen_export.insert("documentFolder".into(), json!(false));
+    assert_eq!(resolve(session, None).as_deref(), Some("/last"));
+    session.prefs.last_screen_export.remove("folder");
+    assert_eq!(resolve(session, None), vectorcraft_engine::cmd::fileio::export_folder());
+}
+
 /// The panel menu applies and saves presets, and lists presets imported while it is open.
 #[test]
 fn the_preset_menu_applies_saves_and_lists_presets() {
@@ -263,7 +172,7 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     // A preset file opened while the panel shows (the web's Import) is in its menu.
     let data = run(&p, "document.exportPresets.export", json!({"names": ["Mine"]}))["data"].as_str().unwrap().to_string();
     crate::io::open_bytes(&mut p.app(), "pack.vcexportpresets", data.as_bytes(), None).unwrap();
-    assert!(has_row(&p, APPLY_PRESET, json!({"name": "Mine 2"})));
+    assert!(has_row(&p, APPLY_PRESET, preset_row("Mine 2")));
     // A mobile preset with no sub-folders is saved again with no sub-folders.
     run(&p, "document.exportPresets.save", json!({"name": "Flat", "settings": {"preset": "mobile", "folders": "none"}}));
     apply_preset(&p, "Flat");
@@ -276,28 +185,27 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     );
 }
 
+/// With the framework's comfortable gaps between items on a line and between stacked rows, the panel's format rows
+/// and its Save As Preset name field stay inside the panel, and the name typed there saves the preset.
 #[test]
-fn the_panel_saves_mobile_preset_without_subfolders() {
-    let (mut app, _, [a, _]) = app(true);
-    app.run("assets.add", json!({"ids": [a]})).unwrap();
-    let asset = app.run("assets.list", json!({})).unwrap()["assets"][0]["id"].as_u64().unwrap();
-    app.run("assets.settings.set", json!({"preset": "mobile", "subfolders": false})).unwrap();
-    let mut p = panel(app);
-    save_preset_as(&mut p, "Flat Mobile");
-
-    let saved = saved_preset(&p, "Flat Mobile");
-    assert_eq!(saved.get("folders"), Some(&json!("none")));
-    assert_eq!(saved.get("subfolders"), Some(&json!(false)));
-
-    let out = run(&p, "document.exportForScreens", json!({"exportPreset": "Flat Mobile", "assets": [asset]}));
-    let files = out["files"].as_array().unwrap();
-    assert_eq!(files.len(), 3, "{out}");
-    assert!(files.iter().all(|f| !f["name"].as_str().unwrap().contains('/')), "{out}");
-
-    run(&p, "assets.settings.set", json!({"exportPreset": "Flat Mobile"}));
-    let shared = settings(&p);
-    assert_eq!(shared["folders"], "none");
-    assert_eq!(shared["subfolders"], false);
+fn save_as_preset_stays_in_the_panel_with_the_comfortable_gaps() {
+    use crate::tests::panel_harness::ROOM;
+    use craft::ui::contract::Role;
+    crate::theme::with_comfortable_gaps(|| {
+        let (mut app, _, [a, _]) = app(true);
+        app.run("assets.add", json!({"ids": [a]})).unwrap();
+        let mut p = panel(app);
+        apply_preset(&p, "Logo Package");
+        let applied = settings(&p);
+        run(&p, "ui.assetExport.savePresetAs", json!({}));
+        p.frame();
+        let name = p.rect_role("Name:", Role::TEXT_INPUT);
+        assert!(name.right() <= ROOM.x, "the name field {name:?} runs past the panel");
+        let format = p.rect_role("Format", Role::COMBO_BOX);
+        assert!(format.right() <= ROOM.x, "the first format row's Format {format:?} runs past the panel");
+        save_preset_as(&mut p, "Mine");
+        assert_eq!(saved_preset(&p, "Mine")["formats"], applied["formats"]);
+    });
 }
 
 #[test]
@@ -371,47 +279,6 @@ fn asset_export_replaces_applied_format_choice_when_saving() {
 }
 
 #[test]
-fn asset_export_saves_changed_rows_with_applied_preset_fields() {
-    let (mut app, _, _) = app(true);
-    let original = json!({
-        "formats": [{"format": "svg"}],
-        "name": "<name>-###",
-        "counterStart": 7,
-        "counterPer": "file",
-        "folder": "exports",
-        "includeBleed": true,
-    });
-    app.run("document.exportPresets.save", json!({"name": "Named Rows", "settings": original})).unwrap();
-    let p = panel(app);
-    apply_preset(&p, "Named Rows");
-    run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "2x"}]}));
-    save_changes(&p);
-
-    let saved = saved_preset(&p, "Named Rows");
-    assert_eq!(saved["formats"], json!([{"format": "png", "scale": "2x"}]));
-    for key in ["name", "counterStart", "counterPer", "folder", "includeBleed"] {
-        assert_eq!(saved.get(key), original.get(key), "{key}: {saved:?}");
-    }
-}
-
-#[test]
-fn asset_export_saves_changed_subfolders_from_applied_preset() {
-    let (mut app, _, _) = app(true);
-    app.run("document.exportPresets.save", json!({"name": "Grouped Mobile", "settings": {"preset": "mobile", "folders": "format"}})).unwrap();
-    let p = panel(app);
-    apply_preset(&p, "Grouped Mobile");
-    run(&p, "assets.settings.set", json!({"subfolders": true}));
-    assert_eq!(settings(&p)["folders"], "rows");
-    save_changes(&p);
-
-    let saved = saved_preset(&p, "Grouped Mobile");
-    assert_eq!(saved.get("folders"), Some(&json!("rows")));
-    assert_eq!(saved.get("subfolders"), Some(&json!(true)));
-    run(&p, "assets.settings.set", json!({"exportPreset": "Grouped Mobile"}));
-    assert_eq!(settings(&p)["folders"], "rows");
-}
-
-#[test]
 fn asset_export_preserves_applied_mobile_preset_folder_choice() {
     let (mut app, _, _) = app(true);
     app.run("document.exportPresets.save", json!({"name": "Mobile by Format", "settings": {"preset": "mobile", "folders": "format"}})).unwrap();
@@ -422,6 +289,118 @@ fn asset_export_preserves_applied_mobile_preset_folder_choice() {
     let saved = saved_preset(&p, "Mobile by Format");
     assert_eq!(saved.get("folders"), Some(&json!("format")));
     assert_eq!(saved.get("subfolders"), Some(&json!(false)));
+}
+
+/// Custom, and the checked preset chosen again, turn the preset off: Custom is then the checked row, the commands
+/// that act on the preset are off, and the settings stay as they are, later changes included.
+#[test]
+fn custom_or_the_checked_preset_turns_the_preset_off() {
+    let (mut app, _, _) = app(true);
+    app.run("document.exportPresets.save", json!({"name": "Pack", "settings": {"formats": [{"format": "svg"}]}})).unwrap();
+    let p = panel(app);
+    let enabled = |name: &str| {
+        let mut states = CommandStates::new();
+        menu_states(&p.app(), &mut states);
+        states.get(&CommandRef::new(format!("ui.assetExport.{name}"))).is_some_and(|s| s.is_enabled())
+    };
+    assert!(preset_checked(&p, ""), "no preset is applied at first");
+    for (name, off) in [("Logo Package", "Logo Package"), ("Pack", "Pack"), ("Logo Package", ""), ("Pack", "")] {
+        pick_preset(&p, name);
+        assert!(preset_checked(&p, name) && !preset_checked(&p, ""), "{name} is applied");
+        assert!(enabled("exportPreset"), "{name} can be exported");
+        run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+        let before = settings(&p);
+        pick_preset(&p, off);
+        assert!(preset_checked(&p, "") && !preset_checked(&p, name), "{name} is turned off by {off:?}");
+        assert_eq!(settings(&p), before, "turning {name} off by {off:?} keeps the settings");
+        for command in ["saveChanges", "deletePreset", "exportPreset"] {
+            assert!(!enabled(command), "{command} has no preset to act on");
+        }
+    }
+}
+
+/// Without `toggle`, `ui.assetExport.applyPreset` applies the preset it names again and sets its rows back.
+#[test]
+fn applying_the_applied_preset_again_restores_its_settings() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    let applied = settings(&p);
+    run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+    assert_ne!(settings(&p), applied);
+    apply_preset(&p, "Logo Package");
+    assert!(preset_checked(&p, "Logo Package"));
+    assert_eq!(settings(&p), applied);
+}
+
+/// Deleting a saved preset turns it off in every document that had it applied, so a preset saved later under the same
+/// name is not checked there and picking it applies it.
+#[test]
+fn a_deleted_preset_is_turned_off_in_every_document() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    let first = p.app().session.active_index().unwrap();
+    pick_preset(&p, "Pack");
+    run(&p, "file.new", json!({"width": 200, "height": 100}));
+    pick_preset(&p, "Pack");
+    run(&p, "document.exportPresets.delete", json!({"name": "Pack"}));
+    assert!(preset_checked(&p, ""));
+    run(&p, "document.exportPresets.save", pack("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the active document has no preset applied");
+    p.app().session.set_active(first);
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "nor has the other one");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+}
+
+/// A batch that deletes the applied preset and saves another under its name turns the preset off, so the next pick
+/// applies the new one. So does a batch that ran straight on the session before that pick.
+#[test]
+fn a_preset_replaced_in_a_batch_is_turned_off() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    let replace = |format: &str| {
+        json!({"commands": [
+            {"command": "document.exportPresets.delete", "params": {"name": "Pack"}},
+            {"command": "document.exportPresets.save", "params": pack(format)}
+        ]})
+    };
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    pick_preset(&p, "Pack");
+    run(&p, "command.batch", replace("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the new preset is not applied yet");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+
+    p.app().session.execute("command.batch", &replace("jpg")).unwrap();
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "jpg", "the pick after a batch outside the app's own run");
+}
+
+/// The menu command refuses params without a preset name, a name that is no preset's and a `toggle` that is not a
+/// boolean (null included), and keeps the applied preset.
+#[test]
+fn applying_a_preset_with_bad_params_is_an_error() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    for bad in [
+        json!({}),
+        json!({"name": 3}),
+        json!({"name": "Never saved"}),
+        json!({"name": "Logo Package", "toggle": "yes"}),
+        json!({"name": "Logo Package", "toggle": null}),
+        json!({"name": "", "toggle": null}),
+    ] {
+        assert!(p.app().run(APPLY_PRESET, bad.clone()).is_err(), "{bad}");
+        assert!(preset_checked(&p, "Logo Package"), "{bad} keeps the preset");
+    }
 }
 
 #[test]
@@ -436,25 +415,9 @@ fn the_preset_menu_saves_changes_and_opens_import_and_export() {
     save_changes(&p);
     assert_eq!(saved_preset(&p, "Pack")["formats"][0]["format"], "png");
     run(&p, "ui.assetExport.exportPreset", json!({}));
-    assert_eq!(log.borrow()[0].0, "Pack.vcexportpresets");
+    assert!(crate::io::has_dated_settings_filename(&log.borrow()[0].0, "Pack", "vcexportpresets"));
     run(&p, "ui.assetExport.importPreset", json!({}));
     assert_eq!(picker.requests().len(), 1, "Import Preset… asks for a file");
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn export_writes_into_the_picked_folder() {
-    let dir = vectorcraft_testkit::TempDir::new("asset-panel");
-    let folder = dir.to_string_lossy().replace('\\', "/");
-    let (mut app, _, [a, _]) = app(false);
-    let picker = crate::tests::picks::scripted(&mut app);
-    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
-    let mut p = panel(app);
-    p.click("Export");
-    picker.answer(&[&folder]);
-    finish_pick(&p);
-    // Create Sub-folders is on by default: the 1x row's folder.
-    assert!(dir.join("1x").join("Badge.png").is_file(), "{:?}", std::fs::read_dir(&dir).map(|d| d.count()));
 }
 
 /// The panel menu's Create Sub-folders and Open Location after Export are check rows, on by
@@ -603,6 +566,55 @@ fn format_settings_opens_the_first_rows_format_settings() {
     assert_eq!(d["assets"].as_array().map(Vec::len), Some(2));
 }
 
+/// The gear, the screen button and the menu's Format Settings… open Export for Screens with the panel's 3D assets
+/// checked beside the others, and its OK downloads both. For 3D assets alone the format rows and both ways to Format
+/// Settings are off, and the screen button still exports them.
+#[test]
+fn export_for_screens_takes_the_panels_3d_assets() {
+    let (mut app, log, [a, b]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    const FORMAT_SETTINGS: &str = "ui.assetExport.formatSettings";
+    let menu_on = |p: &Panel| {
+        let mut states = CommandStates::new();
+        menu_states(&p.app(), &mut states);
+        states.get(&CommandRef::new(FORMAT_SETTINGS)).expect("a state").is_enabled()
+    };
+    let downloads = || log.borrow_mut().drain(..).map(|(name, _)| name).collect::<Vec<_>>();
+    // The document's only asset is 3D.
+    assert!(["Format Settings", "iOS", "Android", "+ Add Scale"].iter().all(|name| !p.enabled(name)));
+    assert!(!menu_on(&p));
+    assert!(p.app().run(FORMAT_SETTINGS, json!({})).unwrap_err().contains("3D Format"));
+    assert!(screens(&p.app()).is_none());
+    p.click("Export for Screens…");
+    let mesh = asset_ids(&mut p.app());
+    assert_eq!(screens(&p.app()).expect("Export for Screens")["assets"], json!(mesh));
+    assert!(close_screens(&p, true));
+    assert_eq!(downloads(), ["Box.usda"]);
+
+    run(&p, "assets.add", json!({"ids": [b], "name": "Flat"}));
+    p.frame();
+    assert!(p.enabled("Format Settings") && menu_on(&p));
+    let ids = asset_ids(&mut p.app());
+    for way in ["Format Settings", "Export for Screens…", FORMAT_SETTINGS] {
+        if way == FORMAT_SETTINGS {
+            run(&p, way, json!({}));
+        } else {
+            p.click(way);
+        }
+        assert_eq!(screens(&p.app()).expect("Export for Screens")["assets"], json!(ids), "{way}");
+        assert!(close_screens(&p, true), "{way}");
+        assert_eq!(downloads(), ["Box.usda", "Flat.png"], "{way}");
+    }
+    // Without the picture asset the rows are off again.
+    run(&p, "assets.remove", json!({"assets": [ids[1]]}));
+    p.frame();
+    assert!(!p.enabled("Format Settings"));
+}
+
 #[test]
 fn tiff_dropdown_exports_only_the_selected_asset_and_shares_settings() {
     let (mut app, log, [a, b]) = app(true);
@@ -642,47 +654,6 @@ fn tiff_dropdown_exports_only_the_selected_asset_and_shares_settings() {
     assert_eq!(d["settings"]["tiff"]["embedIcc"], false);
 }
 
-/// TIFF tag 262 identifies RGB (2) or separated CMYK (5), independently of a decoder's conversion.
-fn tiff_photometric(bytes: &[u8]) -> u16 {
-    let big = match &bytes[..4] {
-        b"II*\0" => false,
-        b"MM\0*" => true,
-        magic => panic!("not TIFF: {magic:?}"),
-    };
-    let short = |at: usize| {
-        let b = bytes[at..at + 2].try_into().unwrap();
-        if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
-    };
-    let long = |at: usize| {
-        let b = bytes[at..at + 4].try_into().unwrap();
-        if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
-    };
-    let dir = long(4) as usize;
-    let entry = (0..usize::from(short(dir))).map(|i| dir + 2 + 12 * i).find(|&at| short(at) == 262).expect("PhotometricInterpretation");
-    assert_eq!((short(entry + 2), long(entry + 4)), (3, 1), "one SHORT");
-    short(entry + 8)
-}
-
-/// Remembered format settings that hold keys the export no longer reads, and settings for a format
-/// it doesn't write, are left out of the panel's export, so it is not refused.
-#[test]
-fn export_leaves_out_remembered_keys_no_longer_read() {
-    let (mut app, log, [a, _]) = app(true);
-    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
-    let serde_json::Value::Object(saved) = json!({
-        "formats": [{"format": "tiff", "scale": "1x", "noSuchOption": 1}],
-        "settings": {"png": {"noSuchSetting": true}, "dxf": {}, "tiff": {"lzw": false, "noSuchSetting": 1}}
-    }) else {
-        panic!("an object")
-    };
-    std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).export_settings = saved;
-    let mut p = panel(app);
-    p.click("Export");
-    let log = log.borrow();
-    let [(name, _)] = log.as_slice() else { panic!("expected one TIFF: {}", p.app().ui.status) };
-    assert_eq!(name, "Badge.tif");
-}
-
 #[test]
 fn tiff_cmyk_defaults_match_screens_and_preserve_explicit_rgb() {
     for rgb_override in [false, true] {
@@ -720,160 +691,128 @@ fn tiff_cmyk_defaults_match_screens_and_preserve_explicit_rgb() {
     }
 }
 
-#[test]
-fn tiff_panel_preserves_shared_antialias_and_explicit_overrides() {
-    for (format_aa, row_aa, effective_aa) in [(None, None, "none"), (Some("art"), None, "art"), (Some("art"), Some("none"), "none")] {
-        let (mut app, log, _) = app(true);
-        // The fractional ellipse reuses the raster-export hard/smooth edge oracle.
-        let id = app.run("shape.ellipse", json!({"x": 5.3, "y": 4.7, "width": 25.8, "height": 21.5})).unwrap()["id"].clone();
-        app.run("assets.add", json!({"ids": [id], "name": "Edge"})).unwrap();
-        let mut row = json!({"format": "png", "scale": "1x", "suffix": ""});
-        if let Some(aa) = row_aa {
-            row["antiAlias"] = json!(aa);
-        }
-        let other_settings = json!({"png": {"antiAlias": "type", "interlaced": true}, "jpg": {"quality": 80}});
-        let mut shared_settings = other_settings.clone();
-        if let Some(aa) = format_aa {
-            shared_settings["tiff"] = json!({"antiAlias": aa});
-        }
-        app.run("assets.settings.set", json!({"formats": [row], "antiAlias": "none", "settings": shared_settings})).unwrap();
-        let mut p = panel(app);
-        pick_format(&mut p, "Format", "TIFF");
-        p.click("Export");
-        {
-            let log = log.borrow();
-            let [(name, bytes)] = log.as_slice() else { panic!("expected one TIFF: format={format_aa:?}, row={row_aa:?}") };
-            assert_eq!(name, "Edge.tif");
-            let img = decoded(craft_image_codecs::Format::Tiff, bytes).to_rgba8();
-            assert!(img.pixels().any(|p| p[3] == 255), "the ellipse is present");
-            assert!(img.pixels().any(|p| p[3] == 0), "transparent outside the ellipse");
-            let hard = img.pixels().all(|p| p[3] == 0 || p[3] == 255);
-            assert_eq!(hard, effective_aa == "none", "effective anti-aliasing: format={format_aa:?}, row={row_aa:?}");
-        }
-        let saved = settings(&p);
-        assert_eq!(saved["antiAlias"], "none", "the shared choice stays saved");
-        assert_eq!(saved["settings"], shared_settings, "direct export preserves saved format options, including an absent TIFF map");
-        assert_eq!(saved["formats"][0]["format"], "tiff");
-        assert_eq!(saved["formats"][0].get("antiAlias").and_then(Value::as_str), row_aa, "row overrides stay on the row");
-        for format in ["png", "jpg"] {
-            assert_eq!(saved["settings"][format], other_settings[format], "other format choices survive");
-        }
-    }
-}
-
+/// Cancelled after the mesh's files and before the picture, a joint export writes no picture and
+/// lists the mesh's warnings after the cancellation. A line set after the Cancel stays, with its
+/// notes.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn tiff_saved_aliases_use_document_defaults_and_explicit_rgb() {
-    let dir = vectorcraft_testkit::TempDir::new("asset-tiff-aliases");
-    // The first case is the historical control: saved tif without an explicit model must be CMYK.
-    // Native picked folders let the mixed-row case inspect each file without introducing a ZIP decoder.
-    for (case, (alias, rgb_override, mixed)) in
-        [("tif", false, false), ("TIFF", false, false), (".tif", false, true), ("tif", true, false)].into_iter().enumerate()
-    {
-        let folder = dir.join(case.to_string());
-        let picked = folder.to_string_lossy().replace('\\', "/");
-        let (mut app, _, [a, _]) = app(false);
-        let picker = crate::tests::picks::scripted(&mut app);
-        app.run("object.convertDocumentColorMode", json!({"mode": "cmyk"})).unwrap();
-        app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
-        let mut rows = vec![json!({"format": alias, "scale": "2x", "suffix": "@2x"})];
-        if mixed {
-            rows.push(json!({"format": "png", "scale": "1x", "suffix": ""}));
+fn a_joint_export_cancelled_between_its_halves_leaves_a_newer_status_line() {
+    use std::sync::{Arc, Mutex, mpsc};
+    /// How long either thread waits for the other before the test fails.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+    for newer in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-cancelled-between");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, objects) = app(false);
+        crate::tests::background::threaded(&mut app);
+        app.session.prefs.background_export = true;
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
+        // The worker stops after the mesh's last file until the export is cancelled.
+        let (wrote, mesh_written) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = Mutex::new(resumed);
+        let new_file = crate::testing::new_file_writer();
+        app.services.write_new = Some(Arc::new(move |p, b| {
+            let made = new_file(p, b)?;
+            if p.ends_with("Box.mtl") {
+                wrote.send(()).map_err(|e| e.to_string())?;
+                resumed.lock().unwrap().recv_timeout(WAIT).map_err(|e| e.to_string())?;
+            }
+            Ok(made)
+        }));
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        let doc = &mut app.session.active_mut().unwrap().doc;
+        Arc::make_mut(doc).export_settings.insert("folder".into(), json!(folder));
+        super::asset_export::export(&mut app, ids);
+        mesh_written.recv_timeout(WAIT).expect("the mesh is written first");
+        assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+        let later = vec!["one".to_string(), "two".to_string()];
+        if newer {
+            crate::io::show_with_notes(&mut app, "Newer".into(), later.clone());
         }
-        let mut shared = json!({"png": {"interlaced": true}});
-        if rgb_override {
-            shared["tiff"] = json!({"colorModel": "rgb"});
+        resume.send(()).unwrap();
+        crate::background::wait_all(&mut app);
+        assert!(dir.join("Box.obj").exists() && dir.join("Box.mtl").exists(), "newer {newer}");
+        assert!(!dir.join("Flat.png").exists() && !dir.join("1x/Flat.png").exists(), "newer {newer}");
+        let (noted, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(noted, app.ui.status, "newer {newer}");
+        if newer {
+            assert_eq!((noted.as_str(), notes), ("Newer", later));
+        } else {
+            assert_eq!(noted, crate::io::EXPORT_CANCELLED);
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[1].contains("ambient occlusion"), "{notes:?}");
         }
-        let saved = json!({"formats": rows, "settings": shared});
-        app.run("assets.settings.set", saved.clone()).unwrap();
-        let mut p = panel(app);
-        // Keep the valid saved spelling; choosing the TIFF dropdown would hide the alias bug.
-        p.click("Export");
-        picker.answer(&[&picked]);
-        finish_pick(&p);
-        let bytes = std::fs::read(folder.join("Badge@2x.tif")).unwrap();
-        assert_eq!(tiff_photometric(&bytes), if rgb_override { 2 } else { 5 }, "saved alias {alias}, explicit RGB={rgb_override}");
-        if rgb_override {
-            let img = decoded(craft_image_codecs::Format::Tiff, &bytes);
-            assert_eq!((img.width(), img.height()), (60, 40), "the saved TIFF row is still 2x");
-        }
-        if mixed {
-            let png = std::fs::read(folder.join("Badge.png")).unwrap();
-            let img = decoded(craft_image_codecs::Format::Png, &png);
-            assert_eq!((img.width(), img.height()), (30, 20), "the PNG row keeps its own 1x scale");
-            assert_eq!(png.get(28), Some(&1), "the saved PNG interlace option survives the TIFF defaults");
-        }
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), if mixed { 2 } else { 1 });
-        assert_eq!(settings(&p), saved, "direct export preserves saved aliases and explicit options");
     }
 }
 
-/// Export 3D Object in the panel menu collects the selected 3D object; its tile is marked 3D, the
-/// Format row sets its mesh format, and Export writes it as a mesh file beside the pictures.
+/// An export of one file drops the notes that a stopped export of 3D assets left: its own message
+/// can have the same text.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_3d_asset_takes_its_format_from_the_row_and_exports_as_a_mesh() {
-    let (mut app, log, [a, b]) = app(true);
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
-    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
-    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
-    let mut p = panel(app);
-    // Without a 3D asset there is no 3D Format row.
-    assert!(!p.shows("3D Format:"));
-    run(&p, "ui.assetExport.add3D", json!({}));
-    p.frame();
-    let list = assets(&mut p.app());
-    assert_eq!((list[1]["name"].clone(), list[1]["format3D"].clone()), (json!("Box"), json!("usda")));
-    assert!(p.shows("3D Format:"));
-    pick_format(&mut p, "3D Format:", "OBJ");
-    assert_eq!(assets(&mut p.app())[1]["format3D"], "obj");
-    // The menu left the new 3D asset selected: Export writes its OBJ and MTL alone, as one zip.
-    p.click("Export 1 Selected");
-    {
-        let log = log.borrow();
-        let [(name, zip)] = log.as_slice() else { panic!("{:?} {}", log.iter().map(|f| &f.0).collect::<Vec<_>>(), p.app().ui.status) };
-        assert!(name.ends_with(".zip"), "{name}");
-        let has_name = |n: &str| zip.windows(n.len()).any(|w| w == n.as_bytes());
-        assert!(has_name("Box.obj") && has_name("Box.mtl"));
+fn an_export_of_one_file_drops_the_notes_of_a_stopped_export() {
+    use std::sync::Arc;
+    let dir = vectorcraft_testkit::TempDir::new("one-file-after-stopped");
+    // Its folder does not exist, so writing there fails.
+    let at = |ext: &str| dir.join("missing").join(format!("a.{ext}")).to_string_lossy().replace('\\', "/");
+    for command in ["file.exportAs", "file.export.pdf", "document.export"] {
+        let (mut app, ..) = app(false);
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.session.prefs.background_export = true;
+        app.services.write_shared = Some(Arc::new(|_, _| Err("disk full".into())));
+        crate::io::export::stop_after_meshes(&mut app, crate::io::EXPORT_CANCELLED.into(), vec!["a map left out".into()]);
+        assert!(app.ui.status_notes.is_some());
+        match command {
+            "file.exportAs" => {
+                crate::io::export(&mut app, Some("svg"), Some(at("svg")), &json!({})).unwrap();
+                assert_eq!(app.ui.status_notes, None, "{command}");
+                assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+                crate::background::wait_all(&mut app);
+                assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+            }
+            "file.export.pdf" => assert!(crate::io::export_pdf(&mut app, json!({"path": at("pdf")})).is_err()),
+            _ => {
+                let params = json!({"format": "svg", "path": at("svg")});
+                assert!(crate::io::save_command_output(&mut app, command, "svg", params, |_, _| Ok(json!({}))).is_err());
+            }
+        }
+        assert_eq!(app.ui.status_notes, None, "{command}");
     }
-    // Every asset: the 3D asset's files first, since they are written at once, then the picture
-    // asset as before.
-    log.borrow_mut().clear();
-    run(&p, "ui.assetExport.selectAll", json!({}));
-    p.frame();
-    p.click("Export");
-    let log = log.borrow();
-    assert_eq!(log.iter().map(|f| f.0.ends_with(".zip")).collect::<Vec<_>>(), [true, false], "{:?}", log.iter().map(|f| &f.0).collect::<Vec<_>>());
-    assert!(log[1].0.starts_with("Flat"), "{}", log[1].0);
 }
 
-/// When the 3D assets fail to export, Export leaves the picture assets unexported and the status
-/// bar keeps the 3D error.
+/// Exported with picture assets, 3D assets keep their warnings: the web's status bar names them
+/// after both downloads, and a joint export into a folder lists them before the pictures' own.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_failed_3d_export_stops_the_picture_export() {
-    let (mut app, log, [a, b]) = app(true);
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
-    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
-    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    app.run("effect.remove", json!({"index": 0})).unwrap();
-    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
-    let mut p = panel(app);
-    run(&p, "ui.assetExport.selectAll", json!({}));
-    p.frame();
-    p.click("Export");
-    assert!(log.borrow().is_empty(), "{:?}", log.borrow().iter().map(|f| &f.0).collect::<Vec<_>>());
-    assert!(p.app().ui.status.contains("Box"), "{}", p.app().ui.status);
-}
-
-/// The panel over `app`'s assets, with the tiles `picked` picked by clicks (Cmd adding after the first).
-fn picking(app: VectorcraftApp, picked: &[&str]) -> Panel {
-    let mut p = panel(app);
-    for (i, name) in picked.iter().enumerate() {
-        p.click_with(name, if i == 0 { egui::Modifiers::NONE } else { egui::Modifiers::COMMAND });
+fn a_3d_assets_warnings_stay_when_pictures_are_exported_with_it() {
+    let dir = vectorcraft_testkit::TempDir::new("joint-mesh-warnings");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    for web in [true, false] {
+        let (mut app, log, objects) = app(web);
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        if web {
+            super::asset_export::export(&mut app, ids);
+            assert_eq!(log.borrow().len(), 2, "{}", app.ui.status);
+        } else {
+            let [mesh, picture] = ids[..] else { panic!("{ids:?}") };
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": [mesh]}),
+                ("assets.export", json!({"folder": folder, "assets": [picture], "formats": [{"format": "png", "quality": 50}]})),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+            crate::background::wait_all(&mut app);
+            assert!(dir.join("Box.obj").exists() && dir.join("Flat.png").exists(), "{}", app.ui.status);
+        }
+        let (status, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(status, app.ui.status, "web: {web}");
+        assert!(notes.first().is_some_and(|n| n.contains("ambient occlusion")), "web: {web}, {notes:?}, {status}");
+        let own: Vec<bool> = notes[1..].iter().map(|n| n.contains("quality")).collect();
+        assert_eq!(own, if web { vec![] } else { vec![true] }, "web: {web}, {notes:?}");
     }
-    p
 }
 
 /// The assets picked in the panel, in id order.
@@ -881,10 +820,6 @@ fn picked(p: &Panel) -> Vec<u64> {
     let mut ids = super::asset_export::selected(&p.app());
     ids.sort_unstable();
     ids
-}
-
-fn asset_ids(app: &mut VectorcraftApp) -> Vec<u64> {
-    assets(app).iter().map(|v| v["id"].as_u64().unwrap()).collect()
 }
 
 /// A right-click on a tile outside the picked assets picks it alone; on a picked tile it keeps every picked asset,
@@ -951,42 +886,6 @@ fn tile_menu_select_artwork_selects_only_the_clicked_assets_nodes() {
     assert_eq!(picked(&p), ids, "the canvas selection leaves the picked assets alone");
 }
 
-/// The menu's Export writes the tile's asset, or every picked one, and nothing else.
-#[test]
-fn tile_menu_exports_only_its_targets() {
-    for multiple in [false, true] {
-        let (mut app, log, [a, b]) = app(true);
-        app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
-        app.run("assets.add", json!({"ids": [b], "name": "Other"})).unwrap();
-        let mut p = picking(app, if multiple { &["Badge", "Other"][..] } else { &[] });
-        p.secondary_click("Badge");
-        p.click(if multiple { "Export 2 Assets…" } else { "Export Asset…" });
-        let log = log.borrow();
-        let [(name, bytes)] = log.as_slice() else { panic!("expected one download: {}", p.app().ui.status) };
-        if multiple {
-            assert!(name.ends_with(".zip"));
-            assert!(bytes.windows(9).any(|w| w == b"Badge.png"));
-            assert!(bytes.windows(9).any(|w| w == b"Other.png"));
-        } else {
-            assert_eq!(name, "Badge.png");
-        }
-    }
-}
-
-/// The menu's Rename opens the tile's name field.
-#[test]
-fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
-    let (mut app, _, [a, _]) = app(true);
-    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
-    let mut p = panel(app);
-    p.secondary_click("Badge");
-    p.click("Rename");
-    p.key(egui::Key::A, egui::Modifiers::COMMAND);
-    p.type_text("Renamed");
-    p.key(egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!(assets(&mut p.app())[0]["name"], "Renamed");
-}
-
 #[test]
 fn save_as_preset_scrolls_to_its_name_field_in_a_short_panel() {
     let (app, _, _) = app(true);
@@ -1008,132 +907,6 @@ fn save_as_preset_scrolls_to_its_name_field_in_a_short_panel() {
     let (typed, reveal) = crate::panels::asset_export::doc_panel(&mut p.app()).map(|d| (d.saving.clone(), d.reveal_save)).unwrap_or_default();
     assert_eq!(typed.as_deref(), Some("Mine"), "the name field has the focus, so typing goes into it");
     assert_eq!(reveal, (false, false), "the scroll and focus requests end once the field has the focus");
-}
-
-#[test]
-fn the_empty_panel_accepts_artwork_below_the_notice() {
-    let (app, _, [_, b]) = app(true);
-    let mut p = Panel::new(app, art_and_assets);
-    p.room(egui::vec2(244.0, 700.0));
-    p.frame();
-    p.frame();
-    let hint = p.painted("Drag art here, or select it and click +. Hold Alt for one asset of several objects.");
-    assert_eq!(hint.len(), 1);
-    let settings = p.painted("Export Settings");
-    assert_eq!(settings.len(), 1);
-    let to = egui::pos2(122.0, settings[0].top() - 40.0);
-    assert!(to.y > hint[0].bottom() + 40.0, "the drop at {to:?} is well below the notice {:?}", hint[0]);
-    p.drag_to("Dragged artwork", to, egui::Modifiers::NONE);
-    let list = assets(&mut p.app());
-    assert_eq!(list.len(), 1, "dropping below the notice collects artwork");
-    assert_eq!(list[0]["nodes"], json!([b]));
-}
-
-/// With no assets, a panel too short for the empty state and the settings under it draws the whole hint, above the
-/// settings, and scrolls; at the floating panel's first-open size and in a narrow panel alike.
-#[test]
-fn the_empty_state_hint_is_whole_in_a_short_panel() {
-    const HINT: &str = "Drag art here, or select it and click +. Hold Alt for one asset of several objects.";
-    for room in [egui::vec2(244.0, 280.0), egui::vec2(214.0, 360.0), egui::vec2(244.0, 600.0)] {
-        let (app, _, _) = app(true);
-        let mut p = panel(app);
-        p.room(room);
-        p.frame();
-        p.frame();
-        assert!(p.shows_role("Asset Export", craft::ui::contract::Role::GROUP), "the scroll region is named at {room:?}");
-        p.scroll_at(egui::pos2(room.x / 2.0, 60.0), 2000.0);
-        p.frame();
-        let hint = p.painted(HINT);
-        assert_eq!(hint.len(), 1, "the hint is drawn once at {room:?}: {:?}", p.texts());
-        let viewport = p.painted_clips(HINT);
-        assert_eq!(viewport.len(), 1, "the hint has one paint clip at {room:?}");
-        assert!(viewport[0].contains_rect(hint[0]), "the whole hint {:?} is inside the column's clip {:?} at {room:?}", hint[0], viewport[0]);
-        assert_eq!(p.painted("No assets").len(), 1, "the title is drawn at {room:?}");
-        let settings = p.painted("Export Settings");
-        assert_eq!(settings.len(), 1, "the settings heading is drawn at {room:?}");
-        assert!(hint[0].bottom() <= settings[0].top(), "the hint {:?} ends above the settings {:?} at {room:?}", hint[0], settings[0]);
-        if room.y < 300.0 {
-            // The column is taller than the panel: the wheel brings Export into view, and the footer bar stays put.
-            let bar = p.rect("Export for Screens…");
-            assert!(p.rect("Export").bottom() > bar.top(), "Export starts under the footer bar at {room:?}");
-            let viewport = p.painted_clips("Export");
-            assert_eq!(viewport.len(), 1, "the Export label is drawn once at {room:?}");
-            assert!(!viewport[0].contains_rect(p.rect("Export")), "the column's viewport cuts Export at {room:?}");
-            p.scroll_at(egui::pos2(room.x / 2.0, 60.0), -2000.0);
-            p.frame();
-            let viewport = p.painted_clips("Export");
-            assert!(viewport[0].contains_rect(p.rect("Export")), "the wheel scrolls all of Export into the viewport at {room:?}");
-            assert!(p.rect("Export").bottom() <= bar.top(), "Export ends above the footer bar at {room:?}");
-            assert!(p.painted("Export Settings")[0].top() < settings[0].top(), "the settings scroll up at {room:?}");
-            assert!(p.in_view("Export for Screens…"), "the footer bar stays in view at {room:?}");
-            assert_eq!(p.rect("Export for Screens…"), bar, "the footer bar does not scroll at {room:?}");
-        }
-    }
-}
-
-/// In a panel narrower than the scale row's fields at their full length, the row's Scale, Suffix, Format and Remove
-/// share the panel's width, and the Save As Preset row under them stays inside it too.
-#[test]
-fn the_scale_row_fits_the_panel_width() {
-    use craft::ui::contract::Role;
-    for width in [300.0, 440.0] {
-        let (mut app, _, [a, b]) = app(true);
-        app.run("assets.add", json!({"ids": [a, b]})).unwrap();
-        let mut p = panel(app);
-        p.room(egui::vec2(width, 1600.0));
-        p.frame();
-        run(&p, "ui.assetExport.savePresetAs", json!({}));
-        p.frame();
-        let controls = [
-            ("Scale", p.rect_role("Scale", Role::COMBO_BOX)),
-            ("Suffix", p.rect("Suffix")),
-            ("Format", p.rect_role("Format", Role::COMBO_BOX)),
-            ("Remove", p.rect("Remove")),
-            ("Name:", p.rect_role("Name:", Role::TEXT_INPUT)),
-            ("Cancel", p.rect("Cancel")),
-        ];
-        // The four controls of the scale row are on one line.
-        assert_eq!(controls[0].1.center().y, controls[3].1.center().y, "one row at {width}");
-        for (name, rect) in controls {
-            assert!(rect.left() >= -0.5 && rect.right() <= width + 0.5, "{name} at {rect:?} is outside a {width} pt panel");
-        }
-    }
-}
-
-/// In a short panel with many format rows, the Export Settings heading and the first row stay inside the panel, and
-/// the settings scroll above Export and the footer bar.
-#[test]
-fn the_settings_scroll_inside_a_short_panel() {
-    use craft::ui::contract::Role;
-    let (mut app, _, [a, _]) = app(true);
-    app.run("assets.add", json!({"ids": [a]})).unwrap();
-    let mut p = panel(app);
-    p.room(egui::vec2(300.0, 1600.0));
-    p.frame();
-    for _ in 0..7 {
-        p.click("+ Add Scale");
-    }
-    assert_eq!(settings(&p)["formats"].as_array().unwrap().len(), 8);
-    p.room(egui::vec2(300.0, 280.0));
-    p.frame();
-    p.frame();
-    let heading = p.painted("Export Settings");
-    assert!(!heading.is_empty(), "the Export Settings heading is painted");
-    for rect in heading {
-        assert!(rect.top() >= -0.5 && rect.bottom() <= 280.5, "the Export Settings heading at {rect:?} is outside a 280 pt panel");
-    }
-    let scale = p.rect_role("Scale", Role::COMBO_BOX);
-    assert!(p.in_view("Scale") && scale.top() >= -0.5, "the first format row at {scale:?} is outside the panel");
-    let export = p.rect("Export");
-    assert!(export.top() >= -0.5 && export.bottom() <= 280.5, "Export at {export:?} is outside a 280 pt panel");
-    // The wheel over the settings brings the last row's Add Scale into view, and Export stays where it was.
-    for _ in 0..20 {
-        p.scroll_at(scale.center(), -120.0);
-        p.frame();
-    }
-    let add = p.rect("+ Add Scale");
-    assert!(p.in_view("+ Add Scale") && add.bottom() <= 280.5, "Add Scale at {add:?} is not reachable");
-    assert_eq!(p.rect("Export"), export, "Export moved while the settings scrolled");
 }
 
 /// The menu adds the selected artwork as one asset or one per object (an object that is an asset already keeps its
@@ -1170,7 +943,641 @@ fn an_assets_tile_image_holds_the_rendered_words_without_a_copy() {
         crate::canvas::clear_handed_over();
         let image = thumb_image(&mut r, doc, &art, 40).expect("the squares draw");
         assert_eq!(image.size, [40, 40], "{what}: the tile's size");
-        assert!(image.pixels.iter().any(|p| p.a() > 0), "{what}: the tile shows the art");
+        // The fixture's squares are white, on the tile's white paper.
+        assert_eq!(image.pixels.iter().filter(|p| **p != egui::Color32::WHITE).count(), 0, "{what}: the tile shows the art on its paper");
         crate::canvas::assert_handed_over(&image, what);
+    }
+}
+
+/// A translucent Gray object's tile in a CMYK document shows the color the page shows on white
+/// paper, and the paper around it stays white.
+#[test]
+fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
+    let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(5.0, 5.0, 15.0, 15.0));
+    let mut n = Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
+    n.opacity = 0.5;
+    let (id, layer) = (n.id, doc.layers[0].id);
+    doc.insert(Some(layer), 0, n).unwrap();
+    let page = vectorcraft_render::Renderer::new().render_region(&doc, doc.artboards[0].rect, 1.0, true).pixel(10, 10);
+    let image = thumb_image(&mut vectorcraft_render::Renderer::new(), &doc, &[doc.node(id).unwrap()], 40).expect("the square draws");
+    let got = image.pixels[20 * 40 + 20].to_array();
+    let off = (0..4).map(|i| got[i].abs_diff(page[i])).max();
+    assert!(off <= Some(1), "{got:?} vs the page's {page:?}");
+    assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
+}
+
+/// Mixed exports defer picture encoding as well as writes, and cancellation can stop the batch.
+#[test]
+fn joint_exports_encode_pictures_on_the_background_lane() {
+    use std::sync::{Arc, Mutex};
+    type DeferredJob = Box<dyn FnOnce() + Send>;
+    #[derive(Default)]
+    struct Deferred(Mutex<Option<DeferredJob>>);
+    impl craft::host::Jobs for Deferred {
+        fn spawn(&self, _: &str, job: Box<dyn FnOnce() + Send>) {
+            *self.0.lock().unwrap() = Some(job);
+        }
+    }
+    for outcome in ["foreground", "success", "cancel", "collision", "retry", "failure", "late-cancel"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-background-encoding");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, [a, b]) = app(false);
+        let jobs = Arc::new(Deferred::default());
+        crate::tests::background::with_jobs(&mut app, jobs.clone());
+        app.session.prefs.background_export = outcome != "foreground";
+        app.services.write_shared = Some(Arc::new(|p, b| {
+            vectorcraft_engine::cmd::fileio::write_file_with(p, &mut |f| std::io::Write::write_all(f, b)).map_err(|e| e.to_string())
+        }));
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        if outcome == "failure" {
+            app.services.write_new = Some(Arc::new(|_, _| Err("disk full".into())));
+        }
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+        let list = assets(&mut app);
+        let mesh_id = list.iter().find(|a| a["name"] == "Box").unwrap()["id"].clone();
+        let picture_id = list.iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+        let staged = crate::io::export::stage_joint_assets(
+            &mut app,
+            json!({"folder": folder, "assets": [mesh_id]}),
+            ("assets.export", json!({"folder": folder, "assets": [picture_id], "subfolders": true})),
+        )
+        .unwrap();
+        let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+        staged.write(&mut app, asking).unwrap();
+        let mesh = dir.join("Box.usda");
+        let picture = dir.join("1x/Flat.png");
+        if outcome != "foreground" {
+            assert_eq!(app.background.jobs.len(), 1, "mixed picture encoding must be scheduled");
+            assert!(!picture.parent().unwrap().exists(), "the encoder has not run on the UI thread");
+            assert!(!mesh.exists(), "neither half is committed before the worker runs");
+            if outcome == "cancel" {
+                assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+            }
+            if matches!(outcome, "collision" | "retry") {
+                std::fs::create_dir(picture.parent().unwrap()).unwrap();
+                std::fs::write(&picture, b"late picture").unwrap();
+            }
+            let job = jobs.0.lock().unwrap().take().unwrap();
+            job();
+            if outcome == "late-cancel" {
+                crate::io::export::cancel_exports(&mut app);
+            }
+            crate::background::wait_all(&mut app);
+        }
+        match outcome {
+            "cancel" => assert!(!mesh.exists() && !picture.exists()),
+            "collision" | "retry" => {
+                assert!(!mesh.exists());
+                assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+                assert!(crate::dialogs::confirm::open_replace_files(&app).is_some());
+                if outcome == "retry" {
+                    // The retry must use staged bytes even after the source asset is removed.
+                    app.run("assets.remove", json!({"assets": [picture_id]})).unwrap();
+                    crate::tests::picks::answer_replace(&mut app, true);
+                    assert_eq!(app.background.jobs.len(), 1);
+                    let job = jobs.0.lock().unwrap().take().unwrap();
+                    job();
+                    crate::background::wait_all(&mut app);
+                    assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"));
+                    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+                } else {
+                    crate::tests::picks::answer_replace(&mut app, false);
+                }
+            }
+            "failure" => {
+                assert!(!mesh.exists() && !picture.exists());
+                assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+                let (message, detail) = crate::dialogs::confirm::open_message(&app).expect("a dialog says the export failed");
+                assert!(message.starts_with("Can't export") && detail.contains("disk full"), "{message} {detail}");
+            }
+            _ => {
+                assert!(std::fs::read(mesh).unwrap().starts_with(b"#usda"));
+                assert!(std::fs::read(picture).unwrap().starts_with(b"\x89PNG"));
+                assert_ne!(app.ui.status, crate::io::export::EXPORT_CANCELLED);
+            }
+        }
+    }
+}
+
+/// Mesh and picture assets exported while a save is written follow it, and the interface does not wait.
+#[test]
+fn joint_exports_follow_a_save_being_written() {
+    use crate::tests::background::{Gate, threaded};
+    let dir = vectorcraft_testkit::TempDir::new("joint-behind-save");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let (mut app, _, [a, b]) = app(false);
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |path, bytes| {
+        if path.ends_with(".vectorcraft") {
+            writer.wait();
+            return Ok(());
+        }
+        std::fs::write(path, bytes).map_err(|error| error.to_string())
+    }));
+    threaded(&mut app);
+    app.session.prefs.background_export = false;
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    let list = assets(&mut app);
+    let [mesh, picture] = ["Box", "Flat"].map(|name| list.iter().find(|a| a["name"] == name).unwrap()["id"].clone());
+    assert_eq!(app.run("file.save", json!({"path": "/docs/joint.vectorcraft"})).unwrap()["background"], true);
+    let waited = gate.open_on_wait();
+    app.services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).exists()));
+    let meshes = json!({"folder": folder, "assets": [mesh]});
+    let pictures = json!({"folder": folder, "assets": [picture]});
+    super::asset_export::write_assets(&mut app, Some(meshes), Some(("assets.export", pictures))).unwrap();
+    assert!(!waited.get(), "the interface waited for the save");
+    let written = || ["Box.usda", "Flat.png"].map(|name| dir.join(name).is_file());
+    assert_eq!((written(), app.background.queued_labels().count()), ([false; 2], 1));
+    // The files hold what the assets were at the request, also when one is removed since.
+    app.run("assets.remove", json!({"assets": [picture]})).unwrap();
+    let older = b"older".to_vec();
+    std::fs::write(dir.join("Flat.png"), &older).unwrap();
+    gate.open();
+    crate::background::wait_all(&mut app);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+    crate::tests::picks::answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert_eq!(written(), [true; 2], "{}", app.ui.status);
+    assert_ne!(std::fs::read(dir.join("Flat.png")).unwrap(), older);
+}
+
+/// A CMYK Gray asset, kept unchanged while its rendering inputs vary.
+fn thumbnail_fixture() -> (vectorcraft_doc::Document, vectorcraft_doc::ExportAsset) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Document, ExportAsset, Node};
+    let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let node = Node::path(
+        doc.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+    );
+    let asset = ExportAsset { id: 99, name: "Tile".into(), nodes: vec![node.id], format_3d: None };
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    (doc, asset)
+}
+
+/// Texture uploads for one asset frame, consumed as the drawing host consumes them.
+fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset: &vectorcraft_doc::ExportAsset, revision: u64) -> usize {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| {
+        let painter = ui.ctx().layer_painter(egui::LayerId::background());
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+        super::asset_export::paint_thumb(&painter, (808, revision), doc, asset, rect);
+    });
+    let uploads = out.textures_delta.set.len();
+    out.textures_delta.clear();
+    uploads
+}
+
+/// Profile changes upload a fresh asset texture; idle frames reuse it and missing art stays blank.
+#[test]
+fn asset_thumbnail_cache_follows_color_settings() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA51_CMYK, with_active};
+    let (doc, mut asset) = thumbnail_fixture();
+    let ctx = egui::Context::default();
+    let draw = |asset: &vectorcraft_doc::ExportAsset, revision| thumbnail_uploads(&ctx, &doc, asset, revision);
+    assert!(draw(&asset, 1) > 0, "the first frame uploads the asset");
+    assert_eq!(draw(&asset, 1), 0, "idle frames reuse the texture");
+    let settings = ColorSettings { cmyk: FOGRA51_CMYK.into(), ..Default::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        assert!(draw(&asset, 1) > 0, "changed settings upload a fresh texture without editing the art");
+        assert_eq!(draw(&asset, 2), 0, "unrelated edits reuse the texture");
+    });
+    asset.nodes = vec![vectorcraft_doc::NodeId(u64::MAX)];
+    assert_eq!(draw(&asset, 3), 0, "missing art uploads no stale image");
+}
+
+/// A thumbnail made again, because it lacks a CMYK image for want of memory for its inks, takes the
+/// place of the one before: the textures kept don't grow in number.
+#[test]
+fn an_asset_thumbnail_made_again_replaces_the_one_before() {
+    use crate::canvas::INKS_RETRY_SECS;
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::{Document, ExportAsset, ImageBlob, ImageObject, Node, NodeKind};
+    let mut doc = Document::new(20.0, 20.0);
+    doc.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 203, 31, 77].repeat(16)).unwrap()).unwrap());
+    let xf = craft_geom::Affine::scale(5.0);
+    let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let asset = ExportAsset { id: 99, name: "Photo".into(), nodes: vec![id], format_3d: None };
+    let ctx = crate::testing::ui_context();
+    let draw = |time: f64| {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)));
+        let raw = egui::RawInput { screen_rect, time: Some(time), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+            super::asset_export::paint_thumb(&painter, (809, 1), &doc, &asset, rect);
+        });
+        let uploads = out.textures_delta.set.len();
+        out.textures_delta.clear();
+        uploads
+    };
+    let kept = || ctx.tex_manager().read().num_allocated();
+    let again = |n: u32| 1.0 + f64::from(n) * (INKS_RETRY_SECS + 0.1);
+    with_image_room(1, || {
+        assert!(draw(again(0)) > 0, "the thumbnail is made");
+        let first = kept();
+        assert_eq!(draw(again(0)), 0, "and kept");
+        for n in 1..4 {
+            assert!(draw(again(n)) > 0, "made again without the image, time {n}");
+            assert_eq!(kept(), first, "in place of the one before, time {n}");
+        }
+    });
+    assert!(draw(again(4)) > 0, "made with the image");
+    assert_eq!(draw(again(5)), 0, "which stays");
+}
+
+/// Reloaded profile contents invalidate images even when the active settings stay equal.
+#[test]
+fn asset_thumbnail_cache_follows_profile_generation() {
+    // Registry changes must not invalidate other tests' cached pictures between frames.
+    if !crate::testing::in_own_process("panels::tests_asset_export::asset_thumbnail_cache_follows_profile_generation") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let (doc, asset) = thumbnail_fixture();
+    let ctx = egui::Context::default();
+    let draw = || thumbnail_uploads(&ctx, &doc, &asset, 1);
+    assert!(draw() > 0, "the asset has an image");
+    assert_eq!(draw(), 0, "unchanged profiles reuse the texture");
+    assert!(cms::register_icc(b"invalid profile", None).is_err());
+    assert_eq!(draw(), 0, "a failed profile load keeps the texture");
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let profile = cms::register_icc(&bytes, Some("Asset thumbnail test profile".into())).unwrap();
+    assert!(draw() > 0, "registering profile contents refreshes the texture");
+    assert_eq!(draw(), 0, "the new generation reuses its texture");
+    assert!(cms::unregister_icc(&profile.name));
+}
+
+/// An export of 3D assets is made on the background thread from the document as it was: nothing is
+/// written before its turn comes, an edit meanwhile does not change its files, and the export is
+/// journaled once they are written, unless the document has changed.
+#[test]
+fn a_3d_export_is_made_in_the_background_from_the_document_as_it_was() {
+    for edited in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("mesh-background");
+        let out = dir.join("new");
+        let (mut app, jobs, nodes, ids) = held_meshes();
+        let want = meshes_now(&mut app, &ids);
+        assert_eq!(want.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Box.usda", "Crate.usda"]);
+        let (before, undo) = (app.session.journal.len(), app.session.doc().unwrap().history.undo.len());
+        let r = crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": out.to_str().unwrap()})).unwrap();
+        assert_eq!(r["background"], true);
+        assert_eq!(app.session.journal.len(), before);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+        if edited {
+            app.run("select.set", json!({"ids": [nodes[0]]})).unwrap();
+            app.run("effect.setParams", json!({"index": 0, "params": {"depth": 60}})).unwrap();
+            assert_ne!(meshes_now(&mut app, &ids), want, "the edit changes the files of a later export");
+            app.run("assets.remove", json!({"assets": [ids[1]]})).unwrap();
+        }
+        assert!(!out.exists(), "nothing is written before the job runs");
+        jobs.run(&mut app);
+        for (name, bytes) in &want {
+            assert_eq!(&std::fs::read(out.join(name)).unwrap(), bytes, "{name}: {}", app.ui.status);
+        }
+        let journaled = app.session.journal.since(before).iter().filter(|(id, p)| id == "assets.export3D" && p.get("folder").is_some()).count();
+        assert_eq!(journaled, usize::from(!edited));
+    }
+}
+
+/// Cancel before an export of 3D assets puts its first file in place leaves no file: waiting or
+/// with its meshes made, which leaves no folder either, or while it writes that file. Once the first
+/// file is there, every file is written.
+#[test]
+fn a_canceled_3d_export_writes_none_of_its_files_or_all() {
+    use std::sync::{Arc, Mutex};
+    use vectorcraft_engine::cmd::fileio::progress::Progress;
+    for (joint, when) in [false, true].into_iter().flat_map(|joint| ["waiting", "made", "writing", "written"].map(|when| (joint, when))) {
+        let case = format!("joint: {joint}, {when}");
+        let dir = vectorcraft_testkit::TempDir::new("mesh-cancel");
+        let out = dir.join("new");
+        let (mut app, jobs, nodes, ids) = held_meshes();
+        let running: Arc<Mutex<Option<Arc<Progress>>>> = Arc::default();
+        let cancel = {
+            let running = running.clone();
+            move || {
+                if let Some(progress) = running.lock().unwrap().as_ref() {
+                    progress.cancel();
+                }
+            }
+        };
+        if when == "made" {
+            // The files that are there are looked at once the meshes' names are known.
+            let cancel = cancel.clone();
+            app.services.exists = Some(Arc::new(move |p| {
+                if p.ends_with(".usda") {
+                    cancel();
+                }
+                std::path::Path::new(p).exists()
+            }));
+        }
+        if when == "writing" || when == "written" {
+            let create = app.services.write_new.clone().unwrap();
+            app.services.write_new = Some(Arc::new(move |p, b| {
+                if when == "writing" {
+                    cancel();
+                }
+                let made = create(p, b);
+                cancel();
+                made
+            }));
+        }
+        if joint {
+            app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+            let flat = asset_ids(&mut app).into_iter().find(|id| !ids.contains(id)).unwrap();
+            let folder = out.to_str().unwrap();
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": ids}),
+                ("assets.export", json!({"folder": folder, "assets": [flat], "subfolders": true})),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+        } else {
+            crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": out.to_str().unwrap()})).unwrap();
+        }
+        let steps = app.session.journal.len();
+        *running.lock().unwrap() = app.background.jobs[0].progress.clone();
+        if when == "waiting" {
+            assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1, "{case}");
+        }
+        jobs.run(&mut app);
+        let there = ["Box.usda", "Crate.usda"].map(|name| out.join(name).exists());
+        assert_eq!(there, [when == "written"; 2], "{case}: {}", app.ui.status);
+        assert!(!out.join("1x").join("Flat.png").exists(), "{case}");
+        assert_eq!(out.exists(), when.starts_with("writ"), "{case}");
+        // Only the meshes alone are the whole export, which a cancel once their first file is there does not stop.
+        let canceled = joint || when != "written";
+        assert_eq!(app.ui.status == crate::io::EXPORT_CANCELLED, canceled, "{case}: {}", app.ui.status);
+        let journaled = app.session.journal.since(steps).iter().filter(|(id, _)| id.starts_with("assets.export")).count();
+        assert_eq!(journaled, usize::from(!canceled), "{case}");
+    }
+}
+
+/// A mesh file that comes to be there once others are written is asked about, and OK writes the
+/// rest of the meshes, with a cancel before the question and one after it.
+#[test]
+fn a_cancel_between_mesh_files_does_not_leave_some_of_them() {
+    use std::sync::{Arc, Mutex};
+    use vectorcraft_engine::cmd::fileio::progress::Progress;
+    for joint in [false, true] {
+        let case = format!("joint: {joint}");
+        let dir = vectorcraft_testkit::TempDir::new("mesh-cancel-between");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, jobs, nodes, ids) = held_meshes();
+        let want = meshes_now(&mut app, &ids);
+        let running: Arc<Mutex<Option<Arc<Progress>>>> = Arc::default();
+        let (first, create) = (running.clone(), app.services.write_new.clone().unwrap());
+        app.services.write_new = Some(Arc::new(move |p, b| {
+            if p.ends_with("/Crate.usda")
+                && let Some(progress) = first.lock().unwrap().take()
+            {
+                progress.cancel();
+                std::fs::write(p, b"other mesh").unwrap();
+            }
+            create(p, b)
+        }));
+        if joint {
+            app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+            let flat = asset_ids(&mut app).into_iter().find(|id| !ids.contains(id)).unwrap();
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": ids}),
+                ("assets.export", json!({"folder": folder, "assets": [flat], "subfolders": false})),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+        } else {
+            crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": folder})).unwrap();
+        }
+        *running.lock().unwrap() = app.background.jobs[0].progress.clone();
+        jobs.run(&mut app);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![format!("{folder}/Crate.usda")]), "{case}: {}", app.ui.status);
+        assert!(dir.join("Box.usda").exists(), "{case}");
+        crate::tests::picks::answer_replace(&mut app, true);
+        assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1, "{case}");
+        jobs.run(&mut app);
+        for (name, bytes) in &want {
+            assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{case}, {name}: {}", app.ui.status);
+        }
+        assert!(!dir.join("Flat.png").exists(), "{case}: the cancel stops the pictures");
+    }
+}
+
+/// Draws `n` frames of the whole app, which apply the finished work and go on with a close that waits.
+fn frames(app: &mut VectorcraftApp, n: usize) {
+    let ctx = app.ui_ctx.clone().unwrap();
+    for _ in 0..n {
+        crate::testing::app_frame(app, &ctx, egui::RawInput::default());
+    }
+}
+
+/// Close and Quit wait for the answer when an export that ends asks about replacing a mesh file, also
+/// when it asks under the prompt of the close that waits for it, and go on once the files are written.
+/// A control client gets the question as its reply, and its close is given up.
+#[test]
+fn closing_waits_for_the_question_of_a_background_3d_export() {
+    use crate::dialogs::confirm::{REPLACE_FILES, open_replace_files};
+    let hows = ["file.close", "file.closeAll", "app.quit", "window"];
+    for (how, by) in hows.into_iter().flat_map(|how| ["person", "prompt", "client"].map(|by| (how, by))) {
+        // The window's close button is a person's.
+        if (how, by) == ("window", "client") {
+            continue;
+        }
+        let case = format!("{how}, {by}");
+        let dir = vectorcraft_testkit::TempDir::new("mesh-background-close");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, jobs, _, ids) = held_meshes();
+        app.now_override = Some(0.0);
+        let want = meshes_now(&mut app, &ids);
+        app.run("file.save", json!({"path": format!("{folder}/art.vectorcraft")})).unwrap();
+        jobs.run(&mut app);
+        assert!(!app.session.active().unwrap().is_dirty(), "{case}: {}", app.ui.status);
+        std::fs::write(dir.join("Box.usda"), b"other mesh").unwrap();
+        crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": folder})).unwrap();
+        if by == "client" {
+            jobs.work();
+            app.ui.answering_control = true;
+        }
+        if how == "window" {
+            assert!(matches!(app.close_decision(), craft::ui::shell::embed::CloseDecision::Hold), "{case}");
+        } else {
+            let pending = if by == "client" { REPLACE_FILES } else { "saving" };
+            // Asking again gives the same reply: the question has no answer yet, or the files are not written.
+            for _ in 0..2 {
+                assert_eq!(app.run(how, json!({})).unwrap(), json!({"pending": pending}), "{case}");
+            }
+        }
+        app.ui.answering_control = false;
+        if by == "prompt" {
+            for job in &mut app.background.jobs {
+                job.started -= 2.0 * crate::export_progress::DELAY;
+            }
+            frames(&mut app, 1);
+            assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::unsaved::WaitPrompt>()), "{case}");
+        }
+        if by != "client" {
+            jobs.work();
+        }
+        frames(&mut app, 3);
+        assert_eq!(open_replace_files(&app), Some(vec![format!("{folder}/Box.usda")]), "{case}: {}", app.ui.status);
+        assert_ne!(app.ui.status, "quit", "{case}");
+        assert_eq!(app.session.documents().len(), 1, "{case}");
+        crate::tests::picks::answer_replace(&mut app, true);
+        jobs.run(&mut app);
+        for (name, bytes) in &want {
+            assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{case}, {name}: {}", app.ui.status);
+        }
+        frames(&mut app, 2);
+        let closed = if matches!(how, "app.quit" | "window") { app.ui.status == "quit" } else { app.session.documents().is_empty() };
+        assert_eq!(closed, by != "client", "{case}: {}", app.ui.status);
+    }
+}
+
+/// Quit asked for while an export of 3D assets runs in the background and another one is queued behind it
+/// waits for both, and for the question that the first asks: it goes on once both have written their files.
+#[test]
+fn quit_waits_for_a_running_and_a_queued_3d_export() {
+    let dir = vectorcraft_testkit::TempDir::new("mesh-quit-queued");
+    let folder = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let (mut app, jobs, _, ids) = held_meshes();
+    let want = meshes_now(&mut app, &ids);
+    app.run("file.save", json!({"path": folder("art.vectorcraft")})).unwrap();
+    jobs.run(&mut app);
+    std::fs::create_dir(dir.join("first")).unwrap();
+    std::fs::write(dir.join("first/Box.usda"), b"other mesh").unwrap();
+    crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": folder("first")})).unwrap();
+    app.session.prefs.background_export = false;
+    let r = crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": folder("second")})).unwrap();
+    assert_eq!(r["queued"], true, "the second export waits for its turn without holding the interface: {r}");
+    assert_eq!((app.background.jobs.len(), app.background.queued_labels().count()), (1, 1));
+    assert_eq!(app.run("app.quit", json!({})).unwrap(), json!({"pending": "saving"}));
+    frames(&mut app, 2);
+    assert_ne!(app.ui.status, "quit", "the files are not written yet");
+    assert!(!dir.join("second").exists());
+    jobs.work();
+    frames(&mut app, 3);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+    assert_ne!(app.ui.status, "quit", "the first export asks about its files");
+    crate::tests::picks::answer_replace(&mut app, true);
+    jobs.run(&mut app);
+    for (name, bytes) in &want {
+        for export in ["first", "second"] {
+            assert_eq!(&std::fs::read(dir.join(export).join(name)).unwrap(), bytes, "{export}, {name}: {}", app.ui.status);
+        }
+    }
+    frames(&mut app, 2);
+    assert_eq!(app.ui.status, "quit");
+}
+
+/// Two exports of 3D assets can wait at once and both are written, the progress window counts the
+/// assets, and a write that fails is reported.
+#[test]
+fn background_3d_exports_wait_in_turn_and_report_a_failed_write() {
+    use vectorcraft_engine::cmd::fileio::progress;
+    let dir = vectorcraft_testkit::TempDir::new("mesh-background-two");
+    let (mut app, jobs, _, ids) = held_meshes();
+    let create = app.services.write_new.clone().unwrap();
+    app.services.write_new = Some(std::sync::Arc::new(move |p, b| if p.contains("refused") { Err("disk full".into()) } else { create(p, b) }));
+    let export = |app: &mut VectorcraftApp, folder: &str| {
+        crate::io::export_files(app, "assets.export3D", json!({"assets": ids, "folder": dir.join(folder).to_str().unwrap()})).unwrap();
+    };
+    export(&mut app, "first");
+    export(&mut app, "second");
+    assert_eq!(app.background.jobs.len(), 2);
+    let first = app.background.jobs[0].progress.clone().unwrap();
+    progress::scope(&first, || vectorcraft_doc::cancel::progress(1, 2, vectorcraft_engine::cmd::ASSET_STEP));
+    assert_eq!(crate::background::shown(&app).unwrap().counts.as_deref(), Some("Asset 2 of 2"));
+    jobs.run(&mut app);
+    let there = |folder: &str| ["Box.usda", "Crate.usda"].map(|name| dir.join(folder).join(name).exists());
+    assert_eq!(there("first"), [true; 2], "{}", app.ui.status);
+    assert_eq!(there("second"), [true; 2], "{}", app.ui.status);
+    export(&mut app, "refused");
+    jobs.run(&mut app);
+    assert_eq!(there("refused"), [false; 2]);
+    assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+}
+
+/// An export of 3D assets and pictures that fails in the background says so in a message, also when
+/// the status bar shows something else by then.
+#[test]
+fn a_failed_background_joint_export_is_told_over_another_status() {
+    let dir = vectorcraft_testkit::TempDir::new("joint-background-told");
+    let (mut app, jobs, nodes, ids) = held_meshes();
+    app.services.write_new = Some(std::sync::Arc::new(|_, _| Err("disk full".into())));
+    app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+    let flat = asset_ids(&mut app).into_iter().find(|id| !ids.contains(id)).unwrap();
+    let staged = crate::io::export::stage_joint_assets(
+        &mut app,
+        json!({"folder": dir.to_str().unwrap(), "assets": ids}),
+        ("assets.export", json!({"folder": dir.to_str().unwrap(), "assets": [flat]})),
+    )
+    .unwrap();
+    let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+    staged.write(&mut app, asking).unwrap();
+    app.status("something else");
+    jobs.run(&mut app);
+    assert_eq!(app.ui.status, "something else");
+    assert_eq!(app.told.0.len(), 1);
+    assert!(app.told.0[0].1.contains("disk full"), "{:?}", app.told.0);
+}
+
+/// A mesh-only export retains its encoded payload through approval, including ZIP output.
+#[test]
+fn mesh_only_exports_retain_prepared_output_through_confirmation() {
+    for zip in [false, true] {
+        for outcome in ["accept", "cancel", "fail"] {
+            let dir = vectorcraft_testkit::TempDir::new("mesh-only-confirmation");
+            let (mut app, _, [node, _]) = app(false);
+            crate::tests::picks::scripted(&mut app);
+            app.services.exists = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+            app.run("layer.setProps", json!({"id": node, "name": "Box"})).unwrap();
+            app.run("assets.add3D", json!({"ids": [node]})).unwrap();
+            let ids = asset_ids(&mut app);
+            let expected = app.session.execute("assets.export3D", &json!({"assets": ids, "zip": zip})).unwrap();
+            let (name, data) = if zip {
+                (expected["name"].as_str().unwrap(), expected["dataBase64"].as_str().unwrap())
+            } else {
+                (expected["files"][0]["name"].as_str().unwrap(), expected["files"][0]["dataBase64"].as_str().unwrap())
+            };
+            let target = dir.join(name);
+            let bytes = vectorcraft_format::base64_decode(data).unwrap();
+            std::fs::write(&target, b"other mesh").unwrap();
+            let r =
+                crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "zip": zip, "folder": dir.to_str().unwrap()})).unwrap();
+            assert_eq!(r["pending"], "replaceFiles");
+            app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+            if outcome == "fail" {
+                app.services.write = Some(Box::new(|_, _| Err("mesh write refused".into())));
+            }
+            crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+            if outcome == "accept" {
+                assert_eq!(std::fs::read(&target).unwrap(), bytes);
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"other mesh");
+                if outcome == "fail" {
+                    assert!(app.ui.status.contains("mesh write refused"));
+                }
+            }
+        }
     }
 }

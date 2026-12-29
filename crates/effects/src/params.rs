@@ -53,8 +53,8 @@ pub fn merged_params(id: &str, params: &Value) -> Value {
 /// (`lightRotation`, `lightHeight`, `lightBehind`). Scribble took one `variation` before its
 /// separate `overlapVariation` and `spacingVariation`. Earlier values (from a file or a script of
 /// then) become the current ones that show exactly the same, unless those are given too, which win.
-/// Scribble's angle is also stored above -180° and up to 180° (270° becomes -90°), and a Warp's
-/// map `version` given as a whole float is stored as an integer.
+/// Scribble's angle is also stored above -180° and up to 180° (270° becomes -90°), and a Warp's or
+/// Free Distort's map `version` given as a whole float is stored as an integer.
 pub fn upgrade_params(id: &str, params: &Value) -> Value {
     match params {
         Value::Object(m) => {
@@ -62,7 +62,7 @@ pub fn upgrade_params(id: &str, params: &Value) -> Value {
             upgrade_perspective(id, &mut m);
             upgrade_light(id, &mut m);
             upgrade_scribble(id, &mut m);
-            upgrade_warp_version(id, &mut m);
+            upgrade_map_version(id, &mut m);
             Value::Object(m)
         }
         other => other.clone(),
@@ -95,9 +95,9 @@ fn upgrade_perspective(id: &str, m: &mut Map<String, Value>) {
     }
 }
 
-/// A Warp's map `version` given as a whole float (`1.0`) is stored as the integer.
-fn upgrade_warp_version(id: &str, m: &mut Map<String, Value>) {
-    if !id.starts_with("warp.") {
+/// A Warp's or Free Distort's map `version` given as a whole float (`1.0`) is stored as the integer.
+fn upgrade_map_version(id: &str, m: &mut Map<String, Value>) {
+    if !crate::warp::takes_map_version(id) {
         return;
     }
     if let Some(v) = m.get_mut("version")
@@ -209,10 +209,11 @@ pub fn check_returned_effect(e: &Effect, row: bool) -> Result<(), String> {
 
 /// The values in `given`, the parameters of built-in effect `id` that a painted live-effect plug-in
 /// returned, that are checked further: an SVG filter's XML, `scale`, `origin`, `axes` and
-/// `name`; a Free Distort's four `corners`; Curves' `points` as pairs from 0 to 255; a Transform's whole
-/// `copies` and `reference`; a Warp's `version`; a `color` the effect can draw; a
-/// shadow's or glow's blend `mode`; a Levels or Curves `channel`; a Radial
-/// Blur's center; and the type of each parameter without a default.
+/// `name`; a pixel filter's texture frame; a Free Distort's four `corners`; Curves' `points` as
+/// pairs from 0 to 255; a Transform's whole `copies` and `reference`; a Warp's or Free Distort's
+/// `version`; a `color` the effect can draw; a shadow's or glow's blend `mode`; a Levels or Curves
+/// `channel`; a Radial Blur's center; the `_scaled` sizes of Mosaic Tiles and Patchwork; and the type
+/// of each parameter without a default.
 fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), String> {
     let number = |key: &str| given.get(key).is_some_and(|v| !v.is_number());
     let switch = |key: &str| given.get(key).is_some_and(|v| !v.is_boolean());
@@ -236,6 +237,11 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
             return Err("an SVG filter is named by its id: give `xml` with `name`".into());
         }
     }
+    if crate::pixel::TEXTURE_BASIS_EFFECTS.contains(&id)
+        && given.get(crate::pixel::TEXTURE_BASIS).is_some_and(|b| crate::pixel::valid_texture_basis(b).is_none())
+    {
+        return Err("`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse".into());
+    }
     let pair = |p: &Value| p.as_array().is_some_and(|p| p.len() == 2 && p.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)));
     if id == "distort.freeDistort" && given.get("corners").is_some_and(|c| !c.as_array().is_some_and(|c| c.len() == 4 && c.iter().all(pair))) {
         return Err("`corners` must be four [x, y] pairs of numbers".into());
@@ -248,7 +254,7 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
     {
         return Err(format!("`{key}` must be a whole number"));
     }
-    if id.starts_with("warp.") && given.get("version").is_some_and(|v| crate::warp_version(v).is_none()) {
+    if crate::takes_map_version(id) && given.get("version").is_some_and(|v| crate::warp_version(v).is_none()) {
         return Err(format!("`version` must be 0 or {}", crate::WARP_NET));
     }
     let takes_color = catalog_index().get(id).is_some_and(|info| info.defaults.get("color").is_some_and(Value::is_string));
@@ -269,6 +275,9 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
             }
         }
     }
+    if given.get("_scaled").is_some_and(|v| crate::pixel::valid_scaled(id, v) == Some(false)) {
+        return Err("`_scaled` must be an object of the effect's sizes as numbers".into());
+    }
     let numbers: &[&str] = match id {
         "stylize.scribble" => &["variation"],
         "path.outlineStroke" => &["width"],
@@ -279,6 +288,15 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
     }
     if id == "blur.gaussian" && switch("linear") {
         return Err("`linear` must be true or false".into());
+    }
+    if crate::takes_stroke_bounds(id) && switch(crate::STROKE_BOUNDS) {
+        return Err(format!("`{}` must be true or false", crate::STROKE_BOUNDS));
+    }
+    if crate::takes_on_art(id) && switch("onArt") {
+        return Err("`onArt` must be true or false".into());
+    }
+    if id == "stylize.feather" && switch("wide") {
+        return Err("`wide` must be true or false".into());
     }
     Ok(())
 }
@@ -340,9 +358,12 @@ pub(crate) fn check_returned_effects() {
 /// the effect doesn't have (Outline Stroke's weight following its stroke) stays absent. A Pathfinder
 /// effect without a `precision` gets the precision it evaluates with, scaled. Values are scaled
 /// as stored, out of range or not, so a scale and its inverse restore them; evaluation applies
-/// each effect's range.
+/// each effect's range. For Mosaic Tiles and Patchwork, `_scaled` stores how far past their ranges
+/// this takes the sizes they draw, and evaluation goes as far. The raster effects stored on a
+/// Transform effect scale too ([`crate::raster::pin_transforms`]).
 pub fn scale_effect(e: &mut Effect, s: f64) {
     let Some(info) = catalog_index().get(e.id.as_str()) else { return };
+    crate::raster::scale_stored(e, s);
     let merged = merged_params(&e.id, &e.params);
     let relative = util::flag(&merged, "relative", false);
     let mut keys: Vec<&str> = info.lengths.keys(relative).collect();
@@ -358,9 +379,10 @@ pub fn scale_effect(e: &mut Effect, s: f64) {
             if !e.params.is_object() {
                 e.params = Value::Object(Map::new());
             }
-            e.params[k] = json!(v * s);
+            e.params[k] = json!(crate::pixel::scale_length(&e.id, k, v, s));
         }
     }
+    crate::pixel::keep_scaled(&e.id, &merged, &mut e.params, s);
 }
 
 /// Is `id` a raster (painted) effect?
@@ -379,9 +401,18 @@ pub fn is_geometry(id: &str) -> bool {
         && !is_pathfinder(id)
         && !is_adjustment(id)
         && id != CROP_MARKS
+        && id != crate::VECTOR_BEVEL
         && id != crate::addons::halftone::HALFTONE
         && !is_three_d(id)
-        && (catalog_index().contains_key(id) || vectorcraft_plugins::effect::plugin_id(id).is_some())
+        && (catalog_index().contains_key(id)
+            || vectorcraft_plugins::effect::plugin_id(id).is_some()
+            || vectorcraft_doc::open_fills::is_part_effect(id))
+}
+
+/// Does this effect reshape geometry without supplying painted result pieces of its own?
+/// A plug-in that supplies paint is also classified as geometry for effect ordering.
+pub fn is_geometry_only(id: &str) -> bool {
+    is_geometry(id) && !vectorcraft_plugins::effect::plugin_id(id).is_some_and(vectorcraft_plugins::effect::paints_output)
 }
 
 /// Any visible geometry effect in the list?
@@ -402,6 +433,24 @@ pub fn has_plugin_effect(n: &Node) -> bool {
 pub fn has_painted_plugin_effect(n: &Node) -> bool {
     let painted = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some_and(vectorcraft_plugins::effect::paints_output);
     n.appearance.effects.iter().any(painted) || n.appearance.items.iter().any(|i| i.effects().iter().any(painted))
+}
+
+/// Does `n` have a visible effect, its own, a fill's or stroke's or its type path's, that can draw
+/// another shape for another color or opacity of what it is on? A plug-in is given the paints, a 3D
+/// effect casts no shadow from fully transparent art, and Pathfinder, Vector Halftone and an unknown
+/// effect count too. Raster effects, color adjustments, Crop Marks and the built-in geometry effects
+/// do not.
+pub fn has_effect_shaped_by_paint(n: &Node) -> bool {
+    let shaped = |e: &Effect| {
+        let id = e.id.as_str();
+        let built_in = is_geometry(id) && vectorcraft_plugins::effect::plugin_id(id).is_none();
+        e.visible && !(built_in || is_raster(id) || is_adjustment(id) || id == CROP_MARKS)
+    };
+    let type_path = match &n.kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.type_path_appearance(),
+        _ => None,
+    };
+    std::iter::once(&*n.appearance).chain(type_path).any(|ap| ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(shaped))
 }
 
 /// Is a live-effect plug-in that paints the pieces it returns installed?

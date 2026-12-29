@@ -226,6 +226,7 @@ fn a_justified_right_to_left_word_is_spread_between_its_drawn_letters() {
     let last = drawn[3];
     assert!(drawn[0].origin.x.abs() < 1e-6, "{:?}", drawn[0].origin);
     assert!((last.origin.x + at(&natural, last.byte).advance - 300.0).abs() < 1e-6, "{:?}", last.origin);
+    // test-lint: allow all-unguarded gaps holds the 3 gaps between the 4 letters
     assert!(gaps.iter().all(|&g| g > 1.0 && (g - gaps[0]).abs() < 1e-6), "{gaps:?}");
 }
 
@@ -271,6 +272,81 @@ fn single_word_full_justify_keeps_combining_mark_with_base() {
     assert!(first > 1.0 && (first - second).abs() < 1e-6, "{first} {second}");
     let z = at(&l, 4);
     assert!((z.origin.x + at(&natural, 4).advance - 300.0).abs() < 1e-6, "{:?}", z.origin);
+}
+
+#[test]
+fn glyph_scaling_keeps_a_turned_base_and_mark_together() {
+    let rotate = |mut t: TextObject| {
+        t.runs[0].style.rotation = 30.0;
+        edit::style_range(&mut t.runs, 1, 4, |st| {
+            st.aki_left = 150.0;
+            st.aki_right = 200.0;
+        });
+        t
+    };
+    let natural = layout(db(), &rotate(point(MARKED, JustificationOptions::default())));
+    let width = natural.glyphs.iter().map(|g| g.advance).sum::<f64>();
+    for glyph_scaling in [[100.0, 110.0, 110.0], [100.0, 100.0, 120.0]] {
+        let options = JustificationOptions { glyph_scaling, word_spacing: [100.0; 3], letter_spacing: [0.0; 3], ..JustificationOptions::default() };
+        let scaled = layout(db(), &rotate(area(MARKED, width * 1.11, Justify::JustifyAll, options)));
+        let cluster: Vec<_> = scaled.glyphs.iter().filter(|g| g.byte == 1).collect();
+        assert_eq!(cluster.len(), 2);
+        let (base, mark) = (cluster[0], cluster[1]);
+        assert!(mark.advance > 0.0 && mark.width == 0.0, "the mark carries Insert Aki");
+        assert!(base.scale > 1.0);
+        assert!((mark.scale - base.scale).abs() < 1e-6);
+        assert!((base.xf * base.turn_center).distance(mark.xf * mark.turn_center) < 1e-6);
+    }
+}
+
+/// Tsume comes off the last glyph of a cluster, which can be a mark without an advance.
+#[test]
+fn glyph_scaling_keeps_a_turned_base_and_mark_together_with_tsume() {
+    let turned = |mut t: TextObject| {
+        t.runs[0].style.rotation = 30.0;
+        t.runs[0].style.tsume = 50.0;
+        t
+    };
+    let options =
+        |glyph_scaling| JustificationOptions { glyph_scaling, word_spacing: [100.0; 3], letter_spacing: [0.0; 3], ..JustificationOptions::default() };
+    let natural = layout(db(), &turned(point(MARKED, options([100.0; 3]))));
+    let width = natural.glyphs.iter().map(|g| g.advance).sum::<f64>();
+    let scaled = layout(db(), &turned(area(MARKED, width * 1.1, Justify::JustifyAll, options([100.0, 100.0, 120.0]))));
+    let cluster: Vec<_> = scaled.glyphs.iter().filter(|g| g.byte == 1).collect();
+    assert_eq!(cluster.len(), 2);
+    let (base, mark) = (cluster[0], cluster[1]);
+    assert!(mark.advance < 0.0, "the mark carries the Tsume: {}", mark.advance);
+    assert!((base.scale - 1.1).abs() < 1e-6, "{}", base.scale);
+    assert!((mark.scale - base.scale).abs() < 1e-6, "{} and {}", mark.scale, base.scale);
+    assert!((base.xf * base.turn_center).distance(mark.xf * mark.turn_center) < 1e-6);
+}
+
+/// Desired Glyph Scaling widens a character before it turns, so only its own width in the turned
+/// cell follows. A justified line scales the turned character up to Maximum.
+#[test]
+fn desired_glyph_scaling_applies_before_a_character_turns() {
+    let options =
+        |glyph_scaling| JustificationOptions { glyph_scaling, word_spacing: [100.0; 3], letter_spacing: [0.0; 3], ..JustificationOptions::default() };
+    let turned = |mut t: TextObject, rotation: f64| {
+        t.runs[0].style.rotation = rotation;
+        t
+    };
+    let own = at(&layout(db(), &point("V", options([100.0; 3]))), 0).advance;
+    for desired in [80.0, 200.0] {
+        for rotation in [0.0_f64, 30.0, 90.0] {
+            let l = layout(db(), &turned(point("V", options([desired; 3])), rotation));
+            let g = at(&l, 0);
+            let (sin, cos) = rotation.to_radians().sin_cos();
+            let expected = own * desired / 100.0 * cos + 20.0 * sin;
+            assert!((g.advance - expected).abs() < 1e-6, "{desired}%, {rotation}: {} against {expected}", g.advance);
+            let center = (g.xf * g.turn_center).x - g.origin.x;
+            assert!((center - expected * 0.5).abs() < 1e-6, "{desired}%, {rotation}: centered at {center}");
+        }
+    }
+    let l = layout(db(), &turned(area("VV", 500.0, Justify::JustifyAll, options([100.0, 120.0, 150.0])), 90.0));
+    assert_eq!(l.glyphs.len(), 2);
+    // Desired's 120% times the 125% that the line adds to reach the 150% of Maximum.
+    assert!((l.glyphs[0].scale - 1.5).abs() < 1e-6 && (l.glyphs[1].scale - 1.5).abs() < 1e-6, "{} {}", l.glyphs[0].scale, l.glyphs[1].scale);
 }
 
 /// Desired Letter Spacing on a ragged line, and the letter spacing range of a justified one, go
@@ -558,6 +634,76 @@ fn a_justified_tab_keeps_its_leader_inside_its_gap() {
     assert!(!tab.outline.elements().is_empty(), "the leader is drawn");
     assert!(dots.x0 >= tab.origin.x - 1e-6 && dots.x1 <= 150.0 + 1e-6, "{dots:?} inside {}..150", tab.origin.x);
     assert!((end(&l, 10) - 300.0).abs() < 1e-6, "{}", end(&l, 10));
+}
+
+/// A tab typed on an empty new line goes to the next tab stop, and the caret after it stands on
+/// that stop: with the default stops, with an explicit left stop, after a space, with two tabs and
+/// in vertical type. A click in the tab's gap goes to its nearer side.
+#[test]
+fn a_tab_on_an_empty_line_moves_to_the_next_stop() {
+    use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
+    // a (0), newline (1), tab (2): the tab is the only character of the second paragraph.
+    let plain = layout(db(), &point("a\n\t", no_ranges()));
+    assert_eq!(plain.lines.len(), 2);
+    assert!(at(&plain, 2).origin.x.abs() < 1e-6, "the tab starts at the origin: {}", at(&plain, 2).origin.x);
+    assert!((end(&plain, 2) - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "default stop: {}", end(&plain, 2));
+    assert!((caret_position(&plain, 3).0.x - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "caret: {:?}", caret_position(&plain, 3));
+    let baseline = plain.lines[1].baseline;
+    assert_eq!(hit_byte(&plain, Point::new(DEFAULT_TAB_INTERVAL * 0.8, baseline)), 3, "a click near the stop goes after the tab");
+    assert_eq!(hit_byte(&plain, Point::new(DEFAULT_TAB_INTERVAL * 0.2, baseline)), 2, "a click near the origin goes before it");
+    // a (0), newline (1), space (2), tab (3): the space starts at the origin and the tab ends on the stop.
+    let spaced = layout(db(), &point("a\n \t", no_ranges()));
+    assert!(at(&spaced, 2).origin.x.abs() < 1e-6, "the space starts at the origin: {}", at(&spaced, 2).origin.x);
+    assert!((end(&spaced, 3) - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "tab after a space: {}", end(&spaced, 3));
+    let stopped = tabbed("a\n\t", &[100.0], "", Justify::Left, no_ranges());
+    assert!((end(&stopped, 2) - 100.0).abs() < 1e-6, "explicit stop: {}", end(&stopped, 2));
+    assert!((caret_position(&stopped, 3).0.x - 100.0).abs() < 1e-6, "caret: {:?}", caret_position(&stopped, 3));
+    let two = layout(db(), &point("a\n\t\t", no_ranges()));
+    assert!((end(&two, 2) - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "first tab: {}", end(&two, 2));
+    assert!((end(&two, 3) - 2.0 * DEFAULT_TAB_INTERVAL).abs() < 1e-6, "second tab: {}", end(&two, 3));
+    assert!((caret_position(&two, 4).0.x - 2.0 * DEFAULT_TAB_INTERVAL).abs() < 1e-6, "caret: {:?}", caret_position(&two, 4));
+    // Vertical area type: the tab on the empty column goes down to its stop.
+    let mut t = area("a\n\t", 100.0, Justify::Left, no_ranges());
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 300.0).to_path(0.1)) };
+    t.vertical = true;
+    t.para.tabs = vec![TabStop { position: 150.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+    let vertical = layout(db(), &t);
+    let down = at(&vertical, 2).origin.y + at(&vertical, 2).advance;
+    assert!((down - 150.0).abs() < 1e-6, "vertical stop: {down}");
+    assert!((caret_position(&vertical, 3).0.y - 150.0).abs() < 1e-6, "vertical caret: {:?}", caret_position(&vertical, 3));
+}
+
+/// Empty aligned tab segments still use explicit stops and leaders, then default stops after
+/// the explicit stops are exhausted. Content after a tab must still participate in alignment.
+#[test]
+fn whitespace_tabs_keep_aligned_stops_and_leaders() {
+    use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
+    for align in [TabAlign::Right, TabAlign::Center, TabAlign::Decimal] {
+        let mut t = point("a\n \t\t", no_ranges());
+        t.para.tabs = vec![TabStop { position: 100.0, align, leader: ".".into(), align_on: '.' }];
+        let empty = layout(db(), &t);
+        assert!((end(&empty, 3) - 100.0).abs() < 1e-6, "{align:?}: empty segment reaches the explicit stop");
+        assert!(!at(&empty, 3).outline.is_empty(), "{align:?}: the explicit stop keeps its leader");
+        assert!(end(&empty, 4) > end(&empty, 3), "{align:?}: a passed explicit stop falls back to the next default stop");
+        assert!((end(&empty, 4) % DEFAULT_TAB_INTERVAL).abs() < 1e-6, "{align:?}: fallback lands on the default grid");
+        assert!(at(&empty, 4).outline.is_empty(), "{align:?}: the fallback stop has no leader");
+        t.runs[0].text = "a\n\t12.5".into();
+        let content = layout(db(), &t);
+        assert!(end(&content, 2) < end(&empty, 3), "{align:?}: measured content shifts the aligned segment before the stop");
+    }
+}
+
+/// A right-to-left line that holds only spaces still draws them before the aligned text: aligned
+/// right, they end on the right edge.
+#[test]
+fn a_right_to_left_line_of_spaces_ends_on_the_right_edge() {
+    // א (0), soft return (2), space (5), space (6): the second line of the paragraph is only spaces.
+    let l = rtl_tabbed("א\u{2028}  ", 300.0, &[], Justify::Right);
+    assert_eq!(l.lines.len(), 2);
+    let spaces: Vec<&PositionedGlyph> = l.glyphs.iter().filter(|g| g.line == 1).collect();
+    assert_eq!(spaces.len(), 2, "both spaces are drawn on the second line");
+    let right = spaces.iter().map(|g| g.origin.x + g.advance).fold(f64::NEG_INFINITY, f64::max);
+    assert!((right - 300.0).abs() < 1e-6, "the spaces end on the right edge: {right}");
 }
 
 /// Two words with a tab between them and no word space: the word after the tab is spread

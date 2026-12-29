@@ -201,6 +201,14 @@ fn the_limit_is_on_the_version_written() {
 }
 
 #[test]
+fn compressed_files_never_choose_pretty_json() {
+    let d = paths_doc(1, 4);
+    assert!(SaveOptions::default().pretty_fits(&d));
+    let compressed = SaveOptions { compress: true, ..SaveOptions::default() };
+    assert!(!compressed.pretty_fits(&d));
+}
+
+#[test]
 fn art_outside_the_layers_counts_too() {
     // Generated art kept in a symbol: one instance-sized document, a symbol full of anchors.
     let mut d = paths_doc(1, 4);
@@ -293,7 +301,7 @@ fn precision_rounds_the_paths_objects_keep_besides_their_own() {
     d.insert(Some(layer), 1, Node::new(id, NodeKind::Blend { children: keys, spec: Box::new(blend) })).unwrap();
     let envelope = NodeKind::Envelope {
         content: vec![Arc::new(precise_path(&mut d, 1.0, 1.0))],
-        kind: Box::new(EnvelopeKind::TopObject { path: path(), corners: None }),
+        kind: Box::new(EnvelopeKind::TopObject { path: path(), corners: None, axes: None }),
         fidelity: 50.0,
         editing: false,
         options: Default::default(),

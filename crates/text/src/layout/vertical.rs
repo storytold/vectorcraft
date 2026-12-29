@@ -2,21 +2,43 @@ use super::flow::flow;
 use super::region::Region;
 use super::{Affine, Ctx, Mojikumi, Punct, Range, Rect, SGlyph, Tcy, TextLayout, TextObject, VerticalAlign, continues_cluster, is_cjk, punct};
 
+/// `v` as the nearest multiple of `unit`, the point that whole-point advances are counted in. With a
+/// unit other than 1 pt both numbers hold the noise of a scale, so a half is told to a billionth.
+pub(super) fn in_whole(v: f64, unit: f64) -> f64 {
+    if unit == 1.0 {
+        return v.round();
+    }
+    let count = ((v / unit * 1e9).round() / 1e9).round() * unit;
+    if count.is_finite() { count } else { v }
+}
+
 /// System Layout on or Fractional Widths off: each character that takes space advances by a whole
 /// number of points, at least one, so small type does not collapse onto itself. A zero advance (a
 /// tate-chu-yoko continuation, a zero-width mark) stays zero. Right to left, a cluster with manual
 /// kerning moves by the difference the kerning makes to its rounded advance, so the rounding
 /// changes the space before the next character in reading order and not the space after the one
 /// before it. Each side of the Insert Aki is rounded to whole points on its own and added to the
-/// rounded advance, so justification keeps it at that width.
-pub(super) fn whole_character_widths(glyphs: &mut [SGlyph]) {
-    let whole = |adv: f64| if adv.is_finite() && adv > 0.0 { adv.round().max(1.0) } else { adv };
-    let points = |aki: f64| if aki.is_finite() { aki.round() } else { 0.0 };
+/// rounded advance, so justification keeps it at that width. The points are `unit` long in text
+/// space ([`TextObject::whole_widths`]).
+pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
+    let whole = |adv: f64| if adv.is_finite() && adv > 0.0 { in_whole(adv, unit).max(unit) } else { adv };
+    let points = |aki: f64| if aki.is_finite() { in_whole(aki, unit) } else { 0.0 };
     for cluster in glyphs.chunk_by_mut(|a, b| continues_cluster(Some(a), Some(b))) {
         // The cluster's last glyph carries the manual kerning and the Insert Aki in its advance.
         let (adv, shift) = cluster.last().map_or((0.0, 0.0), |g| (g.adv - g.aki, g.kern_shift - g.aki_shift));
         let rounded_shift = Some(whole(adv) - whole(adv - shift)).filter(|s| s.is_finite()).unwrap_or(shift);
+        // Recenter the rotated cluster and account for each rounded pen position.
+        let extra = |g: &SGlyph| whole(g.adv - g.aki) - (g.adv - g.aki);
+        let center = if cluster.first().is_some_and(|g| g.turn.is_some()) { cluster.iter().map(extra).sum::<f64>() * 0.5 } else { 0.0 };
+        let mut moved = 0.0;
         for g in cluster {
+            if let Some(mut t) = g.turn {
+                let delta = extra(g);
+                t.cell += center - moved;
+                t.width += delta;
+                g.turn = Some(t);
+                moved += delta;
+            }
             // The space before the character and the space after it are each rounded.
             let aki_shift = points(g.aki_shift);
             let aki = if g.aki == 0.0 { 0.0 } else { aki_shift + points(g.aki - g.aki_shift) };
@@ -34,15 +56,16 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph]) {
 /// longer number (`2026`) stay on their side.
 ///
 /// Manual (Character panel menu › Tate-chu-yoko): any characters marked `tateChuYoko`, including
-/// one character, letters and numbers longer than three digits. Marked characters are taken
+/// one character, letters and numbers longer than three digits. Tabs keep their paragraph stops,
+/// and forced line breaks end blocks. Marked characters are taken
 /// before the automatic digit rule. A marked block moves by the Tate-chu-yoko Settings Up/Down
 /// and Left/Right of its first character; an automatic block does not move.
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
 ///
 /// With `whole` (System Layout on or Fractional Widths off), each side of a block's Insert Aki is
 /// set in whole points ([`whole_character_widths`]).
-pub(super) fn tate_chu_yoko(g: &mut [SGlyph], whole: bool, style: impl Fn(&SGlyph) -> TcyStyle) {
-    let manual: Vec<bool> = g.iter().map(|gl| gl.ch != '\u{2028}' && style(gl).marked).collect();
+pub(super) fn tate_chu_yoko(g: &mut [SGlyph], whole: Option<f64>, style: impl Fn(&SGlyph) -> TcyStyle) {
+    let manual: Vec<bool> = g.iter().map(|gl| !matches!(gl.ch, '\u{2028}' | '\t') && style(gl).marked).collect();
     // Digits marked Warichu are stacked with their block, not set across the column.
     let digits: Vec<bool> = g.iter().map(|gl| gl.inline.is_none() && gl.ch.is_ascii_digit() && !style(gl).warichu).collect();
     let mut i = 0;
@@ -89,18 +112,14 @@ pub(super) struct TcyStyle {
 /// below the block, and the Insert Aki of its other characters is left out: the block is set
 /// down the column that much further, and its last glyph carries the space in its advance. With
 /// `whole`, the space above and the space below are each rounded to whole points.
-fn place_tcy_block(g: &mut [SGlyph], em: f64, (up, right): (f64, f64), whole: bool) {
+fn place_tcy_block(g: &mut [SGlyph], em: f64, (up, right): (f64, f64), whole: Option<f64>) {
     let Some(first) = g.first() else { return };
     let (byte, before) = (first.byte, first.aki_shift);
     let aki: f64 = g.iter().filter(|gl| gl.byte == byte).map(|gl| gl.aki).sum();
-    let points = |v: f64| {
-        if !whole {
-            v
-        } else if v.is_finite() {
-            v.round()
-        } else {
-            0.0
-        }
+    let points = |v: f64| match whole {
+        None => v,
+        Some(unit) if v.is_finite() => in_whole(v, unit),
+        Some(_) => 0.0,
     };
     let (before, aki) = (points(before), points(before) + points(aki - before));
     let width: f64 = g.iter().map(|gl| gl.adv - gl.aki).sum();
@@ -120,30 +139,44 @@ fn place_tcy_block(g: &mut [SGlyph], em: f64, (up, right): (f64, f64), whole: bo
 
 /// Half an em of `g`'s size when it is full-width Japanese punctuation of kind `kind` (its
 /// advance an em, give or take a tenth), the space that mojikumi can take off. Not inside a
-/// tate-chu-yoko or warichu block, which is set as one piece.
-pub(super) fn punct_half(g: &SGlyph, kind: Punct) -> Option<f64> {
+/// tate-chu-yoko or warichu block, which is set as one piece. In `vertical` type the em is the one
+/// the glyph's length down the column is measured in ([`em_along`]).
+pub(super) fn punct_half(g: &SGlyph, kind: Punct, vertical: bool) -> Option<f64> {
     // A glyph Proportional Metrics re-spaced has no empty half left to take off (#966).
     if punct(g.ch)? != kind || g.tcy.is_some() || g.wari.is_some() || g.proportional {
         return None;
     }
     let em = g.face.units_per_em();
-    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then_some(em * 0.5 * g.sx)
+    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then(|| 0.5 * em_along(g, vertical))
 }
 
 /// A quarter em of `g`'s size when it is a full-width Japanese middle dot (・, its advance an em,
-/// give or take a tenth): the space on each side of the dot that a Mojikumi set can take off.
-pub(super) fn dot_quarter(g: &SGlyph) -> Option<f64> {
-    if g.ch != '・' || g.tcy.is_some() || g.proportional {
+/// give or take a tenth): the space on each side of the dot that a Mojikumi set can take off, in
+/// the em [`punct_half`] takes in `vertical` type. Not inside a tate-chu-yoko or warichu block, as
+/// there.
+pub(super) fn dot_quarter(g: &SGlyph, vertical: bool) -> Option<f64> {
+    if g.ch != '・' || g.tcy.is_some() || g.wari.is_some() || g.proportional {
         return None;
     }
     let em = g.face.units_per_em();
-    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then_some(em * 0.25 * g.sx)
+    ((g.face.advance(g.gid) - em).abs() <= em * 0.1).then(|| 0.25 * em_along(g, vertical))
 }
 
-/// What a paragraph's Mojikumi set does to its characters. The five predefined sets other than
-/// Line-end Punctuation Half Width follow VectorCraft's own spacing rules, built on the help
-/// page's one-line description of each set
+/// `g`'s em along the line, which Mojikumi's half widths and a push-in measure in: at its
+/// Horizontal Scale, or at its Vertical Scale when it stands upright in `vertical` type, where that
+/// scale sets its length down the column ([`upright_cell`]). A tate-chu-yoko glyph is set across
+/// the column.
+pub(super) fn em_along(g: &SGlyph, vertical: bool) -> f64 {
+    let down_the_column = vertical && g.tcy.is_none() && stands_upright(g);
+    g.face.units_per_em() * if down_the_column { g.sy } else { g.sx }
+}
+
+/// What a paragraph's Mojikumi set does to its characters. None, YakumonoHankaku,
+/// GyomatsuYakumonoHankaku, GyomatsuYakumonoZenkaku and YakumonoZenkaku follow VectorCraft's own
+/// spacing rules, built on the help page's one-line description of each set
 /// (<https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/use-mojikumi-for-japanese-text-composition.html>).
+/// GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi also space the pairs of characters
+/// inside a line ([`Mojikumi::pair_spacing`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct MojikumiRules {
     /// Consecutive punctuation shares one half-em space ([`compress_punctuation`]).
@@ -155,10 +188,11 @@ pub(super) struct MojikumiRules {
     pub flush_start: bool,
     /// A closing bracket, comma or full stop ending a line is set half width.
     pub half_end: bool,
+    /// With `half_end`, the mark keeps its full width on a line that has room for it.
+    pub full_end: bool,
     /// A middle dot ending a line loses the quarter em after it.
     pub dot_end: bool,
-    /// A quarter em between Japanese and Latin letters or digits ([`space_japanese_and_latin`]),
-    /// taken off again at a line's end.
+    /// Whether the space between Japanese and Latin text can be removed at a line's end.
     pub wakan: bool,
 }
 
@@ -167,11 +201,18 @@ impl MojikumiRules {
         let none = Self::default();
         match set {
             Mojikumi::None | Mojikumi::YakumonoZenkaku => none,
-            Mojikumi::LineEndHalf => Self { share: true, flush_start: true, half_end: true, wakan: true, ..none },
-            Mojikumi::YakumonoHankaku => Self { half: true, wakan: true, ..none },
-            Mojikumi::GyomatsuYakumonoHankaku => Self { flush_start: true, half_end: true, dot_end: true, wakan: true, ..none },
-            Mojikumi::GyomatsuYakumonoZenkaku => Self { wakan: true, ..none },
+            Mojikumi::LineEndHalf => Self { share: true, flush_start: true, half_end: true, ..none },
+            Mojikumi::YakumonoHankaku | Mojikumi::TsumeGumi => Self { half: true, ..none },
+            Mojikumi::GyomatsuYakumonoHankaku => Self { flush_start: true, half_end: true, dot_end: true, ..none },
+            Mojikumi::GyomatsuYakumonoZenkaku => none,
+            Mojikumi::GyomatsuYakumonoZenkakuOrHankaku | Mojikumi::BetaGumi => Self { flush_start: true, half_end: true, full_end: true, ..none },
         }
+    }
+
+    /// The rules of a line with room for its last mark at full width; `None` when the set has one
+    /// width for a mark ending a line.
+    pub(super) fn with_full_end(self) -> Option<Self> {
+        (self.half_end && self.full_end).then_some(Self { half_end: false, ..self })
     }
 
     /// The rules a line's end follows: a right-to-left line keeps its punctuation's width there
@@ -186,20 +227,20 @@ impl MojikumiRules {
     }
 }
 
-/// YakumonoHankaku: every full-width opening bracket loses the half-em space before it, every
-/// closing bracket, comma and full stop the half-em space after it, and every middle dot a quarter
-/// em on each side. Returns which glyphs lost the space after them (a line ending in one takes
-/// nothing more off).
-pub(super) fn halve_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
+/// YakumonoHankaku and TsumeGumi: every full-width opening bracket loses the half-em space before
+/// it, every closing bracket, comma and full stop the half-em space after it, and every middle dot
+/// a quarter em on each side. Returns which glyphs lost the space after them (a line ending in one
+/// takes nothing more off). `vertical`: the type is vertical ([`punct_half`]).
+pub(super) fn halve_punctuation(sg: &mut [SGlyph], vertical: bool) -> Vec<bool> {
     let mut lost_after = vec![false; sg.len()];
     for (g, lost) in sg.iter_mut().zip(lost_after.iter_mut()) {
-        if let Some(h) = punct_half(g, Punct::Closing) {
+        if let Some(h) = punct_half(g, Punct::Closing, vertical) {
             g.adv -= h;
             *lost = true;
-        } else if let Some(h) = punct_half(g, Punct::Opening) {
+        } else if let Some(h) = punct_half(g, Punct::Opening, vertical) {
             g.adv -= h;
             g.lead += h;
-        } else if let Some(q) = dot_quarter(g) {
+        } else if let Some(q) = dot_quarter(g, vertical) {
             g.adv -= 2.0 * q;
             g.lead += q;
             *lost = true;
@@ -211,8 +252,8 @@ pub(super) fn halve_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
 /// Mojikumi (JLREQ 3.1.4): consecutive punctuation shares one half-em space. A closing bracket,
 /// comma or full stop followed by punctuation loses the space after it; an opening bracket after
 /// another loses the space before it. Returns which glyphs lost the space after them (a line
-/// ending in one takes nothing more off).
-pub(super) fn compress_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
+/// ending in one takes nothing more off). `vertical`: the type is vertical ([`punct_half`]).
+pub(super) fn compress_punctuation(sg: &mut [SGlyph], vertical: bool) -> Vec<bool> {
     let mut lost_after = vec![false; sg.len()];
     for j in 1..sg.len() {
         let (before, after) = sg.split_at_mut(j);
@@ -220,13 +261,13 @@ pub(super) fn compress_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
         if punct(b.ch).is_none() {
             continue;
         }
-        if let Some(h) = punct_half(a, Punct::Closing) {
+        if let Some(h) = punct_half(a, Punct::Closing, vertical) {
             a.adv -= h;
             if let Some(l) = lost_after.get_mut(j - 1) {
                 *l = true;
             }
         } else if punct(a.ch) == Some(Punct::Opening)
-            && let Some(h) = punct_half(b, Punct::Opening)
+            && let Some(h) = punct_half(b, Punct::Opening, vertical)
         {
             b.adv -= h;
             b.lead += h;
@@ -235,14 +276,10 @@ pub(super) fn compress_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
     lost_after
 }
 
-/// The space between Japanese and Latin letters or digits (JLREQ 3.2.2: a quarter em of the
-/// Japanese characters' size), with the Mojikumi sets that add it ([`MojikumiRules::wakan`]).
-const WAKAN_AKI: f64 = 0.25;
-
 /// A Japanese character for the space next to Latin text: kana and kanji (and full-width
 /// letters, and the iteration and abbreviation marks 々 〆 〇), not punctuation or symbols, nor
 /// Hangul (Korean sets a word space instead).
-fn is_japanese_letter(c: char) -> bool {
+pub(super) fn is_japanese_letter(c: char) -> bool {
     if matches!(c, '々' | '〆' | '〇') {
         return true;
     }
@@ -271,10 +308,11 @@ fn is_latin_letter(c: char) -> bool {
     c.is_alphanumeric() && !is_cjk(c)
 }
 
-/// Mojikumi (JLREQ 3.2.2): a quarter em between a Japanese character and a Latin letter or digit,
-/// either way round, added after the first of the two. Returns what each glyph got after it (taken
-/// off again when the line ends there).
-pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph]) -> Vec<f64> {
+/// Add paragraph `para`'s Mojikumi spacing at Japanese–Latin boundaries. Return the advance
+/// added after each glyph so a line break can remove the gap.
+pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph], para: &vectorcraft_doc::ParaStyle) -> Vec<f64> {
+    let (letter, digit) = (para.mojikumi_roman_spacing(), para.mojikumi_digit_spacing());
+    let latin_spacing = |c: char| if c.is_numeric() { digit } else { letter };
     let mut added = vec![0.0; sg.len()];
     for j in 1..sg.len() {
         let (before, after) = sg.split_at_mut(j);
@@ -282,20 +320,16 @@ pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph]) -> Vec<f64> {
         if a.tcy.is_some() || b.tcy.is_some() || a.wari.is_some() || b.wari.is_some() {
             continue;
         }
-        let japanese = if is_japanese_letter(a.ch) && is_latin_letter(b.ch) {
-            Some(&*a)
+        let (japanese, spacing) = if is_japanese_letter(a.ch) && is_latin_letter(b.ch) {
+            (&*a, latin_spacing(b.ch).0)
         } else if is_latin_letter(a.ch) && is_japanese_letter(b.ch) {
-            Some(b)
+            (b, latin_spacing(a.ch).1)
         } else {
-            None
+            continue;
         };
-        if let Some(g) = japanese {
-            let aki = WAKAN_AKI * g.face.units_per_em() * g.sx;
-            a.adv += aki;
-            if let Some(x) = added.get_mut(j - 1) {
-                *x = aki;
-            }
-        }
+        let aki = (f64::from(spacing) / 1000.0) * japanese.spacing_em;
+        a.adv += aki;
+        added[j - 1] = aki;
     }
     added
 }
@@ -315,6 +349,18 @@ pub(super) fn glyph_em(g: &SGlyph) -> f64 {
 /// largest characters only when its run's size is, and moves with the text of its run (its art
 /// stays centred on that text's cap height).
 pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f64, vertical: bool) -> f64 {
+    em_shift(g, align_share(g, a, vertical), line_em)
+}
+
+/// How far up a glyph `g` that moves `share` ([`align_share`]) of the difference goes on a line whose
+/// largest em is `line_em`.
+pub(super) fn em_shift(g: &SGlyph, share: f64, line_em: f64) -> f64 {
+    if share == 0.0 { 0.0 } else { share * (line_em - glyph_em(g)).max(0.0) }
+}
+
+/// The part of the difference between the line's largest em and its own that Character Alignment `a`
+/// moves glyph `g` up by ([`align_shift`]).
+pub(super) fn align_share(g: &SGlyph, a: vectorcraft_doc::CharAlign, vertical: bool) -> f64 {
     use vectorcraft_doc::CharAlign;
     let icf = || g.face.icf_margins();
     let k = match a {
@@ -325,16 +371,14 @@ pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f6
         CharAlign::IcfTop => 0.5 - if vertical { icf().right } else { icf().top },
         CharAlign::IcfBottom => -0.5 + if vertical { icf().left } else { icf().bottom },
     };
-    (g.face.ideographic_centre() + k) * (line_em - glyph_em(g)).max(0.0)
+    g.face.ideographic_centre() + k
 }
 
 /// The length an upright glyph takes down the column before tracking and justification: its
-/// vertical advance (the font's vertical metrics), else its advance, at least one em.
+/// vertical advance (the font's vertical metrics), else its advance, at least one em
+/// ([`upright_extent`]), at its Vertical Scale, which draws the glyph's height down the column.
 pub(super) fn upright_cell(g: &SGlyph) -> f64 {
-    match g.face.vertical_glyph(g.gid) {
-        Some((advance, _)) => advance * g.sy,
-        None => (g.face.advance(g.gid) * g.sx).max(g.face.units_per_em() * g.sx),
-    }
+    upright_extent(g).0 * g.sy
 }
 
 /// An upright glyph's cell in font units, as [`upright_cell`] and [`upright_centre`] place it before
@@ -353,11 +397,22 @@ pub(super) fn upright_extent(g: &SGlyph) -> (f64, f64) {
 
 /// Height above the baseline (line space) of the centre of an upright glyph's `cell`, the point it
 /// turns about: from the font's vertical metrics, the cell hanging from the glyph's vertical origin;
-/// else the centre of the ideographic em box ([`EM_CENTER`] of the size `em`).
-pub(super) fn upright_centre(g: &SGlyph, cell: f64, em: f64) -> f64 {
+/// else the centre of the ideographic em box ([`EM_CENTER`] of the glyph's em at its Vertical Scale).
+pub(super) fn upright_centre(g: &SGlyph, cell: f64) -> f64 {
     match g.face.vertical_glyph(g.gid) {
         Some((_, origin)) => origin * g.sy - cell * 0.5,
-        None => EM_CENTER * em,
+        None => EM_CENTER * g.face.units_per_em() * g.sy,
+    }
+}
+
+/// How far down (line space) an upright glyph of a character of size `em` moves once it has turned
+/// about its [`upright_centre`], so that the column's centre line runs through it: without vertical
+/// metrics that line is [`EM_CENTER`] of `em` above the baseline at any Vertical Scale. Nothing for
+/// a glyph with vertical metrics.
+pub(super) fn upright_across(g: &SGlyph, em: f64) -> f64 {
+    match g.face.vertical_glyph(g.gid) {
+        Some(_) => 0.0,
+        None => EM_CENTER * (g.face.units_per_em() * g.sy - em),
     }
 }
 
@@ -402,7 +457,7 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
     !needs_vertical_form || g.gid != g.face.glyph_for(g.ch)
 }
 
-pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
+pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) -> Option<Rect> {
     let xf = out.line_xf;
     let mut ink: Vec<Option<Rect>> = vec![None; runs];
     let mut b: Option<Rect> = None;
@@ -413,6 +468,7 @@ pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
         }
     });
     out.run_ink_bounds = ink;
+    let glyph_ink = b;
     let mut add = |r: Rect| b = Some(b.map_or(r, |b| b.union(r)));
     if !out.on_path {
         for l in &out.lines {
@@ -420,6 +476,7 @@ pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
         }
     }
     out.bounds = b.unwrap_or_default();
+    glyph_ink
 }
 
 /// Space left in each cell after flowing top-aligned: (space above the first line's ascent, space

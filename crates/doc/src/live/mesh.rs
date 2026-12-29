@@ -1,19 +1,59 @@
-use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
+use std::collections::{BTreeSet, HashSet};
+
+use super::envelope::{CornerAxes, EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
-    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2, fifty, lerp_color,
-    one,
+    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
+    fifty, lerp_color, one,
 };
+
+mod extent;
+mod slide;
+
+pub(super) use extent::surface_extent;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshPoint {
     pub p: Point,
+    /// The colour shown: with a link, the swatch's colour at `tint`.
     pub color: Color,
     #[serde(default = "one")]
     pub opacity: f32,
     /// Tangent handles as offsets from `p` (see [`H_RIGHT`] …).
     #[serde(default)]
     pub handles: [Vec2; 4],
+    /// The global or spot swatch the colour is linked to (edits to the swatch recolour it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swatch: Option<String>,
+    /// Tint of the linked swatch (0..1; 1 without a link), as on a solid paint.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub tint: f32,
+}
+
+type CornerColor<'a> = (Color, Option<&'a str>, f32);
+
+fn is_one(t: &f32) -> bool {
+    *t == 1.0
+}
+
+impl MeshPoint {
+    /// A point at `p` of `color`, not linked to a swatch.
+    pub fn new(p: Point, color: Color, opacity: f32, handles: [Vec2; 4]) -> Self {
+        Self { p, color, opacity, handles, swatch: None, tint: 1.0 }
+    }
+    /// The point's colour and swatch link as a solid paint.
+    pub fn paint(&self) -> Paint {
+        Paint::Solid { color: self.color, swatch: self.swatch.clone(), tint: self.tint }
+    }
+    /// Give the point the colour and swatch link of a solid `paint`; any other paint leaves it as
+    /// it is.
+    pub fn set_paint(&mut self, paint: &Paint) {
+        if let Paint::Solid { color, swatch, tint } = paint {
+            self.color = *color;
+            self.swatch = swatch.clone();
+            self.tint = if swatch.is_some() { *tint } else { 1.0 };
+        }
+    }
 }
 
 /// A gradient mesh: `(rows+1)×(cols+1)` points, row-major.
@@ -35,13 +75,30 @@ pub struct MeshQuad {
     pub corners: [(Color, f32); 4],
 }
 
-/// One flat-coloured piece of a mesh ([`GradientMesh::pieces`]): a closed outline through
-/// tessellation points, its colour and opacity.
+/// One flat-colored piece of a mesh ([`GradientMesh::pieces`]): a closed outline through
+/// tessellation points, its color (with the swatch and tint it is linked to, as a solid paint
+/// holds them) and opacity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshPiece {
+    /// Source patch (row, column), before tessellation or joining.
+    pub patch: (usize, usize),
+    /// Where in the patch the color is taken, 0..1 along its columns and its rows.
+    pub uv: (f64, f64),
     pub pts: Vec<Point>,
-    pub color: Color,
+    pub paint: Paint,
     pub opacity: f32,
+}
+
+/// Which way a quad turns, as twice its signed area.
+fn quad_turn(q: &MeshQuad) -> f64 {
+    let [a, b, c, d] = q.pts;
+    (b - a).cross(c - a) + (c - a).cross(d - a)
+}
+
+/// Does a quad turn the way of `turn`'s sign in both of its halves? One that crosses itself does not.
+fn quad_follows(q: &MeshQuad, turn: f64) -> bool {
+    let [a, b, c, d] = q.pts;
+    (b - a).cross(c - a) * turn > 0.0 && (c - a).cross(d - a) * turn > 0.0
 }
 
 /// Create Gradient Mesh → Appearance.
@@ -160,25 +217,41 @@ impl Coons {
     /// segment closes an open subpath, and segments of no length are left out. A top object's
     /// envelope maps onto this patch.
     pub fn from_top_object(path: &PathData, corners: Option<[u32; 4]>) -> Option<Self> {
-        let sp = path.subpaths.iter().filter(|s| s.anchors.len() >= 2).max_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))?;
-        let mut sp = sp.clone();
+        Self::top_object(path, corners).map(|(patch, _)| patch)
+    }
+
+    /// [`Self::from_top_object`] as it is in the axes `frame` (a linear map to the document), where
+    /// corners are found too ([`super::CornerAxes::frame`]). `None`: in the page's axes.
+    pub fn from_top_object_in(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<Self> {
+        let Some(frame) = frame else { return Self::from_top_object(path, corners) };
+        let mut c = Self::from_top_object(&path.transformed(frame.inverse()), corners)?;
+        for p in [&mut c.top, &mut c.right, &mut c.bottom, &mut c.left].into_iter().flatten() {
+            *p = frame * *p;
+        }
+        Some(c)
+    }
+
+    /// The anchors the corners of [`Self::from_top_object_in`] lie on, as a saved file would give
+    /// them: `corners` when they fit the outline, else those found from it. The patch is the same
+    /// with them. `None` when a corner lies between two anchors, two corners share one, the found
+    /// corners don't run in the patch's direction, or the outline has too few points to have corners.
+    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<[u32; 4]> {
+        match frame {
+            Some(frame) => Self::top_object(&path.transformed(frame.inverse()), corners)?.1,
+            None => Self::top_object(path, corners)?.1,
+        }
+    }
+
+    /// [`Self::from_top_object`] and the anchors its corners lie on ([`Self::top_object_corners`]).
+    fn top_object(path: &PathData, corners: Option<[u32; 4]>) -> Option<(Self, Option<[u32; 4]>)> {
+        let mut sp = path.subpaths.get(top_object_subpath(path)?)?.clone();
         let count = sp.anchors.len();
-        // Stored corners count only when they are distinct anchors met in order around the outline.
-        let fits = |c: &[usize; 4]| {
-            if !c.iter().all(|i| *i < count) {
-                return false;
-            }
-            let gaps: Vec<usize> = (0..4).map(|k| (c[(k + 1) % 4] + count - c[k]) % count).collect();
-            gaps.iter().all(|g| *g > 0) && gaps.iter().sum::<usize>() == count
-        };
         let given = corners.map(|c| c.map(|i| i as usize));
-        // Stored corners met in the outline's own order keep it as drawn, even counter-clockwise
-        // (a reflected outline). Otherwise orient it clockwise in y-down (TL → TR → BR → BL).
-        let mut corners = given.filter(fits);
-        let reversed = corners.is_none() && sp.signed_area() < 0.0;
+        let (reversed, corners) = top_object_orientation(&sp, corners);
+        let other_way = |i: usize| reverse_anchor(count, i);
+        let fits = |c: &[usize; 4]| top_object_corners_fit(count, c);
         if reversed {
             sp.reverse();
-            corners = given.map(|c| c.map(|i| count.saturating_sub(1).saturating_sub(i))).filter(fits);
         }
         // Each segment, and whether it is straight: a straight one's parameter runs evenly along it.
         let line = |a: Point, b: Point| (CubicBez::new(a, a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b), true);
@@ -207,7 +280,7 @@ impl Coons {
         // An outline of fewer than three points (a straight line there and back) maps onto its
         // bounding box, as in `from_path`.
         if segs.len() < 2 || (segs.len() == 2 && segs.iter().all(|(_, straight)| *straight)) {
-            return Some(Self::rect(r));
+            return Some((Self::rect(r), None));
         }
         let n = segs.len() as f64;
         let at = |s: f64| {
@@ -266,6 +339,7 @@ impl Coons {
             }
             (pts, knots)
         };
+        let fitting = given.filter(|_| corners.is_some());
         let (tl, tr, br, bl) = match corners {
             // Anchor `k` sits at the start of the first kept segment from it on.
             Some(c) => {
@@ -277,6 +351,17 @@ impl Coons {
                 (corner(Point::new(r.x0, r.y0)), corner(Point::new(r.x1, r.y0)), corner(Point::new(r.x1, r.y1)), corner(Point::new(r.x0, r.y1)))
             }
         };
+        // The anchor each corner lies on, in the outline's own order.
+        let anchor = |s: f64| {
+            let i = *starts.get(s as usize).filter(|_| s.fract() == 0.0)?;
+            Some(if reversed { other_way(i) } else { i })
+        };
+        let on_anchors = fitting.or(match [tl, tr, br, bl].map(anchor) {
+            [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]).filter(|c| if reversed { fits(&c.map(other_way)) } else { fits(c) }),
+            _ => None,
+        });
+        // Anchor numbers are kept as `u32`, as a file stores them.
+        let on_anchors = on_anchors.filter(|c| c.iter().all(|i| u32::try_from(*i).is_ok())).map(|c| c.map(|i| i as u32));
         let flip = |(mut p, mut u): (Vec<Point>, Vec<f64>)| {
             p.reverse();
             u.reverse();
@@ -287,7 +372,7 @@ impl Coons {
         let (right, right_u) = side(tr, br);
         let (bottom, bottom_u) = flip(side(br, bl));
         let (left, left_u) = flip(side(bl, tl));
-        Some(Self { top, right, bottom, left, knots: Some(Box::new([top_u, right_u, bottom_u, left_u])) })
+        Some((Self { top, right, bottom, left, knots: Some(Box::new([top_u, right_u, bottom_u, left_u])) }, on_anchors))
     }
 
     /// The point at `u` along a side; past its ends the end segments go on straight (art an
@@ -472,6 +557,41 @@ fn top_object_corner_anchor(h_in: Point, a: Point, h_out: Point) -> bool {
         return false;
     }
     ui.cross(uo) >= 0.0
+}
+
+/// Which subpath of a top object's `path` is the outline its content maps onto: the largest by area
+/// of those with two or more anchors.
+pub fn top_object_subpath(path: &PathData) -> Option<usize> {
+    let drawn = path.subpaths.iter().enumerate().filter(|(_, s)| s.anchors.len() >= 2);
+    drawn.max_by(|(_, a), (_, b)| a.area().abs().total_cmp(&b.area().abs())).map(|(i, _)| i)
+}
+
+/// Whether four distinct anchors are met in order around the outline.
+fn top_object_corners_fit(count: usize, c: &[usize; 4]) -> bool {
+    if !c.iter().all(|i| *i < count) {
+        return false;
+    }
+    let gaps = (0..4).map(|k| (c[(k + 1) % 4] + count - c[k]) % count);
+    gaps.clone().all(|g| g > 0) && gaps.sum::<usize>() == count
+}
+
+/// Anchor `i` with the outline reversed, or an invalid index if it has no such anchor.
+fn reverse_anchor(count: usize, i: usize) -> usize {
+    count.checked_sub(1).and_then(|last| last.checked_sub(i)).unwrap_or(count)
+}
+
+/// Whether to reverse the outline, and any valid stored corners in the resulting anchor order.
+/// Stored corners met in either direction determine the orientation regardless of signed area.
+/// Without fitting corners, orient clockwise in y-down coordinates.
+pub fn top_object_orientation(sp: &SubPath, corners: Option<[u32; 4]>) -> (bool, Option<[usize; 4]>) {
+    let count = sp.anchors.len();
+    let fits = |c: &[usize; 4]| top_object_corners_fit(count, c);
+    let given = corners.map(|c| c.map(|i| i as usize));
+    if let Some(c) = given.filter(fits) {
+        return (false, Some(c));
+    }
+    let turned = given.map(|c| c.map(|i| reverse_anchor(count, i))).filter(fits);
+    (turned.is_some() || sp.signed_area() < 0.0, turned)
 }
 
 /// Where along `segs` (segment index + parameter, in [0, n)) the corner of a top object nearest
@@ -1010,7 +1130,7 @@ impl GradientMesh {
     /// A 1×1 mesh from its four corners (bottom-left, top-left, top-right, bottom-right in u/v
     /// order: row 0 is v = 0, columns follow u), each with its handles ([`H_RIGHT`] …).
     fn patch(corners: [(Point, [Vec2; 4], Color); 4]) -> Self {
-        let point = |(p, handles, color): (Point, [Vec2; 4], Color)| MeshPoint { p, color, opacity: 1.0, handles };
+        let point = |(p, handles, color): (Point, [Vec2; 4], Color)| MeshPoint::new(p, color, 1.0, handles);
         let [a, b, c, d] = corners;
         Self { rows: 1, cols: 1, points: vec![point(a), point(d), point(b), point(c)] }
     }
@@ -1076,7 +1196,7 @@ impl GradientMesh {
                     h(d_v, v, r.checked_sub(1).map(|i| &vs[i])),
                 ];
                 let (color, opacity) = color(r, c, p);
-                points.push(MeshPoint { p, color, opacity, handles });
+                points.push(MeshPoint::new(p, color, opacity, handles));
             }
         }
         Self { rows: rows as u32, cols: cols as u32, points }
@@ -1084,7 +1204,17 @@ impl GradientMesh {
 
     /// Create Gradient Mesh for a path: the outline split at its corners, coloured per `appearance`.
     pub fn for_path(path: &PathData, rows: u32, cols: u32, base: Color, appearance: MeshAppearance, highlight: f64) -> Option<Self> {
-        Self::for_path_shaded(path, rows, cols, &|_| (base, 1.0), appearance, highlight)
+        Self::for_path_painted(path, rows, cols, &Paint::solid(base), appearance, highlight)
+    }
+
+    /// As [`Self::for_path`], each point taking the colour and swatch link of the solid paint
+    /// `base`, and white when it is any other paint. A point that `appearance` lightens takes a
+    /// lighter tint of the swatch.
+    pub fn for_path_painted(path: &PathData, rows: u32, cols: u32, base: &Paint, appearance: MeshAppearance, highlight: f64) -> Option<Self> {
+        let (mut m, us, vs) = Self::build_for_path(path, rows, cols, &|_| (Color::WHITE, 1.0))?;
+        m.points.iter_mut().for_each(|p| p.set_paint(base));
+        m.highlight_at(appearance, highlight, &us, &vs);
+        Some(m)
     }
 
     /// As [`Self::for_path_with`], then lightened per `appearance` ([`Self::highlight`]), measured
@@ -1252,6 +1382,9 @@ impl GradientMesh {
                     let i = self.idx(r, c);
                     let color = self.points[i].color;
                     self.points[i].color = lerp_color(&color, &Color::WHITE.in_model(color.model()), w);
+                    if self.points[i].swatch.is_some() {
+                        self.points[i].tint *= 1.0 - w;
+                    }
                 }
             }
         }
@@ -1281,16 +1414,59 @@ impl GradientMesh {
             .to_point()
     }
 
-    /// Bilinear colour and opacity of patch (r, c) at local (u, v). Corners all in CMYK (or all
-    /// grey) mix in that space, as a PDF shading mixes in its own colour space: the inks come out
-    /// exact, and a CMYK document separates no colour to draw them. Other corners mix in RGB.
+    /// How much patch (r, c) spreads its local (u, v) out there, as an area with a sign (the
+    /// determinant of the derivative of [`Self::eval`]). The sign changes where the patch turns over.
+    pub(crate) fn turn_at(&self, (r, c): (usize, usize), u: f64, v: f64) -> f64 {
+        use craft_geom::kurbo::ParamCurveDeriv;
+        let (rows, cols) = ([self.edge_u(r, c), self.edge_u(r + 1, c)], [self.edge_v(r, c), self.edge_v(r, c + 1)]);
+        // The derivative at `t` along the edges `with`, `s` of the way from the first to the second.
+        // The edges `across` join their starts and their ends.
+        let along = |with: [CubicBez; 2], across: [CubicBez; 2], t: f64, s: f64| {
+            let [near, far] = with.map(|edge| edge.deriv().eval(t).to_vec2() - (edge.p3 - edge.p0));
+            (1.0 - s) * near + s * far + (across[1].eval(s) - across[0].eval(s))
+        };
+        along(rows, cols, u, v).cross(along(cols, rows, v, u))
+    }
+
+    /// Returns the bilinear color and opacity of patch (r, c) at local (u, v).
+    /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
+    /// contributing corner must either share that swatch and color model or be unlinked paper
+    /// white. Paper white counts as a 0% tint in the swatch's model. Without a swatch mix, all-CMYK
+    /// or all-gray corners mix in their own model, and corners of one RGB color give that color. The
+    /// remaining cases mix in display RGB, converted to the working RGB space.
     pub fn color_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Color, f32) {
+        let (color, opacity, _) = self.sample_at(r, c, u, v);
+        (color, opacity)
+    }
+
+    /// Returns a solid paint and the opacity for patch (r, c) at local (u, v).
+    /// The paint uses the color from [`Self::color_at`] and includes the swatch name and mixed tint
+    /// when the mix uses a shared swatch.
+    pub fn paint_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Paint, f32) {
+        let (color, opacity, link) = self.sample_at(r, c, u, v);
+        let paint = match link {
+            Some((name, tint)) => Paint::Solid { color, swatch: Some(name.into()), tint },
+            None => Paint::solid(color),
+        };
+        (paint, opacity)
+    }
+
+    fn sample_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Color, f32, Option<(&str, f32)>) {
         let q =
             [&self.points[self.idx(r, c)], &self.points[self.idx(r, c + 1)], &self.points[self.idx(r + 1, c)], &self.points[self.idx(r + 1, c + 1)]];
         let w = [(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v];
         let op = q.iter().zip(w).map(|(p, w)| p.opacity * w as f32).sum();
+        let (color, link) = Self::mix_colors(q.map(|p| (p.color, p.swatch.as_deref(), p.tint)), w);
+        (color, op, link)
+    }
+
+    /// Mix the colors and links of the four patch corners using their bilinear weights.
+    pub fn mix_colors(q: [(Color, Option<&str>, f32); 4], w: [f64; 4]) -> (Color, Option<(&str, f32)>) {
+        if let Some((name, color, tint)) = Self::linked_mix(q, w) {
+            return (color, Some((name, tint)));
+        }
         let cmyk: Option<Vec<[f32; 4]>> =
-            q.iter().map(|p| if let Color::Cmyk { c, m, y, k } = p.color { Some([c, m, y, k]) } else { None }).collect();
+            q.iter().map(|&(color, _, _)| if let Color::Cmyk { c, m, y, k } = color { Some([c, m, y, k]) } else { None }).collect();
         if let Some(inks) = cmyk {
             let mut mix = [0.0f32; 4];
             for (ink, w) in inks.iter().zip(w) {
@@ -1299,19 +1475,60 @@ impl GradientMesh {
                 }
             }
             let [c, m, y, k] = mix;
-            return (Color::Cmyk { c, m, y, k }, op);
+            return (Color::Cmyk { c, m, y, k }, None);
         }
-        let grey: Option<Vec<f32>> = q.iter().map(|p| if let Color::Gray { k } = p.color { Some(k) } else { None }).collect();
+        let grey: Option<Vec<f32>> = q.iter().map(|&(color, _, _)| if let Color::Gray { k } = color { Some(k) } else { None }).collect();
         if let Some(ks) = grey {
-            return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, op);
+            return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, None);
+        }
+        // Corners of one RGB color show it as it is, also where the display can't.
+        let mut corners = q.iter().zip(w).filter(|(_, w)| *w > 0.0).map(|(&(color, _, _), _)| color);
+        if let Some(color @ Color::Rgb { .. }) = corners.next()
+            && corners.all(|c| c == color)
+        {
+            return (color, None);
         }
         let mut rgb = [0.0f32; 3];
-        for (p, w) in q.iter().zip(w) {
-            for (ch, x) in rgb.iter_mut().zip(p.color.to_rgb()) {
+        for ((color, _, _), w) in q.into_iter().zip(w) {
+            for (ch, x) in rgb.iter_mut().zip(color.to_rgb()) {
                 *ch += x * w as f32;
             }
         }
-        (Color::rgb(rgb[0], rgb[1], rgb[2]), op)
+        (Color::from_display_rgb(rgb), None)
+    }
+
+    fn linked_mix(q: [CornerColor<'_>; 4], w: [f64; 4]) -> Option<(&str, Color, f32)> {
+        let corners = || q.into_iter().zip(w).filter(|(_, w)| *w > 0.0);
+        let (name, ink) = corners().find_map(|((color, swatch, _), _)| Some((swatch?, color)))?;
+        let mut tint = 0.0;
+        let mut mix = [0.0f32; 4];
+        for ((color, swatch, corner_tint), w) in corners() {
+            let shown = match swatch {
+                Some(s) if s == name && color.model() == ink.model() => color,
+                None if crate::overprint::is_white(&Paint::solid(color)) => ink.tinted(0.0),
+                _ => return None,
+            };
+            if swatch.is_some() {
+                tint += corner_tint * w as f32;
+            }
+            let channels = match shown {
+                Color::Cmyk { c, m, y, k } => [c, m, y, k],
+                Color::Rgb { r, g, b } => [r, g, b, 0.0],
+                Color::Gray { k } => [k, 0.0, 0.0, 0.0],
+                Color::Lab { l, a, b } => [l, a, b, 0.0],
+            };
+            for (m, x) in mix.iter_mut().zip(channels) {
+                *m += x * w as f32;
+            }
+        }
+        let [x, y, z, k] = mix;
+        let color = match ink {
+            Color::Cmyk { .. } => Color::Cmyk { c: x, m: y, y: z, k },
+            Color::Rgb { .. } => Color::Rgb { r: x, g: y, b: z },
+            Color::Gray { .. } => Color::Gray { k: x },
+            Color::Lab { .. } => Color::Lab { l: x, a: y, b: z },
+        };
+        Some((name, color, tint.clamp(0.0, 1.0)))
     }
 
     /// The quads per patch side [`Self::quads`] cuts at when `n` is asked: 1 to 64, and coarser
@@ -1329,89 +1546,167 @@ impl GradientMesh {
         let n = self.subdivision(n);
         let mut out = Vec::with_capacity(self.patches() * n * n);
         let mut grid = vec![Point::ZERO; (n + 1) * (n + 1)];
-        let mut colors = vec![(Color::default(), 0.0f32); (n + 1) * (n + 1)];
+        let mut colors = vec![(Color::default(), 0.0f32); grid.len()];
         for r in 0..self.rows as usize {
             for c in 0..self.cols as usize {
-                for j in 0..=n {
-                    for i in 0..=n {
-                        let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
-                        grid[j * (n + 1) + i] = self.eval(r, c, u, v);
-                        colors[j * (n + 1) + i] = self.color_at(r, c, u, v);
-                    }
-                }
-                for j in 0..n {
-                    for i in 0..n {
-                        let (color, opacity) = self.color_at(r, c, (i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
-                        let g = |a: usize, b: usize| grid[b * (n + 1) + a];
-                        let k = |a: usize, b: usize| colors[b * (n + 1) + a];
-                        out.push(MeshQuad {
-                            pts: [g(i, j), g(i + 1, j), g(i + 1, j + 1), g(i, j + 1)],
-                            color,
-                            opacity,
-                            corners: [k(i, j), k(i + 1, j), k(i + 1, j + 1), k(i, j + 1)],
-                        });
-                    }
-                }
+                self.patch_quads((r, c), n, &mut grid, &mut colors, &mut out);
             }
         }
         out
     }
 
-    /// Flat-coloured pieces covering the mesh, for outputs that can't shade a mesh smoothly (SVG,
-    /// Expand): each patch cut into `n`×`n` quads as by [`Self::quads`], then neighbouring quads
-    /// joined into square blocks as large as keeps the colour across each block within about one
-    /// 8-bit step. A patch of one colour is one piece; a patch whose colour changes a lot keeps
-    /// all its quads. A piece's outline runs through its quads' outer corners, so it covers what
-    /// they covered, and it takes the colour at its centre.
+    fn patch_quads(&self, (r, c): (usize, usize), n: usize, grid: &mut [Point], colors: &mut [(Color, f32)], out: &mut Vec<MeshQuad>) {
+        for j in 0..=n {
+            for i in 0..=n {
+                let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
+                grid[j * (n + 1) + i] = self.eval(r, c, u, v);
+                colors[j * (n + 1) + i] = self.color_at(r, c, u, v);
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let (color, opacity) = self.color_at(r, c, (i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
+                let g = |a: usize, b: usize| grid[b * (n + 1) + a];
+                let k = |a: usize, b: usize| colors[b * (n + 1) + a];
+                out.push(MeshQuad {
+                    pts: [g(i, j), g(i + 1, j), g(i + 1, j + 1), g(i, j + 1)],
+                    color,
+                    opacity,
+                    corners: [k(i, j), k(i + 1, j), k(i + 1, j + 1), k(i, j + 1)],
+                });
+            }
+        }
+    }
+
+    /// Flat-colored pieces covering the mesh, for outputs that can't shade a mesh smoothly (SVG):
+    /// each patch cut into `n`×`n` quads as by [`Self::quads`], then neighboring quads
+    /// joined into square blocks as large as keeps the color, opacity and linked tint across each
+    /// block within about one 8-bit step. A patch uniform in all three is one piece; a patch whose
+    /// color, opacity or tint changes a lot keeps all its quads. A piece's outline runs through its
+    /// quads' outer corners, so it covers what they covered, and it takes the color and swatch link
+    /// at its center ([`Self::paint_at`]).
     pub fn pieces(&self, n: usize) -> Vec<MeshPiece> {
+        self.cut_pieces(n, false)
+    }
+
+    /// [`Self::pieces`], each reaching one quad further right and down, under pieces that paint
+    /// after it, so an antialiased edge between two pieces shows the piece below and not the
+    /// background. A piece at the mesh's right or bottom edge stays within the mesh, and one that
+    /// would reach across a fold keeps its own outline. A mesh with a see-through point gives
+    /// plain [`Self::pieces`], as the overlap would show.
+    pub fn overlapping_pieces(&self, n: usize) -> Vec<MeshPiece> {
+        self.cut_pieces(n, self.points.iter().all(|p| p.opacity >= 1.0))
+    }
+
+    /// [`Self::pieces`], or with `overlap` each reaching one quad further right and down.
+    fn cut_pieces(&self, n: usize, overlap: bool) -> Vec<MeshPiece> {
         let n = self.subdivision(n);
         let quads = self.quads(n);
         let cols = (self.cols as usize).max(1);
         let mut out = Vec::with_capacity(quads.len());
         for (k, patch) in quads.chunks_exact(n * n).enumerate() {
             let (r, c) = (k / cols, k % cols);
-            let side = self.block_side(r, c, n, patch);
-            if side == 1 {
-                out.extend(patch.iter().map(|q| MeshPiece { pts: q.pts.to_vec(), color: q.color, opacity: q.opacity }));
-                continue;
-            }
-            // Tessellation point (i, j) of the patch (0..=n each), from a quad it is a corner of.
-            let at = |i: usize, j: usize| -> Option<Point> {
-                let (qi, qj) = (i.min(n - 1), j.min(n - 1));
-                let q = patch.get(qj * n + qi)?;
-                q.pts
-                    .get(match (i > qi, j > qj) {
-                        (false, false) => 0,
-                        (true, false) => 1,
-                        (true, true) => 2,
-                        (false, true) => 3,
-                    })
-                    .copied()
-            };
-            for j0 in (0..n).step_by(side) {
-                for i0 in (0..n).step_by(side) {
-                    let (i1, j1) = (i0 + side, j0 + side);
-                    // Around the block, in the quads' order: along its top, down its right side,
-                    // back along its bottom and up its left side.
-                    let ring = (i0..i1)
-                        .map(|i| (i, j0))
-                        .chain((j0..j1).map(|j| (i1, j)))
-                        .chain((i0 + 1..=i1).rev().map(|i| (i, j1)))
-                        .chain((j0 + 1..=j1).rev().map(|j| (i0, j)));
-                    let Some(pts) = ring.map(|(i, j)| at(i, j)).collect::<Option<Vec<Point>>>() else { continue };
-                    let half = side as f64 / 2.0;
-                    let (color, opacity) = self.color_at(r, c, (i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
-                    out.push(MeshPiece { pts, color, opacity });
-                }
-            }
+            // Quad coordinates are relative to this patch and can reach into its neighbors.
+            let quad = |i: usize, j: usize| &quads[(k + j / n * cols + i / n) * n * n + j % n * n + i % n];
+            self.cut_patch_pieces((r, c), n, patch, quad, overlap, &mut out);
         }
         out
     }
 
+    /// [`Self::pieces`], or `None` when there are more than `most` of them, found out before a mesh of
+    /// more patches than that is cut at all and before pieces past `most` are kept.
+    pub fn pieces_within(&self, n: usize, most: usize) -> Option<Vec<MeshPiece>> {
+        // Each patch gives at least one piece.
+        if self.is_valid() && self.patches() > most {
+            return None;
+        }
+        let left = std::cell::Cell::new(most);
+        let reserve = |made: usize| left.get().checked_sub(made).inspect(|rest| left.set(*rest)).is_some();
+        let mut out = Vec::new();
+        self.try_piece_patches(n, &reserve, |pieces| out.extend(pieces)).then_some(out)
+    }
+
+    /// Stream nonoverlapping pieces a patch at a time. Stop before tessellating the next patch
+    /// if the caller cancels or cannot retain the current output.
+    pub(super) fn try_piece_patches(&self, n: usize, reserve: &dyn Fn(usize) -> bool, mut emit: impl FnMut(Vec<MeshPiece>)) -> bool {
+        if !self.is_valid() {
+            return true;
+        }
+        let n = self.subdivision(n);
+        let mut grid = vec![Point::ZERO; (n + 1) * (n + 1)];
+        let mut colors = vec![(Color::default(), 0.0f32); grid.len()];
+        let mut quads = Vec::with_capacity(n * n);
+        for r in 0..self.rows as usize {
+            for c in 0..self.cols as usize {
+                if !reserve(0) {
+                    return false;
+                }
+                quads.clear();
+                self.patch_quads((r, c), n, &mut grid, &mut colors, &mut quads);
+                let mut pieces = Vec::new();
+                self.cut_patch_pieces((r, c), n, &quads, |i, j| &quads[j * n + i], false, &mut pieces);
+                if !reserve(pieces.len()) {
+                    return false;
+                }
+                emit(pieces);
+            }
+        }
+        true
+    }
+
+    fn cut_patch_pieces<'a>(
+        &self,
+        (r, c): (usize, usize),
+        n: usize,
+        patch: &[MeshQuad],
+        quad: impl Fn(usize, usize) -> &'a MeshQuad,
+        overlap: bool,
+        out: &mut Vec<MeshPiece>,
+    ) {
+        let side = self.block_side(r, c, n, patch);
+        let corner_quad = |i: usize| if i <= n { i.min(n - 1) } else { i - 1 };
+        let at = |i: usize, j: usize| {
+            // At a patch border either patch supplies the same point. Use the current
+            // patch's corner where possible and cross only when the outline goes beyond it.
+            let (qi, qj) = (corner_quad(i), corner_quad(j));
+            quad(qi, qj).pts[match (i > qi, j > qj) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            }]
+        };
+        for j0 in (0..n).step_by(side) {
+            for i0 in (0..n).step_by(side) {
+                let (i1, j1) = (i0 + side, j0 + side);
+                let right = i1 + usize::from(overlap && (i1 < n || c + 1 < self.cols as usize));
+                let bottom = j1 + usize::from(overlap && (j1 < n || r + 1 < self.rows as usize));
+                // Across a fold the longer outline would not enclose the block and the quads
+                // it reaches over, so the block keeps its own.
+                let turn = quad_turn(quad(i0, j0));
+                let mut all = (i0..right).flat_map(|i| (j0..bottom).map(move |j| (i, j)));
+                let (right, bottom) = if all.all(|(i, j)| quad_follows(quad(i, j), turn)) { (right, bottom) } else { (i1, j1) };
+                // Around the block, in the quads' order: along its top, down its right side,
+                // back along its bottom and up its left side.
+                let pts = (i0..right)
+                    .map(|i| at(i, j0))
+                    .chain((j0..bottom).map(|j| at(right, j)))
+                    .chain((i0 + 1..=right).rev().map(|i| at(i, bottom)))
+                    .chain((j0 + 1..=bottom).rev().map(|j| at(i0, j)))
+                    .collect();
+                let half = side as f64 / 2.0;
+                let uv = ((i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
+                let (paint, opacity) = self.paint_at(r, c, uv.0, uv.1);
+                out.push(MeshPiece { patch: (r, c), uv, pts, paint, opacity });
+            }
+        }
+    }
+
     /// The side, in quads, of the blocks [`Self::pieces`] joins patch (r, c) into, cut into
-    /// `n`×`n` `quads`: the largest divisor of `n` that keeps the colour changing by at most one
-    /// 8-bit step across a block. 1 (no joining) where the patch folds over itself, as the outline
-    /// of a block across the fold wouldn't fill it as its quads do.
+    /// `n`×`n` `quads`: the largest divisor of `n` that keeps the color, opacity and linked tint
+    /// changing by at most one 8-bit step across a block. 1 (no joining) where the patch folds over
+    /// itself, as the outline of a block across the fold wouldn't fill it as its quads do. Where the
+    /// pieces keep their inks ([`crate::with_mesh_inks`]), each linked swatch's tint counts too.
     fn block_side(&self, r: usize, c: usize, n: usize, quads: &[MeshQuad]) -> usize {
         let corner = |dr: usize, dc: usize| self.points.get(self.idx(r + dr, c + dc));
         let (Some(p00), Some(p01), Some(p10), Some(p11)) = (corner(0, 0), corner(0, 1), corner(1, 0), corner(1, 1)) else {
@@ -1419,12 +1714,19 @@ impl GradientMesh {
         };
         // Corners all in CMYK mix in their inks ([`Self::color_at`]); the RGB they show is checked too.
         let inks = [p00, p01, p10, p11].iter().all(|p| matches!(p.color, Color::Cmyk { .. }));
+        let links: Vec<&str> = match crate::appearance::kept_links() {
+            Some(has_plate) => [p00, p01, p10, p11].into_iter().filter_map(|p| p.swatch.as_deref()).filter(|n| has_plate(n)).collect(),
+            None => vec![],
+        };
         let channels = |p: &MeshPoint| -> Vec<f32> {
             let mut v = p.color.to_rgb().to_vec();
             if inks && let Color::Cmyk { c, m, y, k } = p.color {
                 v.extend([c, m, y, k]);
             }
             v.push(p.opacity);
+            // Linked tints can vary even when the displayed color is paper white.
+            v.push(if p.swatch.is_some() { p.tint } else { 0.0 });
+            v.extend(links.iter().map(|n| if p.swatch.as_deref() == Some(*n) { p.tint } else { 0.0 }));
             v
         };
         let [a, b, cc, d] = [p00, p01, p10, p11].map(channels);
@@ -1444,12 +1746,8 @@ impl GradientMesh {
         if side > 1 {
             // Every quad turning the same way: the patch doesn't fold, so a block's outline
             // encloses just what its quads cover.
-            let turn = |q: &MeshQuad| {
-                let [a, b, c, d] = q.pts;
-                (b - a).cross(c - a) + (c - a).cross(d - a)
-            };
-            let first = quads.first().map(turn).unwrap_or_default();
-            if !quads.iter().all(|q| turn(q) * first > 0.0) {
+            let first = quads.first().map(quad_turn).unwrap_or_default();
+            if !quads.iter().all(|q| quad_turn(q) * first > 0.0) {
                 return 1;
             }
         }
@@ -1662,11 +1960,13 @@ impl GradientMesh {
             ups.push((l.p1 - l.p0, rr.p2 - rr.p3));
             let pc = c.min(cols - 1);
             let u = if c == cols { 1.0 } else { 0.0 };
-            let (color, opacity) = self.color_at(r, pc, u, v);
+            let (paint, opacity) = self.paint_at(r, pc, u, v);
             // Horizontal handles: isocurve derivatives on either side.
             let right = if c < cols { self.surface_du(r, c, 0.0, v) / (3.0) } else { Vec2::ZERO };
             let left = if c > 0 { -self.surface_du(r, c - 1, 1.0, v) / 3.0 } else { Vec2::ZERO };
-            row.push(MeshPoint { p: l.p3, color, opacity, handles: [right, left, rr.p1 - rr.p0, l.p2 - l.p3] });
+            let mut q = MeshPoint::new(l.p3, Color::WHITE, opacity, [right, left, rr.p1 - rr.p0, l.p2 - l.p3]);
+            q.set_paint(&paint);
+            row.push(q);
         }
         for (c, (down, up)) in ups.into_iter().enumerate() {
             let i0 = self.idx(r, c);
@@ -1689,10 +1989,12 @@ impl GradientMesh {
             let (l, rr) = (e.subsegment(0.0..u), e.subsegment(u..1.0));
             let pr = r.min(rows - 1);
             let v = if r == rows { 1.0 } else { 0.0 };
-            let (color, opacity) = self.color_at(pr, c, u, v);
+            let (paint, opacity) = self.paint_at(pr, c, u, v);
             let down = if r < rows { self.surface_dv(r, c, u, 0.0) / 3.0 } else { Vec2::ZERO };
             let up = if r > 0 { -self.surface_dv(r - 1, c, u, 1.0) / 3.0 } else { Vec2::ZERO };
-            col.push((MeshPoint { p: l.p3, color, opacity, handles: [rr.p1 - rr.p0, l.p2 - l.p3, down, up] }, l.p1 - l.p0, rr.p2 - rr.p3));
+            let mut q = MeshPoint::new(l.p3, Color::WHITE, opacity, [rr.p1 - rr.p0, l.p2 - l.p3, down, up]);
+            q.set_paint(&paint);
+            col.push((q, l.p1 - l.p0, rr.p2 - rr.p3));
         }
         let cols = self.cols as usize;
         let mut pts = Vec::with_capacity((rows + 1) * (cols + 2));
@@ -1740,60 +2042,134 @@ impl GradientMesh {
 
     /// Mesh tool Alt-click: delete the mesh lines through point `index` (interior lines only).
     pub fn remove_point_lines(&mut self, index: usize) -> bool {
+        self.remove_lines_through(&BTreeSet::from([index]))
+    }
+
+    /// Delete the interior mesh lines through the points `points`: each point's row and column,
+    /// except where they are the mesh's border. False, changing nothing, when there are none (only
+    /// corners are named), when an index is past the last point and for a malformed mesh.
+    pub fn remove_lines_through(&mut self, points: &BTreeSet<usize>) -> bool {
         // A mesh from a file may not have the points its rows and columns need: it is indexed below.
-        if !self.is_valid() || index >= self.points.len() {
+        if !self.is_valid() || points.last().is_none_or(|i| *i >= self.points.len()) {
             return false;
         }
-        let w = self.cols as usize + 1;
-        let (r, c) = (index / w, index % w);
-        let mut changed = false;
-        if r > 0 && r < self.rows as usize {
-            // Merge the edges above and below: keep the outer handles.
-            for cc in 0..w {
-                let above = self.idx(r - 1, cc);
-                let below = self.idx(r + 1, cc);
-                let mid = self.idx(r, cc);
-                let (pa, pb, m) = (self.points[above].p, self.points[below].p, &self.points[mid]);
-                let hm = (m.p, m.handles[H_UP], m.handles[H_DOWN]);
-                let (down, up) = merged_handles((pa, self.points[above].handles[H_DOWN]), hm, (pb, self.points[below].handles[H_UP]));
-                self.points[above].handles[H_DOWN] = down;
-                self.points[below].handles[H_UP] = up;
-            }
-            self.points.drain(r * w..(r + 1) * w);
-            self.rows -= 1;
-            changed = true;
+        let (rows, cols) = (self.rows as usize, self.cols as usize);
+        let w = cols + 1;
+        let gone_rows: BTreeSet<usize> = points.iter().map(|i| i / w).filter(|r| *r > 0 && *r < rows).collect();
+        let gone_cols: BTreeSet<usize> = points.iter().map(|i| i % w).filter(|c| *c > 0 && *c < cols).collect();
+        if gone_rows.is_empty() && gone_cols.is_empty() {
+            return false;
         }
-        let w = self.cols as usize + 1;
-        if c > 0 && c < self.cols as usize {
-            let rows = self.rows as usize;
-            for rr in 0..=rows {
-                let (l, rt) = (rr * w + c - 1, rr * w + c + 1);
-                let (pl, pr, m) = (self.points[l].p, self.points[rt].p, &self.points[rr * w + c]);
-                let hm = (m.p, m.handles[H_LEFT], m.handles[H_RIGHT]);
-                let (right, left) = merged_handles((pl, self.points[l].handles[H_RIGHT]), hm, (pr, self.points[rt].handles[H_LEFT]));
-                self.points[l].handles[H_RIGHT] = right;
-                self.points[rt].handles[H_LEFT] = left;
+        for (above, below) in lines_around(&gone_rows) {
+            for c in (0..w).filter(|c| !gone_cols.contains(c)) {
+                self.merge_edge_run(above * w + c, below * w + c, w, (H_DOWN, H_UP));
             }
-            let mut k = 0;
-            self.points.retain(|_| {
-                let keep = k % w != c;
-                k += 1;
-                keep
-            });
-            self.cols -= 1;
-            changed = true;
         }
-        changed
+        for (left, right) in lines_around(&gone_cols) {
+            for r in (0..=rows).filter(|r| !gone_rows.contains(r)) {
+                self.merge_edge_run(r * w + left, r * w + right, 1, (H_RIGHT, H_LEFT));
+            }
+        }
+        let mut k = 0;
+        self.points.retain(|_| {
+            let keep = !gone_rows.contains(&(k / w)) && !gone_cols.contains(&(k % w));
+            k += 1;
+            keep
+        });
+        self.rows -= gone_rows.len() as u32;
+        self.cols -= gone_cols.len() as u32;
+        true
     }
+
+    /// Replace the edges between the retained endpoints `first` and `last` with one edge.
+    fn merge_edge_run(&mut self, first: usize, last: usize, stride: usize, (ahead, back): (usize, usize)) {
+        let (start, end) = (&self.points[first], &self.points[last]);
+        let (from_start, from_end) = if last - first == 2 * stride {
+            let middle = &self.points[first + stride];
+            merged_handles((start.p, start.handles[ahead]), (middle.p, middle.handles[back], middle.handles[ahead]), (end.p, end.handles[back]))
+        } else {
+            let pieces: Vec<_> = (first..last)
+                .step_by(stride)
+                .map(|index| {
+                    let (a, b) = (&self.points[index], &self.points[index + stride]);
+                    CubicBez::new(a.p, a.p + a.handles[ahead], b.p + b.handles[back], b.p)
+                })
+                .collect();
+            one_curve(&pieces).map_or_else(|| ((end.p - start.p) / 3.0, (start.p - end.p) / 3.0), |curve| (curve.p1 - curve.p0, curve.p2 - curve.p3))
+        };
+        self.points[first].handles[ahead] = from_start;
+        self.points[last].handles[back] = from_end;
+    }
+}
+
+/// The two retained lines around each run of removed lines.
+fn lines_around(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut lines = gone.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let first = lines.next()?;
+        let mut last = first;
+        while lines.next_if_eq(&(last + 1)).is_some() {
+            last += 1;
+        }
+        Some((first - 1, last + 1))
+    })
 }
 
 // =====================================================================================
 // Envelopes
 // =====================================================================================
 
-/// Union of the geometric bounds of `nodes`.
+/// Union of the geometric bounds of `nodes`. A symbol instance is measured by a 20 × 20 square
+/// ([`Node::geometric_bounds`]); [`nodes_bounds_with`] measures it by its art.
 pub fn nodes_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
     nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds()))
+}
+
+/// [`nodes_bounds`] with each symbol instance measured by its artwork in `doc`, through turned
+/// instances nested in that artwork ([`crate::SymbolBoxes::with_exact_geometry`]). Art too complex to
+/// measure that way is measured by the boxes of its symbols' art ([`Node::geometric_bounds_with`]).
+/// An envelope is measured where it draws the symbol art it bends, which can reach past its surface,
+/// also in the art of a symbol and in the copies of a Repeat
+/// ([`crate::SymbolBoxes::with_drawn_envelopes`]).
+pub fn nodes_bounds_with(nodes: &[Arc<Node>], doc: &crate::Document) -> Option<Rect> {
+    let [bounds] = nodes_bounds_alike([nodes], doc);
+    bounds
+}
+
+/// [`nodes_bounds_with`] of each list, all measured the same way, so that their boxes compare: when
+/// one is too complex, every list is measured by the boxes of its symbols' art, and when that is too
+/// much work as well, with each envelope by its surface.
+pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate::Document) -> [Option<Rect>; N] {
+    // Each list has all of the work for placing copies of repeats, so equal art measures equal.
+    let measure = |symbols: &crate::SymbolBoxes| {
+        let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols)));
+        lists.map(|nodes| symbols.with_all_copy_work(|| union(nodes)))
+    };
+    let (exact, quick) = (doc.symbol_boxes().with_exact_geometry(), doc.symbol_boxes());
+    let mut seen = HashSet::new();
+    let bends = lists.iter().any(|nodes| nodes.iter().any(|n| bends_symbols(n, &quick, &mut seen)));
+    let tries = if bends { [exact.with_drawn_envelopes(), quick.with_drawn_envelopes()] } else { [exact, quick] };
+    for symbols in tries {
+        let bounds = measure(&symbols);
+        if !symbols.geometric_work_limit_hit() {
+            return bounds;
+        }
+    }
+    measure(&doc.symbol_boxes())
+}
+
+/// Whether `n` holds an envelope around a symbol instance, also in the art of the symbols it shows.
+/// The symbols in `seen` have been checked. A symbol that is measured by a square
+/// ([`crate::SymbolBoxes::depth`]) has no art to bend.
+fn bends_symbols(n: &Node, symbols: &crate::SymbolBoxes, seen: &mut HashSet<String>) -> bool {
+    match &n.kind {
+        NodeKind::Envelope { content, .. } if content.iter().any(|c| crate::inline::holds_instances(c)) => true,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let art = if seen.insert(symbol.clone()) { symbols.depth(symbol).and(symbols.symbol_art(symbol)) } else { None };
+            art.is_some_and(|art| bends_symbols(art, symbols, seen))
+        }
+        _ => n.children().into_iter().flatten().any(|c| bends_symbols(c, symbols, seen)),
+    }
 }
 
 /// A `(rows+1)×(cols+1)` grid over `r` (row-major).
@@ -1813,9 +2189,9 @@ fn catmull(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f64) -> Vec2 {
     0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
 }
 
-/// Point map from the unit square onto a point grid (tensor-product Catmull-Rom; linear
-/// extrapolation at the borders so an undistorted grid is the identity, also past the square).
-pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64) -> Point {
+/// The 4×4 points, row by row, that patch (`ri`, `ci`) of the smooth surface through a point grid
+/// is made from: its corners and the points round them, past the borders by linear extrapolation.
+fn grid_neighbors(rows: usize, cols: usize, pts: &[Point], ri: i64, ci: i64) -> [[Vec2; 4]; 4] {
     let at = |r: i64, c: i64| -> Vec2 {
         let rr = r.clamp(0, rows as i64);
         let cc = c.clamp(0, cols as i64);
@@ -1834,16 +2210,27 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
         }
         p
     };
+    std::array::from_fn(|k| std::array::from_fn(|j| at(ri - 1 + k as i64, ci - 1 + j as i64)))
+}
+
+/// Point map from the unit square onto a point grid (tensor-product Catmull-Rom; linear
+/// extrapolation at the borders so an undistorted grid is the identity, also past the square).
+pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64) -> Point {
     // Past the grid's edges the outer patches go on (art can reach past the content's box).
     let (su, sv) = (u * cols as f64, v * rows as f64);
     let (ci, ri) = ((su.floor() as i64).clamp(0, cols as i64 - 1), (sv.floor() as i64).clamp(0, rows as i64 - 1));
     let (fu, fv) = (su - ci as f64, sv - ri as f64);
-    let mut rowsv = [Vec2::ZERO; 4];
-    for (k, rv) in rowsv.iter_mut().enumerate() {
-        let r = ri - 1 + k as i64;
-        *rv = catmull(at(r, ci - 1), at(r, ci), at(r, ci + 1), at(r, ci + 2), fu);
-    }
-    catmull(rowsv[0], rowsv[1], rowsv[2], rowsv[3], fv).to_point()
+    let [a, b, c, d] = grid_neighbors(rows, cols, pts, ri, ci).map(|[a, b, c, d]| catmull(a, b, c, d, fu));
+    catmull(a, b, c, d, fv).to_point()
+}
+
+/// The Bézier net a warp of `kind` draws with over content bounds `src`: `None` for a mesh, a top
+/// object, and a warp that draws with [`warp_point`].
+fn warp_net(kind: &EnvelopeKind, src: Rect) -> Option<WarpNet> {
+    let EnvelopeKind::Warp { style, bend, h, v, horizontal, version } = kind else { return None };
+    let share = |x: &f64| x.clamp(-100.0, 100.0) / 100.0;
+    let style = WarpStyle::from_id(style).unwrap_or(WarpStyle::Arc);
+    uses_net(*version).then(|| WarpNet::new(style, share(bend), share(h), share(v), src.width(), src.height(), !*horizontal))
 }
 
 /// The surface (u, v ∈ [0,1]) an envelope of `kind` maps content onto, for content whose bounds in
@@ -1852,12 +2239,11 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
 pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -> Box<dyn Fn(f64, f64) -> Point + 'a> {
     let flat = move |u: f64, v: f64| frame * Point::new(src.x0 + u * src.width(), src.y0 + v * src.height());
     match kind {
-        EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, version } => {
+        EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, .. } => {
             let st = WarpStyle::from_id(style).unwrap_or(WarpStyle::Arc);
             let b = bend.clamp(-100.0, 100.0) / 100.0;
             let (dh, dv) = (dh.clamp(-100.0, 100.0) / 100.0, dv.clamp(-100.0, 100.0) / 100.0);
-            if uses_net(*version) {
-                let net = WarpNet::new(st, b, dh, dv, src.width(), src.height(), !*horizontal);
+            if let Some(net) = warp_net(kind, src) {
                 // Content with no width or no height takes the middle of the patch along that side.
                 let (flat_u, flat_v) = (src.width() <= 0.0, src.height() <= 0.0);
                 return Box::new(move |u: f64, v: f64| {
@@ -1891,7 +2277,7 @@ pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -
             let (rows, cols) = (*rows as usize, *cols as usize);
             Box::new(move |u: f64, v: f64| grid_eval(rows, cols, points, u, v))
         }
-        EnvelopeKind::TopObject { path, corners } => match Coons::from_top_object(path, *corners) {
+        EnvelopeKind::TopObject { path, corners, axes } => match Coons::from_top_object_in(path, *corners, axes.and_then(CornerAxes::frame)) {
             Some(co) => Box::new(move |u: f64, v: f64| co.eval(u, v)),
             None => Box::new(flat),
         },

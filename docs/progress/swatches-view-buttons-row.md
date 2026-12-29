@@ -1,0 +1,1 @@
+The Swatches panel's Grid View and List View buttons stand at the end of the Fill/Stroke row instead of on a row of their own, so the swatches start higher. Recent Colors and the swatches follow under that row, and the find field, when shown, stands between the pair and the buttons. The Fill/Stroke popovers show the same layout.

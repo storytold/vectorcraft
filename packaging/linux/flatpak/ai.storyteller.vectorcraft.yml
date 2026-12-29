@@ -97,9 +97,12 @@ modules:
       env:
         CARGO_HOME: /run/build/vectorcraft/cargo
         CARGO_NET_OFFLINE: 'true'
+        VECTORCRAFT_PACKAGED: '1'
     build-commands:
       - cargo --offline build --release --locked -p vectorcraft
       - install -Dm755 target/release/vectorcraft /app/bin/vectorcraft
+      # The fonts the program reads from ../share/vectorcraft/fonts beside /app/bin.
+      - cargo --offline run --locked -p xtask -- font-folder --packaged /app/share/vectorcraft/fonts /app/bin/vectorcraft
       - install -Dm644 NOTICE /app/share/doc/vectorcraft/NOTICE
       - install -Dm644 packaging/linux/ai.storyteller.vectorcraft.desktop /app/share/applications/ai.storyteller.vectorcraft.desktop
       - install -Dm644 packaging/linux/ai.storyteller.vectorcraft.mime.xml /app/share/mime/packages/ai.storyteller.vectorcraft.xml

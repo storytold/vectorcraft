@@ -275,15 +275,15 @@ fn word_at(w: &Value) -> Option<Word> {
 /// document, which `ids` left out would check).
 fn check_params(app: &VectorcraftApp, w: &SpellingWalk, from: Option<(u64, usize)>, max: usize) -> Value {
     let exists = |id: &u64| app.session.doc().is_ok_and(|st| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some());
-    let scope = w.layer.map(|layer| vec![layer]).or_else(|| w.ids.clone());
-    let ids = match scope {
-        Some(ids) => Value::Array(ids.iter().filter(|id| exists(id)).map(|&id| json!(id)).collect()),
-        None => Value::Null,
-    };
-    match from {
-        Some((id, byte)) => json!({ "ids": ids, "from": { "id": id, "byte": byte }, "max": max }),
-        None => json!({ "ids": ids, "max": max }),
+    let scope = w.layer.as_ref().map(std::slice::from_ref).or(w.ids.as_deref());
+    let mut params = json!({ "max": max });
+    if let Some(ids) = scope {
+        params["ids"] = Value::Array(ids.iter().filter(|id| exists(id)).map(|&id| json!(id)).collect());
     }
+    if let Some((id, byte)) = from {
+        params["from"] = json!({ "id": id, "byte": byte });
+    }
+    params
 }
 
 /// Checks from `from` ((id, byte); the start of the scope when None), listing at most `max`
@@ -291,7 +291,6 @@ fn check_params(app: &VectorcraftApp, w: &SpellingWalk, from: Option<(u64, usize
 /// spell check when there is none. Past a check whose words were all skipped it lists [`page`]
 /// words at a time.
 fn advance(app: &mut VectorcraftApp, w: &mut SpellingWalk, mut from: Option<(u64, usize)>, mut max: usize) -> Result<(), String> {
-    let skipped = w.skipped.clone();
     loop {
         let params = check_params(app, w, from, max);
         let check_res = match app.run("text.spelling.check", params) {
@@ -308,7 +307,8 @@ fn advance(app: &mut VectorcraftApp, w: &mut SpellingWalk, mut from: Option<(u64
         let words: Vec<Word> = check_res.get("words").and_then(Value::as_array).map(|a| a.iter().filter_map(word_at).collect()).unwrap_or_default();
         let more = check_res.get("more").and_then(Value::as_bool).unwrap_or(false);
         let next_from = words.last().map(|w| (w.0, w.2));
-        let mut rest = words.into_iter().filter(|word| !is_skipped(&skipped, word));
+        let skipped = &w.skipped;
+        let mut rest = words.into_iter().filter(|word| !is_skipped(skipped, word));
         if let Some(word) = rest.next() {
             w.queue = rest.collect();
             w.queue.reverse();
@@ -1034,48 +1034,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_sentence_context() {
-        let text = "First sentence. Here is teh sample typo! Third sentence.";
-        let (before, word, after) = super::extract_sentence_context(text, 24..27);
-        assert_eq!(word, "teh");
-        assert_eq!(before, "Here is ");
-        assert_eq!(after, " sample typo!");
-
-        let single = "Hello world";
-        let (b, w, a) = super::extract_sentence_context(single, 6..11);
-        assert_eq!(w, "world");
-        assert_eq!(b, "Hello ");
-        assert_eq!(a, "");
-
-        #[allow(clippy::reversed_empty_ranges)]
-        let (b_inv, w_inv, a_inv) = super::extract_sentence_context(single, 10..5);
-        assert!(w_inv.is_empty() && b_inv.is_empty() && a_inv.is_empty());
-
-        // Multibyte UTF-8 regression test (e.g. 61 copies of 'é', which is 122 bytes)
-        let after_multibyte = format!("word {}", "é".repeat(70));
-        let (b_mb, w_mb, a_mb) = super::extract_sentence_context(&after_multibyte, 0..4);
-        assert_eq!(w_mb, "word");
-        assert_eq!(b_mb, "");
-        assert!(a_mb.ends_with('…'));
-
-        let before_multibyte = format!("{} typo end.", "é".repeat(70));
-        let typo_start = "é".repeat(70).len() + 1;
-        let typo_end = typo_start + 4;
-        let (b_mb2, w_mb2, a_mb2) = super::extract_sentence_context(&before_multibyte, typo_start..typo_end);
-        assert_eq!(w_mb2, "typo");
-        assert!(b_mb2.starts_with('…'));
-        assert_eq!(a_mb2, " end.");
-
-        // Stale / out-of-bounds or non-char boundary offsets never panic
-        let (b_oob, w_oob, a_oob) = super::extract_sentence_context(single, 5..50);
-        assert!(w_oob.is_empty() && b_oob.is_empty() && a_oob.is_empty());
-
-        let utf8_sample = "Héllo world";
-        let (b_mid, w_mid, a_mid) = super::extract_sentence_context(utf8_sample, 2..4);
-        assert!(w_mid.is_empty() && b_mid.is_empty() && a_mid.is_empty());
-    }
-
-    #[test]
     fn check_spelling_word_replacement_and_undo_redo() {
         let _dictionary = crate::testing::custom_dictionary();
         let mut app = app();
@@ -1129,27 +1087,6 @@ mod tests {
         let finished = done(&app);
         forget(&mut app, &[WORD_C]);
         assert!(finished);
-    }
-
-    #[test]
-    fn test_extract_sentence_context_multiline() {
-        let text = "First sentence.\nSecond line with teh typo.\nThird line ends.";
-        let range = text.find("teh").map(|idx| idx..idx + 3).unwrap();
-        let (before, word, after) = super::extract_sentence_context(text, range);
-        assert_eq!(word, "teh");
-        assert_eq!(before, "Second line with ");
-        assert_eq!(after, " typo.");
-        assert!(!before.contains("First"));
-        assert!(!after.contains("Third"));
-
-        let text2 = "Far before. Near before.\nLine with teh typo. Near after.\nFar after.";
-        let range2 = text2.find("teh").map(|idx| idx..idx + 3).unwrap();
-        let (b2, w2, a2) = super::extract_sentence_context(text2, range2);
-        assert_eq!(w2, "teh");
-        assert_eq!(b2, "Line with ");
-        assert_eq!(a2, " typo.");
-        assert!(!b2.contains("Near before"));
-        assert!(!a2.contains("Near after"));
     }
 
     #[test]

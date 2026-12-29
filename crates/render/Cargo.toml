@@ -14,7 +14,7 @@ vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-effects = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vello_cpu = { workspace = true }
 # Filter types (Gaussian blur, drop shadow) are not re-exported by vello_cpu 0.2.
@@ -56,5 +56,5 @@ craft-tiff = { workspace = true }
 craft-psd = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }
-# How many times the symbol list is read to find symbols by name.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count"] }
+# How many times the symbol list is read to find symbols by name, and images there is no memory for.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "image-room"] }

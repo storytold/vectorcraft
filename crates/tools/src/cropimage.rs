@@ -273,6 +273,10 @@ impl Tool for CropImageTool {
         self.drag.is_some()
     }
 
+    fn edits_on_release(&self) -> bool {
+        false
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let Some((id, image, r)) = self.current(cx) else { return vec![] };
         match ev.kind {

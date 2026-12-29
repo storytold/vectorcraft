@@ -1,29 +1,41 @@
 //! Stroke targets for ordinary paths. Oversized work leaves the regular Smart Guide targets usable.
 
+use super::targets::SnapArt;
 use super::{Arc, HashSet, Node, NodeId, NodeKind, ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Shape, Vec2};
 use craft_geom::{BezPath, FillRule, PathData, PathEl};
-use vectorcraft_doc::{AppearanceItem, StrokeAlign, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_effects::stroke::{OUTLINE_TOL, aligned_width, is_closed, line_outline};
 
 const MAX_VISITS: usize = 384;
 const MAX_INPUT: usize = 48;
-const MAX_EXPANSION: usize = 16_384;
+// A nearby curve-rich path can spend more than half the expansion allowance on
+// its own. Contour size and boundary complexity remain separately bounded.
+const MAX_EXPANSION: usize = 32_768;
 const MAX_PROFILE_CURVES: usize = 8;
 const MAX_BOUNDARY_INPUT: usize = 128;
 const MAX_BOUNDARY_WORK: usize = 32_768;
 const MAX_TARGET_SEGMENTS: usize = 512;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StrokeTargets {
+    candidates: Arc<[Candidate]>,
+}
+
+struct Candidate {
+    node: Arc<Node>,
+    reach: Rect,
+}
+
+#[derive(Default)]
+struct StrokeOutlines {
     segments: Vec<(Rect, PathSeg)>,
     #[cfg(test)]
-    pub(super) visits: usize,
+    visits: usize,
     #[cfg(test)]
-    pub(super) expansions: usize,
+    expansions: usize,
 }
 
 struct Work {
-    visits: usize,
     expansion: usize,
     profile_curves: usize,
     boundary: usize,
@@ -36,28 +48,20 @@ fn spend(left: &mut usize, cost: usize) -> bool {
 }
 
 impl StrokeTargets {
-    pub(super) fn gather(roots: &[Arc<Node>], exclude: &[NodeId], visible: Option<Rect>, keeps: impl Fn(Rect) -> bool) -> Self {
-        let mut out = Self::default();
-        if exclude.len() <= MAX_VISITS {
-            let mut work = Work { visits: MAX_VISITS, expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK };
-            out.visit(roots, &exclude.iter().copied().collect(), visible, &keeps, &mut work);
-        }
-        out
+    pub(super) fn gather(art: SnapArt<'_>, exclude: &[NodeId], visible: Option<Rect>) -> Self {
+        let mut skip = art.outside();
+        skip.extend(exclude);
+        let mut candidates = Vec::new();
+        Self::collect(&art.doc.layers, art, &skip, visible, &mut candidates);
+        Self { candidates: candidates.into() }
     }
 
-    fn visit(&mut self, nodes: &[Arc<Node>], exclude: &HashSet<NodeId>, visible: Option<Rect>, keeps: &impl Fn(Rect) -> bool, work: &mut Work) {
+    fn collect(nodes: &[Arc<Node>], art: SnapArt<'_>, skip: &HashSet<NodeId>, visible: Option<Rect>, candidates: &mut Vec<Candidate>) {
         for node in nodes.iter().rev() {
-            if self.segments.len() == MAX_TARGET_SEGMENTS || !spend(&mut work.visits, 1) {
-                return;
-            }
-            #[cfg(test)]
-            {
-                self.visits += 1;
-            }
             let extra = node.extras();
             if !node.visible
                 || node.opacity <= 0.0
-                || exclude.contains(&node.id)
+                || skip.contains(&node.id)
                 || !node.appearance.effects.is_empty()
                 || extra.mask.is_some()
                 || extra.perspective.is_some()
@@ -70,44 +74,148 @@ impl StrokeTargets {
                 NodeKind::Layer { children, clip: false, preview: true, .. } | NodeKind::Group { children, clip: false }
                     if node.appearance.items.is_empty() =>
                 {
-                    self.visit(children, exclude, visible, keeps, work);
+                    Self::collect(children, art, skip, visible, candidates);
                 }
-                NodeKind::Path { path, rule, clipping: false, guide: false, .. } => {
-                    self.path(node, path, *rule, visible, keeps, work);
+                NodeKind::Path { path, clipping: false, guide: false, .. } => {
+                    let Some(stroke) = stroke_of(node) else { continue };
+                    if path.subpaths.len() > MAX_INPUT {
+                        continue;
+                    }
+                    let anchors: usize = path.subpaths.iter().map(|p| p.anchors.len().min(MAX_INPUT + 1)).sum();
+                    if anchors == 0 || anchors > MAX_INPUT {
+                        continue;
+                    }
+                    let Some(bounds) = path.bounds().filter(|bounds| art.keeps(*bounds)) else { continue };
+                    // Keep the broad bound for shapes beyond the simple line case.
+                    let reach = 2.0 * stroke.width * stroke.miter_limit.max(2.0) * if stroke.profile.is_some() { 16.0 } else { 1.0 };
+                    let reach = bounds.inflate(reach, reach);
+                    if visible.is_some_and(|area| !overlaps(area, reach)) {
+                        continue;
+                    }
+                    let reach = straight_stroke_reach(path, stroke, bounds).unwrap_or(reach);
+                    if visible.is_none_or(|area| overlaps(area, reach)) {
+                        candidates.push(Candidate { node: Arc::clone(node), reach });
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    fn path(&mut self, node: &Node, path: &PathData, rule: FillRule, visible: Option<Rect>, keeps: &impl Fn(Rect) -> bool, work: &mut Work) {
-        if path.subpaths.len() > MAX_INPUT || node.appearance.items.len() > 2 {
-            return;
+    fn outlines(&self, tol: f64, distance_sq: impl Fn(Rect) -> f64) -> StrokeOutlines {
+        let mut nearby: Vec<_> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let distance = distance_sq(c.reach);
+                (distance <= tol * tol).then_some((distance, i, c))
+            })
+            .collect();
+        // Limit the expensive work to the nearest eligible strokes, keeping front-to-back
+        // order when the painted bounds are equally close.
+        let order = |a: &(f64, usize, &Candidate), b: &(f64, usize, &Candidate)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if nearby.len() > MAX_VISITS {
+            nearby.select_nth_unstable_by(MAX_VISITS, order);
+            nearby.truncate(MAX_VISITS);
         }
-        let stroke = match node.appearance.items.as_slice() {
-            [AppearanceItem::Stroke(stroke)] | [AppearanceItem::Fill(_), AppearanceItem::Stroke(stroke)] if eligible(stroke) => stroke,
-            _ => return,
-        };
-        let anchors: usize = path.subpaths.iter().map(|p| p.anchors.len().min(MAX_INPUT + 1)).sum();
-        if anchors == 0 || anchors > MAX_INPUT || !spend(&mut work.expansion, anchors) {
-            return;
+        nearby.sort_unstable_by(order);
+        let mut out = StrokeOutlines::default();
+        let mut work = Work { expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK };
+        for (_, _, candidate) in nearby {
+            if out.segments.len() == MAX_TARGET_SEGMENTS || work.expansion == 0 || work.boundary == 0 {
+                break;
+            }
+            #[cfg(test)]
+            {
+                out.visits += 1;
+            }
+            out.path(&candidate.node, &mut work);
         }
+        out
+    }
+
+    fn outlines_near(&self, point: Point, tol: f64) -> StrokeOutlines {
+        let at = Rect::from_points(point, point);
+        self.outlines(tol, |reach| rect_distance_sq(reach, at))
+    }
+
+    pub(super) fn nearest(&self, point: Point, tol: f64) -> Option<Point> {
+        self.outlines_near(point, tol).nearest_on_segment(point, tol).map(|(p, _)| p)
+    }
+
+    pub(super) fn move_contact(&self, held: Point, r: Rect, tol: f64) -> Option<(Vec2, Point, PathSeg)> {
+        // The grabbed point and the perimeter can make contact. The interior of the moved
+        // bounds is not a contact, even when a candidate's own bounds overlap it.
+        let contact_bounds = [
+            Rect::from_points(held, held),
+            Rect::new(r.x0, r.y0, r.x0, r.y1),
+            Rect::new(r.x1, r.y0, r.x1, r.y1),
+            Rect::new(r.x0, r.y0, r.x1, r.y0),
+            Rect::new(r.x0, r.y1, r.x1, r.y1),
+        ];
+        let distance_sq = |reach| contact_bounds.iter().map(|&side| rect_distance_sq(reach, side)).fold(f64::INFINITY, f64::min);
+        self.outlines(tol, distance_sq).move_contact(held, r, tol)
+    }
+}
+
+fn stroke_of(node: &Node) -> Option<&StrokeLayer> {
+    match node.appearance.items.as_slice() {
+        [AppearanceItem::Stroke(stroke)] | [AppearanceItem::Fill(_), AppearanceItem::Stroke(stroke)] if eligible(stroke) => Some(stroke),
+        _ => None,
+    }
+}
+
+/// A conservative painted bound for one plain line, which has no joins or alignment clips.
+/// Round caps use a control hull so gathering targets does not expand the stroke.
+fn straight_stroke_reach(path: &PathData, stroke: &StrokeLayer, bounds: Rect) -> Option<Rect> {
+    if stroke.profile.is_none()
+        && let [subpath] = path.subpaths.as_slice()
+        && !subpath.closed
+        && subpath.anchors.len() == 2
+    {
         let line = path.to_bezpath();
-        if !bounded(&line) {
+        if let [PathEl::MoveTo(start), PathEl::LineTo(end)] = line.elements()
+            && start.distance(*end) > OUTLINE_TOL
+            && bounded(&line)
+        {
+            let painted = if stroke.cap == LineCap::Round {
+                // Both strokers use semicircular caps split into cubics of at most a quadrant.
+                // Their tangent controls are at most 4/3 * tan(pi/8) radii from the endpoints.
+                // Each control is therefore within sqrt(1 + (4/3 * tan(pi/8))^2) < 1.15 radii
+                // of its cap center. The convex hull also bounds the whole cubic.
+                let reach = 1.15 * (stroke.width * 0.5);
+                bounds.inflate(reach, reach)
+            } else {
+                stroke.bounds_on(&line, bounds)
+            };
+            return Some(painted.inflate(OUTLINE_TOL, OUTLINE_TOL));
+        }
+    }
+    None
+}
+
+fn rect_distance_sq(a: Rect, b: Rect) -> f64 {
+    let dx = (a.x0 - b.x1).max(b.x0 - a.x1).max(0.0);
+    let dy = (a.y0 - b.y1).max(b.y0 - a.y1).max(0.0);
+    Vec2::new(dx, dy).hypot2()
+}
+
+impl StrokeOutlines {
+    fn path(&mut self, node: &Node, work: &mut Work) {
+        let NodeKind::Path { path, rule, .. } = &node.kind else { return };
+        let Some(stroke) = stroke_of(node) else { return };
+        let line = path.to_bezpath();
+        if !bounded(&line) || !charge_outline(&line, stroke, work) {
             return;
         }
-        let Some(bounds) = path.bounds().filter(|bounds| keeps(*bounds)) else { return };
         let width = aligned_width(stroke, is_closed(&line));
-        let reach = width * stroke.miter_limit.max(2.0) * if stroke.profile.is_some() { 16.0 } else { 1.0 };
-        if visible.is_some_and(|area| !overlaps(bounds.inflate(reach, reach), area)) || !charge_outline(&line, stroke, work) {
-            return;
-        }
         #[cfg(test)]
         {
             self.expansions += 1;
         }
         let band = line_outline(&line, stroke, width, OUTLINE_TOL);
-        let Some(outline) = boundary(path, rule, &line, &band, stroke.align, work) else { return };
+        let Some(outline) = boundary(path, *rule, &line, &band, stroke.align, work) else { return };
         let room = MAX_TARGET_SEGMENTS - self.segments.len();
         if outline.subpaths.len() > room || outline.subpaths.iter().map(|p| p.anchors.len() + 2).sum::<usize>() > room {
             return;
@@ -116,10 +224,6 @@ impl StrokeTargets {
         if bounded(&curves) {
             self.segments.extend(curves.segments().map(|segment| (segment.bounding_box(), segment)));
         }
-    }
-
-    pub(super) fn nearest(&self, point: Point, tolerance: f64) -> Option<Point> {
-        self.nearest_on_segment(point, tolerance).map(|(point, _)| point)
     }
 
     fn nearest_on_segment(&self, point: Point, tolerance: f64) -> Option<(Point, PathSeg)> {
@@ -254,9 +358,10 @@ mod tests {
         let points: Vec<_> = (0..=MAX_INPUT).map(|i| Point::new(250.0 + i as f64, 275.0 + (i % 2) as f64)).collect();
         let path = PathData::single(craft_geom::SubPath::polyline(&points, false));
         doc.insert(Some(layer), 1, Node::path(oversized, path, Appearance::default_art())).unwrap();
-        let targets = StrokeTargets::gather(&doc.layers, &[], None, |_| true);
-        assert_eq!(targets.visits, 3);
-        assert_eq!(targets.expansions, 1);
+        let targets = StrokeTargets::gather((&doc).into(), &[], None);
+        let queried = targets.outlines_near(Point::new(95.5, 137.0), 1.0);
+        assert_eq!(queried.visits, 1);
+        assert_eq!(queried.expansions, 1);
         assert!(targets.nearest(Point::new(95.5, 137.0), 1.0).unwrap().distance(Point::new(95.0, 137.0)) < 1e-6);
 
         let mut line = BezPath::new();
@@ -266,7 +371,7 @@ mod tests {
         let mut appearance = Appearance::default_art();
         appearance.stroke_mut().unwrap().profile = Some(WidthProfile::default());
         let stroke = appearance.stroke().unwrap();
-        let mut spent = Work { visits: 1, expansion: MAX_EXPANSION, profile_curves: 1, boundary: MAX_BOUNDARY_WORK };
+        let mut spent = Work { expansion: MAX_EXPANSION, profile_curves: 1, boundary: MAX_BOUNDARY_WORK };
         assert!(!charge_outline(&line, stroke, &mut spent));
         assert_eq!(spent.profile_curves, 1);
         assert_eq!(spent.expansion, MAX_EXPANSION - line.elements().len() - 2 * 512);
@@ -276,7 +381,22 @@ mod tests {
     }
 
     #[test]
-    fn the_stroke_scan_cap_leaves_ordinary_anchors_usable() {
+    fn a_plain_path_with_thirty_two_curves_can_spend_the_local_expansion_budget() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        for i in 0..32 {
+            let x = 10.0 * i as f64;
+            line.curve_to((x + 2.0, 0.0), (x + 8.0, 8.0), (x + 10.0, 0.0));
+        }
+        let appearance = Appearance::default_art();
+        let stroke = appearance.stroke().unwrap();
+        let mut work = Work { expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK };
+        assert!(charge_outline(&line, stroke, &mut work));
+        assert_eq!(work.expansion, MAX_EXPANSION - line.elements().len() - 32 * 512);
+    }
+
+    #[test]
+    fn unpainted_targets_do_not_use_the_stroke_budget() {
         let (mut doc, rect) = doc_with_rect();
         doc.node_mut(rect).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
         let layer = doc.layers[0].id;
@@ -288,8 +408,103 @@ mod tests {
         let (selection, paint) = (Selection::default(), paint());
         let cx = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
         let targets = Targets::for_drawing(&doc, &[], None, None).with_stroke_edges(&cx, &[]);
-        assert_eq!(targets.stroke_edges.visits, MAX_VISITS);
-        assert_eq!(targets.stroke_edges.expansions, 0);
+        let queried = targets.stroke_edges.outlines_near(Point::new(95.0, 137.0), 1.0);
+        assert_eq!(queried.visits, 1);
+        assert_eq!(queried.expansions, 1);
         assert_eq!(DrawSnap::default().press(&cx, Point::new(101.0, 99.0), &[], None), Point::new(100.0, 100.0));
+    }
+
+    #[test]
+    fn strokes_inside_the_moved_box_do_not_hide_a_contact_at_its_edge() {
+        let mut doc = Document::new(800.0, 400.0);
+        let layer = doc.layers[0].id;
+        let target = doc.alloc_id();
+        let line = craft_geom::shapes::line(Point::new(506.0, 130.0), Point::new(506.0, 270.0));
+        let mut appearance = Appearance::default_art();
+        appearance.stroke_mut().unwrap().width = 10.0;
+        doc.insert(Some(layer), 0, Node::path(target, line, appearance.clone())).unwrap();
+
+        appearance.stroke_mut().unwrap().width = 1.0;
+        let inside = Rect::new(250.0, 175.0, 280.0, 200.0);
+        for i in 0..MAX_VISITS {
+            let id = doc.alloc_id();
+            doc.insert(Some(layer), i + 1, Node::path(id, craft_geom::shapes::ellipse(inside), appearance.clone())).unwrap();
+        }
+
+        let targets = StrokeTargets::gather((&doc).into(), &[], None);
+        let moved = Rect::new(100.0, 100.0, 500.0, 300.0);
+        let (delta, _, _) = targets.move_contact(Point::new(110.0, 110.0), moved, 2.0).unwrap();
+        assert!((delta - Vec2::new(1.0, 0.0)).hypot() < 1e-6, "{delta:?}");
+    }
+
+    #[test]
+    fn thin_strokes_short_of_the_perimeter_do_not_hide_a_reachable_edge() {
+        let mut doc = Document::new(800.0, 400.0);
+        let layer = doc.layers[0].id;
+        let target = doc.alloc_id();
+        let mut appearance = Appearance::default_art();
+        appearance.stroke_mut().unwrap().width = 10.0;
+        let line = craft_geom::shapes::line(Point::new(506.0, 130.0), Point::new(506.0, 270.0));
+        doc.insert(Some(layer), 0, Node::path(target, line, appearance.clone())).unwrap();
+
+        appearance.stroke_mut().unwrap().width = 1.0;
+        for i in 0..MAX_VISITS {
+            let id = doc.alloc_id();
+            // These end at x=497.5, short of the moved right side by 2.5.
+            let line = craft_geom::shapes::line(Point::new(497.0, 175.0), Point::new(497.0, 200.0));
+            doc.insert(Some(layer), i + 1, Node::path(id, line, appearance.clone())).unwrap();
+        }
+
+        let targets = StrokeTargets::gather((&doc).into(), &[], None);
+        let moved = Rect::new(100.0, 100.0, 500.0, 300.0);
+        let (delta, _, _) = targets.move_contact(Point::new(110.0, 110.0), moved, 2.0).unwrap();
+        assert!((delta - Vec2::new(1.0, 0.0)).hypot() < 1e-6, "{delta:?}");
+    }
+
+    #[test]
+    fn a_diagonal_round_cap_bound_contains_both_strokers_control_hulls() {
+        use crate::guides::targets::with_bounds;
+        use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+        let path = craft_geom::shapes::line(Point::new(120.0, 110.0), Point::new(320.0, 310.0));
+        let mut appearance = Appearance::default_art();
+        let stroke = appearance.stroke_mut().unwrap();
+        stroke.cap = LineCap::Round;
+        stroke.width = 80.0;
+        let reach = straight_stroke_reach(&path, stroke, path.bounds().unwrap()).unwrap();
+        let line = path.to_bezpath();
+        for trim in [false, true] {
+            let outline = with_trim_inner_lobes(trim, || line_outline(&line, stroke, stroke.width, OUTLINE_TOL));
+            let controls = outline.segments().map(|segment| with_bounds(segment).0).reduce(|a, b| a.union(b)).unwrap();
+            assert!(
+                reach.x0 <= controls.x0 && reach.y0 <= controls.y0 && reach.x1 >= controls.x1 && reach.y1 >= controls.y1,
+                "trim={trim}: {reach:?} must contain {controls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cap_inside_the_moved_bounds_can_snap_the_grabbed_point() {
+        let mut doc = Document::new(800.0, 400.0);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        let line = craft_geom::shapes::line(Point::new(260.0, 200.0), Point::new(260.0, 240.0));
+        let mut appearance = Appearance::default_art();
+        appearance.stroke_mut().unwrap().width = 10.0;
+        doc.insert(Some(layer), 0, Node::path(id, line, appearance)).unwrap();
+
+        let moved = Rect::new(100.0, 100.0, 500.0, 300.0);
+        let held = Point::new(260.0, 194.5);
+        for cap in [LineCap::Round, LineCap::Square, LineCap::Butt] {
+            doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().cap = cap;
+            let targets = StrokeTargets::gather((&doc).into(), &[], None);
+            let contact = targets.move_contact(held, moved, 1.0);
+            if cap == LineCap::Butt {
+                assert!(contact.is_none());
+            } else {
+                let (delta, _, _) = contact.unwrap();
+                assert!((delta - Vec2::new(0.0, 0.5)).hypot() < 0.02, "{cap:?}: {delta:?}");
+            }
+        }
     }
 }

@@ -72,7 +72,7 @@ fn clicking_a_library_brush_adds_it_to_the_documents_brushes_in_one_step() {
     // List rows give the type.
     let lib = BrushLibraries::get(&app, "art-ribbons").unwrap().1;
     let rows = BrushLibraries::rows(&lib, "art-ribbons");
-    let teardrop = rows.iter().find(|r| r.name == "Teardrop").and_then(|r| r.item).expect("Teardrop is listed");
+    let (teardrop, _) = rows.iter().find(|r| r.name == "Teardrop").and_then(|r| r.item).expect("Teardrop is listed");
     assert_eq!(BrushLibraries::describe(teardrop), "Art");
     assert!(app.run("window.brushLibrary", json!({"library": "nope"})).is_err());
     app.run("window.brushLibrary", json!({"library": null})).unwrap();
@@ -119,7 +119,7 @@ fn built_in_library_brushes_are_listed_in_the_ui_language() {
 fn the_window_menu_and_the_brushes_panel_open_brush_libraries() {
     let mut app = app();
     let entries = crate::menus::menu_entries(&app);
-    let under = |e: &crate::menus::MenuEntry| e.path == ["Window", "Brush Libraries"];
+    let under = |e: &crate::menus::MenuEntry| e.path == ["Window", "Artwork Libraries", "Brush Libraries"];
     let opened: Vec<_> =
         entries.iter().filter(|e| under(e) && e.command.as_deref() == Some("window.brushLibrary")).map(|e| e.params["library"].clone()).collect();
     assert_eq!(
@@ -153,7 +153,7 @@ fn the_window_menu_and_the_brushes_panel_open_brush_libraries() {
     let enabled = |cmd: &str| entries.iter().find(|e| under(e) && e.command.as_deref() == Some(cmd)).map(|e| e.enabled);
     assert_eq!(enabled("window.brushLibrary.other"), Some(true));
     assert_eq!(enabled("ui.saveBrushLibrary"), Some(true), "a new document has the default brushes");
-    assert!(!entries.iter().any(|e| e.path == ["Window", "Brush Libraries", "User Defined"]), "empty slots are hidden");
+    assert!(!entries.iter().any(|e| e.path == ["Window", "Artwork Libraries", "Brush Libraries", "User Defined"]), "empty slots are hidden");
     // The Brushes panel's library menus list the same libraries, and each Window row opens its panel.
     let ctx = context();
     let mut menu_ids = menu_library_ids::<BrushLibraries>(&app);
@@ -225,7 +225,7 @@ fn save_brushes_writes_a_user_library_that_reopens_and_adds_to_another_document(
     let ctx = context();
     let user: Vec<(String, String)> = crate::menus::menu_entries(&app)
         .into_iter()
-        .filter(|e| e.path == ["Window", "Brush Libraries", "User Defined"])
+        .filter(|e| e.path == ["Window", "Artwork Libraries", "Brush Libraries", "User Defined"])
         .map(|e| (e.label, e.command.unwrap_or_default()))
         .collect();
     assert_eq!(user, [("Pens".to_string(), "window.userBrushLibrary1".to_string())]);

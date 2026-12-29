@@ -312,10 +312,12 @@ fn remove_many_keeps_the_cache_whichever_objects_it_removes() {
     assert_eq!(tree_walks() - walks, 0, "after the removals");
     let walked: Vec<_> = left.iter().map(|id| d.walk_index_path(*id)).collect();
     assert_eq!(found, walked);
+    assert_eq!(found.len(), 77);
     assert!(found.iter().all(Option::is_some));
     let middle = [ids[30], ids[45], ids[60], group];
-    let mut gone = ids[..10].iter().chain(&ids[90..]).chain(&middle).chain(&members);
-    assert!(gone.all(|id| d.node(*id).is_none()));
+    let gone: Vec<&NodeId> = ids[..10].iter().chain(&ids[90..]).chain(&middle).chain(&members).collect();
+    assert_eq!(gone.len(), 27);
+    assert!(gone.iter().all(|id| d.node(**id).is_none()));
 }
 
 /// A layer keeps its ruler guides above its art: removing the topmost object moves the guides down,
@@ -326,7 +328,7 @@ fn remove_many_keeps_the_cache_in_a_layer_with_ruler_guides() {
     let layer = d.layers[0].id;
     let guides: Vec<NodeId> = (0..3)
         .map(|k| {
-            let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: k % 2 == 0, pos: k as f64, artboard: None });
+            let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: k % 2 == 0, pos: k as f64, angle: 0.0, artboard: None });
             d.insert(Some(layer), usize::MAX, g).unwrap()
         })
         .collect();
@@ -335,7 +337,8 @@ fn remove_many_keeps_the_cache_in_a_layer_with_ruler_guides() {
     let walks = tree_walks();
     for id in ids.iter().rev().take(5) {
         d.remove_many(&[*id]).unwrap();
-        let rest = ids[..15].iter().chain(&guides);
+        let rest: Vec<_> = ids[..15].iter().chain(&guides).collect();
+        assert_eq!(rest.len(), 18);
         assert!(rest.into_iter().all(|id| d.index_path(*id) == d.walk_index_path(*id) && d.node(*id).is_some_and(|n| n.id == *id)));
     }
     assert!(d.has_lookup_cache());
@@ -366,8 +369,9 @@ fn remove_many_lets_the_cache_go_once_half_of_it_is_removed() {
 
     let (mut d, ids) = squares(100);
     let top = d.add_layer(None);
-    let guides: Vec<Arc<Node>> =
-        (0..200).map(|k| Arc::new(Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: k as f64, artboard: None }))).collect();
+    let guides: Vec<Arc<Node>> = (0..200)
+        .map(|k| Arc::new(Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: k as f64, angle: 0.0, artboard: None })))
+        .collect();
     d.children_mut(Some(top)).unwrap().extend(guides);
     d.drop_lookup_cache();
     d.node(ids[0]);

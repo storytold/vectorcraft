@@ -5,7 +5,9 @@ use crate::Need;
 
 // The preprocessor directives, written `#name` or `//@name`:
 // https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/
-pub(crate) const DIRECTIVES: &[&str] = &["include", "includepath", "script", "strict", "target", "targetengine"];
+// `#engine` is on page 321 of an earlier scripting reference:
+// https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf
+pub(crate) const DIRECTIVES: &[&str] = &["engine", "include", "includepath", "script", "strict", "target", "targetengine"];
 
 // The `$` object's environment and file functions:
 // https://extendscript.docsforadobe.dev/extendscript-tools-features/dollar-object/
@@ -63,8 +65,18 @@ pub(crate) const BRIDGE_TALK: &str = "BridgeTalk";
 pub(crate) const SOCKET: &str = "Socket";
 // https://extendscript.docsforadobe.dev/integrating-external-libraries/externalobject-object/
 pub(crate) const EXTERNAL_OBJECT: &str = "ExternalObject";
+/// These members come from the function itself or `Function.prototype` (ECMA-262 3rd edition, sections
+/// 15.3.4 and 15.3.5.2, and `bind` from the 5th edition).
+pub(crate) const EXTERNAL_CONSTRUCTOR_MEMBERS: &[&str] = &["call", "apply", "bind", "prototype"];
+// The library that defines the XMP objects:
+// https://extendscript.docsforadobe.dev/scripting-xmp/accessing-the-xmp-scripting-api/
+pub(crate) const XMP_LIBRARY: &str = "lib:AdobeXMPScript"; // brand-ok: the library name scripts load
 // https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/
 pub(crate) const XMP: &[&str] = &["XMPMeta", "XMPFile", "XMPUtils", "XMPConst", "XMPDateTime"];
+/// The XMP objects VectorCraft's scripts have (`crates/js/src/xmp_classes.rs`), apart from `XMPFile`.
+pub(crate) const XMP_LANGUAGE: &[&str] = &["XMPMeta", "XMPUtils", "XMPConst", "XMPDateTime"];
+/// The XMP object that reads and writes files.
+pub(crate) const XMP_FILE: &str = "XMPFile";
 // https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/
 pub(crate) const XML: &[&str] = &["XML", "XMLList"];
 // The operators a script can define for its own classes:
@@ -79,7 +91,12 @@ pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "
 // Document methods that write the file they are given, or files in the folder they are given:
 // https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
 // https://www.indesignjs.de/indesignapi/illustrator/Document.html (exportForScreens)
-pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "imageCapture", "saveAs", "exportForScreens"];
+pub(crate) const DOM_FILE_WRITES: &[&str] =
+    &["exportFile", "exportVariables", "imageCapture", "saveAs", "exportForScreens", "exportPerspectiveGridPreset"];
+// The document method that adds the perspective grid presets of a file to the saved ones, which are kept
+// with the preferences. A call of any object's method with this name counts:
+// https://web.archive.org/web/20160410101607/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2014/Illustrator%20Scripting%20Reference%20-%20JavaScript.pdf
+pub(crate) const DOM_PRESET_IMPORT: &str = "importPerspectiveGridPreset";
 // Application methods that read the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_FILE_READS: &[&str] = &["open"];
 
@@ -250,6 +267,7 @@ features! {
     DynamicCode "dynamicCode" Language,
     E4x "e4x" Language,
     ExternalObject "externalObject" HostOnly,
+    ExternalObjectXmp "externalObject.xmp" Language,
     FileDialog "file.dialog" Files,
     FileExecute "file.execute" Files,
     FileObjects "file.objects" Files,
@@ -271,5 +289,6 @@ features! {
     Socket "socket" HostOnly,
     UnitValue "unitValue" Language,
     Xml "xml" Language,
-    Xmp "xmp" HostOnly,
+    Xmp "xmp" Language,
+    XmpFile "xmp.file" Files,
 }

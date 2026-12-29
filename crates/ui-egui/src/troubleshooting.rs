@@ -1,8 +1,9 @@
 //! Help › Copy Troubleshooting Info (`help.copyTroubleshootingInfo`): puts the text the host
 //! gives ([`crate::Services::troubleshooting`]) on the clipboard for a bug report. The desktop app
 //! gives the platform, the graphics processor, recent commands and frame times, and the hang reports
-//! of this session and the one before (its `hang_watch` module); without the service the text is
-//! the version only.
+//! of this session and the one before (its `hang_watch` module), and the crash log entries that no
+//! earlier launch reported (its `crash_notice` module); without the service the text is the version
+//! only.
 
 use serde_json::{Value, json};
 
@@ -15,6 +16,16 @@ pub const COPIED: &str = "Copied the troubleshooting info";
 /// answered again.
 pub const LAST_SESSION_STOPPED: &str =
     "The last session of VectorCraft stopped responding before it closed. Help › Copy Troubleshooting Info copies the details for a bug report";
+
+/// The status message at launch when the crash log has entries that no earlier launch reported.
+pub const EARLIER_SESSION_ERROR: &str =
+    "An earlier session of VectorCraft recorded an internal error in its crash log. Help › Copy Troubleshooting Info copies it for a bug report";
+
+/// The key of the frame's temporary data that the status bar sets when it drew
+/// [`EARLIER_SESSION_ERROR`].
+pub fn earlier_session_error_drawn() -> egui::Id {
+    egui::Id::unique("troubleshooting.earlierSessionErrorDrawn")
+}
 
 /// The text the command copies.
 pub fn text(app: &VectorcraftApp) -> String {
@@ -37,6 +48,11 @@ pub fn copy(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// Tell the user, at launch, that the last session stopped responding and was closed.
 pub fn last_session_stopped(app: &mut VectorcraftApp) {
     app.status(LAST_SESSION_STOPPED);
+}
+
+/// Tell the user, at launch, that the crash log has entries no earlier launch reported.
+pub fn earlier_session_error(app: &mut VectorcraftApp) {
+    app.status(EARLIER_SESSION_ERROR);
 }
 
 #[cfg(test)]

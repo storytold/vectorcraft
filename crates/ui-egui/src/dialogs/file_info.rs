@@ -17,10 +17,10 @@ use craft::host::{Host, PickId, PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup, Rating};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger, clicked};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::Divider;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Stack;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -279,52 +279,60 @@ impl FileInfoDialog {
         std::mem::take(&mut self.templates.requests)
     }
 
-    /// The rows of the form.
+    /// The rows of the form. The rows above the boxes, and the rows in each box, share one label column, so their
+    /// controls start at one x. The text fields, Keywords and Copyright Status fill their rows; Rating and the dates
+    /// keep their own width.
     fn rows(ui: &mut egui::Ui, fields: &mut Info) {
-        for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
-            text_row(ui, fields, key, label, 1);
-        }
-        text_row(ui, fields, "description", tl!("Description:"), 3);
-        let mut stars = fields.get("rating").and_then(Value::as_u64).and_then(|r| u8::try_from(r).ok()).unwrap_or(0);
-        let shown = stars;
-        Field::new(tl!("Rating:")).show(ui, |ui, _| {
-            Rating::new(Bind::bound(&mut stars), MAX_RATING).show(ui);
-        });
-        if stars != shown {
-            fields.insert("rating".into(), json!(stars));
-        }
-        let mut list = keywords(fields);
-        Field::new(tl!("Keywords:")).show(ui, |ui, _| {
-            ChipField::new(tl!("Keywords:"), Bind::bound(&mut list)).show(ui);
-        });
-        let list = merge_keywords(Vec::new(), list.iter().map(String::as_str));
-        if list != keywords(fields) {
-            fields.insert("keywords".into(), json!(list));
-        }
-        GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
-            let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
-            let mut status = text_of(fields, "copyrightStatus");
-            let shown = status.clone();
-            Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
-                Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).show(ui);
-            });
-            if status != shown {
-                fields.insert("copyrightStatus".into(), json!(status));
+        FieldGroup::new(tl!("File Info")).show(ui, |ui, _| {
+            for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
+                text_row(ui, fields, key, label, 1);
             }
-            text_row(ui, fields, "copyrightNotice", tl!("Copyright Notice:"), 2);
-            text_row(ui, fields, "copyrightUrl", tl!("Copyright Info URL:"), 1);
+            text_row(ui, fields, "description", tl!("Description:"), 3);
+            let mut stars = fields.get("rating").and_then(Value::as_u64).and_then(|r| u8::try_from(r).ok()).unwrap_or(0);
+            let shown = stars;
+            Field::new(tl!("Rating:")).show(ui, |ui, _| {
+                Rating::new(Bind::bound(&mut stars), MAX_RATING).show(ui);
+            });
+            if stars != shown {
+                fields.insert("rating".into(), json!(stars));
+            }
+            let mut list = keywords(fields);
+            Field::new(tl!("Keywords:")).show(ui, |ui, _| {
+                ChipField::new(tl!("Keywords:"), Bind::bound(&mut list)).show(ui);
+            });
+            let list = merge_keywords(Vec::new(), list.iter().map(String::as_str));
+            if list != keywords(fields) {
+                fields.insert("keywords".into(), json!(list));
+            }
+        });
+        GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
+            FieldGroup::new(tl!("Copyright")).show(ui, |ui, _| {
+                let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
+                let mut status = text_of(fields, "copyrightStatus");
+                let shown = status.clone();
+                Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
+                    Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).sizing(Sizing::FillWidth).show(ui);
+                });
+                if status != shown {
+                    fields.insert("copyrightStatus".into(), json!(status));
+                }
+                text_row(ui, fields, "copyrightNotice", tl!("Copyright Notice:"), 2);
+                text_row(ui, fields, "copyrightUrl", tl!("Copyright Info URL:"), 1);
+            });
         });
         GroupBox::new(tl!("Dates"), None).show(ui, |ui, _| {
-            for (key, label) in [("created", tl!("Created:")), ("modified", tl!("Modified:"))] {
-                // ISO 8601 UTC from the engine, shown as "2026-10-05 14:03:00 UTC".
-                let shown = fields
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map_or_else(|| "—".to_string(), |s| format!("{} UTC", s.replace('T', " ").trim_end_matches('Z')));
-                Field::new(label).show(ui, |ui, _| {
-                    SelectableText::new(label, &shown).show(ui);
-                });
-            }
+            FieldGroup::new(tl!("Dates")).show(ui, |ui, _| {
+                for (key, label) in [("created", tl!("Created:")), ("modified", tl!("Modified:"))] {
+                    // ISO 8601 UTC from the engine, shown as "2026-10-05 14:03:00 UTC".
+                    let shown = fields
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map_or_else(|| "—".to_string(), |s| format!("{} UTC", s.replace('T', " ").trim_end_matches('Z')));
+                    Field::new(label).show(ui, |ui, _| {
+                        SelectableText::new(label, &shown).show(ui);
+                    });
+                }
+            });
         });
     }
 }
@@ -349,12 +357,12 @@ fn ask_import(templates: &mut Templates, import: &Option<Info>, mode: &'static s
     }
 }
 
-/// A text row `label` over the string under `key`, `lines` lines tall.
+/// A text row `label` over the string under `key`, `lines` lines tall. The field ends at the end edge of the form.
 fn text_row(ui: &mut egui::Ui, fields: &mut Info, key: &str, label: &'static str, lines: usize) {
     let mut text = text_of(fields, key);
     let shown = text.clone();
     Field::new(label).show(ui, |ui, _| {
-        let field = TextField::new(label, Bind::bound(&mut text));
+        let field = TextField::new(label, Bind::bound(&mut text)).sizing(Sizing::FillWidth);
         if lines > 1 {
             field.lines(lines).show(ui)
         } else {
@@ -501,6 +509,8 @@ impl StackDialog for FileInfoDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(value, keyword);
+
     /// Sets a field of the form, or the keyword being typed. The dates are read only; `file.info` judges the values at OK.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field == PENDING {
@@ -536,7 +546,7 @@ fn has_templates_folder(app: &VectorcraftApp) -> bool {
 fn show_folder(app: &mut VectorcraftApp) -> Result<(), String> {
     let r = app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
     let folder = r["folder"].as_str().ok_or("no metadata templates folder here")?.to_string();
-    crate::io::open_in_app(app, &folder)
+    crate::io::open_in_app(app, "Templates Folder", &folder)
 }
 
 /// The templates `file.info.templates` lists as `(label, file)`, and the folder they are in.
@@ -576,15 +586,19 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     }
     // The save pick does not ask about the completed name.
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
-    let save = {
-        let path = path.clone();
-        move |app: &mut VectorcraftApp| app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
-    };
-    if path != picked && std::path::Path::new(&path).exists() {
-        file_asks::ask_replace(app, &path, &picked, save);
-        return Ok(());
-    }
-    save(app).map(|_| ())
+    let there = std::path::Path::new(&path).exists();
+    crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
+        let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
+        let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
+        let write = move |app: &mut VectorcraftApp, path: &str| {
+            if let Some(drawing) = asked_in {
+                file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+            }
+            app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+        };
+        crate::io::save::write_asking_for_source(app, path, source, write, |_, _, saved| Ok(saved))
+    })
+    .map(|_| ())
 }
 
 /// A save pick for a metadata template, suggesting `name`.
@@ -701,6 +715,17 @@ mod tests {
     fn set(app: &VectorcraftApp, field: &str, value: serde_json::Value) -> Result<(), String> {
         let ctx = app.ui_ctx.clone().unwrap_or_default();
         app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), field, value))
+    }
+
+    /// A refused batch leaves out a field that the dialog did not have.
+    #[test]
+    fn a_refused_batch_adds_no_field() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        let before = with_dialog(&app, |d| d.value.clone()).unwrap();
+        crate::dialogs::batch::refused_in::<FileInfoDialog>(&app, &[("note", json!("Draft")), ("created", json!("now"))]);
+        assert_eq!(with_dialog(&app, |d| d.value.clone()), Some(before));
     }
 
     #[test]

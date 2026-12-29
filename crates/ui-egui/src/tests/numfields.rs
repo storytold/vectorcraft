@@ -13,13 +13,12 @@ use egui::{Key, Modifiers};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::scrub::window;
 use crate::{VectorcraftApp, fields}; // PLAN: assumed `fields` is the module of wg.S8
+
+include!("../tests/support/tests/numfields.rs");
 
 /// Points per inch of the documents the fields below measure.
 const PPI: f64 = 72.0;
-/// How far two lengths may differ and still count as the same.
-const SAME: f64 = 1e-6;
 
 /// A length field keeping `start` points and showing `lengths`, with the codec `codec` builds from the env's units (it
 /// reads the shown unit, as a length field's codec does): focus it, replace its text with `text` and press Enter. → The
@@ -51,6 +50,27 @@ fn a_percentage_typed_in_a_field_is_a_share_of_the_value_before_it() {
     assert!((got - want).abs() < SAME, "{got} points, not {want}");
 }
 
+/// #11356: a size field shows a length with the document unit's decimals, four in millimeters and three in points.
+#[test]
+fn a_size_field_shows_the_document_units_decimals() {
+    let shown = |unit: UnitKind| {
+        let lengths = LengthUnits::new(UnitKind::Points, unit, PPI);
+        let mut fixture = Fixture::new(move |ui| {
+            fields::size_field(ui, "Width", Some(100.1234), lengths).id_salt("width").show(ui);
+        });
+        fixture.settle();
+        fixture.texts().iter().map(|t| t.text.clone()).collect::<Vec<_>>()
+    };
+    let mm = shown(UnitKind::Millimetres);
+    assert!(mm.windows(2).any(|t| t == ["35.3213", "mm"]), "millimeters show four decimals: {mm:?}");
+    let pt = shown(UnitKind::Points);
+    assert!(pt.windows(2).any(|t| t == ["100.123", "pt"]), "points show three decimals: {pt:?}");
+    for (kind, suffix) in [(UnitKind::Q, "Q"), (UnitKind::Ha, "H")] {
+        let text = shown(kind);
+        assert!(text.windows(2).any(|pair| pair == ["141.285", suffix]), "{kind:?} shows three decimals: {text:?}");
+    }
+}
+
 /// Preferences › Units › Numbers Without Units Are Points (#394): on (the default), a bare number typed into a picas
 /// field is points and a typed unit still wins; off, it is picas. Any other unit's field reads it in its own unit.
 #[test]
@@ -80,36 +100,4 @@ fn bare_numbers_in_picas_fields_are_points_when_the_preference_says_so() {
         let got = read(on, shown, text);
         assert!((got - want).abs() < SAME, "{why}: `{text}` gave {got}, not {want}");
     }
-}
-
-/// Text typed into the Transform panel's W field is committed in the frame of a press elsewhere, before the canvas
-/// acts on the press: a click that selects another object must not get the typed value.
-#[test]
-fn a_press_on_the_canvas_commits_to_the_object_being_edited() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 400, "height": 300})).expect("a document");
-    // The big rectangle first, so the small one drawn after it is the selection; the click below lands on the big one.
-    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 300})).expect("the big rectangle");
-    let big = app.session.doc().map(|d| d.selection.objects.clone()).expect("a document");
-    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).expect("the small rectangle");
-    let small = app.session.doc().map(|d| d.selection.objects.clone()).expect("a document");
-    let width = |app: &VectorcraftApp, ids: &_| app.session.transform_box(ids).map(|b| b.rect.width());
-    assert_eq!(width(&app, &small), Some(100.0));
-
-    let app = Rc::new(RefCell::new(app));
-    let shared = app.clone();
-    let mut fixture = Fixture::new(move |ui| window(&mut shared.borrow_mut(), ui));
-    // A window as large as the scrub tests', with the docked Transform panel; the fixture's own room is too small for it.
-    fixture.room(egui::vec2(1600.0, 900.0)).settle();
-    // The W field shows the label "W" and is named "Width"; a click on it focuses the field.
-    let label = fixture.by_label("Width").expect("the Transform panel shows the W field");
-    fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text("42").idle(1);
-    // A point of the big rectangle away from the small one, where the canvas shows it.
-    let canvas = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(250.0, 200.0));
-    fixture.click_at(canvas).idle(3);
-
-    let app = app.borrow();
-    assert_eq!(width(&app, &small), Some(42.0), "the typed value went to the object being edited");
-    assert_eq!(width(&app, &big), Some(400.0), "the object the press selected is unchanged");
-    assert_eq!(app.session.doc().ok().map(|d| d.selection.objects.clone()), Some(big), "the press selected the other object");
 }

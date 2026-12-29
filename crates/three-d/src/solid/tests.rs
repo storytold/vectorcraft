@@ -288,11 +288,13 @@ fn a_bevel_cuts_sharp_corners_square() {
                 if far > 15.0 {
                     far_cases.push(format!("{name} inside {inside} {shape:?}: a point {far} pt from the art"));
                 }
+                assert!(!f.is_empty());
                 assert!(f.iter().all(|f| f.normal.iter().all(|v| v.is_finite())), "{name} inside {inside} {shape:?}");
             }
             // Turned, every face still has a normal it can be lit and sorted by.
             let o = Extrude { bevel: Some(Bevel { inside, ..bevel }), ..Extrude::default() };
             let f = extrude(&p, FillRule::NonZero, b, o, View::default()).unwrap();
+            assert!(!f.is_empty());
             assert!(f.iter().all(|f| f.normal.iter().all(|v| v.is_finite()) && f.brightness.is_finite()), "{name} inside {inside}");
         }
     }
@@ -462,7 +464,8 @@ fn inflate_marks_where_each_piece_lies_in_the_art_for_graphics() {
     let (p, r) = shape(&square(0.0, 0.0, 100.0));
     let on = |o: Inflate, view: View| inflate(&p, FillRule::EvenOdd, r, Inflate { map_surface: true, ..o }, view).unwrap();
     // Without the request no piece carries a surface point.
-    assert!(inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap().iter().all(|f| f.surface.is_none() && f.membrane.is_none()));
+    let f = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap();
+    assert!(!f.is_empty() && f.iter().all(|f| f.surface.is_none() && f.membrane.is_none()));
     // Straight on, every piece is a front triangle whose corners lie where the art does, as
     // offsets from the center of the bounds, and together they cover the shape.
     let f = on(Inflate::default(), front());
@@ -1235,7 +1238,7 @@ fn an_open_flat_front_seen_from_behind_is_drawn_under_the_walls() {
     let ahead = inflate(&p, FillRule::EvenOdd, b, o, View { rotation_x: -20.0, rotation_y: 30.0, ..front() }).unwrap();
     assert!(ahead.last().is_some_and(|f| f.depth == f64::MAX), "from in front, the front is drawn last");
     let behind = inflate(&p, FillRule::EvenOdd, b, o, View { rotation_x: -20.0, rotation_y: 150.0, ..front() }).unwrap();
-    assert!(behind.iter().all(|f| f.depth < f64::MAX));
+    assert!(!behind.is_empty() && behind.iter().all(|f| f.depth < f64::MAX));
     let (gap, at) = worst_misorder(&behind, 120);
     assert!(gap < 1.0, "{gap} pt behind at {at:?}");
 }
@@ -1426,7 +1429,7 @@ fn crossing_contours_make_one_outline() {
     ]);
     let b = k.bounds().unwrap();
     for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-        let filled = vectorcraft_pathops::area(&k, rule);
+        let filled = craft_pathops::area(&k, rule);
         assert!(close(area(&plane(&k, rule, b, front()).unwrap()), filled, 1e-6), "{rule:?}: Rotate");
         let f = extrude(&k, rule, b, Extrude::default(), front()).unwrap();
         assert_eq!(f.len(), 1, "{rule:?}: straight on, only the front cap shows");
@@ -1436,7 +1439,7 @@ fn crossing_contours_make_one_outline() {
         assert!(close(area(&puffed), filled, filled * 1e-3), "{rule:?}: Inflate's front, {} against {filled}", area(&puffed));
     }
     // The filled area is the union's: the stem, the arm past it and the leg past the arm.
-    assert!(close(vectorcraft_pathops::area(&k, FillRule::NonZero), 20.0 * 100.0 + 40.0 * 20.0 + 20.0 * 50.0 - 10.0 * 10.0, 1e-6));
+    assert!(close(craft_pathops::area(&k, FillRule::NonZero), 20.0 * 100.0 + 40.0 * 20.0 + 20.0 * 50.0 - 10.0 * 10.0, 1e-6));
 }
 
 /// Resolving overlaps keeps every contour that fills area, however narrow: a hairline beside a
@@ -1553,10 +1556,7 @@ fn flat_invalid_and_refused_profiles() {
         })
         .collect();
     let star = PathData::new(vec![craft_geom::SubPath::polyline(&star, true)]);
-    assert_eq!(
-        vectorcraft_pathops::try_unite_all_with(&[(&star, FillRule::NonZero)], rings::DEBRIS),
-        Err(vectorcraft_pathops::PathOpsError::TooComplex)
-    );
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&star, FillRule::NonZero)], rings::DEBRIS), Err(craft_pathops::PathOpsError::TooComplex));
     let b = star.bounds().unwrap();
     let drawn: f64 =
         rings::rings(&star, FillRule::NonZero, b.width().max(b.height()), usize::MAX).unwrap().iter().map(|r| rings::signed_area(r)).sum();
@@ -1695,7 +1695,7 @@ fn flat_far_and_too_large_merges() {
             Err("The shape is too complex for a 3D effect".into()),
             "{rule:?}"
         );
-        let expected = vectorcraft_pathops::area(&grid, rule);
+        let expected = craft_pathops::area(&grid, rule);
         assert!(close(area(&extrude(&grid, rule, b, Extrude::default(), front()).unwrap()), expected, 1e-6), "{rule:?}: Extrude & Bevel");
         assert!(!inflate(&grid, rule, b, Inflate::default(), front()).unwrap().is_empty(), "{rule:?}: Inflate");
         assert!(close(area(&plane(&grid, rule, b, front()).unwrap()), expected, 1e-6), "{rule:?}: Rotate");
@@ -1733,7 +1733,7 @@ fn meets_within_twice_the_boolean_tolerance() {
     };
     let apart = tri(1.4e-6 * std::f64::consts::SQRT_2);
     assert!(meets(&apart));
-    assert_eq!(vectorcraft_pathops::try_unite_all_with(&[(&apart, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&apart, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
     let cap = plane(&apart, FillRule::NonZero, apart.bounds().unwrap(), front()).unwrap();
     assert_eq!(cap.iter().map(|f| f.contours.len()).sum::<usize>(), 2);
     assert!(close(area(&cap), 100.0, 1e-3), "both kept");
@@ -1749,7 +1749,7 @@ fn meets_within_twice_the_boolean_tolerance() {
         craft_geom::SubPath::polyline(&[Point::new(10.0 + g, lift), Point::new(10.0 + g, 10.0 + lift), Point::new(g, 10.0 + lift)], true),
     ]);
     assert!(!meets(&past));
-    assert_eq!(vectorcraft_pathops::try_unite_all_with(&[(&past, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
+    assert_eq!(craft_pathops::try_unite_all_with(&[(&past, FillRule::NonZero)], rings::DEBRIS).map(|p| p.subpaths.len()), Ok(2));
     // Near the origin, contours a few millionths apart stay apart and skip the boolean.
     assert!(!meets(&PathData::new(vec![rect(0.0, 0.0, 10.0, 10.0), rect(10.0 + 2.2e-6, 0.0, 20.0, 10.0)])));
     // What the boolean is given decides the tolerance: an open subpath's end handles (closed

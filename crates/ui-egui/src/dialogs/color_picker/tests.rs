@@ -2,361 +2,9 @@ use craft::color_ui::ui::{ScreenPickGesture, StillCapture};
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::panels::color::printable_display;
 
-fn app() -> (VectorcraftApp, egui::Context) {
-    let ctx = crate::testing::ui_context();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.ui_ctx = Some(ctx.clone());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    (app, ctx)
-}
-
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let mut out = ctx.run_ui(Default::default(), |ui| super::pump(app, ui.ctx()));
-    out.textures_delta.clear();
-}
-
-fn fill_hex(app: &VectorcraftApp) -> String {
-    crate::panels::current_paints(app).0.color().unwrap().to_hex()
-}
-
-fn id(app: &VectorcraftApp) -> DialogId {
-    app.color_dialogs.pickers.last().unwrap().id
-}
-
-/// `ui.dialog.set {field: "color"}` on the newest picker, then a pass.
-fn set_hex(app: &mut VectorcraftApp, ctx: &egui::Context, hex: &str) {
-    let id = id(app);
-    app.dialogs().unwrap().with(|h| h.set_json_field(ctx, id, "color", json!(hex)).unwrap());
-    frame(app, ctx);
-}
-
-fn ok(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let id = id(app);
-    assert!(app.dialogs().unwrap().with(|h| h.confirm_by_id(ctx, id)));
-    frame(app, ctx);
-}
-
-fn cancel(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let id = id(app);
-    assert!(app.dialogs().unwrap().with(|h| h.cancel_by_id(ctx, id)));
-    frame(app, ctx);
-}
-
-fn undo_len(app: &VectorcraftApp) -> usize {
-    app.session.doc().unwrap().history.undo.len()
-}
-
-fn artboard_color(app: &VectorcraftApp) -> Option<Color> {
-    app.session.doc().unwrap().doc.artboards[1].color
-}
-
-fn two_documents_with_artboards() -> (VectorcraftApp, egui::Context) {
-    let (mut app, ctx) = app();
-    app.run("artboard.new", json!({})).unwrap();
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("artboard.new", json!({})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    (app, ctx)
-}
-
-/// The fill (or stroke) colour of the active document's selection.
-fn paint_hex(app: &VectorcraftApp, stroke: bool) -> Option<String> {
-    let (fill, line) = crate::panels::current_paints(app);
-    if stroke { line } else { fill }.color().map(|c| c.to_hex())
-}
-
-/// Two documents, each with a selected rectangle; the first is active.
-fn two_documents_with_selected_art() -> (VectorcraftApp, egui::Context) {
-    let (mut app, ctx) = app();
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    (app, ctx)
-}
-
-fn picker_params(stroke: bool) -> Value {
-    json!({ "stroke": stroke })
-}
-
-#[test]
-fn fill_and_stroke_pickers_preview_only_in_their_opening_document() {
-    for stroke in [false, true] {
-        let (mut app, ctx) = two_documents_with_selected_art();
-        app.run("ui.colorPicker", picker_params(stroke)).unwrap();
-        set_hex(&mut app, &ctx, "#ff0000");
-        assert_eq!(paint_hex(&app, stroke).as_deref(), Some("#ff0000"), "the opening document previews");
-
-        app.run("document.activate", json!({"index": 1})).unwrap();
-        let other = app.session.doc().unwrap().doc.layers.clone();
-        let before = undo_len(&app);
-        set_hex(&mut app, &ctx, "#00ff00");
-        assert_eq!(app.session.doc().unwrap().doc.layers, other, "the other document never previews the color");
-        assert!(!app.session.in_interaction());
-        assert_eq!(undo_len(&app), before);
-
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        assert_ne!(paint_hex(&app, stroke).as_deref(), Some("#ff0000"), "leaving the source rolled its preview back");
-        let before = undo_len(&app);
-        ok(&mut app, &ctx);
-        assert_eq!(paint_hex(&app, stroke).as_deref(), Some("#00ff00"), "OK back in the opening document applies");
-        assert_eq!(undo_len(&app), before + 1);
-    }
-}
-
-#[test]
-fn confirming_a_fill_or_stroke_picker_in_another_document_leaves_both_unchanged() {
-    for stroke in [false, true] {
-        let (mut app, ctx) = two_documents_with_selected_art();
-        let source = app.session.doc().unwrap().doc.layers.clone();
-        let source_undo = undo_len(&app);
-        app.run("ui.colorPicker", json!({"stroke": stroke, "color": "#00ff00"})).unwrap();
-        frame(&mut app, &ctx);
-        app.run("document.activate", json!({"index": 1})).unwrap();
-        let destination = app.session.doc().unwrap().doc.layers.clone();
-        let destination_undo = undo_len(&app);
-        ok(&mut app, &ctx);
-        assert_eq!(app.ui.status, "The active document changed while the Color Picker was open");
-        assert_eq!(app.session.doc().unwrap().doc.layers, destination);
-        assert_eq!(undo_len(&app), destination_undo);
-
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        assert_eq!(app.session.doc().unwrap().doc.layers, source);
-        assert_eq!(undo_len(&app), source_undo);
-    }
-}
-
-#[test]
-fn canceling_a_fill_or_stroke_picker_preserves_the_other_documents_interaction() {
-    for stroke in [false, true] {
-        let (mut app, ctx) = two_documents_with_selected_art();
-        app.run("ui.colorPicker", picker_params(stroke)).unwrap();
-        set_hex(&mut app, &ctx, "#ff0000");
-        app.run("document.activate", json!({"index": 1})).unwrap();
-        app.begin_interaction("Other edit").unwrap();
-        app.session.preview("paint.setFill", &json!({"color": "#445566"})).unwrap();
-
-        cancel(&mut app, &ctx);
-        assert!(app.session.in_interaction(), "the current document keeps its own interaction");
-        assert_eq!(paint_hex(&app, false).as_deref(), Some("#445566"));
-    }
-}
-
-#[test]
-fn a_picker_opened_without_a_document_leaves_a_document_opened_later_unchanged() {
-    let ctx = crate::testing::ui_context();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.ui_ctx = Some(ctx.clone());
-    app.run("ui.colorPicker", json!({"color": "#00ff00"})).unwrap();
-    frame(&mut app, &ctx);
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    let art = app.session.doc().unwrap().doc.layers.clone();
-    let steps = undo_len(&app);
-    ok(&mut app, &ctx);
-    assert_eq!(app.ui.status, "The active document changed while the Color Picker was open");
-    assert_eq!(app.session.doc().unwrap().doc.layers, art);
-    assert_eq!(undo_len(&app), steps);
-}
-
-#[test]
-fn a_fill_or_stroke_picker_leaves_a_reverted_document_unchanged() {
-    for stroke in [false, true] {
-        let (mut app, ctx) = app();
-        let dir = vectorcraft_testkit::TempDir::new("paint-picker-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        app.run("ui.colorPicker", picker_params(stroke)).unwrap();
-        set_hex(&mut app, &ctx, "#abcdef");
-        assert_eq!(paint_hex(&app, stroke).as_deref(), Some("#abcdef"));
-
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        app.run("select.all", json!({})).unwrap();
-        let restored = app.session.doc().unwrap().doc.layers.clone();
-        let steps = undo_len(&app);
-        frame(&mut app, &ctx);
-        ok(&mut app, &ctx);
-        assert!(app.ui.status.contains("document was reverted"));
-        assert_eq!(app.session.doc().unwrap().doc.layers, restored);
-        assert_eq!(undo_len(&app), steps);
-    }
-}
-
-/// The selected art takes each colour as it is picked; OK keeps the last as one undo step and
-/// Cancel puts the art back.
-#[test]
-fn the_selection_shows_the_colour_live() {
-    let (mut app, ctx) = app();
-    let before = undo_len(&app);
-    app.run("ui.colorPicker", json!({})).unwrap();
-    frame(&mut app, &ctx);
-    assert!(!app.session.in_interaction(), "nothing previews before the colour changes");
-    for hex in ["#ff0000", "#00ff00"] {
-        set_hex(&mut app, &ctx, hex);
-        assert_eq!(fill_hex(&app), hex, "live, before OK");
-    }
-    ok(&mut app, &ctx);
-    assert_eq!(fill_hex(&app), "#00ff00");
-    assert_eq!(undo_len(&app), before + 1, "one step");
-    app.run("ui.colorPicker", json!({})).unwrap();
-    set_hex(&mut app, &ctx, "#0000ff");
-    assert_eq!(fill_hex(&app), "#0000ff");
-    cancel(&mut app, &ctx);
-    assert_eq!(fill_hex(&app), "#00ff00");
-    assert_eq!(undo_len(&app), before + 1);
-}
-
-/// Opened for an artboard, the picker shows each colour on its paper, with the art's fill unchanged.
-#[test]
-fn an_artboard_shows_its_background_color_live() {
-    let (mut app, ctx) = app();
-    app.run("select.set", json!({"ids": []})).unwrap();
-    app.run("artboard.new", json!({})).unwrap();
-    let art = app.session.doc().unwrap().doc.layers.clone();
-    let before = undo_len(&app);
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    frame(&mut app, &ctx);
-    assert!(!app.session.in_interaction(), "nothing previews before the color changes");
-    for hex in ["#ff0000", "#00ff00"] {
-        set_hex(&mut app, &ctx, hex);
-        assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some(hex), "live, before OK");
-    }
-    ok(&mut app, &ctx);
-    assert_eq!(undo_len(&app), before + 1, "one step");
-    assert_eq!(app.session.doc().unwrap().doc.layers, art, "the art keeps its fill");
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    set_hex(&mut app, &ctx, "#0000ff");
-    cancel(&mut app, &ctx);
-    assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#00ff00"));
-    assert!(app.run("ui.colorPicker", json!({"artboard": 9})).is_err());
-}
-
-#[test]
-fn the_artboard_picker_previews_only_in_its_opening_document() {
-    let (mut app, ctx) = two_documents_with_artboards();
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    set_hex(&mut app, &ctx, "#ff0000");
-    assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#ff0000"));
-
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    let before = undo_len(&app);
-    set_hex(&mut app, &ctx, "#00ff00");
-    assert_eq!(artboard_color(&app), None, "the other document never previews the color");
-    assert!(!app.session.in_interaction());
-    assert_eq!(undo_len(&app), before);
-
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    assert_eq!(artboard_color(&app), None, "leaving the source rolled its preview back");
-    let before = undo_len(&app);
-    ok(&mut app, &ctx);
-    assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#00ff00"));
-    assert_eq!(undo_len(&app), before + 1);
-}
-
-#[test]
-fn confirming_an_artboard_picker_in_another_document_leaves_both_unchanged() {
-    let (mut app, ctx) = two_documents_with_artboards();
-    let source_undo = undo_len(&app);
-    app.run("ui.colorPicker", json!({"artboard": 1, "color": "#00ff00"})).unwrap();
-    frame(&mut app, &ctx);
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    let destination_undo = undo_len(&app);
-    ok(&mut app, &ctx);
-    assert_eq!(app.ui.status, "The active document changed while the Color Picker was open");
-    assert_eq!(artboard_color(&app), None);
-    assert_eq!(undo_len(&app), destination_undo);
-
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    assert_eq!(artboard_color(&app), None);
-    assert_eq!(undo_len(&app), source_undo);
-}
-
-#[test]
-fn canceling_an_artboard_picker_preserves_the_other_documents_interaction() {
-    let (mut app, ctx) = two_documents_with_artboards();
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    set_hex(&mut app, &ctx, "#ff0000");
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    app.begin_interaction("Other edit").unwrap();
-    app.session.preview("artboard.setProps", &json!({"index": 1, "color": "#445566"})).unwrap();
-
-    cancel(&mut app, &ctx);
-    assert!(app.session.in_interaction(), "the current document keeps its own interaction");
-    assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#445566"));
-}
-
-#[test]
-fn artboard_pickers_for_the_same_index_in_different_documents_have_separate_instances() {
-    let (mut app, _) = two_documents_with_artboards();
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    let first = id(&app);
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    assert_ne!(id(&app), first);
-    assert_eq!(app.color_dialogs.pickers.len(), 2);
-}
-
-/// OK on an untouched picker for an artboard without a color leaves it without one and adds no
-/// undo step; a white the opener passes as `color` is set.
-#[test]
-fn an_untouched_picker_leaves_an_artboard_without_a_color() {
-    let (mut app, ctx) = app();
-    app.run("artboard.new", json!({})).unwrap();
-    let before = undo_len(&app);
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    frame(&mut app, &ctx);
-    ok(&mut app, &ctx);
-    assert_eq!(artboard_color(&app), None, "no color");
-    assert_eq!(undo_len(&app), before, "no undo step");
-    app.run("ui.colorPicker", json!({"artboard": 1, "color": "#ffffff"})).unwrap();
-    frame(&mut app, &ctx);
-    ok(&mut app, &ctx);
-    assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#ffffff"));
-    assert_eq!(undo_len(&app), before + 1);
-}
-
-/// The same for an RGB color in a CMYK document: kept untouched, CMYK once a color is picked.
-#[test]
-fn an_untouched_picker_keeps_an_artboards_rgb_color_in_a_cmyk_document() {
-    let (mut app, ctx) = app();
-    app.run("artboard.new", json!({})).unwrap();
-    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
-    app.run("artboard.setProps", json!({"index": 1, "color": "#ff0000"})).unwrap();
-    let start = artboard_color(&app);
-    assert!(matches!(start, Some(Color::Rgb { .. })), "set as RGB");
-    let before = undo_len(&app);
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    frame(&mut app, &ctx);
-    ok(&mut app, &ctx);
-    assert_eq!(artboard_color(&app), start, "the RGB color is kept");
-    assert_eq!(undo_len(&app), before, "no undo step");
-    app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-    set_hex(&mut app, &ctx, "#00ff00");
-    ok(&mut app, &ctx);
-    assert!(matches!(artboard_color(&app), Some(Color::Cmyk { .. })), "a picked color is set as CMYK");
-    assert_eq!(undo_len(&app), before + 1);
-}
-
-/// The opener's params reach the dialog and OK writes the fill or the stroke.
-#[test]
-fn open_set_hex_and_confirm_fills() {
-    let (mut app, ctx) = app();
-    app.run("ui.colorPicker", json!({})).unwrap();
-    set_hex(&mut app, &ctx, "#00ff00");
-    ok(&mut app, &ctx);
-    assert_eq!(fill_hex(&app), "#00ff00");
-    app.run("ui.colorPicker", json!({"stroke": true})).unwrap();
-    set_hex(&mut app, &ctx, "#3366cc");
-    ok(&mut app, &ctx);
-    assert_eq!(crate::panels::current_paints(&app).1.color().unwrap().to_hex(), "#3366cc");
-    assert!(app.run("ui.colorPicker", json!({"color": "nope"})).is_err());
-    app.run("ui.colorPicker", json!({"stroke": false, "color": {"c": 0, "m": 100, "y": 100, "k": 0}})).unwrap();
-    frame(&mut app, &ctx);
-    ok(&mut app, &ctx);
-    assert_eq!(crate::panels::current_paints(&app).0.color(), Some(Color::cmyk(0.0, 1.0, 1.0, 0.0)));
-}
+include!("../../tests/support/dialogs/color_picker/tests.rs");
 
 /// OK makes the picked fill or stroke color the Color Guide's base color; Cancel and an artboard's
 /// color leave the base as it is.
@@ -381,17 +29,6 @@ fn ok_makes_the_picked_color_the_color_guides_base() {
     assert_eq!(base(&app), "#2050a0", "an artboard's color leaves the base");
 }
 
-/// A confirmed colour in a CMYK document is CMYK.
-#[test]
-fn every_mode_draws_and_cmyk_documents_get_cmyk() {
-    let (mut app, ctx) = app();
-    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
-    app.run("ui.colorPicker", json!({"color": "#ff0000"})).unwrap();
-    frame(&mut app, &ctx);
-    ok(&mut app, &ctx);
-    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })));
-}
-
 /// The pipette's pick reaches the dialog, previews on the art, and Cancel restores the original.
 #[test]
 fn sampler_above_the_field_previews_and_cancel_restores_the_original() {
@@ -412,53 +49,27 @@ fn sampler_above_the_field_previews_and_cancel_restores_the_original() {
 }
 
 #[test]
-fn the_artboard_picker_leaves_restored_artboards_unchanged() {
-    for accept in [true, false] {
-        let (mut app, ctx) = app();
-        app.run("artboard.new", json!({})).unwrap();
-        app.run("artboard.setProps", json!({"index": 1, "color": "#123456"})).unwrap();
-        let dir = vectorcraft_testkit::TempDir::new("artboard-picker-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        app.run("artboard.setProps", json!({"index": 1, "color": "#ff0000"})).unwrap();
-        app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-        set_hex(&mut app, &ctx, "#abcdef");
-        assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#abcdef"));
+fn screen_sample_replaces_a_picked_swatch() {
+    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    assert_eq!(paint_of(&app, false), Paint::solid(ink));
 
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        let restored = artboard_color(&app);
-        assert_eq!(restored.map(|c| c.to_hex()).as_deref(), Some("#123456"));
-        let steps = undo_len(&app);
-        frame(&mut app, &ctx);
-        assert_eq!(artboard_color(&app), restored);
-        assert!(!app.session.in_interaction());
-        if accept {
-            ok(&mut app, &ctx);
-            assert!(app.ui.status.contains("document was reverted"));
-        } else {
-            app.begin_interaction("New drawing edit").unwrap();
-            cancel(&mut app, &ctx);
-            assert!(app.session.in_interaction());
-            app.session.cancel_interaction().unwrap();
-        }
-        assert_eq!(artboard_color(&app), restored);
-        assert_eq!(undo_len(&app), steps);
-
-        app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
-        set_hex(&mut app, &ctx, "#abcdef");
-        ok(&mut app, &ctx);
-        assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#abcdef"));
+    let owner = super::owner(id(&app));
+    assert_eq!(screen_color::hold(&mut app, &ctx, owner, ScreenPickGesture::Clicked), None);
+    assert!(app.screen_pick.busy());
+    let green = Srgba { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    for _ in 0..2 {
+        app.screen_pick.tick_with(&ctx, screen_color::target(&ctx), &|| Box::new(StillCapture::color(green)));
     }
-}
-
-fn gradient_stop_hexes(app: &VectorcraftApp, stroke: bool) -> Vec<String> {
-    let (fill, line) = crate::panels::current_paints(app);
-    let paint = if stroke { line } else { fill };
-    match paint {
-        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color.to_hex()).collect(),
-        other => panic!("expected gradient, got {other:?}"),
-    }
+    let sampled = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    frame(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), sampled, "the preview");
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), sampled, "OK");
 }
 
 #[test]
@@ -496,22 +107,200 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
 }
 
 #[test]
-fn unchanged_gradient_picker_ok_leaves_gradient_unchanged() {
+fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
     let (mut app, ctx) = app();
-    let stops = json!([
-        {"offset": 0, "color": "#112233"},
-        {"offset": 1, "color": "#445566"},
-    ]);
-    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    let before = undo_len(&app);
-
-    app.run("ui.colorPicker", json!({})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AAAA BBBB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    let pick = |app: &mut VectorcraftApp, anchor, caret| {
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+    };
+    pick(&mut app, 5, 9);
+    app.run("paint.setFill", json!({"color": "#8030c0"})).unwrap();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
     frame(&mut app, &ctx);
-    ok(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    let owner = app.session.proxy_source_id(false);
+    assert!(matches!(target, Target::GradientStop { .. }));
+    assert!(target.paint_row_problem(&app).is_none());
 
-    assert_eq!(gradient_stop_hexes(&app, false), vec!["#112233", "#445566"]);
-    assert_eq!(undo_len(&app), before);
+    pick(&mut app, 0, 4);
+    assert!(target.paint_row_problem(&app).is_none(), "the original gradient still shows");
+
+    pick(&mut app, 5, 9);
+    assert_eq!(app.session.proxy_source_id(false), owner, "the object and row stay the same");
+    assert_eq!(fill_hex(&app), "#8030c0");
+    assert!(target.paint_row_problem(&app).is_some());
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = undo_len(&app);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(undo_len(&app), steps);
+    assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.");
+}
+
+/// OK with the color left as it opened keeps a fill's or stroke's global or spot swatch, its tint
+/// and the document's undo history, and the paint still follows its swatch.
+#[test]
+fn unchanged_picker_ok_keeps_the_swatch_link_and_tint() {
+    for (spot, stroke, tint) in [(false, false, 100), (false, true, 40), (true, false, 40), (true, true, 100)] {
+        let (mut app, ctx) = app_with_ink(spot);
+        app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": tint})).unwrap();
+        let (paint, before) = (paint_of(&app, stroke), undo_len(&app));
+        assert!(matches!(&paint, Paint::Solid { swatch: Some(n), .. } if n == "Ink"));
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_of(&app, stroke), paint, "spot {spot} stroke {stroke} tint {tint}");
+        assert_eq!(undo_len(&app), before);
+        assert_eq!(app.ui.color_guide_spot.is_some(), spot, "the Color Guide's base is the spot color's tint");
+        app.run("swatch.edit", json!({"name": "Ink", "color": "#cc2200"})).unwrap();
+        assert_ne!(paint_of(&app, stroke).color(), paint.color(), "the paint follows its swatch");
+        if spot {
+            assert_eq!(crate::panels::color_guide::base_color(&app), paint_of(&app, stroke).color().unwrap());
+        }
+    }
+}
+
+/// CMYK inks picked over an RGB fill are a change, also when they show the fill's own color.
+#[test]
+fn ok_writes_inks_that_show_the_color_it_opened_with() {
+    let (mut app, ctx) = app();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let (id, start) = (id(&app), app.color_dialogs.pickers.last().unwrap().start);
+    let inks = PickedColor::cmyk(start, [0.0, 0.0, 0.0, 100.0]);
+    app.dialogs().unwrap().with(|h| h.get_mut_by_id::<ColorPickerDialog>(id).unwrap().set_color(inks));
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false).color(), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+}
+
+/// Picks the swatch `name` of the document in the Color Swatches view of the newest picker, then runs a pass.
+fn pick_swatch_named(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) {
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let index = open.view[0].2.iter().position(|swatch| swatch.name == name).unwrap();
+    let id = open.id;
+    app.dialogs().unwrap().with(|h| h.set_json_field(ctx, id, "swatch", json!([0, index])).unwrap());
+    frame(app, ctx);
+}
+
+/// A picked swatch reaches the art in its own values, also in the preview, and without a link to the swatch.
+#[test]
+fn a_picked_swatch_paints_in_its_own_values() {
+    let cmyk = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    let lab = Color::lab(55.0, 60.0, 35.0);
+    for (color, global, spot) in [(cmyk, false, false), (cmyk, true, false), (lab, true, true)] {
+        for stroke in [false, true] {
+            let case = format!("global {global}, spot {spot}, stroke {stroke}");
+            let (mut app, ctx) = app();
+            app.run("swatch.new", json!({"name": "Own", "color": color_json(&color), "global": global, "spot": spot})).unwrap();
+            app.run(set_cmd(stroke), json!({"color": "#808080"})).unwrap();
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            pick_swatch_named(&mut app, &ctx, "Own");
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color), "{case}: the preview");
+            ok(&mut app, &ctx);
+            assert_eq!(paint_of(&app, stroke), Paint::solid(color), "{case}: OK");
+        }
+    }
+}
+
+/// A gradient stop and an artboard take a picked swatch in its own values too.
+#[test]
+fn a_picked_swatch_keeps_its_values_on_a_gradient_stop_and_an_artboard() {
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    let (mut app, ctx) = app();
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
+    app.run("ui.colorPicker", json!({"artboard": 0})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    ok(&mut app, &ctx);
+    assert_eq!(app.session.doc().unwrap().doc.artboards[0].color, Some(ink));
+
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    ok(&mut app, &ctx);
+    let Paint::Gradient(paint) = paint_of(&app, false) else { panic!("the fill stays a gradient") };
+    assert_eq!(paint.gradient.stops.iter().map(|stop| stop.color).collect::<Vec<_>>(), [Color::WHITE, ink]);
+}
+
+/// OK on a swatch with the color the fill opened with keeps the fill and its link; one that only looks the same is a change.
+#[test]
+fn a_picked_swatch_is_compared_with_the_opening_color_in_its_own_values() {
+    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Ink", "color": color_json(&ink), "global": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Gray Black", "color": color_json(&Color::gray(1.0))})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink"})).unwrap();
+    let (linked, before) = (paint_of(&app, false), undo_len(&app));
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Ink");
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), linked, "the link stays");
+    assert_eq!(undo_len(&app), before, "no undo step");
+
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Gray Black");
+    assert_eq!(paint_of(&app, false), Paint::solid(Color::gray(1.0)), "the preview");
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), Paint::solid(Color::gray(1.0)));
+}
+
+/// Renames keep the opening color for comparison while OK resolves the current linked paint.
+/// Twelve fresh documents exercise both paint kinds and swatch kinds through three command routes.
+#[test]
+fn unchanged_picker_ok_follows_committed_swatch_renames() {
+    for stroke in [false, true] {
+        for spot in [false, true] {
+            for route in ["command", "batch", "session"] {
+                let (mut app, ctx) = app_with_ink(spot);
+                app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+                app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+                frame(&mut app, &ctx);
+                let start = app.color_dialogs.pickers.last().unwrap().start;
+                let params = json!({"name": "Ink", "newName": "Renamed", "color": "#cc2200"});
+                match route {
+                    "batch" => {
+                        app.run(
+                            "command.batch",
+                            json!({"commands": [
+                                {"command": "swatch.edit", "params": params},
+                                {"command": "swatch.edit", "params": {"name": "Renamed", "newName": "Final"}}
+                            ]}),
+                        )
+                        .unwrap();
+                    }
+                    "session" => {
+                        app.session.execute("swatch.edit", &params).unwrap();
+                        frame(&mut app, &ctx);
+                    }
+                    _ => {
+                        app.run("swatch.edit", params).unwrap();
+                    }
+                }
+                let expected = paint_of(&app, stroke);
+                let before = undo_len(&app);
+                assert_ne!(expected.color().map(|c| srgba(&c)), Some(start));
+                assert_eq!(app.color_dialogs.pickers.last().unwrap().start, start);
+                ok(&mut app, &ctx);
+                assert_eq!(paint_of(&app, stroke), expected, "{route}, stroke {stroke}, spot {spot}");
+                assert_eq!(app.ui.color_guide_base, expected.color());
+                assert_eq!(undo_len(&app), before);
+            }
+        }
+    }
 }
 
 #[test]
@@ -535,154 +324,147 @@ fn freeform_gradient_picker_edits_selected_point() {
 }
 
 #[test]
-fn gradient_picker_leaves_other_selected_gradients_unchanged() {
+fn freeform_gradient_picker_keeps_cmyk_swatch_values() {
     let (mut app, ctx) = app();
-    let id_a = app.session.doc().unwrap().selection.objects[0];
-    app.run(
-        "paint.setFill",
-        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}),
-    )
-    .unwrap();
-
-    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
-    let id_b = app.session.doc().unwrap().selection.objects[0];
-    app.run(
-        "paint.setFill",
-        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#00ff00"}]}}),
-    )
-    .unwrap();
-
-    app.run("select.all", json!({})).unwrap();
-    assert_eq!(app.session.proxy_source_id(false), Some((id_a, None)), "A is the first selected object (proxy owner)");
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-
-    app.run("ui.colorPicker", json!({})).unwrap();
-    frame(&mut app, &ctx);
-    set_hex(&mut app, &ctx, "#ff0000");
-    ok(&mut app, &ctx);
-
-    let stop_hexes = |id: NodeId| -> Vec<String> {
-        let doc = &app.session.doc().unwrap().doc;
-        let Paint::Gradient(g) = doc.node(id).unwrap().appearance.paint_at(None, true).unwrap() else {
-            panic!("expected gradient");
-        };
-        g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()
-    };
-    assert_eq!(stop_hexes(id_a), vec!["#ffffff", "#ff0000"]);
-    assert_eq!(stop_hexes(id_b), vec!["#0000ff", "#00ff00"]);
-}
-
-#[test]
-fn gradient_picker_edits_active_appearance_fill_row() {
-    let (mut app, ctx) = app();
-    let id = app.session.doc().unwrap().selection.objects[0];
-    // Lower fill (item 0): [#112233, #445566]; upper fill (item 2 after Stroke at 1): [#0000ff, #00ff00].
-    app.run(
-        "paint.setFill",
-        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]}}),
-    )
-    .unwrap();
-    app.run("appearance.addFill", json!({})).unwrap();
-    app.run(
-        "paint.setFill",
-        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#00ff00"}]}}),
-    )
-    .unwrap();
-
-    // Select the lower fill row (item 0) and stop 1.
-    app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-
-    app.run("ui.colorPicker", json!({})).unwrap();
-    frame(&mut app, &ctx);
-    set_hex(&mut app, &ctx, "#ff0000");
-    ok(&mut app, &ctx);
-
-    let row_hexes = |item: usize| -> Vec<String> {
-        let doc = &app.session.doc().unwrap().doc;
-        let Paint::Gradient(g) = doc.node(id).unwrap().appearance.paint_at(Some(item), true).unwrap() else {
-            panic!("expected gradient at item {item}");
-        };
-        g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()
-    };
-    assert_eq!(row_hexes(0), vec!["#112233", "#ff0000"], "lower active fill row updated");
-    assert_eq!(row_hexes(2), vec!["#0000ff", "#00ff00"], "topmost fill row stayed untouched");
-}
-
-#[test]
-fn gradient_picker_preserves_other_stops_changed_while_open() {
-    let (mut app, ctx) = app();
-    app.run(
-        "paint.setFill",
-        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}),
-    )
-    .unwrap();
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-
-    app.run("ui.colorPicker", json!({})).unwrap();
-    frame(&mut app, &ctx);
-
-    // Another edit changes stop 0 while the picker stays open.
-    app.run("paint.editGradient", json!({"stops": [{"offset": 0, "color": "#223344"}, {"offset": 1, "color": "#000000"}]})).unwrap();
-
-    set_hex(&mut app, &ctx, "#ff0000");
-    assert_eq!(gradient_stop_hexes(&app, false), vec!["#223344", "#ff0000"], "preview keeps stop 0's new colour");
-    ok(&mut app, &ctx);
-    assert_eq!(gradient_stop_hexes(&app, false), vec!["#223344", "#ff0000"], "OK keeps stop 0's new colour");
-}
-
-#[test]
-fn freeform_gradient_with_no_points_stays_a_gradient_on_unchanged_ok() {
-    let (mut app, ctx) = app();
+    let ink = Color::cmyk(0.1, 0.85, 0.35, 0.05);
+    app.run("swatch.new", json!({"name": "Own", "color": color_json(&ink)})).unwrap();
     app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#123456"})).unwrap();
+    let selected = app.session.selected_freeform_point().unwrap();
+    let colors = |app: &VectorcraftApp| {
+        let Paint::Gradient(g) = paint_of(app, false) else { panic!("expected freeform gradient") };
+        crate::panels::gradient::shown_points(&g).points.iter().map(|point| point.color).collect::<Vec<_>>()
+    };
+    let mut expected = colors(&app);
+    expected[selected] = ink;
+
     app.run("ui.colorPicker", json!({})).unwrap();
     frame(&mut app, &ctx);
+    pick_swatch_named(&mut app, &ctx, "Own");
+    assert_eq!(colors(&app), expected, "the preview");
     ok(&mut app, &ctx);
-    let (fill, _) = crate::panels::current_paints(&app);
-    assert!(matches!(fill, Paint::Gradient(ref g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform));
+    assert_eq!(colors(&app), expected, "OK");
 }
 
-/// The picker keeps the document's canvas open under its modal layer (#10639): the canvas is not dimmed, so the live
-/// preview shows the true color, and the wheel over the canvas still scrolls the view.
 #[test]
-fn the_canvas_stays_open_under_the_picker() {
-    let step = |app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>| {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
-        crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
-    };
+fn freeform_gradient_picker_edits_point_six_on_wide_art() {
     let (mut app, ctx) = app();
-    for _ in 0..3 {
-        step(&mut app, &ctx, vec![]);
+    app.run("shape.rectangle", json!({"x": 10, "y": 70, "width": 120, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    let mut expected = app.session.proxy_freeform(false).unwrap().0.points;
+    assert_eq!(expected.len(), 8);
+    app.run("paint.freeform.selectPoint", json!({"index": 6})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = &app.color_dialogs.pickers.last().unwrap().target;
+    assert!(matches!(target, Target::FreeformPoint { index: 6, .. }), "{target:?}");
+
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let actual = app.session.proxy_freeform(false).unwrap().0.points;
+    assert_eq!(actual[6].color.to_hex(), "#008000");
+    expected[6].color = actual[6].color;
+    assert_eq!(actual, expected);
+}
+
+/// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
+/// takes the color.
+fn recolor_freeform_default(app: &mut VectorcraftApp, ctx: &egui::Context, stroke: bool) {
+    app.run("paint.toggleActive", json!({"fill": !stroke})).unwrap();
+    let before = undo_len(app);
+    app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+    frame(app, ctx);
+    assert_eq!(app.color_dialogs.pickers.last().unwrap().start, srgba(&Color::WHITE), "opens on the first stop");
+    set_hex(app, ctx, "#123456");
+    ok(app, ctx);
+    assert_eq!(gradient_stop_hexes(app, stroke), vec!["#123456", "#000000"], "the default's first stop takes the color");
+    assert_eq!(undo_len(app), before, "a default is not a document edit");
+}
+
+/// With nothing selected, the picker recolors a freeform gradient that is the default for new art, and the next object is
+/// drawn with the color.
+#[test]
+fn freeform_default_takes_the_picked_color() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app();
+        app.run("select.set", json!({"ids": []})).unwrap();
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+        let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        app.run(cmd, json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+        recolor_freeform_default(&mut app, &ctx, stroke);
+
+        app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+        let st = app.session.doc().unwrap();
+        let drawn = st.doc.node(st.selection.objects[0]).unwrap().appearance.paint_at(None, !stroke).cloned();
+        let Some(Paint::Gradient(g)) = drawn else { panic!("expected a gradient, got {drawn:?}") };
+        assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform);
+        let hexes: Vec<_> = crate::panels::gradient::shown_points(&g).points.iter().map(|p| p.color.to_hex()).collect();
+        assert!(hexes.contains(&"#123456".to_string()) && !hexes.contains(&"#ffffff".to_string()), "drawn with {hexes:?}");
     }
+}
+
+/// A targeted layer without art leaves the default for new art behind the proxy, and the picker recolors it.
+#[test]
+fn freeform_default_behind_an_empty_layer_takes_the_picked_color() {
+    let (mut app, ctx) = app();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+    app.run("layer.new", json!({})).unwrap();
+    let layer = app.session.doc().unwrap().active_layer.unwrap();
+    app.run("layer.target", json!({"id": layer.0})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.subjects(), [layer], "the empty layer is targeted");
+    recolor_freeform_default(&mut app, &ctx, false);
+}
+
+#[test]
+fn freeform_default_behind_an_empty_group_leaves_the_selected_rectangle_unchanged() {
+    let (mut app, ctx) = app();
+    let rect = app.session.doc().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
+    let group = app
+        .session
+        .edit("Empty group", |doc, _| {
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, vectorcraft_doc::Node::group(id, vec![]))?;
+            Ok(id)
+        })
+        .unwrap();
+    app.run("select.set", json!({"ids": [group.0, rect.0]})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform", "stops": stops}, "defaultsOnly": true})).unwrap();
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, [group, rect]);
+    assert_eq!(app.session.proxy_source_id(false), None);
+    let before = st.doc.node(rect).unwrap().appearance.clone();
+    let steps = undo_len(&app);
+
     app.run("ui.colorPicker", json!({})).unwrap();
-    for _ in 0..3 {
-        step(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx);
+    assert!(matches!(app.color_dialogs.pickers.last().unwrap().target, Target::GradientStop { owner: None, index: 0, .. }));
+    set_hex(&mut app, &ctx, "#123456");
+    assert!(!app.session.in_interaction());
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#ffffff", "#000000"]);
+    ok(&mut app, &ctx);
+
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#123456", "#000000"]);
+    assert_eq!(app.session.doc().unwrap().doc.node(rect).unwrap().appearance, before);
+    assert_eq!(undo_len(&app), steps);
+}
+
+/// The picker for the proxy behind opens on its gradient's first stop, whichever stop of the active proxy's is selected.
+#[test]
+fn the_active_proxys_selected_stop_is_not_the_other_proxys() {
+    let (mut app, ctx) = app();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        app.run(cmd, json!({"gradient": {"kind": "freeform"}})).unwrap();
     }
-    assert!(!app.color_dialogs.pickers.is_empty(), "the picker is open");
-    let at = app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
-    for _ in 0..3 {
-        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-    }
-    let before = app.canvas_view().unwrap().center;
-    let wheel = egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: egui::vec2(0.0, -3.0),
-        phase: egui::TouchPhase::Move,
-        modifiers: egui::Modifiers::default(),
-        source: egui::MouseWheelSource::Unknown,
-    };
-    for _ in 0..5 {
-        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
-    }
-    assert_ne!(app.canvas_view().unwrap().center, before, "the wheel over the canvas scrolls the view under the picker");
-    // A click on the canvas stays blocked: it does not reach the tool and clear the selection.
-    let selected = app.session.doc().unwrap().selection.clone();
-    let press =
-        |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
-    step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), press(true)]);
-    step(&mut app, &ctx, vec![press(false)]);
-    step(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": true})).unwrap();
+    frame(&mut app, &ctx);
+    assert!(matches!(app.color_dialogs.pickers.last().unwrap().target, Target::GradientStop { stroke: true, index: 0, .. }));
 }
 
 #[test]
@@ -691,12 +473,15 @@ fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     let (mut app, _ctx) = app();
     assert_ne!(cms::active().settings().cmyk, cms::FOGRA52_CMYK, "the front document uses another CMYK profile");
     let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
-    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
+    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())), None);
     let open = app.color_dialogs.pickers.last().unwrap();
-    let [r, g, b] = cms::for_document(None, Some(cms::FOGRA52_CMYK)).display_rgb(&color);
-    assert_eq!(open.start, Srgba::rgb(r, g, b), "the picker shows the color through the script document's profile");
-    assert_ne!(open.start, srgba(&color), "the front document's profile shows the color differently");
     let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    let shown = |cms: &cms::Cms| {
+        let [r, g, b] = working_cmyk(cms).unwrap().to_srgb([1.0, 0.0, 0.0, 0.0]);
+        Srgba::rgb(r, g, b)
+    };
+    assert_eq!(open.start, shown(&inks), "the picker shows the color through the script document's profile");
+    assert_ne!(open.start, shown(&cms::active()), "the front document's profile shows the color differently");
     assert_eq!(inks.settings().cmyk, cms::FOGRA52_CMYK, "the CMYK fields and gamut use the script document's profile");
 }
 
@@ -719,56 +504,842 @@ fn a_script_picker_opens_an_rgb_color_as_its_rgb_fields_read_it() {
     assert_eq!(srgba_in(&color, Some(&inks)), srgba(&color), "the opening color and the RGB fields use one profile");
 }
 
+/// A CMYK fill or stroke opens with its own inks in the CMYK fields, in a CMYK and in an RGB document, and a value typed
+/// into one field changes that ink alone: the others are not worked out again from the color's RGB.
 #[test]
-fn a_gradient_picker_closes_over_another_row_instead_of_editing_it() {
-    // The picker edits stop 1 of the first object's gradient by index. A new selection puts another
-    // object (with no gradient) in the proxy, so OK must not write that stop onto it, or anywhere.
-    let (mut app, ctx) = app();
-    let id_a = app.session.doc().unwrap().selection.objects[0];
-    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
-    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    app.run("ui.colorPicker", json!({})).unwrap();
-    frame(&mut app, &ctx);
-    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
-    let id_b = app.session.doc().unwrap().selection.objects[0];
-    assert_ne!(app.session.proxy_source_id(false), Some((id_a, None)), "the proxy now shows the new object");
-    // A new shape takes the current fill as its default, so compare B's paint with what it had.
-    let fill_of = |app: &VectorcraftApp, id: NodeId| app.session.doc().unwrap().doc.node(id).unwrap().appearance.paint_at(None, true).cloned();
-    let b_before = fill_of(&app, id_b);
-    let before = undo_len(&app);
-    set_hex(&mut app, &ctx, "#ff0000");
-    ok(&mut app, &ctx);
-    assert_eq!(undo_len(&app), before, "a picker over another object's paint writes nothing");
-    assert_eq!(fill_of(&app, id_b), b_before, "B's paint is as it was");
-    let doc = &app.session.doc().unwrap().doc;
-    let Paint::Gradient(a) = doc.node(id_a).unwrap().appearance.paint_at(None, true).unwrap() else { panic!("A keeps its gradient") };
-    let hexes: Vec<_> = a.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
-    assert_eq!(hexes, vec!["#ffffff", "#000000"], "A's stops are as they were");
+fn a_cmyk_color_opens_with_its_inks_and_a_typed_ink_keeps_the_others() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+    for (mode, stroke) in [("cmyk", false), ("cmyk", true), ("rgb", false)] {
+        let (app, _) = app();
+        let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        let inks = json!({"c": 0, "m": 100, "y": 0, "k": 0});
+        let paint = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        panel.app().run("file.documentColorMode", json!({"mode": mode})).unwrap();
+        panel.app().run(paint, json!({"color": inks})).unwrap();
+        panel.app().run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        panel.frame();
+        panel.frame();
+        let fields = |panel: &Panel| ["Cyan", "Magenta", "Yellow", "Black"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(fields(&panel), ["0", "100", "0", "0"], "{mode} stroke {stroke}: the fields show the stored inks");
+        let [r, g, b] = working_cmyk(&cms::active()).unwrap().to_srgb([0.0, 1.0, 0.0, 0.0]);
+        let start = panel.app().color_dialogs.pickers.last().unwrap().start;
+        assert_eq!(start, Srgba::rgb(r, g, b), "{mode} stroke {stroke}: the inks show through the document's CMYK profile");
+        panel.click_role("Yellow", Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("20");
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(fields(&panel), ["0", "100", "20", "0"], "{mode} stroke {stroke}: the typed ink changes alone");
+        let (ctx, id) = (panel.ctx().clone(), id(&panel.app()));
+        assert!(panel.app().dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+        panel.frame();
+        let (fill, line) = crate::panels::current_paints(&panel.app());
+        let got = if stroke { line } else { fill }.color();
+        assert_eq!(got, Some(Color::cmyk(0.0, 1.0, 0.2, 0.0)), "{mode} stroke {stroke}: OK keeps the inks as shown");
+    }
+}
+
+/// The picker `open` opens, showing its Color Swatches view over a document in `mode` that holds [`VIVID`] as the swatch
+/// "Vivid".
+fn swatch_view_panel(mode: &str, open: impl FnOnce(&mut VectorcraftApp)) -> crate::tests::panel_harness::Panel {
+    let (mut app, _) = app();
+    app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid", "color": VIVID.to_hex(), "keepModel": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+        if let Some(dialogs) = app.dialogs() {
+            dialogs.with(|host| host.run(ui));
+        }
+        pump(app, ui.ctx());
+    });
+    panel.room(egui::vec2(900.0, 700.0));
+    open(&mut panel.app());
+    let (picker, ctx) = (id(&panel.app()), panel.ctx().clone());
+    panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+    panel.frame();
+    panel
+}
+
+/// Clicks the swatch "Vivid" and gives the color the picker then holds.
+fn pick_vivid(panel: &mut crate::tests::panel_harness::Panel) -> Srgba {
+    panel.click("Vivid");
+    let picker = id(&panel.app());
+    let picked = panel.app().dialogs().unwrap().with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current));
+    picked.expect("the picker holds a color").color
+}
+
+/// Over a CMYK document the Color Swatches view draws an out-of-gamut swatch as its nearest CMYK color, and a pick takes
+/// the swatch's own color; over an RGB document the view draws the swatch's own color.
+#[test]
+fn a_cmyk_documents_swatch_view_draws_printable_colors_and_picks_stored_ones() {
+    use crate::tests::panel_harness::{assert_shown_printable, previews_of};
+
+    let open_fill = |app: &mut VectorcraftApp| drop(app.run("ui.colorPicker", json!({})).unwrap());
+    let mut panel = swatch_view_panel("cmyk", open_fill);
+    let printable = assert_shown_printable(&mut panel, VIVID, 1);
+    // The picker shows its drawing's colors, whatever settings are active as it draws.
+    let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
+    cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        assert_ne!(crate::panels::color::printable_color(true, VIVID).to_hex(), printable.to_hex(), "the profile reads the color differently");
+        assert_eq!(previews_of(&mut panel, printable), 1, "the swatch draws the color a pick takes");
+    });
+    assert_eq!(pick_vivid(&mut panel), srgba(&VIVID), "the pick is the swatch's own color");
+
+    let mut panel = swatch_view_panel("rgb", open_fill);
+    assert_eq!(previews_of(&mut panel, VIVID), 1, "an RGB document's view shows the swatch itself");
+}
+
+/// A fill takes a Lab swatch in its own values, so the swatch draws as those print and not as its sRGB color prints.
+#[test]
+fn a_cmyk_documents_fill_picker_draws_a_lab_swatch_as_its_own_values_print() {
+    let lab = Color::lab(50.0, 90.0, -90.0);
+    let mut panel = swatch_view_panel("cmyk", |app| {
+        app.run("swatch.edit", json!({"name": "Vivid", "color": color_json(&lab), "keepModel": true})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+    });
+    let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.doc().unwrap().doc);
+    let own = crate::panels::color::printable_native_display(&profiles, &lab, srgba(&lab));
+    let clipped = gamut_of(profiles).nearest(srgba(&lab)).unwrap();
+    assert!(!own.same_rgb8(clipped), "the sRGB color of the swatch prints differently");
+    assert_eq!(crate::tests::panel_harness::previews_of(&mut panel, Color::rgb(own.r, own.g, own.b)), 1);
+}
+
+/// A CMYK document's picker draws screen colors raw and art colors as they print.
+#[test]
+fn dialog_swatch_views_follow_the_use_of_the_color() {
+    use crate::dialogs::{artboard_options, layer_options};
+    use crate::tests::panel_harness::{assert_shown_printable, previews_of};
+    use craft::color_ui::ui::ColorChoice;
+    use craft::ui::runtime::requests::ColorRequest;
+
+    for (artboard, key, printed) in
+        [(false, ColorChoice::CUSTOM_KEY, false), (true, artboard_options::GUIDE_LABEL, false), (true, artboard_options::BACKGROUND, true)]
+    {
+        let mut panel = swatch_view_panel("cmyk", |app| {
+            let request = ColorRequest::new(key, srgba(&Color::WHITE));
+            if artboard {
+                app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+                app.dialogs().unwrap().with(|h| {
+                    h.get_mut::<artboard_options::ArtboardOptionsDialog>().unwrap().requests.request_color(request);
+                });
+            } else {
+                let layer = app.session.doc().unwrap().doc.layers[0].id;
+                app.run(layer_options::KEY, json!({"id": layer.0})).unwrap();
+                app.dialogs().unwrap().with(|h| {
+                    h.get_mut::<layer_options::LayerOptionsDialog>().unwrap().color_request = Some(request);
+                });
+            }
+            let ctx = app.ui_ctx.clone().unwrap();
+            frame(app, &ctx);
+        });
+        if printed {
+            assert_shown_printable(&mut panel, VIVID, 1);
+        } else {
+            let printable = crate::panels::color::indicator_color(&panel.app(), VIVID);
+            assert_ne!(printable.to_hex(), VIVID.to_hex());
+            assert_eq!((previews_of(&mut panel, VIVID), previews_of(&mut panel, printable)), (1, 0), "{key}");
+        }
+    }
 }
 
 #[test]
-fn cancel_after_a_selection_change_rolls_back_the_gradient_pickers_preview() {
+fn artboard_color_picker_follows_the_opening_drawing() {
+    use crate::dialogs::artboard_options::{ArtboardOptionsDialog, BACKGROUND};
+    use crate::tests::panel_harness::previews_of;
+    use craft::ui::runtime::requests::ColorRequest;
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::artboard_color_picker_follows_the_opening_drawing") {
+        return;
+    }
+    for (opening_mode, front_mode) in [("cmyk", "rgb"), ("rgb", "cmyk")] {
+        let mut printable = VIVID;
+        let mut panel = swatch_view_panel(opening_mode, |app| {
+            app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+            let profiles = doc_cms(&app.session.doc().unwrap().doc);
+            let shown = gamut_of(profiles).nearest(srgba(&VIVID)).expect("outside the owner's gamut");
+            printable = Color::from_hex(&shown.to_hex()).unwrap();
+            assert_ne!(printable.to_hex(), VIVID.to_hex());
+
+            app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": front_mode})).unwrap();
+            app.run("document.activate", json!({"index": 1})).unwrap();
+            let front_printable = printable_display(true, srgba(&VIVID));
+            assert_ne!(shown.to_hex(), front_printable.to_hex(), "the two profiles print the color differently");
+            app.run("swatch.new", json!({"name": "Front drawing only", "color": "#17683F", "keepModel": true})).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            app.dialogs().unwrap().with(|h| {
+                let parent = h.get_mut::<ArtboardOptionsDialog>().unwrap();
+                parent.requests.request_color(ColorRequest::new(BACKGROUND, srgba(&Color::WHITE)));
+            });
+            frame(app, &ctx);
+        });
+
+        assert!(panel.shows("Vivid"), "the opening drawing's swatch is listed");
+        assert!(!panel.shows("Front drawing only"), "the active drawing's swatch is absent");
+        let previews = [printable, VIVID].map(|color| previews_of(&mut panel, color));
+        let expected = if opening_mode == "cmyk" { [1, 0] } else { [0, 1] };
+        assert_eq!(previews, expected, "{opening_mode} owner with {front_mode} in front");
+    }
+}
+
+/// A picker opened from Artboard Options while its drawing is in the background shows that drawing's swatches through
+/// its assigned RGB profile, not the front drawing's.
+#[test]
+fn artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_profile() {
+    use crate::dialogs::artboard_options::{ArtboardOptionsDialog, BACKGROUND};
+    use crate::dialogs::color_context::ColorContext;
+    use crate::tests::panel_harness::previews_of;
+    use craft::ui::runtime::requests::ColorRequest;
+
+    if !crate::testing::in_own_process(
+        "dialogs::color_picker::tests::artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_profile",
+    ) {
+        return;
+    }
+    let mut expected = None;
+    let mut panel = swatch_view_panel("rgb", |app| {
+        app.run("swatch.new", json!({"name": "Profile blue", "color": "#336699", "keepModel": true})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        let owner = &app.session.doc().unwrap().doc;
+        let color = owner.swatches.iter().find(|s| s.name == "Profile blue").unwrap().paint.color().unwrap();
+        let [r, g, b] = ColorContext::new(owner).profiles.display_rgb(&color);
+        let owner_shown = Srgba::rgb(r, g, b);
+
+        app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+        let front_shown = srgba(&color);
+        assert_ne!(owner_shown.to_hex(), front_shown.to_hex(), "the fixture must display differently in the two profiles");
+        expected = Some([owner_shown, front_shown].map(|shown| Color::from_hex(&shown.to_hex()).unwrap()));
+
+        app.dialogs().unwrap().with(|h| {
+            let parent = h.get_mut::<ArtboardOptionsDialog>().unwrap();
+            parent.requests.request_color(ColorRequest::new(BACKGROUND, srgba(&Color::WHITE)));
+        });
+        let ctx = app.ui_ctx.clone().unwrap();
+        frame(app, &ctx);
+    });
+
+    assert!(panel.shows("Profile blue"));
+    assert_eq!(expected.unwrap().map(|color| previews_of(&mut panel, color)), [1, 0]);
+}
+
+/// When a command assigns the drawing of an open picker another CMYK profile, the picker shows its swatches and fills its
+/// CMYK fields through the new one. It keeps the color it holds, the swatch that was picked and the library it shows,
+/// and OK with nothing changed keeps the fill.
+#[test]
+fn an_open_picker_follows_a_profile_assigned_to_its_drawing() {
+    use crate::tests::panel_harness::{Panel, previews_of};
+    use craft::ui::contract::Role;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::an_open_picker_follows_a_profile_assigned_to_its_drawing") {
+        return;
+    }
+    let ink = Color::cmyk(0.7, 0.1, 0.4, 0.0);
+    let mut panel = swatch_view_panel("cmyk", |app| {
+        app.run("swatch.new", json!({"name": "Teal ink", "color": {"c": 70, "m": 10, "y": 40, "k": 0}})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+    });
+    let shown = || [srgba(&ink), printable_display(true, srgba(&VIVID))].map(|color| Color::from_hex(&color.to_hex()).unwrap());
+    let drawn = |panel: &mut Panel, colors: [Color; 2]| colors.map(|color| previews_of(panel, color));
+    let set = |panel: &Panel, field: &str, value: Value| {
+        let (ctx, picker) = (panel.ctx().clone(), id(&panel.app()));
+        panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, field, value)).unwrap();
+    };
+    let held = |panel: &Panel| {
+        let picker = id(&panel.app());
+        panel.app().dialogs().unwrap().with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(StackDialog::json_fields)).unwrap()
+    };
+    let assign = |panel: &mut Panel, profile: &str| {
+        panel.app().run("edit.assignProfile", json!({"cmyk": profile})).unwrap();
+        panel.frame();
+        panel.frame();
+    };
+    // The inks the CMYK fields give one color, in the Color Models view.
+    let inks = |panel: &mut Panel| {
+        set(panel, "swatches", json!(false));
+        set(panel, "color", json!("#8a9a78"));
+        panel.frame();
+        panel.frame();
+        ["Cyan", "Magenta", "Yellow", "Black"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).expect("a CMYK field"))
+    };
+
+    let before = shown();
+    assert_eq!(drawn(&mut panel, before), [1, 1], "the ink and the printable color as the drawing opened");
+    assign(&mut panel, cms::FOGRA52_CMYK);
+    let after = shown();
+    assert!(before.iter().zip(&after).all(|(before, after)| before.to_hex() != after.to_hex()), "the profiles show the colors differently");
+    assert_eq!((drawn(&mut panel, before), drawn(&mut panel, after)), ([0, 0], [1, 1]), "after the drawing takes another profile");
+    panel.click("Teal ink");
+    assert_eq!(held(&panel)["color"], srgba(&ink).to_hex(), "a pick is the color the swatch shows");
+
+    set(&panel, "library", json!(1));
+    let kept = held(&panel);
+    assert!(kept["swatch"].is_array(), "{kept}");
+    assign(&mut panel, cms::GENERIC_CMYK);
+    assert_eq!(held(&panel), kept, "the color, the picked swatch and the library stay");
+
+    let generic = inks(&mut panel);
+    assign(&mut panel, cms::FOGRA52_CMYK);
+    let followed = inks(&mut panel);
+    assert_ne!(followed, generic, "the two profiles give the color other inks");
+    let (ctx, picker) = (panel.ctx().clone(), id(&panel.app()));
+    panel.app().dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, picker));
+    panel.frame();
+    panel.app().run("ui.colorPicker", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(followed, inks(&mut panel), "the inks a picker opened now gives");
+    let picker = id(&panel.app());
+    panel.app().dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, picker));
+    panel.frame();
+
+    panel.app().run("paint.setFill", json!({"color": {"c": 20, "m": 60, "y": 10, "k": 5}})).unwrap();
+    panel.app().run("ui.colorPicker", json!({})).unwrap();
+    panel.frame();
+    assign(&mut panel, cms::GENERIC_CMYK);
+    let picker = id(&panel.app());
+    assert!(panel.app().dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, picker)));
+    panel.frame();
+    assert_eq!(crate::panels::current_paints(&panel.app()).0.color(), Some(Color::cmyk(0.2, 0.6, 0.1, 0.05)), "OK keeps the fill's inks");
+}
+
+/// An open picker of an RGB drawing shows its swatches through the RGB profile a command assigns the drawing.
+#[test]
+fn an_open_picker_of_an_rgb_drawing_follows_its_rgb_profile() {
+    use crate::tests::panel_harness::previews_of;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::an_open_picker_of_an_rgb_drawing_follows_its_rgb_profile") {
+        return;
+    }
+    let stored = Color::from_hex("#2a7b9d").unwrap();
+    let mut panel = swatch_view_panel("rgb", |app| {
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        app.run("swatch.new", json!({"name": "Blue", "color": "#2a7b9d"})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+    });
+    assert_eq!(previews_of(&mut panel, stored), 1, "in Display P3");
+    let before = stored.to_hex();
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_ne!(before, stored.to_hex(), "the two profiles show the swatch differently");
+    let before = Color::from_hex(&before).unwrap();
+    assert_eq!([before, stored].map(|color| previews_of(&mut panel, color)), [0, 1], "in sRGB");
+}
+
+/// The gamut warning of the fill's picker offers the nearest printable color of the drawing it opened on, also when
+/// another one with other inks comes in front.
+#[test]
+fn a_fill_pickers_gamut_warning_keeps_its_own_drawings_inks() {
+    use crate::tests::panel_harness::Panel;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::a_fill_pickers_gamut_warning_keeps_its_own_drawings_inks") {
+        return;
+    }
+    let (mut app, _) = app();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    app.run("paint.setFill", json!({"color": VIVID.to_hex()})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.app().run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    panel.frame();
+    let printable = |app: &VectorcraftApp| gamut(app).nearest(srgba(&VIVID)).expect("outside the gamut").to_hex();
+    let own = printable(&panel.app());
+    panel.app().run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+    assert_ne!(printable(&panel.app()), own, "the two profiles print the color differently");
+    panel.click("Out of gamut for printing: click for the nearest printable color");
+    let picker = id(&panel.app());
+    let picked = panel.app().dialogs().unwrap().with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current));
+    assert_eq!(picked.expect("the picker holds a color").color.to_hex(), own);
+}
+
+/// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
+/// is in front.
+#[test]
+fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
+    use crate::tests::panel_harness::previews_of;
+    use vectorcraft_ui_dialogs::panels::color::GAMUT_MAPS;
+
+    let profiles = (None, Some(cms::FOGRA52_CMYK.to_string()));
+    let shown = |color: Srgba| Color::from_hex(&color.to_hex()).unwrap();
+    let own = shown(gamut_of(script_inks(&profiles)).nearest(srgba(&VIVID)).expect("outside the script's gamut"));
+    let front = shown(printable_display(true, srgba(&VIVID)));
+    assert_ne!(own.to_hex(), front.to_hex(), "the two profiles print the color differently");
+
+    let before = GAMUT_MAPS.get();
+    let mut panel = swatch_view_panel("rgb", |app| {
+        let doc = app.session.active().map(|state| state.doc.clone());
+        open_for_script(app, Color::WHITE, true, profiles.clone(), doc.as_deref());
+    });
+    let mapped = GAMUT_MAPS.get();
+    assert!(mapped > before, "the first frame maps the swatches");
+    let previews = [own, front, VIVID].map(|color| previews_of(&mut panel, color));
+    assert_eq!(previews, [1, 0, 0], "previews through the script's profile, the front one and as stored");
+    panel.frame();
+    assert_eq!(GAMUT_MAPS.get(), mapped, "later frames reuse the mapped swatches");
+    assert_eq!(pick_vivid(&mut panel), srgba(&VIVID));
+}
+
+#[test]
+fn a_script_picker_lists_swatches_from_its_document() {
+    let (mut app, _ctx) = app();
+    app.run("swatch.new", json!({"name": "Script document only", "color": "#112233"})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    app.run("file.new", json!({})).unwrap();
+    app.run("swatch.new", json!({"name": "Front document only", "color": "#3366cc"})).unwrap();
+
+    open_for_script(&mut app, Color::BLACK, false, (None, None), Some(&doc));
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let (.., swatches) = open.view.iter().find(|(key, ..)| key == swatchlib::DOCUMENT_SWATCHES).expect("the document's swatches");
+    assert!(swatches.iter().any(|swatch| swatch.name == "Script document only"));
+    assert!(!swatches.iter().any(|swatch| swatch.name == "Front document only"));
+}
+
+/// The raster options Export As shows draw their custom background as the chosen format writes it, not as the CMYK
+/// document prints it, and their colors belong to the drawing that opened Export As while another one is in front.
+#[test]
+fn export_as_raster_options_draw_colors_for_the_chosen_format_and_drawing() {
+    use crate::tests::panel_harness::{Panel, previews_of};
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::export_as_raster_options_draw_colors_for_the_chosen_format_and_drawing") {
+        return;
+    }
+    let (app, _) = app();
+    let mut panel = Panel::new(app, |app, ui| {
+        if let Some(dialogs) = app.dialogs() {
+            dialogs.with(|host| host.run(ui));
+        }
+        pump(app, ui.ctx());
+    });
+    panel.room(egui::vec2(1280.0, 1100.0));
+    let ctx = panel.ctx().clone();
+    // What the front drawing's profiles make of the picked color in a CMYK file.
+    let in_inks = |panel: &Panel| {
+        let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+        Color::from_hex(&raster_background_preview(&profiles, srgba(&VIVID)).to_hex()).unwrap()
+    };
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.app().run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    let source_inks = in_inks(&panel);
+    panel.app().run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    panel.app().run("file.exportAs", json!({"format": "png"})).unwrap();
+    let dialogs = panel.app().dialogs().unwrap();
+    let export_as = dialog_id(super::super::export_as::KIND);
+    let set = |field: &str, value: Value| dialogs.with(|h| h.set_json_field(&ctx, export_as, field, value)).unwrap();
+    // Whether the background row draws the color as picked, and whether it draws it in the source drawing's inks.
+    let drawn = |panel: &mut Panel| {
+        panel.frame();
+        panel.frame();
+        [VIVID, source_inks].map(|color| previews_of(panel, color) > 0)
+    };
+
+    set("background", json!(VIVID.to_hex()));
+    assert_eq!(drawn(&mut panel), [true, false], "PNG writes screen colors, so the background draws as picked");
+    set("format", json!("jpg"));
+    set("background", json!(VIVID.to_hex()));
+    set("colorModel", json!("rgb"));
+    assert_eq!(drawn(&mut panel), [true, false], "an RGB JPEG draws the background as picked");
+    set("colorModel", json!("cmyk"));
+    assert_eq!(drawn(&mut panel), [false, true], "a CMYK JPEG draws the background in its inks");
+
+    panel.app().run("file.new", json!({"width": 50, "height": 50, "colorMode": "cmyk"})).unwrap();
+    assert_ne!(in_inks(&panel).to_hex(), source_inks.to_hex(), "the drawing now in front prints the color differently");
+    assert_eq!(drawn(&mut panel), [false, true], "the background keeps the inks of the drawing that opened Export As");
+}
+
+#[test]
+fn a_gradient_stop_is_told_from_another_at_its_index() {
+    let red = Color::from_hex("#ff0000").unwrap();
+    let blue = Color::from_hex("#0000ff").unwrap();
+    let green = Color::from_hex("#00ff00").unwrap();
+    let opaque = |offset, color| -> StopLook { (offset, (color, 1.0, None, 1.0, None)) };
+    let then = [opaque(0.0, red), opaque(1.0, blue)];
+    assert!(stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, red)], 0), "the gradient was reversed");
+    assert!(stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, green)], 0), "reversed after a preview");
+    assert!(!stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, blue)], 0), "previewing another stop's color");
+    assert!(!stop_replaced(&then, &[opaque(0.0, red), opaque(1.0, green)], 0), "another stop was recolored");
+    assert!(!stop_replaced(&then, &then[..1], 0), "a later stop was removed");
+    assert!(stop_replaced(&then, &then[..1], 1), "the stop was removed");
+    assert!(
+        stop_replaced(&then, &[opaque(0.0, green), then[0].clone(), then[1].clone()], 0),
+        "a stop was inserted before the first at the same offset"
+    );
+    let shared = [opaque(0.0, red), opaque(0.0, red), opaque(1.0, blue)];
+    assert!(stop_replaced(&shared, &shared[1..], 0), "the first stop at a shared offset was removed");
+    assert!(!stop_replaced(&[], &[], 0), "neither snapshot has the stop");
+    let transparent = |offset| (offset, (red, 0.0, None, 1.0, None));
+    let fade = [opaque(0.0, red), transparent(1.0)];
+    assert!(stop_replaced(&fade, &[transparent(0.0), opaque(1.0, red)], 0), "the fade was reversed");
+    let linked = |offset, name: &str, tint| (offset, (red, 1.0, Some(name.to_owned()), tint, None));
+    assert!(
+        stop_replaced(&[linked(0.0, "A", 1.0), linked(1.0, "B", 1.0)], &[linked(0.0, "B", 1.0), linked(1.0, "A", 1.0)], 0),
+        "the swatch links were reversed"
+    );
+    assert!(
+        stop_replaced(&[linked(0.0, "A", 0.25), linked(1.0, "A", 0.75)], &[linked(0.0, "A", 0.75), linked(1.0, "A", 0.25)], 0),
+        "the tints were reversed without changing the colors"
+    );
+}
+
+#[test]
+fn a_gradient_picker_opened_on_characters_recolors_only_them() {
     let (mut app, ctx) = app();
-    let id_a = app.session.doc().unwrap().selection.objects[0];
-    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABBCC"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#8030c0"})).unwrap();
+    let pick = |app: &mut VectorcraftApp, anchor, caret| {
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+    };
+    let runs = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        text.runs.iter().map(|run| (run.text.clone(), run.style.fill.clone())).collect::<Vec<_>>()
+    };
+    pick(&mut app, 2, 4);
+    let before = runs(&app);
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { owner: None, characters: Some(_), defaults_only: false, .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+    pick(&mut app, 4, 6);
+    assert!(target.paint_row_problem(&app).is_some(), "other characters with the same gradient");
+    pick(&mut app, 2, 4);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let after = runs(&app);
+    let texts: Vec<&str> = after.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(texts, ["AA", "BB", "CC"]);
+    assert_eq!(after[0].1, before[0].1, "the solid characters");
+    assert_eq!(after[2].1, before[1].1, "the other gradient characters");
+    let Paint::Gradient(g) = &after[1].1 else { panic!("the selected characters keep a gradient") };
+    assert!(g.gradient.stops.iter().any(|stop| stop.color.to_hex() == "#008000"));
+}
+
+#[test]
+fn a_gradient_picker_targets_the_object_when_the_text_range_rounds_to_a_caret() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "Aé"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"id": id, "start": 1, "end": 2}));
+    assert_eq!(app.session.proxy_text_selection(), None);
+    let (target, _, _) = proxy_target(&app, false, None);
+    assert!(matches!(target, Target::GradientStop { owner: Some((owner, _)), characters: None, .. } if owner == NodeId(id)));
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    assert_eq!(gradient_stop_hexes(&app, false)[0], "#008000");
+}
+
+#[test]
+fn a_gradient_picker_on_characters_rejects_a_gradient_without_its_stop() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]);
+    app.run("paint.editGradient", json!({"kind": "linear", "stroke": false, "stops": stops})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { characters: Some(_), index: 2, .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+    app.run("paint.editGradient", json!({"stroke": false, "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ffff00"}]})).unwrap();
+    assert!(target.paint_row_problem(&app).is_some(), "the stop is gone");
+    app.run("paint.editGradient", json!({"stroke": false, "stops": stops})).unwrap();
+    assert!(target.paint_row_problem(&app).is_none(), "the stop is back");
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "freeform"})).unwrap();
+    assert!(target.paint_row_problem(&app).is_some(), "a freeform gradient has points");
+}
+
+#[test]
+fn a_gradient_stop_picker_rejects_an_object_converted_to_freeform() {
+    let (mut app, ctx) = app();
+    let stops: Vec<_> = (0..4).map(|i| json!({"offset": f64::from(i) / 3.0, "color": "#ff0000", "opacity": 1.0})).collect();
     app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    app.run("ui.colorPicker", json!({})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
     frame(&mut app, &ctx);
-    set_hex(&mut app, &ctx, "#ff0000");
-    let stop_hexes = |app: &VectorcraftApp| -> Vec<String> {
-        let doc = &app.session.doc().unwrap().doc;
-        let Paint::Gradient(g) = doc.node(id_a).unwrap().appearance.paint_at(None, true).unwrap() else { panic!("A is a gradient") };
-        g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { owner: Some(_), index: 1, .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "freeform"})).unwrap();
+    assert!(target.paint_row_problem(&app).is_some());
+}
+
+#[test]
+fn a_freeform_point_picker_on_whole_type_keeps_its_owner_after_selecting_characters() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "freeform"}})).unwrap();
+    let select_second_run = |app: &mut VectorcraftApp| {
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
     };
-    assert_eq!(stop_hexes(&app), vec!["#ffffff", "#ff0000"], "the live preview recolours stop 1");
-    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+    select_second_run(&mut app);
+    app.run("paint.freeform.deletePoint", json!({"stroke": false, "index": 0})).unwrap();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let index = app.session.proxy_freeform(false).unwrap().0.points.len() - 1;
+    app.run("paint.freeform.selectPoint", json!({"index": index})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::FreeformPoint { owner: Some(_), characters: None, index: picked, .. } if picked == index), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+
+    select_second_run(&mut app);
+    assert_eq!(app.session.proxy_freeform(false).unwrap().0.points.len(), index);
+    assert!(target.paint_row_problem(&app).is_none());
+}
+
+#[test]
+fn a_gradient_picker_checks_every_selected_run_after_a_preview_merge() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("type");
+    let select = |app: &mut VectorcraftApp, start, end| {
+        app.session.set_tool_option("textSelection", &json!({"id": id, "start": start, "end": end}));
+    };
+    select(&mut app, 0, 4);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]);
+    app.run("paint.editGradient", json!({"kind": "linear", "stroke": false, "stops": stops})).unwrap();
+    select(&mut app, 2, 4);
+    app.run("paint.editGradient", json!({"stroke": false, "stop": {"index": 1, "color": "#8030c0"}})).unwrap();
+    select(&mut app, 0, 4);
+    let open = |app: &mut VectorcraftApp| {
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(app, &ctx);
+        let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+        assert!(matches!(target, Target::GradientStop { characters: Some(_), index: 1, .. }), "{target:?}");
+        assert_eq!(app.session.proxy_character_paints(false).len(), 2);
+        assert!(target.paint_row_problem(app).is_none());
+        target
+    };
+    let target = open(&mut app);
+    set_hex(&mut app, &ctx, "#008000");
+    assert_eq!(app.session.proxy_character_paints(false).len(), 1, "the preview merged the runs");
+    assert!(target.paint_row_problem(&app).is_none());
     cancel(&mut app, &ctx);
-    assert!(!app.session.in_interaction(), "Cancel ends the preview interaction");
-    let doc = &app.session.doc().unwrap().doc;
-    if let Some(Paint::Gradient(g)) = doc.node(id_a).and_then(|n| n.appearance.paint_at(None, true)) {
-        let hexes: Vec<_> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
-        assert_eq!(hexes, vec!["#ffffff", "#000000"], "Cancel puts A's stop 1 back");
+
+    let target = open(&mut app);
+    let selection = app.session.proxy_text_selection();
+    app.session
+        .edit("Remove stop", |doc, _| {
+            let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+            let Paint::Gradient(g) = &mut text.runs[1].style.fill else { panic!("gradient fixture") };
+            g.gradient.stops.remove(1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(app.session.proxy_text_selection(), selection);
+    assert!(target.paint_row_problem(&app).is_some(), "the second run lost its stop");
+}
+
+#[test]
+fn a_freeform_point_is_told_from_another_at_its_index() {
+    let at = |xs: &[f64]| xs.iter().map(|x| Point::new(*x, 0.0)).collect::<Vec<_>>();
+    let then = at(&[0.0, 10.0, 25.0]);
+    assert!(!point_replaced(&then, &at(&[0.0, 15.0, 25.0]), 1), "only the point moved");
+    assert!(!point_replaced(&then, &at(&[0.0, 10.0]), 1), "a later point was deleted");
+    assert!(!point_replaced(&then, &at(&[10.0, 20.0, 35.0]), 1), "the art moved by the distance between two points");
+    assert!(!point_replaced(&then, &at(&[1.0, 21.0, 51.0]), 1), "the art was scaled");
+    assert!(!point_replaced(&then, &at(&[0.0, 20.0, 50.0]), 1), "the art was scaled about its first point");
+    assert!(!point_replaced(&at(&[0.0, 10.0, 20.0, 35.0]), &at(&[0.0, 20.0, 40.0, 70.0]), 1), "the scaled point lands on an old point");
+    assert!(point_replaced(&then, &at(&[0.0, 25.0]), 1), "the point was deleted");
+    assert!(point_replaced(&then, &at(&[0.0, 25.0, 40.0]), 1), "the point was deleted and another one added");
+    assert!(point_replaced(&then, &at(&[0.0, 10.0]), 2), "the last point was deleted");
+    assert!(point_replaced(&at(&[0.0, 10.0, 10.0]), &at(&[0.0, 10.0]), 1), "one coincident point was deleted");
+}
+
+/// Two stops can share an offset: the second does not stand for the first once that is deleted.
+#[test]
+fn a_gradient_picker_does_not_recolor_a_stop_at_the_same_offset() {
+    let (mut app, ctx) = app();
+    let stop = |offset: f64, color: &str| json!({"offset": offset, "color": color});
+    let stops = json!([stop(0.0, "#ff0000"), stop(0.5, "#00ff00"), stop(0.5, "#0000ff"), stop(1.0, "#ffff00")]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { index: 1, .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+    let fewer = json!([stop(0.0, "#ff0000"), stop(0.5, "#0000ff"), stop(1.0, "#ffff00")]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": fewer})).unwrap();
+    assert!(target.paint_row_problem(&app).is_some());
+}
+
+#[test]
+fn a_gradient_picker_does_not_recolor_a_reversed_gradient() {
+    let (mut app, ctx) = app();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { index: 0, .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+    app.run("paint.editGradient", json!({"stroke": false, "reverse": true})).unwrap();
+    assert!(target.paint_row_problem(&app).is_some());
+    let (before, steps) = (app.session.doc().unwrap().doc.clone(), undo_len(&app));
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&app), steps);
+}
+
+/// A picker does not recolor the freeform point or stop that takes its index when the one it opened on is deleted, on
+/// selected characters and on a whole object.
+#[test]
+fn a_gradient_picker_does_not_recolor_what_took_its_index() {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]);
+    let fewer = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ffff00"}]);
+    for (characters, kind) in [(true, "freeform"), (false, "freeform"), (true, "linear"), (false, "linear")] {
+        let case = format!("characters {characters}, {kind}");
+        let (mut app, ctx) = app();
+        if characters {
+            let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+            app.select_tool("type");
+            app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+        }
+        app.run("paint.setFill", json!({"gradient": {"kind": kind, "stops": stops.clone()}})).unwrap();
+        let (select, delete, params) = match kind {
+            "freeform" => ("paint.freeform.selectPoint", "paint.freeform.deletePoint", json!({"index": 1, "stroke": false})),
+            _ => ("gradient.selectStop", "paint.editGradient", json!({"stops": fewer.clone(), "stroke": false})),
+        };
+        let open = |app: &mut VectorcraftApp| {
+            app.run(select, json!({"index": 1})).unwrap();
+            app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+            frame(app, &ctx);
+            let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+            assert!(matches!(target, Target::FreeformPoint { index: 1, .. } | Target::GradientStop { index: 1, .. }), "{case}: {target:?}");
+            assert!(target.paint_row_problem(app).is_none(), "{case}");
+            target
+        };
+        let target = open(&mut app);
+        set_hex(&mut app, &ctx, "#008000");
+        assert!(target.paint_row_problem(&app).is_none(), "{case}: its own preview");
+        cancel(&mut app, &ctx);
+
+        let target = open(&mut app);
+        app.run("object.move", json!({"dx": 7, "dy": 3})).unwrap();
+        assert!(target.paint_row_problem(&app).is_none(), "{case}: the art moved with its gradient");
+        app.run(delete, params).unwrap();
+        assert!(target.paint_row_problem(&app).is_some(), "{case}");
+        let (before, steps) = (app.session.doc().unwrap().doc.clone(), undo_len(&app));
+        set_hex(&mut app, &ctx, "#008000");
+        ok(&mut app, &ctx);
+        assert_eq!(app.session.doc().unwrap().doc, before, "{case}");
+        assert_eq!(undo_len(&app), steps, "{case}");
+        assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.", "{case}");
     }
+}
+
+#[test]
+fn a_gradient_picker_opened_on_type_keeps_its_gradient_when_characters_are_selected() {
+    let (mut app, _) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    let owner = app.session.proxy_source_id(false);
+    let original = current_gradient_stops(&app, false, owner, false).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+    let stops = json!([{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#ffff00"}]);
+    app.run("paint.editGradient", json!({"stops": stops})).unwrap();
+    assert_ne!(current_gradient_stops(&app, false, None, false).unwrap(), original, "the proxy shows the selected characters");
+    assert_eq!(current_gradient_stops(&app, false, owner, false).unwrap(), original, "the type object's own gradient");
+}
+
+#[test]
+fn a_gradient_picker_recolors_the_frame_with_solid_or_gradient_characters() {
+    for (kind, paint) in [
+        ("solid", json!({"color": "#8030c0"})),
+        ("gradient", json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})),
+    ] {
+        let (mut app, ctx) = app();
+        let object = area_type(&mut app);
+        app.run("select.set", object.clone()).unwrap();
+        app.run("paint.setFill", paint).unwrap();
+        let characters = paint_of(&app, false);
+
+        app.run("select.typePath", object.clone()).unwrap();
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+        app.run("paint.editGradient", json!({"kind": "linear", "stops": stops, "stroke": false})).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        let target = &app.color_dialogs.pickers.last().unwrap().target;
+        assert!(
+            matches!(target, Target::GradientStop { owner: Some((_, Some(0))), type_paths, index: 1, .. } if type_paths.len() == 1),
+            "{kind}: {target:?}"
+        );
+        assert!(target.paint_row_problem(&app).is_none(), "{kind}");
+
+        let steps = undo_len(&app);
+        set_hex(&mut app, &ctx, "#008000");
+        ok(&mut app, &ctx);
+        assert_eq!(undo_len(&app), steps + 1, "{kind}");
+        let Paint::Gradient(frame) = paint_of(&app, false) else { panic!("expected a frame gradient") };
+        assert_eq!(frame.gradient.stops[0].color.to_hex(), "#ffffff", "{kind}");
+        assert_eq!(frame.gradient.stops[1].color.to_hex(), "#008000", "{kind}");
+        app.run("select.set", object).unwrap();
+        assert_eq!(paint_of(&app, false), characters, "{kind}");
+    }
+}
+
+#[test]
+fn a_point_picker_detects_a_point_deleted_from_the_second_frame() {
+    let (mut app, _) = app();
+    let first = area_type(&mut app);
+    let second = area_type(&mut app);
+    let both = json!({"ids": [first["ids"][0], second["ids"][0]]});
+    app.run("select.typePath", both.clone()).unwrap();
+    app.run("paint.editGradient", json!({"kind": "freeform", "stroke": false})).unwrap();
+    let index = app.session.proxy_freeform(false).unwrap().0.points.len() - 1;
+    app.run("paint.freeform.selectPoint", json!({"index": index})).unwrap();
+    let (target, _, _) = proxy_target(&app, false, None);
+    assert!(matches!(&target, Target::FreeformPoint { index: picked, .. } if *picked == index));
+    assert!(target.paint_row_problem(&app).is_none());
+
+    app.run("select.typePath", second).unwrap();
+    app.run("paint.freeform.deletePoint", json!({"index": index, "stroke": false})).unwrap();
+    app.run("select.typePath", both).unwrap();
+    assert_eq!(app.session.proxy_freeform(false).unwrap().0.points.len(), index + 1);
+    assert!(target.paint_row_problem(&app).is_some());
+}
+
+#[test]
+fn a_frame_gradient_picker_rejects_selecting_the_whole_type_object() {
+    let (mut app, _) = app();
+    let second = area_type(&mut app);
+    let object = area_type(&mut app);
+    app.run("select.set", object.clone()).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    let edit = json!({"kind": "linear", "stops": stops, "stroke": false});
+    app.run("paint.editGradient", edit.clone()).unwrap();
+    app.run("select.typePath", object.clone()).unwrap();
+    app.run("paint.editGradient", edit).unwrap();
+    let owner = app.session.proxy_source_id(false);
+    let (target, _, _) = proxy_target(&app, false, None);
+    assert!(matches!(&target, Target::GradientStop { type_paths, .. } if type_paths.len() == 1), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+
+    app.run("select.typePath", json!({"ids": second["ids"], "mode": "add"})).unwrap();
+    assert_eq!(app.session.proxy_source_id(false), owner);
+    assert!(target.paint_row_problem(&app).is_some());
+
+    app.run("select.set", object).unwrap();
+    assert_eq!(app.session.proxy_source_id(false), owner);
+    assert!(target.paint_row_problem(&app).is_some());
 }

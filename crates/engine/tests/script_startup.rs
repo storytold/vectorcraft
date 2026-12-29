@@ -425,8 +425,21 @@ fn an_installed_chosen_script_runs_the_text_read_before_startup_scripts() {
     let _f = fresh();
     for frames in [false, true] {
         let dir = tmp_dir(if frames { "chosen-snapshot-sliced" } else { "chosen-snapshot-sync" });
-        let data = dir.join("data");
-        let startup = dir.join("startup");
+        // Exercise a temporary-path alias on Unix too. Windows runners may already use a short
+        // name in TEMP, while script file access compares names against canonical grants.
+        #[cfg(unix)]
+        let root = {
+            let real = dir.join("files");
+            std::fs::create_dir(&real).unwrap();
+            let alias = dir.join("alias");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            alias
+        };
+        #[cfg(not(unix))]
+        let root = dir.to_path_buf();
+        let root = vectorcraft_engine::cmd::findfiles::plain(std::fs::canonicalize(root).unwrap());
+        let data = root.join("data");
+        let startup = root.join("startup");
         let entry = write(&startup, "a.jsx", "");
         let real = std::fs::canonicalize(&entry).unwrap();
         let key = vectorcraft_plugins::permissions::sha256_hex(real.to_string_lossy().as_bytes());
@@ -438,7 +451,8 @@ fn an_installed_chosen_script_runs_the_text_read_before_startup_scripts() {
         s.attach_script_data(data);
         s.attach_scripts_dir(installed);
         s.script_frames = frames;
-        s.execute("script.startup.run", &json!({"reason": "menu", "then": {"path": chosen, "installed": true}})).unwrap();
+        let first = s.execute("script.startup.run", &json!({"reason": "menu", "then": {"path": chosen, "installed": true}})).unwrap();
+        assert_eq!(first["failed"], json!([]), "{first}");
         for _ in 0..10_000 {
             if !s.script_running() {
                 break;
@@ -450,6 +464,7 @@ fn an_installed_chosen_script_runs_the_text_read_before_startup_scripts() {
         assert!(!s.script_running());
         assert!(s.take_startup_failures().is_empty());
         assert_eq!(started(&s), ["a.jsx", "chosen.jsx"]);
+        assert_eq!(console(&s, "log"), ["chosen"]);
         assert!(!chosen.exists());
     }
 }

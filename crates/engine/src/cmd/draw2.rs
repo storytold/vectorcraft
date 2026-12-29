@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
 use craft_geom::{Anchor, AnchorKind, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::{BoolOp, Cap, Join, SimplifyOptions};
 use kurbo::{CubicBez, ParamCurve, ParamCurveNearest};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AngleProfile, Appearance, Document, Node, NodeId, NodeKind, PressureProfile, Selection};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{BoolOp, Cap, Join, SimplifyOptions};
 use vectorcraft_tools::draw2::{eraser_area, eraser_tip};
 
 use super::create::{add_look, insert_look};
@@ -30,9 +30,13 @@ mod cut;
 mod freehand;
 mod quickpen;
 mod smooth;
+mod tip;
 
-pub(super) use anchors::remove_anchors_following;
+pub(super) use anchors::{listed_segments, remove_anchors_following};
 pub use commands::specs;
-pub(super) use common::{center_strokes, ids_json, replace_with_pieces, usize_opt, with_anchor_path};
-pub(super) use cut::{components, erase_outline};
+pub(super) use common::{
+    center_strokes, clipping_targets, ids_json, keeps_pieces_in_one_path, pieces_in_place, replace_cut_pieces, replace_with_pieces, usize_opt,
+    with_anchor_path,
+};
+pub(super) use cut::{components, erase_outline, erase_outline_within, filled_areas, running_like};
 pub(super) use freehand::freehand_brushed;

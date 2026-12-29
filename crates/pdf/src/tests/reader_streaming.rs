@@ -55,6 +55,7 @@ fn fills(report: &ImportReport) -> Vec<bool> {
 
 fn assert_incomplete(bytes: &[u8]) {
     let error = import_with_report(bytes, &ImportOptions::default()).expect_err("known incomplete content must fail");
+    assert!(error.to_string().contains("PDF content is incomplete"), "{error}");
     assert!(error.to_string().contains("no document was imported"), "{error}");
 }
 
@@ -117,7 +118,260 @@ fn incomplete_instruction_window_limit_is_an_error() {
     // The override belongs to this thread; the public entry point uses a dedicated stack.
     let result = crate::import::read(&bytes, &ImportOptions::default());
     crate::import_scan::TEST_MAX_WINDOW.set(old);
-    assert!(result.unwrap_err().to_string().contains("no document was imported"));
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("one instruction or comment of a page takes 1024 bytes or more"), "{error}");
+    assert!(error.contains("no document was imported"), "{error}");
+}
+
+/// The bytes stored for a page's content raise its operator limit: those of all its streams, one
+/// listed again counted once, and neither what they decompress to nor the rest of the file.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn only_the_stored_content_of_a_page_raises_its_operator_limit() {
+    let read = |bytes: &[u8]| {
+        let old = crate::import_scan::TEST_MAX_OPS.replace(60);
+        let result = crate::import::read(bytes, &ImportOptions::default());
+        crate::import_scan::TEST_MAX_OPS.set(old);
+        result.map(|report| fills(&report)).map_err(|error| error.to_string())
+    };
+    // 402 operators in about 800 bytes.
+    let content = format!("{}10 10 20 20 re f", "q Q ".repeat(200)).into_bytes();
+    let part = stream("", &content);
+    let parts = pdf(&[part.clone(), part.clone(), part], "", "", &[]);
+    assert_eq!(read(&parts), Ok(vec![false; 3]));
+
+    let listed = b"[4 0 R 5 0 R 6 0 R]";
+    let at = parts.windows(listed.len()).position(|w| w == listed).unwrap();
+    let mut again = parts;
+    again[at..at + listed.len()].copy_from_slice(b"[4 0 R 4 0 R 4 0 R]");
+    let error = read(&again).unwrap_err();
+    assert!(error.contains(&format!("more than {} operators", content.len())), "{error}");
+
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&content).unwrap();
+    let packed = encoder.finish().unwrap();
+    assert!(packed.len() < 402, "{} bytes", packed.len());
+    let error = read(&pdf(&[stream("/Filter /FlateDecode", &packed)], "", "", &[stream("", &[b' '; 4096])])).unwrap_err();
+    assert!(error.contains(&format!("more than {} operators", packed.len().max(60))), "{error}");
+}
+
+/// The content of an encrypted page counts too.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_content_of_an_encrypted_page_raises_its_operator_limit() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let content = format!("{}10 10 20 20 re f", "q Q ".repeat(200));
+    let bytes = pdf(&[PdfPage::new(100.0, 100.0, &content)], Some("pw"));
+    let options = ImportOptions { password: Some("pw".into()), ..Default::default() };
+    let old = crate::import_scan::TEST_MAX_OPS.replace(60);
+    let result = crate::import::read(&bytes, &options);
+    crate::import_scan::TEST_MAX_OPS.set(old);
+    assert_eq!(fills(&result.unwrap()), [false]);
+}
+
+/// The limits on what a page's forms and marked content hold are for each chunk of the file: a file of more
+/// chunks is read where there is memory for it, and else the error names the memory. A file of one
+/// chunk, and one read where the free memory isn't known, keeps the limit of one chunk.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_limits_of_a_page_hold_for_each_chunk_of_the_file() {
+    use crate::import_scan::{TEST_FORM_CONTENT_LIMIT, TEST_MAX_OPS, TEST_MAX_TAGS};
+    use vectorcraft_doc::source::{with_art_chunk, with_free};
+
+    let form = "/XObject << /Fm 5 0 R >>";
+    let drawn = format!("{}10 10 20 20 re f", "q Q ".repeat(100));
+    let forms = pdf(&[stream("", b"/Fm Do")], form, "", &[stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", drawn.as_bytes())]);
+    let tagged = format!("{}10 10 20 20 re f", "/Span BMC EMC ".repeat(20));
+    let tags = pdf(&[stream("", tagged.as_bytes())], "", "", &[]);
+    let read = |bytes: &[u8], chunk, free| {
+        let result = with_free(free, None, || with_art_chunk(chunk, || crate::import::read(bytes, &ImportOptions::default())));
+        result.map(|report| fills(&report)).map_err(|error| error.to_string())
+    };
+    let refused = |what: &str, bytes: &[u8], limit: &str| {
+        for (chunk, free) in [(1 << 20, Some(1 << 40)), (10, None)] {
+            let error = read(bytes, chunk, free).unwrap_err();
+            assert!(error.contains(limit), "{what}, chunks of {chunk} bytes: {error}");
+        }
+        assert_eq!(read(bytes, 10, Some(1 << 40)), Ok(vec![false]), "{what}");
+    };
+
+    let old = TEST_MAX_OPS.replace(60);
+    refused("operators", &forms, "more than 60 operators");
+    let error = read(&forms, 10, Some(0)).unwrap_err();
+    TEST_MAX_OPS.set(old);
+    assert!(error.contains("not enough memory"), "{error}");
+
+    let old = TEST_MAX_TAGS.replace(5);
+    refused("marked content", &tags, "5 or more marked-content sequences");
+    TEST_MAX_TAGS.set(old);
+
+    let old = TEST_FORM_CONTENT_LIMIT.replace(Some(50));
+    refused("form content", &forms, "more than 50 bytes of content");
+    TEST_FORM_CONTENT_LIMIT.set(old);
+}
+
+/// Makes a form whose decoded content is owned by the reader.
+#[cfg(not(target_family = "wasm"))]
+fn filtered_form(entries: &str, content: &str) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(content.as_bytes()).unwrap();
+    stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Filter /FlateDecode {entries}"), &encoder.finish().unwrap())
+}
+
+/// Nested forms need room for their content together. Successive forms can reuse that memory.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn nested_form_content_needs_free_memory() {
+    use crate::import_scan::TEST_FORM_CONTENT_LIMIT;
+    use vectorcraft_doc::source::{with_art_chunk, with_free};
+
+    let form = |content: &str| filtered_form("", content);
+    let outer = "q Q ".repeat(9);
+    let inner = form("10 10 20 20 re f");
+    let resources = "/XObject << /Outer 5 0 R /Inner 6 0 R >>";
+    let nested = pdf(&[stream("", b"/Outer Do")], resources, "", &[form(&format!("{outer}/Inner Do")), inner.clone()]);
+    let successive = pdf(&[stream("", b"/Outer Do /Inner Do")], resources, "", &[form(&outer), inner]);
+    // Each form fits on its own, and both fixtures walk more than 50 bytes of form content.
+    let old = TEST_FORM_CONTENT_LIMIT.replace(Some(50));
+    let read = |bytes: &[u8], free| {
+        with_free(Some(free), None, || with_art_chunk(10, || crate::import::read(bytes, &ImportOptions::default())))
+            .map(|report| fills(&report))
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(read(&nested, 1 << 40), Ok(vec![false]));
+    assert_eq!(read(&successive, 0), Ok(vec![false]));
+    let error = read(&nested, 0).unwrap_err();
+    TEST_FORM_CONTENT_LIMIT.set(old);
+    assert!(error.contains("not enough memory"), "{error}");
+}
+
+/// Hidden forms and mask artwork need room for nested decoded streams too.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn auxiliary_walks_need_free_memory_for_nested_content() {
+    use crate::import_scan::{Ocgs, TEST_FORM_CONTENT_LIMIT, reopen_changes_visibility};
+    use vectorcraft_doc::source::{Chunks, with_free};
+
+    let resources = concat!(
+        "/XObject << /Outer 5 0 R /Inner 6 0 R >> /Properties << /Hidden 7 0 R >> ",
+        "/ExtGState << /GS << /SMask << /S /Alpha /G 5 0 R >> >> >>",
+    );
+    let catalog = "/OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >>";
+    let outer = filtered_form("/Group << /S /Transparency /CS /DeviceGray >>", &format!("{}/Inner Do", "q Q ".repeat(9)));
+    let inner = filtered_form("", "10 10 20 20 re f");
+    let extras = [outer, inner, b"<< /Type /OCG /Name (Hidden) >>".to_vec()];
+    for content in [b"/OC /Hidden BDC /Outer Do EMC".as_slice(), b"/GS gs 0 0 20 20 re f"] {
+        let bytes = pdf(&[stream("", content)], resources, catalog, &extras);
+        let file = crate::pages::open(&bytes, None).unwrap();
+        let scan = |free| {
+            with_free(Some(free), None, || {
+                let mut ocgs = Ocgs::read(&file);
+                reopen_changes_visibility(&file.pages()[0], &mut ocgs, file.decode_limits().max_decoded_stream(), Chunks::of(2, 1))
+            })
+        };
+        let old = TEST_FORM_CONTENT_LIMIT.replace(Some(50));
+        let with_room = scan(1 << 40);
+        let without_room = scan(0);
+        TEST_FORM_CONTENT_LIMIT.set(old);
+        assert!(with_room.is_ok(), "{with_room:?}");
+        let error = without_room.unwrap_err().to_string();
+        assert!(error.contains("not enough memory"), "{error}");
+    }
+}
+
+/// Borrowed form content counts against the work limit and needs no memory for a decoded buffer.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn borrowed_form_content_counts_as_work() {
+    use crate::import_scan::TEST_FORM_CONTENT_LIMIT;
+    use vectorcraft_doc::source::{with_art_chunk, with_free};
+
+    let outer = format!("{}/Inner Do", "q Q ".repeat(9));
+    let bytes = pdf(
+        &[stream("", b"/Outer Do")],
+        "/XObject << /Outer 5 0 R /Inner 6 0 R >>",
+        "",
+        &[stream("/Subtype /Form /BBox [0 0 100 100]", outer.as_bytes()), filtered_form("", "10 10 20 20 re f")],
+    );
+    let read = |chunk| with_free(Some(0), None, || with_art_chunk(chunk, || crate::import::read(&bytes, &ImportOptions::default())));
+    let old = TEST_FORM_CONTENT_LIMIT.replace(Some(50));
+    let multiple = read(10);
+    let single = read(bytes.len() as u64);
+    TEST_FORM_CONTENT_LIMIT.set(old);
+    assert_eq!(fills(&multiple.unwrap()), [false]);
+    let error = single.unwrap_err().to_string();
+    assert!(error.contains("more than 50 bytes of content"), "{error}");
+}
+
+/// The same of the objects an import makes, except that a file of one chunk opens without those past the limit.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_objects_of_an_import_are_limited_for_each_chunk_of_the_file() {
+    use vectorcraft_doc::source::{with_art_chunk, with_free};
+
+    let squares: String = (0..20).map(|i| format!("0.{i:02} 0 0 rg {} 10 3 3 re f ", 4 * i)).collect();
+    let bytes = pdf(&[stream("", squares.as_bytes())], "", "", &[]);
+    let read = |chunk, free| {
+        let old = crate::import::TEST_MAX_OBJECTS.replace(8);
+        let result = with_free(free, None, || with_art_chunk(chunk, || crate::import::read(&bytes, &ImportOptions::default())));
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        result.map(|report| (fills(&report).len(), report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS)))
+    };
+    assert_eq!(read(1 << 20, Some(1 << 40)).unwrap(), (8, true));
+    assert_eq!(read(10, None).unwrap(), (8, true));
+    assert_eq!(read(10, Some(1 << 40)).unwrap(), (20, false));
+    let error = read(10, Some(0)).unwrap_err().to_string();
+    assert!(error.contains("not enough memory"), "{error}");
+}
+
+/// The same pages have the same object limit when the reader takes an excerpt.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn an_excerpt_uses_the_object_limit_of_the_whole_file() {
+    use vectorcraft_doc::source::{OpenFile, Source, with_art_chunk, with_free};
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    let squares: String = (0..20).map(|i| format!("0.{i:02} 0 0 rg {} 10 3 3 re f ", 4 * i)).collect();
+    let mut other = PdfPage::new(100.0, 100.0, "/Im Do");
+    other.resources = format!("/XObject << /Im {} 0 R >>", first_extra(2));
+    let image = format!(
+        "<< /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1048576 >>\nstream\n{}\nendstream",
+        "a".repeat(1 << 20),
+    );
+    let bytes = pdf_with(&[PdfPage::new(100.0, 100.0, &squares), other], &[&image], None);
+    let dir = vectorcraft_testkit::TempDir::new("excerpt-object-limit");
+    let path = dir.join("art.pdf");
+    std::fs::write(&path, &bytes).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    let part = crate::excerpt(Source::File(&file), |_| Some(vec![0])).unwrap().unwrap();
+    assert!(part.len() < bytes.len());
+
+    let read = |bytes: &[u8], original_len| {
+        let opts = ImportOptions { pages: Some(vec![0]), original_len, ..Default::default() };
+        with_free(Some(1 << 40), None, || with_art_chunk(part.len() as u64, || crate::import::read(bytes, &opts))).map(|report| fills(&report).len())
+    };
+    let old = crate::import::TEST_MAX_OBJECTS.replace(8);
+    let whole = read(&bytes, Some(1));
+    let excerpt = read(&part, Some(bytes.len() as u64));
+    let excerpt_alone = read(&part, None);
+    crate::import::TEST_MAX_OBJECTS.set(old);
+    assert_eq!(whole.unwrap(), 20);
+    assert_eq!(excerpt.unwrap(), 20);
+    assert_eq!(excerpt_alone.unwrap(), 8);
+}
+
+/// The limit reached is named, not what is left unread after it.
+#[test]
+fn a_form_that_draws_itself_is_refused_for_its_depth() {
+    let bytes = pdf(
+        &[stream("", b"/Fm Do")],
+        "/XObject << /Fm 5 0 R >>",
+        "",
+        &[stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"10 10 20 20 re f /Fm Do 40 40 20 20 re f")],
+    );
+    let error = import_with_report(&bytes, &ImportOptions::default()).unwrap_err().to_string();
+    assert!(error.contains("draws forms more than 50 levels deep"), "{error}");
 }
 
 #[test]
@@ -158,10 +412,11 @@ fn lower_document_decode_limit_rejects_run_length_prefixes() {
             pdf(&[stream("/Filter /RunLengthDecode", &encoded)], "", "", &[])
         };
         assert_eq!(fills(&open(&bytes)), [false, false]);
-        let mut options = crate::pages::open_options();
+        let mut options = crate::pages::open_options(bytes.len());
         options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
         let error = crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options).unwrap_err();
         assert!(error.to_string().contains("no document was imported"), "is_form={is_form}: {error}");
+        assert_eq!(error.to_string().contains("a form of a page decodes to 16 bytes or more"), is_form, "{error}");
     }
 }
 #[test]
@@ -170,10 +425,12 @@ fn lowered_materialization_limit_rejects_incomplete_nested_content() {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(content.as_bytes()).unwrap();
     let bytes = pdf(&[stream("/Filter /FlateDecode", &encoder.finish().unwrap())], "", "", &[]);
-    let mut options = crate::pages::open_options();
-    options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
-    let error = crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options)
-        .expect_err("bounded operand parsing must reject incomplete streamed content");
+    let error = vectorcraft_testkit::with_stack(1 << 20, || {
+        let mut options = crate::pages::open_options(bytes.len());
+        options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
+        crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options)
+            .expect_err("bounded operand parsing must reject incomplete streamed content")
+    });
     assert!(
         matches!(error, crate::PdfError::Parse(ref message) if message == "PDF content is incomplete or exceeds the reader's limits; no document was imported"),
         "{error}"
@@ -192,4 +449,20 @@ fn decoded_dictionary_delimiter_split_at_content_window_is_checked() {
         matches!(error, crate::PdfError::Parse(ref message) if message == "PDF content is incomplete or exceeds the reader's limits; no document was imported"),
         "{error}"
     );
+}
+
+#[test]
+fn empty_flate_stream_in_a_content_array_opens() {
+    let flate = |content: &[u8]| {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(content).unwrap();
+        stream("/Filter /FlateDecode", &encoder.finish().unwrap())
+    };
+    // A `/Length 0` Flate stream between the streams that draw: it holds no content.
+    let contents = [flate(b"q 10 10 20 20 re f"), stream("/Filter /FlateDecode", b""), flate(b"Q 40 40 20 20 re f")];
+    let bytes = pdf(&contents, "", "", &[]);
+    assert_eq!(fills(&open(&bytes)), [false, false]);
+    // A Flate stream whose `/Length` of 40 does not end at its `endstream`, leaving no data, is still refused.
+    let missing = b"<< /Length 40 /Filter /FlateDecode >>\nstream\nendstream".to_vec();
+    assert_incomplete(&pdf(&[flate(b"10 10 20 20 re f"), missing], "", "", &[]));
 }

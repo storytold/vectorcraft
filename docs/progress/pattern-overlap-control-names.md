@@ -1,0 +1,1 @@
+Pattern Options keeps one visible Overlap caption while its selectors expose distinct names for horizontal and vertical overlap. Each name begins with the visible caption in the current language. Accessible focus can identify the axis before a keyboard edit; the choices and pattern commands keep their existing behavior.

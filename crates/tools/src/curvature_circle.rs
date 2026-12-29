@@ -11,9 +11,11 @@
 //! the side the path bends toward; with Shift held at the press, on the other side. On a straight
 //! stretch, at a cusp, at a corner, or where the circle would reach past the canvas, the pointer
 //! shows "Straight segment", "Cusp", "Corner" or "Circle too large" instead, and a click draws
-//! nothing. The pointer passes over the circles the tool drew until the selection holds none of
-//! them, another tool is chosen, another document becomes active, or an edit, Undo or Redo is
-//! made outside the tool.
+//! nothing. The parts of a path that a clipping mask hides do not pull the pointer, and a path in a
+//! blend counts where the blend draws it. Deselect, a change to the selected objects that leaves
+//! none of the drawn circles selected, a switch to another tool or document, or an outside edit,
+//! Undo or Redo lets the pointer reach the circles again. Deselect works even when the selection is
+//! already empty.
 //!
 //! The tool's options (Curvature Circle Tool Options, `tool.setOption`; kept with the
 //! preferences): `snapTolerance` is the 5 screen points above (VectorCraft's own range of 1 to 40);
@@ -30,10 +32,12 @@ use std::collections::HashSet;
 use craft_geom::curvature::{CurvatureCircle, NoCircle, curvature_circle_on_with};
 use craft_geom::{PathData, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{MAX_COORD, NodeId};
+use vectorcraft_doc::NodeId;
+use vectorcraft_doc::canvas::coord_limit;
 
 use crate::option_check;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::select::past_mark;
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 pub const ID: &str = "curvatureCircle";
 
@@ -102,9 +106,12 @@ pub struct CurvatureCircleTool {
     /// The press in progress, where the pointer was pressed: what a release draws.
     press: Option<(Hit, bool)>,
     from: Point,
-    /// The circles the tool drew since the history last moved outside it or the selection last
-    /// held none of them.
+    /// Where the pointer is, which can be [`reach`] away from the path: the label shows beside it.
+    raw: Point,
+    /// The circles the pointer skips.
     drawn: HashSet<NodeId>,
+    /// The selected objects after the last draw with Select Newly Drawn Objects off.
+    selection_after_draw: Option<Vec<NodeId>>,
 }
 
 /// How near (document units) a path pulls the pointer: `snapTolerance`, or Smart Guides ›
@@ -119,11 +126,14 @@ fn reach(cx: &ToolContext, o: &Options) -> f64 {
 }
 
 impl CurvatureCircleTool {
-    /// After Deselect or a selection made outside the tool, the selection holds none of the
-    /// circles the tool drew, and the pointer reaches them again.
-    /// Returns whether it forgot any.
+    /// Let the pointer reach the drawn circles after the selection moves away.
     fn forget_unselected(&mut self, cx: &ToolContext) -> bool {
-        if self.drawn.is_empty() || cx.selection.objects.iter().any(|id| self.drawn.contains(id)) {
+        let selected = cx.selection.objects.as_slice();
+        if self.drawn.is_empty() || self.selection_after_draw.as_deref() == Some(selected) {
+            return false;
+        }
+        self.selection_after_draw = None;
+        if selected.iter().any(|id| self.drawn.contains(id)) {
             return false;
         }
         self.drawn.clear();
@@ -132,37 +142,25 @@ impl CurvatureCircleTool {
 }
 
 /// The nearest point within `tol` of `p` on the paths a click can pick, guides and the paths in
-/// `skip` left out; of paths at the same distance, a selected one, then the one on top.
+/// `skip` left out; of paths at the same distance, a selected one, then the one on top. The paths
+/// are where the canvas draws them, without the parts that a clipping mask hides
+/// ([`crate::draw2::nearest_segment`]).
 fn hit_at(cx: &ToolContext, p: Point, tol: f64, skip: &HashSet<NodeId>) -> Option<Hit> {
-    let mut best: Option<(Hit, f64)> = None;
-    for id in crate::draw2::candidate_paths(cx) {
-        if skip.contains(&id) {
-            continue;
-        }
-        let Some(pd) = cx.doc.node(id).filter(|n| !n.is_guide()).and_then(|n| n.path_data()) else { continue };
-        // A path whose control points' box lies out of reach holds no point within reach.
-        if pd.control_bounds().is_none_or(|b| !b.inflate(tol, tol).contains(p)) {
-            continue;
-        }
-        if let Some((subpath, segment, t, _, d)) = pd.nearest(p)
-            && d <= tol
-            && best.is_none_or(|(_, b)| d < b)
-        {
-            best = Some((Hit { id, subpath, segment, t }, d));
-        }
-    }
-    best.map(|(hit, _)| hit)
+    let reached = |id: &NodeId| !skip.contains(id) && cx.doc.node(*id).is_some_and(|n| !n.is_guide());
+    let paths = crate::draw2::candidate_paths(cx).into_iter().filter(reached);
+    let hit = crate::draw2::nearest_segment(cx, paths, p, tol, |_, _| true)?;
+    Some(Hit { id: hit.id, subpath: hit.subpath, segment: hit.segment, t: hit.t })
 }
 
-/// The circle at `hit` as `shape.curvatureCircle` draws it, or why it draws none; `None` when the
-/// path or segment is gone.
+/// The circle at `hit` as `shape.curvatureCircle` draws it, on the path where the canvas shows it,
+/// or why it draws none; `None` when the path or segment is gone.
 fn found(cx: &ToolContext, hit: Hit, convex: bool, o: &Options) -> Option<Found> {
-    let sp = cx.doc.node(hit.id)?.path_data()?.subpaths.get(hit.subpath)?;
+    let sp = drawn::subpath(cx.doc, hit.id, hit.subpath)?;
     if hit.segment >= sp.segment_count() {
         return None;
     }
     let at = craft_geom::ParamCurve::eval(&sp.segment(hit.segment), hit.t);
-    Some(match curvature_circle_on_with(sp, hit.segment, hit.t, convex, o.constant_radius) {
+    Some(match curvature_circle_on_with(&sp, hit.segment, hit.t, convex, o.constant_radius) {
         Ok(c) if on_canvas(&c, o) => Found::Circle(c),
         Ok(_) => Found::Refused("Circle too large", at),
         Err(NoCircle::Straight) => Found::Refused("Straight segment", at),
@@ -183,7 +181,8 @@ fn drawn_path(c: &CurvatureCircle, o: &Options) -> PathData {
 
 /// Does the circle stay on the canvas, as `shape.curvatureCircle` checks it?
 fn on_canvas(c: &CurvatureCircle, o: &Options) -> bool {
-    drawn_path(c, o).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= MAX_COORD))
+    let limit = coord_limit();
+    drawn_path(c, o).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= limit))
 }
 
 impl Tool for CurvatureCircleTool {
@@ -195,7 +194,10 @@ impl Tool for CurvatureCircleTool {
         if !ev.pos.is_finite() {
             return vec![];
         }
-        self.forget_unselected(cx);
+        self.raw = ev.pos;
+        if cx.interaction_doc.is_none() {
+            self.forget_unselected(cx);
+        }
         let (o, tol) = (self.options, reach(cx, &self.options));
         match ev.kind {
             PointerKind::Move => {
@@ -233,7 +235,7 @@ impl Tool for CurvatureCircleTool {
                     "constantRadius": o.constant_radius,
                     "anchors": anchors,
                 });
-                vec![Action::Exec("shape.curvatureCircle".into(), p), Action::Notify("created".into())]
+                vec![Action::Exec("shape.curvatureCircle".into(), drawn::on_canvas(cx, [hit.id], p))]
             }
             PointerKind::DoubleClick | PointerKind::TripleClick => vec![],
         }
@@ -263,19 +265,20 @@ impl Tool for CurvatureCircleTool {
         true
     }
 
-    /// The command selects the circle it drew; the tool adds it to the circles the pointer passes
-    /// over.
-    fn notify(&mut self, cx: &ToolContext, what: &str) {
-        if what == "created"
-            && let [id] = cx.selection.objects[..]
-        {
-            self.drawn.insert(id);
+    fn drew(&mut self, cx: &ToolContext, id: NodeId) {
+        self.drawn.insert(id);
+        self.selection_after_draw = (!cx.select_new_art).then(|| cx.selection.objects.clone());
+    }
+
+    fn notify(&mut self, _cx: &ToolContext, what: &str) {
+        if what == "select.none" {
+            self.drawn.clear();
+            self.selection_after_draw = None;
+            self.hover = None;
         }
     }
 
-    /// A command from outside the tool (Deselect, a pick in the Layers panel) may leave none of the
-    /// circles the tool drew selected. The circle shown under the pointer then waits for the next
-    /// hover.
+    /// Refresh the preview on the next hover after the selection moves away.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if self.forget_unselected(cx) {
             self.hover = None;
@@ -284,9 +287,7 @@ impl Tool for CurvatureCircleTool {
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
-        self.hover = None;
-        self.press = None;
-        self.drawn.clear();
+        self.history_moved();
         vec![]
     }
 
@@ -302,6 +303,7 @@ impl Tool for CurvatureCircleTool {
         self.hover = None;
         self.press = None;
         self.drawn.clear();
+        self.selection_after_draw = None;
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
@@ -322,7 +324,7 @@ impl Tool for CurvatureCircleTool {
                 o.push(Overlay::Anchor { p: c.at, color, filled: true, size: 6.0 });
                 if cx.measurement_labels && self.options.annotate_radius {
                     let star = if c.nominal { "*" } else { "" };
-                    o.push(Overlay::Measure { p: c.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("R: {}{star}", cx.len(r)) });
+                    o.push(Overlay::Measure { p: past_mark(cx, self.raw), text: format!("R: {}{star}", cx.len(r)) });
                 }
             }
             Some(Found::Refused(text, at)) => o.push(Overlay::Label { p: at, text: text.into(), color }),

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 use crate::addons::dialogs::{self, Spec};
+use crate::dialogs::form;
 use crate::menus::{c, cp};
 
 pub mod numbers;
@@ -119,7 +120,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         });
         let attributes: Vec<(&str, &str)> = ATTRIBUTES.iter().map(|a| (a.0, a.1)).collect();
         let mut rows = vec![Param::new("attribute", tl!("Attribute:"), choice(&attributes)).resets(["from", "to"])];
-        rows.extend(ends);
+        rows.extend(form::paired(ends.into(), &[("from", "to")]));
         rows.extend([
             Param::new("shape", tl!("Shape:"), choice(&SHAPES)),
             Param::new("seed", tl!("Seed:"), ParamKind::int(Some(0), Some(i64::try_from(SEEDS - 1).unwrap_or(i64::MAX)), 0))

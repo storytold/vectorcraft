@@ -22,8 +22,11 @@ pub const EDITING_FILE: &str = "vectorcraft-editing.vectorcraft";
 /// The editing file's name from before the project was renamed: still read.
 pub const LEGACY_EDITING_FILE: &str = "drawcraft-editing.drawcraft";
 
-/// The editing file's description: this text, then the hash of the pages.
-const DESCRIPTION: &str = "VectorCraft editing data; page hash ";
+/// What ends the text before the hash of the pages in the editing file's description
+/// ([`description`]).
+const HASH: &str = "hash ";
+/// What the index of the active artboard follows in the editing file's description.
+const ACTIVE_ARTBOARD: &str = "; active artboard ";
 /// Stands for the hash while the PDF is written: as long as a hash, so writing the hash over it
 /// keeps every offset.
 const PLACEHOLDER: &str = "0000000000000000";
@@ -38,28 +41,54 @@ pub struct Editing {
     /// The pages are still the ones written with it: the hash of their size and content matches.
     /// False once another app changed them; true for editing data written without a hash.
     pub intact: bool,
+    /// The index of the active artboard of the editing copy for other apps that was written beside
+    /// it ([`crate::PrivateData::active_artboard`]). `None` without such a copy, and in files from
+    /// before the description said it.
+    pub active_artboard: Option<usize>,
 }
 
-/// The embedded file for `native`, its description holding the hash placeholder [`seal`] fills.
-pub(crate) fn embedded_file(native: &[u8], compress: bool, date: Option<DateTime>) -> EmbeddedFile {
+/// The editing file's description up to the hash of the pages: with an editing copy for other apps
+/// beside it, the index of the `active` artboard that names comes first.
+fn description(active: Option<usize>) -> String {
+    let active = active.map(|i| format!("{ACTIVE_ARTBOARD}{i}")).unwrap_or_default();
+    format!("VectorCraft editing data{active}; page {HASH}")
+}
+
+/// The index of the active artboard in the editing file's description `desc` ([`description`]).
+fn described_artboard(desc: &str) -> Option<usize> {
+    let (_, rest) = desc.split_once(ACTIVE_ARTBOARD)?;
+    rest.split_once(';')?.0.parse().ok()
+}
+
+/// Can a native document of `len` bytes be embedded and read back ([`editing_in`] decodes the
+/// editing data up to [`crate::streams::MAX_EDITING_DECODED`])?
+pub(crate) fn fits(len: usize) -> bool {
+    len <= crate::streams::MAX_EDITING_DECODED
+}
+
+/// The embedded file for `native`, its description ([`description`], with `active`) holding the hash
+/// placeholder [`seal`] fills. It shares `native`'s bytes.
+pub(crate) fn embedded_file(native: &Arc<Vec<u8>>, active: Option<usize>, compress: bool, date: Option<DateTime>) -> EmbeddedFile {
     EmbeddedFile {
         path: EDITING_FILE.into(),
         mime_type: MimeType::new("application/json"),
-        description: Some(format!("{DESCRIPTION}{PLACEHOLDER}")),
+        description: Some(description(active) + PLACEHOLDER),
         association_kind: AssociationKind::Source,
-        data: native.to_vec().into(),
+        data: native.clone().into(),
         modification_date: date,
         compress: Some(compress),
         location: None,
     }
 }
 
-/// Write the hash of the pages of `pdf` (written with an [`embedded_file`]) over the placeholder.
-pub(crate) fn seal(pdf: Vec<u8>) -> Result<Vec<u8>, PdfError> {
+/// Write the hash of the pages of `pdf` (written with an [`embedded_file`] of the same `active`) over
+/// the placeholder.
+pub(crate) fn seal(pdf: Vec<u8>, active: Option<usize>) -> Result<Vec<u8>, PdfError> {
     let data = Arc::new(pdf);
     let hash = page_hash(&Pdf::new(data.clone()).map_err(|e| PdfError::Write(format!("can't read back the written PDF: {e:?}")))?);
     let mut pdf = Arc::try_unwrap(data).unwrap_or_else(|d| (*d).clone());
-    let at = find(&pdf, format!("({DESCRIPTION}{PLACEHOLDER})").as_bytes(), 0).map(|i| i + 1 + DESCRIPTION.len());
+    let text = description(active);
+    let at = find(&pdf, format!("({text}{PLACEHOLDER})").as_bytes(), 0).map(|i| i + 1 + text.len());
     let slot =
         at.and_then(|i| pdf.get_mut(i..i + PLACEHOLDER.len())).ok_or_else(|| PdfError::Write("the editing data's hash has no place".into()))?;
     slot.copy_from_slice(hash.as_bytes());
@@ -118,20 +147,33 @@ pub(crate) fn editing_search_cut_in(pdf: &Pdf) -> bool {
     editing_file_spec(pdf).cut
 }
 
+/// The stream holding the data of the editing file with file specification `spec` (its `EF`
+/// dictionary's `F`, else `UF`).
+fn editing_stream<'a>(spec: &Dict<'a>) -> Option<Stream<'a>> {
+    let files = spec.get::<Dict<'a>>(b"EF")?;
+    files.get::<Stream<'a>>(b"F").or_else(|| files.get::<Stream<'a>>(b"UF"))
+}
+
+/// The object holding the stream [`editing_in`] reads the editing data from, if a parsed PDF has
+/// one.
+pub(crate) fn editing_stream_id(pdf: &Pdf) -> Option<ObjectIdentifier> {
+    editing_stream(&editing_file_spec(pdf).spec?).map(|s| s.obj_id()).filter(|id| id.obj_number > 0)
+}
+
 /// [`editing`] of a parsed PDF.
 pub(crate) fn editing_in(pdf: &Pdf) -> Option<Editing> {
     let spec = editing_file_spec(pdf).spec?;
-    let files = spec.get::<Dict<'_>>(b"EF")?;
-    let stream = files.get::<Stream<'_>>(b"F").or_else(|| files.get::<Stream<'_>>(b"UF"))?;
-    let data = stream.decoded().map(|d| d.into_owned()).unwrap_or_default();
+    let stream = editing_stream(&spec)?;
+    // Past what it may decode to, the data is left empty, and the pages open as artwork.
+    let data = crate::streams::editing_decoded(&stream).unwrap_or_default();
     // The hash ends the description (a text string, in any of its encodings); editing data
     // described otherwise is trusted.
     let desc = spec.get::<PdfString<'_>>(b"Desc").map(|d| text_string(d.as_bytes())).unwrap_or_default();
-    let intact = match desc.rsplit_once("hash ") {
+    let intact = match desc.rsplit_once(HASH) {
         Some((_, hash)) => hash.trim() == page_hash(pdf),
         None => true,
     };
-    Some(Editing { data, intact })
+    Some(Editing { data, intact, active_artboard: described_artboard(&desc) })
 }
 
 /// The first file specification of the editing file in the name tree `tree`, searched in order at

@@ -1,0 +1,7 @@
+; The COM entry points that COM and regsvr32 look up by name. PRIVATE leaves them out of the
+; import library (LNK4104). build.rs passes this file to the MSVC linker.
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
+    DllRegisterServer PRIVATE
+    DllUnregisterServer PRIVATE

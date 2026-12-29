@@ -152,3 +152,34 @@ fn color_panel_slider_preserves_native_channels_and_undo() {
     harness.state_mut().run("edit.undo", json!({})).unwrap();
     native(harness.state().session.proxy_paints().0.color().unwrap(), [0.4, 0.3, 0.2]);
 }
+
+/// A hex value typed into the Color panel is a display color: in a wide working space the fill is stored in that
+/// space's components and shows as the typed value, not as the same numbers read in the wider space.
+#[test]
+fn color_panel_hex_pick_shows_the_typed_color_in_a_wide_working_space() {
+    use egui::{Key, Modifiers};
+    use egui_kittest::kittest::Queryable;
+
+    for profile in [DISPLAY_P3, PROPHOTO_RGB] {
+        let _space = WorkingSpace::new(profile);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        app.run("paint.setFill", json!({"color": [0.5, 0.5, 0.5]})).unwrap();
+        let mut harness = harness(egui::vec2(320.0, 400.0), app, |ui, app| show(app, ui));
+        frames(&mut harness, 3);
+        harness.get_by_label("Hex color").click();
+        frames(&mut harness, 2);
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.get_by_label("Hex color").type_text("3366CC");
+        frames(&mut harness, 2);
+        harness.key_press(Key::Enter);
+        frames(&mut harness, 3);
+        let color = harness.state().session.proxy_paints().0.color().unwrap();
+        let Color::Rgb { r, g, b } = color else { panic!("{profile}: expected RGB, got {color:?}") };
+        for (shown, typed) in color.to_rgb().into_iter().zip([0x33_u8, 0x66, 0xcc]) {
+            assert!((shown * 255.0 - f32::from(typed)).abs() < 1.5, "{profile}: {color:?} shows {:?}", color.to_rgb());
+        }
+        assert_ne!([r, g, b], [0.2, 0.4, 0.8], "{profile}: the typed numbers are converted into the working space");
+    }
+}

@@ -30,6 +30,14 @@
 //!   opacity); **brushed strokes** as their brush art. Both re-import as filled paths.
 //! * **Multiple fills/strokes** (or per-fill/stroke blend modes) are written as a `<g>` holding one
 //!   `<path>` per appearance item, in paint order.
+//! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
+//!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
+//!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
+//!   over or under characters with solid fills is the text's stroke too, with
+//!   `paint-order="stroke"` under them. They open as the characters' paint, but for a stroke under
+//!   the fill, which opens as the object's own. Other fills and strokes, those of type that a
+//!   reader would set differently and all of them in SVG Tiny 1.2 are written on the glyph
+//!   outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of
@@ -57,7 +65,8 @@
 //!
 //! ## Import approximations
 //!
-//! * One CSS pixel (user unit) is one point, as on export, and absolute lengths (`in`, `cm`, `mm`,
+//! * Legacy import treats one CSS pixel (user unit) as one point when neither root dimension is
+//!   physical. Standard import uses 0.75 pt per CSS pixel. Absolute lengths (`in`, `cm`, `mm`,
 //!   `pt`, `pc`) keep their physical size (72 pt per inch): `font-size="12pt"` is 12 pt. A root
 //!   `width`/`height` in absolute units keeps its physical size, so a 210 mm SVG opens on a 210 mm
 //!   artboard, its user units being CSS pixels of it (96 per inch), the other side's too when only
@@ -65,16 +74,24 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted, and `isolated` when an isolated group keeps the art from blending with the
+//!   rectangle that stands for them). A mask's filter that only makes its art white (how cairo
+//!   writes a group's opacity) becomes white art. A group our export marked as a knockout group is
+//!   one again, without the groups that draw its elements through masks (`knockout` in the same
+//!   attribute), unless another app changed the file. Nested clip paths (`<clipPath clip-path>`) are
+//!   clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
+//! * A path with neither fill nor stroke is left out, unless it is an open path that Don't Fill Open
+//!   Paths left unpainted in our export (it has a `data-vc-unpainted` attribute). One that a `<use>`
+//!   shows, such as a symbol's, is left out as well.
 //! * `<pattern>` becomes a pattern swatch (its content clipped to the tile) painted with the
 //!   pattern's placement.
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
 //!   differently (inherited paint, a viewport that cuts it) or that the canvas would paint
 //!   differently (see the export's symbol rules) becomes plain art, as do `<use>`s of other
-//!   elements.
+//!   elements. Symbols nothing uses are left out (those with art are reported in a warning).
 //! * A `<g id>` layer (top-level, or inside one) that isn't displayed (`display: none`) comes back
 //!   as a hidden layer; other undisplayed objects as hidden objects, unless a `<use>` refers to
 //!   them.
@@ -82,6 +99,8 @@
 //!   running once along the vector.
 //! * `<image>` files are read through [`ImportOptions`]: rasters stay linked, SVG files (and SVG
 //!   `data:` URLs) become art (without their text), missing ones a placeholder keeping the link.
+//! * `<foreignObject>` content (HTML) is left out, with a warning when a browser would show it and
+//!   the file has no other art for it.
 //! * Text lines after the first start at the first line's x; absolute positions inside type on a
 //!   path are ignored; vertical text sets every glyph sideways.
 //! * A `<text>` in a `<clipPath>`, or a `<use>` there that shows one, clips by its glyph outlines.
@@ -108,8 +127,15 @@ mod entities;
 mod export;
 mod glyph;
 mod import;
+mod path_data;
+mod read;
+pub mod source;
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+const EXPLICIT_ID: &str = "data-vc-explicit-id";
+
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, WITHOUT_PICTURE, css_rules, css_rules_with};
+pub use path_data::parse_svg_path;
+pub use read::{ReadError, read_text};
 
 use serde::{Deserialize, Serialize};
 
@@ -129,7 +155,8 @@ pub enum Styling {
     /// `style="&st1;"`, each distinct declaration block an XML entity declared in the DOCTYPE.
     #[serde(rename = "entities")]
     StyleEntities,
-    /// `class="cls-1"` with a `<style>` element in `<defs>`.
+    /// `class="cls-1"` with a `<style>` element in `<defs>`. The fill, stroke, opacity and
+    /// `display` are written as attributes too, for readers that skip `<style>`.
     #[serde(rename = "css")]
     InternalCss,
 }
@@ -230,7 +257,8 @@ impl SizeUnit {
 }
 
 fn explicit_size_unit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SizeUnit>, D::Error> {
-    SizeUnit::deserialize(d).map(Some)
+    let unit = String::deserialize(d)?;
+    if unit == "document" { Ok(None) } else { SizeUnit::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(unit)).map(Some) }
 }
 
 /// The SVG profile written (SVG Options → SVG Profile).
@@ -245,9 +273,19 @@ pub enum Profile {
     /// or `<symbol>`s and no embedded fonts. Raster effects and opacity masks are left out,
     /// knockout groups written as plain groups, symbol instances as their own art and strokes
     /// aligned outside clipped by the area outside the shape. Clip paths, patterns and type on a
-    /// path are written as in SVG 1.1.
+    /// path, which SVG Tiny 1.2 does not define, are written as in SVG 1.1 with a warning each.
     #[serde(rename = "tiny12", alias = "tiny1.2")]
     Tiny12,
+}
+
+/// Tells whether a font's whole file may go into the SVG ([`ExportOptions::may_embed_whole`]).
+#[derive(Clone, Copy, Debug)]
+pub struct WholeFontCheck(pub fn(&vectorcraft_text::FontFace) -> bool);
+
+impl PartialEq for WholeFontCheck {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
 }
 
 /// SVG export options (SVG Options). Deserializes from camelCase JSON with every field optional;
@@ -259,10 +297,19 @@ pub enum Profile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportOptions {
+    /// Native object ids used to reconcile edits from the live SVG source panel.
+    #[serde(skip)]
+    pub editor_markers: bool,
     /// Artboard index to export (sets the viewBox); `None` = the bounds of all art. Callers pick
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
     pub artboard: Option<usize>,
+    /// The bounds of all art for a file without an artboard, as the caller measures what the art
+    /// draws. `None` measures the art by its paths and plain strokes ([`Document::art_bounds`]),
+    /// without brush art or effects written as filters. Callers set it with `artboard`, so it is not
+    /// deserialized either.
+    #[serde(skip)]
+    pub art_bounds: Option<craft_geom::Rect>,
     /// The file is the one artboard `artboard` names, exported on its own (Export As with Use
     /// Artboards, Export for Screens, Asset Export, an `artboard`/`range` param): its `<title>` is
     /// the artboard's name, else (unnamed) the document's title (#3544). Off, the file stands for
@@ -280,13 +327,25 @@ pub struct ExportOptions {
     /// Omit `width`/`height` so the SVG scales to its container.
     pub responsive: bool,
     /// Override the document's unit for `width` and `height` (ignored when `responsive`).
-    /// Absent follows the document; explicit `px` writes bare numbers. Null is invalid.
+    /// Absent or `document` follows the document: its SVG unit, `pt` for a document in points opened from an
+    /// SVG sized in points ([`Document::svg_size_in_points`]), else bare numbers. Preserve Editing
+    /// also infers point sizing from a `pt` root on open, retaining stored provenance for
+    /// responsive roots. Explicit `px` writes bare numbers. Null is invalid.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "explicit_size_unit")]
     pub units: Option<SizeUnit>,
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).
     pub outline_text: bool,
     /// Embed the native document (passed to [`export_full`]) in `<metadata>` so VectorCraft
-    /// reopens the SVG with nothing lost (see [`editing`]).
+    /// reopens the SVG with nothing lost (see [`editing`]). `<metadata>` then also holds the
+    /// document's units and ruler guides in a `<vectorcraft:settings>` element, which an import
+    /// of the SVG as plain art (edits outside metadata invalidate the native document's hash, or
+    /// the native document cannot be read) restores. Pixel documents with no retained guides omit
+    /// the settings when the root reopens in pixels. An artboard export omits guides on other
+    /// artboards; an all-art export restores artboard guides as canvas guides when the document
+    /// has multiple artboards. Root transforms move the settings with the root user space;
+    /// transformed guides that are diagonal or collapsed are omitted with a warning. Guides
+    /// outside the editable coordinate range are omitted; collapsed or out-of-range page bounds
+    /// are ignored.
     pub preserve_editing: bool,
     /// Write `<metadata>` with the document's title, format and File Info (Dublin Core).
     pub metadata: bool,
@@ -301,8 +360,19 @@ pub struct ExportOptions {
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile.
+    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
+    /// carries is written as outlines, with a warning, unless the font is embedded here with every
+    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
+    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
+    /// outlines, with a warning, too.
     pub embed_fonts: bool,
+    /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
+    /// with a warning, and bidirectional type that uses it is written as outlines. `None` embeds them
+    /// all. A font only the document carries is not one of them: it has just some of its font's glyphs,
+    /// so its type is written as outlines where the license forbids subsetting. Callers set it, so it
+    /// is not deserialized.
+    #[serde(skip)]
+    pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable
     /// Library reads. Opening the SVG reads them back.
@@ -312,7 +382,9 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
+            editor_markers: false,
             artboard: Some(0),
+            art_bounds: None,
             artboard_title: false,
             styling: Styling::PresentationAttributes,
             decimals: 3,
@@ -329,6 +401,7 @@ impl Default for ExportOptions {
             encoding: Encoding::Utf8,
             profile: Profile::Svg11,
             embed_fonts: false,
+            may_embed_whole: None,
             variable_data: false,
         }
     }
@@ -409,6 +482,10 @@ pub enum SvgError {
     /// Its elements nest (references followed) deeper than the reader goes.
     #[error("the SVG's elements are nested more than {0} deep")]
     TooDeep(usize),
+    /// What it draws uses a pattern, mask, clip path or filter that uses itself through others, or
+    /// markers that use each other and nest too deep.
+    #[error("the SVG's patterns, masks, clip paths, filters or markers use each other in a circle")]
+    EndlessLinks,
     /// SVGZ data unpacks to more than the reader takes (a guard against decompression bombs).
     #[error("SVG parse error: {0}")]
     TooBig(String),
@@ -429,9 +506,14 @@ pub enum SvgError {
     #[error("the SVG's styles expand to more than {0} MB")]
     StylesTooLarge(usize),
     /// Matching the style sheets' selectors against the elements the SVG expands to, `<use>`
-    /// copies and SVG images included, takes more tests than the reader allows.
+    /// copies and SVG images included, takes more tests than the reader allows. The rules that later
+    /// style sheets put in order again count as tests too.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
+    /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
+    /// the reader keeps, a declaration counted for each selector of its rule.
+    #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
+    TooManyStyles(usize),
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -449,9 +531,36 @@ pub fn export_with_report(doc: &Document, opts: &ExportOptions) -> (String, Vec<
 /// Export a document as SVG plus the image files it links to. `native`: the document in the
 /// native format, embedded when [`ExportOptions::preserve_editing`] is on.
 pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    export_full_observing_image_sources(doc, opts, native, None)
+}
+
+pub use export::{ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
+
+/// A callback receiving an emitted image's key and original pixel blob.
+pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
+
+/// Export SVG with a callback for image objects whose stored pixels the writer uses.
+pub fn export_full_observing_images(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+    let Some(observe) = observe else { return export_full_observing_image_sources(doc, opts, native, None) };
+    let pixels = |_: &Document, key: &str, source: ImageSource<'_>| {
+        if let ImageSource::Pixels(blob) = source {
+            observe(key, blob);
+        }
+    };
+    export_full_observing_image_sources(doc, opts, native, Some(&pixels))
+}
+
+/// Export SVG with a callback for emitted image objects. The callback sees their external href
+/// or their stored pixels before conversion or sidecar deduplication.
+pub fn export_full_observing_image_sources(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    export::export(doc, opts, native)
+    export::export(doc, opts, native, observe)
 }
 
 /// The XML namespace of the editing data [`ExportOptions::preserve_editing`] embeds.
@@ -466,6 +575,10 @@ pub struct Editing {
     /// outside its `<metadata>` matches (whitespace between tags and line endings aside). False
     /// once another app edited the SVG; true for editing data written without a hash.
     pub intact: bool,
+    /// The root declares a physical width or height, independently of the native ruler units.
+    pub physical_size: bool,
+    /// The root width is in points, including when older editing data lacks that provenance.
+    pub size_in_points: bool,
 }
 
 /// The native document an SVG carries, if any, and whether the SVG was edited since.
@@ -491,7 +604,8 @@ pub fn editing(svg: &str) -> Option<Editing> {
         }
         (Some(_), None) => false,
     };
-    Some(Editing { data, intact })
+    let physical_size = import::physical_root_size(xml.root_element());
+    Some(Editing { data, intact, physical_size, size_in_points: import::root_size_in_points(xml.root_element()) })
 }
 
 /// The native document an SVG carries (base64), if any, edited since or not (see [`editing`]).
@@ -554,15 +668,15 @@ pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::Ato
         return craft_svg::svgz::decode(bytes).map_err(|_| not_utf8());
     }
     let most = usize::try_from(MAX_SVGZ.saturating_sub(unpacked.load(Ordering::Relaxed))).unwrap_or(usize::MAX);
-    match craft_svg::svgz::inflate(bytes, most) {
+    // Without a check for a cancel: callers leave out a file that gives no text, as they do a damaged one.
+    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), most, || Ok(())) {
         Ok(raw) => {
             unpacked.fetch_add(raw.len() as u64, Ordering::Relaxed);
-            craft_svg::svgz::decode(&raw).map(|t| std::borrow::Cow::Owned(t.into_owned())).map_err(|_| not_utf8())
+            read::owned_text(raw).map(std::borrow::Cow::Owned)
         }
-        Err(craft_svg::svgz::Error::TooLarge(_)) => Err(SvgError::TooBig(format!("the SVGZ file unpacks to more than {} MB", most >> 20))),
-        Err(craft_svg::svgz::Error::Corrupt(e)) => Err(SvgError::Parse(format!("not a valid SVGZ file: {e}"))),
-        Err(craft_svg::svgz::Error::Encoding) => Err(not_utf8()),
-        Err(e) => Err(SvgError::Parse(e.to_string())),
+        Err(ReadError::Svg(e)) => Err(e),
+        // There isn't the memory for it: bytes in memory give no other error.
+        Err(ReadError::Source(e)) => Err(SvgError::Parse(e.to_string())),
     }
 }
 
@@ -584,16 +698,16 @@ pub fn import_with_report(svg: &str) -> Result<(Document, Vec<String>), SvgError
 /// Effect › SVG Filters › Import SVG Filter: the `<filter>` elements of SVG text `svg` that an SVG
 /// filter effect takes, as (name, XML) in document order, up to `room` of them and leaving out the
 /// names `taken` says, and how many it doesn't take. Filters past `room` or named as `taken` says
-/// are not checked. The text is read with the limits on depth and entities that [`import`] reads
-/// documents with.
+/// are not checked. The text is read with the limits on depth, entities, elements and styles that
+/// [`import`] reads documents with, and one past them is refused with all its filters.
 pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     import::svg_filters(svg, room, taken)
 }
 
-pub use glyph::glyph_art;
+pub use glyph::{MAX_SVG_GLYPH_BYTES, glyph_art};
 pub use import::{
-    MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES, max_elements,
+    DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
+    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, is_loss, max_elements, tag_len,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
@@ -605,32 +719,92 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.
-    vectorcraft_doc::depth::with_deep_stack(|| import::import(svg, opts, max_nodes))
+    vectorcraft_text::with_deep_stack(|| import::import(svg, opts, max_nodes))
 }
 
 /// [`import_with`], also returning the object made of each element whose id `ids` lists (the
 /// first object named after it), by element id. Ids with no object are left out.
 pub fn import_finding(svg: &str, opts: &ImportOptions, ids: &std::collections::HashSet<String>) -> Result<(Document, Vec<String>, Found), SvgError> {
-    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids))
+    import_finding_with_sizing(svg, opts, ids, ImportSizing::Legacy)
+}
+
+/// How SVG viewport pixels and absolute lengths map to document points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSizing {
+    /// Preserve the historical conversion for roots without a physical width or height.
+    #[default]
+    Legacy,
+    /// Use 96 CSS pixels per inch and convert the viewport and artwork to points at 0.75 pt per pixel.
+    Standard,
+}
+
+/// [`import_finding`] with an explicit SVG sizing convention.
+pub fn import_finding_with_sizing(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<(Document, Vec<String>, Found), SvgError> {
+    import_noting_placeholders(svg, opts, ids, sizing).map(|r| (r.document, r.warnings, r.found))
+}
+
+/// [`import_finding_with_sizing`], also returning the placeholders the document shows for linked
+/// images that weren't read, so a caller that reads their files itself can take their warnings back.
+pub fn import_noting_placeholders(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
+    vectorcraft_text::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+}
+
+/// What [`import_noting_placeholders`] makes of an SVG.
+#[derive(Debug)]
+pub struct Imported {
+    /// The document the SVG holds.
+    pub document: Document,
+    /// Notes about unsupported or approximated features, those of `placeholders` included.
+    pub warnings: Vec<String>,
+    /// The objects made of the elements looked for.
+    pub found: Found,
+    /// The placeholders the document shows, one for each href that names an unread file.
+    pub placeholders: Vec<LinkPlaceholder>,
+}
+
+/// A placeholder an imported document shows for a linked image that wasn't read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPlaceholder {
+    /// The key of the placeholder in [`Document::images`]. Hrefs that name one file share it.
+    pub key: String,
+    /// Its warning, as [`Imported::warnings`] has it.
+    pub warning: String,
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.
 pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 
 /// Reads a linked file: its bytes and the link to it (absolute path, size, time and hash), or
-/// `None` when there is no readable file at the (absolute) path.
+/// `None` when there is no readable file at the (absolute) path. A file larger than the caller reads
+/// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
-/// How [`import_with`] reads the files an SVG's `<image>` elements link to.
+/// How [`import_with`] reads the files an SVG's `<image>` elements and filters link to, and the SVG files
+/// its `<use>` elements link to art in.
 ///
 /// A raster file stays linked ([`vectorcraft_doc::ImageObject::link`]); an SVG file imports as
-/// vector art. A file that can't be read imports as a placeholder that keeps the link (and a
-/// warning), so it can be relinked.
+/// vector art. An image file that can't be read imports as a placeholder that keeps the link (and a
+/// warning), so it can be relinked. A raster file that a filter's `<feImage>` links to is embedded
+/// in the filter. A `<use>` whose file can't be read is left out, with a warning.
 #[derive(Clone, Copy, Default)]
 pub struct ImportOptions<'a> {
     /// The folder relative links are found in: the SVG file's own (taken from the working
     /// directory when it isn't absolute). Without it they can't be read.
     pub folder: Option<&'a str>,
+    /// The SVG's own file, taken from the working directory when it isn't absolute. A `<use>` that links to
+    /// this path, however it is written, shows the SVG's own art. Without it, the first file in `folder` with
+    /// the SVG's text is taken for the SVG's own. The path is only compared: `read` still reads the file.
+    pub file: Option<&'a str>,
     /// Reads a linked file. Without it no file is read.
     pub read: Option<ReadFile<'a>>,
 }
@@ -710,6 +884,11 @@ fn push_num_scaled(out: &mut String, v: f64, decimals: u8) -> bool {
         out.extend(fraction.iter().skip(zeros).rev().map(|&d| char::from(d)));
     }
     true
+}
+
+/// Increase stop precision until distinct neighboring positions round apart or reach the limit.
+fn stop_decimals<I: Iterator<Item = f64>>(positions: impl Fn() -> I, least: u8, limit: u8) -> u8 {
+    (least..limit).find(|&d| !positions().zip(positions().skip(1)).any(|(a, b)| a != b && fmt_num(a, d) == fmt_num(b, d))).unwrap_or(least.max(limit))
 }
 
 /// Format a number with at most `decimals` places, trimming trailing zeros.

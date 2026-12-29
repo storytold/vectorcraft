@@ -8,7 +8,8 @@
 //! Fields: `object`, `fill`, `stroke`, `gradient` (`objects` | `mesh`), `steps` (1..1000), and the
 //! dialog-only `__canObject`, `__canFill`, `__canStroke` (that option has something to expand:
 //! `object.expand.info`), `__canGradient` (Expand Gradient To applies) and `__canSteps` (it
-//! applies and makes objects). What only the art of symbol instances holds needs Object on.
+//! applies and makes objects). What only the art of symbol instances holds needs Object on, and a fill
+//! that only a compound shape with a stroke has needs Stroke on.
 
 use craft::ui::contract::{Bind, SaveKey};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -47,6 +48,10 @@ struct ExpandInfo {
     fill_symbol: bool,
     stroke_symbol: bool,
     gradient_symbol: bool,
+    /// The fills and gradients that only compound shapes with a stroke have, which Fill reaches when
+    /// Stroke makes the shapes paths.
+    fill_stroked: bool,
+    gradient_stroked: bool,
 }
 
 impl ExpandInfo {
@@ -76,6 +81,8 @@ impl ExpandInfo {
             fill_symbol: flag(&art["fill"]),
             stroke_symbol: flag(&art["stroke"]),
             gradient_symbol: flag(&art["gradient"]),
+            fill_stroked: flag(&info["strokeArt"]["fill"]),
+            gradient_stroked: flag(&info["strokeArt"]["gradient"]),
         })
     }
 
@@ -117,9 +124,11 @@ fn on(fields: &DialogFields, key: &str) -> bool {
     fields.bool(key).unwrap_or(true)
 }
 
-/// Has option `key` something to expand? What only the art of symbol instances holds needs Object on.
+/// Has option `key` something to expand? What only the art of symbol instances holds needs Object on,
+/// and what only compound shapes with a stroke hold needs Stroke on.
 fn option_enabled(info: ExpandInfo, fields: &DialogFields, key: &str) -> bool {
-    info.has(key) && (key == "object" || on(fields, "object") || !info.symbol_art_only(key))
+    let needs_stroke = (key == "fill" && info.fill_stroked) || (key == "gradient" && info.gradient_stroked);
+    info.has(key) && (key == "object" || on(fields, "object") || !info.symbol_art_only(key)) && (!needs_stroke || on(fields, "stroke"))
 }
 
 /// Does Expand Gradient To apply? Only gradient fills that Fill expands care.
@@ -142,7 +151,8 @@ fn refresh(info: ExpandInfo, fields: &mut DialogFields) {
 /// The rows of the dialog.
 fn rows() -> Vec<Param> {
     let mut rows = vec![Param::section(tl!("Expand"))];
-    rows.extend(OPTIONS.map(|(key, label)| Param::new(key, label, ParamKind::bool(true)).enabled_when(can_key(key), true)));
+    // All three on one line.
+    rows.extend(OPTIONS.map(|(key, label)| Param::new(key, tl!(label), ParamKind::bool(true)).enabled_when(can_key(key), true).beside_previous()));
     rows.push(Param::section(tl!("Expand Gradient To")));
     let choices = vec![("mesh".to_owned(), tl!("Gradient Mesh").into()), ("objects".to_owned(), tl!("Specify:").into())];
     rows.push(Param::new("gradient", "", ParamKind::radio(choices, Some("objects".to_owned()))).enabled_when(can_key("gradient"), true));
@@ -238,127 +248,7 @@ mod tests {
     use vectorcraft_engine::Session;
     use vectorcraft_engine::doc::NodeKind;
 
-    fn app() -> VectorcraftApp {
-        crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-    }
-
-    #[test]
-    fn actual_fill_and_stroke_choices_leave_those_paints_unexpanded() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-
-        let mut app = app();
-        gradient_rectangle(&mut app);
-        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(800.0, 600.0));
-        panel.app().run("ui.expandDialog", json!({})).unwrap();
-        panel.click_role("Fill", Role::CHECK_BOX);
-        panel.click_role("Stroke", Role::CHECK_BOX);
-        let edited = fields(&panel.app());
-        assert_eq!((edited.bool("fill"), edited.bool("stroke")), (Some(false), Some(false)));
-        assert_eq!(edited.bool("__canGradient"), Some(false));
-        assert!(!panel.enabled("Gradient Mesh"));
-        assert!(!panel.enabled("Objects"));
-        panel.click("OK");
-        assert!(!is_open(&panel.app()));
-        let app = panel.app();
-        let state = app.session.active().unwrap();
-        let node = state.doc.node(state.selection.objects[0]).unwrap();
-        assert!(matches!(node.kind, NodeKind::Path { .. }), "the object remains one path");
-        assert!(matches!(node.appearance.fill_paint(), vectorcraft_color::Paint::Gradient(_)), "unticked Fill keeps its gradient");
-        assert!(!node.appearance.stroke_paint().is_none(), "unticked Stroke keeps its stroke");
-        assert_eq!(state.history.undo.len(), undo + 1);
-    }
-
-    #[test]
-    fn actual_gradient_controls_apply_and_remember_the_typed_object_count() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-
-        let mut app = app();
-        gradient_rectangle(&mut app);
-        let original = app.session.active().unwrap().doc.clone();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(800.0, 600.0));
-        panel.app().run("ui.expandDialog", json!({})).unwrap();
-        panel.click_role("Gradient Mesh", Role::RADIO_BUTTON);
-        assert_eq!(fields(&panel.app()).text("gradient"), Some("mesh"));
-        assert!(!panel.enabled("Objects"));
-        let specify = if panel.shows("Specify") { "Specify" } else { "Specify:" };
-        panel.click_role(specify, Role::RADIO_BUTTON);
-        assert!(panel.enabled("Objects"));
-        panel.click_role("Objects", Role::SPIN_BUTTON);
-        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-        panel.type_text("4");
-        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-        assert_eq!(fields(&panel.app()).number("steps"), Some(4.0));
-        panel.click("OK");
-        assert!(!is_open(&panel.app()));
-        {
-            let app = panel.app();
-            let state = app.session.active().unwrap();
-            let node = state.doc.node(state.selection.objects[0]).unwrap();
-            let NodeKind::Group { children, clip: true } = &node.kind else { panic!("a gradient clip group") };
-            assert_eq!(children.iter().filter(|child| matches!(child.kind, NodeKind::Path { clipping: false, .. })).count(), 4);
-            assert_eq!(state.history.undo.len(), undo + 1);
-        }
-        panel.app().run("edit.undo", json!({})).unwrap();
-        panel.app().run("ui.expandDialog", json!({})).unwrap();
-        panel.frame();
-        assert_eq!(fields(&panel.app()).number("steps"), Some(4.0), "a successful real edit is remembered");
-        panel.click("Cancel");
-        assert_eq!(panel.app().session.active().unwrap().doc, original);
-    }
-
-    fn ctx(app: &VectorcraftApp) -> egui::Context {
-        app.ui_ctx.clone().expect("the test context")
-    }
-
-    fn host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost) -> R) -> R {
-        app.dialogs().expect("a window").with(f)
-    }
-
-    fn id() -> DialogId {
-        dialog_id(KIND)
-    }
-
-    fn is_open(app: &VectorcraftApp) -> bool {
-        host(app, |h| h.get_by_id::<HostedParamDialog>(id()).is_some())
-    }
-
-    /// The values the open Expand dialog shows.
-    fn fields(app: &VectorcraftApp) -> DialogFields {
-        host(app, |h| h.get_by_id::<HostedParamDialog>(id()).map(|d| d.fields().clone())).expect("the Expand dialog")
-    }
-
-    /// The open dialog's `field` set as its row would.
-    fn set(app: &VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
-        let ctx = ctx(app);
-        host(app, |h| h.set_json_field(&ctx, id(), field, value))
-    }
-
-    /// OK as a click: the answer waits for the pump, which runs the expansion and answers it.
-    fn press_ok(app: &mut VectorcraftApp) -> Option<HeldOk> {
-        let ctx = ctx(app);
-        host(app, |h| h.confirm_by_id(&ctx, id()));
-        crate::dialogs::host::pump(app, &ctx);
-        host(app, |h| h.get_by_id::<HostedParamDialog>(id()).and_then(|d| d.held_state()))
-    }
-
-    /// Takes the dialog off the host, as the pass that closes an accepted one does: a trial draws no pass.
-    fn close(app: &VectorcraftApp) {
-        let ctx = ctx(app);
-        host(app, |h| h.cancel_by_id(&ctx, id()));
-    }
-
-    /// OK that the expansion accepts, and the dialog closing.
-    fn ok_and_close(app: &mut VectorcraftApp) {
-        assert!(matches!(press_ok(app), Some(HeldOk::Accepted)), "OK expands");
-        close(app);
-    }
+    include!("../tests/support/dialogs/expand/tests.rs");
 
     #[test]
     fn opens_with_what_applies_and_ok_expands_the_gradient_to_a_mesh() {
@@ -381,24 +271,6 @@ mod tests {
         let g = st.doc.node(st.selection.objects[0]).unwrap();
         let NodeKind::Group { children, clip: true } = &g.kind else { panic!("a clip group: {:?}", g.kind) };
         assert!(matches!(children[1].kind, NodeKind::Mesh(_)));
-    }
-
-    #[test]
-    fn expand_keeps_its_draft_when_another_drawing_is_active() {
-        let mut app = app();
-        gradient_rectangle(&mut app);
-        open(&mut app).unwrap();
-        set(&app, "gradient", json!("mesh")).unwrap();
-        gradient_rectangle(&mut app);
-        let undo = app.session.active().unwrap().history.undo.len();
-        let before = app.session.active().unwrap().doc.clone();
-        assert!(matches!(press_ok(&mut app), Some(HeldOk::Refused(reason)) if reason.as_str().contains("original drawing")));
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(std::sync::Arc::ptr_eq(&app.session.active().unwrap().doc, &before));
-        assert_eq!(fields(&app).text("gradient"), Some("mesh"));
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        ok_and_close(&mut app);
-        assert!(expanded_to_a_mesh(&app));
     }
 
     #[test]
@@ -438,6 +310,18 @@ mod tests {
         assert!(!option_enabled(info, &fields(&app), "stroke"), "Stroke can't reach the art with Object off");
     }
 
+    /// Fill for a gradient fill that only a compound shape with a stroke has is enabled only while Stroke
+    /// is on, since Stroke makes the shape a path.
+    #[test]
+    fn fill_for_a_stroked_compound_shape_needs_stroke() {
+        let info = ExpandInfo { fill: true, stroke: true, gradient: true, fill_stroked: true, gradient_stroked: true, ..Default::default() };
+        let mut fields = DialogFields::new();
+        assert!(option_enabled(info, &fields, "fill") && gradient_to_enabled(info, &fields));
+        fields.set("stroke", false);
+        assert!(!option_enabled(info, &fields, "fill") && !gradient_to_enabled(info, &fields));
+        assert!(option_enabled(info, &fields, "stroke"));
+    }
+
     /// A line with a stroke and a Zig Zag effect is selected (#3089).
     fn zig_zag_line(app: &mut VectorcraftApp) {
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
@@ -471,83 +355,6 @@ mod tests {
         assert!(is_open(&app));
     }
 
-    #[test]
-    fn expand_is_dimmed_for_two_fills_but_not_for_a_plain_rectangle() {
-        let mut app = app();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 60})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a basic appearance");
-        app.run("appearance.addFill", json!({})).unwrap();
-        assert!(!crate::menus::enabled(&app, "ui.expandDialog"), "two fills");
-        // Nothing selected: dimmed as before.
-        app.run("select.none", json!({})).unwrap();
-        assert!(!crate::menus::enabled(&app, "ui.expandDialog"));
-    }
-
-    /// The id of the one selected object.
-    fn selected(app: &VectorcraftApp) -> u64 {
-        let st = app.session.doc().unwrap();
-        assert_eq!(st.selection.objects.len(), 1, "one object is selected");
-        st.selection.objects[0].0
-    }
-
-    /// A closed path with a solid fill and no stroke is selected: none of Expand's options has anything to expand.
-    fn plain_path(app: &mut VectorcraftApp) -> u64 {
-        app.run("path.create", json!({"d": "M 20 20 L 120 20 L 120 80 Z"})).unwrap();
-        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-        app.run("paint.setStroke", json!({"none": true})).unwrap();
-        selected(app)
-    }
-
-    /// Expand… on the plain path that Expand made of a live rectangle is dimmed, and its shortcut, the palette and
-    /// `ui.expandDialog` refuse with `object.expand`'s own reason instead of opening a dialog with every option
-    /// disabled (#11253).
-    #[test]
-    fn expand_is_dimmed_when_the_selection_has_nothing_to_expand() {
-        use vectorcraft_engine::cmd::expand::NOTHING_TO_EXPAND;
-        let mut app = app();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 60})).unwrap();
-        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-        app.run("paint.setStroke", json!({"none": true})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a live rectangle");
-        app.run("object.expand", json!({})).unwrap();
-        assert!(!crate::menus::enabled(&app, "ui.expandDialog"), "the plain path Expand made of it");
-        let before = app.session.doc().unwrap().doc.clone();
-        crate::menus::invoke(&mut app, "object.expand", json!({}));
-        assert!(!app.any_dialog_open());
-        assert_eq!(app.ui.status, NOTHING_TO_EXPAND);
-        assert_eq!(app.run("ui.expandDialog", json!({})).unwrap_err(), NOTHING_TO_EXPAND);
-        assert_eq!(app.run("ui.expandDialog", json!({"immediate": true})).unwrap_err(), NOTHING_TO_EXPAND);
-        // The command run directly keeps its error.
-        assert_eq!(app.run("object.expand", json!({})).unwrap_err(), NOTHING_TO_EXPAND);
-        assert_eq!(app.session.doc().unwrap().doc, before, "the path is left as it was");
-        // A stroke or a gradient fill gives Stroke or Fill something to expand.
-        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a stroked path");
-        app.run("paint.setStroke", json!({"none": true})).unwrap();
-        app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a gradient fill");
-    }
-
-    /// One selected object with something to expand keeps Expand… available beside a plain path; type and a symbol
-    /// instance have something for Object.
-    #[test]
-    fn expand_is_available_when_one_selected_object_has_something_to_expand() {
-        let mut app = app();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let path = plain_path(&mut app);
-        assert!(!crate::menus::enabled(&app, "ui.expandDialog"), "the plain path alone");
-        app.run("text.create", json!({"x": 20, "y": 150, "text": "Type"})).unwrap();
-        let text = selected(&app);
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "type");
-        app.run("select.set", json!({"ids": [path, text]})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the plain path and type");
-        app.run("select.set", json!({"ids": [path]})).unwrap();
-        app.run("symbol.new", json!({"name": "Plain"})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a symbol instance of the plain path");
-    }
-
     /// An object selected in a dynamic symbol instance's art dims Expand… with `object.expand`'s refusal of it, not
     /// "nothing to expand", and the dialog does not open for it; the whole instance selected keeps Expand… available.
     #[test]
@@ -571,74 +378,6 @@ mod tests {
         assert!(!app.any_dialog_open());
         app.run("select.set", json!({"ids": [inst]})).unwrap();
         assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the whole instance again");
-    }
-
-    /// The Expand dialog's enabled-state fields in docs/control-protocol.md.
-    const CONTROL_EXPAND: [&str; 3] = [
-        "`__canObject`, `__canFill` and `__canStroke` say which of them is enabled",
-        "`__canGradient` says whether `gradient` is enabled",
-        "`__canSteps` says whether `steps` is, which also needs `gradient: \"objects\"`",
-    ];
-
-    /// The fields that say which Expand options are enabled, as docs/control-protocol.md names them and `ui.inspect`
-    /// lists them, follow the selection and the `gradient` set through the control channel.
-    #[test]
-    fn the_documented_can_fields_say_which_options_are_enabled() {
-        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_EXPAND);
-        let mut app = app();
-        gradient_rectangle(&mut app);
-        app.run("ui.expandDialog", json!({})).unwrap();
-        let listed = |app: &VectorcraftApp| {
-            let top = crate::control::inspect(app, &ctx(app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Expand is listed");
-            top["fields"].clone()
-        };
-        let f = listed(&app);
-        let can = |f: &Value| {
-            (f["__canObject"].clone(), f["__canFill"].clone(), f["__canStroke"].clone(), f["__canGradient"].clone(), f["__canSteps"].clone())
-        };
-        assert_eq!(can(&f), (json!(true), json!(true), json!(false), json!(true), json!(true)), "a gradient fill and no stroke: {f}");
-        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "gradient", "value": "mesh"}));
-        assert_eq!(r["ok"], true, "{r}");
-        // The dialog works its enabled states out when it draws.
-        let window = ctx(&app);
-        crate::testing::app_frame(&mut app, &window, egui::RawInput::default());
-        let f = listed(&app);
-        assert_eq!(can(&f), (json!(true), json!(true), json!(false), json!(true), json!(false)), "a mesh takes no object count: {f}");
-        let field = "__canSteps";
-        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": true}));
-        assert_eq!(r["ok"], false, "the enabled states are not set through `ui.dialog.set`: {r}");
-        assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
-        let r = crate::testing::control_reply(&mut app, "ui.dialog.cancel", json!({}));
-        assert_eq!(r["ok"], true, "{r}");
-    }
-
-    /// A rectangle with a linear gradient fill and no stroke is selected.
-    fn gradient_rectangle(app: &mut VectorcraftApp) {
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 60})).unwrap();
-        app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
-        app.run("paint.setStroke", json!({"none": true})).unwrap();
-    }
-
-    /// Object › Expand… with Alt held or not: the Alt entry runs `ui.expandDialog` with `immediate`.
-    fn choose_expand(app: &mut VectorcraftApp, alt: bool) {
-        let params = if alt { json!({"immediate": true}) } else { json!({}) };
-        app.run("ui.expandDialog", params).unwrap();
-    }
-
-    /// Whether the selected object is a clip group holding a gradient mesh (Expand Gradient To ›
-    /// Gradient Mesh) rather than solid objects; a stroke left as it was is grouped beside that clip group.
-    fn expanded_to_a_mesh(app: &VectorcraftApp) -> bool {
-        let st = app.session.doc().unwrap();
-        let mut g = st.doc.node(st.selection.objects[0]).unwrap();
-        if let NodeKind::Group { children, clip: false } = &g.kind
-            && let [fill, stroke] = children.as_slice()
-            && matches!(stroke.kind, NodeKind::Path { .. })
-        {
-            g = fill;
-        }
-        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("a clip group: {:?}", g.kind) };
-        children.iter().any(|c| matches!(c.kind, NodeKind::Mesh(_)))
     }
 
     #[test]
@@ -675,21 +414,6 @@ mod tests {
         app.run("select.all", json!({})).unwrap();
         choose_expand(&mut app, false);
         assert_eq!(params(&fields(&app)), kept);
-    }
-
-    #[test]
-    fn alt_expands_at_once_with_the_choices_ok_last_expanded_with() {
-        let mut app = app();
-        gradient_rectangle(&mut app);
-        choose_expand(&mut app, false);
-        set(&app, "gradient", json!("mesh")).unwrap();
-        ok_and_close(&mut app);
-        app.run("edit.undo", json!({})).unwrap();
-        let undo = app.session.doc().unwrap().history.undo.len();
-        choose_expand(&mut app, true);
-        assert!(!is_open(&app), "no dialog");
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
-        assert!(expanded_to_a_mesh(&app), "the kept Gradient Mesh choice");
     }
 
     #[test]
@@ -751,34 +475,5 @@ mod tests {
         assert!(!is_open(&app));
         app.run("ui.expandDialog", json!({"immediate": false})).unwrap();
         assert!(is_open(&app));
-    }
-
-    #[test]
-    fn expand_approval_does_not_expand_artwork_restored_by_revert() {
-        let mut app = app();
-        gradient_rectangle(&mut app);
-        let rectangle = app.session.active().unwrap().selection.objects[0];
-        let dir = vectorcraft_testkit::TempDir::new("expand-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        app.run("object.move", json!({"dx": 10, "dy": 0})).unwrap();
-        open(&mut app).unwrap();
-        set(&app, "gradient", json!("mesh")).unwrap();
-
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
-        let restored = app.session.active().unwrap().doc.clone();
-        assert!(matches!(press_ok(&mut app), Some(HeldOk::Refused(_))));
-        assert_eq!(app.session.active().unwrap().doc, restored);
-
-        close(&app);
-        open(&mut app).unwrap();
-        set(&app, "gradient", json!("mesh")).unwrap();
-        ok_and_close(&mut app);
-        let st = app.session.active().unwrap();
-        let art = st.doc.node(st.selection.objects[0]).unwrap();
-        let NodeKind::Group { children, clip: true } = &art.kind else { panic!("expected a clip group") };
-        assert!(matches!(children[1].kind, NodeKind::Mesh(_)));
     }
 }

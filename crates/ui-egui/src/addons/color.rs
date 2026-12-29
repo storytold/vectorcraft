@@ -23,6 +23,7 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 
 use crate::VectorcraftApp;
+use crate::field_grid::controls_line;
 use crate::menus::{Sep, c, cp, sub};
 use crate::panels::empty_state;
 
@@ -191,7 +192,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let (id, params) = st.params();
     let (mut command, mut reset) = (None, false);
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         if Button::new(tl!("Add as Effect").to_string()).show(ui).clicked() {
             command = Some("effect.apply");
         }
@@ -206,11 +207,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Inks: Duotone's and Print Ink Fixes' dialogs, as their menu items open them.
     let mut ink = None;
     crate::panels::section(tl!("Inks").to_string()).show(ui, |ui, _| {
-        for item in [duotone(), print_fixes()] {
-            if Button::new(tl!(item.0).to_string()).show(ui).clicked() {
-                ink = Some(item);
+        controls_line(ui, "inks", |ui| {
+            for item in [duotone(), print_fixes()] {
+                if Button::new(tl!(item.0).to_string()).show(ui).clicked() {
+                    ink = Some(item);
+                }
             }
-        }
+        });
     });
     app.addon_panels.color = st;
     if let Some(cmd) = command

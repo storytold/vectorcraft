@@ -71,6 +71,8 @@ echo "==> VectorCraft $VERSION for Linux $ARCH ($FORMATS, channel=${VECTORCRAFT_
 CARGO_PROFILE=release
 if [[ "$IS_NIGHTLY" = 1 ]]; then
   CARGO_PROFILE=nightly
+  # Nightly programs compile their fonts in and have no font folder.
+  export VECTORCRAFT_EMBED_FONTS=1
 fi
 if [[ "$SKIP_BUILD" = 0 ]]; then
   if [[ -n "${CROSS_TARGET:-}" ]]; then
@@ -109,6 +111,10 @@ mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
 mkdir -p "$STAGE/usr/share/doc/vectorcraft"
 copy_docs "$STAGE/usr/share/doc/vectorcraft"
+if [[ "$IS_NIGHTLY" != 1 ]]; then
+  # The fonts the programs read from ../share/vectorcraft/fonts beside usr/bin.
+  write_font_folder "$STAGE/usr/share/vectorcraft/fonts" "$STAGE/usr/bin/vectorcraft" "$STAGE/usr/bin/vectorcraft-cli"
+fi
 
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"
@@ -205,6 +211,19 @@ CLI_WRAPPER
   [[ -d "$NFPM_STAGE/usr/lib" ]] || DROP_LIB_TREE='\|^  - src: \${STAGE}/usr/lib/|,+2d;'
   # shellcheck disable=SC2016
   sed "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  # RPM gives a scriptlet a count, not a package name. Stamp only the staged install
+  # hook. The removal hook and direct, unstamped RPM builds refresh desktop caches only.
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" =~ (^|\.)0[0-9] ]]; then
+    echo "error: stable package version components must not have leading zeros: $VERSION" >&2
+    exit 2
+  fi
+  package_id=skip
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$NFPM_NAME" != *-nightly ]]; then
+    package_id="${NFPM_NAME}-$VERSION-1.$ARCH"
+    [[ "$package_id" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 1
+  fi
+  sed "s|@ARTCRAFT_PACKAGE@|$package_id|" "$HERE/postinst.sh" >"$WORK/postinstall.sh"
+  sed -i "s|^  postinstall: packaging/linux/postinst.sh$|  postinstall: $WORK/postinstall.sh|" "$WORK/nfpm.yaml"
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done
@@ -231,11 +250,12 @@ if has appimage; then
   fi
   APPDIR="$WORK/VectorCraft.AppDir"
   cp -R "$STAGE" "$APPDIR"
+  # AppRun starts usr/bin/vectorcraft-cli for a leading --cli or a vectorcraft-cli symlink, and
+  # usr/bin/vectorcraft otherwise: the GUI, or in a Nightly the launcher every other format uses,
+  # which finds the GUI at usr/bin/vectorcraft-bin.
+  install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     APPIMAGE_ID="$APP_ID.nightly-v1"
-    # A script, not a symlink: the same launcher every other format uses, which finds the GUI at
-    # usr/bin/vectorcraft-bin inside this AppDir.
-    install -Dm755 "$HERE/nightly-launch.sh" "$APPDIR/AppRun"
     sed -e "s|^Icon=$APP_ID$|Icon=$APPIMAGE_ID|" \
         -e "s|^Name=VectorCraft$|Name=VectorCraft Nightly|" \
         -e '/^MimeType=/d' \
@@ -250,7 +270,6 @@ if has appimage; then
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/vectorcraft "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
@@ -320,6 +339,15 @@ fi
 
 if [[ -z "${CROSS_TARGET:-}" ]]; then
   "$STAGE/usr/bin/vectorcraft-cli" --version
+  if has appimage; then
+    if ! appimage_cli_version="$("$APPDIR/AppRun" --cli --version)" ||
+      [[ "$appimage_cli_version" != "vectorcraft-cli "* ]]; then
+      printf '%s\n' "$appimage_cli_version" >&2
+      echo 'AppRun --cli --version failed to produce the vectorcraft-cli version line.' >&2
+      exit 2
+    fi
+    printf '%s\n' "$appimage_cli_version"
+  fi
 elif [[ -n "${EMULATOR:-}" ]]; then
   "$EMULATOR" "$STAGE/usr/bin/vectorcraft-cli" --version
 fi

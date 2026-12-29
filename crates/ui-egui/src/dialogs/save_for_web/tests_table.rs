@@ -9,6 +9,8 @@ use super::color_table::{apply, marks, restore, shift};
 use super::tests::{app, frame, host, id, save, set};
 use crate::VectorcraftApp;
 
+include!("../../tests/support/dialogs/save_for_web/tests_table.rs");
+
 const A: [u8; 3] = [0x00, 0x00, 0x00];
 const B: [u8; 3] = [0x11, 0x11, 0x11];
 const C: [u8; 3] = [0x22, 0x22, 0x22];
@@ -221,56 +223,6 @@ fn delete_color_compares_lists_written_another_way() {
     assert_eq!((&t["locked"], &t["deleted"]), (&json!(["#ff0000"]), &json!(["#00f"])));
 }
 
-/// One app frame with `events`, a moment after the last.
-fn app_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) {
-    let time = ctx.input(|i| i.time) + 0.05;
-    crate::testing::app_frame(app, ctx, egui::RawInput { time: Some(time), focused: true, events, ..Default::default() });
-}
-
-/// The rectangle of the control named `name`, as automation finds it; `None` when no control has that name.
-fn find(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) -> Option<Vec<f64>> {
-    let (find, _) = craft::automation::ControlRequest::new("ui.find", json!({"name": name}));
-    match crate::control::handle(app, ctx, &find) {
-        craft::automation::Reply::Done(r) if r["ok"] == true => r["result"]["rect"].as_array().map(|r| r.iter().filter_map(Value::as_f64).collect()),
-        _ => None,
-    }
-}
-
-/// Double-clicks the Color Table's cell of `hex` in drawn frames, as a user opens it, and gives the Color Picker the
-/// app opens over the dialog for it.
-fn open_cell(app: &mut VectorcraftApp, ctx: &egui::Context, hex: &str) -> craft::ui::dialog::DialogId {
-    let parent = id(app);
-    // The dialog centres itself again as its panes and table fill in: the cell is clicked once it stays put.
-    // The cells are named by their index and colour.
-    let mut rect = None;
-    for _ in 0..20 {
-        app_frame(app, ctx, vec![]);
-        let now = (0..256).find_map(|i| find(app, ctx, &format!("{i} {hex}")));
-        if now.is_some() && now == rect {
-            break;
-        }
-        rect = now;
-    }
-    let rect = rect.unwrap_or_else(|| panic!("the table shows {hex}"));
-    let at = egui::pos2((rect[0] + rect[2] / 2.0) as f32, (rect[1] + rect[3] / 2.0) as f32);
-    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    for events in [
-        vec![egui::Event::PointerMoved(at)],
-        vec![button(true)],
-        vec![button(false)],
-        vec![button(true)],
-        vec![button(false)],
-        vec![],
-        vec![],
-        vec![],
-    ] {
-        app_frame(app, ctx, events);
-    }
-    let top = host(app).with(|h| h.open_dialogs().pop()).expect("a dialog is open");
-    assert_eq!(top.parent, Some(parent), "the Color Picker opens over the dialog: {top:?}");
-    top.id
-}
-
 /// Opening a colour of the table asks the Color Picker for it: its OK shifts the colour, its Cancel shifts nothing.
 #[test]
 fn a_picked_color_becomes_a_shift_and_cancel_shifts_nothing() {
@@ -299,33 +251,37 @@ fn a_picked_color_becomes_a_shift_and_cancel_shifts_nothing() {
     assert_eq!(app.web_export.table["shifted"], json!({"#0000ff": "#00ff00"}));
 }
 
-/// Done right after the Color Picker's OK, before the dialog draws again, remembers the picked shift.
+/// The Color Picker of a color table cell draws a CMYK document's swatches in their own colors, as the pick becomes a
+/// web color.
 #[test]
-fn done_right_after_the_color_picker_remembers_the_shift() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-shift-done");
+fn a_table_cells_picker_draws_swatches_as_the_web_shows_them() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-swatch-view");
     let (mut app, _) = app(&dir, false);
+    let vivid = vectorcraft_color::Color::rgb8(3, 7, 250);
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid", "color": vivid.to_hex(), "keepModel": true})).unwrap();
     app.run("shape.rectangle", json!({"x": 40, "y": 0, "width": 20, "height": 40})).unwrap();
-    app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ffffff"})).unwrap();
     app.run("file.saveForWeb", json!({})).unwrap();
     for (k, v) in [("format", json!("gif")), ("antiAlias", json!("none")), ("dither", json!("none"))] {
         set(&mut app, k, v);
     }
     let ctx = app.ui_ctx.clone().expect("the app has a window");
     crate::dialogs::host::pump(&mut app, &ctx);
-    let picker = open_cell(&mut app, &ctx, "#0000ff");
-    host(&app).with(|h| h.set_json_field(&ctx, picker, "color", json!("#00ff00"))).unwrap();
-    host(&app).with(|h| h.confirm_by_id(&ctx, picker));
-    // The frame that settles the picker, then Done before the dialog's next pass.
+    let printable = crate::panels::color::indicator_color(&app, vivid);
+    assert_ne!(printable.to_hex(), vivid.to_hex(), "the color is outside the CMYK gamut");
+
+    let picker = open_cell(&mut app, &ctx, "#ffffff");
+    host(&app).with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
     app_frame(&mut app, &ctx, vec![]);
-    set(&mut app, "choice", json!("done"));
-    let dialog = id(&app);
-    host(&app).with(|h| h.confirm_by_id(&ctx, dialog));
-    for _ in 0..3 {
-        app_frame(&mut app, &ctx, vec![]);
-    }
-    assert!(host(&app).with(|h| h.get::<craft::ui::patterns::form_dialogs::HostedSaveForWeb>().is_none()), "Done closes the dialog");
-    let remembered = app.session.last_web_settings().color_table.shifted;
-    assert_eq!(remembered.get("#0000ff").map(String::as_str), Some("#00ff00"));
+    let raw = egui::RawInput { time: Some(ctx.input(|i| i.time) + 0.05), focused: true, ..Default::default() };
+    let shapes = crate::testing::app_frame(&mut app, &ctx, raw).shapes;
+    let fills = |color: vectorcraft_color::Color| {
+        let [r, g, b, _] = color.to_rgba8(1.0);
+        let fill = egui::Color32::from_rgb(r, g, b);
+        shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(rect) if rect.fill == fill)).count()
+    };
+    assert_eq!((fills(vivid), fills(printable)), (1, 0), "the swatch's own color and its printable one");
 }
 
 /// The dialog is told which colors are web-shifted: a web-shifted selection offers Unshift and not Web Shift. A

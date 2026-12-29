@@ -1137,8 +1137,9 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
 /// its files mounted), and this returns only on failure; on Windows it starts beside this one,
 /// which then exits. On macOS a restart writes Finder and Dock requests taken during graphics
 /// startup, together with requests still queued, to a file named by `VECTORCRAFT_OPEN_HANDOFF`.
-/// The new app queues them with `take_open_handoff`. This start retains the paths if the restart
-/// fails.
+/// The new app queues them with `take_open_handoff`. When that file can't be written, the error goes
+/// to the new app in `VECTORCRAFT_OPEN_HANDOFF_ERROR`, for its window to report. This start retains
+/// the paths if the restart fails.
 fn restart(skip: &str, software: bool) -> std::io::Result<()> {
     restart_with(skip, software, crate::logging::installed(), |c| {
         #[cfg(unix)]
@@ -1171,23 +1172,7 @@ pub(crate) fn restart_with(
         c.envs(fallback_env().iter().copied());
     }
     #[cfg(target_os = "macos")]
-    let handoff = {
-        let queued = super::open_documents::restart_paths();
-        if !queued.is_empty() {
-            match write_open_handoff(&std::env::temp_dir(), &queued) {
-                Ok(path) => {
-                    c.env(OPEN_HANDOFF_ENV, &path);
-                    Some(path)
-                }
-                Err(e) => {
-                    log::warn!("the files macOS asked to open could not be passed to the new start ({e}): they won't open");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    };
+    let handoff = hand_over_files(&mut c, &std::env::temp_dir(), &super::open_documents::restart_paths());
     let started = launch(&mut c);
     if started.is_err() {
         #[cfg(target_os = "macos")]
@@ -1204,8 +1189,39 @@ pub(crate) fn restart_with(
 
 /// Names the file in which a start that [`restart`]s hands the new app the files macOS asked it
 /// to open.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub const OPEN_HANDOFF_ENV: &str = "VECTORCRAFT_OPEN_HANDOFF";
+
+/// Why a start that [`restart`]s could not write that file. A later restart passes it on too, since
+/// no window has reported it by then.
+#[cfg(any(target_os = "macos", test))]
+const OPEN_HANDOFF_ERROR_ENV: &str = "VECTORCRAFT_OPEN_HANDOFF_ERROR";
+
+/// Writes the files macOS asked this start to open (`queued`) to a handoff file in `dir`, which it
+/// returns, and names it for the new app `c` starts, or names the error when it can't be written.
+#[cfg(any(target_os = "macos", test))]
+fn hand_over_files(c: &mut std::process::Command, dir: &Path, queued: &[String]) -> Option<std::path::PathBuf> {
+    if queued.is_empty() {
+        return None;
+    }
+    match write_open_handoff(dir, queued) {
+        Ok(path) => {
+            c.env(OPEN_HANDOFF_ENV, &path);
+            Some(path)
+        }
+        Err(e) => {
+            log::warn!("the files macOS asked to open could not be passed to the new start ({e}): they won't open");
+            c.env(OPEN_HANDOFF_ERROR_ENV, e.to_string());
+            None
+        }
+    }
+}
+
+/// Why the start that [`restart`]ed this one could not hand over the files macOS asked it to open.
+#[cfg(target_os = "macos")]
+pub fn open_handoff_error() -> Option<String> {
+    std::env::var_os(OPEN_HANDOFF_ERROR_ENV).map(|error| error.to_string_lossy().into_owned())
+}
 
 /// The paths taken during graphics startup followed by those still queued, without duplicates.
 #[cfg(any(target_os = "macos", test))]

@@ -66,6 +66,20 @@ fn selectors_and_precedence() {
     );
 }
 
+/// Each at-rule is read up to its own end, whichever of `;` and `{` the rest of the sheet lacks.
+#[test]
+fn at_rules_are_read_once() {
+    const RULES: usize = 500;
+    for (at_rule, end) in [("@a{}", ""), ("@a;", ""), ("@a;", "rect{fill:red}")] {
+        let sheet = format!("{}{end}", at_rule.repeat(RULES));
+        let (mut rules, mut unsupported) = (vec![], vec![]);
+        let read = super::super::scan::bytes_read(|| parse_sheet(&sheet, &mut rules, &mut unsupported));
+        assert_eq!((rules.len(), unsupported.len()), (usize::from(!end.is_empty()), 0), "{at_rule} {end}");
+        assert!(read >= "@a;".len() * RULES, "the search for each end is counted: {read}");
+        assert!(read <= 2 * sheet.len(), "{read} bytes read of {}", sheet.len());
+    }
+}
+
 #[test]
 fn descendant_matching_does_not_backtrack_combinatorially() {
     // Many nested groups share class `a` and the first rule stacks eight descendant
@@ -287,6 +301,44 @@ fn the_font_shorthand_sets_its_longhands() {
     assert!(get("font").is_empty(), "the shorthand itself is not kept");
 }
 
+/// A keyword that every property takes sets each longhand of `font`; one inside another value doesn't.
+#[test]
+fn a_keyword_for_the_font_shorthand_sets_its_longhands() {
+    for keyword in ["inherit", "unset", "revert", " Inherit "] {
+        let set = font_longhands(keyword);
+        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT, "{keyword}");
+        assert!(set.iter().all(|(_, v)| v == "inherit"), "{keyword}: {set:?}");
+    }
+    let set = font_longhands("INITIAL");
+    assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
+    for (k, v) in &set {
+        let value = match *k {
+            "font-size" => "12px",
+            "font-family" => "inherit",
+            "font-kerning" | "font-optical-sizing" => "auto",
+            _ => "normal",
+        };
+        assert_eq!(v, value, "{k}");
+    }
+    assert_eq!(font_longhands("12px Inter").iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
+    assert!(font_longhands("inherit 12px").is_empty() && font_longhands("revert-layer").is_empty());
+}
+
+/// An escaped quote or comma doesn't end a family of a `font` shorthand, nor start a string
+/// (<https://www.w3.org/TR/css-syntax-3/#escaping>).
+#[test]
+fn escapes_in_the_families_of_a_font_are_part_of_their_names() {
+    for (font, ignored) in [
+        (r#"12px "A\", inherit, B", serif"#, false),
+        (r#"12px 'A\', inherit, B', serif"#, false),
+        (r"12px A\, inherit", false),
+        (r#"12px A\", inherit"#, true),
+        (r"12px A\\, inherit", true),
+    ] {
+        assert_eq!(font_longhands(font).is_empty(), ignored, "{font}");
+    }
+}
+
 #[test]
 fn unsupported_selectors_are_dropped() {
     for s in ["a + b", "a ~ b", "a:hover", "svg|text", "> a", "a >", "", "a:not(b c)", "a:not(.x", "a:not(b > c)", "a:not(:hover)"] {
@@ -352,6 +404,120 @@ fn not_rules_test_only_the_indexed_candidates() {
         let tests = selector_tests() - before;
         assert!(tests <= 3 * N as u64, "finding the :not() rules of {N} elements tested {tests} selectors");
     });
+}
+
+/// The rules picked that match an element are found while the tests stay in the limit.
+#[test]
+fn matching_rules_are_found_within_a_limit() {
+    let sheet = "#a{x:1}rect{x:2}.b{x:3}rect,.none{x:4}*{x:5}";
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style><rect id="a" class="b"/></svg>"#);
+    with_doc(&svg, |doc, st| {
+        let rect = by_id(doc, "a");
+        let mut steps = 0;
+        // The selectors are numbered 0 to 5, and 4 is `.none`.
+        assert_eq!(st.matching(rect, |_| true, &mut steps, u64::MAX), Some(vec![0, 1, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |i| i != 1, &mut 0, steps), Some(vec![0, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |_| true, &mut 0, steps - 1), None);
+    });
+}
+
+/// The block that the selectors of a rule share is read once however many of them match: for all elements
+/// where its bytes are counted, each match counting all of them, and for each element where the element's
+/// properties and those `:not()` rules set are worked out.
+#[test]
+fn a_block_is_read_once_for_all_its_selectors() {
+    const DECLARATIONS: u64 = 30;
+    let read = |selectors: u64, elements: u64| {
+        let list: Vec<String> = (0..selectors).map(|i| format!("rect:not(.c{i})")).collect();
+        // `p10:v;` and so on: 4 bytes of name and value each.
+        let block: String = (10..10 + DECLARATIONS).map(|i| format!("p{i}:v;")).collect();
+        let rects = "<rect/>".repeat(elements as usize);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{}{{{block}}}</style>{rects}</svg>"#, list.join(","));
+        let doc = roxmltree::Document::parse(&svg).unwrap();
+        let rects = || doc.descendants().filter(|n| n.has_tag_name("rect"));
+        let before = declarations_read();
+        let st = Styles::new(&doc);
+        for n in rects() {
+            assert_eq!(st.matched_bytes(n, 16, &mut 0, u64::MAX), Some(selectors * DECLARATIONS * (16 + 4)));
+        }
+        let measured = declarations_read() - before;
+        let before = declarations_read();
+        for n in rects() {
+            assert_eq!(st.declared(n).len() as u64, DECLARATIONS);
+        }
+        let declared = declarations_read() - before;
+        let before = declarations_read();
+        for n in rects() {
+            let set = st.set_by_not_rules(n);
+            assert_eq!(set.len() as u64, DECLARATIONS, "each property once");
+            assert_eq!(set.first(), Some(&("p10".to_string(), "v".to_string())));
+        }
+        (measured, declared, declarations_read() - before)
+    };
+    assert_eq!(read(20, 5), (DECLARATIONS, 5 * DECLARATIONS, 5 * DECLARATIONS));
+    assert_eq!(read(40, 10), (DECLARATIONS, 10 * DECLARATIONS, 10 * DECLARATIONS));
+}
+
+/// The block that the selectors of a rule share counts with the most specific of those that match an
+/// element, wherever it is in the list, and the last value of a property in the block wins.
+#[test]
+fn a_block_counts_with_its_most_specific_matching_selector() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            #r, rect { fill: red; fill: green }
+            rect, #r { stroke: red }
+            rect, #other { opacity: 0.5 }
+            rect.a { fill: blue; stroke: blue; opacity: 1 }
+            </style><rect id="r" class="a"/></svg>"#,
+        |doc, st| {
+            let own = |name: &str| st.own(by_id(doc, "r"), name);
+            assert_eq!(own("fill").as_deref(), Some("green"));
+            assert_eq!(own("stroke").as_deref(), Some("red"));
+            assert_eq!(own("opacity").as_deref(), Some("1"));
+        },
+    );
+}
+
+/// usvg keeps the first `!important` declaration it reads, the rules from the least specific on and then
+/// the `style`, and without one the last declaration, as CSS does.
+#[test]
+fn usvg_keeps_the_first_important_declaration() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            #r, rect { display: inline !important; display: none !important; mask: url(#a); mask: url(#b) }
+            .a { display: none !important; fill: red; opacity: 1 !important; mask: none }
+            </style><rect id="r" class="a" style="display:none!important;fill:blue;opacity:0.5!important;stroke:red!important;stroke:blue!important;
+            clip-path:url(#c);CLIP-PATH:url(#d)"/></svg>"#,
+        |doc, st| {
+            let n = by_id(doc, "r");
+            let pairs = |name: &str| (st.declared(n).get(name).cloned().unwrap_or_default(), st.declared_in_usvg(n, name).unwrap_or_default());
+            assert_eq!(pairs("display"), ("none".into(), "inline".into()));
+            assert_eq!(pairs("fill"), ("blue".into(), "blue".into()));
+            assert_eq!(pairs("opacity"), ("0.5".into(), "1".into()));
+            assert_eq!(pairs("stroke"), ("blue".into(), "red".into()));
+            assert_eq!(st.declared_in_usvg(n, "filter"), None);
+            // The last ordinary one, of the `style` or else of the most specific rule.
+            assert_eq!(pairs("mask"), ("url(#b)".into(), "url(#b)".into()));
+            assert_eq!(pairs("clip-path"), ("url(#d)".into(), "url(#c)".into()));
+        },
+    );
+}
+
+/// Rules that set the same properties in blocks of their own give each property once, in the order the
+/// first of them sets it, with the value of the last.
+#[test]
+fn not_rules_with_blocks_of_their_own_give_each_property_once() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            rect:not(.a), rect:not(.b) { fill: red; stroke: red }
+            rect:not(.c) { stroke: blue; opacity: 1 }
+            </style><rect id="r"/></svg>"#,
+        |doc, st| {
+            let set = st.set_by_not_rules(by_id(doc, "r"));
+            let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            assert_eq!(set, [("fill", "red"), ("stroke", "blue"), ("opacity", "1")]);
+        },
+    );
 }
 
 #[test]

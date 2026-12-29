@@ -7,10 +7,14 @@
 
 use std::ops::RangeInclusive;
 
-use crate::Error;
+use crate::{Camm, Error, Language};
 
 /// The side of the filled square at the first mark, mm.
 pub const SQUARE_MM: f64 = 5.0;
+/// The diameter of the filled circles of the Roland GX systems, mm.
+pub const CIRCLE_MM: f64 = 10.0;
+/// The radius of the filled circles of the Roland GX systems, mm.
+pub const CIRCLE_RADIUS_MM: f64 = CIRCLE_MM / 2.0;
 /// The length of each arm of a corner mark, mm. The Silhouette encoder announces this length to
 /// the machine (`TB51`), so the marks are drawn at it.
 pub const ARM_MM: f64 = 20.0;
@@ -35,16 +39,23 @@ pub enum MarkSystem {
     /// Corner marks at all four corners, arms pointing inward. The machine searches for four marks,
     /// which only some machines can.
     SilhouetteFour,
+    /// Three filled 10 mm circles at the bottom-left, bottom-right and top-left corners, for the
+    /// Roland GX-24.
+    RolandThree,
+    /// Four filled 10 mm circles, one at each corner, for the Roland GX-300 to GX-640.
+    RolandFour,
 }
 
 impl MarkSystem {
-    pub const ALL: [Self; 2] = [Self::Silhouette, Self::SilhouetteFour];
+    pub const ALL: [Self; 4] = [Self::Silhouette, Self::SilhouetteFour, Self::RolandThree, Self::RolandFour];
 
     /// The `system` param value.
     pub fn id(self) -> &'static str {
         match self {
             Self::Silhouette => "silhouette",
             Self::SilhouetteFour => "silhouette-4",
+            Self::RolandThree => "roland-3",
+            Self::RolandFour => "roland-4",
         }
     }
 
@@ -56,8 +67,40 @@ impl MarkSystem {
     /// How many marks the system prints.
     pub fn count(self) -> usize {
         match self {
-            Self::Silhouette => 3,
-            Self::SilhouetteFour => 4,
+            Self::Silhouette | Self::RolandThree => 3,
+            Self::SilhouetteFour | Self::RolandFour => 4,
+        }
+    }
+
+    /// Whether the marks are the filled circles of the Roland GX cutters.
+    pub fn is_roland(self) -> bool {
+        matches!(self, Self::RolandThree | Self::RolandFour)
+    }
+
+    /// Whether a program in `language` makes the machine search for these marks.
+    pub fn searched_in(self, language: Language) -> bool {
+        match self {
+            Self::Silhouette | Self::SilhouetteFour => matches!(language, Language::Silhouette(_)),
+            Self::RolandThree => language == Language::Camm(Camm::Gx24),
+            Self::RolandFour => language == Language::Camm(Camm::GxPro),
+        }
+    }
+
+    /// The language a job with these marks uses when neither it nor its machine names one.
+    pub fn default_language(self) -> Language {
+        match self {
+            Self::Silhouette | Self::SilhouetteFour => Language::Silhouette(crate::Generation::Cameo4),
+            Self::RolandThree => Language::Camm(Camm::Gx24),
+            Self::RolandFour => Language::Camm(Camm::GxPro),
+        }
+    }
+
+    /// What the system needs, for an error naming a language that does not search for its marks.
+    pub fn needs(self) -> &'static str {
+        match self {
+            Self::Silhouette | Self::SilhouetteFour => "a Silhouette language",
+            Self::RolandThree => "CAMM-GL III for the Roland GX-24 (cammGx24)",
+            Self::RolandFour => "CAMM-GL III for the Roland GX-300 to GX-640 (cammGxPro)",
         }
     }
 }
@@ -69,6 +112,8 @@ pub enum Mark {
     Square([f64; 4]),
     /// A stroked corner: the end of one arm, the corner, the end of the other arm.
     Corner([(f64, f64); 3]),
+    /// A filled circle [`CIRCLE_MM`] across, by its center.
+    Circle((f64, f64)),
 }
 
 impl Mark {
@@ -76,6 +121,7 @@ impl Mark {
     pub fn bounds(&self) -> [f64; 4] {
         match self {
             Self::Square(r) => *r,
+            Self::Circle((x, y)) => [x - CIRCLE_RADIUS_MM, y - CIRCLE_RADIUS_MM, x + CIRCLE_RADIUS_MM, y + CIRCLE_RADIUS_MM],
             Self::Corner(pts) => pts.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, &(x, y)| {
                 [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
             }),
@@ -88,11 +134,15 @@ impl Mark {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marks {
     system: MarkSystem,
-    /// The top-left corner of the first mark, the point the machine measures from.
+    /// The point the cut is measured from: for the Silhouette systems the top-left corner of the
+    /// first mark, for the Roland systems the bottom-left corner of the square around the
+    /// bottom-left circle.
     origin_mm: (f64, f64),
-    /// From the first mark's left edge to the corner of the top-right mark.
+    /// Silhouette: from the first mark's left edge to the corner of the top-right mark. Roland:
+    /// between the centers of the bottom-left and bottom-right circles.
     width_mm: f64,
-    /// From the first mark's top edge to the corner of the bottom-left mark.
+    /// Silhouette: from the first mark's top edge to the corner of the bottom-left mark. Roland:
+    /// between the centers of the bottom-left and top-left circles.
     length_mm: f64,
     /// The printed extent of the marks as they lie, strokes included: `[x0, y0, x1, y1]`.
     printed_mm: [f64; 4],
@@ -104,34 +154,38 @@ impl Marks {
         self.system
     }
 
-    /// The top-left corner of the first mark, the point the machine measures from, mm.
+    /// The point the cut is measured from, mm: for the Silhouette systems the top-left corner of
+    /// the first mark, for the Roland systems the bottom-left corner of the square around the
+    /// bottom-left circle.
     pub fn origin_mm(&self) -> (f64, f64) {
         self.origin_mm
     }
 
-    /// From the first mark's left edge to the corner of the top-right mark, mm.
+    /// Across the marks, mm: for the Silhouette systems from the first mark's left edge to the
+    /// corner of the top-right mark, for the Roland systems between the bottom circles' centers.
     pub fn width_mm(&self) -> f64 {
         self.width_mm
     }
 
-    /// From the first mark's top edge to the corner of the bottom-left mark, mm.
+    /// Down the marks, mm: for the Silhouette systems from the first mark's top edge to the corner
+    /// of the bottom-left mark, for the Roland systems between the left circles' centers.
     pub fn length_mm(&self) -> f64 {
         self.length_mm
     }
 
-    /// The marks of `system` on a page `width_mm` by `length_mm`, `margin_mm` in from each edge.
-    /// An error when the margin is outside [`MARGIN_MM`] or leaves the marks too close together.
+    /// The marks of `system` on a page `width_mm` by `length_mm`, `margin_mm` in from each edge
+    /// (to a circle's edge for the Roland systems). An error when the margin is outside
+    /// [`MARGIN_MM`] or leaves the marks too close together.
     pub fn on_page(system: MarkSystem, width_mm: f64, length_mm: f64, margin_mm: f64) -> Result<Self, Error> {
         if !MARGIN_MM.contains(&margin_mm) {
             return Err(Error::Invalid("the margin must be from 0.25 to 100 mm".into()));
         }
-        let mut marks = Self {
-            system,
-            origin_mm: (margin_mm, margin_mm),
-            width_mm: width_mm - 2.0 * margin_mm,
-            length_mm: length_mm - 2.0 * margin_mm,
-            printed_mm: [0.0; 4],
+        let (origin_mm, inset) = if system.is_roland() {
+            ((margin_mm, length_mm - margin_mm), 2.0 * margin_mm + CIRCLE_MM)
+        } else {
+            ((margin_mm, margin_mm), 2.0 * margin_mm)
         };
+        let mut marks = Self { system, origin_mm, width_mm: width_mm - inset, length_mm: length_mm - inset, printed_mm: [0.0; 4] };
         marks.printed_mm = printed(&marks.marks(), std::iter::repeat(STROKE_MM));
         marks.check().map_err(|_| {
             Error::Invalid(format!(
@@ -143,7 +197,7 @@ impl Marks {
     }
 
     /// [`Marks::from_marks`] for marks printed with the strokes `strokes_mm`, one width for each
-    /// mark in `marks` (a square's is not read): the printed extent takes in those strokes rather
+    /// mark in `marks` (only corner strokes are read): the printed extent takes in those strokes rather
     /// than [`STROKE_MM`]. The registration is still measured from the marks' centerlines.
     pub fn from_stroked_marks(marks: &[Mark], strokes_mm: &[f64]) -> Result<Self, Error> {
         if strokes_mm.len() != marks.len() || !strokes_mm.iter().all(|w| w.is_finite() && *w >= 0.0) {
@@ -169,6 +223,8 @@ impl Marks {
                         return Err(Error::Invalid("a registration corner has non-finite points".into()));
                     }
                 }
+                // Circles are read on their own; a mix of circles and other marks is refused there.
+                Mark::Circle(_) => return Self::from_circles(marks),
             }
         }
         let nearest = boxes.iter().enumerate().min_by(|a, b| (a.1[0] + a.1[1]).total_cmp(&(b.1[0] + b.1[1]))).map_or(0, |(i, _)| i);
@@ -226,6 +282,54 @@ impl Marks {
         Ok(marks)
     }
 
+    /// [`Marks::from_marks`] for the circles of the Roland systems: three at the bottom-left,
+    /// bottom-right and top-left corners, or four, one at each corner.
+    fn from_circles(marks: &[Mark]) -> Result<Self, Error> {
+        let mut centers = Vec::with_capacity(marks.len());
+        for mark in marks {
+            match mark {
+                Mark::Circle((x, y)) if x.is_finite() && y.is_finite() => centers.push((*x, *y)),
+                Mark::Circle(_) => return Err(Error::Invalid("a registration circle has a non-finite center".into())),
+                _ => return Err(Error::Invalid("the registration marks mix circles with other marks: use circles only, or none".into())),
+            }
+        }
+        let system = match centers.len() {
+            3 => MarkSystem::RolandThree,
+            4 => MarkSystem::RolandFour,
+            n => return Err(Error::Invalid(format!("the registration marks layer holds {n} marks: it must hold 3 or 4"))),
+        };
+        let pick = |key: fn(&(f64, f64)) -> f64| centers.iter().enumerate().max_by(|a, b| key(a.1).total_cmp(&key(b.1))).map_or(0, |(i, _)| i);
+        // Page `y` runs down: the bottom-left circle lies farthest down and left, and so on.
+        let bottom_left = pick(|&(x, y)| y - x);
+        let bottom_right = pick(|&(x, y)| x + y);
+        let top_left = pick(|&(x, y)| -x - y);
+        if bottom_left == bottom_right || bottom_left == top_left || bottom_right == top_left {
+            return Err(Error::Invalid("the registration marks do not occupy separate corners".into()));
+        }
+        let (bl, br, tl) = (centers[bottom_left], centers[bottom_right], centers[top_left]);
+        let marks = Self {
+            system,
+            origin_mm: (bl.0 - CIRCLE_RADIUS_MM, bl.1 + CIRCLE_RADIUS_MM),
+            width_mm: br.0 - bl.0,
+            length_mm: bl.1 - tl.1,
+            printed_mm: printed(marks, std::iter::repeat(0.0)),
+        };
+        marks.check()?;
+        // The machine searches for the other circles in line with the bottom-left one: the
+        // bottom-right level with it, the top-left above it, a fourth at the corner they make.
+        let mut expected = vec![(bottom_right, (bl.0 + marks.width_mm, bl.1)), (top_left, (bl.0, bl.1 - marks.length_mm))];
+        if let Some(last) = (0..centers.len()).find(|i| ![bottom_left, bottom_right, top_left].contains(i)) {
+            expected.push((last, (br.0, tl.1)));
+        }
+        if expected.iter().any(|&(i, (x, y))| (centers[i].0 - x).abs() > 0.01 || (centers[i].1 - y).abs() > 0.01) {
+            return Err(Error::Invalid(
+                "the registration circles are out of line: the bottom-right circle must be level with the bottom-left one and the top-left circle above it"
+                    .into(),
+            ));
+        }
+        Ok(marks)
+    }
+
     fn check(&self) -> Result<(), Error> {
         let spans = [self.origin_mm.0, self.origin_mm.1, self.width_mm, self.length_mm];
         // Marks made at the smallest span and read back from document points can come back a
@@ -238,7 +342,7 @@ impl Marks {
         }
     }
 
-    /// The printed marks, first the one at the origin.
+    /// The printed marks, first the one at (Roland: next to) the origin.
     pub fn marks(&self) -> Vec<Mark> {
         let (x0, y0) = self.origin_mm;
         let (x1, y1) = (x0 + self.width_mm, y0 + self.length_mm);
@@ -247,11 +351,24 @@ impl Marks {
         let mut out = vec![match self.system {
             MarkSystem::Silhouette => Mark::Square([x0, y0, x0 + SQUARE_MM, y0 + SQUARE_MM]),
             MarkSystem::SilhouetteFour => corner(x0, y0, 1.0, 1.0),
+            MarkSystem::RolandThree | MarkSystem::RolandFour => return self.circles(),
         }];
         out.push(corner(x1, y0, -1.0, 1.0));
         out.push(corner(x0, y1, 1.0, -1.0));
         if self.system == MarkSystem::SilhouetteFour {
             out.push(corner(x1, y1, -1.0, -1.0));
+        }
+        out
+    }
+
+    /// The circles of the Roland systems: bottom-left, bottom-right, top-left, then a fourth at
+    /// the top-right.
+    fn circles(&self) -> Vec<Mark> {
+        let (x0, y1) = (self.origin_mm.0 + CIRCLE_RADIUS_MM, self.origin_mm.1 - CIRCLE_RADIUS_MM);
+        let (x1, y0) = (x0 + self.width_mm, y1 - self.length_mm);
+        let mut out = vec![Mark::Circle((x0, y1)), Mark::Circle((x1, y1)), Mark::Circle((x0, y0))];
+        if self.system == MarkSystem::RolandFour {
+            out.push(Mark::Circle((x1, y0)));
         }
         out
     }
@@ -275,8 +392,13 @@ fn printed(marks: &[Mark], strokes_mm: impl Iterator<Item = f64>) -> [f64; 4] {
 }
 
 impl Marks {
-    /// The box the art to cut must lie in: between the marks, `[x0, y0, x1, y1]`.
+    /// The box the art to cut must lie in: between the marks (for the Roland systems, between the
+    /// circles' centers), `[x0, y0, x1, y1]`.
     pub fn inside(&self) -> [f64; 4] {
+        if self.system.is_roland() {
+            let (x0, y1) = (self.origin_mm.0 + CIRCLE_RADIUS_MM, self.origin_mm.1 - CIRCLE_RADIUS_MM);
+            return [x0, y1 - self.length_mm, x0 + self.width_mm, y1];
+        }
         let (x0, y0) = self.origin_mm;
         [x0, y0, x0 + self.width_mm, y0 + self.length_mm]
     }

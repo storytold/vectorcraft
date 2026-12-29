@@ -1,21 +1,8 @@
 //! Object → Flatten Transparency: transparent art becomes opaque art that looks the same.
 //!
-//! The targets (`ids` or the selection) split into groups: each object with transparency with the
-//! objects it overlaps, and the objects without transparency whose stacking order with a member
-//! would change when the group takes its topmost object's place. Objects without transparency
-//! that overlap only others without it stay as they are (their type and strokes are outlined on
-//! request), as do groups without transparency. The others are
-//! cut into atomic regions: the faces of the planar arrangement of every fill, outlined stroke and
-//! clipping path in them ([`po::regions`]). The same paints cover each whole region, so its colour
-//! is exact: those paints composited as the renderer composites them ([`Composer`], blend modes by
-//! [`composite`]), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
-//! composite, plane by plane ([`cmyk_planes`]), and the colour is CMYK. Each region becomes a path
-//! filled with that flat colour. Where gradients, patterns, images, opacity masks or raster
-//! effects reach there is no single colour: those regions are rendered into one image per group,
-//! clipped to them with Clip Complex Regions (else the image is a rectangle that takes in the
-//! regions it overlaps). The raster/vector balance rasterizes whole groups that split into more
-//! regions than it allows (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3)
-//! a CMYK document's images are opaque CMYK: its colours keep their inks there too.
+//! The flattening itself, with its options, presets and report, is in `vectorcraft-flatten`, whose
+//! items the other commands use from here. This module holds the commands: `ids` or the selection,
+//! the undo step and the warnings.
 //!
 //! Edit → Transparency Flattener Presets: the built-in presets plus the user's, saved with the
 //! preferences ([`crate::Prefs::flattener_presets`]); a `preset` named anywhere options are taken
@@ -24,38 +11,38 @@
 //! Window → Flattener Preview: the same plan, worked out without rendering, reports what flattening
 //! the document would touch ([`FlattenReport`], `flattener.preview`).
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-
-use craft_geom::{Affine, FillRule, PathData, Rect, shapes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_color::blend::{cmyk_planes, composite, planes_cmyk};
-use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
-use vectorcraft_doc::cmyk::Inks;
-use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind};
-use vectorcraft_pathops as po;
-use vectorcraft_render::effects;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+pub(crate) use vectorcraft_flatten::{
+    Clips, FlattenedArt, GAPS_COVERED, GRADIENTS_RASTERIZED, LayersShow, LiveClipWork, OutputNotes, SPOTS_IN_PROCESS, SeparateClippingPiecesError,
+    brush_art_shows_transparency, carry, carry_with_wrap, clips_by, expand_tiles_noting, flatten_document_noting_in,
+    flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in, holds_graphics, in_clipping_path, is_live_group,
+    live_instance_warning, mask_drops_on, needs_graphics_art, outline_text_in_place, painted_clipping_piece, placed_art_shows_transparency,
+    raster_scale, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art, shows_faces, symbol_art_shows_transparency,
+    with_three_d_art,
+};
+pub use vectorcraft_flatten::{FlattenOptions, FlattenReport, FlattenerPreset, Highlight, OverWhite, Overprints, PRESET_EXTS, PRESET_FORMAT, report};
+#[cfg(feature = "craft-objects")]
+pub(crate) use vectorcraft_flatten::{draws_faces, instance_group, outlined_text, outlined_text_with_marked_graphics};
 
-use super::edit::roots_of;
-use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
-use super::pathops::{leaves, node_path, outline_strokes, separate, shape_node};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
+use super::edit::{outermost, roots_of};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, named_ids, str_param, switch_or, targets, unique_name_from};
 
-mod analysis;
-mod apply;
 mod commands;
-mod compose;
 mod options;
 mod presets;
 mod report;
-
-pub(crate) use analysis::{carry, outlined_text, see_through_images};
-pub(crate) use apply::{expand_transparent_tile_images, flatten_document, flatten_expanded, has_transparent_tile_images};
 #[cfg(test)]
-pub(crate) use apply::{with_clips_ignored, with_every_region};
+mod tests;
+
+#[cfg(test)]
+pub(crate) use vectorcraft_flatten::testing::{flatten_document, flatten_expanded, with_clips_ignored, with_every_region, with_source_preparations};
+#[cfg(test)]
+pub(crate) use vectorcraft_flatten::{INKS_IN_RGB, has_transparent_tile_images};
+#[cfg(test)]
+pub(crate) fn scratch_constructions() -> usize {
+    vectorcraft_flatten::testing::SCRATCH_CONSTRUCTIONS.with(std::cell::Cell::get)
+}
+
 pub use commands::specs;
-pub use options::FlattenOptions;
-pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
-pub use report::{FlattenReport, Highlight, Overprints, report};

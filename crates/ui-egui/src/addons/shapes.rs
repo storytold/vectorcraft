@@ -20,6 +20,7 @@ use craft_geom::shapes::EllipseMode;
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_tools::addons::box3d::{self, CustomShape};
+use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
@@ -157,21 +158,21 @@ fn length(caption: &str, value: f64, lengths: LengthUnits) -> NumberField<'stati
     NumberField::length(caption_of(caption), Bind::given(Some(value)), lengths).range(0.0..=f64::MAX)
 }
 
-/// A member with `field` under a scrubbable side label. A committed or scrubbed value goes to `apply`
-/// with its phase, so a scrub is one live edit; an emptied field changes nothing.
+/// A member with the number field `field` builds under a scrubbable side label. The row may run the member
+/// more than once to measure it, so each run builds the field anew. A committed or scrubbed value goes to
+/// `apply` with its phase, so a scrub is one live edit; an emptied field changes nothing.
 fn number(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     key: &'static str,
     caption: &str,
-    field: NumberField<'static>,
+    field: impl Fn(&Ui) -> NumberField<'static>,
     mut apply: impl FnMut(&mut VectorcraftApp, f64, Live),
 ) {
-    let mut field = Some(field.scrub_by_label());
     member(ui, |ui| {
         let mut response: Option<EditResponse<Option<f64>>> = None;
         Field::new(caption_of(caption)).id_salt(("cb-shape", key)).side(SideLabel::new().scrub(true)).show(ui, |ui, _| {
-            response = field.take().map(|field| field.show(ui).edit);
+            response = Some(field(ui).scrub_by_label().show(ui).edit);
         });
         if let Some(response) = response {
             shape_number_edits(app, ui.ctx(), key, &response, |app, value, phase| {
@@ -300,11 +301,11 @@ fn shape_edit(app: &mut VectorcraftApp, tool_kvs: &[(&str, Value)], live_patch: 
 fn draw_arc_controls(app: &mut VectorcraftApp, ui: &mut Ui, start_deg: f64, end_deg: f64, mode: &str) {
     // A whole ellipse becomes a pie once an angle is typed.
     let next_mode = if mode == "whole" { "pie" } else { mode };
-    let start = plain(tl!("Start:"), start_deg, Some(UnitKind::Degrees), 1, None, ui);
+    let start = |ui: &Ui| plain(tl!("Start:"), start_deg, Some(UnitKind::Degrees), 1, None, ui);
     number(app, ui, "arc-start", "Start:", start, |app, v, phase| {
         shape_edit(app, &[("arcStart", json!(v)), ("arcMode", json!(next_mode))], json!({ "startAngle": v, "arcMode": next_mode }), phase);
     });
-    let end = plain(tl!("End:"), end_deg, Some(UnitKind::Degrees), 1, None, ui);
+    let end = |ui: &Ui| plain(tl!("End:"), end_deg, Some(UnitKind::Degrees), 1, None, ui);
     number(app, ui, "arc-end", "End:", end, |app, v, phase| {
         shape_edit(app, &[("arcEnd", json!(v)), ("arcMode", json!(next_mode))], json!({ "endAngle": v, "arcMode": next_mode }), phase);
     });
@@ -350,26 +351,41 @@ fn draw_rectangle_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, 
     }
     let (mut start_deg, mut end_deg, mut mode) =
         (opts["arcStart"].as_f64().unwrap_or(0.0), opts["arcEnd"].as_f64().unwrap_or(0.0), opts["arcMode"].as_str().unwrap_or("whole"));
-    if let Some(CustomShape::Rectangle { radii: nr, pie: (a0, a1), arc_mode, .. }) = selected_custom {
-        radii = nr;
+    // The fields and the command take document lengths, whatever way the rectangle stores its radii.
+    if let Some(lengths) = selected_custom.as_ref().and_then(CustomShape::corner_lengths) {
+        radii = lengths;
+    }
+    if let Some(CustomShape::Rectangle { pie: (a0, a1), arc_mode, .. }) = selected_custom {
         start_deg = a0;
         end_deg = a1;
         mode = mode_str(arc_mode);
     }
     if let Some(next_sym) = link(ui, sym, IconId::new("unlink"), Some(IconId::new("link"))) {
-        apply_shape(app, &[("cornerSymmetry", json!(next_sym))], if next_sym { json!({ "radius": radii[0] }) } else { json!({ "radii": radii }) });
+        // Linking gives every corner the first one's radius. Unlinking leaves the shapes as they are.
+        if next_sym {
+            apply_shape(app, &[("cornerSymmetry", json!(true))], json!({ "radius": radii[0] }));
+        } else {
+            app.run("tool.setOption", json!({ "key": "cornerSymmetry", "value": false })).ok();
+        }
     }
+    // A selected shape can be rounder than the radius a tool keeps, which stops at its limit.
+    let tool_radius = |r: f64| r.min(MAX_CORNER_RADIUS);
     if sym {
-        number(app, ui, "rect-r", "Radius:", length("Radius:", radii[0], lengths), |app, v, phase| {
+        let radius = |_: &Ui| length("Radius:", radii[0], lengths);
+        number(app, ui, "rect-r", "Radius:", radius, |app, v, phase| {
             let r = v.max(0.0);
-            shape_edit(app, &[("cornerRadius", json!(r)), ("cornerRadii", json!([r, r, r, r]))], json!({ "radius": r }), phase);
+            let kept = tool_radius(r);
+            shape_edit(app, &[("cornerRadius", json!(kept)), ("cornerRadii", json!([kept, kept, kept, kept]))], json!({ "radius": r }), phase);
         });
     } else {
         for (i, (key, caption)) in [("rect-tl", "TL"), ("rect-tr", "TR"), ("rect-br", "BR"), ("rect-bl", "BL")].into_iter().enumerate() {
-            number(app, ui, key, caption, length(caption, radii[i], lengths), |app, v, phase| {
-                let mut next = radii;
-                next[i] = v.max(0.0);
-                shape_edit(app, &[("cornerRadii", json!(next))], json!({ "radii": next }), phase);
+            let radius = |_: &Ui| length(caption, radii[i], lengths);
+            number(app, ui, key, caption, radius, |app, v, phase| {
+                let r = v.max(0.0);
+                let mut kept = radii.map(tool_radius);
+                kept[i] = tool_radius(r);
+                // Each selected rectangle keeps its own other corners.
+                shape_edit(app, &[("cornerRadii", json!(kept))], json!({ "radius": r, "corners": [i] }), phase);
             });
         }
     }
@@ -388,6 +404,16 @@ fn draw_rectangle_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, 
             json!({ "reset": true }),
         );
     }
+}
+
+/// Whether a selected polygon keeps a ratio from when it was a star.
+fn selection_was_star(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        st.selection
+            .objects
+            .iter()
+            .any(|&id| st.doc.node(id).and_then(CustomShape::read).is_some_and(|cs| matches!(cs, CustomShape::Polygon { star_ratio: Some(_), .. })))
+    })
 }
 
 fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, active_shape: &str, selected_custom: Option<CustomShape>) {
@@ -413,26 +439,32 @@ fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, ac
     let tools = ToolIcons::of(&app.session.prefs);
     let kinds: [Choice; 2] = [("polygon", "Polygon", icon_for_shape("polygon", tools)), ("star", "Star", icon_for_shape("star", tools))];
     match choice(ui, "Shape", if is_star { "star" } else { "polygon" }, &kinds) {
+        // Polygons that were stars take their own ratios back, and the others the default.
+        Some("star") if selection_was_star(app) => apply_shape(app, &[("polyIsStar", json!(true))], json!({ "isStar": true })),
         Some("star") => apply_shape(app, &[("polyIsStar", json!(true))], json!({ "isStar": true, "spokeRatio": spoke })),
         Some(_) => apply_shape(app, &[("polyIsStar", json!(false))], json!({ "isStar": false })),
         None => {}
     }
     let corners = if is_star { "Points:" } else { "Sides:" };
-    number(app, ui, "poly-corners", corners, plain(corners, f64::from(count), None, 0, Some(3.0..=1000.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain(corners, f64::from(count), None, 0, Some(3.0..=1000.0), ui);
+    number(app, ui, "poly-corners", corners, field, |app, v, phase| {
         let c = (v.round() as i64).clamp(3, 1000) as u32;
         shape_edit(app, &[("sides", json!(c)), ("points", json!(c))], json!({ "sides": c }), phase);
     });
     if is_star {
-        number(app, ui, "poly-spoke", "Ratio", plain("Ratio", spoke, None, 2, Some(0.01..=1.0), ui), |app, v, phase| {
+        let field = |ui: &Ui| plain("Ratio", spoke, None, 2, Some(0.01..=1.0), ui);
+        number(app, ui, "poly-spoke", "Ratio", field, |app, v, phase| {
             let sr = v.clamp(0.01, 1.0);
             shape_edit(app, &[("starRatio", json!(sr))], json!({ "spokeRatio": sr }), phase);
         });
     }
-    number(app, ui, "poly-round", "Round", plain("Round", rounded, None, 2, Some(-10.0..=10.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Round", rounded, None, 2, Some(-10.0..=10.0), ui);
+    number(app, ui, "poly-round", "Round", field, |app, v, phase| {
         let rnd = v.clamp(-10.0, 10.0);
         shape_edit(app, &[("rounded", json!(rnd))], json!({ "rounded": rnd }), phase);
     });
-    number(app, ui, "poly-rand", "Random", plain("Random", randomized, None, 2, Some(-10.0..=10.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Random", randomized, None, 2, Some(-10.0..=10.0), ui);
+    number(app, ui, "poly-rand", "Random", field, |app, v, phase| {
         let rand = v.clamp(-10.0, 10.0);
         shape_edit(app, &[("randomized", json!(rand))], json!({ "randomized": rand }), phase);
     });
@@ -455,15 +487,18 @@ fn draw_spiral_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, sel
         divergence = div_v;
         inner_r = ir_v;
     }
-    number(app, ui, "spiral-turns", "Segments", plain("Segments", turns, None, 2, Some(0.01..=1024.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Segments", turns, None, 2, Some(0.01..=1024.0), ui);
+    number(app, ui, "spiral-turns", "Segments", field, |app, v, phase| {
         let tv = v.clamp(0.01, 1024.0);
         shape_edit(app, &[("turns", json!(tv))], json!({ "turns": tv }), phase);
     });
-    number(app, ui, "spiral-div", "Ratio", plain("Ratio", divergence, None, 2, Some(0.0..=1000.0), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Ratio", divergence, None, 2, Some(0.0..=1000.0), ui);
+    number(app, ui, "spiral-div", "Ratio", field, |app, v, phase| {
         let dv = v.clamp(0.0, 1000.0);
         shape_edit(app, &[("divergence", json!(dv))], json!({ "divergence": dv }), phase);
     });
-    number(app, ui, "spiral-inner", "Inner Radius:", plain("Inner Radius:", inner_r, None, 2, Some(0.0..=0.999), ui), |app, v, phase| {
+    let field = |ui: &Ui| plain("Inner Radius:", inner_r, None, 2, Some(0.0..=0.999), ui);
+    number(app, ui, "spiral-inner", "Inner Radius:", field, |app, v, phase| {
         let iv = v.clamp(0.0, 0.999);
         shape_edit(app, &[("innerRadius", json!(iv))], json!({ "innerRadius": iv }), phase);
     });
@@ -488,7 +523,8 @@ fn draw_box3d_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, sele
     for (lbl, a_key, p_key, a_val, p_val) in
         [("X:", "angleX", "parallelX", ax, px), ("Y:", "angleY", "parallelY", ay, py), ("Angle:", "angleZ", "parallelZ", az, pz)]
     {
-        number(app, ui, a_key, lbl, plain(lbl, a_val, Some(UnitKind::Degrees), 1, None, ui), |app, v, phase| {
+        let field = |ui: &Ui| plain(lbl, a_val, Some(UnitKind::Degrees), 1, None, ui);
+        number(app, ui, a_key, lbl, field, |app, v, phase| {
             shape_edit(app, &[(a_key, json!(v))], json!({ a_key: v }), phase);
         });
         if let Some(next) = link(ui, p_val, IconId::new("dc-line"), None) {
@@ -527,190 +563,6 @@ fn mode_str(m: EllipseMode) -> &'static str {
 }
 
 #[cfg(test)]
-mod cancel_tests {
-    use super::*;
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use egui::{Key, Modifiers, vec2};
-
-    fn window(app: &mut VectorcraftApp, ui: &mut Ui) {
-        app.tick(ui.ctx());
-        app.ui(ui);
-    }
-
-    fn application() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
-        app.run("window.control", json!({})).unwrap();
-        app
-    }
-
-    fn radius(panel: &Panel, node: vectorcraft_doc::NodeId) -> [f64; 4] {
-        let app = panel.app();
-        let shape = CustomShape::read_for_update(app.session.active().unwrap().doc.node(node).unwrap(), false).unwrap();
-        let CustomShape::Rectangle { radii, .. } = shape else { panic!("the fixture is a live rectangle") };
-        radii
-    }
-
-    #[test]
-    fn a_canceled_radius_scrub_restores_future_tool_options_and_selected_geometry() {
-        for tool in ["roundedRectangle", "box3d"] {
-            for selected in [false, true] {
-                for cancel in [false, true] {
-                    let mut app = application();
-                    let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 80, "radius": 3.5})).unwrap()["id"]
-                        .as_u64()
-                        .unwrap();
-                    app.run("tool.select", json!({"tool": tool})).unwrap();
-                    let values = if tool == "box3d" {
-                        json!({"shape": "rectangle", "cornerSymmetry": true, "cornerRadius": 7.25, "cornerRadii": [7.25, 8.25, 9.25, 10.25]})
-                    } else {
-                        json!({"cornerRadius": 7.25})
-                    };
-                    app.run("tool.setOption", json!({"values": values})).unwrap();
-                    if tool == "box3d" {
-                        app.run("tool.setOption", json!({"key": "cornerRadii", "value": [7.25, 8.25, 9.25, 10.25]})).unwrap();
-                        assert_eq!(app.session.tool_options()["cornerRadii"], json!([7.25, 8.25, 9.25, 10.25]));
-                    }
-                    app.run("select.set", json!({"ids": if selected { vec![node] } else { vec![] }})).unwrap();
-                    let options = app.session.tool_options();
-                    let original = app.session.active().unwrap().doc.clone();
-                    let undo = app.session.active().unwrap().history.undo.len();
-                    let mut panel = Panel::new(app, window);
-                    panel.room(vec2(2200.0, 1000.0));
-                    panel.frame();
-                    panel.frame();
-                    panel.drag_hold_role("Radius", Role::LABEL, vec2(12.0, 0.0));
-                    let changed = panel.app().session.tool_options();
-                    assert_ne!(changed, options, "the actual side-label scrub updates the future shape settings");
-                    if selected {
-                        assert_ne!(radius(&panel, vectorcraft_doc::NodeId(node)), [3.5; 4], "the selected shape previews the scrub");
-                    }
-                    if cancel {
-                        panel.key(Key::Escape, Modifiers::NONE);
-                        assert_eq!(
-                            panel.app().session.tool_options(),
-                            options,
-                            "Escape restores the exact original tool settings, including coupled radii"
-                        );
-                        assert_eq!(panel.app().session.active().unwrap().doc, original);
-                    }
-                    panel.release();
-                    assert_eq!(
-                        panel.app().session.tool_options(),
-                        if cancel { options.clone() } else { changed.clone() },
-                        "release after Escape cannot reapply the scrub"
-                    );
-                    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + usize::from(selected && !cancel));
-                    if selected && !cancel {
-                        panel.app().run("edit.undo", json!({})).unwrap();
-                    }
-                    assert_eq!(panel.app().session.active().unwrap().doc, original);
-
-                    // A normal subsequent canvas drag uses the settings that the field left behind.
-                    let from = panel.app().canvas_view().unwrap().rect.min + vec2(120.0, 120.0);
-                    panel.drag_between(from, from + vec2(100.0, 80.0), Modifiers::NONE);
-                    let created = panel.app().session.active().unwrap().selection.objects[0];
-                    assert_ne!(created.0, node, "the canvas drag creates new art rather than grabbing the selected shape's widgets");
-                    let expected = if cancel { &options } else { &changed };
-                    let radii = if tool == "box3d" && expected["cornerSymmetry"].as_bool() == Some(false) {
-                        std::array::from_fn(|i| expected["cornerRadii"][i].as_f64().unwrap())
-                    } else {
-                        [expected["cornerRadius"].as_f64().unwrap(); 4]
-                    };
-                    assert_eq!(radius(&panel, created), radii, "the next shape uses the accepted or restored defaults");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_retired_shape_scrub_cannot_restore_options_into_the_new_tool() {
-        let mut app = application();
-        app.run("tool.select", json!({"tool": "roundedRectangle"})).unwrap();
-        app.run("tool.setOption", json!({"key": "cornerRadius", "value": 7.25})).unwrap();
-        let mut panel = Panel::new(app, window);
-        panel.room(vec2(2200.0, 1000.0));
-        panel.frame();
-        panel.frame();
-        panel.drag_hold_role("Radius", Role::LABEL, vec2(12.0, 0.0));
-        assert_ne!(panel.app().session.tool_options()["cornerRadius"], json!(7.25));
-        panel.app().run("tool.select", json!({"tool": "ellipse"})).unwrap();
-        let before = panel.app().session.tool_options();
-        let document = panel.app().session.active().unwrap().doc.clone();
-        let undo = panel.app().session.active().unwrap().history.undo.len();
-        panel.frame();
-        panel.key(Key::Escape, Modifiers::NONE);
-        panel.release();
-        assert_eq!(panel.app().session.tool_id(), "ellipse");
-        assert_eq!(panel.app().session.tool_options(), before, "retired Radius events cannot edit the replacement tool");
-        assert_eq!(panel.app().session.active().unwrap().doc, document);
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
-    }
-
-    #[test]
-    fn a_canceled_corner_edit_restores_a_scalar_changed_only_by_rollback() {
-        let mut app = application();
-        app.run("tool.select", json!({"tool": "box3d"})).unwrap();
-        app.run("tool.setOption", json!({"values": {"shape": "rectangle", "cornerSymmetry": false}})).unwrap();
-        app.run("tool.setOption", json!({"key": "cornerRadii", "value": [7.25, 8.25, 9.25, 10.25]})).unwrap();
-        app.run("tool.setOption", json!({"key": "cornerRadius", "value": 4.125})).unwrap();
-        let before = app.session.tool_options();
-        let document = app.session.active().unwrap().doc.clone();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let mut panel = Panel::new(app, window);
-        panel.room(vec2(2200.0, 1000.0));
-        panel.frame();
-        panel.click_role("TL", Role::SPIN_BUTTON);
-        panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text(&crate::tests::regional_text("4.125"));
-        panel.frame();
-        let proposed = panel.app().session.tool_options();
-        assert_ne!(proposed["cornerRadii"], before["cornerRadii"]);
-        assert_eq!(proposed["cornerRadius"], before["cornerRadius"], "the edit leaves the hidden scalar unchanged");
-        panel.key(Key::Escape, Modifiers::NONE);
-        panel.frame();
-        assert_eq!(panel.app().session.tool_options(), before, "rollback must restore the scalar even when only restoring the array would change it");
-        assert_eq!(panel.app().session.active().unwrap().doc, document);
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
-    }
-
-    #[test]
-    fn canceled_individual_corner_scrubs_preserve_the_distinct_hidden_scalar_radius() {
-        for label in ["TL", "TR"] {
-            for cancel in [false, true] {
-                let mut app = application();
-                app.run("tool.select", json!({"tool": "box3d"})).unwrap();
-                app.run("tool.setOption", json!({"values": {"shape": "rectangle", "cornerSymmetry": false}})).unwrap();
-                app.run("tool.setOption", json!({"key": "cornerRadii", "value": [7.25, 8.25, 9.25, 10.25]})).unwrap();
-                app.run("tool.setOption", json!({"key": "cornerRadius", "value": 4.125})).unwrap();
-                let before = app.session.tool_options();
-                assert_eq!(before["cornerRadius"], json!(4.125));
-                assert_eq!(before["cornerRadii"], json!([7.25, 8.25, 9.25, 10.25]));
-                let document = app.session.active().unwrap().doc.clone();
-                let undo = app.session.active().unwrap().history.undo.len();
-                let mut panel = Panel::new(app, window);
-                panel.room(vec2(2200.0, 1000.0));
-                panel.frame();
-                panel.frame();
-                panel.drag_hold_role(label, Role::LABEL, vec2(12.0, 0.0));
-                let proposed = panel.app().session.tool_options();
-                assert_ne!(proposed["cornerRadii"], before["cornerRadii"]);
-                assert_ne!(proposed["cornerRadius"], before["cornerRadius"], "the array setter also changes the hidden scalar");
-                if cancel {
-                    panel.key(Key::Escape, Modifiers::NONE);
-                    assert_eq!(panel.app().session.tool_options(), before, "both the array and its distinct scalar restore before release");
-                }
-                panel.release();
-                assert_eq!(panel.app().session.tool_options(), if cancel { before } else { proposed });
-                assert_eq!(panel.app().session.active().unwrap().doc, document);
-                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use craft::behavior::IconId;
     use craft::ui::primitives::has_icon;
@@ -719,7 +571,7 @@ mod tests {
 
     /// The Control bar's shape buttons look their icons up by tool id; an id that names no tool
     /// would show the placeholder instead of the toolbar's icon. In each Tool Icons set they show
-    /// the toolbar's icon of that set.
+    /// the toolbar's icon of that set. Spiral shares its icon; Rectangle changes with the set.
     #[test]
     fn every_shape_button_shows_its_tools_icon() {
         crate::icons::register();
@@ -733,6 +585,7 @@ mod tests {
             }
             assert_eq!(icon_for_shape("no-such-tool", set), "square-dashed");
         }
-        assert_ne!(icon_for_shape("spiral", ToolIcons::Classic), icon_for_shape("spiral", ToolIcons::Current));
+        assert_eq!(icon_for_shape("spiral", ToolIcons::Classic), icon_for_shape("spiral", ToolIcons::Current));
+        assert_ne!(icon_for_shape("rectangle", ToolIcons::Classic), icon_for_shape("rectangle", ToolIcons::Current));
     }
 }

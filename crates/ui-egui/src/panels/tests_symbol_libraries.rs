@@ -59,7 +59,7 @@ fn clicking_a_library_symbol_adds_it_to_the_documents_symbols_in_one_step() {
     // List rows give the natural size.
     let lib = SymbolLibraries::get(&app, "basic-shapes").unwrap().1;
     let rows = SymbolLibraries::rows(&lib, "basic-shapes");
-    let arrow = rows.iter().find(|r| r.name == "Arrow").and_then(|r| r.item).unwrap();
+    let (arrow, _) = rows.iter().find(|r| r.name == "Arrow").and_then(|r| r.item).unwrap();
     assert_eq!(SymbolLibraries::describe(arrow), "48 × 32 pt");
     assert!(app.run("window.symbolLibrary", json!({"library": "nope"})).is_err());
     app.run("window.symbolLibrary", json!({"library": null})).unwrap();
@@ -70,7 +70,7 @@ fn clicking_a_library_symbol_adds_it_to_the_documents_symbols_in_one_step() {
 fn the_window_menu_and_the_symbols_panel_open_symbol_libraries() {
     let mut app = app();
     let entries = crate::menus::menu_entries(&app);
-    let under = |e: &crate::menus::MenuEntry| e.path == ["Window", "Symbol Libraries"];
+    let under = |e: &crate::menus::MenuEntry| e.path == ["Window", "Artwork Libraries", "Symbol Libraries"];
     let opened: Vec<_> =
         entries.iter().filter(|e| under(e) && e.command.as_deref() == Some("window.symbolLibrary")).map(|e| e.params["library"].clone()).collect();
     assert_eq!(
@@ -84,12 +84,26 @@ fn the_window_menu_and_the_symbols_panel_open_symbol_libraries() {
             json!("weather-icons"),
             json!("nature-icons"),
             json!("media-controls"),
+            json!("currency-tokens"),
+            json!("world-props"),
+            json!("party-roles"),
+            json!("loot-chests"),
+            json!("resource-nodes"),
+            json!("quest-marks"),
+            json!("status-pips"),
+            json!("vehicle-icons"),
+            json!("dialogue-ui"),
+            json!("crafting-stations"),
+            json!("arrow-marks"),
+            json!("ui-badges"),
+            json!("hazard-signs"),
+            json!("tool-icons"),
         ]
     );
     let has = |cmd: &str| entries.iter().find(|e| under(e) && e.command.as_deref() == Some(cmd)).map(|e| e.enabled);
     assert_eq!(has("window.symbolLibrary.other"), Some(true));
     assert_eq!(has("ui.saveSymbolLibrary"), Some(false), "no symbols to save yet");
-    assert!(!entries.iter().any(|e| e.path == ["Window", "Symbol Libraries", "User Defined"]), "empty slots are hidden");
+    assert!(!entries.iter().any(|e| e.path == ["Window", "Artwork Libraries", "Symbol Libraries", "User Defined"]), "empty slots are hidden");
     // The Symbols panel's library menus list the same libraries, and each Window row opens its panel.
     let ids: Vec<String> = opened.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
     assert_eq!(menu_library_ids::<SymbolLibraries>(&app), ids);
@@ -114,7 +128,7 @@ fn save_symbols_writes_a_user_library_that_reopens_and_adds_to_another_document(
     let ctx = context();
     let user: Vec<(String, String)> = crate::menus::menu_entries(&app)
         .into_iter()
-        .filter(|e| e.path == ["Window", "Symbol Libraries", "User Defined"])
+        .filter(|e| e.path == ["Window", "Artwork Libraries", "Symbol Libraries", "User Defined"])
         .map(|e| (e.label, e.command.unwrap_or_default()))
         .collect();
     assert_eq!(user, [("Masonry".to_string(), "window.userSymbolLibrary1".to_string())]);

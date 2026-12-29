@@ -1,147 +1,31 @@
 //! The 3D dialog through the app frame: what its controls do to the document.
+
 use craft::ui::patterns::form_dialogs::FieldValue;
-use egui::{Event, Key, Modifiers, PointerButton, vec2};
+use egui::{Key, Modifiers, vec2};
 use serde_json::{Value, json};
-use vectorcraft_effects::{CLASSIC_EXTRUDE, CLASSIC_REVOLVE, CLASSIC_ROTATE, EXTRUDE, INFLATE, REVOLVE, ROTATE, ROTATION_PRESETS, merged_params};
+use vectorcraft_effects::{CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, REVOLVE, merged_params};
 use vectorcraft_engine::Session;
 
 use super::super::effect;
 use super::super::three_d::tests_support::ThreeD;
 use crate::VectorcraftApp;
 
-const SQUARE: &str = "M100 100 L200 100 L200 200 L100 200 Z";
-
-fn app_with(d: &str) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width":300,"height":300})).unwrap();
-    app.run("path.create", json!({"d": d})).unwrap();
-    app.run("paint.setFill", json!({"color":"#338ad6"})).unwrap();
-    app
-}
-
-/// The dialog `effect.dialog` opens with `p` over `app`'s document.
-fn opened(app: VectorcraftApp, p: Value) -> ThreeD {
-    let mut h = ThreeD::new(app);
-    // The first frames give the app its window.
-    h.settle();
-    reopen(&mut h, p);
-    h
-}
-
-/// Opens the dialog again with `p`, as `effect.dialog` does.
-fn reopen(h: &mut ThreeD, p: Value) {
-    if let Err(e) = effect::open(&mut h.app(), &p) {
-        panic!("the dialog did not open: {e}");
-    }
-    h.settle();
-    assert!(h.app().three_d_dialog.is_some(), "the dialog opened");
-}
-
-/// The dialog of `effect` over a path drawn from `d`.
-fn drawn(d: &str, effect: &str) -> ThreeD {
-    opened(app_with(d), json!({"effect": effect, "item": null}))
-}
-
-/// An app with a one-surface symbol "Mark" and a path drawn from `d`, selected.
-fn with_symbol(d: &str) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width":300,"height":300})).unwrap();
-    let mark = app.run("path.create", json!({"d":"M250 250L260 250L260 270L250 270Z"})).unwrap()["id"].clone();
-    app.run("threeD.addGraphic", json!({"name":"Mark","ids":[mark]})).unwrap();
-    app.run("path.create", json!({"d": d})).unwrap();
-    app
-}
-
-fn doc(h: &ThreeD) -> std::sync::Arc<vectorcraft_doc::Document> {
-    h.app().session.doc().unwrap().doc.clone()
-}
-
-/// The document as the dialog found it: the snapshot of the interaction its preview runs in, else the document.
-fn source(h: &ThreeD) -> std::sync::Arc<vectorcraft_doc::Document> {
-    let app = h.app();
-    let state = app.session.doc().unwrap();
-    state.interaction.as_ref().map_or_else(|| state.doc.clone(), |it| it.doc.clone())
-}
-
-/// The effect's stored params with the defaults filled in.
-fn stored(h: &ThreeD, effect: &str) -> Value {
-    let app = h.app();
-    let state = app.session.doc().unwrap();
-    merged_params(effect, &state.doc.node(state.selection.objects[0]).unwrap().appearance.effects[0].params)
-}
-
-fn undo(h: &ThreeD) {
-    h.app().run("edit.undo", json!({})).unwrap();
-}
+include!("../../tests/support/dialogs/revolve/tests.rs");
 
 fn maps(h: &ThreeD) -> Vec<vectorcraft_effects::SurfaceMap> {
     vectorcraft_effects::surface_maps(&json!({"mapArt": h.json("mapArt")}))
 }
 
-fn number(h: &ThreeD, key: &str) -> f64 {
-    h.fields().number(key).unwrap_or(f64::NAN)
-}
-
-fn same(a: &Value, b: &Value) -> bool {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(a), Some(b)) => (a - b).abs() < 1e-6,
-        _ => a == b,
-    }
-}
-
-/// `(effect, page, key, value)`: a setting each 3D effect shows, on the page that shows it.
-// PLAN: the page names ("object", "rotation", "lighting") are assumed; `set` fails on a key the page does not show.
-fn rows() -> Vec<(&'static str, &'static str, &'static str, Value)> {
-    let [x, y, z] = ROTATION_PRESETS[14].1;
-    vec![
-        (REVOLVE, "object", "angle", json!(90.0)),
-        (REVOLVE, "rotation", "rotationX", json!(30.0)),
-        (REVOLVE, "rotation", "rotationY", json!(20.0)),
-        (REVOLVE, "object", "cap", json!(false)),
-        (REVOLVE, "object", "offset", json!(10.0)),
-        (EXTRUDE, "lighting", "shadow", json!(true)),
-        (EXTRUDE, "object", "bevel", json!("rounded")),
-        (INFLATE, "object", "volume", json!(50.0)),
-        (ROTATE, "rotation", "rotationX", json!(x)),
-        (ROTATE, "rotation", "rotationY", json!(y)),
-        (ROTATE, "rotation", "rotationZ", json!(z)),
-        (CLASSIC_EXTRUDE, "object", "depth", json!(60.0)),
-        (CLASSIC_REVOLVE, "object", "angle", json!(90.0)),
-        (CLASSIC_ROTATE, "rotation", "rotationX", json!(30.0)),
-        (CLASSIC_ROTATE, "lighting", "surface", json!("none")),
-    ]
-}
-
+/// In a dialog too narrow for all the pages, the More tabs menu opens the page that does not fit.
 #[test]
-fn a_3d_row_sets_its_param_previews_and_applies_in_one_step() {
-    // One window serves every row: Cancel, and OK followed by Undo, leave the drawing as the dialog found it, and each
-    // row opens the dialog again over it.
-    let mut shown: Option<ThreeD> = None;
-    for (effect, page, key, value) in rows() {
-        let name = format!("{effect}.{key}");
-        for confirm in [false, true] {
-            let p = json!({"effect": effect, "item": null});
-            let h = match shown.as_mut() {
-                Some(h) => {
-                    reopen(h, p);
-                    h
-                }
-                None => shown.insert(opened(app_with(SQUARE), p)),
-            };
-            let before = source(h);
-            h.set("__page", json!(page));
-            h.set(key, value.clone());
-            assert!(same(&stored(h, effect)[key], &value), "{name}: the preview follows the row");
-            if confirm {
-                h.ok();
-                assert!(same(&stored(h, effect)[key], &value), "{name}: OK keeps it");
-                undo(h);
-            } else {
-                h.cancel();
-            }
-            assert_eq!(doc(h), before, "{name}: {}", if confirm { "one undo step" } else { "Cancel restores" });
-        }
-    }
+fn the_more_tabs_menu_opens_the_lighting_page() {
+    let fields = std::rc::Rc::new(std::cell::RefCell::new(craft::ui::patterns::form_dialogs::DialogFields::new()));
+    let drawn = std::rc::Rc::clone(&fields);
+    let pages = super::pages(REVOLVE, super::Place::Dialog);
+    let app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| super::page_tabs(ui, &mut drawn.borrow_mut(), &pages));
+    panel.pick_hidden_tab("Lighting");
+    assert_eq!(fields.borrow().text("__page"), Some("lighting"));
 }
 
 #[test]
@@ -166,6 +50,145 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     let params = &state.doc.node(state.selection.objects[0]).unwrap().appearance.effects[0].params;
     assert_eq!(vectorcraft_effects::surface_maps(params).len(), 1, "{params}");
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
+}
+
+/// The surfaces Map Art lists for the dialog's effect, by kind.
+fn listed(h: &ThreeD) -> Vec<vectorcraft_effects::SurfaceKind> {
+    h.surfaces().expect("Map Art lists the surfaces").iter().map(|s| s.kind).collect()
+}
+
+#[test]
+fn map_art_places_art_on_each_part_of_a_revolved_profile() {
+    use vectorcraft_effects::SurfaceKind;
+
+    // The square touches the axis, so the side of it there is no surface.
+    let mut h = opened(with_symbol("M50 50L150 50L150 150L50 150Z"), json!({"effect": CLASSIC_REVOLVE, "item": null}));
+    h.set("__page", json!("mapArt"));
+    let parts = listed(&h);
+    assert_eq!(parts, [SurfaceKind::Wall; 3]);
+    assert!(h.fixture.by_label("Split into Surfaces").is_none(), "there is no map to split");
+    h.set("__mapSurface", json!(2));
+    h.choose("Symbol", "None", "Mark");
+    assert_eq!(maps(&h).iter().map(|m| m.surface).collect::<Vec<_>>(), [2]);
+    assert_eq!(h.json("mapRuns"), json!(true), "the map is on a part");
+    assert_eq!(listed(&h), parts, "a map leaves the list as it was");
+    h.press("Clear All");
+    h.settle();
+    assert_eq!(listed(&h), parts, "and so does clearing it");
+    h.cancel();
+}
+
+/// A map of a drawing saved before the parts were numbered lies around the whole side, the one surface listed, until
+/// Split gives each part its own.
+#[test]
+fn split_gives_a_saved_map_its_part_of_the_profile() {
+    use vectorcraft_effects::SurfaceKind;
+
+    let mut app = with_symbol("M50 50L150 50L150 150L50 150Z");
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let saved = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+    app.run("effect.apply", json!({"effect": CLASSIC_REVOLVE, "item": null, "params": saved})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_REVOLVE, "index": 0, "item": null}));
+    h.set("__page", json!("mapArt"));
+    assert_eq!(listed(&h), [SurfaceKind::Side]);
+    h.press("Split into Surfaces");
+    h.settle();
+    assert_eq!(listed(&h), [SurfaceKind::Wall; 3]);
+    assert_eq!(maps(&h).iter().map(|m| m.surface).collect::<Vec<_>>(), [2], "the outer wall holds the middle of the side");
+    assert_eq!(h.json("__mapSurface").as_f64(), Some(2.0), "the page shows the art's surface");
+    assert!(h.fixture.by_label("Split into Surfaces").is_none(), "the side is split");
+    let moved = maps(&h)[0].clone();
+    assert!(moved.x != 0.0, "the middle of the side is not the middle of the part: {moved:?}");
+    assert_eq!(h.fields().number("mapX"), Some(moved.x), "the page shows where the art is now");
+    h.ok();
+    assert_eq!(stored(&h, CLASSIC_REVOLVE)["mapRuns"], json!(true));
+    undo(&h);
+    assert_eq!(stored(&h, CLASSIC_REVOLVE)["mapRuns"], json!(false), "the split and its preview are one step");
+}
+
+#[test]
+fn split_requires_one_target() {
+    use super::super::three_d_classic::MAP_SPLIT;
+
+    let mut app = with_symbol(SQUARE);
+    let first = app.session.doc().unwrap().selection.objects[0].0;
+    let second = app.run("path.create", json!({"d": "M20 20 L80 40 L60 140 Z"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [first, second]})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let saved = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+    app.run("effect.apply", json!({"effect": CLASSIC_REVOLVE, "item": null, "params": saved})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_REVOLVE, "index": 0, "item": null}));
+    h.set("__page", json!("mapArt"));
+    let before = maps(&h);
+    h.press("Split into Surfaces");
+    h.settle();
+    let fields = h.fields();
+    let reason = fields.text(MAP_SPLIT).expect("a split refusal");
+    assert!(reason.contains("Select one object"));
+    assert!(h.fixture.texts().iter().any(|t| t.text.contains(reason)));
+    assert_eq!(maps(&h), before);
+    assert_eq!(h.json("mapRuns"), json!(false));
+    h.cancel();
+}
+
+/// A profile with more parts than Map Art lists keeps its side as one surface, and the page says why.
+#[test]
+fn map_art_says_why_a_long_profile_has_one_surface() {
+    let zigzag = (1..=300).fold("M100 0".to_string(), |d, i| format!("{d}L{} {i}", 100 + i % 2 * 10));
+    let mut app = with_symbol(&zigzag);
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_REVOLVE, "item": null}));
+    h.set("__page", json!("mapArt"));
+    assert_eq!(listed(&h), [vectorcraft_effects::SurfaceKind::Side]);
+    let note = vectorcraft_effects::SIDE_STAYS_WHOLE;
+    assert!(h.fixture.texts().iter().any(|t| t.text.contains(note)), "the note is on the page");
+    assert!(h.fixture.by_label("Split into Surfaces").is_none());
+    // Its first map is marked as around the whole side, where it stays when the profile gets fewer parts.
+    h.choose("Symbol", "None", "Mark");
+    assert_eq!((maps(&h).len(), h.json("mapRuns")), (1, json!(false)));
+    h.cancel();
+}
+
+/// On the Lighting page the selected light's rows line up with the page's own rows: Intensity's slider starts where
+/// Ambient Light's does, in the 3D effects and in the classic ones.
+#[test]
+fn the_light_settings_start_at_the_lighting_pages_controls() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+
+    use super::super::three_d;
+    use crate::tests::panel_harness::Panel;
+
+    fn whole_frame(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    }
+    fn settle(panel: &mut Panel) {
+        for _ in 0..6 {
+            panel.frame();
+        }
+    }
+
+    for effect_name in [EXTRUDE, CLASSIC_EXTRUDE] {
+        let mut panel = Panel::new(with_symbol("M50 50L150 50L150 150L50 150Z"), whole_frame);
+        panel.room(vec2(1440.0, 900.0));
+        settle(&mut panel);
+        if let Err(e) = effect::open(&mut panel.app(), &json!({"effect": effect_name, "item": null})) {
+            panic!("{effect_name}: the dialog did not open: {e}");
+        }
+        settle(&mut panel);
+        let ctx = panel.ctx().clone();
+        let page = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "__page", json!("lighting")));
+        assert!(matches!(page, Some(Ok(()))), "{effect_name}: {page:?}");
+        if effect_name == CLASSIC_EXTRUDE {
+            let surface = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "surface", json!("plastic")));
+            assert!(matches!(surface, Some(Ok(()))), "{effect_name}: {surface:?}");
+        }
+        settle(&mut panel);
+        let intensity = panel.rect_role("Intensity", Role::SLIDER);
+        let ambient = panel.rect_role("Ambient Light", Role::SLIDER);
+        assert!((intensity.left() - ambient.left()).abs() <= 0.5, "{effect_name}: Intensity at {intensity:?}, Ambient Light at {ambient:?}");
+    }
 }
 
 /// Map Art's Symbol: a symbol highlighted with the arrow keys maps nothing and leaves the drawing as it was, Escape
@@ -223,46 +246,10 @@ fn a_highlighted_map_art_symbol_applies_only_once_it_is_chosen() {
     assert_eq!(maps.iter().map(|m| (m.surface, m.symbol.as_str())).collect::<Vec<_>>(), [(1, "Mark")], "Enter maps the symbol");
 }
 
-/// The theme's plot size, as a pass of the app's interface resolves it.
-fn plot_size() -> egui::Vec2 {
-    let mut plot = None;
-    crate::testing::ui_context()
-        .run_ui(Default::default(), |ui| {
-            let size = craft::ui::runtime::env::Env::of(ui).tokens.size.plot;
-            plot = Some(vec2(size.width, size.height));
-        })
-        .textures_delta
-        .clear();
-    plot.expect("the pass ran")
-}
-
-#[test]
-fn map_art_surface_preview_takes_the_themes_plot_size() {
-    let mut h = opened(with_symbol("M50 50L150 50L150 150L50 150Z"), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
-    h.set("__page", json!("mapArt"));
-    let plot = plot_size();
-    let tree = h.fixture.tree();
-    let surface = h
-        .fixture
-        .by_role(craft::ui::contract::Role::CANVAS)
-        .into_iter()
-        .find(|t| tree.name_of(t.node) == Some("Surface"))
-        .expect("Map Art shows the surface canvas");
-    assert_eq!(surface.rect.height(), plot.y, "the preview is as tall as the theme's plot: {:?}", surface.rect);
-    assert!(surface.rect.width() >= plot.x, "the preview is at least as wide as the theme's plot: {:?}", surface.rect);
-}
-
 #[test]
 fn map_art_maps_no_more_surfaces_than_an_object_takes() {
     let max = vectorcraft_effects::MAX_MAPS;
-    // A star with 36 points has 72 corners, so its solid has two caps and 72 walls.
-    let corners: Vec<String> = (0..72)
-        .map(|i| {
-            let (r, a) = (if i % 2 == 0 { 100.0 } else { 60.0 }, f64::from(i) * std::f64::consts::TAU / 72.0);
-            format!("{:.3} {:.3}", 150.0 + r * a.cos(), 150.0 + r * a.sin())
-        })
-        .collect();
-    let mut h = opened(with_symbol(&format!("M{}Z", corners.join(" L"))), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
+    let mut h = opened(with_symbol(&many_surfaces()), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
     h.set("__page", json!("mapArt"));
     assert!(h.surfaces().map_or(0, |s| s.len()) > max);
     // Every map the object takes is used, and the surface shown has none.
@@ -274,6 +261,26 @@ fn map_art_maps_no_more_surfaces_than_an_object_takes() {
         h.fixture.click(&mark);
     }
     assert_eq!(maps(&h).len(), max, "no map past the limit is written");
+}
+
+#[test]
+fn map_art_surfaces_stay_with_the_effect_when_selection_changes() {
+    let mut app = with_symbol(SQUARE);
+    let original = app.session.doc().unwrap().selection.objects[0];
+    let other = app.run("path.create", json!({"d": "M20 20 L80 40 L60 140 Z"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [original.0]})).unwrap();
+    app.run("effect.apply", json!({"effect": CLASSIC_EXTRUDE, "item": null})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_EXTRUDE, "index": 0, "item": null}));
+    h.set("preview", json!(false));
+    h.set("__page", json!("mapArt"));
+    let surfaces = h.surfaces().unwrap();
+
+    h.app().run("select.set", json!({"ids": [other]})).unwrap();
+    h.settle();
+
+    assert_eq!(h.app().session.doc().unwrap().selection.objects[0].0, other.as_u64().unwrap());
+    assert_eq!(h.surfaces().unwrap(), surfaces);
+    assert_eq!(h.app().canvas.map_surfaces.as_ref().unwrap().0.object, original);
 }
 
 #[test]
@@ -306,116 +313,6 @@ fn map_art_surfaces_follow_the_active_document() {
     assert_eq!(h.surfaces().unwrap(), second, "back on the second document its own surfaces");
 }
 
-#[test]
-fn automatic_smooth_shading_previews_saves_and_respects_cancel_and_one_step_undo() {
-    let gradients = |h: &ThreeD| {
-        let app = h.app();
-        let state = app.session.doc().unwrap();
-        let art = vectorcraft_effects::revolve_art(state.doc.node(state.selection.objects[0]).unwrap()).unwrap();
-        let mut count = 0;
-        art.walk(&mut |face| {
-            count += face
-                .appearance
-                .items
-                .iter()
-                .filter(
-                    |item| matches!(item, vectorcraft_doc::AppearanceItem::Fill(f) if matches!(f.paint, vectorcraft_doc::color::Paint::Gradient(_))),
-                )
-                .count();
-        });
-        count
-    };
-    for confirm in [false, true] {
-        let mut h = drawn("M150 40 L180 60 L180 140 L150 160", REVOLVE);
-        let before = source(&h);
-        h.set("__page", json!("lighting"));
-        assert!(!h.fields().contains("smoothShading"));
-        assert!(gradients(&h) > 0, "default rendering uses vector gradients");
-        h.set("shade", json!(false));
-        assert_eq!(gradients(&h), 0, "Shading still controls all lighting");
-        h.set("shade", json!(true));
-        assert!(gradients(&h) > 0);
-        h.set("preview", json!(false));
-        assert_eq!(doc(&h), before, "no preview while Preview is off");
-        h.set("preview", json!(true));
-        if confirm {
-            h.ok();
-            let app = h.app();
-            let state = app.session.doc().unwrap();
-            let node = state.doc.node(state.selection.objects[0]).unwrap();
-            let loaded = vectorcraft_format::load(&vectorcraft_format::save(&state.doc, false)).unwrap();
-            assert!(!node.appearance.effects[0].params.as_object().unwrap().contains_key("smoothShading"));
-            assert_eq!(vectorcraft_effects::revolve_art(loaded.node(node.id).unwrap()), vectorcraft_effects::revolve_art(node));
-            drop(app);
-            undo(&h);
-        } else {
-            h.cancel();
-        }
-        assert_eq!(doc(&h), before);
-    }
-}
-
-#[test]
-fn advanced_visibility_option_is_saved_resettable_and_leaves_preview_geometry_complete() {
-    let mut h = drawn("M150 40 L180 60 L180 140 L150 160", REVOLVE);
-    let art = |h: &ThreeD| {
-        let app = h.app();
-        let state = app.session.doc().unwrap();
-        vectorcraft_effects::revolve_art(state.doc.node(state.selection.objects[0]).unwrap()).unwrap()
-    };
-    let before = art(&h);
-    h.set("expandVisibleOnly", json!(false));
-    assert_eq!(stored(&h, REVOLVE)["expandVisibleOnly"], json!(false));
-    assert_eq!(art(&h), before, "the option does not change the preview geometry");
-    h.press("Reset all");
-    assert_eq!(h.fields().bool("expandVisibleOnly"), Some(true));
-    h.ok();
-    let app = h.app();
-    let state = app.session.doc().unwrap();
-    let loaded = vectorcraft_format::load(&vectorcraft_format::save(&state.doc, false)).unwrap();
-    assert_eq!(loaded.node(state.selection.objects[0]).unwrap().appearance.effects[0].params["expandVisibleOnly"], json!(true));
-}
-
-fn button(pos: egui::Pos2, pressed: bool) -> Event {
-    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
-}
-
-/// The classic effects' track cube: a drag on its face turns the object live, Escape during a drag puts the angles
-/// back, a key turns Z by a degree, and OK keeps it all as one undo step.
-#[test]
-fn the_track_cube_turns_the_classic_effects_live_in_one_undo_step() {
-    let mut h = drawn(SQUARE, CLASSIC_ROTATE);
-    let before = source(&h);
-    h.set("__page", json!("rotation"));
-    let angles = |h: &ThreeD| ["rotationX", "rotationY", "rotationZ"].map(|k| number(h, k));
-    let start = angles(&h);
-    // PLAN: assumed the cube's accessible name "Track cube"
-    let cube = h.target("Track cube");
-    h.fixture.drag(&cube, vec2(30.0, 0.0));
-    let turned = angles(&h);
-    assert_ne!(turned, start, "the drag turned the object");
-    assert_eq!(stored(&h, CLASSIC_ROTATE)["rotationY"].as_f64(), Some(turned[1]), "the preview follows the cube");
-    // Escape during a drag puts the angles back and keeps the dialog open.
-    let p = cube.center();
-    h.fixture.frame(vec![Event::PointerMoved(p), button(p, true)]);
-    h.fixture.frame(vec![Event::PointerMoved(p + vec2(0.0, 30.0))]);
-    h.fixture.frame(vec![Event::PointerMoved(p + vec2(0.0, 40.0))]);
-    assert_ne!(number(&h, "rotationX"), turned[0]);
-    h.fixture.key(Key::Escape, Modifiers::NONE);
-    h.fixture.frame(vec![button(p + vec2(0.0, 40.0), false)]);
-    h.settle();
-    assert!(h.app().three_d_dialog.is_some(), "Escape ends the drag, not the dialog");
-    assert_eq!(angles(&h), turned);
-    h.fixture.key(Key::PageUp, Modifiers::NONE);
-    h.settle();
-    assert!((number(&h, "rotationZ") - (turned[2] - 1.0)).abs() < 0.011, "Page Up turns 1° counterclockwise");
-    let last = number(&h, "rotationZ");
-    h.ok();
-    assert_eq!(stored(&h, CLASSIC_ROTATE)["rotationZ"].as_f64(), Some(last));
-    undo(&h);
-    assert_eq!(doc(&h), before);
-}
-
 /// A mixed rotation (the 3D and Materials panel's selected effects differ) leaves the cube off. It is tested at the
 /// row: `effect::open` never marks a value mixed, only the panel does.
 #[test]
@@ -428,7 +325,7 @@ fn the_track_cube_is_off_while_a_rotation_is_mixed() {
     ])));
     fields.borrow_mut().set_mixed("rotationX");
     let shown = fields.clone();
-    let params = [super::super::track_cube::row()];
+    let params = [vectorcraft_ui_dialogs::track_cube::testing::row()];
     let mut fixture = craft::ui::testing::Fixture::new(move |ui| {
         craft::ui::patterns::form_dialogs::ParamRows::new("Rotation", &params, craft::ui::contract::Bind::bound(&mut *shown.borrow_mut())).show(ui);
     });
@@ -440,50 +337,6 @@ fn the_track_cube_is_off_while_a_rotation_is_mixed() {
     let f = fields.borrow();
     assert_eq!(["rotationX", "rotationY", "rotationZ"].map(|k| f.number(k)), start);
     assert!(f.is_mixed("rotationX"), "the drag leaves the mixed rotation mixed");
-}
-
-#[test]
-fn the_bevel_reset_restores_the_bevel_settings_and_keeps_the_others() {
-    let mut h = drawn(SQUARE, EXTRUDE);
-    let before = source(&h);
-    h.set("__page", json!("object"));
-    let changed = json!({"bevel": "step", "bevelWidth": 12.0, "bevelHeight": 3.0, "bevelRepeat": 4, "bevelSpace": 30.0, "bevelInside": true, "bevelBothSides": true, "depth": 90.0, "twist": 45.0});
-    for (key, value) in changed.as_object().unwrap() {
-        h.set(key, value.clone());
-    }
-    h.set("__page", json!("rotation"));
-    h.set("rotationX", json!(10.0));
-    h.set("__page", json!("object"));
-    // PLAN: assumed the button's name "Reset" (the bevel group's)
-    h.press("Reset");
-    let defaults = vectorcraft_effects::default_params(EXTRUDE).unwrap();
-    let fields = h.fields();
-    for key in ["bevel", "bevelWidth", "bevelHeight", "bevelRepeat", "bevelSpace", "bevelInside", "bevelBothSides"] {
-        assert!(same(&h.json(key), &defaults[key]), "reset: {key}");
-    }
-    for (key, want) in [("depth", 90.0), ("twist", 45.0), ("rotationX", 10.0)] {
-        assert_eq!(fields.number(key), Some(want), "kept: {key}");
-    }
-    h.ok();
-    let params = stored(&h, EXTRUDE);
-    assert_eq!((params["depth"].as_f64(), params["bevelBothSides"].clone(), params["bevel"].clone()), (Some(90.0), json!(false), json!("none")));
-    undo(&h);
-    assert_eq!(doc(&h), before);
-}
-
-/// The Bevel heading is a section named Bevel that holds its Reset, on its own line between Cap and Bevel Shape.
-#[test]
-fn the_bevel_heading_is_a_section_between_cap_and_bevel_shape() {
-    use craft::ui::contract::Role;
-    let mut h = drawn(SQUARE, EXTRUDE);
-    h.set("__page", json!("object"));
-    let (cap, reset, shape) = (h.target("Cap").rect, h.target("Reset").rect, h.target("Bevel Shape").rect);
-    let tree = h.fixture.tree();
-    let section = h.fixture.by_role(Role::GROUP).into_iter().find(|t| tree.name_of(t.node) == Some("Bevel")).map(|t| t.rect);
-    assert!(section.is_some_and(|s| s.contains_rect(reset)), "a section named Bevel holds Reset: {section:?} {reset:?}");
-    assert!(reset.top() >= cap.bottom(), "Reset is below Cap: {cap:?} {reset:?}");
-    assert!(shape.top() >= reset.bottom(), "Bevel Shape is below Reset: {reset:?} {shape:?}");
-    h.cancel();
 }
 
 /// The bevel's Repeat and Revolve's Segments are counts: their rows show no unit after the number, while Taper, a
@@ -545,75 +398,6 @@ fn the_3d_length_rows_show_the_document_unit() {
     assert_eq!(checked, 28);
 }
 
-/// In a millimeters document the 3D dialogs' depth and offset fields show the 72 pt they hold as 25.4 mm, and a
-/// number typed there is read in millimeters and kept unrounded; Up steps by a millimeter step.
-#[test]
-fn a_3d_dialog_in_a_millimeters_document_shows_its_lengths_in_millimeters() {
-    use craft::ui::contract::Role;
-    let rows = [
-        (CLASSIC_EXTRUDE, "object", "depth", "Depth"),
-        (CLASSIC_REVOLVE, "object", "offset", "Offset"),
-        (EXTRUDE, "object", "depth", "Depth"),
-        (REVOLVE, "rotation", "offset", "Offset"),
-    ];
-    for (effect, page, key, name) in rows {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width":300,"height":300,"units":"Millimeters"})).unwrap();
-        app.run("path.create", json!({"d": SQUARE})).unwrap();
-        let mut h = opened(app, json!({"effect": effect, "item": null}));
-        h.set("__page", json!(page));
-        h.set(key, json!(72.0));
-        let field = |h: &ThreeD| {
-            let tree = h.fixture.tree();
-            h.fixture
-                .by_role(Role::SPIN_BUTTON)
-                .into_iter()
-                .find(|t| tree.name_of(t.node) == Some(name))
-                .unwrap_or_else(|| panic!("{effect}: no {name} field"))
-        };
-        let shown = h.fixture.tree().value_of(field(&h).node).map(str::to_owned);
-        assert!(shown.as_deref().is_some_and(|s| s.contains("25.4") && s.contains("mm")), "{effect} {key}: 72 pt shows as 25.4 mm: {shown:?}");
-        let target = field(&h);
-        h.fixture.click(&target);
-        // Tab commits the field and leaves the dialog open (Enter would press OK).
-        h.fixture.key(Key::A, Modifiers::COMMAND).type_text("10").key(Key::Tab, Modifiers::NONE);
-        h.settle();
-        let stored = h.json(key);
-        assert!(
-            stored.as_f64().is_some_and(|points| (points - 10.0 * 72.0 / 25.4).abs() < 1e-3),
-            "{effect} {key}: 10 mm is kept in points: {stored:?}"
-        );
-        // Up moves by the shown unit's own step, at least a tenth of a millimeter.
-        let target = field(&h);
-        h.fixture.click(&target);
-        h.fixture.key(Key::ArrowUp, Modifiers::NONE).key(Key::Tab, Modifiers::NONE);
-        h.settle();
-        let moved = h.json(key).as_f64().zip(stored.as_f64()).map(|(after, before)| after - before);
-        assert!(moved.is_some_and(|by| by >= 0.1 * 72.0 / 25.4 - 1e-6), "{effect} {key}: Up moves at least 0.1 mm: {moved:?}");
-        h.cancel();
-    }
-}
-
-#[test]
-fn reset_all_keeps_map_art_and_its_options() {
-    let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
-    let maps = json!([{"surface": 1, "symbol": "Mark"}]);
-    // The maps and their options as the Map Art page leaves them.
-    super::super::three_d::with_fields(&mut h.app(), |d| {
-        d.set_field("mapArt", FieldValue::Json(maps.clone()));
-        d.set_field("mapShade", true.into());
-        d.set_field("mapInvisible", true.into());
-    });
-    h.set("__page", json!("rotation"));
-    h.set("rotationX", json!(40.0));
-    h.press("Reset all");
-    assert_eq!(number(&h, "rotationX"), -21.88, "the view is reset");
-    assert_eq!(h.json("mapArt"), maps, "the maps stay");
-    let fields = h.fields();
-    assert!(fields.bool("mapShade") == Some(true) && fields.bool("mapInvisible") == Some(true), "Shade Artwork and Invisible Geometry stay");
-    h.cancel();
-}
-
 #[test]
 fn light_list_add_select_edit_delete_and_reset_keep_each_light_independent() {
     for effect in [REVOLVE, EXTRUDE] {
@@ -649,82 +433,230 @@ fn light_list_add_select_edit_delete_and_reset_keep_each_light_independent() {
 }
 
 #[test]
-fn light_list_stops_at_ten_and_cancel_restores_the_source() {
-    let mut h = drawn("M150 40 L180 60 L180 140 L150 160", REVOLVE);
-    let before = source(&h);
+fn a_classic_light_list_uses_the_rendered_intensity_default() {
+    let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
     h.set("__page", json!("lighting"));
-    for _ in 0..11 {
-        h.press("Add Light");
-    }
-    assert_eq!(h.json("lights").as_array().map(Vec::len), Some(10));
-    assert_eq!(h.json("__light"), json!(9));
-    h.cancel();
-    assert_eq!(doc(&h), before);
+    h.set("lights", json!([{"rotation": 10}]));
+    assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(80.0));
+
+    h.set("lightRotation", json!(20.0));
+    h.ok();
+    let params = stored(&h, CLASSIC_EXTRUDE);
+    let light = &params["lights"][0];
+    assert_eq!(light["rotation"].as_f64(), Some(20.0));
+    assert_eq!(light["intensity"].as_f64(), Some(80.0));
+    assert_eq!(light["softness"].as_f64(), Some(0.0));
+    assert!(light.get("color").is_none());
 }
 
+/// Presses the color well named Color, which opens the Color Picker, and returns the picker.
+fn press_light_color(h: &mut ThreeD) -> craft::ui::dialog::DialogId {
+    use craft::ui::contract::Role;
+    let well = {
+        let tree = h.fixture.tree();
+        h.fixture.by_role(Role::COLOR_WELL).into_iter().find(|t| tree.name_of(t.node) == Some("Color"))
+    };
+    h.fixture.click(&well.expect("the light has a color well"));
+    h.settle();
+    let app = h.app();
+    app.color_dialogs.pickers.last().map(|open| open.id).expect("the Color Picker opens")
+}
+
+/// Answers `picker` with `hex`.
+fn answer_light_color(h: &mut ThreeD, picker: craft::ui::dialog::DialogId, hex: &str) {
+    let (dialogs, ctx) = (h.app().dialogs().unwrap(), h.fixture.ctx().clone());
+    dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!(hex))).unwrap();
+    assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)));
+    h.settle();
+    assert!(h.app().color_dialogs.pickers.is_empty(), "OK closes the picker");
+}
+
+/// The picker colors the light it opened for even after the selected light and page change. It refuses OK when the
+/// single light's settings or the list changes. The parent dialog stores the lights in one undo step.
 #[test]
-fn lighting_presets_preview_custom_edits_reset_and_commit_as_one_undo_step() {
+fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     let mut h = drawn(SQUARE, REVOLVE);
-    let before = source(&h);
     h.set("__page", json!("lighting"));
-    let view = h.json("rotationX");
-    let pick = |h: &mut ThreeD, from: &str, to: &str| h.choose("Presets", from, to);
-    pick(&mut h, "Standard", "Right");
-    assert_eq!(number(&h, "lightRotation"), 0.0);
-    assert_eq!(h.json("rotationX"), view, "a preset keeps the view");
-    h.set("lightHeight", json!(70.0));
-    pick(&mut h, "Custom", "Diffuse");
-    assert_eq!((number(&h, "lightSoftness"), number(&h, "ambient")), (100.0, 35.0));
-    h.press("Add Light");
-    pick(&mut h, "Custom", "Top Left");
-    assert!(h.json("lights").is_null());
-    assert_eq!((h.json("__light"), number(&h, "lightRotation")), (json!(0), 135.0));
-    h.press("Reset all");
-    pick(&mut h, "Standard", "Right");
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lightColor"), json!("#ff8040"));
+    assert_eq!(color_well(&h).as_deref(), Some("#ff8040"));
+
+    h.set("lightColor", json!("#FF8040"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lightColor"), json!("#FF8040"));
+
+    let reason = "The lights changed while the Color Picker was open. Open it again to continue.";
+    let refuses = |h: &mut ThreeD, picker: craft::ui::dialog::DialogId, reason: &str| {
+        let params = json!({"dialog": picker.value().to_string()});
+        let dialogs = h.app().dialogs().unwrap();
+        let refused = dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&h.app(), host, &params));
+        assert_eq!(refused, Err(reason.to_owned()));
+        answer_light_color(h, picker, "#00ff00");
+        assert_eq!(h.app().ui.status.as_str(), reason);
+    };
+    let picker = press_light_color(&mut h);
+    h.set("lightColor", json!("#abcdef"));
+    refuses(&mut h, picker, reason);
+    assert_eq!(h.json("lightColor"), json!("#abcdef"));
+    let picker = press_light_color(&mut h);
+    h.set("lightIntensity", json!(35.0));
+    refuses(&mut h, picker, reason);
+    assert_eq!(h.json("lightColor"), json!("#abcdef"), "a change to another setting of the light refuses OK too");
+
+    h.set("lights", json!([{"color": "#112233"}, false]));
+    h.set("__light", json!(1));
+    let picker = press_light_color(&mut h);
+    refuses(&mut h, picker, "This light can't take a color.");
+
+    let implicit_white = json!([{"color": "#112233"}, {"intensity": 35}]);
+    h.set("lights", implicit_white.clone());
+    assert_eq!(color_well(&h).as_deref(), Some("#ffffff"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ffffff");
+    assert_eq!(h.json("lights"), implicit_white);
+
+    let uppercase = json!([{"color": "#112233"}, {"color": "#FF8040"}]);
+    h.set("lights", uppercase.clone());
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lights"), uppercase);
+
+    h.set("lights", json!([{"color": "#112233"}, {"color": "#445566"}]));
+    h.set("__light", json!(1));
+    let picker = press_light_color(&mut h);
+    h.set("__light", json!(0));
+    h.set("__page", json!("rotation"));
+    answer_light_color(&mut h, picker, "#4080ff");
+    let colors = |lights: &Value| [lights[0]["color"].clone(), lights[1]["color"].clone()];
+    assert_eq!(h.fields().text("__page"), Some("rotation"));
+    let lights = Value::Array(super::explicit_lights(&h.fields()).unwrap());
+    assert_eq!(colors(&lights), [json!("#112233"), json!("#4080ff")], "the light the picker opened for takes the color");
+
+    h.set("__page", json!("lighting"));
+    let picker = press_light_color(&mut h);
+    let changed = json!([{"color": "#4080ff"}, {"color": "#112233"}]);
+    h.set("lights", changed.clone());
+    refuses(&mut h, picker, reason);
+    assert_eq!(colors(&h.json("lights")), colors(&changed));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    let before = source(&h);
     h.ok();
+    assert_eq!(colors(&stored(&h, REVOLVE)["lights"]), [json!("#ff8040"), json!("#112233")]);
     undo(&h);
     assert_eq!(doc(&h), before);
 }
 
-#[test]
-fn lighting_presets_cancel_restores_an_existing_custom_light_rig() {
-    let mut h = drawn("M150 40 L180 60 L180 140 L150 160", REVOLVE);
-    h.ok();
-    h.app()
-        .run("effect.setParams", json!({"index":0,"item":null,"params":{"ambient":19,"lights":[{"color":"#ff8040"},{"color":"#4080ff"}]}}))
-        .unwrap();
-    let before = doc(&h);
-    reopen(&mut h, json!({"effect":REVOLVE,"index":0,"item":null}));
-    h.set("__page", json!("lighting"));
-    h.choose("Presets", "Custom", "Right");
-    assert_ne!(doc(&h), before);
-    h.cancel();
-    assert_eq!(doc(&h), before);
-}
-
-/// The color well named Color, with the color it shows.
-fn color_well(h: &ThreeD) -> Option<String> {
+/// Resets the light setting `name` with Delete on its focused slider. A dialog's stacked slider rows have no reset dot;
+/// the 3D and Materials panel's rows do.
+fn reset_slider(h: &mut ThreeD, name: &str) {
     use craft::ui::contract::Role;
-    let tree = h.fixture.tree();
-    let well = h.fixture.by_role(Role::COLOR_WELL).into_iter().find(|t| tree.name_of(t.node) == Some("Color"));
-    well.and_then(|t| tree.value_of(t.node).map(str::to_owned))
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let slider = {
+        let tree = h.fixture.tree();
+        let sliders = h.fixture.by_role(Role::SLIDER);
+        sliders.into_iter().find(|target| tree.name_of(target.node) == Some(name)).unwrap_or_else(|| panic!("the light's {name} slider"))
+    };
+    h.fixture.access(AccessActionKind::Focus, &slider);
+    h.settle();
+    assert_eq!(h.fixture.tree().focused_key(), slider.node, "the {name} slider has the focus");
+    h.fixture.key(Key::Delete, Modifiers::NONE);
+    h.settle();
 }
 
-/// The light color of 3D and Materials and the custom shading color of 3D (Classic) show as color wells with the
-/// stored color.
+/// A reset of the selected light's Intensity in the dialog gives 80 in the 3D effects and in every light list, and 100
+/// for the single light of the classic effects. The other lights of a list stay as they are.
 #[test]
-fn the_light_color_and_the_custom_shading_color_are_color_wells() {
-    let mut h = drawn(SQUARE, REVOLVE);
-    h.set("__page", json!("lighting"));
-    h.set("lightColor", json!("#ff8040"));
-    assert_eq!(color_well(&h).as_deref(), Some("#ff8040"), "the light color is a well that shows the light's color");
-    h.cancel();
+fn intensity_reset_restores_the_selected_lights_effect_default() {
+    for (effect, single_light) in [(REVOLVE, 80.0), (CLASSIC_REVOLVE, 100.0)] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("lighting"));
+        h.set("lightIntensity", json!(35.0));
+        assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(35.0), "the selected light was edited");
+        reset_slider(&mut h, "Intensity");
+        assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(single_light), "the effect's single-light default");
+        assert!(h.json("lights").is_null());
+        h.set("lightIntensity", json!(35.0));
+        h.press("Add Light");
+        h.settle();
+        assert_eq!(h.json("lights")[1]["intensity"], json!(80.0), "a new light starts at the default of a light in a list");
+        h.set("lightIntensity", json!(45.0));
+        let before = h.json("lights");
+        assert_eq!(before.as_array().map(Vec::len), Some(2));
+        assert_eq!(before[0]["intensity"], json!(35.0));
+        assert_eq!(before[1]["intensity"], json!(45.0));
+        reset_slider(&mut h, "Intensity");
+        let after = h.json("lights");
+        assert_eq!(after.as_array().map(Vec::len), Some(2));
+        assert_eq!(after[0], before[0], "reset changes only the selected light");
+        assert_eq!(after[1]["intensity"], json!(80.0), "explicit lights share the rendered default");
+        h.cancel();
+    }
+}
 
-    let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
-    h.set("__page", json!("lighting"));
-    h.set("surface", json!("plastic"));
-    h.set("shadingColor", json!("custom"));
-    h.set("shadingCustom", json!("#336699"));
-    assert_eq!(color_well(&h).as_deref(), Some("#336699"), "the custom shading color is a well that shows the color");
-    h.cancel();
+/// A reset of the selected light's Rotation and Height in the dialog gives the effect's own defaults, to every digit, for
+/// the single light and for a light of a list. Add Light starts a light at the front center, and the other lights stay.
+#[test]
+fn rotation_and_height_reset_restore_the_lights_defaults() {
+    for effect in [REVOLVE, CLASSIC_REVOLVE] {
+        let defaults = vectorcraft_effects::default_params(effect).unwrap();
+        let light = |h: &ThreeD| ["lightRotation", "lightHeight"].map(|key| super::selected_light(&h.fields()).number(key));
+        let default = ["lightRotation", "lightHeight"].map(|key| defaults[key].as_f64());
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("lighting"));
+        h.set("lightRotation", json!(20.0));
+        h.set("lightHeight", json!(55.0));
+        reset_slider(&mut h, "Rotation");
+        assert_eq!(light(&h), [default[0], Some(55.0)], "{effect}: a reset of Rotation leaves Height as it is");
+        reset_slider(&mut h, "Height");
+        assert_eq!(light(&h), default, "{effect}: the single light");
+        assert!(h.json("lights").is_null());
+
+        h.press("Add Light");
+        h.settle();
+        assert_eq!(light(&h), [Some(0.0), Some(90.0)], "{effect}: a new light starts at the front center");
+        let first = h.json("lights")[0].clone();
+        reset_slider(&mut h, "Rotation");
+        reset_slider(&mut h, "Height");
+        assert_eq!(light(&h), default, "{effect}: a light of a list");
+        assert_eq!(h.json("lights")[0], first, "{effect}: the other light stays as it is");
+        h.cancel();
+    }
+}
+
+/// The Rotation row holds the default in its own tenths and gives it back with every digit. A mixed Rotation stays
+/// mixed, and the rounded default a file holds stays until an edit.
+#[test]
+fn the_rotation_row_keeps_the_defaults_digits() {
+    let exact = vectorcraft_three_d::DEFAULT_LIGHT.0;
+    let rounded = super::default_rotation_in_row();
+    assert_ne!(rounded, exact);
+    // The stored Rotation, the one the row leaves, and the one stored after it.
+    let cases = [
+        (Some(exact), Some(rounded), Some(exact)),
+        (Some(20.0), Some(rounded), Some(exact)),
+        (None, Some(rounded), Some(exact)),
+        (Some(exact), Some(20.0), Some(20.0)),
+        (Some(rounded), Some(rounded), Some(rounded)),
+        (None, None, None),
+    ];
+    for (stored, left, kept) in cases {
+        let mut light = craft::ui::patterns::form_dialogs::DialogFields::new();
+        match stored {
+            Some(rotation) => light.set("lightRotation", rotation),
+            None => light.set_mixed("lightRotation"),
+        }
+        let was = super::rotation_to_row(&mut light);
+        assert_eq!(was, stored);
+        assert_eq!(light.number("lightRotation"), if stored == Some(exact) { Some(rounded) } else { stored });
+        if let Some(rotation) = left {
+            light.set("lightRotation", rotation);
+        }
+        super::rotation_from_row(&mut light, was);
+        assert_eq!(light.number("lightRotation"), kept, "{stored:?} left at {left:?}");
+        assert_eq!(light.is_mixed("lightRotation"), kept.is_none());
+    }
 }
