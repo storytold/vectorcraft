@@ -3,8 +3,8 @@
 //!
 //! glibc gives threads their own arenas, up to eight for each processor, and an arena keeps the free
 //! memory at its end, often 33 MiB or more, after its threads have ended. Every multithreaded render
-//! starts worker threads, so a session of many documents fills arena after arena. `malloc_trim` does
-//! not return that memory.
+//! starts worker threads, so a session of many documents fills arena after arena. `malloc_trim`
+//! returned 18 of 549 MiB and 57 of 851 MiB of that memory.
 //!
 //! Measured on 2026-12-29 on machines with 4 processors: resident memory after making, editing,
 //! exporting and closing 50 documents, two runs each, with about 100 MiB of live heap in every run,
@@ -42,7 +42,8 @@ pub fn install() {
 
 /// The arena limit for `processors`, or `None` when the environment sets one for glibc.
 fn arena_limit(var: impl Fn(&str) -> Option<OsString>, processors: usize) -> Option<libc::c_int> {
-    let in_tunables = var("GLIBC_TUNABLES").is_some_and(|v| v.to_string_lossy().contains("glibc.malloc.arena_max="));
+    let in_tunables =
+        var("GLIBC_TUNABLES").is_some_and(|v| v.to_string_lossy().split(':').any(|tunable| tunable.starts_with("glibc.malloc.arena_max=")));
     if in_tunables || var("MALLOC_ARENA_MAX").is_some_and(|v| !v.is_empty()) {
         return None;
     }
@@ -67,7 +68,7 @@ mod tests {
         assert_eq!(with("MALLOC_ARENA_MAX", "2"), None);
         assert_eq!(with("MALLOC_ARENA_MAX", ""), Some(12));
         assert_eq!(with("GLIBC_TUNABLES", "glibc.malloc.check=0:glibc.malloc.arena_max=2"), None);
-        assert_eq!(with("GLIBC_TUNABLES", "glibc.malloc.check=0"), Some(12));
+        assert_eq!(with("GLIBC_TUNABLES", "glibc.malloc.check=0:not_glibc.malloc.arena_max=2"), Some(12));
     }
 
     /// Set in the copy of the test program that [`threads_share_the_arenas`] starts.

@@ -51,7 +51,8 @@ macro_rules! errln {
 /// closed-app choice and the agent folders the app saved.
 #[path = "../../vectorcraft/src/agent_settings.rs"]
 mod agent_settings;
-/// The desktop app's limit on glibc's memory arenas, shared: a long MCP session gives memory back.
+/// The desktop app's limit on glibc's memory arenas, shared: a long MCP session keeps less
+/// memory that it has freed.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "../../vectorcraft/src/linux_malloc.rs"]
 mod linux_malloc;
