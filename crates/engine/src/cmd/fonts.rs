@@ -615,7 +615,15 @@ pub(super) struct PrintedArt {
     /// Whether an object with raster effects that the output holds as images draws such an image.
     pub missing_in_effect: bool,
     /// The objects that print.
-    pub objects: HashSet<NodeId>,
+    pub objects: PrintedObjects,
+}
+
+/// The objects that print, by the ids they have in the document or in the placed file that holds them.
+#[derive(Default)]
+pub(super) struct PrintedObjects {
+    pub ids: HashSet<NodeId>,
+    /// The keys of the placed files that the document has read and that show in no art that prints.
+    pub unshown_files: BTreeSet<String>,
 }
 
 /// The pixels of an image that prints.
@@ -895,8 +903,10 @@ struct Printed<'a> {
     omit_masks: bool,
     /// What applies around the object being walked, without its own effects.
     around: Around<'a>,
-    /// [`PrintedArt::objects`], while the images are collected.
+    /// [`PrintedObjects::ids`], while the images are collected.
     objects: HashSet<NodeId>,
+    /// The keys of the placed files whose art was walked.
+    files: BTreeSet<String>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
     pixels: ImagePixels,
     painting: bool,
@@ -1113,6 +1123,7 @@ impl<'a> Printed<'a> {
             omit_masks: false,
             around: Around::default(),
             objects: HashSet::new(),
+            files: BTreeSet::new(),
             pixels: ImagePixels::All,
             painting: true,
             knockout: d.page_knockout,
@@ -1129,6 +1140,8 @@ impl<'a> Printed<'a> {
 
     /// What the walk found.
     fn into_art(self) -> PrintedArt {
+        let mut unshown_files: BTreeSet<String> = self.d.placed_files_where(|_| true).into_iter().collect();
+        unshown_files.retain(|key| !self.files.contains(key));
         PrintedArt {
             fonts: self.fonts,
             overflow: self.overflow,
@@ -1136,7 +1149,7 @@ impl<'a> Printed<'a> {
             images: self.images.unwrap_or_default().into_values().collect(),
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
-            objects: self.objects,
+            objects: PrintedObjects { ids: self.objects, unshown_files },
         }
     }
 
@@ -1407,6 +1420,7 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
+                self.files.insert(p.key.clone());
                 let own = std::mem::replace(&mut self.own, false);
                 for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);

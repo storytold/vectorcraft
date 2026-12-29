@@ -430,7 +430,7 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     let size = bytes.len() as u64;
     super::super::links::watch_output_hash(&path, size, || fingerprint().clone());
     let same = p.link.hash.as_ref().is_none_or(|expected| {
-        vectorcraft_doc::placed_document::note_path_hash_for_output(&path, size, fingerprint());
+        vectorcraft_doc::placed_document::note_path_hash_for_output(&path, size, || fingerprint().clone());
         expected == fingerprint()
     });
     same.then_some(bytes)
@@ -1327,9 +1327,10 @@ fn verified_copy_paths<'a>(
             if verified {
                 watch_output_hash(&candidate, copy.len() as u64, || shared().clone());
             } else {
-                let read = hash_bytes(&copy);
-                note_path_hash_for_output(&candidate, copy.len() as u64, &read);
-                watch_output_hash(&candidate, copy.len() as u64, || read);
+                let read = std::cell::OnceCell::new();
+                let other = || read.get_or_init(|| hash_bytes(&copy)).clone();
+                note_path_hash_for_output(&candidate, copy.len() as u64, other);
+                watch_output_hash(&candidate, copy.len() as u64, other);
             }
             Some(verified.then_some(candidate))
         })
@@ -1364,7 +1365,7 @@ fn verified_placed_file(
         let Some(bytes) = read_linked_file(&path) else { continue };
         let hash = hash_bytes(&bytes);
         watch_output_hash(&path, bytes.len() as u64, || hash.clone());
-        vectorcraft_doc::placed_document::note_path_hash_for_output(&path, bytes.len() as u64, &hash);
+        vectorcraft_doc::placed_document::note_path_hash_for_output(&path, bytes.len() as u64, || hash.clone());
         if p.link.hash.as_ref().is_none_or(|h| h == &hash)
             && ((unread && original.as_deref() == Some(path.as_str()))
                 || matches_image_key(&p.key, &document_key(&fileio::file_name(&path), &bytes, hash, p.page(), p.bounding, p.page_box)))
@@ -1564,4 +1565,36 @@ fn needs_reinsert(d: &Document, parent: Option<NodeId>, index: usize) -> bool {
         }
     }
     index.checked_sub(1).and_then(|i| d.children(parent)?.get(i)).is_some_and(|n| n.is_ruler_guide())
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::placed_document::OutputReads;
+
+    use super::*;
+    use crate::tests_links::Folder;
+
+    /// A copy of a linked file with other bytes is read once while an output is made, and again for the
+    /// next one. The search for a file that it can be reads it.
+    #[test]
+    fn a_copy_that_differs_is_read_once_in_an_output() {
+        let dir = Folder::new("differing-copy");
+        let path = dir.file("copy.pdf");
+        std::fs::write(&path, b"other").unwrap();
+        let link = LinkInfo::new(path.as_str());
+        let links = [&link];
+        // How many copies have the bytes `wanted`, and how often the copy was read.
+        let search = |wanted: &[u8]| {
+            LINKED_TRIES.take();
+            let (remaining, limited) = (Cell::new(100), Cell::new(false));
+            let found = verified_copy_paths(&links, "", wanted, LinkBase::file(None), &remaining, &limited).count();
+            (found, LINKED_TRIES.take().iter().filter(|tried| std::path::Path::new(tried).is_file()).count())
+        };
+
+        let output = OutputReads::begin();
+        assert_eq!([b"first", b"third"].map(|wanted| search(wanted)), [(0, 1), (0, 0)]);
+        assert_eq!(search(b"other"), (1, 1));
+        drop(output);
+        assert_eq!(search(b"first"), (0, 1), "the next output reads it");
+    }
 }

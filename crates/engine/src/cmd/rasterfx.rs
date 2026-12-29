@@ -2870,7 +2870,7 @@ mod tests {
 
     /// A document of its own that places the file `file` with the art `art` at its size, under `key`, and
     /// the node that shows it. `bytes` stand for the file.
-    fn placing(key: &str, bytes: u8, file: super::Document, art: Vec<super::Node>) -> (super::Document, super::Node) {
+    pub(super) fn placing(key: &str, bytes: u8, file: super::Document, art: Vec<super::Node>) -> (super::Document, super::Node) {
         use std::sync::Arc;
 
         use craft_geom::{Affine, Rect};

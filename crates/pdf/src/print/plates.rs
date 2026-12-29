@@ -198,11 +198,6 @@ pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Do
 pub fn with_own_mask_art(doc: &Document) -> Option<Document> {
     let mask_brushes = MaskBrushes::new(doc);
     let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-    let holds_mask = |root: &Node| {
-        let mut found = false;
-        root.walk(&mut |node| found |= node.extras().mask.is_some());
-        found
-    };
     let mut placed = doc.placed_art();
     let masked = art.map(Arc::as_ref).chain(mask_brushes.art()).any(holds_mask);
     if !masked && !placed.iter().any(|(_, art)| holds_mask(art)) {

@@ -1166,13 +1166,13 @@ pub fn path_hash_for_output(path: &str) -> Option<(u64, String)> {
 }
 
 /// Note that the file read at `path` for the output being made on this thread has `size` bytes and the
-/// fingerprint `hash`.
-pub fn note_path_hash_for_output(path: &str, size: u64, hash: &str) {
+/// fingerprint that `hash` makes. `hash` runs only while an output is being made.
+pub fn note_path_hash_for_output(path: &str, size: u64, hash: impl FnOnce() -> String) {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(output) = output
             && output.hashes.len() < MAX_UNREADABLE
         {
-            output.hashes.insert(path.to_owned(), (size, hash.to_owned()));
+            output.hashes.insert(path.to_owned(), (size, hash()));
         }
     });
 }
@@ -4601,7 +4601,7 @@ impl Document {
     /// brushed strokes keep the brushes of their own file, by the names here that
     /// [`Self::set_carried_brushes`] gave when it did. What [`Self::bake_placed_art`] made of the
     /// file gives way to this art, and so does what it made of the files that this one is placed in,
-    /// unless that still places this file wherever theirs does.
+    /// unless that still places this file as often as theirs does.
     pub fn set_placed_art(&mut self, key: &str, art: Arc<Node>) {
         self.copy_placed_art(key, key, art);
         let mut baked = vec![];

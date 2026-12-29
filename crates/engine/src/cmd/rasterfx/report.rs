@@ -30,7 +30,7 @@ pub(super) struct FlattenReport {
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
-    pub lost: Vec<(NodeId, DecodeFailures)>,
+    pub lost: Vec<ObjectLoss>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
     /// The last images that Transform effects place, for copies of the same shape to share.
@@ -119,6 +119,14 @@ impl SvgPreviews {
         super::super::place::document::warn_placed_previews(sources.placed.len(), warnings);
         super::super::place::document::warn_placed_preview_limit(sources.placed_limited.len(), warnings);
     }
+}
+
+/// The images that the raster effects of one object lost.
+pub(super) struct ObjectLoss {
+    /// The key of the placed file that holds the object. `None` for an object of the document.
+    pub file: Option<String>,
+    pub id: NodeId,
+    pub images: DecodeFailures,
 }
 
 struct Reduction {
@@ -350,9 +358,9 @@ impl FlattenReport {
     /// Note the images that failed to decode since [`vectorcraft_render::decode_failures`] was
     /// `before`, while the raster effects of `original` were drawn.
     pub fn record_lost(&mut self, original: &Node, before: u64) {
-        let lost = DecodeFailures::since(before);
-        if lost.any() {
-            self.lost.push((original.id, lost));
+        let images = DecodeFailures::since(before);
+        if images.any() {
+            self.lost.push(ObjectLoss { file: self.file.clone(), id: original.id, images });
         }
     }
 
@@ -375,8 +383,8 @@ impl FlattenReport {
                 reduction.name.clone_from(&original.name);
             }
         }
-        for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| generated(*id)) {
-            *id = original.id;
+        for loss in self.lost.iter_mut().skip(lost).filter(|loss| generated(loss.id)) {
+            loss.id = original.id;
         }
     }
 
@@ -494,7 +502,7 @@ mod tests {
             report.record_lost(&source, before);
             report.record(&doc, &source, &image(36.0));
         });
-        assert!(matches!(&report.lost[..], [(id, loss)] if *id == source.id && loss.any()));
+        assert!(matches!(&report.lost[..], [loss] if loss.id == source.id && loss.images.any()));
         assert!(report.warnings().is_empty());
     }
 
