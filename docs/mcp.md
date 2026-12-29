@@ -17313,7 +17313,7 @@ tagged, and a gray image without a profile of its own is DeviceGray, so both pri
 Images of RGB colors stay RGB, also where every pixel is gray.
 Grays and gray images in an opacity mask are written as before, and so are images there with only gray pixels. A gradient
 between a gray and a CMYK color that is written as an RGB image, as a Contour one or one with Dither is, has no black ink
-of its own: the RIP separates it like other RGB colors. So are the gray points of a mesh with RGB ones, and in an
+of its own: it separates as other RGB colors do. So are the gray points of a mesh with RGB ones, and in an
 RGB document the gray stops of a gradient with other colors, which is written in RGB unless colors are converted to a
 CMYK `destination`. In an RGB document whose colors are not converted to a CMYK `destination`, transparency groups
 blend in RGB, so a gray in one can still print in four inks. A CMYK image that keeps its numbers carries the CMYK profile it embeds
