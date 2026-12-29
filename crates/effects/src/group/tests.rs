@@ -3896,7 +3896,7 @@ fn stretched_type_takes_part_with_the_fill_and_stroke_effects_of_its_instance() 
     empty.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(blue), Paint::solid(Color::BLACK), 2.0)));
     let mut empty = Node::new(NodeId(28), NodeKind::Text(Box::new(empty)));
     empty.set_clipping_path(true);
-    assert!(crate::clip_outline(&empty).is_none());
+    assert!(crate::clip_outline(&empty).is_some_and(|(region, _)| region.elements().is_empty()), "no characters give an empty glyph region");
     let empty_clip = Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(empty)], clip: true });
     let up = || effect("distort.transform", serde_json::json!({"moveV": 5.0}));
     let mut shadow = FillLayer::new(Paint::None);
