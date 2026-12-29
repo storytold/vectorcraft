@@ -550,7 +550,7 @@ fn stop_painting(item: &mut AppearanceItem, around: Around) {
         }
         AppearanceItem::Stroke(s) => {
             s.plate_source = None;
-            s.measure_in_clip_fill |= measured && s.visible;
+            s.measure_in_clip_fill |= measured && s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none();
             s.visible = false;
         }
     }
@@ -1408,6 +1408,14 @@ mod tests {
             let copy = mask_showing(&measured, shown, Around::default());
             assert!(apart(&copy) < 1e-6, "{shown:?}: {}", apart(&copy));
         }
+        // The Warp does not measure a stroke without a paint, which is no part of what the fills paint.
+        let mut unpainted = measured.clone();
+        unpainted.appearance.stroke_mut().unwrap().paint = Paint::None;
+        let rows = [&measured, &unpainted].map(|mask| {
+            let fill = mask_showing(mask, (true, false), Around::default()).clip_paint().fill;
+            fill.unwrap().appearance.items.len()
+        });
+        assert_eq!(rows, [2, 1], "the measured stroke stays with the fill");
     }
 
     /// The type path of clipping type, on its own or as a piece, paints with the fills and not again with
