@@ -78,9 +78,14 @@ impl From<cancel::Cancelled> for SourceError {
 }
 
 impl From<io::Error> for SourceError {
-    /// The error a [`SourceReader`] gave, taken back out of the `io::Error` that carried it.
+    /// The error a [`SourceReader`] gave, taken back out of the `io::Error` that carried it. Any other error
+    /// of the kind [`io::ErrorKind::OutOfMemory`] is [`Self::Memory`].
     fn from(e: io::Error) -> Self {
-        e.downcast::<Self>().unwrap_or_else(Self::Io)
+        match e.downcast::<Self>() {
+            Ok(own) => own,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => Self::Memory,
+            Err(e) => Self::Io(e),
+        }
     }
 }
 
@@ -645,6 +650,14 @@ mod tests {
             assert_eq!((kept.kind(), kept.to_string()), (why.kind(), why.to_string()), "detached {detached}");
             assert!(Source::File(&open.again()).finish().is_ok(), "detached {detached}: another read of the file");
         }
+    }
+
+    #[test]
+    fn an_error_for_want_of_memory_says_so() {
+        for e in [io::Error::from(io::ErrorKind::OutOfMemory), io::Error::other(SourceError::Memory)] {
+            assert!(matches!(SourceError::from(e), SourceError::Memory));
+        }
+        assert!(matches!(SourceError::from(io::Error::from(io::ErrorKind::NotFound)), SourceError::Io(_)));
     }
 
     #[test]
