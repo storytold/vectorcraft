@@ -21353,7 +21353,8 @@ error: the document and the clipboard stay as they were. `clipboard.conflicts` a
 one copy of the objects is over the limit. Cut also fails when one paste would exceed the limit. `edit.dropSelection`,
 `edit.duplicate`, `layer.duplicate`, and `artboard.duplicate` have the same limit for objects that share a mask, such as
 the pieces of a cut path. The limit also applies to `object.transform`, `layer.move`, and `artboard.move` with
-`copy: true`. Artboard copies count the artwork from all artboards in the command together. A mask that only one of
+`copy: true`, and to the copies that `addon.contour.set` and `addon.pathtools.shape.duplicateReverseSlice` make.
+Artboard copies count the artwork from all artboards in the command together. A mask that only one of
 the objects has does not count.
 Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only the text of type, and the
 status bar says so: `clipboard.flavours` lists no other format, and `clipboard.exportSvg`, `clipboard.exportPng` and

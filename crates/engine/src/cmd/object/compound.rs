@@ -944,6 +944,9 @@ mod tests {
     /// mask, type in the mask or not.
     #[test]
     fn a_change_of_the_fonts_keeps_a_large_opacity_mask_on_the_clipboard_shared() {
+        if !crate::tests::in_own_process("cmd::object::compound::tests::a_change_of_the_fonts_keeps_a_large_opacity_mask_on_the_clipboard_shared") {
+            return;
+        }
         for with_type in [false, true] {
             let (mut s, _, compound, paths) = masked_compound(253, 1000);
             if with_type {
@@ -985,8 +988,8 @@ mod tests {
         for mime in [SVG, PDF, AICB, EMF, PNG, TEXT] {
             assert_eq!(clip.flavour_data(mime, || clip.copy_svg()).data, None, "{mime}");
         }
-        let note = clip.copy_note().unwrap();
-        assert!(note.contains("share an opacity mask"), "{note}");
+        let note = clip.mask_note().unwrap();
+        assert_eq!(clip.copy_note(), Some(note));
         assert_eq!(DOCUMENTS_MADE.get(), 0);
 
         copy_paths(&mut s, &paths[..3]);
@@ -1186,6 +1189,8 @@ mod tests {
         let outer = outer.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))));
         assert_eq!(shared_mask_objects([&outer]), 2000, "three paths in the mask art share a mask");
 
+        // A Contour is made of the selection.
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
         let before = s.doc().unwrap().doc.clone();
         let source = s.doc().unwrap().uid;
         for (command, p) in [
@@ -1196,6 +1201,7 @@ mod tests {
             ("edit.dropSelection", json!({"ids": ids, "sourceDocument": source, "grab": [0, 0], "at": [5, 0]})),
             ("artboard.duplicate", json!({"index": 0, "art": true})),
             ("artboard.cut", json!({"index": 0, "art": true})),
+            ("addon.contour.set", json!({"offset": 5})),
         ] {
             let error = s.execute(command, &p).unwrap_err().to_string();
             assert!(error.contains("would hold too many objects"), "{command}: {error}");
