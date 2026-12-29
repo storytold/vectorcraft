@@ -20957,6 +20957,28 @@ fn an_arrowed_line_whose_copies_are_drawn_another_way_keeps_the_drawn_look() {
     }
 }
 
+/// A line with an arrowhead whose Transform scales, rotates or reflects it about its center keeps its
+/// drawn look, with a copy and without, also where the bounds stay those of the line alone.
+#[test]
+fn an_arrowed_line_whose_transform_does_more_than_move_it_keeps_the_drawn_look() {
+    // The line drawn from `from` to its head's tip at `to`.
+    let arrow = |from: f64, to: f64| {
+        let back = |by: f64| to - by * (to - from).signum();
+        let (end, wide) = (back(4.0), back(6.0));
+        format!("0 0 0 1 0 0 0 XA\n2 w\n{from} 50 m\n{end} 50 l\nS\n0 0 0 1 0 0 0 Xa\n{wide} 53 m\n{to} 50 l\n{wide} 47 l\nf\n")
+    };
+    let half_turn = format!("{} /Real (rotate_Radians) ,\n", std::f64::consts::PI);
+    for (what, keys, moved) in [
+        ("scaled", "0.5 /Real (scaleH_Factor) ,\n", arrow(25.0, 75.0)),
+        ("rotated", half_turn.as_str(), arrow(100.0, 0.0)),
+        ("reflected", "1 /Bool (reflectX) ,\n", arrow(100.0, 0.0)),
+    ] {
+        keeps_the_look(what, &transformed_arrow(&(copied(0, 0.0) + keys), &moved));
+        let look = moved + &arrow(0.0, 100.0);
+        keeps_the_look(&format!("{what} in a copy"), &transformed_arrow(&(copied(1, 0.0) + keys), &look));
+    }
+}
+
 /// In an opacity mask, an arrowed line whose Transform makes a copy is the object where it draws as its
 /// look, also once the layers are compared with the page, and its look where the copy has no head.
 #[test]
