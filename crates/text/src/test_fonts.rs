@@ -233,14 +233,20 @@ pub struct HeldScan {
 }
 
 /// A database whose scan reads `font_dirs` and nothing else, and doesn't end before the
-/// [`HeldScan`] is dropped. A test that never drops it fails rather than hangs: the scan gives up
-/// waiting in the end.
+/// [`HeldScan`] is dropped, which a test that panics does too. A test whose own thread waits for the
+/// scan while it holds it hangs, until nextest's time limit for a test.
 pub(crate) fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
+    held_scan_telling(font_dirs, || {})
+}
+
+/// [`held_scan`], which calls `started` on the scan's thread each time a scan starts, before it waits.
+pub(crate) fn held_scan_telling(font_dirs: Vec<std::path::PathBuf>, started: impl Fn() + Send + Sync + 'static) -> (crate::FontDb, HeldScan) {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = std::sync::Mutex::new(held);
     let hold: craft::font_catalog::Lister = std::sync::Arc::new(move || {
-        let held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = held.recv_timeout(std::time::Duration::from_secs(120));
+        started();
+        // An error once the `HeldScan` is dropped, which sends nothing.
+        let _ = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
         Vec::new()
     });
     (crate::FontDb::with_font_dirs_and_lister(font_dirs, hold), HeldScan { _release: release })
