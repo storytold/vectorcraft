@@ -305,10 +305,11 @@ pub(super) struct MeshReader {
     pending_named_inks: u32,
     /// The names, full colors, and spot flags queued across the current patch's color spaces.
     pending_named: Vec<(Arc<str>, Color, bool)>,
-    /// The colors linked to by corners of kept patches, each name once.
+    /// The colors linked to by corners of kept patches, each name once as a spot ink and once as a
+    /// global process color.
     pub named: Vec<Named>,
-    /// The names in [`Self::named`].
-    linked: HashSet<Arc<str>>,
+    /// The names in [`Self::named`], each with whether it is the spot ink.
+    linked: HashSet<(Arc<str>, bool)>,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
@@ -415,7 +416,7 @@ impl MeshReader {
                         self.patches.push(m);
                         self.named_inks |= self.pending_named_inks;
                         for (name, color, spot) in self.pending_named.drain(..) {
-                            if self.linked.insert(name.clone()) {
+                            if self.linked.insert((name.clone(), spot)) {
                                 self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
                             }
                         }
@@ -615,15 +616,17 @@ fn same_color(a: &Color, b: &Color) -> bool {
 }
 
 /// Give the points of `meshes` that show a tint below 100% of a spot ink the tint of the RGB color that
-/// the file defines the ink in ([`Names::tint_source`]). `named`: the named colors of the meshes, of
-/// which global process colors keep their tints.
+/// the file defines the ink in ([`Names::tint_source`]). Points with process-only names keep their
+/// colors. For a shared name, points keep their colors if they exactly match the process tint.
 pub(super) fn show_tints<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &[Named], names: &Names) {
     if names.sources.is_empty() {
         return;
     }
-    let process: HashSet<&str> = named.iter().filter(|n| !n.spot).map(|n| n.name.as_str()).collect();
+    let process: HashMap<&str, Color> = named.iter().filter(|n| !n.spot).map(|n| (n.name.as_str(), n.color)).collect();
+    let spots: HashSet<&str> = named.iter().filter(|n| n.spot).map(|n| n.name.as_str()).collect();
     for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points).filter(|p| p.tint < 1.0) {
-        if let Some(source) = p.swatch.as_deref().filter(|name| !process.contains(name)).and_then(|name| names.tint_source(name))
+        let is_process = |name: &str| process.get(name).is_some_and(|c| !spots.contains(name) || p.color == c.tinted(p.tint));
+        if let Some(source) = p.swatch.as_deref().filter(|name| !is_process(name)).and_then(|name| names.tint_source(name))
             && same_color(&p.color, &source.shown.tinted(p.tint))
         {
             p.color = source.ink.tinted(p.tint);

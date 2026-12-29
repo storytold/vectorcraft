@@ -1313,9 +1313,13 @@ pub(crate) fn swatch_solid(d: &Document, name: &str, tint: Option<f32>) -> std::
     }
 }
 
-/// An error when `p` gives a `tint` without a `swatch`, or either is of the wrong kind.
+/// An error when `p` gives a `tint` without a `swatch`, or either is of the wrong kind. A saved step
+/// with such a `tint` plays without it.
 pub(super) fn check_tint(p: &Value, cmd: &str) -> Result<()> {
     let swatch = swatch_name(p, cmd)?;
+    if swatch.is_none() && super::is_reading_saved_step() {
+        return Ok(());
+    }
     if tint_param(p, cmd)?.is_some() && swatch.is_none() {
         return Err(bad(cmd, "`tint` goes with a global or spot `swatch`"));
     }

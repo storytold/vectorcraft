@@ -868,10 +868,11 @@ pub(super) struct BrushArtColors {
 
 impl BrushArtColors {
     /// Keep at most `limit` names, using the first definition in color operator and image ink,
-    /// mesh corner, then gradient stop order.
+    /// mesh corner, then gradient stop order. A name that is both a spot ink's and a process color's
+    /// keeps the first definition of each kind, and counts twice.
     pub(super) fn keep_first(&mut self, limit: usize) {
         let mut seen = std::collections::HashSet::new();
-        let mut keep = |n: &Named| seen.len() < limit && seen.insert(n.name.clone());
+        let mut keep = |n: &Named| seen.len() < limit && seen.insert((n.name.clone(), n.spot));
         self.spots.retain(|n| keep(n));
         self.mesh_spots.retain(|n| keep(n));
         self.stop_spots.retain(|n| keep(n));

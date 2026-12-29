@@ -300,6 +300,7 @@ fn paint_change(s: &Session, p: &Value, part: Option<&Node>, key: &str, cmd: &st
         return Ok(Some(None));
     }
     let v = if v.is_string() { json!({ "color": v }) } else { v.clone() };
+    crate::cmd::paint::check_tint(&v, cmd)?;
     let paint = crate::cmd::paint::paint_from(s, &v)?.ok_or_else(|| bad(cmd, "give color, none, swatch, pattern or gradient"))?;
     Ok(Some(Some(placed_on_part(part, paint, &v, key == "fill")?)))
 }

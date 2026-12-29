@@ -11,8 +11,9 @@ use super::types::{
     PlacedTail, UNSET_BLACK,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
-    Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, HashSet, ImageBlob,
+    ImageObject, Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect,
+    StrokeLayer, V, ps,
 };
 use crate::import::ai::mesh::{name_bytes, show_tints};
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
@@ -765,10 +766,18 @@ impl<'a> Reader<'a> {
         if m.links_dropped || stitched_without_links {
             self.warn(MESH_LINKS_LIMIT);
         }
-        // Once the patches are joined, as their corners meet in the CMYK colors.
-        match &mut one {
-            Ok(mesh) => show_tints([mesh], &m.named, &self.names),
-            Err(_) => show_tints(&mut m.patches, &m.named, &self.names),
+        let meshes = match &mut one {
+            Ok(mesh) => std::slice::from_mut(mesh),
+            Err(_) => m.patches.as_mut_slice(),
+        };
+        // The patches join using CMYK colors before spot tints take on their RGB colors.
+        show_tints(meshes.iter_mut(), &m.named, &self.names);
+        let zero_tints: HashSet<&str> =
+            meshes.iter().flat_map(|mesh| &mesh.points).filter(|p| p.tint == 0.0).filter_map(|p| p.swatch.as_deref()).collect();
+        for n in &mut m.named {
+            if zero_tints.contains(n.name.as_str()) {
+                n.tint = 0.0;
+            }
         }
         // The mesh's color spaces define whether its named swatches are spot or global process.
         self.mesh_spots.extend(m.named);

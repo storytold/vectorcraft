@@ -1808,6 +1808,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     super::paint::check_keep_model(p, "appearance.setItem")?;
     check_numbers(p, &["weight", "opacity"], "appearance.setItem")?;
     check_switches(p, &["visible"], "appearance.setItem")?;
+    super::paint::check_tint(p, "appearance.setItem")?;
     let paint = paint_from(s, p)?;
     let type_paths = match super::typepath::recorded_targets(s, p, "appearance.setItem")? {
         Some(ids) => ids,
