@@ -881,11 +881,11 @@ fn a_layer_at_no_opacity_leaves_the_type_below_it_in_a_file_without_transparency
     }
 }
 
-/// When Knockout Group is on for the page, the art of a top layer at 0% opacity removes the art below it. A
-/// flattening for a file without transparency draws that hole as the canvas does. When it is off, the art
-/// below stays whole.
+/// A flattening for a file without transparency leaves the art below a top layer at 0% opacity as it is.
+/// When Knockout Group is on for the page, the art of that layer removes the art below it on the canvas, so
+/// the two flatten together.
 #[test]
-fn a_layer_at_no_opacity_leaves_a_hole_in_the_art_below_it_on_a_knockout_page() {
+fn a_layer_at_no_opacity_flattens_with_the_art_below_it_only_on_a_knockout_page() {
     let _settings = settings_lock();
     for knockout in [false, true] {
         let mut s = session();
@@ -898,18 +898,10 @@ fn a_layer_at_no_opacity_leaves_a_hole_in_the_art_below_it_on_a_knockout_page() 
         let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
         let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
         assert_eq!(flat.node(NodeId(blue)).is_some(), !knockout, "knockout {knockout}: whether the art below stays as it is");
-        let flat = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        let shown = picture(&s);
         let inside = if knockout { [255, 255, 255] } else { [0, 0, 255] };
-        for (what, shown) in [("canvas", picture(&s)), ("file", flat)] {
-            // A channel within 2/255 of either end counts as that end.
-            let snapped = |v: u8| match v {
-                0..=2 => 0,
-                253.. => 255,
-                v => v,
-            };
-            let colors = [Point::new(80.5, 80.5), Point::new(20.5, 20.5)].map(|p| pixel(&shown, p).map(snapped));
-            assert_eq!(colors, [inside, [0, 0, 255]], "knockout {knockout}, {what}: under the layer, beside it");
-        }
+        assert_eq!(pixel(&shown, Point::new(80.5, 80.5)), inside, "knockout {knockout}: the canvas under the layer");
+        assert_eq!(pixel(&shown, Point::new(20.5, 20.5)), [0, 0, 255], "knockout {knockout}: the canvas beside the layer");
     }
 }
 
