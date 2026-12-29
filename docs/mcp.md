@@ -28889,7 +28889,7 @@ that touch, and outlined letters united into one contour, count one each in `sha
 `[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
 Of letters that touch or are united, each counts when its own middle lies in the area, wherever the middle of the shape they make
 lies: a shape that reaches into the area from outside is compared to find such letters, after the shapes whose middle lies in the
-area, and `truncated` is also true when a limit leaves it unread. The part
+area, and `truncated` is also true when a limit on pixels, parts or comparisons leaves it unread. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
 ground and lettering on a plate with transparent surroundings are read too. So is the lettering on a dark plate and on a
 light one in the same area, when each holds two or more letters of the other tone. Free-standing letters beside such a
@@ -28906,7 +28906,10 @@ around a small area in its middle, is left out: ink all around the area is taken
 opaque ground, the part of one tone that holds the most of the area's edge is the ground: an area inside a light label on
 a dark ground reads the dark letters on the label, and an area around the label takes the label for ink and reads the
 letters on it as `type.retype` reads those in the other ink. When
-the art around the area holds more than is traced and no letter in the area is read with it, the area is traced alone.
+the art around the area holds more than is traced, the area is traced alone, and the letters in the image's first ink that reach
+out of it are read whole from the art around it, where the rows of parts that reach into the area are read before the others.
+`truncated` is true when a letter that the area cuts may stay cut off because such a row alone holds too many parts, or because the
+art around the area cannot be traced.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
 Installed fonts that are not loaded yet are searched for the outlined shapes and the lettering of images, unless
 `installed` is false, as `type.retypeFonts` searches them. These

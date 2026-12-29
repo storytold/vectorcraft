@@ -398,12 +398,21 @@ pub(super) fn outlines(traced: Vec<tr::TracedPath>) -> Vec<BezPath> {
 /// each from the left. Only the parts whose box `keep` takes count, and `truncated` is set when
 /// those past [`MAX_PARTS`] were left out.
 pub(super) fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut bool) -> Result<Vec<BezPath>> {
+    let mut left_out = LeftOut::default();
+    let letters = letters_near(parts, keep, None, &mut left_out)?;
+    *truncated |= left_out.any;
+    Ok(letters)
+}
+
+/// [`letters_of`], the rows that reach into `near` kept before the others ([`kept_parts_near`]).
+fn letters_near(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, near: Option<Rect>, left_out: &mut LeftOut) -> Result<Vec<BezPath>> {
     let mut parts: Vec<_> = parts.into_iter().filter(|p| keep(p.bounding_box())).collect();
     if let Some(frame) = around_rows(&parts)? {
         parts.remove(frame);
     }
-    let (parts, cut) = kept_parts(parts, MAX_PARTS)?;
-    *truncated |= cut;
+    let (parts, cut) = kept_parts_near(parts, MAX_PARTS, near)?;
+    left_out.any |= cut.any;
+    left_out.near |= cut.near;
     Ok(reading_order(without_specks(grouped(parts))))
 }
 
@@ -508,22 +517,48 @@ fn compared(n: &Node, parent: Option<NodeId>, paths: Vec<BezPath>, next: &mut u6
 }
 
 /// What [`letters_around`] gives.
-type Traced = Result<(Vec<BezPath>, inks::Groups, bool)>;
+type Traced = (Vec<BezPath>, inks::Groups, bool);
 
-/// The letters of the first ink in the trace `margin` that lie across the edge of `area`, placed by `xf`. What
-/// `alone`, the trace of the area alone, has of them is taken out of it: a letter cut off at a side of the area is
-/// read from the whole shape. There are none when the traces take different tones as the first ink.
-fn across_in_margin(margin: Traced, alone: &mut Traced, xf: Affine, area: Rect) -> Result<Vec<BezPath>> {
-    let (Ok((read, other, _)), Ok((letters, alone_other, _))) = (margin, alone) else { return Ok(vec![]) };
-    if other.light != alone_other.light {
-        return Ok(vec![]);
+/// The first round of [`letters_in_area`]: the letters in and around `seen`, traced from the pixels in `around`.
+/// When those are more than are analyzed, fail to trace or hold more parts than are read, `seen` is traced alone,
+/// and the letters of the first ink that it cuts off come from the trace of `around` ([`completed`]).
+fn first_margin(source: &tr::Raster, seen: Rect, around: Rect, paints_light: bool, left_out: &mut LeftOut) -> Result<Traced> {
+    let mut margin = None;
+    if around.area() <= tr::MAX_PIXELS as f64 {
+        let found = letters_around(source, seen, around, tr::MAX_PIXELS, paints_light, left_out);
+        let settled = match &found {
+            Err(e) => matches!(e, EngineError::Cancelled),
+            Ok(_) => !left_out.any,
+        };
+        if around == seen || settled {
+            return found;
+        }
+        margin = found.ok();
     }
-    let mut across: Vec<BezPath> = read.into_iter().filter(|path| super::lies_across((xf * path.clone()).bounding_box(), area)).collect();
+    *left_out = LeftOut::default();
+    let mut alone = letters_around(source, seen, seen, tr::MAX_PIXELS, paints_light, left_out)?;
+    if around != seen {
+        let image = Rect::new(0.0, 0.0, f64::from(source.width), f64::from(source.height));
+        left_out.near |= !completed(&mut alone, margin, seen, image)?;
+    }
+    Ok(alone)
+}
+
+/// Puts the letters of the first ink that reach into `seen`, as the trace `margin` of a wider part of the image has
+/// them, in the place of what `alone`, the trace of `seen` alone, has of them. A trace that takes the other tone
+/// as the first ink gives none. `false` when `alone` keeps a shape in either ink that touches a side of `seen` inside
+/// the `image`, where it may be cut off.
+fn completed(alone: &mut Traced, margin: Option<Traced>, seen: Rect, image: Rect) -> Result<bool> {
+    let (letters, others, _) = alone;
+    let whole: Vec<BezPath> = match margin {
+        Some((read, other, _)) if other.light == others.light => read.into_iter().filter(|path| path.bounding_box().overlaps(seen)).collect(),
+        _ => vec![],
+    };
     let mut points: Vec<(usize, kurbo::Point)> = letters.iter().enumerate().filter_map(|(i, path)| Some((i, inks::ink_point(path)?))).collect();
     // The crossings are asked for from the top.
     points.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y));
     let mut held = vec![false; letters.len()];
-    for path in &across {
+    for path in &whole {
         vectorcraft_doc::cancel::check()?;
         let bounds = path.bounding_box();
         let mut edges = InkEdges::new(path);
@@ -535,8 +570,17 @@ fn across_in_margin(margin: Traced, alone: &mut Traced, xf: Affine, area: Rect) 
     }
     let mut held = held.into_iter();
     letters.retain(|_| held.next() != Some(true));
-    across.iter_mut().for_each(|path| path.apply_affine(xf));
-    Ok(across)
+    let cut_off = |path: &BezPath| {
+        let b = path.bounding_box();
+        (seen.x0 > image.x0 && b.x0 < seen.x0 + 1.0)
+            || (seen.y0 > image.y0 && b.y0 < seen.y0 + 1.0)
+            || (seen.x1 < image.x1 && b.x1 > seen.x1 - 1.0)
+            || (seen.y1 < image.y1 && b.y1 > seen.y1 - 1.0)
+    };
+    let complete = !letters.iter().chain(others.groups.iter().flatten()).any(cut_off);
+    letters.extend(whole);
+    *letters = reading_order(std::mem::take(letters));
+    Ok(complete)
 }
 
 /// The letters of image `img` (object `n` of `d`) whose middle lies in `area` (document space), as
@@ -548,8 +592,8 @@ fn across_in_margin(margin: Traced, alone: &mut Traced, xf: Affine, area: Rect) 
 /// are tried, up to [`MAX_MARGINS`], while either ink goes on past it, unless they hold more than is
 /// traced. Once the first ink stops, wider rounds update only the other ink's groups and stop if
 /// the crop swaps the tones assigned to the two inks or switches between silhouettes and two tones.
-/// When the first margin holds too much and no letter in the area is read, the area is traced alone, and the
-/// shapes across its edge are those of the margin.
+/// When the first margin holds too much, the area is traced alone and completed from the margin
+/// ([`first_margin`]). `truncated` is set when a limit leaves out a shape that reaches into the area.
 /// Ink that still goes on past it, or that lies all around the area, is no letter.
 pub(super) fn letters_in_area(
     d: &Document,
@@ -585,7 +629,6 @@ pub(super) fn letters_in_area(
     }
     let mut margin = seen.width().min(seen.height());
     let (mut letters, mut others, mut limited) = (vec![], inks::Groups::default(), false);
-    let mut margin_across = vec![];
     let mut first_continues = true;
     // The other ink's tone in the crop that supplies the first ink's letters, if it separates two tones.
     let mut paired_light = None;
@@ -593,36 +636,36 @@ pub(super) fn letters_in_area(
         let around = seen.inflate(margin, margin).intersect(image);
         let fits = around.area() <= tr::MAX_PIXELS as f64;
         if round > 0 && !fits {
+            limited |= first_continues;
             break;
         }
-        let mut left_out = false;
-        let mut found = letters_around(&source, seen, if fits { around } else { seen }, tr::MAX_PIXELS, paints_light, &mut left_out);
-        // The first margin holds more than is traced and hides every letter: the area alone may not.
-        let hidden = match &found {
-            Err(e) => !matches!(e, EngineError::Cancelled),
-            Ok((read, ..)) => left_out && !read.iter().any(|p| area.contains((xf * p.clone()).bounding_box().center())),
+        let mut left_out = LeftOut::default();
+        let found = if round == 0 {
+            first_margin(&source, seen, around, paints_light, &mut left_out)
+        } else {
+            letters_around(&source, seen, around, tr::MAX_PIXELS, paints_light, &mut left_out)
         };
-        if round == 0 && fits && around != seen && hidden {
-            left_out = false;
-            let mut alone = letters_around(&source, seen, seen, tr::MAX_PIXELS, paints_light, &mut left_out);
-            margin_across = across_in_margin(found, &mut alone, xf, area)?;
-            found = alone;
-        }
         let (read, other, cut) = match found {
             Err(e) if round == 0 || matches!(e, EngineError::Cancelled) => return Err(e),
             // More is around the area than is traced: the letters of the margin before stay.
-            Err(_) => break,
+            Err(_) => {
+                limited |= first_continues;
+                break;
+            }
             // A limit keeps the two tones from being told apart. Keep the earlier letters and report the limit.
             Ok((_, other, _)) if paired_light.is_some() && other.light.is_none() && other.limited => {
                 others.limited = true;
                 break;
             }
-            Ok(_) if round > 0 && first_continues && left_out => break,
+            Ok(_) if round > 0 && first_continues && left_out.near => {
+                limited = true;
+                break;
+            }
             Ok(found) => found,
         };
         let changes_ink_count = other.light.is_some() != paired_light.is_some();
         if first_continues {
-            (letters, limited) = (read, left_out);
+            (letters, limited) = (read, left_out.near);
             paired_light = other.light;
             first_continues = cut;
         } else if changes_ink_count || other.swaps_tone(paired_light) {
@@ -641,7 +684,6 @@ pub(super) fn letters_in_area(
     letters.iter_mut().for_each(|p| p.apply_affine(xf));
     let (mut letters, mut across): (Vec<_>, Vec<_>) = letters.into_iter().partition(|p| area.contains(p.bounding_box().center()));
     across.retain(|p| super::lies_across(p.bounding_box(), area));
-    across.extend(margin_across);
     if letters.len() > room {
         *truncated = true;
         letters.truncate(room);
@@ -661,15 +703,8 @@ pub(super) fn letters_in_area(
 /// `around`, which holds it, as [`letters_in_area`] has them: in the pixels of `source`, those in the
 /// other ink ([`inks::letters`]; none when that is the light one and the image does not paint its light
 /// pixels, `paints_light`), and whether first ink in `seen` goes on past `around`. At most `max` pixels are
-/// analyzed and traced ([`part_of`]).
-pub(super) fn letters_around(
-    source: &tr::Raster,
-    seen: Rect,
-    around: Rect,
-    max: u64,
-    paints_light: bool,
-    truncated: &mut bool,
-) -> Result<(Vec<BezPath>, inks::Groups, bool)> {
+/// analyzed and traced ([`part_of`]), and `left_out` tells which parts of the first ink are not read.
+pub(super) fn letters_around(source: &tr::Raster, seen: Rect, around: Rect, max: u64, paints_light: bool, left_out: &mut LeftOut) -> Result<Traced> {
     let image = Rect::new(0.0, 0.0, f64::from(source.width), f64::from(source.height));
     let mut raster = part_of(source, around, max)?;
     let (width, height) = (around.width(), around.height());
@@ -710,7 +745,7 @@ pub(super) fn letters_around(
     others.light = (!silhouettes).then_some(!ink.light);
     others.limited |= plates_limited;
     let goes_on = parts.iter().any(|p| whole(p.bounding_box()).1);
-    let mut letters = letters_of(parts, |part| whole(part).0, truncated)?;
+    let mut letters = letters_near(parts, |part| whole(part).0, Some(seen_pixels), left_out)?;
     let placed = Affine::translate(around.origin().to_vec2()) * shrunk;
     letters.iter_mut().chain(others.groups.iter_mut().flatten()).for_each(|p| p.apply_affine(placed));
     Ok((letters, others, goes_on))
@@ -1695,9 +1730,24 @@ impl PartNeighbors {
 /// or below it) are kept or left out whole, so no letter is read in part. `true` when parts were
 /// left out.
 pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> Result<(Vec<BezPath>, bool)> {
+    let (parts, left_out) = kept_parts_near(parts, max, None)?;
+    Ok((parts, left_out.any))
+}
+
+/// Which parts of an image a limit left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct LeftOut {
+    /// Some of them, anywhere.
+    pub(super) any: bool,
+    /// Some in a row that reaches into the part of the image that is asked about.
+    pub(super) near: bool,
+}
+
+/// [`kept_parts`], but the rows with a part that reaches into `near`, if given, are kept before the others.
+pub(super) fn kept_parts_near(parts: Vec<BezPath>, max: usize, near: Option<Rect>) -> Result<(Vec<BezPath>, LeftOut)> {
     vectorcraft_doc::cancel::check()?;
     if parts.len() <= max {
-        return Ok((parts, false));
+        return Ok((parts, LeftOut::default()));
     }
     let mut boxes = Vec::with_capacity(parts.len());
     for (i, p) in parts.iter().enumerate() {
@@ -1728,26 +1778,69 @@ pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> Result<(Vec<BezPath
             // Invalid geometry cannot supply context or safely define a row boundary.
             (f64::NEG_INFINITY, f64::INFINITY)
         };
-        boxed.push((reach, p));
+        let is_near = near.is_some_and(|near| Rect::new(b.x0, reach.0, b.x1, reach.1).overlaps(near));
+        boxed.push((reach, is_near, p));
     }
     boxed.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
-    // How many parts the whole rows so far hold, and the bottom of the row being read.
-    let (mut keep, mut bottom) = (0, f64::NEG_INFINITY);
-    for (i, &((top, end), _)) in boxed.iter().enumerate() {
+    let mut rows: Vec<Row> = vec![];
+    // The bottom of the row being read.
+    let mut bottom = f64::NEG_INFINITY;
+    for (i, &((top, end), is_near, _)) in boxed.iter().enumerate() {
         if i % 256 == 0 {
             vectorcraft_doc::cancel::check()?;
         }
-        if top > bottom {
-            // A new row starts: the rows before it are whole.
-            if i > max {
-                break;
+        match rows.last_mut().filter(|_| top <= bottom) {
+            Some(row) => {
+                row.parts += 1;
+                row.near |= is_near;
             }
-            keep = i;
+            None => rows.push(Row { parts: 1, near: is_near, kept: false }),
         }
         bottom = bottom.max(end);
     }
-    boxed.truncate(keep);
-    Ok((boxed.into_iter().map(|(_, p)| p).collect(), true))
+    let left_out = LeftOut { any: true, near: keep_rows(&mut rows, max) };
+    let mut parts = boxed.into_iter().map(|(_, _, p)| p);
+    let mut out = Vec::with_capacity(max.min(parts.len()));
+    for row in rows {
+        let of_row = parts.by_ref().take(row.parts);
+        if row.kept {
+            out.extend(of_row);
+        } else {
+            of_row.for_each(drop);
+        }
+    }
+    Ok((out, left_out))
+}
+
+/// A row of parts that reach each other.
+struct Row {
+    /// How many parts it has.
+    parts: usize,
+    /// Whether one of them reaches into the part of the image that is asked about.
+    near: bool,
+    kept: bool,
+}
+
+/// Marks the `rows` to keep, with at most `max` parts in all: the near ones that fit, then the others from
+/// the top up to the first that does not fit. `true` when a near one does not fit.
+fn keep_rows(rows: &mut [Row], max: usize) -> bool {
+    let (mut room, mut near_left_out) = (max, false);
+    for row in rows.iter_mut().filter(|row| row.near) {
+        row.kept = row.parts <= room;
+        if row.kept {
+            room -= row.parts;
+        } else {
+            near_left_out = true;
+        }
+    }
+    for row in rows.iter_mut().filter(|row| !row.near) {
+        if row.parts > room {
+            break;
+        }
+        row.kept = true;
+        room -= row.parts;
+    }
+    near_left_out
 }
 
 /// `letters` without the specks: letters whose box is less than 0.3 of the median height both
