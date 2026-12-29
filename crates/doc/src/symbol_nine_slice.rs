@@ -106,6 +106,12 @@ impl SymbolNineSlice {
         (ok(left) && ok(top) && ok(right) && ok(bottom) && left + right < 1.0 && top + bottom < 1.0).then_some(Self { left, top, right, bottom })
     }
 
+    /// Whether both guides of an axis lie at or past the same end of the art. All of the art is then in
+    /// an outer cell, which keeps its size, so its box does not scale evenly.
+    pub(crate) fn past_art(&self) -> bool {
+        [self.left, self.top, self.right, self.bottom].iter().any(|guide| *guide >= 1.0)
+    }
+
     pub fn to_value(self) -> Value {
         json!([self.left, self.top, self.right, self.bottom])
     }
@@ -232,6 +238,13 @@ const SCALE_EPS: f64 = 1e-9;
 pub fn keeps_slices(m: Affine) -> bool {
     let [a, b, c, d, _, _] = m.as_coeffs();
     (a.hypot(b) - 1.0).abs() < SCALE_EPS && (c.hypot(d) - 1.0).abs() < SCALE_EPS && (a * c + b * d).abs() < SCALE_EPS
+}
+
+/// Whether a transform with the linear part `[a, b, c, d]` keeps the length of the second axis and the
+/// area, as a rotation, a reflection and a shear along the y axis do: art it places is at its natural
+/// size, and 9-slice guides do not cut it ([`NineSliceMap::new`]).
+pub(crate) fn keeps_size([a, b, c, d]: [f64; 4]) -> bool {
+    (c.hypot(d) - 1.0).abs() < SCALE_EPS && ((a * d - b * c).abs() - 1.0).abs() < SCALE_EPS
 }
 
 /// Calls `f` with the name of each symbol that `n` shows, in its opacity masks and in the lines of
@@ -389,7 +402,7 @@ impl NineSliceMap {
             return None;
         }
         let (u, det) = ((m[0] / kx, m[1] / kx), m[0] * m[3] - m[1] * m[2]);
-        if (m[2].hypot(m[3]) - 1.0).abs() < SCALE_EPS && (det.abs() - 1.0).abs() < SCALE_EPS {
+        if keeps_size([m[0], m[1], m[2], m[3]]) {
             return None;
         }
         let v = if det < 0.0 { (u.1, -u.0) } else { (-u.1, u.0) };

@@ -760,13 +760,8 @@ impl Node {
             }
             NodeKind::Image(im) => Some(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, im.width as f64, im.height as f64))),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let bounds = symbols.and_then(|s| s.placed_geometric(symbol, *xf)).unwrap_or_else(|| {
-                    // At the work limit this is an estimate of rebuilt live layouts.
-                    match symbols.and_then(|s| Some((s, s.art(symbol)?))) {
-                        Some((s, art)) => s.placed_art_box(symbol, art, *xf),
-                        None => xf.transform_rect_bbox(SYMBOL_SQUARE),
-                    }
-                });
+                // At the work limit this is an estimate of rebuilt live layouts.
+                let bounds = symbols.map_or_else(|| xf.transform_rect_bbox(SYMBOL_SQUARE), |s| s.instance_geometric(self, symbol, *xf));
                 let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
                 let bounds = match symbols {
                     Some(symbols) if symbols.measures_drawn_envelopes() => symbols.with_shrunk_grids(symbol, *xf, bounds),
@@ -1018,7 +1013,7 @@ impl Node {
                     if scaled { Some(s.stroke_scaled_visual(self, symbol, *xf, art, Affine::IDENTITY)) } else { s.rebuilt_visual(symbol, *xf, art) }
                 });
                 let b = rebuilt.unwrap_or_else(|| match art {
-                    Some((s, art)) if !s.art_strokes() => s.placed_art_box(symbol, art, *xf),
+                    Some((s, art)) if !s.art_strokes() => s.instance_box(self, symbol, art, *xf),
                     // A symbol drawn at other than its natural size goes through its 9-slice guides.
                     Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.frame, *xf).is_none() => {
                         xf.transform_rect_bbox(art.visual)
@@ -1027,7 +1022,7 @@ impl Node {
                         let visual =
                             (!s.geometric_work_limit_hit()).then(|| s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf))).flatten();
                         match visual {
-                            Some(v) => v.union(s.placed_art_box(symbol, art, *xf)),
+                            Some(v) => v.union(s.instance_box(self, symbol, art, *xf)),
                             None => s.placement_bounds_estimate(symbol, art, *xf, Affine::IDENTITY, Some(1.0)),
                         }
                     }

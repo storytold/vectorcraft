@@ -641,7 +641,8 @@ pub(crate) enum PaintExtent {
 }
 
 impl PaintExtent {
-    fn of(paint: &Paint) -> Self {
+    /// The [`PaintExtent`] of `paint`.
+    pub(crate) fn of(paint: &Paint) -> Self {
         match paint {
             Paint::None => PaintExtent::None,
             Paint::Solid { .. } => PaintExtent::Solid,
