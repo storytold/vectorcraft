@@ -6560,7 +6560,8 @@ fn mask_leaves_full_coverage(mask: &vectorcraft_doc::OpacityMask, reach: Rect) -
     }
     let NodeKind::Path { path, live: None, guide: false, .. } = &art.kind else { return false };
     let [outline] = path.subpaths.as_slice() else { return false };
-    let [a, b, c, d] = outline.anchors.as_slice() else { return false };
+    let anchors = outline.anchors.to_vec();
+    let [a, b, c, d] = anchors.as_slice() else { return false };
     let bounds = Rect::from_points(a.p, c.p);
     outline.closed
         && finite(&bounds)
