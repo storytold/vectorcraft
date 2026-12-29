@@ -114,18 +114,32 @@ fn raster_effects_in_live_objects_are_left_out_with_a_warning() {
 
 #[test]
 fn a_lost_shadow_on_a_top_level_layer_is_warned_about_when_it_writes_art() {
-    let cases = [(true, 1.0, 1.0, true), (false, 1.0, 1.0, true), (true, 0.0, 1.0, false), (false, 1.0, 0.0, false)];
-    for (visible, opacity, art_opacity, warned) in cases {
+    let cases = [
+        (false, true, 1.0, 1.0, true),
+        (false, false, 1.0, 1.0, true),
+        (false, true, 0.0, 1.0, false),
+        (false, false, 1.0, 0.0, false),
+        (true, true, 1.0, 1.0, true),
+    ];
+    for (is_template, visible, opacity, art_opacity, warned) in cases {
         let mut doc = Document::new(300.0, 100.0);
         let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), red(), Paint::None);
         square.opacity = art_opacity;
         put(&mut doc, square);
         let layer = Arc::make_mut(&mut doc.layers[0]);
+        if let NodeKind::Layer { template, .. } = &mut layer.kind {
+            *template = is_template;
+        }
         layer.visible = visible;
         layer.opacity = opacity;
         layer.appearance.effects.push(super::effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 0})));
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == RASTER_FX), warned, "{visible}, {opacity}, {art_opacity}: {:?}", out.warnings);
+        assert_eq!(
+            out.warnings.iter().any(|w| w == RASTER_FX),
+            warned,
+            "template {is_template}, {visible}, {opacity}, {art_opacity}: {:?}",
+            out.warnings
+        );
     }
 }
 

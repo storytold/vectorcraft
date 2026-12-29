@@ -453,7 +453,18 @@ impl<'a> Writer<'a> {
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
         // Whether the art of `n` draws is looked at only when it matters.
         let own = vectorcraft_effects::raster_effects_draw(doc, n, true, left, &mut art) && {
-            let drawn = vectorcraft_effects::art_draws(doc, n, false, left, &mut art);
+            // The writer includes the art of template layers.
+            let mut layer;
+            let drawn_art = if n.is_template() {
+                layer = n.clone();
+                if let NodeKind::Layer { template, .. } = &mut layer.kind {
+                    *template = false;
+                }
+                &layer
+            } else {
+                n
+            };
+            let drawn = vectorcraft_effects::art_draws(doc, drawn_art, false, left, &mut art);
             vectorcraft_effects::raster_effects_draw(doc, n, drawn, left, &mut art)
         };
         own || n.type_path_shape().is_some_and(|frame| self.has_raster_effects(&frame))

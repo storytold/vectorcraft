@@ -10630,13 +10630,14 @@ fn without_guides(n: &mut Node) {
     children.iter_mut().for_each(|c| without_guides(Arc::make_mut(c)));
 }
 
-/// Mark the template layers anywhere in `n`, art that a Transform effect is to copy
-/// ([`vectorcraft_doc::NodeExtras::effect_copy`]).
-fn mark_copied_templates(n: &mut Node) {
-    if n.is_template() {
+/// Mark copied template layers and their descendants for ID reassignment. The child walk
+/// skips opacity mask art, whose IDs can be shared.
+fn mark_copied_templates(n: &mut Node, in_template: bool) {
+    let in_template = in_template || n.is_template();
+    if in_template {
         n.extras_mut().effect_copy = true;
     }
-    n.children_mut().into_iter().flatten().for_each(|c| mark_copied_templates(Arc::make_mut(c)));
+    n.children_mut().into_iter().flatten().for_each(|c| mark_copied_templates(Arc::make_mut(c), in_template));
 }
 
 /// Remove the subpaths without anchors ([`crate::distort::drop_empty_subpaths`]) from the paths of `n`
@@ -10737,7 +10738,7 @@ fn copy_art_counting(
     room.set(room.get() + room_for(freed) - 1);
     let mut drawn = original.clone();
     without_guides(&mut drawn);
-    mark_copied_templates(&mut drawn);
+    mark_copied_templates(&mut drawn, false);
     let made_nodes = drawn.count_with_masks();
     let one = made_nodes.saturating_sub(around);
     let steps = placing_work(&drawn);

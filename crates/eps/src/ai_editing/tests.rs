@@ -3048,6 +3048,8 @@ fn a_template_layer_keeps_only_the_original_nested_template_after_transform_copi
     let mut doc = Document::new(100.0, 80.0);
     let mut art = dressed(&mut doc, Some(serde_json::json!({"moveH": 5})), true);
     let notes = art.children_mut().unwrap().pop().unwrap();
+    let notes_id = notes.id;
+    let child_id = notes.children().unwrap()[0].id;
     let path = square(&mut doc, Rect::new(40.0, 20.0, 50.0, 30.0), Color::BLACK);
     let mut group = Node::group(doc.alloc_id(), vec![Arc::new(path), notes]);
     let params = serde_json::json!({"moveH": 5, "copies": 2});
@@ -3059,6 +3061,9 @@ fn a_template_layer_keeps_only_the_original_nested_template_after_transform_copi
     }
     art.children_mut().unwrap().push(Arc::new(outer));
     doc.layers = vec![Arc::new(art)];
+
+    let baked = baked_art(&doc).unwrap();
+    assert_eq!(baked.node(notes_id).unwrap().children().unwrap()[0].id, child_id);
 
     let mut count = 0;
     read_back(&doc).walk(|n| {
