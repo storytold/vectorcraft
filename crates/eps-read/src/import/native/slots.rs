@@ -121,24 +121,20 @@ pub(super) fn hidden_art_note(kinds: BTreeSet<String>) -> Option<String> {
     if kinds.is_empty() {
         return None;
     }
-    let (kinds, more) = few(kinds);
-    Some(if more > 0 {
-        format!("{ART_LEFT_OUT} ({kinds}, {more} more), left out of them")
-    } else {
-        format!("{ART_LEFT_OUT} ({kinds}), left out of them")
-    })
+    let (kinds, n) = few(kinds);
+    Some(if n > 0 { format!("{ART_LEFT_OUT} ({kinds}, {n} more), left out of them") } else { format!("{ART_LEFT_OUT} ({kinds}), left out of them") })
 }
 
 /// The note on the art of layers that show that is left out, which `kinds` name.
 pub(super) fn left_out_art_note(kinds: BTreeSet<String>) -> String {
-    let (kinds, more) = few(kinds);
-    if more > 0 { format!("{SHOWN_ART_LEFT_OUT} ({kinds}, {more} more)") } else { format!("{SHOWN_ART_LEFT_OUT} ({kinds})") }
+    let (kinds, n) = few(kinds);
+    if n > 0 { format!("{SHOWN_ART_LEFT_OUT} ({kinds}, {n} more)") } else { format!("{SHOWN_ART_LEFT_OUT} ({kinds})") }
 }
 
 /// The note on the symbols `names`, which are left out for their type.
 pub(super) fn symbols_note(names: BTreeSet<String>) -> String {
-    let (names, more) = few(names);
-    if more > 0 { format!("{SYMBOLS_LEFT_OUT} ({names}, {more} more)") } else { format!("{SYMBOLS_LEFT_OUT} ({names})") }
+    let (names, n) = few(names);
+    if n > 0 { format!("{SYMBOLS_LEFT_OUT} ({names}, {n} more)") } else { format!("{SYMBOLS_LEFT_OUT} ({names})") }
 }
 
 /// A text slot of the layers.
@@ -915,7 +911,11 @@ fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<B
                 return None;
             }
             if let Some(font) = font {
+                // test-lint: allow repeat-scan-in-loop the list holds at most MAX_FILE_FONTS (64) fonts
                 if !fonts.contains(font) {
+                    if fonts.len() == MAX_FILE_FONTS {
+                        return None;
+                    }
                     fonts.push(font.clone());
                 }
                 if let Some(face) = piece.file_fonts.as_ref().and_then(|f| f.face(&font.key)) {
@@ -926,9 +926,6 @@ fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<B
                 }
             }
         }
-    }
-    if fonts.len() > MAX_FILE_FONTS {
-        return None;
     }
     if fonts.is_empty() {
         return Some(None);

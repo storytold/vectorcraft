@@ -978,7 +978,7 @@ fn each_list_of_the_unknown_ink_warning_is_cut_on_its_own() {
         let (names, inks) = warning.split_once(" to print (inks: ").unwrap_or_else(|| panic!("{warning}"));
         assert!(names.starts_with("there is no ink named `Missing 0`") && inks.starts_with("`Cyan`, "), "{warning}");
         assert_eq!(names.ends_with(" and 2 more"), unknown == 12, "{warning}");
-        assert_eq!(inks.ends_with(" and 3 more)"), spots == 8, "{warning}");
+        assert_eq!(inks.ends_with(" and others)"), spots == 8, "{warning}");
     }
 }
 

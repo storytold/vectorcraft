@@ -2252,7 +2252,7 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
             let total = many.len();
             return Err(match shown_plugins(many) {
                 (names, 0) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names}")),
-                (names, more) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names} and {more} more")),
+                (names, n) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names} and {n} more")),
             });
         }
     };

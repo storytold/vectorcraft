@@ -269,6 +269,20 @@ fn exports_that_draw_type_name_the_type_that_does_not_fit() {
     }
 }
 
+/// An export names every id of a few objects, and the first 20 of more with how many there are besides.
+#[test]
+fn an_export_counts_the_type_that_does_not_fit_past_twenty() {
+    let mut s = session();
+    let mut ids: Vec<String> = vec![];
+    for (count, end) in [(2, ""), (22, " and 2 more")] {
+        ids.extend((ids.len()..count).map(|_| area(&mut s, 100.0, 20.0, "Ab\nCd\nEf\nGh", json!({})).0.to_string()));
+        let named = ids[..count.min(20)].join(", ");
+        let many =
+            format!("{count} text objects don't fit their frames: the text past the end of each frame isn't drawn in the export (ids {named}{end})");
+        assert_eq!(export_overflow(&mut s, "svg", json!({})), [many]);
+    }
+}
+
 /// The clipboard's SVG names copied type that doesn't fit its frame, as an SVG export does. Copy's
 /// formats name it once, and type that fits gives no warning.
 #[test]

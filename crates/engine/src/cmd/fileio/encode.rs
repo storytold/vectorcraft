@@ -2370,22 +2370,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             if links_left_out {
                 enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
             }
-            if !lost_blends.is_empty() {
-                // On one line, whatever the names hold.
-                let names: Vec<String> = lost_blends
-                    .iter()
-                    .map(|n| {
-                        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
-                        if n.chars().nth(MAX_NOTE_NAME).is_some() {
-                            short.push('…');
-                        }
-                        short
-                    })
-                    .collect();
-                let what = super::losses_summary(&names);
-                enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
-            }
+            enc.warnings.extend(lost_blends_warning(&lost_blends));
             enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
             enc.areas = Some(regions);
             return Ok(enc);
@@ -2393,4 +2378,41 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),
     };
     Ok(Encoded::one(bytes))
+}
+
+/// The warning about the layers `lost`, whose blend modes a PSD file does not keep; `None` when there are none. It is
+/// one line, whatever the names hold.
+fn lost_blends_warning(lost: &[String]) -> Option<String> {
+    if lost.is_empty() {
+        return None;
+    }
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let short = |name: &String| {
+        let mut short: String = name.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
+        if name.chars().nth(MAX_NOTE_NAME).is_some() {
+            short.push('…');
+        }
+        short
+    };
+    let names: Vec<String> = lost.iter().map(short).collect();
+    Some(match super::listed_losses(&names) {
+        (what, 0) => format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"),
+        (what, n) => format!("blend modes were lost in the PSD layers: art in {what}; {n} more no longer blends with the layers below it"),
+    })
+}
+
+#[cfg(test)]
+mod lost_blends_tests {
+    use super::lost_blends_warning;
+
+    /// The warning names three layers, and says how many more there are.
+    #[test]
+    fn the_warning_names_three_layers_and_counts_the_rest() {
+        assert_eq!(lost_blends_warning(&[]), None);
+        for (count, listed) in [(3, "art in “a”; “b”; “c” no longer"), (5, "art in “a”; “b”; “c”; 2 more no longer")] {
+            let lost: Vec<String> = ["a", "b", "c", "d", "e"].into_iter().take(count).map(String::from).collect();
+            let warning = lost_blends_warning(&lost).unwrap();
+            assert!(warning.contains(listed), "{warning}");
+        }
+    }
 }

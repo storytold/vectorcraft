@@ -462,11 +462,11 @@ fn turns_warning(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> S
         Leaf::Group(g) => ocgs.list.get(*g).map(|o| o.name.as_str()),
     };
     let all: Vec<&str> = told.values().filter_map(name).collect();
-    let more = all.len().saturating_sub(MAX_NAMED);
+    let n = all.len().saturating_sub(MAX_NAMED);
     // test-lint: allow silent-cut the text ends with how many more names there are
     let shown: Vec<String> = all.iter().take(MAX_NAMED).map(|n| format!("`{}`", n.chars().take(MAX_NAME).collect::<String>())).collect();
     let names = shown.join(", ");
-    if more > 0 { format!("{PAINTED_IN_TURNS} {names} and {more} more") } else { format!("{PAINTED_IN_TURNS} {names}") }
+    if n > 0 { format!("{PAINTED_IN_TURNS} {names} and {n} more") } else { format!("{PAINTED_IN_TURNS} {names}") }
 }
 
 #[cfg(test)]

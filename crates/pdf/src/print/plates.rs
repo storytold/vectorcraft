@@ -113,7 +113,9 @@ pub fn document_inks(doc: &Document, set: &PrintSettings) -> (Vec<PrintInk>, Vec
     let process: Vec<&str> =
         list.iter().filter(|p| !p.spot && options.get(p.name.as_str()).is_some_and(|o| o.convert_to_process)).map(|p| p.name.as_str()).collect();
     if !process.is_empty() {
-        notes.push(process_inks_warning(&process));
+        // A document has four process inks, so the list is never cut short.
+        let (names, _) = few(&process);
+        notes.push(format!("{names} print as process inks already: only spot inks convert to process"));
     }
     (list, notes)
 }
@@ -129,23 +131,13 @@ fn few(all: &[&str]) -> (String, usize) {
 
 /// The warning that the options `unknown` name none of `inks`.
 fn unknown_inks_warning(unknown: &[&str], inks: &[&str]) -> String {
-    let (names, more) = few(unknown);
+    let (names, n) = few(unknown);
     let (inks, others) = few(inks);
-    match (more, others) {
+    match (n, others) {
         (0, 0) => format!("there is no ink named {names} to print (inks: {inks})"),
-        (_, 0) => format!("there is no ink named {names} and {more} more to print (inks: {inks})"),
-        (0, _) => format!("there is no ink named {names} to print (inks: {inks} and {others} more)"),
-        _ => format!("there is no ink named {names} and {more} more to print (inks: {inks} and {others} more)"),
-    }
-}
-
-/// The warning that options ask to convert the process inks `process`.
-fn process_inks_warning(process: &[&str]) -> String {
-    let (names, more) = few(process);
-    if more > 0 {
-        format!("{names} and {more} more print as process inks already: only spot inks convert to process")
-    } else {
-        format!("{names} print as process inks already: only spot inks convert to process")
+        (_, 0) => format!("there is no ink named {names} and {n} more to print (inks: {inks})"),
+        (0, _) => format!("there is no ink named {names} to print (inks: {inks} and others)"),
+        _ => format!("there is no ink named {names} and {n} more to print (inks: {inks} and others)"),
     }
 }
 

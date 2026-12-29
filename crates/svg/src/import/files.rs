@@ -391,10 +391,10 @@ pub(in crate::import) fn embedded_note(names: &BTreeSet<&str>) -> Option<String>
     if names.is_empty() {
         return None;
     }
-    let more = names.len().saturating_sub(MAX_NAMED);
+    let n = names.len().saturating_sub(MAX_NAMED);
     // test-lint: allow silent-cut the text ends with how many more files there are
     let names = names.iter().take(MAX_NAMED).copied().collect::<Vec<&str>>().join(", ");
-    Some(if more > 0 { format!("{EMBEDDED_IN_FILTERS}{names} and {more} more") } else { format!("{EMBEDDED_IN_FILTERS}{names}") })
+    Some(if n > 0 { format!("{EMBEDDED_IN_FILTERS}{names} and {n} more") } else { format!("{EMBEDDED_IN_FILTERS}{names}") })
 }
 
 enum DataUrl {

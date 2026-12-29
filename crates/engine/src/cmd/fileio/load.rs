@@ -4610,13 +4610,20 @@ pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
 fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
-    let what = losses_summary(losses);
-    bad(
-        cmd,
-        format!(
-            "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+    match listed_losses(losses) {
+        (what, 0) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
         ),
-    )
+        (what, n) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}; {n} more): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
+        ),
+    }
 }
 
 /// The files the document was read from and what reading each left out, when a write to one of them
@@ -4649,13 +4656,19 @@ pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) ->
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
 
-/// Up to three of `losses`, quoted, and how many more.
+/// Up to three of `losses`, quoted, and how many more, as one English text.
 pub fn losses_summary(losses: &[String]) -> String {
-    let mut what = losses.iter().take(3).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
-    if losses.len() > 3 {
-        what.push_str(&format!("; {} more", losses.len() - 3));
+    match listed_losses(losses) {
+        (what, 0) => what,
+        (what, more) => format!("{what}; {more} more"),
     }
-    what
+}
+
+/// Up to three of `losses`, quoted, and how many more there are, for a message that has a wording for each case.
+pub(crate) fn listed_losses(losses: &[String]) -> (String, usize) {
+    const NAMED: usize = 3;
+    let what = losses.iter().take(NAMED).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
+    (what, losses.len().saturating_sub(NAMED))
 }
 
 /// The real path of the file at `path` when it is there. An export makes the folders its files go
