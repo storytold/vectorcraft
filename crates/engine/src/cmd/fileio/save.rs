@@ -1993,7 +1993,9 @@ fn save_to_new_names_after(
     // The checks before a write refuse a folder, a read-only file or a link out of the folders a
     // caller may write in with errors of their own, also when it came late. Once a file is written,
     // only the name of the file that failed explains the error: it can be taken before its write began
-    // or before the check that refused it.
+    // or before the check that refused it. While nothing is written, any name taken means that the copy
+    // cannot have this number, also when another file was refused: a refusal with another cause comes back
+    // when the caller tries the next one.
     let failed_name_taken = || last.as_ref().is_some_and(|(path, was_taken)| left.contains(path) && (*was_taken || taken(path)));
     let came_late = || if none_written { left.iter().any(|path| taken(path)) } else { failed_name_taken() };
     let late = late || (!matches!(error, crate::EngineError::Cancelled) && came_late());
@@ -2004,8 +2006,8 @@ fn save_to_new_names_after(
 }
 
 /// [`save`] to files, once `stop` has seen their paths ([`SaveJob::write_streamed_unless`]): when it
-/// returns a value, nothing is written, the document stays as it is, and that value is returned.
-/// `before_write` is called with the path of each file right before it is written.
+/// returns a value, nothing is written, the document does not count as saved, and that value is returned.
+/// A tool edit that was still pending is committed by then ([`save_job`]). `before_write` is called with the path of each file right before it is written.
 fn save_unless(
     s: &mut Session,
     mode: SaveMode,
