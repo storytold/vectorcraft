@@ -4218,7 +4218,7 @@ impl Writer<'_> {
         made
     }
 
-    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places, with the
+    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places by `xf`, with the
     /// instance's own changes and stain, and how many more objects its type may be written as. On the
     /// layers ([`Self::on_live_layers`]) it is the art before baking changed its type
     /// ([`Self::unbaked_art`]): that type is baked where the instance puts it ([`Self::placed_type`]), as
@@ -4227,10 +4227,10 @@ impl Writer<'_> {
     /// ([`Self::unbaked_instance_art`]) and zero for the second value. The writer charges the objects
     /// that [`Self::baked_where_placed`] adds after baking. The art has short names for the long ones
     /// ([`Self::art_to_copy`]).
-    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Node, u64, bool) {
+    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, xf: Affine, sliced: bool) -> (Node, u64, bool) {
         let cells = if sliced { 9 } else { 1 };
         let (art, baked) = if self.on_live_layers() { self.unbaked_art(symbol, art) } else { (art.clone(), 0) };
-        let made = match self.unbaked_instance_art(n, symbol, &art, sliced) {
+        let made = match self.unbaked_instance_art(n, symbol, &art, xf, sliced) {
             Some(live) => (live, 0, true),
             None => (vectorcraft_brush::instance_art(&self.art_to_copy(&art), n), baked.saturating_mul(cells), false),
         };
