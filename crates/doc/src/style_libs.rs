@@ -1121,15 +1121,22 @@ mod tests {
         assert!(gp.swatch.is_none() && gp.gradient.stops.iter().all(|s| s.swatch.is_none() && s.tint == 1.0));
     }
 
-    /// A style read from a file that gives it an id and a swatch link has neither, and keeps the color it shows.
+    /// A style read from a file that gives it an id, a linked fill and a linked stroke gradient has no id and no links, and
+    /// keeps the colors it shows.
     #[test]
     fn a_style_read_from_a_file_is_unlinked_from_its_swatches() {
         let ink = Paint::Solid { color: hex("#ff8080"), swatch: Some("Red".into()), tint: 0.5 };
-        let mut linked = GraphicStyle::new("Linked", Appearance::basic(ink, Paint::None, 1.0));
+        let mut gp = GradientPaint::new(gradient(GradientKind::Linear, &[(0.0, "#ff0000", 1.0), (1.0, "#8080ff", 1.0)]));
+        let plain = Paint::Gradient(Box::new(gp.clone()));
+        gp.swatch = Some("Sunset".into());
+        gp.gradient.stops[0].set_color(hex("#ff0000"), Some(("Red".into(), 1.0)));
+        gp.gradient.stops[1].set_color(hex("#8080ff"), Some(("Blue".into(), 0.5)));
+        let mut linked = GraphicStyle::new("Linked", Appearance::basic(ink, Paint::Gradient(Box::new(gp)), 1.0));
         linked.id = 9;
         let lib = read(&write(&StyleLibrary { name: "Mine".into(), styles: vec![linked], ..Default::default() }), "Mine").unwrap();
         let style = lib.style("Linked").unwrap();
         assert_eq!((style.id, style.appearance.fill_paint()), (0, Paint::solid(hex("#ff8080"))));
+        assert_eq!(style.appearance.stroke_paint(), plain);
     }
 
     /// A pattern tile's art, unlinked in a library taken from a document or read from a file that has the links, names no
