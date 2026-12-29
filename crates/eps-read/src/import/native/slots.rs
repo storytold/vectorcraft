@@ -1000,10 +1000,10 @@ pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
 
 /// The visible glyphs of an already laid-out path frame, including the text and its strokes.
 pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, laid: &vectorcraft_text::TextLayout) -> Option<Rect> {
-    let o = node.appearance.outset().max(text.char_stroke_outset());
+    let (own, chars) = (node.appearance.outset(), text.char_stroke_outsets());
     Some(laid.bounds)
         .filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite())
-        .map(|b| text.xf.transform_rect_bbox(b).inflate(o, o))
+        .map(|b| text.xf.transform_rect_bbox(b).inflate(own.max(chars.x), own.max(chars.y)))
         .filter(|b| !b.is_zero_area() && b.is_finite())
 }
 
@@ -1071,6 +1071,28 @@ mod tests {
         assert!(right.x1 < anchor + 20.0 && (right.width() - left.width()).abs() < 1.0, "{right:?}");
         assert!((centered.center().x - anchor).abs() < 20.0 && (centered.width() - left.width()).abs() < 1.0, "{centered:?}");
         assert!(down.height() > 2.0 * down.width() && down.height() > 100.0, "{down:?}");
+    }
+
+    /// The strokes of characters on a path that are three times as wide as they are tall reach three
+    /// times as far beside the glyphs as above them.
+    #[test]
+    fn the_box_of_unevenly_scaled_type_on_a_path_follows_its_strokes_in_each_direction() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+        let boxed = |stroke: Paint| {
+            let mut t = TextObject::point(Point::ZERO, "TOP", CharStyle { size: 30.0, stroke, stroke_width: 4.0, ..CharStyle::default() });
+            t.xf = craft_geom::Affine::scale_non_uniform(3.0, 1.0);
+            let points = [Point::new(5.0, 100.0), Point::new(195.0, 100.0)];
+            t.kind = TextKind::OnPath { path: PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            let node = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
+            path_glyph_box(&node, &t, &laid).expect("the glyphs have a box")
+        };
+        let (plain, stroked) = (boxed(Paint::None), boxed(Paint::solid(Color::BLACK)));
+        let past = [plain.x0 - stroked.x0, plain.y0 - stroked.y0, stroked.x1 - plain.x1, stroked.y1 - plain.y1];
+        for (side, want) in past.into_iter().zip([6.0, 2.0, 6.0, 2.0]) {
+            assert!((side - want).abs() < 1e-9, "{side}, not {want}, of {past:?}");
+        }
     }
 
     /// Text in the same place, with a stroke before and after it, is one text object where all of it

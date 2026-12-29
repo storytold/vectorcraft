@@ -9273,6 +9273,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "svgtypes 0.16.2",
+ "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-plugins",

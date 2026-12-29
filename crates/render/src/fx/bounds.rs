@@ -801,10 +801,14 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     if is_container(n) || matches!(n.kind, NodeKind::Text(_)) && outlines_type(n) {
         return Some(b);
     }
+    // A stroke of no weight gives its effects nothing to spread, unless they create pixels themselves.
     let mut items =
-        n.appearance.items.iter().enumerate().filter(|(_, i)| paints(i) && !effects::raster_effects(item_effects(i)).is_empty()).peekable();
+        n.appearance.items.iter().enumerate().filter(|(_, i)| effects::draws(i) && !effects::raster_effects(item_effects(i)).is_empty()).peekable();
     if items.peek().is_none() {
         return Some(b);
+    }
+    if let Some(rows) = type_rows_bounds(symbols, n, b) {
+        return craft_geom::union_opt(Some(b), rows);
     }
     let own;
     let ran = match ran {
@@ -822,6 +826,21 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
             })
             .fold(b, |acc, r| acc.union(r)),
     )
+}
+
+/// The box of what the own fills and strokes of type `n` that have raster effects paint with those
+/// effects, which start from the letters and bars that each one paints ([`effects::TypeRows`]). `art` is
+/// the box of the type's art. `Some(None)` when nothing in the type draws. `None` for any other object.
+fn type_rows_bounds(symbols: &SymbolBoxes, n: &Node, art: Rect) -> Option<Option<Rect>> {
+    let rows = effects::TypeRows::of(symbols, n)?;
+    let painted = n.appearance.items.iter().filter(|i| effects::draws(i)).filter_map(|item| {
+        let raster = item_raster(n, item);
+        if raster.is_empty() {
+            return None;
+        }
+        Some(spread(symbols, &raster, rows.painted(item, art)?))
+    });
+    Some(painted.reduce(|a, b| a.union(b)))
 }
 
 /// The area in which an inverted Vector Halftone of an object fills blank paper with dots
@@ -1100,7 +1119,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             // paint-generating effects still need their source geometry.
             if art.clips() {
                 let past = letters_past(symbols, n, piece);
-                let shown = art.visual_bounds_with(symbols).map(|b| b.inflate(past, past));
+                let shown = clipped_visual_bounds(symbols, art).map(|b| b.inflate(past, past));
                 let letters = if piece.is_none() { letters_box(symbols, art) } else { None };
                 craft_geom::union_opt(craft_geom::union_opt(shown, letters), clip_paint_reach(symbols, art))
             } else {
@@ -1241,7 +1260,24 @@ fn clip_paint_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effects::clip_paint_effects(n).iter().fold(None, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
 }
 
-/// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]) and those of
+/// The visual bounds of `n` ([`Node::visual_bounds_with`]). A clip group or clipping layer whose clipping
+/// path has geometry effects is measured by the region it clips to with them
+/// ([`effects::moved_clip_region`]) and by what that path paints outside the clip, as nothing is drawn at
+/// the path's own place. One with a Pathfinder effect, which draws the effect's result without its clip,
+/// and one that clips to nothing keep their visual bounds.
+fn clipped_visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let moved = || {
+        let clip = n.clipping_path().filter(|_| !effects::has_pathfinder(n))?;
+        let region = || effects::moved_clip_region(clip).map(|(path, _)| path.bounding_box());
+        let region = if clips_undrawn_art(n) { effects::measuring_effects(region) } else { region() }?;
+        let paint = if clip.visible { clip.clip_paint() } else { Default::default() };
+        let parts = [paint.background, paint.stroke];
+        Some(parts.iter().flatten().fold(region, |b, part| painted_reach(symbols, part).map_or(b, |r| b.union(r))))
+    };
+    moved().or_else(|| n.visual_bounds_with(symbols))
+}
+
+/// [`shape_bounds`] of `n` measured by its visual bounds ([`clipped_visual_bounds`]) and those of
 /// its type path with effects ([`type_path_fx`]), grown by how far the effects in a symbol
 /// instance's art and a live object's content paint past them, and to hold a blend's steps and a
 /// repeat's copies where they are placed ([`placed_drawn_bounds`]) and what a clipping path paints
@@ -1254,7 +1290,7 @@ fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -
         return effects::measuring_effects(|| own_drawn_box(symbols, n));
     }
     let type_art = piece.unwrap_or(TypeArt::Live);
-    let b = craft_geom::union_opt(n.visual_bounds_with(symbols), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
+    let b = craft_geom::union_opt(clipped_visual_bounds(symbols, n), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
     let a = outlined_art_effects_reach(symbols, n, false, type_art).max(live_content_reach(symbols, n, false, type_art));
     let letters = letters_past(symbols, n, piece);
     let a = if n.clips() { a + letters } else { a.max(letters) };
@@ -1402,7 +1438,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
             let evaluated = effects::has_container_appearance(art).then(|| effects::measuring_three_d_members(evaluate)).flatten();
             let g = evaluated.as_ref().unwrap_or(art);
             if g.clips() {
-                return craft_geom::union_opt(g.visual_bounds_with(symbols), clip_paint_reach(symbols, g));
+                return craft_geom::union_opt(clipped_visual_bounds(symbols, g), clip_paint_reach(symbols, g));
             }
             g.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, pieces_within(symbols, c, depth, budget, drawn)))
         }
@@ -1422,7 +1458,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
                 None => art.visual_bounds_with(symbols),
             }
         }
-        _ => craft_geom::union_opt(art.visual_bounds_with(symbols), clip_paint_reach(symbols, art)),
+        _ => craft_geom::union_opt(clipped_visual_bounds(symbols, art), clip_paint_reach(symbols, art)),
     }
 }
 
@@ -2205,7 +2241,10 @@ fn container_cull_bounds(
     let b = if art.clips() {
         match letters_clip_bounds(symbols, art, after_reshape, painted_results, work) {
             Some(b) => b,
-            None => art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b, work.drawn)),
+            None => {
+                let b = if work.drawn { clipped_visual_bounds(symbols, art) } else { art.visual_bounds_with(symbols) };
+                b.map(|b| with_clip_region(symbols, art, b, work.drawn))
+            }
         }
     } else {
         art.children()?
@@ -2798,9 +2837,10 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 }
 
 /// [`plain_cull_bounds`], and with `drawn` without the room for miter spikes that the strokes of
-/// the type in `n` do not have ([`own_drawn_box`]).
+/// the type in `n` do not have ([`own_drawn_box`]) and without the place that geometry effects move a
+/// clipping path from ([`clipped_visual_bounds`]).
 fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect> {
-    let b = n.visual_bounds_with(symbols)?;
+    let b = if drawn { clipped_visual_bounds(symbols, n) } else { n.visual_bounds_with(symbols) }?;
     let b = match &n.kind {
         NodeKind::Text(_) if drawn => return effects::measuring_effects(|| own_drawn_box(symbols, n)),
         NodeKind::Text(t) => {
@@ -2823,17 +2863,21 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect plug-ins paint
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
-    // An effect that can't be applied on a clipping path does not count when neither the path nor what
-    // it clips draws anything.
-    if effects::requires_whole_effects()
+    if clips_undrawn_art(n) {
+        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
+    }
+    clip_region_bounds(symbols, n, b, drawn)
+}
+
+/// Is `n` a clip group or clipping layer in which neither the clipping path nor what it clips draws
+/// anything, while an evaluation requires whole effects? An effect that can't be applied on that clipping
+/// path does not count then.
+fn clips_undrawn_art(n: &Node) -> bool {
+    effects::requires_whole_effects()
         && n.clips()
         && !n.knocks_out(false)
         && !has_object_fx(n)
         && !crate::node_checks::members_may_draw(n, false, &|_| false)
-    {
-        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
-    }
-    clip_region_bounds(symbols, n, b, drawn)
 }
 
 /// [`with_clip_region`], where every effect that can't be applied counts.
@@ -4316,9 +4360,7 @@ fn outlines_type(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Envelope { .. } => true,
         // Revolve builds no art from type.
-        NodeKind::Text(_) => {
-            effects::has_geometry(own) || n.projection().is_some() || effects::has_item_geometry(n) || effects::has_solid(n) || n.combines_letters()
-        }
+        NodeKind::Text(_) => effects::reshapes_letters(n),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let cuts = || effects::cuts_members(n);
             // A 3D effect on one of its own fills or strokes leaves its members as they are.
@@ -6180,6 +6222,8 @@ mod tests {
         let mut doc = Document::new(200.0, 200.0);
         let mut lettering = stroked_type(1, "I");
         lettering.appearance.items.push(shadowed_fill());
+        let NodeKind::Text(t) = &mut lettering.kind else { panic!("type") };
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
         doc.symbols.push(vectorcraft_doc::Symbol { name: "Letter".into(), dynamic: false, art: Arc::new(lettering.clone()) });
         let symbols = doc.symbol_boxes();
         let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
@@ -6188,9 +6232,41 @@ mod tests {
         for (what, member) in [("type", lettering), ("symbol instance", instance)] {
             let [(_, envelope), ..] = live_holders(&member);
             let (drawn, culled) = reaches(&symbols, &envelope);
-            assert!(drawn >= 20.0 - 1e-6, "{what}: the shadow of 20 is measured: {drawn}");
+            // The shadow of 20 falls from the letters of the fill, and the type's box already holds the
+            // 4 pt that their stroke paints around them.
+            assert!((16.0 - 1e-6..20.0 - 1e-6).contains(&drawn), "{what}: the shadow of 20 counts from the letters: {drawn}");
             assert!(culled >= spikes.max(drawn) - 1e-6, "{what}: culling leaves {culled} for spikes of {spikes} and paint {drawn} past the type");
         }
+    }
+
+    /// A shadow on type's own fill falls from the letters, not from the painted frame around them or the
+    /// strokes of the characters: it widens the drawn box only on the sides where it passes them.
+    #[test]
+    fn the_shadow_of_a_fill_of_type_is_measured_from_the_letters_and_not_from_their_frame() {
+        let _fonts = fonts_steady();
+        let doc = Document::new(400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        let frame = Rect::new(20.0, 20.0, 320.0, 320.0);
+        let drawn = |x: Option<f64>| {
+            let mut n = plain_type(1, "I");
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.xf = Affine::IDENTITY;
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            t.type_path_paint = Some(Box::new(Appearance::basic(black, vectorcraft_color::Paint::None, 0.0)));
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+            n.appearance.items.push(fill_with(x.map(shadow).into_iter().collect()));
+            drawn_bounds(&symbols, &n).unwrap()
+        };
+        let (plain, near_shadow, far_shadow) = with_fonts_unchanged(|| (drawn(None), drawn(Some(20.0)), drawn(Some(300.0))));
+        assert!(near(plain, frame), "the painted frame holds the letters: {plain:?}");
+        // The letters start at the top left corner of the frame, and the shadow is measured on all sides.
+        assert!(near_shadow.x0 < frame.x0 - 10.0, "the shadow passes the left side: {near_shadow:?}");
+        assert!((near_shadow.x1 - frame.x1).abs() < 1e-6, "the shadow ends inside the right side: {near_shadow:?}");
+        assert!((near_shadow.y1 - frame.y1).abs() < 1e-6, "the shadow ends inside the bottom: {near_shadow:?}");
+        // From the letters, which end less than 100 pt into the frame.
+        let past = far_shadow.x1 - frame.x1;
+        assert!(past > 1.0 && past < 100.0, "a shadow of 300 pt passes the right side by {past}");
     }
 
     /// The effects of separate objects in a symbol's art each reach from their own object: a

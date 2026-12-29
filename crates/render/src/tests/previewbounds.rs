@@ -971,6 +971,139 @@ fn an_image_ends_at_the_strokes_of_a_placed_instance() {
     }
 }
 
+/// A Transform effect moves a clipping path 150 pt to the right of its own place at x 40 to 100. The
+/// clip group is measured where the moved path clips, on its own and as the image of a Rasterize on
+/// white, its own or that of a group around it, and nothing is painted or measured at the first place.
+#[test]
+fn a_clip_group_is_measured_where_its_moved_clipping_path_clips() {
+    for (weight, expected) in [(0.0, Rect::new(190.0, 40.0, 250.0, 100.0)), (10.0, Rect::new(185.0, 35.0, 255.0, 105.0))] {
+        for (what, own, around) in [("alone", false, false), ("with a Rasterize", true, false), ("in a group with a Rasterize", false, true)] {
+            let mut d = doc();
+            let look = if weight > 0.0 { Appearance::basic(Paint::None, black(), weight) } else { Appearance::default() };
+            let clip = path(&mut d, shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 100.0)), look);
+            let clip = with(clip, &[effect("distort.transform", json!({"moveH": 150}))]);
+            let art = square(&mut d, 20.0, 20.0, 300.0);
+            let mut g = group(&mut d, vec![clip, art]);
+            g.set_clips(true);
+            let image = [rasterize(true, false, 0.0)];
+            let g = if own { with(g, &image) } else { g };
+            let n = if around { with(group(&mut d, vec![g]), &image) } else { g };
+            let drawn = crate::drawn_bounds(&d, &n).unwrap();
+            let what = format!("{what}, stroke {weight}");
+            assert!(near(drawn, expected, 1e-6), "{what}, drawn: {drawn:?}");
+            let measured = assert_measured_as_painted(d, n, 1e-6, &what);
+            assert!(near(measured, expected, 1e-6), "{what}: {measured:?}");
+        }
+    }
+}
+
+/// A black 1 pt stroke with a round 40 pt nib, which becomes a brush of `d`.
+fn wide_nib(d: &mut Document) -> Appearance {
+    let mut brushes = vectorcraft_brush::library(d);
+    let round = brushes.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = round else { panic!("the 3 pt. Round brush") };
+    nib.size = 40.0;
+    vectorcraft_brush::store(d, &brushes);
+    let mut look = Appearance::basic(Paint::None, black(), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    look
+}
+
+/// A 1 pt line under a round 40 pt nib. The image of a Rasterize on white holds the 40 pt wide brush
+/// art, on the line itself, around a group and around a symbol instance, and so does the image around a
+/// shadow of the stroke.
+#[test]
+fn an_image_holds_the_brush_art_of_a_stroke() {
+    for shadowed in [false, true] {
+        for holder in ["none", "group", "instance"] {
+            let mut d = doc();
+            let mut look = wide_nib(&mut d);
+            if shadowed {
+                look.stroke_mut().unwrap().effects = vec![shadow(0.0, 60.0)];
+            }
+            let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+            let image = [rasterize(true, false, 0.0)];
+            let n = match holder {
+                "none" => line,
+                "group" => group(&mut d, vec![line]),
+                _ => {
+                    let placed = instance(&mut d, line, Affine::IDENTITY);
+                    group(&mut d, vec![placed])
+                }
+            };
+            let n = with(n, &image);
+            let what = format!("holder {holder}, shadowed {shadowed}");
+            let measured = assert_measured_as_painted(d, n, 1.0, &what);
+            // The shadow gives the image 60 pt more on every side.
+            let room = if shadowed { 60.0 } else { 0.0 };
+            let expected = Rect::new(80.0, 180.0, 220.0, 220.0).inflate(room, room);
+            assert!(near(measured, expected, 1.0), "{what}: {measured:?}, not {expected:?}");
+        }
+    }
+}
+
+/// The image of a Rasterize on white has no room for the brush art of a line at 0% opacity.
+#[test]
+fn an_image_leaves_out_brush_art_at_zero_object_opacity() {
+    let mut d = doc();
+    let look = wide_nib(&mut d);
+    let mut line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+    line.opacity = 0.0;
+    let square = square(&mut d, 140.0, 165.0, 10.0);
+    let n = with(group(&mut d, vec![square, line]), &[rasterize(true, false, 0.0)]);
+    assert_measured_as_painted(d, n, 1.0, "a brushed line at 0% object opacity");
+}
+
+/// A Rasterize on white holds the shadows of visible scatter brush art, including art with Outline
+/// Stroke. Members at zero opacity contribute no shadow to the image.
+#[test]
+fn an_image_holds_the_shadows_of_scatter_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    for (outline, zero_opacity) in [(false, false), (true, false), (false, true)] {
+        let mut d = doc();
+        let mut art = square(&mut d, -5.0, -5.0, 10.0);
+        if outline {
+            art.appearance = Appearance::basic(black(), black(), 2.0);
+            art.appearance.effects.push(effect("path.outlineStroke", json!({"onArt": true})));
+        }
+        art.appearance.effects.push(shadow(0.0, 60.0));
+        if zero_opacity {
+            art.opacity = 0.0;
+            let shown = square(&mut d, -5.0, -5.0, 10.0);
+            art = group(&mut d, vec![shown, art]);
+        }
+        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Squares".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, black(), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Squares".into());
+        let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+        let n = with(line, &[rasterize(true, false, 0.0)]);
+        let id = insert(&mut d, n);
+        let drawn = painted(&d).unwrap();
+        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+        if zero_opacity {
+            assert!(drawn.y1 < 230.0 && measured.y1 < 230.0, "zero opacity: painted {drawn:?}, measured {measured:?}");
+        } else {
+            // The shadows extend at least to y 265.
+            assert!(drawn.y1 > 264.0 && measured.y1 > 264.0, "outline {outline}: painted {drawn:?}, measured {measured:?}");
+        }
+    }
+}
+
+/// A Transform effect that doubles a brushed line doubles the offset of its stroke's shadow too, and the
+/// image of a Rasterize on white has room for it.
+#[test]
+fn an_image_holds_the_scaled_shadow_of_a_brushed_stroke() {
+    let mut d = doc();
+    let mut look = wide_nib(&mut d);
+    look.stroke_mut().unwrap().effects = vec![shadow(0.0, 30.0)];
+    let line = path(&mut d, shapes::line((160.0, 200.0).into(), (240.0, 200.0).into()), look);
+    let scale = effect("distort.transform", json!({"scaleH": 200, "scaleV": 200}));
+    let n = with(line, &[scale, rasterize(true, false, 0.0)]);
+    assert_measured_as_painted(d, n, 1.0, "a brushed stroke's shadow with twice the offset");
+}
+
 #[test]
 fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     for geometry in [false, true] {
@@ -1549,6 +1682,79 @@ fn type_with_a_shadow_on_its_own_fill_measures_as_it_is_painted() {
         let past = measured.y1 - editing.y1;
         assert!(if hidden_effect || hidden_fill { past.abs() <= 1.0 } else { past > 30.0 }, "{what}: {measured:?}, {editing:?}");
     }
+}
+
+/// The image that a Rasterize on white makes of type has the room of the shadows on the type's own fills
+/// and strokes. They fall from the letters, and not from the strokes of the characters or the painted
+/// frame around the letters. Blanks cast none.
+#[test]
+fn an_image_of_type_has_the_room_of_the_shadows_around_its_letters() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let frame = Rect::new(40.0, 40.0, 340.0, 340.0);
+    for (what, text, characters, framed, stroke) in [
+        ("point type with stroked characters", "HI", 8.0, false, 0.0),
+        ("a word in the corner of a painted frame", "HI", 0.0, true, 0.0),
+        ("blanks in a painted frame", "   ", 0.0, true, 0.0),
+        ("point type with stroked characters and a stroke of its own", "HI", 8.0, false, 6.0),
+    ] {
+        let paint = if characters > 0.0 { black() } else { Paint::None };
+        let style = vectorcraft_doc::CharStyle { stroke: paint, stroke_width: characters, ..Default::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(100.0, 100.0), text, style);
+        if framed {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(black(), Paint::None, 0.0)));
+        }
+        let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t);
+        t.cached_bounds = Some(layout.bounds);
+        t.cached_ink = Some((layout.bounds, ink));
+        let letters = t.xf.transform_rect_bbox(layout.bounds);
+        let mut d = doc();
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut row = if stroke > 0.0 {
+            // Round joins reach half the width, and miter joins could reach further.
+            let join = vectorcraft_doc::LineJoin::Round;
+            AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer { join, ..vectorcraft_doc::StrokeLayer::new(black(), stroke) })
+        } else {
+            AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black()))
+        };
+        *row.effects_mut() = vec![shadow(20.0, 0.0)];
+        n.appearance.items = vec![row];
+        let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1.5, what);
+        // The room is as wide on each side as the shadow is long, past the letters and the row's stroke.
+        let shadowed = letters.inflate(20.0 + stroke / 2.0, 20.0 + stroke / 2.0);
+        let art = if framed { frame } else { letters.inflate(characters / 2.0, characters / 2.0) };
+        let expected = if ink.is_some() { art.union(shadowed) } else { art };
+        assert!(near(measured, expected, 1.5), "{what}: {measured:?}, not {expected:?}");
+    }
+}
+
+/// A stroke of no weight draws nothing for its shadow to fall from, so the image that a Rasterize on
+/// white makes of the object has no room for that shadow.
+#[test]
+fn a_shadow_on_a_stroke_of_no_weight_gives_an_image_no_room() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let weightless = || {
+        let mut row = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 0.0));
+        *row.effects_mut() = vec![shadow(60.0, 0.0)];
+        row
+    };
+    let mut d = doc();
+    let mut n = square(&mut d, 150.0, 150.0, 40.0);
+    n.appearance.items.push(weightless());
+    let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1e-6, "a path");
+    assert!(near(measured, Rect::new(150.0, 150.0, 190.0, 190.0), 1e-6), "a path: {measured:?}");
+
+    let mut t = vectorcraft_doc::TextObject::point(Point::new(150.0, 150.0), "HI", vectorcraft_doc::CharStyle::default());
+    let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t);
+    t.cached_bounds = Some(layout.bounds);
+    t.cached_ink = Some((layout.bounds, ink));
+    let letters = t.xf.transform_rect_bbox(layout.bounds);
+    let mut d = doc();
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    n.appearance.items = vec![weightless()];
+    let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1.5, "type");
+    assert!(near(measured, letters, 1.5), "type: {measured:?}, not {letters:?}");
 }
 
 /// A stroke of no weight with a Rasterize on white measures as the image it paints, over the box of

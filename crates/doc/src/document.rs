@@ -397,7 +397,7 @@ impl Document {
             metadata: DocMetadata::default(),
             raster_effects: RasterEffectsSettings::default(),
             last_view: None,
-            transparency_grid: false,
+            transparency_grid: None,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
@@ -461,6 +461,10 @@ impl Document {
     /// a new link ([`Self::link_given`]).
     pub fn set_fresh_id(&mut self, n: &mut Node) {
         n.id = self.alloc_id();
+        // Only art with the id 0 uses the flag.
+        if let Some(extras) = n.extras_if_any() {
+            extras.clip_apart = false;
+        }
         let linked = match &n.kind {
             NodeKind::Image(im) => im.link.is_some(),
             NodeKind::PlacedDocument(_) => true,
