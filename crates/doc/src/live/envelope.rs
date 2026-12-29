@@ -556,7 +556,7 @@ fn geometric_of_sources(n: &Node, symbols: &SymbolBoxes, laid_out_again: bool) -
 }
 
 /// Whether an envelope in `n`, or `n` itself, holds a symbol instance.
-fn holds_enveloped_instances(n: &Node) -> bool {
+pub(crate) fn holds_enveloped_instances(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Envelope { content, .. } => content.iter().any(|c| crate::inline::holds_instances(c)),
         _ => n.children().into_iter().flatten().any(|c| holds_enveloped_instances(c)),

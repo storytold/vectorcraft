@@ -18206,6 +18206,12 @@ graph's design copies when the graph or an object around it is selected, not whe
 Corners that equal the corners of the box being warped (`from`, or the selection's bounds) change nothing and add no undo step. This angle rule is
 VectorCraft's own.
 
+An envelope, a repeat and other live objects have no points of their own to warp, so each one moves as a whole, with
+the affine map that is closest to the warp at the center of the art it draws. An envelope can draw the art of a symbol
+instance past its own shape, and that art counts, also when the envelope is in a repeat. If the art reaches past the
+warp's horizon or to within 1 pt of it, the object counts by the shapes of its envelopes. This rule is VectorCraft's
+own.
+
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
 ```

@@ -166,13 +166,25 @@ pub fn bounds_by_art(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     bounds_without_art(n, symbols, &|c| is_behind(c, symbols))
 }
 
+/// [`bounds_by_art`] with each envelope in `n` measured where it draws the art of its symbol instances,
+/// which can be past its own shape ([`Node::drawn_geometric_bounds_with`]).
+pub fn bounds_where_drawn(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    without_art(n, symbols, &|c| is_behind(c, symbols), |n| n.drawn_geometric_bounds_with(symbols))
+}
+
 /// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
 /// [`Node::geometric_bounds`] measures it where `left_out` holds for it.
 fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    without_art(n, symbols, left_out, |n| n.geometric_bounds_with(symbols))
+}
+
+/// What `measure` gives for `n` when the symbol instances in it that `left_out` holds for have no art
+/// in `symbols`.
+fn without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool, measure: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rect> {
     let mut any = false;
     n.walk(&mut |c| any |= left_out(c));
     if !any {
-        return n.geometric_bounds_with(symbols);
+        return measure(n);
     }
     // An instance of a symbol the document does not have is measured as `Node::geometric_bounds`
     // measures every instance.
@@ -182,7 +194,7 @@ fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) 
     }
     let mut n = n.clone();
     leave_out_art(&mut n, left_out, &missing, symbols.document());
-    n.geometric_bounds_with(symbols)
+    measure(&n)
 }
 
 /// Whether `n` is a symbol instance whose projection puts part of its art behind the viewer.

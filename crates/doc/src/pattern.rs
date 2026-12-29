@@ -6847,6 +6847,8 @@ mod tests {
         let symbols = doc.symbol_boxes();
         assert_eq!(crate::live::geometric_with_drawn_envelopes(&row, &symbols), Some(Rect::new(0.0, 0.0, 80.0, 10.0)));
         assert_eq!(row.geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 60.0, 10.0)));
+        // Without an envelope in it, the box with drawn envelopes is the same one.
+        assert_eq!(row.drawn_geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 60.0, 10.0)));
     }
 
     /// Three nested Radial Repeats of 30 copies each, round a row of three tiles: 27,000 rows.

@@ -1992,6 +1992,91 @@ fn distort_maps_a_repeat_or_blend_of_instances_about_their_symbols_art() {
     }
 }
 
+/// An envelope that draws `content` on `surface`.
+fn mesh_envelope(d: &mut vectorcraft_doc::Document, content: Node, surface: Rect) -> Node {
+    let corners = [(surface.x0, surface.y0), (surface.x1, surface.y0), (surface.x0, surface.y1), (surface.x1, surface.y1)];
+    let kind = vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points: corners.map(Point::from).to_vec(), handles: vec![] };
+    let kind = vectorcraft_doc::NodeKind::Envelope {
+        content: vec![std::sync::Arc::new(content)],
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    Node::new(d.alloc_id(), kind)
+}
+
+/// An envelope that draws the art of a symbol instance past its own shape takes the warp's affine
+/// approximation at the center of that art, alone, in a group and in a repeat: the art goes where a
+/// live object of a plain path in the same place goes.
+#[test]
+fn distort_maps_an_envelope_about_the_symbol_art_it_draws() {
+    let drawn_box = |s: &Session, id: NodeId| {
+        let doc = &s.doc().unwrap().doc;
+        doc.node(id).unwrap().drawn_geometric_bounds_with(&doc.symbol_boxes()).unwrap()
+    };
+    let grid = |s: &mut Session, id: NodeId| {
+        let made = s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}));
+        NodeId(made.unwrap()["id"].as_u64().unwrap())
+    };
+    for place in ["alone", "in a group", "in a repeat"] {
+        let mut s = symbol_session();
+        let path = add_node(&mut s, |d| {
+            let art = shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 60.0));
+            Node::path(d.alloc_id(), art, Appearance::default_art())
+        });
+        let plain = grid(&mut s, path);
+        // The envelope's surface is the 20 pt square of the instance, so the art is drawn unchanged.
+        let enveloped = add_node(&mut s, |d| {
+            let at = Vec2::new(-150.0, -280.0);
+            let content = symbol_instance(d, "Art", at);
+            let n = mesh_envelope(d, content, Rect::new(-10.0, -10.0, 10.0, 10.0) + at);
+            if place == "in a group" { Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]) } else { n }
+        });
+        let enveloped = if place == "in a repeat" { grid(&mut s, enveloped) } else { enveloped };
+        assert!(close(drawn_box(&s, enveloped), drawn_box(&s, plain)), "{place}: they start in the same place");
+        for id in [plain, enveloped] {
+            warp_about_art(&mut s, id);
+        }
+        let [got, want] = [enveloped, plain].map(|id| drawn_box(&s, id));
+        assert!(close(got, want), "{place}: {got:?}, not {want:?}");
+        assert!(got.center().distance(WARPED_CENTER) < 1e-6, "{place}: {got:?}");
+    }
+}
+
+/// An envelope that draws symbol art past the warp's horizon, where the warp has no place for it, or
+/// less than 1 pt in front of it is mapped by its own shape, as an envelope of a path with that shape is.
+#[test]
+fn distort_maps_an_envelope_by_its_shape_when_its_art_is_past_the_horizon() {
+    let warps = [
+        // The art is drawn at (-2900, -3360) to (-1900, -2960).
+        ("past", Vec2::new(100.0, 40.0), -10.0, json!([0, 0, 200, 80]), json!([[0, 0], [200, 20], [180, 90], [10, 80]])),
+        // The horizon is at y = 200, and the art is drawn at (52, 199.2) to (53, 199.6).
+        ("just in front", Vec2::new(50.0, 196.2), 0.01, json!([0, 0, 100, 100]), json!([[0, 0], [100, 0], [200, 100], [0, 100]])),
+    ];
+    for (place, at, scale, from, corners) in warps {
+        let mut s = symbol_session();
+        // The envelope has the shape of the square that stands for the instance.
+        let half = 10.0 * f64::abs(scale);
+        let surface = Rect::new(-half, -half, half, half) + at;
+        let [got, plain] = [true, false].map(|instance| {
+            let id = add_node(&mut s, |d| {
+                let content = if instance {
+                    let xf = craft_geom::Affine::translate(at) * craft_geom::Affine::scale(scale);
+                    Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf })
+                } else {
+                    Node::path(d.alloc_id(), shapes::rectangle(surface), Appearance::default_art())
+                };
+                mesh_envelope(d, content, surface)
+            });
+            s.execute("object.distort", &json!({"ids": [id.0], "from": from, "corners": corners})).unwrap();
+            stored_node(&s, id).geometric_bounds().unwrap()
+        });
+        assert!(close(got, plain), "{place}: {got:?}, not {plain:?}");
+    }
+}
+
 /// The bounding box of a symbol instance, and that of a group that holds one, turns as the warp
 /// turns the center of the instance's art: as the box of a path in the same place does.
 #[test]
