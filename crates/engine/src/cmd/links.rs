@@ -7311,7 +7311,7 @@ mod tests {
             assert_eq!(file.is_document_of(&g.link), Some(true));
             write(&path, &page(700.0));
             let mut out = Resolved::default();
-            let listing = read_lost_document(&mut d, &mut file, &g, update, &mut out, &mut ProfileNotes::default(), &mut ImageReads::new());
+            let listing = read_lost_document(&mut d, &mut file, &g, update, &mut out, &mut LinkReadNotes::default(), &mut ImageReads::new());
             out.list(listing, rows(std::iter::once(&g), None));
             assert_eq!([&out.missing, &out.modified, &out.updated].map(Vec::len), listed, "update {update}");
             let link = linked(d.node(g.ids[0]).unwrap()).unwrap().0;

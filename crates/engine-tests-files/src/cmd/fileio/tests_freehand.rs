@@ -406,6 +406,9 @@ fn write_see_through(file: std::path::PathBuf) -> String {
     file.to_string_lossy().into_owned()
 }
 
+/// A kind of picture, what writes a file of it, and whether it takes the color.
+type PictureKind<'a> = (&'a str, &'a dyn Fn(&std::path::Path), bool);
+
 /// A picture is read when its drawing opens, when it turns up later (Update Links), or from another
 /// file (Relink).
 #[test]
@@ -428,7 +431,7 @@ fn a_linked_gray_picture_takes_the_see_through_white_of_the_drawing_and_a_color_
         });
         std::fs::write(file, fax).unwrap();
     };
-    let files: [(&str, &dyn Fn(&std::path::Path), bool); _] =
+    let files: [PictureKind; _] =
         [("gray", &grays, true), ("Group 3 fax", &group3, true), ("palette of grays", &write_gray_palette, false), ("color", &write_picture, false)];
     for (what, write, takes) in files {
         for how in ["open", "links.update", "links.relink"] {
@@ -472,7 +475,7 @@ fn a_linked_gray_picture_with_an_alpha_channel_leaves_the_color_off_with_a_warni
     let opaque_gray = |file: &std::path::Path| {
         image::GrayImage::from_pixel(3, 2, image::Luma([90])).save_with_format(file, image::ImageFormat::Png).unwrap();
     };
-    let files: [(&str, &dyn Fn(&std::path::Path), bool); _] = [("alpha", &write_gray_with_alpha, false), ("opaque", &opaque_gray, true)];
+    let files: [PictureKind; _] = [("alpha", &write_gray_with_alpha, false), ("opaque", &opaque_gray, true)];
     for (what, write, takes) in files {
         for solid in [false, true] {
             let case = format!("{what}, solid white {solid}");
@@ -506,7 +509,8 @@ fn an_unreadable_link_keeps_its_color_until_a_gray_file_is_read() {
         let ids = linked_ids(&s);
         let r = s.execute("links.update", &json!({"ids": ids})).unwrap();
         assert_eq!(r["updated"], json!(ids));
-        assert!(linked_images(&s).iter().all(|im| im.link.as_ref().unwrap().hash.is_some()));
+        let read: Vec<_> = linked_images(&s).iter().map(|im| im.link.as_ref().unwrap().hash.is_some()).collect();
+        assert_eq!(read, [true; 2]);
         assert_eq!(picture_colors(&s), vec![(Some(red.clone()), false); 2]);
     }
 }
