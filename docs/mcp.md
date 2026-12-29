@@ -17040,7 +17040,8 @@ It returns `{anchors: [{id, anchors}]}` or
 `{segments: [{id, segments}]}`, and is an error that keeps the selection when nothing is that near.
 A smooth point at the end of a bent curve or on a dragged handle turns its other handle, and the shapes that share that
 handle follow (`follow`), also when their points there are corners, so every curve that was shared stays shared. With
-`mods.alt` a dragged handle moves alone (`independent: true`), and the other handle of the smooth point stays. Points picked at one place count as a single anchor for
+`mods.alt` (`independent: true`) the other handle of the smooth point stays in place, while the handles of other shapes that
+ended where the dragged one did still follow it. Points picked at one place count as a single anchor for
 `showHandlesMultipleAnchors`. Drags run `path.moveAnchors`, `path.reshapeSegment` or `path.setHandle`, selection nudges run
 `object.nudge`, and double-clicks run `path.insertAnchor`, each with the other shapes' anchors, segments or handles in `with`.
 With `arrowKeysMoveHandles` on, an arrow key without Alt nudges shown, picked direction handles, and the handles of other

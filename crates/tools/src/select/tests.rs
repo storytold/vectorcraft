@@ -4402,6 +4402,8 @@ fn a_move_snaps_to_its_neighbors_only_when_copying() {
     use vectorcraft_doc::{Appearance, Node};
 
     let (mut d, id) = doc_with_rect();
+    // The center of the default page, (250, 250), is 1 pt from where the move puts the center of the selection.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
     let neighbor = d.alloc_id();
     let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
     d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();
@@ -4425,6 +4427,8 @@ fn a_move_snaps_to_a_neighbor_locked_on_the_way() {
     use vectorcraft_doc::{Appearance, Node};
 
     let (mut d, id) = doc_with_rect();
+    // The center of the default page, (250, 250), is 1 pt from where the move puts the center of the selection.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
     let neighbor = d.alloc_id();
     let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
     d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();

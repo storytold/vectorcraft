@@ -1205,6 +1205,17 @@ fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usiz
     ok()
 }
 
+/// The anchors of the handles `edited` whose other handle `symmetric` mirrors: those with a segment on its side.
+fn mirrored_anchors(s: &Session, edited: &[(AnchorAt, bool)]) -> Result<BTreeSet<AnchorAt>> {
+    let mut mirrored = BTreeSet::new();
+    for &((id, si, ai), out) in edited {
+        if has_segment(s, id, si, ai, !out)? {
+            mirrored.insert((id, si, ai));
+        }
+    }
+    Ok(mirrored)
+}
+
 /// Move a handle and the handles listed in `with` in one undo step. The anchors in `follow` keep the handles they
 /// share with those that move or turn ([`keeping_shared`]).
 fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1230,10 +1241,11 @@ fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let moved = (id, usize_opt(p, "subpath", C)?.unwrap_or(0), index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?);
-    let edited = std::iter::once((moved, out)).chain(listed.iter().map(|&(id, (si, ai, out))| ((id, si, ai), out))).collect();
+    let edited: Vec<_> = std::iter::once((moved, out)).chain(listed.iter().map(|&(id, (si, ai, out))| ((id, si, ai), out))).collect();
+    let mirrored = if switch_or(p, "symmetric", false, C)? { mirrored_anchors(s, &edited)? } else { BTreeSet::new() };
     let turns = !switch_or(p, "independent", false, C)?;
     let has_with = !listed.is_empty();
-    let followed = Followed { cmd: C, edited, between_edited: has_with && turns, turns, in_steps: has_with };
+    let followed = Followed { cmd: C, edited, mirrored, between_edited: has_with && turns, turns, in_steps: has_with };
     if listed.is_empty() {
         return keeping_shared(s, p, followed, |s| on_canvas(s, p, C, |s, p| set_handle(s, p, false)));
     }
@@ -1374,7 +1386,7 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let listed = |(at, (inn, out)): (AnchorAt, (bool, bool))| [(at, inn, false), (at, out, true)];
     let edited = listed_sides(p).into_iter().flat_map(listed).filter(|(_, listed, _)| *listed).map(|(at, _, out)| (at, out)).collect();
     let turns = !switch_or(p, "independent", false, C)?;
-    let followed = Followed { cmd: C, edited, between_edited: shared && turns, turns, in_steps: shared };
+    let followed = Followed { cmd: C, edited, mirrored: BTreeSet::new(), between_edited: shared && turns, turns, in_steps: shared };
     if !shared {
         return keeping_shared(s, p, followed, |s| move_each_handle(s, p));
     }

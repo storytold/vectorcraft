@@ -246,6 +246,37 @@ fn an_independent_edit_leaves_an_unlisted_handle_that_met_a_moved_one() {
     }
 }
 
+/// A symmetric edit mirrors the other handle of each listed anchor, also one that ended where a moved handle did.
+#[test]
+fn a_symmetric_edit_mirrors_a_handle_that_met_a_moved_one() {
+    let mut s = session();
+    let ids = [([240, 300], [360, 300]), ([360, 300], [330, 240])].map(|(incoming, outgoing)| {
+        shape(&mut s, json!([{"x": 300, "y": 300, "in": incoming, "out": outgoing}, {"x": 500, "y": 300}, {"x": 300, "y": 500}]))
+    });
+    let with = json!([{"id": ids[1], "anchor": 0, "which": "out"}]);
+    let undo = undo_len(&s);
+    run(&mut s, "path.setHandle", json!({"id": ids[0], "anchor": 0, "which": "out", "x": 360, "y": 360, "symmetric": true, "with": with}));
+    assert_eq!(ids.map(|id| anchor(&s, id, 0).h_out), [Point::new(360.0, 360.0); 2]);
+    assert_eq!(ids.map(|id| anchor(&s, id, 0).h_in), [Point::new(240.0, 240.0); 2]);
+    assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// Where both handles of an anchor ended at one point, a follower takes the end of the dragged one, not of its mirror.
+#[test]
+fn a_follower_takes_the_dragged_handle_before_its_mirror() {
+    for (which, x) in [("in", 360), ("out", 330)] {
+        let mut s = session();
+        let [dragged, follower] = [[360, 300], [300, 240]].map(|incoming| {
+            let first = json!({"x": 300, "y": 300, "in": incoming, "out": [360, 300], "smooth": false});
+            shape(&mut s, json!([first, {"x": 500, "y": 300}, {"x": 300, "y": 500}]))
+        });
+        let follow = json!([{"id": follower, "anchors": [[0, 0]]}]);
+        run(&mut s, "path.setHandle", json!({"id": dragged, "anchor": 0, "which": which, "x": x, "y": 360, "symmetric": true, "follow": follow}));
+        let followed = anchor(&s, follower, 0);
+        assert_eq!((followed.h_in, followed.h_out), (Point::new(300.0, 240.0), Point::new(f64::from(x), 360.0)), "{which}");
+    }
+}
+
 /// The handles at the common point of [`quarters`] are shared, wherever the other ends are.
 fn quarters_meet_at_point(s: &Session, ids: [NodeId; 4]) {
     let [above, right, left, below] = [(0, 1), (1, 0), (2, 0), (3, 0)].map(|(n, i): (usize, usize)| anchor(s, ids[n], i));

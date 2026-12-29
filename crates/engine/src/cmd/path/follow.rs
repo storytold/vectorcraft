@@ -17,6 +17,8 @@ pub(in crate::cmd) struct Followed {
     pub cmd: &'static str,
     /// The handles the edit places, those whose shape the others take first: the anchor, and the outgoing side.
     pub edited: Vec<(AnchorAt, bool)>,
+    /// The edited anchors whose other handle the edit mirrors: it stays there, and the others take the ends in `edited` first.
+    pub mirrored: BTreeSet<AnchorAt>,
     /// The edited anchors take each other's changes too.
     pub between_edited: bool,
     /// A smooth anchor that takes one handle end turns its other handle.
@@ -28,7 +30,7 @@ pub(in crate::cmd) struct Followed {
 /// Run `edit` with the params `p`, and then let the anchors listed in `follow` take the ends of the handles
 /// that it moved or turned, all in one undo step.
 pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, edit: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
-    let Followed { cmd, edited, between_edited, turns, in_steps } = by;
+    let Followed { cmd, edited, mirrored, between_edited, turns, in_steps } = by;
     let listed = listed_in(s, p, "follow", cmd, |w, path, i| listed_anchors(w, path, ("follow", i), cmd))?;
     if listed.is_empty() && !between_edited {
         return if in_steps { crate::cmd::paint::edits_as_one(s, edit) } else { edit(s) };
@@ -57,7 +59,8 @@ pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, e
         let mut changed = vec![];
         for (at, before) in order.iter().zip(before) {
             if let Some((before, after)) = before.zip(canvas_anchor(s, *at, drawn)?) {
-                changed.push((*at, Change { before, after, sides: sides.get(at).copied().unwrap_or_default() }));
+                let sides = sides.get(at).copied().unwrap_or_default();
+                changed.push((*at, Change { before, after, sides, mirrored: mirrored.contains(at) }));
             }
         }
         write_followers(s, places(changed, &followers), between_edited, turns, drawn)
@@ -71,12 +74,19 @@ struct Change {
     after: Anchor,
     /// The handles the edit placed, incoming and outgoing. The other one can have turned with one of them.
     sides: (bool, bool),
+    /// The other handle mirrors the placed one.
+    mirrored: bool,
 }
 
 impl Change {
     /// The edit placed the handle `out`.
     fn places(&self, out: bool) -> bool {
         if out { self.sides.1 } else { self.sides.0 }
+    }
+
+    /// The handle `out` stays where the edit put it, whatever ended there before.
+    fn keeps(&self, out: bool) -> bool {
+        self.mirrored || self.places(out)
     }
 }
 
@@ -265,9 +275,9 @@ impl<'a> Handles<'a> {
 
 /// The anchors of one place after the edit that made the changes `edited`: those, then `followers`. Two handles that
 /// ended at one place before still do, with the end that the edit placed or, for one it did not place, the end that the
-/// first edited anchor gives them. A handle that the edit placed stays there. A smooth anchor that takes the end of one
-/// handle turns its other one when `turns`, and the handles of others that ended with that one follow. An anchor whose
-/// handles are no longer in line becomes a corner.
+/// first edited anchor gives them. A handle that the edit placed or mirrored stays there. A smooth anchor that takes the
+/// end of one handle turns its other one when `turns`, and the handles of others that ended with that one follow. An
+/// anchor whose handles are no longer in line becomes a corner.
 fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: bool) -> Vec<Anchor> {
     let Some(first) = edited.first() else { return followers.to_vec() };
     let mut handles = Handles::new(edited.iter().map(|change| &change.before).chain(followers).collect());
@@ -318,7 +328,7 @@ fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: 
             .iter()
             .enumerate()
             .skip(1)
-            .map(|(i, change)| if between_edited { handles.with_ends(i, change.after, |out| !change.places(out)) } else { change.after }),
+            .map(|(i, change)| if between_edited { handles.with_ends(i, change.after, |out| !change.keeps(out)) } else { change.after }),
     );
     settled.extend(followers.into_iter().enumerate().map(|(i, now)| handles.with_ends(edited.len() + i, now, |_| true)));
     settled
@@ -346,7 +356,7 @@ mod tests {
 
     /// The change of `before` to `after` by an edit that placed the outgoing handle, or with `out` false the incoming one.
     fn change(before: Anchor, after: Anchor, out: bool) -> Change {
-        Change { before, after, sides: (!out, out) }
+        Change { before, after, sides: (!out, out), mirrored: false }
     }
 
     /// Four shapes around the origin, whose edges leave it to the left, down, right and up.

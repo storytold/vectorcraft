@@ -524,8 +524,8 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
         let count = doc.node(id).and_then(|n| n.anchor_path()?.subpaths.get(si).map(|sp| sp.anchors.len()));
         count.filter(|n| seg < *n).map(|n| [((id, si, seg), true), ((id, si, (seg + 1) % n), false)])
     };
-    let followed =
-        Followed { cmd: C, edited: bends.iter().filter_map(ends).flatten().collect(), between_edited: bends.len() > 1, turns: true, in_steps: false };
+    let edited = bends.iter().filter_map(ends).flatten().collect();
+    let followed = Followed { cmd: C, edited, mirrored: BTreeSet::new(), between_edited: bends.len() > 1, turns: true, in_steps: false };
     let edit = |s: &mut Session| {
         s.edit_with_unselected_geometry(
             "Reshape",
