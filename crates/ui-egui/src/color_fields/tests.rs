@@ -191,6 +191,27 @@ fn a_swatch_from_the_picker_stays_linked() {
     }
 }
 
+/// A swatch of a library that is picked in the Color Picker gives the field its own ink values, without a link.
+#[test]
+fn a_library_swatch_from_the_picker_keeps_its_values() {
+    use crate::dialogs::color_picker;
+
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Moss Ink", "color": {"c": 50, "m": 0, "y": 100, "k": 0}, "spot": true})).unwrap();
+    let saved = app.run("swatch.library.save", json!({"names": ["Moss Ink"], "name": "Mosses"})).unwrap();
+    let loaded = app.run("swatch.library.load", json!({"data": saved["data"], "name": "mosses.vcswatches"})).unwrap();
+    app.run("swatch.delete", json!({"names": ["Moss Ink"]})).unwrap();
+    let mut panel = window(app);
+    (0..2).for_each(|_| panel.click("Pick Replace Color"));
+    let id = color_picker::open_picker(&panel.app()).expect("the second click opens the Color Picker");
+    let place = panel.app().color_dialogs.pickers[0].view.iter().position(|(key, ..)| loaded["library"] == **key);
+    let dialogs = panel.app().dialogs().unwrap();
+    dialogs.with(|host| host.set_json_field(panel.ctx(), id, "swatch", json!([place.expect("the library is listed"), 0]))).unwrap();
+    assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), id)));
+    panel.frame();
+    assert_eq!(params(&panel)["replaceColor"], color_json(&Color::cmyk(0.5, 0.0, 1.0, 0.0)));
+}
+
 /// A tolerance above 100 that was set in an RGB document applies as 100 in a CMYK document and is kept.
 #[test]
 fn a_tolerance_of_an_rgb_document_applies_as_100_in_cmyk() {
@@ -367,6 +388,43 @@ fn a_pick_behind_changed_text_follows_its_swatch() {
     assert_eq!(row.find_color, "In");
     row.find_color = "Ink".into();
     assert_eq!(app.ui.find_replace_art_panel.replace_params(0)["anyColor"], json!("Ink"));
+}
+
+/// After more swatch edits than the session keeps notices of, both picks have the color alone, and a new swatch of the
+/// name is not taken for the picked one. Text that was changed stays as typed.
+#[test]
+fn picks_leave_their_swatch_when_swatch_notices_are_lost() {
+    use vectorcraft_color::Swatch;
+
+    let mut app = app();
+    let others = |index| Swatch { name: format!("Other {index}"), paint: Paint::solid(Color::BLACK), global: false, spot: false };
+    let add = app.session.edit("Add Swatches", |doc, _| {
+        doc.swatches.extend((0..4096).map(others));
+        Ok(())
+    });
+    add.unwrap();
+    let st = app.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    let color = color_json(&ink.paint().color().unwrap());
+    for replace in [false, true] {
+        find_replace_art::set_color(&mut app, 1, replace, ink.clone());
+    }
+    app.ui.find_replace_art_panel.conditions[0].find_color = "In".into();
+    // The notice of the first swatch deleted is the one that is dropped.
+    let deleted = |swatch: &Swatch| swatch.name == "Ink" || swatch.name.starts_with("Other ");
+    let delete = app.session.edit("Delete Swatches", |doc, _| {
+        doc.swatches.retain(|swatch| !deleted(swatch));
+        Ok(())
+    });
+    delete.unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#00ff00", "spot": true})).unwrap();
+
+    let mut panel = window(app);
+    assert_eq!(params(&panel)["replaceColor"], color);
+    assert_eq!(texts(&panel).0, "In");
+    panel.app().ui.find_replace_art_panel.conditions[0].find_color = "Ink".into();
+    panel.frame();
+    assert_eq!(params(&panel)["anyColor"], json!("Ink"));
 }
 
 /// The Escape that ends the field does not reach the window's own uses of the key. The next one does.

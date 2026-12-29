@@ -25,7 +25,8 @@ use craft_geom::{Affine, Vec2};
 use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::ColorKey;
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
+use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
     AppearanceItem, BlendSpacing, CharStyle, ColorMode, Document, LineCap, LineJoin, LockedArtboards, Node, NodeId, NodeKind, Scaling, Selection,
     TextObject,
@@ -59,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default: the paints that the color filters name, both without one), replaceStrokeWidth?: pt (0..1000), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (0.1..1296), replaceBlendSteps?: n (1..1000), simplifyTolerance?: pt (0.0001..10000), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\"; \"objects\" and \"invisible\" take no replacement)} change the matches in one undo step; of type, only the runs that match take new paints, strokes and fonts. A specific objectType lets a replacement add a missing fill or stroke to an object that can carry an appearance. → {count, changed, notChanged: {locked, hidden}, notRemoved?: [{id, reason}], notTransformed?: [{id, reason}]}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default: the paints that match the color filters, both without one), replaceStrokeWidth?: pt (0..1000), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (0.1..1296), replaceBlendSteps?: n (1..1000), simplifyTolerance?: pt (0.0001..10000), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\"; \"objects\" and \"invisible\" take no replacement)} change the matches in one undo step; of type, only the runs that match take new paints, strokes and fonts. A specific objectType lets a replacement add a missing fill or stroke to an object that can carry an appearance. → {count, changed, notChanged: {locked, hidden}, notRemoved?: [{id, reason}], notTransformed?: [{id, reason}]}",
             has_doc,
             replace
         ),
@@ -1148,6 +1149,27 @@ pub fn matching_art(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(search(s, p, "art.find")?.into_iter().map(|hit| hit.id).collect())
 }
 
+/// Gives `f` each color of `n` itself: those of its paints ([`node_paints`], [`override_paints`]), with the stops of
+/// gradients or the placed points of freeform ones, and those of the points of a mesh. A color used more than once comes
+/// again.
+fn for_each_color(n: &Node, mut f: impl FnMut(&Color)) {
+    for paint in node_paints(n).chain(override_paints(n)) {
+        match paint {
+            Paint::Solid { color, .. } => f(color),
+            Paint::Gradient(g) => match &g.freeform {
+                Some(freeform) if g.gradient.kind == GradientKind::Freeform && !freeform.points.is_empty() => {
+                    freeform.points.iter().for_each(|point| f(&point.color));
+                }
+                _ => g.gradient.stops.iter().for_each(|stop| f(&stop.color)),
+            },
+            _ => {}
+        }
+    }
+    if let NodeKind::Mesh(mesh) = &n.kind {
+        mesh.points.iter().for_each(|point| f(&point.color));
+    }
+}
+
 fn used(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "art.used";
     let st = s.doc()?;
@@ -1173,22 +1195,10 @@ fn used(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, _, _) in candidates {
         let Some(n) = st.doc.node(id) else { continue };
         let raw_id = id.0;
+        for_each_color(n, |c| push_unique(colors.entry(c.to_hex()).or_default(), raw_id));
         if let NodeKind::Text(t) = &n.kind {
             for r in &t.runs {
-                for c in [&r.style.fill, &r.style.stroke].into_iter().filter_map(Paint::color) {
-                    push_unique(colors.entry(c.to_hex()).or_default(), raw_id);
-                }
                 push_unique(fonts.entry((r.style.font_family.clone(), r.style.font_style.clone())).or_default(), raw_id);
-            }
-        }
-        // Type can have fills and strokes besides those of its characters.
-        for item in &n.appearance.items {
-            let paint = match item {
-                AppearanceItem::Fill(f) => &f.paint,
-                AppearanceItem::Stroke(s) => &s.paint,
-            };
-            if let Some(c) = paint.color() {
-                push_unique(colors.entry(c.to_hex()).or_default(), raw_id);
             }
         }
         if let Some(style_name) = graphic_style_name(&st.doc, n) {
@@ -2595,6 +2605,58 @@ mod tests {
         let used = run(&mut s, "art.used", json!({}));
         let ids = used["colors"].as_array().unwrap().iter().find(|color| color["label"] == "#12ab34").map(|color| &color["ids"]);
         assert_eq!(ids, Some(&json!([id])));
+    }
+
+    /// The stops of gradients, on objects and on characters, and the points of a mesh are among the used colors, with
+    /// each object once per color.
+    #[test]
+    fn the_used_colors_have_those_of_gradients_and_meshes() {
+        let mut s = new_doc();
+        let stops = json!([{"offset": 0, "color": "#123456"}, {"offset": 0.5, "color": "#abcdef"}, {"offset": 1, "color": "#123456"}]);
+        let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        run(&mut s, "paint.setFill", json!({"ids": [shape], "gradient": {"kind": "linear", "stops": stops}}));
+        let Paint::Gradient(gradient) = node(&s, shape).appearance.fill_paint() else { panic!("not a gradient") };
+        let text = two_runs(&mut s, |style| style.fill = Paint::Gradient(gradient.clone()), colored("#0000ff"));
+        let mesh = rect(&mut s, 200.0, "#12ab34", "none", 0.0);
+        run(&mut s, "object.mesh.create", json!({"ids": [mesh], "rows": 1, "cols": 1}));
+        s.edit("Point Color", |d, _| {
+            let NodeKind::Mesh(m) = &mut d.node_mut(NodeId(mesh)).unwrap().kind else { panic!("not a mesh") };
+            m.points[0].color = Color::from_hex("#654321").unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let used = run(&mut s, "art.used", json!({}));
+        let ids = |label: &str| {
+            let entry = used["colors"].as_array().unwrap().iter().find(|color| color["label"] == label);
+            let mut ids: Vec<u64> = entry.map(|e| e["ids"].as_array().unwrap().iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+            ids.sort_unstable();
+            ids
+        };
+        let mut both = vec![shape, text];
+        both.sort_unstable();
+        assert_eq!((ids("#123456"), ids("#abcdef")), (both.clone(), both));
+        assert_eq!((ids("#12ab34"), ids("#654321")), (vec![mesh], vec![mesh]));
+    }
+
+    /// A freeform gradient uses the colors of its placed points and not those of its stops, and the paint of a type path
+    /// is among the used colors.
+    #[test]
+    fn the_used_colors_have_those_of_freeform_points_and_type_paths() {
+        let mut s = new_doc();
+        let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let stops = json!([{"offset": 0, "color": "#123456"}, {"offset": 1, "color": "#abcdef"}]);
+        let points = json!([{"at": [15, 15], "color": "#654321"}, {"at": [30, 30], "color": "#12ab34"}]);
+        let freeform = json!({"kind": "freeform", "stops": stops, "freeform": {"points": points}});
+        run(&mut s, "paint.setFill", json!({"ids": [shape], "gradient": freeform}));
+        let area =
+            run(&mut s, "text.create", json!({"x": 100, "y": 100, "area": {"width": 80, "height": 40}, "text": "One"}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"ids": [area], "typePaths": true, "gradient": {"kind": "linear", "stops": stops}}));
+
+        let used = run(&mut s, "art.used", json!({}));
+        let ids = |label: &str| used["colors"].as_array().unwrap().iter().find(|color| color["label"] == label).map(|color| color["ids"].clone());
+        assert_eq!((ids("#654321"), ids("#12ab34")), (Some(json!([shape])), Some(json!([shape]))));
+        assert_eq!((ids("#123456"), ids("#abcdef")), (Some(json!([area])), Some(json!([area]))));
     }
 
     /// A number outside its range and a removal of objects with a replacement are errors that change nothing.

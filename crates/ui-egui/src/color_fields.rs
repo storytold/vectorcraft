@@ -113,8 +113,13 @@ impl ColorPick {
         let paint = (st.uid == picked.document).then(|| swatch_paint(&st.doc, &picked.name, picked.tint)).flatten();
         match paint {
             Some(paint) => (paint != self.paint).then(|| ColorPick { paint, swatch: self.swatch.clone() }),
-            None => self.paint.color().map(Self::color),
+            None => self.without_swatch(),
         }
+    }
+
+    /// The captured color alone, for a pick that has a swatch.
+    pub(crate) fn without_swatch(&self) -> Option<Self> {
+        self.swatch.as_ref().and_then(|_| self.paint.color()).map(Self::color)
     }
 
     /// Follows a rename or keeps the captured color when its swatch is removed.
@@ -130,7 +135,7 @@ impl ColorPick {
                 };
                 Some(ColorPick { paint, swatch: Some(PickedSwatch { name: to.clone(), ..picked.clone() }) })
             }
-            SwatchEdit::Presence { name, present: false, .. } if picked.name == *name => self.paint.color().map(Self::color),
+            SwatchEdit::Presence { name, present: false, .. } if picked.name == *name => self.without_swatch(),
             _ => None,
         }
     }

@@ -125,10 +125,21 @@ impl ConditionRow {
 
     /// Updates both picks after a swatch edit, also one whose text is being changed. That text stays as typed.
     pub(super) fn follow_swatch_edit(&mut self, uid: u64, edit: &SwatchEdit) {
+        self.change_picks(|pick| pick.after_swatch_edit(uid, edit));
+    }
+
+    /// Keeps the color of both picks without its swatch, also of one whose text is being changed. That text stays as
+    /// typed.
+    pub(super) fn forget_swatches(&mut self) {
+        self.change_picks(ColorPick::without_swatch);
+    }
+
+    /// Puts what `change` makes of each pick in its place. The text follows only when it shows the pick.
+    fn change_picks(&mut self, change: impl Fn(&ColorPick) -> Option<ColorPick>) {
         for replace in [false, true] {
             let shown = self.pick(replace).is_some();
             let kept = if replace { &mut self.replace_pick } else { &mut self.find_pick };
-            let Some(pick) = kept.as_ref().and_then(|pick| pick.after_swatch_edit(uid, edit)) else { continue };
+            let Some(pick) = kept.as_ref().and_then(&change) else { continue };
             if shown {
                 self.set_pick(replace, pick);
             } else {
