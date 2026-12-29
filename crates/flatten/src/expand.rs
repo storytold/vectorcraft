@@ -301,13 +301,13 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
     vectorcraft_render::effects::without_geometry(&f.effects, l.id.0)
 }
 
-/// Expand the pattern fills under `root` that paint a transparent or colorized image into the tiles they paint
-/// ([`expand_patterns_where`]), so each tile image becomes an object of its own; the other
-/// pattern fills stay. A tile image counts when its key is in `see_through` (it has see-through
-/// pixels), when it has a colorize paint that `colorize` counts, or when it, a group
-/// in the tile art, the fill, the shape or a group the shape is in has opacity or a blending
-/// mode. Shapes, meshes and type with transparency in the tile art count too. Blends, envelopes, repeats and Intertwine groups that hold such a fill are expanded
-/// first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
+/// Expand the pattern fills under `root` that paint a transparent or colorized image, or a shape, mesh or
+/// type with transparency, into the tiles they paint ([`expand_patterns_where`]), so each object of a tile
+/// becomes an object of its own; the other pattern fills stay. A tile image counts when its key is in
+/// `see_through` (it has see-through pixels), or when it has a colorize paint that `colorize` counts. Any of
+/// this art counts when it, a group in the tile art, the fill, the shape or a group the shape is in has
+/// opacity or a blending mode. Blends, envelopes, repeats and Intertwine groups that hold such a fill are
+/// expanded first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
 /// groups or layers and in template layers stay as they are. Members of compound paths and shapes
 /// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
 /// too, down to the [`MAX_TILE_DEPTH`] tiles the canvas draws one inside another, and the tile art
@@ -663,7 +663,8 @@ impl<'a> TileSearch<'a> {
                 let inked = t.ink() != Some(None);
                 let characters = t.runs.iter().any(|run| (inked && !run.text.is_empty()) || run.inline.is_some());
                 (characters && (on || n.shows_transparency_with(&|c| colorize(d, c))))
-                    || n.type_path_shape().is_some_and(|shape| self.art(&shape, on, levels))
+                    // The effects of the type draw its frame too.
+                    || n.type_path_shape().is_some_and(|shape| self.art(&shape, on || n.appearance.effects.iter().any(|e| e.visible), levels))
             }
             _ => n.children().is_some_and(|ch| ch.iter().any(|c| self.art(c, on, levels))),
         }

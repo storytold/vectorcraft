@@ -4,6 +4,6 @@ Exports to files without transparency (PDF 1.3, PDF/X-1a and PDF/X-3, EPS and le
 
 Type now counts like a shape when it has opacity, a blending mode, an opacity mask, an effect, or a fading gradient on its characters or its frame. It counts at every depth of nested patterns that the canvas draws. Empty type without a painted frame and hidden type do not count.
 
-A legacy `.ai` file keeps its rule for transparent art other than images: the expanded type is written opaque.
+A legacy `.ai` file with `transparentImages` set to `flatten` (the default) expands these tiles too. It keeps its rule for transparent art other than images: the expanded type is written opaque.
 
 Tests: `crates/engine/src/tests/legacy_ai.rs`.

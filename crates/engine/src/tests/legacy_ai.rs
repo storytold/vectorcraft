@@ -665,11 +665,18 @@ fn a_pattern_tile_counts_the_transparency_that_its_type_draws() {
         n.opacity = 0.5;
         frame(n, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0));
     }
-    fn white_frame(n: &mut Node) {
+    fn effect(id: &str, params: Value) -> vectorcraft_doc::Effect {
+        vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+    }
+    fn unpainted_frame(n: &mut Node, effect: vectorcraft_doc::Effect) {
         n.opacity = 0.5;
         let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
-        look.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+        look.effects.push(effect);
         frame(n, look);
+    }
+    fn blurred_type(n: &mut Node) {
+        filled_frame(n, 1.0);
+        n.appearance.effects.push(effect("blur.gaussian", json!({"radius": 2})));
     }
     fn without_ink(n: &mut Node) {
         n.opacity = 0.5;
@@ -695,7 +702,13 @@ fn a_pattern_tile_counts_the_transparency_that_its_type_draws() {
         ("a see-through frame without characters", |n| filled_frame(n, 0.5), true),
         ("an opaque frame without characters", |n| filled_frame(n, 1.0), false),
         ("opacity on a frame stroke of no weight", weightless_frame, false),
-        ("opacity on the white an effect draws in an unpainted frame", white_frame, true),
+        (
+            "opacity on the white an effect draws in an unpainted frame",
+            |n| unpainted_frame(n, effect("rasterize", json!({"background": "white"}))),
+            true,
+        ),
+        ("opacity on the crop marks of an unpainted frame", |n| unpainted_frame(n, effect("cropMarks", json!({}))), true),
+        ("an effect of the type on an opaque frame", blurred_type, true),
         ("opacity on empty type", empty, false),
         ("opacity on type that measures no ink", without_ink, false),
         ("hidden type", |n| (n.opacity, n.visible) = (0.5, false), false),
