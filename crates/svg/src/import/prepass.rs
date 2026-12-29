@@ -720,11 +720,18 @@ fn is_drawn(n: XNode) -> bool {
     matches!(n.tag_name().namespace(), None | Some(SVG_NS))
 }
 
-/// Is `n` in a `<defs>` with no id, on it or around it there, that is one of the names `linked`?
+/// Is `n` in an element that only defines something, with no id, on that element or inside it around `n`, that
+/// is one of the names `linked`?
 fn is_unused_definition(n: XNode, linked: &HashSet<&str>) -> bool {
-    let is_defs = |a: &XNode| a.tag_name().name() == "defs";
-    let is_linked = |a: &XNode| a.attributes().any(|a| a.name() == "id" && linked.contains(a.value()));
-    n.ancestors().find(|a| is_defs(a) || is_linked(a)).is_some_and(|a| is_defs(&a))
+    for ancestor in n.ancestors() {
+        if ancestor.attributes().any(|a| a.name() == "id" && linked.contains(a.value())) {
+            return false;
+        }
+        if matches!(ancestor.tag_name().name(), "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern") {
+            return true;
+        }
+    }
+    false
 }
 
 /// The IDs named by local `href` fragments.

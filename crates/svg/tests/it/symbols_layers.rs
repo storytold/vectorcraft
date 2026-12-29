@@ -2544,8 +2544,8 @@ fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
     let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{}"#, beside_art(body));
     let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
     assert_eq!((outline(&d).join("\n"), w.len()), ("Layer Layer 1\n  Path\n  Path".to_string(), 1), "{w:?}");
-    // A definition that nothing shows is no such place.
-    for defs in ["<defs>&u;</defs>", "<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>"] {
+    // An unreferenced definition does not count as a visible copy.
+    for defs in ["<defs>&u;</defs>", "<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>", "<symbol id=\"mark\">&u;</symbol>"] {
         let defined = svg.replace("</g>&u;", &format!("</g>{defs}"));
         assert_ne!(defined, svg);
         let (d, w) = vectorcraft_svg::import_with_report(&defined).unwrap();
