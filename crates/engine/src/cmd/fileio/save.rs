@@ -1939,7 +1939,7 @@ fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
     if saves_library_graphic(s, mode, p) {
         return save_to_library(s);
     }
-    save_unless(s, mode, p, |_, _| None)
+    save_unless(s, mode, p, |_, _| None, &mut |_| ())
 }
 
 /// What [`save_to_new_names`] fails with when it wrote some of a copy's files before it found the
@@ -1953,6 +1953,17 @@ pub(crate) const COPY_INCOMPLETE: &str =
 /// file of the copy is written is an error ([`COPY_INCOMPLETE`]). Images named after their content
 /// are written as in every save.
 pub(crate) fn save_to_new_names(s: &mut Session, mode: SaveMode, p: &Value, taken: &dyn Fn(&str) -> bool) -> Result<Option<Value>> {
+    save_to_new_names_after(s, mode, p, taken, &mut |_| ())
+}
+
+/// [`save_to_new_names`], with a call of `before_write` for each file right before it is written.
+fn save_to_new_names_after(
+    s: &mut Session,
+    mode: SaveMode,
+    p: &Value,
+    taken: &dyn Fn(&str) -> bool,
+    before_write: &mut dyn FnMut(&str),
+) -> Result<Option<Value>> {
     let names = super::NewNames::default();
     let (mut noted, mut stopped) = (0, false);
     let stop = |paths: &[&str], content_named: Range<usize>| {
@@ -1965,7 +1976,12 @@ pub(crate) fn save_to_new_names(s: &mut Session, mode: SaveMode, p: &Value, take
         noted = own.len();
         None
     };
-    let (saved, late) = names.run(|| super::asking_if_taken(|| save_unless(s, mode, p, stop)));
+    let mut taken_at_write = false;
+    let mut before = |path: &str| {
+        before_write(path);
+        taken_at_write = super::expects_new(path) && taken(path);
+    };
+    let (saved, late) = names.run(|| super::asking_if_taken(|| save_unless(s, mode, p, stop, &mut before)));
     let error = match saved {
         Ok(saved) => return Ok((!stopped).then_some(saved)),
         Err(error) => error,
@@ -1973,10 +1989,12 @@ pub(crate) fn save_to_new_names(s: &mut Session, mode: SaveMode, p: &Value, take
     // A written name is no longer noted.
     let left = names.take();
     let none_written = left.len() == noted;
-    // The checks before the first write refuse a folder or a read-only file that came late with
-    // errors of their own.
-    let came_late = || !matches!(error, crate::EngineError::Cancelled) && left.iter().any(|path| taken(path));
-    if none_written && (late || came_late()) {
+    // The checks before a write refuse a folder, a read-only file or a link out of the folders a
+    // caller may write in with errors of their own, also when it came late. Once a file is written,
+    // only a name that was taken when the write of its file began explains the error.
+    let came_late = || if none_written { left.iter().any(|path| taken(path)) } else { taken_at_write };
+    let late = late || (!matches!(error, crate::EngineError::Cancelled) && came_late());
+    if late && none_written {
         return Ok(None);
     }
     Err(if late { bad(mode.command(), COPY_INCOMPLETE) } else { error })
@@ -1984,7 +2002,14 @@ pub(crate) fn save_to_new_names(s: &mut Session, mode: SaveMode, p: &Value, take
 
 /// [`save`] to files, once `stop` has seen their paths ([`SaveJob::write_streamed_unless`]): when it
 /// returns a value, nothing is written, the document stays as it is, and that value is returned.
-fn save_unless(s: &mut Session, mode: SaveMode, p: &Value, stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>) -> Result<Value> {
+/// `before_write` is called with the path of each file right before it is written.
+fn save_unless(
+    s: &mut Session,
+    mode: SaveMode,
+    p: &Value,
+    stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
+    before_write: &mut dyn FnMut(&str),
+) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
     let job = save_job(s, plan)?;
     let given = job.plan.path_given;
@@ -1994,6 +2019,7 @@ fn save_unless(s: &mut Session, mode: SaveMode, p: &Value, stop: impl FnOnce(&[&
     let mut wrote = None;
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        before_write(path);
         let mut hash = Sha256::new();
         let mut hashed = |w: &mut dyn std::io::Write| {
             hash = Sha256::new();
@@ -2266,6 +2292,50 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             format_options
         ),
     ]
+}
+
+#[cfg(all(test, unix))]
+mod tests_new_names {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
+    use super::{COPY_INCOMPLETE, SaveMode, save_to_new_names_after};
+    use crate::Session;
+    use crate::file_access::{AutomationRoots, confine};
+
+    /// A link out of the folders a caller may write in, made at an artboard file's name once the main
+    /// file is written, is refused by the access check before the writer finds the name taken: the
+    /// copy is reported as incomplete, and nothing is written where the link leads. When only the name
+    /// of another file is taken, the error stays the one of the file that failed.
+    #[test]
+    fn a_late_link_that_the_access_check_refuses_leaves_the_copy_incomplete() {
+        for failed_name_taken in [true, false] {
+            let (dir, outside) = (vectorcraft_testkit::TempDir::new("late-link"), vectorcraft_testkit::TempDir::new("late-link-outside"));
+            let (main, target) = (dir.join("late.vectorcraft"), outside.join("board.vectorcraft"));
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 3})).unwrap();
+            let link = RefCell::new(None::<PathBuf>);
+            let mut before_write = |path: &str| {
+                let path = PathBuf::from(path);
+                if path != main && link.borrow().is_none() {
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                    *link.borrow_mut() = Some(path);
+                }
+            };
+            let taken = |path: &str| link.borrow().as_ref().is_some_and(|link| (link.as_path() == std::path::Path::new(path)) == failed_name_taken);
+            let params = json!({"path": main.to_string_lossy(), "format": "vectorcraft", "separateArtboards": true});
+            let roots = AutomationRoots::new(&[], &[dir.as_path()]).unwrap();
+            let saved = confine(roots.as_ref(), || save_to_new_names_after(&mut s, SaveMode::Copy, &params, &taken, &mut before_write));
+            let error = saved.unwrap_err().to_string();
+            assert_eq!(error.contains(COPY_INCOMPLETE), failed_name_taken, "{error}");
+            assert!(main.is_file(), "the main file is written first");
+            let link = link.borrow().clone().unwrap();
+            assert_eq!(std::fs::read_link(&link).unwrap(), target, "the link is kept");
+            assert!(!target.exists(), "nothing is written where the link leads");
+        }
+    }
 }
 
 #[cfg(test)]
