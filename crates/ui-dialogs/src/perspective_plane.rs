@@ -52,6 +52,9 @@ fn build<'a>(title: &str, lengths: LengthUnits, _fields: &'a mut DialogFields) -
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let state = app.session().active().ok_or("no document")?;
     let (document, reverts) = (state.uid, state.reverts);
+    if let Some(cause) = PerspectiveGrid::unreadable(&state.doc) {
+        return Err(cause);
+    }
     let g = PerspectiveGrid::current(&state.doc);
     let plane = match p.get("plane").and_then(Value::as_str) {
         Some(s) => Plane::parse(s).ok_or("plane must be left, right or ground")?,

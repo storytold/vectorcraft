@@ -30038,6 +30038,13 @@ grid's. Only what differs changes (an unchanged OK is no undo step): a new type,
 points around the station point, which stays put. In two- and three-point grids the viewer looks at the left plane at
 the viewing angle, so the vanishing points sit at `x − distance/tan(angle)` and `x + distance·tan(angle)`.
 
+A file can hold a grid that this version can't read, for example one with a plane it does not have. `document.open` then
+gives the cause in `warnings`, and `perspective.grid.get` gives it in `unreadable` beside the default grid, with
+`defined` false. `perspective.grid.define` and `perspective.grid.preset` replace the stored grid in one undo step; define
+fields that are missing are the default grid's. The other commands that need the grid, and choosing a perspective tool,
+return the cause as an error, and the stored grid stays in the document. `perspective.presets.save` still makes a new
+preset when its params give every field.
+
 ```json
 {"name":"run_command","arguments":{"command":"perspective.grid.get","params":{}}}
 {"name":"run_command","arguments":{"command":"perspective.grid.define","params":{"units":"inches","gridline":0.5,"angle":30,"distance":6,"horizonHeight":3}}}

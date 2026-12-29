@@ -1894,7 +1894,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
             report.record_svg_previews(out, &effect_source(n), &images);
         }
         for image in &images {
-            report.record(n, image);
+            report.record(out, n, image);
         }
         let mut m = walk(out, &v, report).unwrap_or(v);
         let wraps = !matches!(m.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
@@ -1916,7 +1916,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     } else {
         let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
         report.record_lost(n, undecoded);
-        report.record(n, &image);
+        report.record(out, n, &image);
         // An image with a blend mode of its own keeps it ([`replace_with_image`]).
         v.blend = row_blend(n).filter(|_| image.blend == BlendMode::Normal).unwrap_or(v.blend);
         if image_loses_blend(n) {
@@ -2134,7 +2134,7 @@ fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenR
         NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
         _ => &image,
     };
-    report.record(n, first);
+    report.record(out, n, first);
     if image_loses_blend(n) {
         report.record_blend_loss(out, &image);
     }

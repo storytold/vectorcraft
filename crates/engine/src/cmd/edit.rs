@@ -806,20 +806,21 @@ pub(crate) struct Unrecorded {
     export_settings: serde_json::Map<String, Value>,
     brush: Option<Value>,
     symbol: Option<Value>,
-    options: [bool; 5],
-    plane: Plane,
+    perspective: Option<([bool; 5], Plane)>,
 }
 
 impl Unrecorded {
     pub(crate) fn of(d: &Document) -> Self {
-        let g = PerspectiveGrid::current(d);
+        let perspective = PerspectiveGrid::unreadable(d).is_none().then(|| {
+            let g = PerspectiveGrid::current(d);
+            ([g.visible, g.locked, g.lock_station, g.snap, g.rulers], g.plane)
+        });
         Unrecorded {
             grid: d.grid.clone(),
             export_settings: d.export_settings.clone(),
             brush: d.unknown.get(vectorcraft_brush::CURRENT_KEY).cloned(),
             symbol: d.unknown.get(super::brushsym::CURRENT_SYMBOL).cloned(),
-            options: [g.visible, g.locked, g.lock_station, g.snap, g.rulers],
-            plane: g.plane,
+            perspective,
         }
     }
 
@@ -834,14 +835,23 @@ impl Unrecorded {
             export_settings: pick(&back.export_settings, &step.export_settings, &self.export_settings),
             brush: pick(&back.brush, &step.brush, &self.brush),
             symbol: pick(&back.symbol, &step.symbol, &self.symbol),
-            options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &self.options[i])),
-            plane: pick(&back.plane, &step.plane, &self.plane),
+            perspective: match (back.perspective, step.perspective, self.perspective) {
+                (Some((back_options, back_plane)), Some((step_options, step_plane)), Some((now_options, now_plane))) => Some((
+                    std::array::from_fn(|i| pick(&back_options[i], &step_options[i], &now_options[i])),
+                    pick(&back_plane, &step_plane, &now_plane),
+                )),
+                _ => back.perspective,
+            },
         }
     }
 
     /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
     /// the state that comes with `d`.
+    /// An unreadable grid has no view state to carry over.
     pub(crate) fn held_by(mut self, d: &Document, back: &Self) -> Self {
+        if self.perspective.is_none() || back.perspective.is_none() {
+            self.perspective = back.perspective;
+        }
         if self.brush != back.brush && self.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
             self.brush = back.brush.clone();
         }
@@ -878,11 +888,13 @@ pub(crate) fn put_unrecorded(want: Unrecorded, d: &mut Arc<Document>) {
             None => m.unknown.remove(key),
         };
     }
-    if (want.options, want.plane) != (back.options, back.plane) {
+    if let Some((options, plane)) = want.perspective
+        && want.perspective != back.perspective
+    {
         let mut g = PerspectiveGrid::current(m);
-        [g.visible, g.locked, g.lock_station, g.snap, g.rulers] = want.options;
-        if g.plane != want.plane {
-            g.plane = want.plane;
+        [g.visible, g.locked, g.lock_station, g.snap, g.rulers] = options;
+        if g.plane != plane {
+            g.plane = plane;
             g.inferred = None;
         }
         g.keep_positioning_valid();

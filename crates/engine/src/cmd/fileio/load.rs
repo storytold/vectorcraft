@@ -2359,6 +2359,7 @@ fn loaded(
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
+    warnings.extend(vectorcraft_tools::distort::perspective::PerspectiveGrid::unreadable(&doc));
     let image_profile = image_profile(&doc, format, source, reading.stores_rgb.get())?;
     Ok(Loaded {
         visual_mismatch,
