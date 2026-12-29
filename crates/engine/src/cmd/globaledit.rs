@@ -117,7 +117,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::wand::{fill_of, stroke_of};
-use super::{CommandSpec, Result, Session, bad, bool_or, checked_id, cmd, has_doc};
+use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, recorded_switch_or};
 
 const C: &str = "select.globalEdit";
 const OPTIONS: &str = "select.globalEditOptions";
@@ -183,9 +183,9 @@ impl Options {
     /// These options with the ones `p` gives, checked against `d`'s artboards.
     fn with(&self, p: &Value, d: &Document, cmd: &str) -> Result<Self> {
         let mut o = self.clone();
-        o.appearance = bool_or(p, "appearance", o.appearance);
-        o.size = bool_or(p, "size", o.size);
-        o.include_canvas = bool_or(p, "includeCanvas", o.include_canvas);
+        o.appearance = recorded_switch_or(p, "appearance", o.appearance, cmd)?;
+        o.size = recorded_switch_or(p, "size", o.size, cmd)?;
+        o.include_canvas = recorded_switch_or(p, "includeCanvas", o.include_canvas, cmd)?;
         match p.get("artboards") {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") => o.artboards = None,
@@ -1016,6 +1016,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
                 overprint,
                 source_inks: _,
                 mesh_inks: _,
+                mesh_source: _,
                 plate_source: _,
                 darkened: _,
                 open: _,

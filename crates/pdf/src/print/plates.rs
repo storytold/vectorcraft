@@ -363,8 +363,14 @@ impl PlateColors {
     }
 
     /// Recolor the artwork to the CMYK amounts its colors separate into, except the colors that
-    /// print a spot ink of `doc` or Registration ([`in_rip_document`]).
+    /// print a spot ink of `doc` or Registration ([`in_rip_document`]). The meshes that the artwork's
+    /// pieces come from are recolored with them.
     fn composite(&self, doc: &Document, n: &mut Node) {
+        vectorcraft_doc::recolor_with_mesh_sources(n, |n| self.composite_colors(doc, n));
+    }
+
+    /// [`Self::composite`] of the colors in `n` alone.
+    fn composite_colors(&self, doc: &Document, n: &mut Node) {
         visit_node_colors(n, &mut |c, swatch, tint, plates| {
             if swatch.as_deref() == Some(REGISTRATION) {
                 // Art that is written without its link prints the tint on the process plates.
