@@ -235,7 +235,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide",
             [],
             None,
-            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy, angled ones by the part of the move square to their line); copy leaves them and selects the moved copies",
+            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides and art (vertical guides by dx, horizontal guides by dy, angled guides by the part of the move square to their line); copy leaves the originals and selects the moved copies",
             guides_unlocked,
             guide_move
         ),
@@ -993,7 +993,7 @@ fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": moving.len() }))
 }
 
-/// Put ruler guide `index` at `pos`, else move (or copy) the selected guides, in one undo step.
+/// Places a ruler guide by index or moves or copies the selected guides and art.
 pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = p.get("index") {
         let i = editable_guide_index(s, Some(v), "guide.move")?;
@@ -1005,8 +1005,8 @@ pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     let moving = s.doc()?.selection.guides.clone();
-    if moving.is_empty() {
-        return Err(bad("guide.move", "no guide selected (or give an index)"));
+    if moving.is_empty() && s.doc()?.selection.is_empty() {
+        return Err(bad("guide.move", "select a guide or art (or give an index)"));
     }
     let dx = number_or(p, "dx", 0.0, "guide.move")?;
     let dy = number_or(p, "dy", 0.0, "guide.move")?;
