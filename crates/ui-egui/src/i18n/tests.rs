@@ -329,8 +329,8 @@ fn a_catalog_is_unpacked_only_when_its_language_is_looked_up_in() {
     assert!(found[0].starts_with("fr/app: "), "{found:?}");
 }
 
-/// (language, context, English source, the term the language's glossary gives it). One row per
-/// rule: a term for a concept, a punctuation mark's typography.
+/// (language, context, English source, the term the language uses for it, from its glossary or
+/// chosen for its catalog). One row per rule: a term for a concept, a punctuation mark's typography.
 const TERMS: &[(&str, &str, &str, &str)] = &[
     ("gu", "", "Save", "સાચવો"),
     ("hi", "", "Save", "सेव"),
@@ -351,6 +351,15 @@ const TERMS: &[(&str, &str, &str, &str)] = &[
     ("bg", "", "Bleed", "Наддаване"),
     ("vi", "", "Bleed", "Tràn lề"),
     ("tr", "", "Bleed", "Taşma payı"),
+    ("tr", "", "Include Bleed", "Taşma Payını Dahil Et"),
+    ("tr", "", "Make the bleed values differ", "Taşma payı değerlerinin farklı olmasını sağlayın"),
+    ("ca", "", "Bleed", "Sang"),
+    ("nb", "", "Bleed", "Utfall"),
+    ("da", "", "Marks and Bleeds", "Mærker og beskæring"),
+    ("da", "", "Use document bleed settings", "Brug dokumentets beskæringsindstillinger"),
+    ("ko", "", "Include Bleed", "도련 포함"),
+    ("ta", "", "Bleed", "வெட்டுக்கு வெளிப் பகுதி"),
+    ("ta", "page-box", "Bleed", "வெட்டுக்கு வெளிப் பகுதி"),
     // A field label's colon: French puts a no-break space before it, Chinese and Japanese write a
     // full-width colon.
     ("fr", "", ":", "\u{a0}:"),
@@ -359,8 +368,8 @@ const TERMS: &[(&str, &str, &str, &str)] = &[
     ("ja", "", ":", "："),
 ];
 
-/// A language's rows name a concept with the term its glossary gives it, whatever the English
-/// around it says.
+/// A language's rows name a concept with the term [`TERMS`] gives it, whatever the English around
+/// it says.
 #[test]
 fn rows_use_the_terms_of_their_language() {
     let wrong: Vec<String> = TERMS
@@ -377,11 +386,39 @@ fn rows_use_the_terms_of_their_language() {
 #[test]
 fn the_bleed_warning_names_its_check_box_as_labeled() {
     use vectorcraft_engine::cmd::fileio::pdf::BLEED_LEFT_OUT;
-    for code in ["nl", "bg", "vi", "tr"] {
+    for code in ["nl", "bg", "vi", "tr", "ca", "nb", "da", "ko", "ta"] {
         let label = tr(lang(code), "Use document bleed settings");
         let shown = message(lang(code), BLEED_LEFT_OUT);
         assert_ne!(shown, BLEED_LEFT_OUT, "{code} translates the warning");
         assert!(shown.contains(label), "{code}: {shown:?} names {label:?}");
+    }
+}
+
+/// The warning about art that stops short of the bleed calls the bleed what its label does, for one
+/// object and for several.
+#[test]
+fn the_short_of_bleed_warning_names_the_bleed_as_labeled() {
+    use vectorcraft_engine::cmd::fileio::pdf::short_of_bleed_warning;
+    for code in ["ca", "da", "ko", "ta", "tr"] {
+        let label = tr(lang(code), "Bleed").to_lowercase();
+        for n in [1, 2] {
+            let english = short_of_bleed_warning(n).expect("a warning for some objects");
+            let shown = message(lang(code), &english);
+            assert_ne!(shown, english, "{code} translates the warning");
+            assert!(shown.to_lowercase().contains(&label), "{code}: {shown:?} names {label:?}");
+        }
+    }
+}
+
+/// The message about paper too small for the bleed calls the bleed what its label does.
+#[test]
+fn the_paper_size_message_names_the_bleed_as_labeled() {
+    let english = "Artboard 1 doesn't fit the paper with its bleed and marks";
+    for code in ["hi", "nb", "da", "ko", "ta"] {
+        let label = tr(lang(code), "Bleed").to_lowercase();
+        let shown = message(lang(code), english);
+        assert_ne!(shown, english, "{code} translates the message");
+        assert!(shown.to_lowercase().contains(&label), "{code}: {shown:?} names {label:?}");
     }
 }
 

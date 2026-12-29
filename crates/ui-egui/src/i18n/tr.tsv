@@ -1962,7 +1962,7 @@ page-box	Trim	Kesim
 	Inches	İnç
 	Include Artboard Fill	Çalışma Yüzeyi Dolgusunu Dahil Et
 	Include Blacks with CMY:	CMY ile Siyahları Dahil Et:
-	Include Bleed	Taşmayı Dahil Et
+	Include Bleed	Taşma Payını Dahil Et
 	Include Cmy Blacks	Cmy Black'leri dahil et
 	Include CMYK PostScript in RGB Files	CMYK PostScript'i RGB Dosyalarına Ekle
 	Include Document Thumbnails	Belge Küçük Resimlerini Ekle
@@ -2246,7 +2246,7 @@ page-box	Trim	Kesim
 	Make Mask	Maske Yap
 	Make Opacity Mask	Opaklık Maskesi Yap
 	Make Pixel Perfect	Pixel'i Mükemmelleştirin
-	Make the bleed values differ	Taşma değerlerinin farklı olmasını sağlayın
+	Make the bleed values differ	Taşma payı değerlerinin farklı olmasını sağlayın
 	Make with Mesh…	Mesh ile Yap…
 	Make with Top Object	Üst Nesneyle Yap
 	Make with Warp…	Warp ile yap…
