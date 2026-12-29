@@ -75,6 +75,11 @@ fn art_bounds(doc: Option<&Document>, art: &Node) -> Option<Rect> {
     }
 }
 
+/// Does `n` have bounds in `doc` that Crop Marks can go around?
+pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
+    art_bounds(Some(doc), n).is_some()
+}
+
 /// The marks that the effects of `source`, those of an object listed before a Transform effect that
 /// makes copies, draw around `piece`, the art they make of the object: around what the piece
 /// paints, without the reach of its raster effects and the marks already in it, in the style of the

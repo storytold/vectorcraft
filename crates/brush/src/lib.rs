@@ -1331,6 +1331,18 @@ impl BrushLookup {
         Some(composited(brush.art_along(doc, Some(path), &stroke, left)?, &stroke))
     }
 
+    /// The tiles that the stroke's pattern brush can draw along `path`, each once, with the art in them
+    /// that is bent along a path. Closed paths use no start or end tiles, and paths without corners use
+    /// no corner tiles. All tiles count for a stroke with dashes. `None` for another kind of brush and
+    /// without a brush.
+    pub fn tiles_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer) -> Option<Vec<Node>> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        let brush = with_stroke_settings(&brush, &stroke);
+        let BrushKind::Pattern(pattern) = &brush.kind else { return None };
+        let drawn = if stroke.dash.is_some() { [true; 5] } else { warp::drawn_pattern_tiles(pattern, path) };
+        Some(brush.numbered_art().into_iter().filter(|(tile, _)| drawn[*tile]).filter_map(|(_, art)| warp::tile_art(art)).collect())
+    }
+
     /// Whether the stroke's scatter brush takes the size, spacing, scatter or rotation of its copies
     /// from random values. Those follow the coordinates of the path, so the copies along a path that
     /// is moved are not the moved copies.
