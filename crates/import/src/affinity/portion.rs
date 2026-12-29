@@ -1,5 +1,5 @@
-//! How much of an Affinity file is read: the import limits hold for each 64 MB of it, as far as the free
-//! memory goes.
+//! The reader limits `max_entry`, `max_total`, and `max_pixel_bytes` grow with the number of 64 MB chunks
+//! that fit in free memory. The other reader limits keep their values for a file of any size.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,12 +61,14 @@ impl Portion {
         Self { chunks: Chunks::of(fit, 1), short: fit < chunks }
     }
 
-    /// The reader's limits, of which one chunk gets `one`.
+    /// The reader limits `max_entry`, `max_total`, and `max_pixel_bytes` grow from the values in `one` with
+    /// the number of chunks. The other reader limits keep their values from `one` for a file of any size.
     pub(super) fn limits(self, one: Limits) -> Limits {
         Limits {
             max_entry: self.chunks.count(one.max_entry),
             max_total: self.chunks.count(one.max_total),
             max_pixel_bytes: self.chunks.count(one.max_pixel_bytes),
+            ..one
         }
     }
 
@@ -264,7 +266,7 @@ mod tests {
             assert_eq!(got.memory_check().is_some(), chunks > 1, "{free:?}");
         }
         let one = Limits::default();
-        let three = Limits { max_entry: 3 * one.max_entry, max_total: 3 * one.max_total, max_pixel_bytes: 3 * one.max_pixel_bytes };
+        let three = Limits { max_entry: 3 * one.max_entry, max_total: 3 * one.max_total, max_pixel_bytes: 3 * one.max_pixel_bytes, ..one };
         assert_eq!(portion(200 * MIB, room(3)).limits(one), three);
         assert_eq!(Portion::default().limits(one), one);
     }

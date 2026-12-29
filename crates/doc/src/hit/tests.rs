@@ -7912,6 +7912,20 @@ fn masked_by(path: PathData) -> AncestorClips {
     AncestorClips(vec![PreparedClip::new(&Node::path(NodeId(0), path, Default::default()), true)])
 }
 
+#[test]
+fn filled_ranges_follow_the_rectangles_fill_rule_at_its_sides() {
+    let clips = masked_by(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let line = |a, b| PathSeg::Line(Line::new(a, b));
+    let left = line((0.0, 25.0), (0.0, 75.0));
+    let right = line((100.0, 25.0), (100.0, 75.0));
+    assert_eq!(clips.filled_ranges(&left), [WHOLE_SEGMENT]);
+    assert!(clips.filled_ranges(&right).is_empty());
+    let across = line((-50.0, 50.0), (150.0, 50.0));
+    let ranges = clips.filled_ranges(&across);
+    let [(from, to)] = ranges[..] else { panic!("one range: {ranges:?}") };
+    assert!((from - 0.25).abs() < 1e-6 && (to - 0.75).abs() < 1e-6, "{ranges:?}");
+}
+
 /// A curve is cut where it crosses the mask, a straight or a curved edge of it, and what is left lies
 /// on the curve.
 #[test]
@@ -8044,7 +8058,7 @@ fn a_segment_that_meets_a_masks_edge_at_even_steps_is_cut_there() {
     }
 }
 
-/// The hole of a clipping path with an inner contour hides what lies in it, but not its edge.
+/// An even-odd mask leaves a hole even when both contours wind in the same direction.
 #[test]
 fn a_hole_in_a_mask_cuts_a_segment_in_two() {
     let mut ring = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -8054,7 +8068,13 @@ fn a_hole_in_a_mask_cuts_a_segment_in_two() {
         *rule = FillRule::EvenOdd;
     }
     let clips = AncestorClips(vec![PreparedClip::new(&mask, true)]);
-    let pieces = clips.clip_segment(PathSeg::Line(Line::new((10.0, 50.0), (90.0, 50.0))));
+    let across = PathSeg::Line(Line::new((10.0, 50.0), (90.0, 50.0)));
+    let ranges = clips.filled_ranges(&across);
+    assert_eq!(ranges.len(), 2);
+    for ((from, to), (start, end)) in ranges.into_iter().zip([(0.0, 0.375), (0.625, 1.0)]) {
+        assert!((from - start).abs() < 1e-6 && (to - end).abs() < 1e-6, "{from}..{to}");
+    }
+    let pieces = clips.clip_segment(across);
     let ends: Vec<_> = pieces.iter().map(|s| (s.start().x.round(), s.end().x.round())).collect();
     assert_eq!(ends, [(10.0, 40.0), (60.0, 90.0)]);
     assert!(!clips.contains_inclusive(Point::new(50.0, 50.0)));

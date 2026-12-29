@@ -571,7 +571,7 @@ mod tests {
             Node::new(NodeId(3), NodeKind::Blend { children: vec![square(4, 0.0, 0.0, 20.0), square(5, 50.0, 0.0, 20.0)], spec: Box::new(spec) });
         let mut bent = envelope(vec![square(6, 0.0, 0.0, 20.0)]);
         if let NodeKind::Envelope { kind, .. } = &mut bent.kind {
-            **kind = EnvelopeKind::TopObject { path: outline(796), corners: None };
+            **kind = EnvelopeKind::TopObject { path: outline(796), corners: None, axes: None };
         }
         for (what, n, objects) in [("type", wrapped, 1), ("a path", cut, 1), ("a blend", blend, 3), ("an envelope", bent, 2)] {
             assert_eq!(held_size(&n), 800 + objects, "{what}");

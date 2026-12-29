@@ -153,7 +153,7 @@ impl Default for BrushCache {
             plugins: false,
             placed: false,
             definitions: Default::default(),
-            entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
+            entries: FrameCache::new(lru::made_budget(lru::BRUSH_BUDGET), 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
             #[cfg(test)]
             made: 0,
