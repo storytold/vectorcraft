@@ -871,8 +871,9 @@ fn with_process(source: &TrapSource, paint: &Paint, change: impl Fn([f32; 4]) ->
                     continue;
                 };
                 // The color of the stop shows its process inks layered over the tint of its spot ink.
-                let ink = source.stop_spots.get(&name).copied().flatten().map(|color| color.tinted(ink_amount(s.tint)).to_cmyk());
-                if let Some(ink) = ink {
+                if let Some(color) = source.stop_spots.get(&name).copied().flatten() {
+                    let cms = vectorcraft_doc::color::cms::active();
+                    let ink = cms.to_cmyk(&color.tinted(ink_amount(s.tint)), cms.settings().intent);
                     let [c, m, y, k] = std::array::from_fn(|i| layered(ink[i], inks[i]));
                     let tint = s.tint;
                     s.set_color(Color::cmyk(c, m, y, k), Some((name, tint)));
@@ -1788,6 +1789,14 @@ mod tests {
             (stop.swatch, stop.tint, stop.plates) = (Some("Gold".into()), 0.4, Some([0.5, 0.0, 0.0, 0.0]));
         }
         gold.stop_spots.insert("Gold".into(), None);
+        // Its tint of 16% in the trap lies over 20% of black.
+        let mut on_black = ramp(cmyk(0.2, 0.0, 0.0, 0.3), cmyk(0.2, 0.0, 0.0, 0.3));
+        for stop in &mut gradient_mut(&mut on_black.fill).gradient.stops {
+            (stop.swatch, stop.tint, stop.plates) = (Some("Black".into()), 0.4, Some([0.5, 0.0, 0.0, 0.5]));
+        }
+        on_black.stop_spots.insert("Black".into(), None);
+        let mut perceptual = ramp(green, green);
+        gradient_mut(&mut perceptual.fill).gradient.method = GradientMethod::Perceptual;
         // Its cyan is a dot 0.2 pt wide in the middle of the trap, which no point around the trap shows.
         let mut dot = ramp_of(GradientKind::Radial, RIGHT, cmyk(1.0, 1.0, 0.0, 0.0), magenta);
         let g = gradient_mut(&mut dot.fill);
@@ -1811,6 +1820,9 @@ mod tests {
             ("a yellow gradient and red", ramp(cmyk(0.0, 0.0, 0.5, 0.0), yellow()), one(red), vec![]),
             ("a green gradient and orange", ramp(green, green), one(orange), vec![whole; 2]),
             ("a green gradient and RGB red", ramp(green, green), one(Color::rgb(1.0, 0.0, 0.0)), vec![only_cyan; 2]),
+            ("a Perceptual gradient and orange", perceptual, one(orange), vec![[0.2, 0.0, 0.4, 0.0]; 2]),
+            ("RGB green and a magenta gradient", one(Color::rgb(0.0, 1.0, 0.0)), ramp(magenta, magenta), vec![[0.4, 0.0, 0.4, 0.0]]),
+            ("a gradient with a spot that prints on the black plate", on_black, one(cmyk(1.0, 0.6, 0.0, 0.1)), vec![[1.0, 0.6, 0.0, 0.328]; 2]),
             ("two gradients", ramp(green, green), ramp(orange, orange), vec![only_cyan; 2]),
             ("two gradients that each have more yellow at one end", fading, growing, vec![]),
             ("an RGB gradient and orange with a raster effect", ramp(Color::rgb(0.0, 1.0, 0.0), yellow()), covered(Cover::Changed), vec![]),
@@ -1832,6 +1844,21 @@ mod tests {
             let same = got.iter().flatten().zip(want.iter().flatten()).filter(|(got, want)| (**got - **want).abs() < 1e-5).count();
             assert_eq!(same, 4 * want.len(), "{what}: {paint:?} is not {want:?}");
         }
+    }
+
+    /// The process color of a spot swatch can add an ink where the plate that the swatch prints on adds none.
+    #[test]
+    fn a_spot_gradient_in_process_inks_adds_those_of_its_color() {
+        let mut s = ramp(cyan(), cyan());
+        for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
+            stop.swatch = Some("Yellow".into());
+        }
+        s.stop_spots.insert("Yellow".into(), None);
+        let red = src(RIGHT, Color::cmyk(0.0, 1.0, 1.0, 0.0));
+        assert_eq!(trap_between(&s, &red, &TrapOptions::default()), None);
+        let paint = trap_between(&s, &red, &TrapOptions { process: true, ..Default::default() }).unwrap();
+        let stops: Vec<Color> = gradient(&paint).gradient.stops.iter().map(|s| s.color).collect();
+        assert_eq!(stops, [cyan().tinted(0.4); 2]);
     }
 
     /// Two gradients are compared only where the trap lies, not in the gap between two of its strips.

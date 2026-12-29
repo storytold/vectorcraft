@@ -15183,7 +15183,7 @@ replaces the same ink below all along the gradient. Between a gradient and a sol
 or a stop of the gradient that it lies on is therefore a gradient too, also when a solid color spreads: its stops have the most of
 each ink that either has. Between two gradients, and where the ink amounts below are not known or the art below shows through, the trap
 leaves out an ink that it would lower at a point along the edge, and it always leaves out such a spot ink. A gradient that has RGB or
-Lab stops, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
+Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
 objects below the one they lie on. When the command finds no
 other edge, it fails with "no edges of different colours meet".
 
