@@ -2,7 +2,8 @@
 //!
 //! The targets split into groups: each object with transparency with the
 //! objects it overlaps, and the objects without transparency whose stacking order with a member
-//! would change when the group takes its topmost object's place. Objects without transparency
+//! would change if the group took its topmost object's place. `place::Places` finds the place that
+//! the flat art takes, and splits a group that has none. Objects without transparency
 //! that overlap only others without it stay as they are (their type and strokes are outlined on
 //! request), as do groups without transparency. The others are
 //! cut into atomic regions: the faces of the planar arrangement of every fill, outlined stroke and
@@ -72,6 +73,7 @@ pub mod clipping;
 mod compose;
 pub mod envelope;
 pub mod expand;
+mod fades;
 pub mod families;
 mod files;
 pub mod inks;
@@ -80,6 +82,7 @@ pub mod names;
 mod options;
 pub mod outline;
 pub mod own_paint;
+mod place;
 pub mod placed;
 pub mod plates;
 mod presets;

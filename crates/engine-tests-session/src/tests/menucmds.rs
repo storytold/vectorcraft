@@ -5301,6 +5301,26 @@ fn release_guides_turns_ruler_guides_into_paths() {
     assert_eq!(guides(&s).len(), 1);
 }
 
+/// Release Guides releases every guide in isolation mode too, and selects only the paths in the isolated group.
+#[test]
+fn release_guides_selects_only_the_paths_in_the_isolated_group() {
+    let mut s = session();
+    let (outside, a, b) = (guide_path(&mut s, 0.0), guide_path(&mut s, 50.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.release", &json!({})).unwrap()["count"], 2);
+    let is_guide = |s: &Session, id: NodeId| matches!(node(s, id).kind, NodeKind::Path { guide: true, .. });
+    assert_eq!((is_guide(&s, outside), is_guide(&s, a)), (false, false));
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![a]));
+    // A ruler guide becomes a path on its layer, outside the group.
+    assert_eq!(s.execute("view.guides.release", &json!({"index": 0})).unwrap()["count"], 1);
+    assert!(guides(&s).is_empty());
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![]));
+}
+
 /// Release Guides leaves an angled artboard guide that touches only a corner of its artboard as a ruler guide: it has
 /// no line of any length to make a path of, also where rounding leaves the ends of its line a hair apart (an artboard
 /// off the origin). Released with a guide that does have one, only that one becomes a path.
