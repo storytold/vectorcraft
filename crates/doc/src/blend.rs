@@ -2483,6 +2483,139 @@ fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
     Some(stations)
 }
 
+/// How far the canonical Hermite reconstruction of a key may stray from it, as a fraction of its
+/// bounding box, before its station intervals are split. A segment's own control offset tends to
+/// `len/3·T` as its interval shrinks, which is exactly the canonical handle [`lerp_hermite`] uses,
+/// so refinement makes the steps approach the keys as `t -> 0` and `t -> 1`.
+const REFINE_HANDLE_TOL: f64 = 1e-3;
+/// Rounds of station refinement, bounding how many anchors a Hermite pair can grow.
+const REFINE_ROUNDS: usize = 4;
+/// Refinement grows a pair's stations by at most this multiple of their first count, so preparing
+/// a blend stays bounded even on long paths; the contour budget still applies.
+const REFINE_GROWTH: usize = 16;
+
+/// The diagonal of `sp`'s control hull: the scale its reconstruction error is measured against.
+fn path_size(sp: &SubPath) -> f64 {
+    match PathData::single(sp.clone()).bounds() {
+        Some(r) => ((r.x1 - r.x0).powi(2) + (r.y1 - r.y0).powi(2)).sqrt(),
+        None => total_length(sp),
+    }
+    .max(1e-9)
+}
+
+/// Where `s` along `sp` sits: the segment index and Bézier parameter, with `positions` its
+/// [`SubPath::anchor_arc_positions`]. At a shared station `outgoing` takes the segment starting
+/// there and otherwise the one ending there, matching how [`lerp_hermite`] reads handles.
+fn locate_on(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool) -> Option<(usize, f64)> {
+    let segments = sp.segment_count();
+    let last = *positions.last()?;
+    let s = s.clamp(0.0, last);
+    let snap = ANCHOR_STATION_TOL * last;
+    for i in 0..segments {
+        let start = positions[i];
+        let end = positions.get(i + 1).copied().unwrap_or(last);
+        if (outgoing && (start - s).abs() <= snap) || (!outgoing && (end - s).abs() <= snap) {
+            return Some((i, if outgoing { 0.0 } else { 1.0 }));
+        }
+        let len = (end - start).max(0.0);
+        if s > start && s < end {
+            let c = sp.segment(i);
+            let at = if len > 1e-12 { c.inv_arclen(s - start, arclen_accuracy(c)).clamp(0.0, 1.0) } else { 0.0 };
+            return Some((i, at));
+        }
+        if i + 1 == segments {
+            let c = sp.segment(i);
+            let at = if len > 1e-12 { c.inv_arclen((s - start).clamp(0.0, len), arclen_accuracy(c)).clamp(0.0, 1.0) } else { 0.0 };
+            return Some((i, at));
+        }
+    }
+    None
+}
+
+/// The point and unit tangent of `sp` `s` along its length, `outgoing` at a shared station.
+fn point_tangent_at(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool) -> Option<(Point, Vec2)> {
+    let (i, at) = locate_on(sp, positions, s, outgoing)?;
+    let c = sp.segment(i);
+    let d = c.deriv().eval(at).to_vec2();
+    let l = d.hypot();
+    let tangent = if l > 1e-9 {
+        d / l
+    } else if outgoing {
+        seg_start_tangent(c)
+    } else {
+        seg_end_tangent(c)
+    };
+    Some((c.eval(at), tangent))
+}
+
+/// How far the canonical Hermite reconstruction strays from `sp` on each station interval, as a
+/// fraction of [`path_size`]: entry `i` covers stations `i` to `i + 1`. The reconstruction uses the
+/// key's own endpoints and tangents but the canonical arms `len/3·T`, which is what
+/// [`lerp_hermite`] does at a key.
+fn hermite_interval_errors(sp: &SubPath, stations: &[f64]) -> Option<Vec<f64>> {
+    let positions = sp.anchor_arc_positions();
+    let total = positions.last().copied().filter(|t| t.is_finite() && *t > 1e-12)?;
+    let size = path_size(sp);
+    let mut errors = Vec::with_capacity(stations.len().saturating_sub(1));
+    for pair in stations.windows(2) {
+        let (f0, f1) = (pair[0], pair[1]);
+        let len = (f1 - f0) * total;
+        let (Some((p0, t0)), Some((p1, t1))) =
+            (point_tangent_at(sp, &positions, f0 * total, true), point_tangent_at(sp, &positions, f1 * total, false))
+        else {
+            errors.push(0.0);
+            continue;
+        };
+        if len <= 1e-12 {
+            errors.push(0.0);
+            continue;
+        }
+        let cubic = CubicBez::new(p0, p0 + t0 * (len / 3.0), p1 - t1 * (len / 3.0), p1);
+        let mut worst = 0.0f64;
+        for k in 1..8 {
+            let u = k as f64 / 8.0;
+            if let Some((p, _)) = point_tangent_at(sp, &positions, (f0 + (f1 - f0) * u) * total, false) {
+                worst = worst.max((cubic.eval(u) - p).hypot());
+            }
+        }
+        errors.push(worst / size);
+    }
+    Some(errors)
+}
+
+/// Split the station intervals whose canonical Hermite handles follow either key poorly, so the
+/// Hermite steps approach the keys as `t -> 0` and `t -> 1`. Both keys take every new station, so
+/// their correspondence along the length holds. Stops when every interval is within
+/// [`REFINE_HANDLE_TOL`], after [`REFINE_ROUNDS`] rounds, or once the pair has grown
+/// [`REFINE_GROWTH`] times (and always within the contour budget).
+fn refine_stations(a: &SubPath, b: &SubPath, mut stations: Vec<f64>) -> Vec<f64> {
+    let limit = (stations.len() * REFINE_GROWTH).min(contours::MAX_ANCHORS);
+    for _ in 0..REFINE_ROUNDS {
+        let (Some(ea), Some(eb)) = (hermite_interval_errors(a, &stations), hermite_interval_errors(b, &stations)) else {
+            break;
+        };
+        let mut added: Vec<f64> = stations
+            .windows(2)
+            .zip(ea.iter().zip(&eb))
+            .filter(|(_, (ea, eb))| **ea > REFINE_HANDLE_TOL || **eb > REFINE_HANDLE_TOL)
+            .map(|(pair, _)| 0.5 * (pair[0] + pair[1]))
+            .collect();
+        if added.is_empty() {
+            break;
+        }
+        added.retain(|&m| m > ANCHOR_STATION_TOL && m < 1.0 - ANCHOR_STATION_TOL);
+        added.sort_by(f64::total_cmp);
+        added.dedup_by(|x, y| (*x - *y).abs() <= 2.0 * ANCHOR_STATION_TOL);
+        if added.is_empty() || stations.len() + added.len() > limit {
+            break;
+        }
+        stations.extend(added);
+        stations.sort_by(f64::total_cmp);
+        stations.dedup_by(|x, y| (*x - *y).abs() <= 2.0 * ANCHOR_STATION_TOL);
+    }
+    stations
+}
+
 /// Insert an anchor into `sp` at every `stations` fraction it lacks, splitting its Béziers there,
 /// and return how many pieces each segment became for [`own_after_growth`]. An anchor the contour
 /// already has is kept as it is, so the contour still draws the same curve. `stations` must include
@@ -2599,8 +2732,14 @@ fn pair_open_anchors(
         && sa.anchors.len() != sb.anchors.len()
         && sa.anchors.len() + sb.anchors.len() <= contours::MAX_ANCHORS;
     let stations = alignable.then(|| common_stations(sa, sb)).flatten();
+    // Only station-aligned open pairs are refined: closed contours matched by position, folds and
+    // equal-count pairs have no shared station list, or already pair index by index, so their
+    // small-t limit is what it was.
     match stations {
         Some(stations) => {
+            // The Hermite steps only reach a key as `t -> 0`/`t -> 1` where its own handles agree
+            // with the canonical ones, so split those station intervals before aligning.
+            let stations = refine_stations(sa, sb, stations);
             let parts = (align_anchors(sa, &stations), align_anchors(sb, &stations));
             OpenAnchors { stations: Some(stations), parts }
         }
@@ -9445,8 +9584,10 @@ mod tests {
     /// Every step between `a` and `b` keeps each segment bending one way, and no arm shrinks below
     /// half the keys' shortest: a shorter arm pulls its segment back on itself (#12166).
     fn steps_stay_single_curvature(a: &PathData, b: &PathData, ts: &[f64]) {
-        let floor = 0.5 * shortest_key_arm(&a.subpaths[0]).min(shortest_key_arm(&b.subpaths[0]));
         let pair = PathPair::new(a, b, (None, None));
+        // Station refinement splits a key's segments, so an arm is measured against the prepared
+        // keys it is drawn between, not the original cuts.
+        let floor = 0.5 * shortest_key_arm(&pair.a[0]).min(shortest_key_arm(&pair.b[0]));
         for &t in ts {
             let sp = &pair.at(t).subpaths[0];
             for i in 0..sp.segment_count() {
@@ -9510,6 +9651,27 @@ mod tests {
             let mid = sp.anchors[1].p;
             let expected = Point::new(20.0 + (80.0 - 20.0) * t, 50.0);
             assert!((mid - expected).hypot() <= 1e-6, "middle anchor at {t}: {mid:?} vs {expected:?}");
+        }
+    }
+
+    /// A step next to a key approaches that key at both ends (#12166 review): refining the stations
+    /// makes the canonical Hermite reconstruction follow the keys, so even at tiny `1 - t` the step
+    /// stays close to the far key.
+    #[test]
+    fn steps_next_to_a_key_reach_it() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let cubic =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 100.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))], false));
+        let line = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((50.0, 0.0)), at((100.0, 0.0))], false));
+        let pair = PathPair::new(&cubic, &line, (None, None));
+        let size = spread(&cubic, &line);
+        for t in [1e-3, 1e-4] {
+            let drift = sample_distance(&pair.at(t).subpaths[0], &pair.a[0]);
+            assert!(drift <= 1e-3 * size, "the step at {t} is {drift} from the first key, size {size}");
+            let back = 1.0 - t;
+            let drift = sample_distance(&pair.at(back).subpaths[0], &pair.b[0]);
+            assert!(drift <= 1e-3 * size, "the step at {back} is {drift} from the last key, size {size}");
         }
     }
 
