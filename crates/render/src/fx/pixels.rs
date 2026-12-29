@@ -1723,8 +1723,9 @@ impl Renderer {
                     }
                 }
                 RasterFx::Pixel(p) => {
-                    // An image is drawn with soft edges whatever the edges of its source.
-                    let soft = source_anti_alias || own_pixels || chain.iter().take(i).any(|fx| matches!(fx, RasterFx::Rasterize(_)));
+                    // An image on its own grid is drawn with soft edges whatever the edges of its source.
+                    let softened = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if r.softens_edges(space));
+                    let soft = source_anti_alias || own_pixels || chain.iter().take(i).any(softened);
                     p.apply_to(pm.data_as_u8_slice_mut(), (wz, hz), space, Some(effects::ArtBounds { rect: before, soft }));
                 }
                 RasterFx::Rasterize(r) => {

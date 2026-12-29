@@ -2023,6 +2023,22 @@ fn deinterlace_copies_no_row_with_its_middle_outside_the_art() {
     }
 }
 
+/// A line whose only source is a row that the art covers a twentieth of gets four times the coverage of
+/// that row at most.
+#[test]
+fn deinterlace_raises_a_faint_row_no_more_than_four_times() {
+    let (w, h) = (2, 4);
+    // The middles of the rows lie at 0, 1, 2 and 3. The art ends before the middle of line 2.
+    let s = PixelSpace { to_doc: Affine::translate((0.0, -0.5)), ..space(w, h) };
+    let bounds = Rect::new(0.0, 0.45, 2.0, 2.4);
+    let rows = [[6, 6, 6, 13], grey(40), grey(80), [0; 4]];
+    let mut d = image(w, h, |_, y| rows[y]);
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+    for x in 0..w {
+        assert_eq!([0, 1, 2, 3].map(|y| at(&d, w, x, y)), [rows[0], [24, 24, 24, 52], rows[2], rows[3]], "column {x}");
+    }
+}
+
 /// Art drawn without anti-aliasing paints a pixel in full or not at all, so a copy of a line that the
 /// edge cuts has the opacity of that line, and a line that the edge cuts takes that of the one it copies.
 #[test]

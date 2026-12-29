@@ -1921,7 +1921,8 @@ fn deinterlace_keeps_the_edges_of_an_object_at_every_zoom() {
         n.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer { effects: effect(), ..StrokeLayer::new(black(), 20.0) })];
         n
     };
-    let cases: [(&str, &dyn Fn(&mut Document) -> Node); 5] = [
+    type Case<'a> = (&'a str, &'a dyn Fn(&mut Document) -> Node);
+    let cases: [Case; 5] = [
         ("a fill", &filled),
         ("a fill and a stroke", &stroked),
         ("a group", &grouped),
@@ -1951,23 +1952,54 @@ fn deinterlace_keeps_the_edges_of_an_object_at_every_zoom() {
 }
 
 /// Without anti-aliasing, each line of translucent art keeps its opacity under De-Interlace. The second
-/// line copies the first, which the bounds of the art hold 70 percent of.
+/// line copies the first, which the bounds of the art hold 70 percent of. A Rasterize after another
+/// effect, with pixels smaller than those of the view, leaves the edges as hard as they are.
 #[test]
 fn deinterlace_keeps_translucent_art_even_without_anti_aliasing() {
-    let mut d = Document::new(100.0, 100.0);
-    assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
-    let area = Rect::new(20.0, 20.3, 50.0, 41.0);
-    let mut child = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-    child.opacity = 0.5;
-    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
-    group.appearance.effects = vec![Effect { id: "video.deinterlace".into(), params: json!({"eliminate": "even"}), visible: true }];
-    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let deinterlace = ("video.deinterlace", json!({"eliminate": "even"}));
+    let fine = ("rasterize", json!({"useDocumentResolution": false, "resolution": 144}));
+    // NTSC Colors does not change black.
+    let after_rasterize = vec![("video.ntscColors", json!({})), fine, deinterlace.clone()];
+    for (name, effects) in [("alone", vec![deinterlace]), ("after a Rasterize", after_rasterize)] {
+        let mut d = Document::new(100.0, 100.0);
+        assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+        let area = Rect::new(20.0, 20.3, 50.0, 41.0);
+        let mut child = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        child.opacity = 0.5;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        group.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::None, ..Default::default() };
+        let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let middle = lum(image.pixel(35, 30));
+        assert!((WHITE / 3..2 * WHITE / 3).contains(&middle), "{name}: the art is half opaque: {middle}");
+        for y in 20..41 {
+            assert_eq!(lum(image.pixel(35, y)), middle, "{name}: line {y}");
+        }
+    }
+}
+
+/// Without anti-aliasing, the image of a Rasterize whose pixels are larger than those of the view has
+/// soft edges: its first line covers 70 percent of a line of the view. De-Interlace makes the line below
+/// it from that one, and paints it in full.
+#[test]
+fn deinterlace_fills_the_lines_of_a_rasterized_image_without_anti_aliasing() {
+    let coarse = ("rasterize", json!({"useDocumentResolution": false, "resolution": 36}));
+    let deinterlace = ("video.deinterlace", json!({"eliminate": "even"}));
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::None, ..Default::default() };
-    let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
-    let middle = lum(image.pixel(35, 30));
-    assert!((WHITE / 3..2 * WHITE / 3).contains(&middle), "the art is half opaque: {middle}");
-    for y in 20..41 {
-        assert_eq!(lum(image.pixel(35, y)), middle, "line {y}");
+    for (name, effects) in [
+        ("Rasterize first", vec![coarse.clone(), deinterlace.clone()]),
+        ("Rasterize after another effect", vec![("video.ntscColors", json!({})), coarse, deinterlace]),
+    ] {
+        // 15 by 10 pixels of the image.
+        let d = doc_with(Rect::new(20.0, 20.3, 50.0, 40.3), Color::BLACK, effects);
+        assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+        let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let first = lum(image.pixel(35, 20));
+        assert!((30..WHITE / 2).contains(&first), "{name}: the image covers part of the first line: {first}");
+        for y in 21..40 {
+            assert!(lum(image.pixel(35, y)) < 30, "{name}: line {y} is painted in full: {:?}", image.pixel(35, y));
+        }
     }
 }
 
