@@ -231,9 +231,6 @@ pub struct Prefs {
     pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
-    /// When dragging with the Rotate View tool, replaces the compass rose and cursor angle readout
-    /// with a pivot-centered angle guide, off by default.
-    pub rotate_view_angle_guide: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
     pub pan_with_space_without_click: bool,
     /// A single-key tool shortcut held down chooses its tool until the key is let go, and then the
@@ -1275,7 +1272,6 @@ impl Default for Prefs {
             whole_ink_percents: false,
             show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
-            rotate_view_angle_guide: false,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
             hold_shortcuts: false,

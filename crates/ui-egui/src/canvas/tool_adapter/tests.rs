@@ -534,14 +534,13 @@ fn rotate_view_drag_shows_angle_guide_without_compass_or_cursor_readout() {
     assert_eq!(format_rotate_degrees(&de, -12.5), "-12,5°");
 
     // Plain Rotate View drag queues arrow keys; momentary Space+Shift refuses them.
-    let mut plain = RotateViewCanvasTool { 6: true, ..Default::default() };
+    let mut plain = RotateViewCanvasTool::default();
     let mut cx = context(view());
     let nudge = ToolKey::nudge(egui::vec2(1.0, 0.0), craft::keymap::Mods::NONE);
     assert!(plain.key(&nudge, &mut cx), "plain Rotate View drag queues arrow keys");
     assert_eq!(plain.1.len(), 1);
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    assert!(!app.session.prefs.rotate_view_angle_guide, "default off");
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
     app.select_tool("rotateView");
     let ctx = crate::testing::ui_context();
@@ -552,15 +551,6 @@ fn rotate_view_drag_shows_angle_guide_without_compass_or_cursor_readout() {
     let end = center + egui::vec2(80.0, 0.0);
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
 
-    // Off by default: compass rose stays shown.
-    run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
-    let off_during = run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
-    assert!(has_compass_rose(&off_during), "compass rose must remain when preference is off");
-    run_canvas(&mut app, &ctx, vec![button(end, false)]);
-    app.run("view.rotateReset", serde_json::json!({})).unwrap();
-
-    // On: shows exactly one angle-guide degree readout (no compass rose or duplicate readout).
-    app.session.execute("prefs.set", &serde_json::json!({"key": "rotateViewAngleGuide", "value": true})).unwrap();
     run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
     let during = run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
     let rot = app.canvas_view().unwrap().rotation;
@@ -578,7 +568,6 @@ fn rotate_view_drag_shows_angle_guide_without_compass_or_cursor_readout() {
 fn shift_space_momentary_rotate_view_uses_angle_guide() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
-    app.session.execute("prefs.set", &serde_json::json!({"key": "rotateViewAngleGuide", "value": true})).unwrap();
     app.select_tool("selection");
     let ctx = crate::testing::ui_context();
     run_canvas(&mut app, &ctx, vec![]);
@@ -608,10 +597,40 @@ fn shift_space_momentary_rotate_view_uses_angle_guide() {
 }
 
 #[test]
+fn momentary_rotate_view_command_uses_angle_guide() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    run_canvas(&mut app, &ctx, vec![]);
+
+    let mut momentary = Momentary::new(crate::app::view::navigation(&app.session.prefs)).shift(MomentaryShift::RotateView);
+    momentary.fired(MomentaryCommands::RotateView, craft::ui::runtime::commands::FirePhase::Press);
+    app.canvas.momentary = Some(momentary);
+
+    let center = app.canvas_view().unwrap().rect.center();
+    let start = center + egui::vec2(0.0, -80.0);
+    let end = center + egui::vec2(80.0, 0.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+
+    run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    let during = run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    let rot = app.canvas_view().unwrap().rotation;
+    assert!((rot - 90.0).abs() < 1.0, "expected ~90° rotation from MomentaryCommands::RotateView, got {rot}");
+    assert!(!has_compass_rose(&during), "MomentaryCommands::RotateView must not draw compass rose");
+    assert_eq!(degree_readouts(&during).len(), 1, "exactly one degree readout");
+
+    let after = run_canvas(&mut app, &ctx, vec![button(end, false)]);
+    assert!(degree_readouts(&after).is_empty(), "angle guide hides on release");
+    if let Some(m) = &mut app.canvas.momentary {
+        m.fired(MomentaryCommands::RotateView, craft::ui::runtime::commands::FirePhase::Release);
+    }
+}
+
+#[test]
 fn shift_before_space_latches_across_frames_and_two_drags() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
-    app.session.execute("prefs.set", &serde_json::json!({"key": "rotateViewAngleGuide", "value": true})).unwrap();
     app.select_tool("selection");
     let ctx = crate::testing::ui_context();
     run_canvas(&mut app, &ctx, vec![]);
@@ -646,7 +665,7 @@ fn shift_before_space_latches_across_frames_and_two_drags() {
 
 #[test]
 fn shift_space_same_pass_press_rotates_and_refuses_arrows() {
-    let mut rotate = RotateViewCanvasTool { 5: true, 6: true, ..Default::default() };
+    let mut rotate = RotateViewCanvasTool { 5: true, ..Default::default() };
     let mut cx = context(view());
     let nudge = ToolKey::nudge(egui::vec2(1.0, 0.0), craft::keymap::Mods::NONE);
     assert!(!rotate.key(&nudge, &mut cx), "momentary Rotate View refuses arrow keys");
@@ -654,7 +673,6 @@ fn shift_space_same_pass_press_rotates_and_refuses_arrows() {
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
-    app.session.execute("prefs.set", &serde_json::json!({"key": "rotateViewAngleGuide", "value": true})).unwrap();
     app.select_tool("selection");
     let ctx = crate::testing::ui_context();
     run_canvas(&mut app, &ctx, vec![]);
@@ -684,7 +702,6 @@ fn shift_space_rotates_when_rotate_view_tool_is_selected() {
     for same_pass in [false, true] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
-        app.session.execute("prefs.set", &serde_json::json!({"key": "rotateViewAngleGuide", "value": true})).unwrap();
         app.select_tool("rotateView");
         let ctx = crate::testing::ui_context();
         run_canvas(&mut app, &ctx, vec![]);
