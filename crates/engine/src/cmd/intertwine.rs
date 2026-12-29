@@ -767,9 +767,8 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]
     Ok(())
 }
 
-/// The wraps of `roots` with area type below them, largest outlines first. The wraps that an object
-/// hides while it has its own come after it, in the place that their outlines give them among the
-/// ones that are left.
+/// Orders candidate wraps by outline size, largest first. A wrap exposed by dropping another
+/// joins the order after the wrap that exposes it. Each wrap appears once.
 fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -> Result<Vec<PlainWrap>> {
     use std::cmp::Reverse;
 
@@ -779,6 +778,7 @@ fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -
     let bare: HashSet<NodeId> = roots.iter().filter_map(|&(id, bare)| bare.then_some(id)).collect();
     let wrapped_before = wrap_ids_with_area_type_below(before).collect();
     let mut found = find_plain_wraps(d, roots.iter().map(|&(id, _)| id), &bare, before, &wrapped_before);
+    let mut found_ids: HashSet<_> = found.iter().map(|wrap| wrap.id).collect();
     let shown = found.len();
     // The indexes of the wraps that dropping each one exposes.
     let mut exposes: Vec<Vec<usize>> = vec![vec![]; shown];
@@ -795,9 +795,11 @@ fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -
         drop_plain_wraps(&mut staged, round)?;
         let next = found.len();
         for wrap in find_plain_wraps(&staged, inside, &bare, before, &wrapped_before) {
-            exposes[from + wrap.root].push(found.len());
-            exposes.push(vec![]);
-            found.push(wrap);
+            if found_ids.insert(wrap.id) {
+                exposes[from + wrap.root].push(found.len());
+                exposes.push(vec![]);
+                found.push(wrap);
+            }
         }
         from = next;
     }
@@ -811,13 +813,10 @@ fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -
     Ok(order)
 }
 
-/// The wraps of `roots` with area type below them: a root's own wrap when area type is below it,
-/// otherwise those of the objects inside it that the type sees. `bare_groups` are the groups that their
-/// one member replaces. Skip objects that already had area type below their wrap and had the same
-/// kind and options and an outline at least as large before the edit. One in which a clipping path no
-/// longer clips to where its members overlap is not skipped: it counted as that area, and counts as all
-/// the members now. A plain group counts its member boundaries for each area text object below it.
-/// A group that stops clipping wraps around all its members and counts toward the refresh budget.
+/// Finds wraps with area type below them at or inside each root. Marks groups in `bare_groups`
+/// for replacement by their single member when dropped. Skips wraps that already affect area
+/// type and keep their kind and options without growing. Includes wraps whose clipping changes
+/// to expose more of their members.
 fn find_plain_wraps(
     d: &Document,
     roots: impl IntoIterator<Item = NodeId>,
@@ -832,9 +831,8 @@ fn find_plain_wraps(
     let mut found = vec![];
     for (root, id) in roots.into_iter().enumerate() {
         let Some(n) = d.node(id) else { continue };
-        let own = with_text_below.contains(&id);
         n.walk(&mut |c| {
-            if (c.id == id || !own) && with_text_below.contains(&c.id) && seen.insert(c.id) {
+            if with_text_below.contains(&c.id) && seen.insert(c.id) {
                 let units = wrap_outline_units(c);
                 let unchanged = wrapped_before.contains(&c.id)
                     && before.node(c.id).is_some_and(|old| {

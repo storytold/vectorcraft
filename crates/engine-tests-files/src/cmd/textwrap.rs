@@ -1672,6 +1672,42 @@ mod tests {
         }
     }
 
+    /// Releasing Live Paint drops a source wrap that exceeds the work limit for area type inside a wrapped group.
+    #[test]
+    fn releasing_live_paint_drops_a_costly_wrap_inside_a_wrapped_group() {
+        use vectorcraft_doc::Node;
+        use vectorcraft_doc::text::MAX_WRAP_WORK;
+
+        let (mut s, _) = short_area_type_page(5 * MAX_WRAP_WORK / (4 * CORNERS));
+        let source = s
+            .edit("Add Path", |d, _| {
+                let path = round_path(d);
+                Ok(d.insert(d.default_layer(), usize::MAX, path)?.0)
+            })
+            .unwrap();
+        let live = apply(&mut s, &[source], "livePaint.make", &json!({})).unwrap();
+        let group = s
+            .edit("Group", |d, _| {
+                let layer = d.default_layer();
+                let members = d.children_mut(layer)?.split_off(1);
+                let mut group = Node::group(d.alloc_id(), members);
+                group.extras_mut().wrap = Some(WRAP);
+                d.node_mut(NodeId(source)).unwrap().extras_mut().wrap = Some(OTHER);
+                Ok(d.insert(layer, usize::MAX, group)?.0)
+            })
+            .unwrap();
+        run(&mut s, "select.set", json!({"ids": [live]}));
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let reply = run(&mut s, "livePaint.release", json!({}));
+        assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
+        assert_eq!([source, group].map(|id| wrap_of(&s, id)), [None, Some(WRAP)]);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!([source, group].map(|id| wrap_of(&s, id)), [Some(OTHER), Some(WRAP)]);
+    }
+
     /// A clipping path that clips to where its members overlap counts as that area for the type below, and
     /// as all its members once it is released. When that is too much work, it or the clip group with the
     /// options loses them, and each command that releases it warns about it.
