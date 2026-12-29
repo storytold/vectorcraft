@@ -12,6 +12,13 @@ fn b64(bytes: &[u8]) -> String {
     vectorcraft_format::base64_encode(bytes)
 }
 
+/// Puts the top-left corner of the first artboard at (`x`, `y`), also outside the drawing area, where
+/// `artboard.setProps` does not move it.
+fn move_first_artboard(s: &mut Session, x: f64, y: f64) {
+    let board = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0];
+    board.rect = board.rect.with_origin((x, y));
+}
+
 /// An inch-wide red square and a black diagonal, with the thinnest pen.
 const PLOT: &[u8] = b"IN;SP2;PW0;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;SP1;PD1016,1016;PU;";
 
@@ -160,7 +167,7 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     let read = s.prepare_place(&params).unwrap().read().unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "x": -150, "y": 2999900})).unwrap();
+    move_first_artboard(&mut s, -150.0, 2_999_900.0);
     let r = s.place_read(read).unwrap();
     let bounds = placed(&s, &r);
     assert_eq!(bounds.len(), 10, "{r}");
@@ -178,7 +185,7 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
 
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+    move_first_artboard(&mut s, 3_899_850.0, -100.0);
     let old = s.execute("shape.rectangle", &json!({"x": -5, "y": -5, "width": 10, "height": 10})).unwrap()["id"].clone();
     s.execute("select.set", &json!({"ids": [old]})).unwrap();
     let replace = json!({"name": "page.plt", "dataBase64": b64(b"IN;SP1;PA0,0;PD10000000,10000000;PU;"), "replace": true});
@@ -230,7 +237,7 @@ fn file_place_refuses_a_plot_that_does_not_fit_where_the_artboard_moved() {
         } else {
             std::fs::write(&path, large).unwrap();
         }
-        s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+        move_first_artboard(&mut s, 3_899_850.0, -100.0);
         let e = s.place_read(read).expect_err("refused");
         assert!(e.to_string().contains("no art to place"), "gone: {gone}: {e}");
         let placed: usize = s.doc().unwrap().doc.layers.iter().filter_map(|l| l.children()).map(Vec::len).sum();

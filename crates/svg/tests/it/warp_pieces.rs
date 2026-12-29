@@ -560,6 +560,33 @@ fn distorted_image(d: &mut Document, q: [Point; 4], px: u32) -> Node {
     n
 }
 
+/// The link and the data attribute of a distorted image are written once: for the image alone, and for
+/// one in a group whose Transform effect makes the group's art.
+#[test]
+fn a_distorted_image_is_written_with_its_attributes_once() {
+    let q = [(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y));
+    let url = "https://example.com/picture";
+    for grouped in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut n = distorted_image(&mut d, q, 4);
+        n.edit_attrs(|a| {
+            a.url = url.into();
+            a.data = vec![("role".into(), "photo".into())];
+        });
+        if grouped {
+            n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 4}), visible: true });
+        }
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let links: Vec<_> =
+            xml.descendants().filter(|n| n.has_tag_name("a")).map(|n| n.attribute(("http://www.w3.org/1999/xlink", "href"))).collect();
+        assert_eq!(links, [Some(url)], "grouped {grouped}: {svg}");
+        assert_eq!(svg.matches(" data-role=\"photo\"").count(), 1, "grouped {grouped}: {svg}");
+    }
+}
+
 /// A distorted image in a symbol instance that scales it is cut into as many pieces as the same
 /// image placed directly at that size.
 #[test]
@@ -947,6 +974,30 @@ fn only_pieces_that_show_through_take_knockout_masks() {
         n.extras_mut().colorize = Some(Box::new(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::rgb(1.0, 0.0, 0.0))));
     });
     assert!(knockouts(&colorized) > 0);
+}
+
+/// The black of the masks between warp pieces hides what is below it, also in a CMYK document whose
+/// inks show black as a dark gray.
+#[test]
+fn the_masks_between_warp_pieces_are_black_in_a_cmyk_document() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, with_active};
+    let settings = ColorSettings { bpc: false, ..ColorSettings::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        assert_ne!(Color::BLACK.separated().to_hex(), "#000000", "setup: the inks show a dark gray");
+        let mut d = warped(&|p| p, false);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 9.0, 9.0));
+        let after = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0));
+        d.insert(d.default_layer(), 1, after).unwrap();
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        // The art after them is drawn in inks again.
+        assert!(svg.contains(&format!("fill=\"{}\"", Color::gray(0.5).separated().to_hex())), "{svg}");
+        let masks: Vec<&str> = svg.split("<mask id=\"knockout").skip(1).map(|m| m.split_once("</mask>").unwrap().0).collect();
+        assert!(!masks.is_empty(), "{svg}");
+        for mask in masks {
+            assert!(mask.contains("#000000") && !mask.contains(&Color::BLACK.separated().to_hex()), "{mask}");
+        }
+    });
 }
 
 /// A warp piece can keep its clipping triangle above its image.
