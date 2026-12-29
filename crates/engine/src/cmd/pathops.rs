@@ -15,14 +15,20 @@ use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
-use vectorcraft_engine_art::plain_shape;
+#[cfg(test)]
+pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
+use vectorcraft_flatten::outline::each_leaf;
+pub(super) use vectorcraft_flatten::outline::try_outline_strokes_with_retry;
+pub(crate) use vectorcraft_flatten::outline::{
+    Style, assemble, drop_copied_attributes, leaves, node_path, outlinable, outlined_stroke, replace_leaves, separate, shape_node, stand_in_once,
+    styled_copy, text_outline, try_outline_strokes, with_transparency,
+};
 use vectorcraft_render::effects::offset_filled;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
-use super::expand::{fill_shape, reshaped, seeded};
 use super::oncanvas::holding;
-use super::textwrap_results::{note_dropped, warn_dropped, with_dropped};
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
     number_or, switch_or, text_param,
@@ -172,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smooth…",
             ["Object", "Path"],
             None,
-            "{level?: 0..100 (50; the Smooth slider: 0 minimum smoothing, the path staying within 0.1% of its longer side, 100 maximum; each path is smoothed along its length, more the higher the level, so jags go first and then bumps and waves, and refitted with curves, corners kept only where the path turns back; above level 0 the refit can have more anchor points than the path had), auto?: bool (Auto-Smooth: level 50), ids?: [id…] (default: the selection)} smooth each path under the objects, compound path members included, as one undo step; without ids, a path with anchor points or segments direct-selected smooths only the sections between them, which stay selected, and a path with no segment selected and no segment between two direct-selected anchors is smoothed whole → {ids, before, after} anchor counts, and the level used",
+            "{level?: 0..100 (50; the Smooth slider: 0 leaves paths untouched, 100 maximum smoothing; each path is smoothed progressively along its length so jags and kinks go first, then bumps and corners, and at high levels open curves relax toward a gentle arc while closed shapes round toward their best-fit ellipse), auto?: bool (Auto-Smooth: picks an adaptive level from 15 to 65 based on each targeted path's irregularity), ids?: [id…] (default: the selection)} smooth each path under the objects, compound path members included, as one undo step; without ids, a path with multiple adjacent anchor points or segments direct-selected smooths only the sections between them, which stay selected, while a path with only a single anchor or no segment selected is smoothed whole → {ids, before, after} anchor counts, and the level used",
             has_selected_path,
             smooth
         ),
@@ -267,31 +273,6 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// Paint identity carried through a Pathfinder operation.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Style {
-    appearance: Appearance,
-    opacity: f32,
-    blend: BlendMode,
-}
-
-impl Style {
-    fn of(n: &Node) -> Self {
-        Style { appearance: (*n.appearance).clone(), opacity: n.opacity, blend: n.blend }
-    }
-    pub(crate) fn apply(&self, n: &mut Node) {
-        n.appearance = self.appearance.clone().into();
-        n.opacity = self.opacity;
-        n.blend = self.blend;
-    }
-    /// The style of a shape drawn inside `n`: its opacity multiplied by `n`'s, and `n`'s blend
-    /// mode when it is not Normal.
-    pub(crate) fn within(self, n: &Node) -> Self {
-        let blend = if n.blend == BlendMode::Normal { self.blend } else { n.blend };
-        Style { opacity: self.opacity * n.opacity, blend, ..self }
-    }
-}
-
 /// The Shape Mode commands' warning, which the status bar shows, when a selected object is or holds
 /// a line or another open path that encloses no area once closed, and so does not change the result's
 /// shape (the result still takes its paint from the frontmost object, as without the warning).
@@ -323,58 +304,19 @@ fn closed_area(path: &PathData, rule: FillRule) -> f64 {
     po::area(&closed, rule)
 }
 
-/// All subpaths of a path or compound path node, in document coordinates, with its fill rule.
-pub(crate) fn node_path(n: &Node) -> Option<(PathData, FillRule)> {
-    match &n.kind {
-        NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
-        NodeKind::Compound { children, rule } => {
-            let mut subs = vec![];
-            for c in children {
-                if let Some((p, _)) = node_path(c) {
-                    subs.extend(p.subpaths);
-                }
-            }
-            Some((PathData::new(subs), *rule))
-        }
-        NodeKind::Text(t) => Some((text_outline(t), FillRule::NonZero)),
-        _ => None,
-    }
-}
-
-/// Glyph outlines of a text object in document coordinates.
-pub(crate) fn text_outline(t: &TextObject) -> PathData {
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    PathData::from_bezpath(&lay.to_bezpath()).transformed(t.xf)
-}
-
+/// The paint of `n`: that of its first character for type, or the type's own fills and strokes when
+/// that character has none.
 pub(crate) fn style_of(n: &Node) -> Style {
+    let paints = |a: &Appearance| a.items.iter().any(|i| i.visible() && !i.paint().is_none());
     match &n.kind {
-        NodeKind::Text(t) => Style { appearance: t.first_style().appearance(), opacity: n.opacity, blend: n.blend },
+        NodeKind::Text(t) => {
+            let mut appearance = t.first_style().appearance();
+            if !paints(&appearance) && paints(&n.appearance) {
+                appearance.items = n.appearance.items.clone();
+            }
+            Style { appearance, opacity: n.opacity, blend: n.blend }
+        }
         _ => Style::of(n),
-    }
-}
-
-/// Leaf shapes (paths, compound paths, text) of a subtree in paint order; guides and clipping
-/// paths are skipped.
-pub(crate) fn leaves(n: &Node, out: &mut Vec<Node>) {
-    each_leaf(n, &mut |l| out.push(l.clone()));
-}
-
-/// Calls `f` with each leaf shape of [`leaves`], in its order.
-fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
-    any_leaf(n, &mut |leaf| {
-        f(leaf);
-        false
-    });
-}
-
-/// Visits the same leaves as [`each_leaf`], stopping when a visitor finds a match.
-fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
-    match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
-        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => visit(n),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| any_leaf(c, visit)),
-        _ => false,
     }
 }
 
@@ -515,10 +457,10 @@ fn group_operands(d: &Document, n: &Node) -> Node {
         set_rows_aside(&mut m);
         return m;
     } else {
-        let clips = n.clips();
-        let operand = |(i, c): (usize, &Arc<Node>)| if clips && i == 0 { Some(clipping_operand(c)) } else { member_operand(d, c) };
+        let clip_at = n.clipping_path_index();
+        let operand = |(i, c): (usize, &Arc<Node>)| if clip_at == Some(i) { Some(clipping_operand(c)) } else { member_operand(d, c) };
         let shown: Vec<Arc<Node>> = members(n).iter().enumerate().filter_map(operand).map(Arc::new).collect();
-        if !clips && n.extras().shaper.is_some() {
+        if !n.clips() && n.extras().shaper.is_some() {
             m.extras_mut().shaper = None;
         }
         if let Some(children) = m.children_mut() {
@@ -541,9 +483,12 @@ fn member_operand(d: &Document, n: &Node) -> Option<Node> {
             has_points(n).then_some(m)
         }
         NodeKind::Text(t) => {
-            let mut m = type_operand(n, t);
+            let mut m = type_operand(d, n, t);
             m.appearance.items = style_of(n).appearance.items;
-            has_points(&m).then(|| on_its_plane(d, n, m))
+            set_rows_aside(&mut m);
+            // Letters that a Pathfinder effect leaves nothing of take part as a shape without area.
+            let emptied = || n.combines_letters() && shows_shape(d, n);
+            (has_points(&m) || emptied()).then(|| on_its_plane(d, n, m))
         }
         NodeKind::Group { .. } if n.visible && n.is_compound_shape() && !compound_shows(d, n) => None,
         NodeKind::Group { .. } | NodeKind::Layer { .. } if n.visible => Some(reshaped_group(d, n).unwrap_or_else(|| group_operands(d, n))),
@@ -581,10 +526,12 @@ fn on_its_plane(d: &Document, n: &Node, m: Node) -> Node {
     art
 }
 
-/// Type `n` as one path of its outlines with its own geometry effects, without paint.
-fn type_operand(n: &Node, t: &TextObject) -> Node {
+/// Type `n` as one path of its outlines, or of the shapes that its Pathfinder effects leave of its
+/// letters, with its own geometry effects, without paint.
+fn type_operand(d: &Document, n: &Node, t: &TextObject) -> Node {
     let mut m = n.clone();
-    m.kind = NodeKind::Path { path: text_outline(t), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+    let path = vectorcraft_render::effects::combined_type_outline(Some(d), n).unwrap_or_else(|| text_outline(t));
+    m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
     m.appearance.items.clear();
     m.appearance.effects.retain(|e| vectorcraft_render::effects::is_geometry(&e.id));
     m
@@ -734,9 +681,10 @@ fn leaves_nothing(d: &Document, n: &Node, left: &dyn Fn(&Node) -> Option<Vec<Nod
     }
 }
 
-/// Is `e` a visible Pathfinder effect that gives the members other shapes? Trap does not.
+/// Is `e` a visible Pathfinder effect that gives the members other shapes
+/// ([`vectorcraft_render::effects::replaces_members`])? Trap does not.
 fn operates(e: &Effect) -> bool {
-    e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id)
+    vectorcraft_render::effects::replaces_members(e)
 }
 
 /// The place among the effects of `n` of the last one that [`operates`]; `None` when the canvas
@@ -750,11 +698,21 @@ fn last_operation(n: &Node) -> Option<usize> {
 /// compound shape has the fills, strokes, opacity and blend mode of the compound shape. Those of a
 /// group or layer are left out, and each shape there has a member's name ([`name_pieces`]). The clipping
 /// path of a clipping layer is one of the members, and does not clip the shapes. The traps of a Trap
-/// effect are operands of the effects after it, and are left out when none operates after it. `None`
-/// for an object without such an effect, and past a live Pathfinder's budget, where the effect is not
-/// applied.
+/// effect are operands of the effects after it, and are left out when none operates after it. Type
+/// gives the painted shapes its Pathfinder effects leave, with its name, opacity and blend mode.
+/// As with plain type, its object-level geometry effects stay unapplied. `None` for an object without
+/// such an effect, and past a live Pathfinder's budget, where the effect is not applied.
 pub(crate) fn operated_leaves(d: &Document, n: &Node) -> Option<Vec<Node>> {
     use vectorcraft_render::effects;
+    if n.combines_letters() && n.appearance.effects.iter().any(operates) {
+        let mut pieces = effects::combined_type_pieces(Some(d), n)?;
+        pieces.retain(has_points);
+        for piece in &mut pieces {
+            Style::of(piece).within(n).apply(piece);
+            piece.name = n.name.clone();
+        }
+        return Some(pieces);
+    }
     let last = last_operation(n)?;
     let mut m = n.clone();
     m.appearance.effects.truncate(last + 1);
@@ -823,7 +781,7 @@ fn paint_as_compound_shape(n: &Node, pieces: &mut [Node]) {
     }
     let (below, above) = own.split_contents();
     for piece in pieces {
-        let drawn = std::mem::take(&mut piece.appearance.items).into_iter().filter(vectorcraft_render::effects::paints);
+        let drawn = std::mem::take(&mut piece.appearance.items).into_iter().filter(vectorcraft_render::effects::draws);
         piece.appearance.items = below.iter().cloned().chain(drawn).chain(above.iter().cloned()).collect();
         Style::of(piece).within(n).apply(piece);
     }
@@ -940,12 +898,6 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         }
         return Ok(());
     }
-    let (NodeKind::Group { children, clip: clips } | NodeKind::Layer { children, clip: clips, .. }) = &n.kind else {
-        let mut lv = vec![];
-        leaves(n, &mut lv);
-        out.extend(lv.into_iter().map(|l| (l, clip.cloned())));
-        return Ok(());
-    };
     if let Some(mut lv) = operated_leaves(d, n) {
         if lv.is_empty() && shows_shape(d, n) {
             lv.push(empty_operand(n));
@@ -953,6 +905,12 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         out.extend(lv.into_iter().map(|l| (l, clip.cloned())));
         return Ok(());
     }
+    let (NodeKind::Group { children, clip: clips } | NodeKind::Layer { children, clip: clips, .. }) = &n.kind else {
+        let mut lv = vec![];
+        leaves(n, &mut lv);
+        out.extend(lv.into_iter().map(|l| (l, clip.cloned())));
+        return Ok(());
+    };
     let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
     if let Some(art) = vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
         // One that shows no shape, such as one with only hidden members, takes no part.
@@ -1058,28 +1016,10 @@ pub fn shape_count(n: &Node) -> usize {
     total
 }
 
-/// A node for `path` ([`plain_shape`]) with the style of `style_src`, or the default one.
-pub(crate) fn shape_node(d: &mut Document, path: PathData, style_src: Option<&Node>) -> Node {
-    let mut n = plain_shape(d, path);
-    if let Some(src) = style_src {
-        Style::of(src).apply(&mut n);
-    }
-    n
-}
-
 fn shape_node_styled(d: &mut Document, path: PathData, style: &Style) -> Node {
     let mut n = shape_node(d, path, None);
     style.apply(&mut n);
     n
-}
-
-/// Whether `ids` are separate objects, as [`Document::remove_many`] and [`Document::insert_beside`]
-/// take them: each one is in the tree and listed once, and none lies inside another listed one.
-pub(crate) fn separate(d: &Document, ids: &[NodeId]) -> bool {
-    let paths = d.index_paths(ids.iter().copied());
-    let mut found: Vec<_> = ids.iter().filter_map(|id| paths.get(id)).collect();
-    found.sort_unstable();
-    found.len() == ids.len() && found.windows(2).all(|w| !w[1].starts_with(w[0]))
 }
 
 /// Lists of nodes that go in place of objects, or directly above them; an empty list in place of
@@ -2183,6 +2123,8 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let gid = d.alloc_id();
             Node::group(gid, children)
         };
+        super::object::mark_replacement(d, &roots, &mut new_node);
+        super::textwrap::share_wrap(d, &mut new_node, &roots);
         super::textwrap::share_wrap(d, &mut new_node, &roots);
         let nid = d.wrap(&roots, |_| new_node)?;
         sel.set([nid]);
@@ -2365,21 +2307,17 @@ fn offsets_stay_outside(n: &Node) -> bool {
 }
 
 /// Is `n` in a group whose members make the art together ([`offsets_stay_outside`]), or is it, or is
-/// it in, the clipping path of a clip group? That is its first member, which an imported file can
-/// leave without the mark of [`Node::is_clipping_path`].
+/// it in, the clipping path of a clip group ([`Node::clipping_path`])?
 fn makes_art_with_others(d: &Document, n: &Node) -> bool {
     let up = d.ancestry(n.id).unwrap_or_default();
-    up.windows(2).any(|pair| {
-        let first = |g: &Node| g.children().and_then(|c| c.first()).is_some_and(|c| c.id == pair[1]);
-        d.node(pair[0]).is_some_and(|g| offsets_stay_outside(g) || (g.clips() && first(g)))
-    })
+    up.windows(2).any(|pair| d.node(pair[0]).is_some_and(|g| offsets_stay_outside(g) || g.clipping_path().is_some_and(|c| c.id == pair[1])))
 }
 
 /// Does a Pathfinder operation make what group `n` draws from the paths in it, without the looks of
-/// the groups in it: is it a compound shape, or has it a Pathfinder effect other than Trap?
+/// the groups in it: is it a compound shape, or has it a Pathfinder effect that replaces its members
+/// ([`vectorcraft_render::effects::replaces_members`])?
 pub(super) fn cuts_members(n: &Node) -> bool {
-    let cuts = |e: &Effect| e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id);
-    n.is_compound_shape() || (vectorcraft_render::effects::has_pathfinder(n) && n.appearance.effects.iter().any(cuts))
+    vectorcraft_render::effects::cuts_members(n)
 }
 
 /// Where an object is among the groups that Pathfinder operations take the paths of.
@@ -2503,7 +2441,7 @@ impl OffsetPlan {
             opacity: n.opacity,
             blend: n.blend,
             transparency: OffsetTransparency::of(n),
-            clip: children.first().filter(|_| n.clips()).cloned(),
+            clip: n.clipping_path().cloned(),
             compound_shape: n.is_compound_shape(),
             instance_art: n.extras().instance_art,
         };
@@ -2622,7 +2560,8 @@ impl OffsetPlan {
             let clip = vectorcraft_render::effects::expanded_clip(&clip).map_or(clip, Arc::new);
             let mut copy = d.reid_with_connectors(&clip);
             clear_paint(&mut copy);
-            children.insert(0, Arc::new(copy));
+            copy.set_clipping_path(true);
+            children.push(Arc::new(copy));
             *clips = true;
         }
         Ok(Some(g))
@@ -2826,13 +2765,6 @@ pub(crate) fn ordered_map<T: Sync, R: Send>(
     (out, used)
 }
 
-// ---------- Outline Stroke ----------
-
-/// Can Outline Stroke turn `st` into filled art?
-pub(crate) fn outlinable(st: &StrokeLayer) -> bool {
-    st.visible && !st.paint.is_none() && st.width > 0.0
-}
-
 /// Whether any segment can paint a butt-capped stroke. Check only used control points:
 /// coincident endpoints can still describe a curve, but unused open-end handles cannot.
 fn may_paint_butt_stroke(n: &Node) -> bool {
@@ -2886,23 +2818,6 @@ pub fn can_outline_stroke(st: &crate::DocState) -> bool {
     roots.into_iter().filter_map(|id| st.doc.node(id)).any(|n| has_outlinable_stroke(n, &kept))
 }
 
-/// `n` with `opacity` and `blend` applied: set on it when it has none of its own, else on a
-/// group around it.
-pub(crate) fn with_transparency(d: &mut Document, mut n: Node, opacity: f32, blend: BlendMode) -> Node {
-    if opacity >= 1.0 && blend == BlendMode::Normal {
-        return n;
-    }
-    if n.opacity < 1.0 || n.blend != BlendMode::Normal {
-        n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
-    }
-    n.opacity = opacity;
-    n.blend = blend;
-    n
-}
-
-/// The error reported when a stroke's outline cannot be completed.
-pub(crate) const OUTLINE_TOO_COMPLEX: &str = "Outline Stroke: the stroke is too complex to outline";
-
 /// The error reported when a stroked path's geometry effect could not be applied in full.
 const OUTLINE_EFFECT_INCOMPLETE: &str = "Outline Stroke: a geometry effect could not be applied in full";
 
@@ -2913,290 +2828,22 @@ pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
     matches!(e, EngineError::Other(message) if message == NO_STROKED_PATHS)
 }
 
-/// Leave out stroke rows at 0% opacity with no visible effects when retrying a failed outline.
-/// Keep the node unchanged when a visible effect can read the stroke rows or use their extent: an
-/// effect of the node's own, a plug-in effect on a visible row, or an Outline Stroke effect on a
-/// visible fill when leaving the rows out changes the stroke that effect outlines with.
-pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node> {
-    if n.appearance.effects.iter().any(|e| e.visible)
-        || n.appearance
-            .items
-            .iter()
-            .filter(|item| item.visible())
-            .any(|item| item.effects().iter().any(|e| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some()))
-    {
-        return std::borrow::Cow::Borrowed(n);
-    }
-    let transparent =
-        |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(st) if st.opacity <= 0.0 && !st.effects.iter().any(|e| e.visible));
-    if !n.appearance.items.iter().any(transparent) {
-        return std::borrow::Cow::Borrowed(n);
-    }
-    let mut filtered = n.clone();
-    filtered.appearance.items.retain(|item| !transparent(item));
-    let fill_outline = n.appearance.items.iter().any(|item| item.visible() && item.is_fill() && item.effects().iter().any(is_live_outline));
-    let outlined_with = |n: &Node| vectorcraft_render::effects::GeomContext::of(n).stroke.cloned();
-    if fill_outline && outlined_with(n) != outlined_with(&filtered) {
-        return std::borrow::Cow::Borrowed(n);
-    }
-    std::borrow::Cow::Owned(filtered)
-}
-
-/// The brush of stroke `st` of art in `d`: the brush of that name in `brushes`, or in the library of
-/// the placed file whose art holds the stroke ([`StrokeLayer::brush_placement`]). `None` when the
-/// stroke has no brush or its library has none of that name.
-pub(super) fn stroke_brush<'a>(
-    d: &Document,
-    brushes: &'a [vectorcraft_brush::Brush],
-    st: &StrokeLayer,
-) -> Option<std::borrow::Cow<'a, vectorcraft_brush::Brush>> {
-    use std::borrow::Cow;
-    let name = st.brush.as_deref()?;
-    match &st.brush_placement {
-        Some(key) => vectorcraft_brush::mounted_brush(d, key, name).map(Cow::Owned),
-        None => brushes.iter().find(|b| b.name == name).map(Cow::Borrowed),
-    }
-}
-
-/// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
-/// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
-/// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
-/// like the outline). Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
-pub(crate) fn outlined_stroke(
-    d: &mut Document,
-    brushes: &[vectorcraft_brush::Brush],
-    path: &PathData,
-    rule: FillRule,
-    st: &StrokeLayer,
-) -> Result<Option<Node>> {
-    if let Some(b) = stroke_brush(d, brushes, st) {
-        // On a print plate the art of the brush takes the plate's ink as it is made.
-        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), st, d.brush_plate.as_ref());
-        let art = match pieces.len() {
-            0 => return Ok(None),
-            1 => pieces.remove(0),
-            _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
-        };
-        let art = d.reid(&art);
-        let mut art = with_transparency(d, art, st.opacity, blend);
-        if !st.effects.is_empty() {
-            if !art.appearance.effects.is_empty() {
-                art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
-            }
-            art.appearance.effects = st.effects.clone();
-        }
-        return Ok(Some(art));
-    }
-    let outline =
-        vectorcraft_render::effects::stroke::try_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
-    if outline.is_empty() {
-        return Ok(None);
-    }
-    if let Some(g) = st.path_gradient() {
-        // A gradient along or across the stroke: gradient meshes clipped to its outline.
-        let meshes = vectorcraft_render::effects::stroke::gradient_meshes(&path.to_bezpath(), rule, st, &g.gradient);
-        let mut clip = shape_node(d, outline, None);
-        if super::object::as_clipping_path(&mut clip).is_err() {
-            return Ok(None);
-        }
-        let meshes: Vec<Node> = meshes.into_iter().map(|m| Node::new(d.alloc_id(), NodeKind::Mesh(m))).collect();
-        let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
-        let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
-        let mut art = with_transparency(d, group, st.opacity, st.blend);
-        art.appearance.effects = st.effects.clone();
-        return Ok(Some(art));
-    }
-    let mut n = shape_node(d, outline, None);
-    let fill = vectorcraft_doc::appearance::FillLayer {
-        opacity: st.opacity,
-        blend: st.blend,
-        effects: st.effects.clone(),
-        overprint: st.overprint,
-        ..vectorcraft_doc::appearance::FillLayer::new(st.paint.stroke_as_fill())
-    };
-    n.appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }.into();
-    Ok(Some(n))
-}
-
-/// Is `e` a visible live Outline Stroke effect?
-fn is_live_outline(e: &Effect) -> bool {
-    e.visible && e.id == "path.outlineStroke"
-}
-
-/// Path `source` with its visible strokes that have paint and positive width outlined in
-/// appearance order. Runs of fills stay on copies of the path, and each outlined stroke becomes
-/// its outline (or brush art), grouped when there are several.
-/// As on the canvas, the path's geometry effects ([`reshaped`]) shape the path first, and each
-/// stroke's own geometry effects then shape the path that stroke outlines; [`outlined_stroke`]
-/// gets the stroke without them. A fill with a random Transform or live Outline Stroke effect
-/// paints the outline its geometry effects make of the path, on a copy of its own. A path whose
-/// Transform effect copies it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
-/// canvas draws for it, each copy with its own gradient, stroke width and pattern, and its strokes
-/// outlined before the art gets new ids. Random in a Transform effect takes its seed
-/// from the object's id, so these effects give the outline the values the canvas drew. When the
-/// geometry effects leave nothing to paint, an empty group takes the path's place.
-/// Returns `Ok(None)` when `source` has no stroke to outline or when the strokes paint no area
-/// and nothing else is left to replace the path. Returns an error if outlining fails.
-pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
-    vectorcraft_render::effects::try_live_outlines(|| outline_strokes(d, brushes, source))
-        .map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?
-}
-
-fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
-    use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, has_transform_art, reshape, without_geometry};
-    if !source.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
-        return Ok(None);
-    }
-    if has_transform_art(source) {
-        let Some(mut art) = reshape(Some(&*d), source, None) else { return Ok(None) };
-        outline_member_strokes(d, brushes, &mut art)?;
-        return Ok(Some(d.reid(&art)));
-    }
-    let reshaped = reshaped(d, source);
-    let l = reshaped.as_ref().unwrap_or(source);
-    let Some((path, rule)) = node_path(l) else { return Ok(None) };
-    let ctx = GeomContext::of(l);
-    // A fill belongs to the source path, whether open or closed. Converting its stroke
-    // preserves that fill on a separate copy (including compound member geometry).
-    let mut parts: Vec<Node> = vec![];
-    let mut fills: Vec<AppearanceItem> = vec![];
-    for item in &l.appearance.items {
-        match item {
-            AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => {
-                // Outline Stroke on a fill reads the object's stroke settings. Evaluate it before
-                // moving the fill to a copy without those strokes, together with its other geometry effects.
-                let live_outline = f.effects.iter().any(is_live_outline);
-                let shaped =
-                    (live_outline || f.effects.iter().any(seeded)).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
-                let Some((shape, _, _, moved)) = shaped else {
-                    if !live_outline {
-                        fills.push(item.clone());
-                    }
-                    continue;
-                };
-                if !fills.is_empty() {
-                    parts.push(styled_copy(d, l, std::mem::take(&mut fills)));
-                }
-                let mut plain = moved;
-                *plain.effects_mut() = without_geometry(plain.effects(), l.id.0);
-                parts.push(styled_copy(d, &shape, vec![plain]));
-            }
-            AppearanceItem::Stroke(st) if outlinable(st) => {
-                if !fills.is_empty() {
-                    parts.push(styled_copy(d, l, std::mem::take(&mut fills)));
-                }
-                let mut plain = st.clone();
-                let stroked = match path.bounds() {
-                    Some(b) if has_geometry(&st.effects) => {
-                        let ctx = ctx.item(item);
-                        let (stroked, carry) = apply_geometry_carrying(&st.effects, &path, b, &ctx);
-                        // Its raster effects follow only the Transform effects that moved it.
-                        carry.hide_skipped(&mut plain.effects);
-                        stroked
-                    }
-                    _ => path.clone(),
-                };
-                plain.effects = without_geometry(&plain.effects, l.id.0);
-                parts.extend(outlined_stroke(d, brushes, &stroked, rule, &plain)?);
-            }
-            _ => {}
-        }
-    }
-    if !fills.is_empty() {
-        parts.push(styled_copy(d, l, fills));
-    }
-    let reshapes = reshaped.is_some()
-        || l.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st) && has_geometry(&st.effects)));
-    if parts.is_empty() && reshapes {
-        // The geometry effects leave nothing to paint, as on the canvas: an empty group takes the path's place.
-        parts.push(Node::group(d.alloc_id(), vec![]));
-    }
-    Ok(assemble(d, l, parts))
-}
-
-/// Retry a failed outline without eligible transparent stroke rows. The second result holds the
-/// filtered source when the retry produces no replacement.
-pub(super) fn try_outline_strokes_with_retry(
-    d: &mut Document,
-    brushes: &[vectorcraft_brush::Brush],
-    source: &Node,
-) -> Result<(Option<Node>, Option<Node>)> {
-    match try_outline_strokes(d, brushes, source) {
-        Ok(outlined) => Ok((outlined, None)),
-        Err(error) => {
-            let std::borrow::Cow::Owned(filtered) = without_transparent_strokes(source) else { return Err(error) };
-            match try_outline_strokes(d, brushes, &filtered)? {
-                Some(outlined) => Ok((Some(outlined), None)),
-                None => Ok((None, Some(filtered))),
-            }
-        }
-    }
-}
-
-/// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
-/// crop marks that a copy in it carries stay lines.
-fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Result<()> {
-    let marked = vectorcraft_render::effects::is_marked_copy(n);
-    let Some(children) = n.children_mut() else { return Ok(()) };
-    let drawn = if marked { 1 } else { children.len() };
-    for c in children.iter_mut().take(drawn) {
-        if let Some(o) = try_outline_strokes(d, brushes, c)? {
-            *c = Arc::new(o);
-        } else if c.children().is_some() {
-            outline_member_strokes(d, brushes, Arc::make_mut(c))?;
-        }
-    }
-    Ok(())
-}
-
-/// A plain copy of path `l` (new ids, no transparency, name or mask) painted with `items`.
-/// The copy is shown and unlocked.
-pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
-    let mut f = d.reid(l);
-    f.appearance = Appearance { items, ..Default::default() }.into();
-    f.opacity = 1.0;
-    f.blend = BlendMode::Normal;
-    (f.visible, f.locked, f.knockout_shape) = (true, false, false);
-    f.name = None;
-    f.extras_mut().mask = None;
-    if let NodeKind::Path { live, .. } = &mut f.kind {
-        *live = None;
-    }
-    f
-}
-
-/// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
-/// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
-/// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
-/// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
-/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
-pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
-    let root = match parts.len() {
-        0 => return None,
-        1 if parts[0].appearance.effects.is_empty() => parts.remove(0),
-        _ => Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect()),
-    };
-    let mut root = with_transparency(d, root, l.opacity, l.blend);
-    (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
-    root.name = l.name.clone();
-    root.extras_mut().mask = l.extras().mask.clone();
-    if matches!(root.kind, NodeKind::Group { .. }) {
-        let clipping = || l.is_clipping_path() || super::flatten::in_clipping_path(d, l.id);
-        vectorcraft_render::effects::take_group_effects(d, &mut root, l, clipping);
-    } else {
-        root.appearance.effects = l.appearance.effects.clone();
-    }
-    Some(root)
-}
+/// Whether a path of the document keeps its strokes while others are outlined.
+pub(crate) type StaysStroked<'a> = &'a mut dyn FnMut(&Document, &Node) -> bool;
 
 /// Outline the strokes of every path under `root` in place: → (the id now standing for `root`,
-/// how many paths changed).
+/// how many paths changed). A path that `stays` picks keeps its strokes.
 /// Fails when a stroke is too complex to outline or a stroked path's geometry effect could not be
 /// applied in full. On error, earlier replacements stay in place. Call this inside an edit that
 /// rolls back.
-pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_brush::Brush], root: NodeId) -> Result<(NodeId, usize)> {
+pub(crate) fn outline_strokes_under(
+    d: &mut Document,
+    brushes: &[vectorcraft_brush::Brush],
+    root: NodeId,
+    stays: StaysStroked,
+) -> Result<(NodeId, usize)> {
     replace_leaves(d, root, |d, l| {
-        if matches!(l.kind, NodeKind::Text(_)) {
+        if matches!(l.kind, NodeKind::Text(_)) || stays(d, l) {
             return Ok(None);
         }
         vectorcraft_render::effects::try_whole_effects(|| try_outline_strokes(d, brushes, l))
@@ -3204,54 +2851,26 @@ pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_bru
     })
 }
 
-/// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
-/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]), or notes their loss
-/// ([`note_dropped`]).
-/// Returns the id now standing for `root` and how many leaves changed, or the first error.
-/// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
-pub(crate) fn replace_leaves(
-    d: &mut Document,
-    root: NodeId,
-    mut f: impl FnMut(&mut Document, &Node) -> Result<Option<Node>>,
-) -> Result<(NodeId, usize)> {
-    let Some(n) = d.node(root).cloned() else { return Ok((root, 0)) };
-    let mut lv = vec![];
-    leaves(&n, &mut lv);
-    let (mut replacement, mut changed) = (root, 0);
-    for l in lv {
-        let Some(mut new) = f(d, &l)? else { continue };
-        note_dropped(new.take_text_wrap(&l));
-        let nid = new.id;
-        let parent = d.parent_of(l.id);
-        *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
-        if let Some(bounds) = parent.and_then(|id| d.node_mut(id)).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
-            && let Some(paint) = bounds.paint.iter_mut().find(|id| **id == l.id)
-        {
-            *paint = nid;
-        }
-        changed += 1;
-        if l.id == root {
-            replacement = nid;
-        }
-    }
-    Ok((replacement, changed))
+fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
+    outline_stroke_except(s, p, &mut |_, _| false)
 }
 
-fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
-    with_trim_param(s, p, "object.path.outlineStroke", outline_selection)
+/// `object.path.outlineStroke` for the selected paths that `stays` does not pick.
+pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStroked) -> Result<Value> {
+    with_trim_param(s, p, "object.path.outlineStroke", |s| outline_selection(s, stays))
 }
 
 /// Replace the selected strokes with filled outlines using the current trimming setting.
-fn outline_selection(s: &mut Session) -> Result<Value> {
+fn outline_selection(s: &mut Session, stays: StaysStroked) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots))?;
+    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays))?;
     let mut reply = ids_json(&ids);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
 /// Replace the strokes of `roots` with filled outlines in one undo step, and select the results.
-fn outline_roots(s: &mut Session, roots: &[NodeId]) -> Result<Vec<NodeId>> {
+fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked) -> Result<Vec<NodeId>> {
     s.edit("Outline Stroke", |d, sel| {
         let before = d.clone();
         // Outlining the strokes in a graph does not move or scale its plot at the next redraw.
@@ -3265,7 +2884,7 @@ fn outline_roots(s: &mut Session, roots: &[NodeId]) -> Result<Vec<NodeId>> {
         let mut new_sel = vec![];
         let mut changed = 0;
         for root in roots {
-            let (id, n) = outline_strokes_under(d, &brushes, *root)?;
+            let (id, n) = outline_strokes_under(d, &brushes, *root, stays)?;
             new_sel.push(id);
             changed += n;
         }
@@ -3459,25 +3078,52 @@ fn refitted_part(
     (part.path, Some((kept, segs)), key)
 }
 
-/// Object › Path › Smooth (`object.path.smooth`): [`po::smooth_level`] on each path under the
-/// objects given or selected, as one undo step; Auto-Smooth (`auto`) uses [`po::SMOOTH_AUTO_LEVEL`].
-/// A path with anchor points or segments direct-selected (and no `ids` given) smooths only the runs
-/// between them with [`po::smooth_part`] at the same level, and they stay selected, as Simplify does.
-/// A path with no segment selected and no segment between two direct-selected anchors is smoothed whole.
+/// Auto-Smooth's adaptive level for the selection (`15..=65`), based on the irregularity of the
+/// selected paths (or direct-selected segment runs).
+pub fn auto_smooth_level(s: &Session) -> Result<f64> {
+    let roots = selected_roots(s)?;
+    auto_smooth_level_for(s, &roots, false)
+}
+
+fn auto_smooth_level_for(s: &Session, roots: &[NodeId], given: bool) -> Result<f64> {
+    let st = s.doc()?;
+    let (d, sel) = (&st.doc, &st.selection);
+    let ids = path_ids(d, roots);
+    if ids.is_empty() {
+        return Err(EngineError::Other("Smooth: select paths".into()));
+    }
+    let targets: Vec<(&PathData, Option<BTreeSet<SegmentRef>>)> = ids
+        .iter()
+        .filter_map(|id| {
+            let NodeKind::Path { path, .. } = &d.node(*id)?.kind else { return None };
+            let picked = selected_segments(path, sel.anchors.get(id), sel.segments.get(id)).filter(|_| !given);
+            Some((path, picked))
+        })
+        .collect();
+    Ok(super::smooth::adaptive_auto_level(targets))
+}
+
+/// Object › Path › Smooth (`object.path.smooth`): progressive arc-length smoothing on each path
+/// under the objects given or selected, as one undo step; level `0` leaves paths untouched, and
+/// Auto-Smooth (`auto`) chooses an adaptive level (`15..=65`) from the targeted paths' irregularity.
+/// A path with multiple adjacent anchor points or segments direct-selected (and no `ids` given)
+/// smooths only the runs between them, keeping them selected; a path with only a single anchor or
+/// no segment selected is smoothed whole.
 fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.smooth";
-    let level = number_or(p, "level", po::SMOOTH_AUTO_LEVEL, C)?.round().clamp(0.0, 100.0);
-    let level = if switch_or(p, "auto", false, C)? { po::SMOOTH_AUTO_LEVEL } else { level };
+    let level = number_or(p, "level", super::smooth::SMOOTH_DEFAULT_LEVEL, C)?.round().clamp(0.0, 100.0);
+    let auto = switch_or(p, "auto", false, C)?;
     let given = p.get("ids").is_some_and(|v| !v.is_null());
     let roots = checked_ids_or_selection(s, p, C)?;
+    let level = if auto { auto_smooth_level_for(s, &roots, given)? } else { level };
     let (ids, before, after) = edit_paths(s, &roots, "Smooth", |path, anchors, segments, key| {
         let Some(picked) = selected_segments(path, anchors, segments).filter(|_| !given) else {
-            let Some(key) = key else { return (po::smooth_level(path, level), None, None) };
-            let fit = po::smooth_level_with_origin(path, level);
+            let Some(key) = key else { return (super::smooth::smooth_level(path, level), None, None) };
+            let fit = super::smooth::smooth_level_with_origin(path, level);
             let key = po::refitted_key_anchor(path, &fit, key);
             return (fit.path, None, key);
         };
-        refitted_part(path, po::smooth_part(path, &picked, level), anchors, segments, key)
+        refitted_part(path, super::smooth::smooth_part(path, &picked, level), anchors, segments, key)
     })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after, "level": level }))
 }
@@ -3560,13 +3206,24 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
         edges.dedup_by(|a, b| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9);
     }
     let ids = s.edit("Split Into Grid", |d, sel| {
+        let sources: Vec<_> = below.iter().copied().chain([top.id]).collect();
+        let mut role = top.clone();
+        super::object::mark_replacement(d, &sources, &mut role);
         d.remove_many(&below)?;
         let (par, idx, _) = d.position(top.id).ok_or(EngineError::NoNode(top.id))?;
         let layer = d.layer_containing(top.id);
         d.remove(top.id)?;
-        let mut out = Vec::with_capacity(cells.len());
-        for (k, c) in cells.into_iter().enumerate() {
-            let node = shape_node(d, c, Some(&top));
+        let mut nodes: Vec<_> = cells.into_iter().map(|c| shape_node(d, c, Some(&top))).collect();
+        if role.is_clipping_path() {
+            // All cells together replace the mask; no individual cell may take over its role.
+            let mut group = Node::group(d.alloc_id(), nodes.into_iter().map(Arc::new).collect());
+            group.set_clipping_path(true);
+            d.clipping_replacements.push((role.id, group.id));
+            group.extras_mut().clip_pieces = true;
+            nodes = vec![group];
+        }
+        let mut out = Vec::with_capacity(nodes.len());
+        for (k, node) in nodes.into_iter().enumerate() {
             out.push(d.insert(par, idx + k, node)?);
         }
         for &(vertical, pos) in &edges {
@@ -3703,9 +3360,9 @@ pub(crate) fn hairline_slivers(d: &Document, width: f64, within: &dyn Fn(NodeId)
                 if holds_generated_art(n) || draws_beyond_its_fill(&n.appearance) {
                     return;
                 }
-                let clips = n.clips();
+                let clip = n.clipping_path_index();
                 for (i, c) in children.iter().enumerate() {
-                    visit(c, clips && i == 0, w);
+                    visit(c, Some(i) == clip, w);
                 }
             }
             // Art on a locked artboard, or outside `within`, is left out before it is measured.
@@ -3739,11 +3396,11 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
     let (found, warning) = {
         let d = &s.doc()?.doc;
         let mut v = vec![];
-        fn visit(n: &Node, parent_compound: bool, parent_clip: bool, first: bool, v: &mut Vec<NodeId>, opts: (bool, bool, bool)) {
+        fn visit(n: &Node, parent_compound: bool, parent_clip: bool, clip_path: bool, v: &mut Vec<NodeId>, opts: (bool, bool, bool)) {
             let (stray, unpainted, empty_text) = opts;
             // The clipping path of a group or layer stays as it is, whatever kind of object it is,
             // and so does everything a group or compound path used as one holds.
-            if parent_clip && first {
+            if parent_clip && clip_path {
                 return;
             }
             match &n.kind {
@@ -3766,9 +3423,9 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 NodeKind::Text(t) if empty_text && t.plain_text().trim().is_empty() => v.push(n.id),
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                    let clips = n.clips();
+                    let clip = n.clipping_path_index();
                     for (i, c) in children.iter().enumerate() {
-                        visit(c, false, clips, i == 0, v, opts);
+                        visit(c, false, clip.is_some(), Some(i) == clip, v, opts);
                     }
                 }
                 _ => {}
@@ -3830,8 +3487,8 @@ struct Lines {
 
 impl Lines {
     /// The two sides of `part` when the cutter, closed, divides it and no line that closes it enters
-    /// `part`: then the drawn lines alone make the cut. The planar map leaves out the piece that some
-    /// curves cut off (#14849), and it refuses very complex paths.
+    /// `part`: then the drawn lines alone make the cut. [`cut_along`] tries this when the planar map
+    /// gives no pieces that add up to `part`, or refuses the paths as too complex.
     fn closed_cut(&self, part: &PathData, outline: &BezPath) -> Option<[PathData; 2]> {
         if self.closings.iter().any(|line| enters(*line, outline)) {
             return None;
@@ -3962,8 +3619,19 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
                 }
                 vec![outside, inside]
             };
+            let mut role = n.clone();
+            super::object::mark_replacement(d, &[t], &mut role);
             let pieces: Vec<Node> = pieces.into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
-            let pieces = as_one_key(d, t, pieces);
+            let pieces = if role.is_clipping_path() {
+                // All pieces together replace the clipping path, which keeps its whole region.
+                let mut group = Node::group(d.alloc_id(), pieces.into_iter().map(Arc::new).collect());
+                group.set_clipping_path(true);
+                group.extras_mut().clip_pieces = true;
+                d.clipping_replacements.push((t, group.id));
+                vec![group]
+            } else {
+                as_one_key(d, t, pieces)
+            };
             out.extend(pieces.iter().map(|p| p.id));
             cut.put(d, t, pieces)?;
         }

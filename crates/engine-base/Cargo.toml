@@ -3,7 +3,7 @@ name = "vectorcraft-engine-base"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorCraft engine: the error, panic guard, format description and limits that the engine and the crates below it share"
+description = "VectorCraft engine: the error, panic guard, param readers, format description and limits that the engine and the crates below it share"
 
 [lints]
 workspace = true

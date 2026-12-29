@@ -330,6 +330,8 @@ impl Document {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut d = self.clone();
+        // The emptied layers count in the size that type gives a symbol in it.
+        d.keep_inline_sizes_of(self);
         for (root, new) in d.art_roots_mut().zip(changed) {
             if let Some(new) = new {
                 *root = new;
@@ -419,6 +421,7 @@ impl Document {
                 self.set_symbol_nine_slice(&copy, guides);
                 self.copy_symbol_natural_size(drawn, name, &copy);
             }
+            self.copy_kept_inline_size(drawn, name, &copy);
             copies.insert(name, copy.clone());
             added.push(Symbol { name: copy, ..symbol.clone() });
         }
@@ -1288,7 +1291,8 @@ fn has_clipping_path(n: &Node) -> bool {
 /// clipping path.
 fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> {
     let mut clips = vec![];
-    if o.path.len() > crate::symbol_overrides::MAX_PATH_DEPTH || ![&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none()) {
+    let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
+    if o.path.len() > crate::symbol_overrides::MAX_PATH_DEPTH || !paints {
         return clips;
     }
     let (mut n, mut paints) = (art, false);

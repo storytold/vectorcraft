@@ -2,6 +2,8 @@
 //! options, the built-in set, and the limits an action set file keeps.
 
 use std::collections::{HashMap, HashSet};
+use vectorcraft_ui_dialogs::panels::actions::model::{AUTOMATIC_ALIGN_TO, KEY, member_indices};
+pub use vectorcraft_ui_dialogs::panels::actions::model::{automatic_align_to, flat, function_key, function_key_from, members, set_name};
 
 use craft::automation::actions::{Action, ActionList, ActionStep, ActionsFile};
 use serde::{Deserialize, Deserializer};
@@ -15,35 +17,9 @@ use super::keys::FunctionKey;
 use super::recording::{put_recorded, recording_start, recording_target};
 use crate::VectorcraftApp;
 
-/// The option holding an action's function key.
-const KEY: &str = "key";
-
-/// The option holding an action's Automatic Align To choice.
-const AUTOMATIC_ALIGN_TO: &str = "automaticAlignTo";
-
-/// The name of the set at position `set` of [`ActionList::sets`].
-pub fn set_name(list: &ActionList, set: usize) -> Option<&str> {
-    list.sets().get(set).copied()
-}
-
-/// Iterate the list indexes of the actions of `set`, in list order.
-fn member_indices<'a>(list: &'a ActionList, set: &'a str) -> impl Iterator<Item = usize> + 'a {
-    list.actions().iter().enumerate().filter(move |(_, a)| a.set.as_deref() == Some(set)).map(|(i, _)| i)
-}
-
-/// The list indexes of the actions of `set`, in list order.
-pub fn members(list: &ActionList, set: &str) -> Vec<usize> {
-    member_indices(list, set).collect()
-}
-
 /// The actions of `set`, in list order.
 pub fn stored_actions(list: &ActionList, set: &str) -> Vec<Action> {
     member_indices(list, set).filter_map(|i| list.action(i)).cloned().collect()
-}
-
-/// The list index of the `action`-th action of the `set`-th set.
-pub fn flat(list: &ActionList, set: usize, action: usize) -> Option<usize> {
-    member_indices(list, set_name(list, set)?).nth(action)
 }
 
 /// The (set, action) position of the action at list index `index`: the inverse of [`flat`]. None
@@ -91,16 +67,6 @@ pub fn give_free_action_names(list: &ActionList, actions: &mut [Action]) {
     }
 }
 
-/// The function key a saved value holds; a value that is not a function key is none.
-pub fn function_key_from(value: &Value) -> Option<FunctionKey> {
-    serde_json::from_value::<FunctionKey>(value.clone()).ok().filter(|k| k.chord().is_some())
-}
-
-/// The function key that plays the action.
-pub fn function_key(action: &Action) -> Option<FunctionKey> {
-    action.options.get(KEY).and_then(function_key_from)
-}
-
 /// Gives the action a function key, or takes it away.
 pub fn set_function_key(action: &mut Action, key: Option<FunctionKey>) {
     match key.and_then(|k| serde_json::to_value(k).ok()) {
@@ -111,11 +77,6 @@ pub fn set_function_key(action: &mut Action, key: Option<FunctionKey>) {
             action.options.remove(KEY);
         }
     }
-}
-
-/// Whether Align takes its reference from the live selection when the action plays.
-pub fn automatic_align_to(action: &Action) -> bool {
-    action.options.get(AUTOMATIC_ALIGN_TO).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Turns Automatic Align To on or off; off leaves no option, as an action saved without it.
@@ -272,9 +233,16 @@ fn recorded_tally(app: &mut VectorcraftApp, start: usize) -> (usize, usize) {
         _ => (start, 0, 0),
     };
     let recorded = journal.since(from).iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params));
-    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + files::step_bytes(c, p)));
+    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + most_step_bytes(c, p)));
     app.ui.recording_tail = Some((rewrites, start, len, steps, bytes));
     (steps, bytes)
+}
+
+/// The most bytes that recording the step `(command, params)` adds to an action set file after a step:
+/// [`files::step_bytes`] and what a step that names art of earlier steps adds to itself and to them
+/// ([`vectorcraft_engine::Session::action_reference_bytes`]).
+fn most_step_bytes(command: &str, params: &Value) -> usize {
+    files::step_bytes(command, params) + vectorcraft_engine::Session::action_reference_bytes(command, params)
 }
 
 /// The number of steps the journal entries from `start` on record ([`recorded_tally`]).
@@ -330,7 +298,7 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
-    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| files::step_bytes(command, params)).sum::<usize>() + first;
+    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| most_step_bytes(command, params)).sum::<usize>() + first;
     if recording_base(app) + added + files::VERSION_GROWTH_BYTES <= files::MAX_SET_FILE {
         return Ok(());
     }

@@ -1,11 +1,15 @@
 //! The region a clip group clips to ([`Node::clip_outline`]) with text outlined by the font engine
 //! and several shapes united, so the renderer and the SVG and PDF writers clip alike.
 
+use std::collections::HashMap;
+
 use craft_geom::{BezPath, FillRule, PathData};
-use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::node::ClipHooks;
-use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBounds, Node, NodeKind, StrokeLayer};
 use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
+
+use crate::warp_pieces::mask_dims;
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
@@ -194,7 +198,7 @@ pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
         }
         region.or(applied)
     };
-    if distorted && can_charge_repeaters() { charged_to_repeaters(bake).ok().flatten() } else { bake() }
+    if distorted && can_charge_repeaters() { charged_to_repeaters(clip.id, |_| Ok(bake())).ok().flatten() } else { bake() }
 }
 
 /// `n`, the clipping path of a clip group, with the live geometry effects of everything it clips by
@@ -309,8 +313,12 @@ pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
             || n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
             || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected(c)))
     }
+    fn effected_frame(n: &Node) -> bool {
+        n.type_path_shape().is_some_and(|p| effected(&p))
+            || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected_frame(c)))
+    }
     let clip = n.clipping_path().filter(|c| c.visible && !crate::has_pathfinder(n));
-    let Some(clip) = clip.filter(|c| effected(c) || c.type_path_shape().is_some_and(|p| effected(&p))) else { return Vec::new() };
+    let Some(clip) = clip.filter(|c| effected(c) || effected_frame(c)) else { return Vec::new() };
     let paint = clip.clip_paint();
     [paint.background, paint.stroke].into_iter().flatten().filter(effected).collect()
 }
@@ -371,7 +379,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(&rest);
     let pieces = m.children_mut()?;
-    if matches!(first.kind, NodeKind::Text(_)) {
+    if first.clips_as_type() {
         pieces.drain(background..pieces.len() - (rest.len() - guides));
     }
     if pieces.len() == rest.len() - guides {
@@ -411,6 +419,7 @@ fn strip_clip_effects(n: &mut Node) {
 /// region alone then ([`clip_outline`]) and writes what the clipping path paints as art
 /// ([`crate::reshape::separate_clip`]).
 pub(crate) fn clip_draws_art(n: &Node) -> bool {
+    let _frames = vectorcraft_doc::marks::MarkedFramesLeftOut::for_members_of(n);
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if crate::has_crop_marks(n)
         || crate::has_vector_bevel(n)
@@ -420,7 +429,7 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
         || paints_through_plugin(n)
         || (container
             && (n.appearance.effects.iter().any(|e| e.visible && e.id == crate::TRAP)
-                || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))))
+                || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()))))
     {
         return true;
     }
@@ -484,10 +493,6 @@ fn members_cut(n: &Node) -> Option<Node> {
 pub(crate) fn glyph_runs(n: &Node) -> Option<Node> {
     let mut n = n.clone();
     clear_paint_beside_glyphs(&mut n);
-    let NodeKind::Text(t) = &mut n.kind else { return None };
-    for r in &mut t.runs {
-        (r.style.underline, r.style.strikethrough) = (false, false);
-    }
     let mut runs = crate::reshape::outline_text_with_frame(&n, false)?;
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut runs, &h, None);
@@ -712,10 +717,13 @@ pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>)
     Some(operand_group(n, shape, effects))
 }
 
-/// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke or
-/// a live-effect plug-in?
+/// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke, a
+/// Warp or Twist measured with them, or a live-effect plug-in?
 fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
-    e.visible && (e.id == "path.outlineStroke" || vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
+    e.visible
+        && (e.id == "path.outlineStroke"
+            || crate::geometry::measures_strokes(&e.id, &e.params)
+            || vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
 }
 
 /// Give path `shape` the fills and strokes that the geometry effects among `effects` leave it, with
@@ -1229,14 +1237,15 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // path), as an export evaluates them; otherwise they reshape its region, below. A group that
     // clips by its members' overlap has its effects reshape that overlap, below, so copies an
     // effect makes of its members are not intersected with each other. The evaluation gives a
-    // placed document as its art, so those among the members are given as their frames first.
-    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        && !cur.clips_by_overlap()
-        && let Some(e) =
-            crate::group::evaluate_container(None, cur.with_placed_frames(Some(&crate::reshape::clipping_glyph_region)).as_ref().unwrap_or(cur))
-    {
-        // The crop marks that its copies carry clip nothing.
-        return Some(crate::without_carried_marks(&e).into_owned());
+    // placed document as its art, so those among the members are given as their frames first, and
+    // type without the bars that it does not clip by.
+    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !cur.clips_by_overlap() {
+        let letters = crate::without_bars(cur);
+        let framed = letters.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));
+        if let Some(e) = crate::group::evaluate_container(None, framed.as_ref().unwrap_or(&letters)) {
+            // The crop marks that its copies carry clip nothing.
+            return Some(crate::without_carried_marks(&e).into_owned());
+        }
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
@@ -1248,19 +1257,8 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
         }
         return Some(p);
     }
-    // Type clips by its glyphs; uneven transforms turn painted strokes into extra paths.
-    if let Some(mut o) = crate::reshape::clipping_text_runs(cur) {
-        o.visible = n.visible;
-        o.appearance.effects = n.appearance.effects_on_art();
-        if let Some(e) = crate::group::evaluate_container(None, &o) {
-            // As above, the crop marks that its copies carry clip nothing.
-            let mut e = crate::without_carried_marks(&e).into_owned();
-            if let Some(h) = cur.projection() {
-                crate::reshape::project_leaves(&mut e, &h, None);
-            }
-            let _ = e.take_text_wrap(n);
-            return Some(e);
-        }
+    if let Some(letters) = reshaped_letters(cur, n) {
+        return Some(letters);
     }
     // As with painted type, reshape its flat glyphs before projecting the result.
     let outline = |m: &Node| {
@@ -1282,6 +1280,23 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     }
     let _ = p.take_text_wrap(n);
     Some(p)
+}
+
+/// Clipping type `cur`, `n` with the effects of its members applied, as the glyphs it clips by after the
+/// geometry effects of `n`. Uneven transforms turn painted strokes into extra paths. `None` for any
+/// other object.
+fn reshaped_letters(cur: &Node, n: &Node) -> Option<Node> {
+    let mut o = crate::reshape::clipping_text_runs(cur)?;
+    o.visible = n.visible;
+    o.appearance.effects = n.appearance.effects_on_art();
+    let e = crate::group::evaluate_container(None, &o)?;
+    // The crop marks that its copies carry clip nothing.
+    let mut e = crate::without_carried_marks(&e).into_owned();
+    if let Some(h) = cur.projection() {
+        crate::reshape::project_leaves(&mut e, &h, None);
+    }
+    let _ = e.take_text_wrap(n);
+    Some(e)
 }
 
 /// `n`, a painted path or compound path that clips, with geometry effects of its own and a Transform
@@ -1310,10 +1325,11 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
             return None;
         }
         let mut p = if fill { plain.only_fills() } else { plain.only_strokes() };
-        // The group has the name, the visibility and the attributes.
+        // The group has the name, the visibility, the attributes and the slice options.
         (p.name, p.visible, p.locked) = (None, true, false);
+        crate::reshape::drop_attributes(&mut p);
         let mut extras = p.extras_mut();
-        (extras.attrs, extras.trace, extras.wrap) = (None, None, None);
+        (extras.trace, extras.wrap) = (None, None);
         drop(extras);
         // The effects below scale a hidden stroke as they do the path's own.
         crate::reshape::keep_outlined_stroke(&plain.appearance, &mut p);
@@ -1362,9 +1378,9 @@ fn keep_fill_pieces(n: &mut Node) -> bool {
 }
 
 /// The path or compound path that `n`'s own geometry effects make of it, with its fills and strokes
-/// as those effects leave them and its transparency, opacity mask and raster effects. `plain` is `n`
-/// without the mark of a clipping path. `None` when a fill or stroke has a geometry effect of its own
-/// and when the effects make several objects, as copies are.
+/// as those effects leave them and its transparency, opacity mask, attributes and raster effects.
+/// `plain` is `n` without the mark of a clipping path. `None` when a fill or stroke has a geometry
+/// effect of its own and when the effects make several objects, as copies are.
 fn transformed_path(n: &Node, plain: &Node) -> Option<Node> {
     if n.appearance.items.iter().any(|i| crate::has_geometry(crate::bake::item_effects(i))) {
         return None;
@@ -1382,7 +1398,7 @@ fn transformed_path(n: &Node, plain: &Node) -> Option<Node> {
     p.appearance.effects = art.appearance.effects.clone();
     p.set_clipping_path(n.is_clipping_path());
     let _ = p.take_text_wrap(n);
-    Some(p)
+    Some(crate::reshape::with_attributes(p, n))
 }
 
 /// Is what `n`, a path or compound path that clips, paints ([`Node::clip_paint`]) drawn from the
@@ -1407,8 +1423,17 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
     let (bp, rule) = clip_outline(outline)?;
     let paint = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
     if n.clips() && n.extras().mask.is_none() {
+        let clip = if outline.appearance == Appearance::default() {
+            outline.clone()
+        } else {
+            let mut clip = Node::path(outline.id, PathData::from_bezpath(&bp), Appearance::default());
+            if let NodeKind::Path { rule: r, clipping, .. } = &mut clip.kind {
+                (*r, *clipping) = (rule, true);
+            }
+            std::sync::Arc::new(clip)
+        };
         let cover = Node::path(n.id, craft_geom::shapes::rectangle(craft_geom::Shape::bounding_box(&bp).inflate(1.0, 1.0)), paint);
-        let children = vec![outline.clone(), std::sync::Arc::new(cover)];
+        let children = vec![clip, std::sync::Arc::new(cover)];
         return Some(Node::new(n.id, NodeKind::Group { children, clip: true }));
     }
     let mut p = Node::path(n.id, PathData::from_bezpath(&bp), paint);
@@ -1446,40 +1471,109 @@ impl PieceAlpha<'_> {
 }
 
 /// Whether any of `pieces`, pieces of a mesh-warped image ([`Node::warp_piece_image`]), paints less
-/// than opaque anywhere inside its triangle: it or its image is partly transparent, a color mask
-/// clears some of its colors, a colorize paint draws its light pixels partly transparent, or the
-/// pixels of its image (looked up in `doc`) are. Each distinct
+/// than opaque anywhere inside its triangle: it or its image is partly transparent, its opacity mask
+/// is not opaque white, a color mask clears some of its colors, a colorize paint draws its light
+/// pixels partly transparent, or the pixels of its image (looked up in `doc`) are. Each distinct
 /// image's pixels are scanned once. Pieces of an opaque image overlap without showing it, so the SVG
 /// and PDF writers draw them one over another without masks.
 pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
     warp_pieces_translucent_under(doc, pieces, None)
 }
 
-/// [`warp_pieces_translucent`], with the pieces of image `under.key` drawn through alpha `under`:
-/// an alpha with a less than opaque pixel makes them translucent.
+/// [`warp_pieces_translucent`], also counting pieces of image `under.key` that can show what is
+/// below them through a less than opaque pixel in `under`.
 pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> bool {
+    warp_piece_reads(doc, pieces, under, false).any(|unread| unread.is_none())
+}
+
+/// Which warp pieces may show what is below them because their image alpha is unknown or their
+/// masks, effects, appearance items or clip group contents can leave their knockout outline
+/// partly uncovered. Pass `links` when the output references linked files, whose source alpha is
+/// unknown when only a preview is stored. `None` when any piece is translucent by
+/// [`warp_pieces_translucent`]'s criteria. JPEG bytes can establish opacity without decoding.
+pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node], links: bool) -> Option<Vec<bool>> {
+    warp_piece_reads(doc, pieces, None, true)
+        .zip(pieces)
+        .map(|(unread, piece)| unread.map(|unread| unread || (links && linked_warp_preview(doc, piece)) || !covers_warp_outline(piece)))
+        .collect()
+}
+
+/// Whether the piece's linked image shows a stand-in for its source pixels.
+fn linked_warp_preview(doc: &Document, piece: &Node) -> bool {
+    let Some(image) = piece.warp_piece_image() else { return false };
+    let NodeKind::Image(im) = &image.kind else { return false };
+    im.link.is_some() && doc.image_blob(im).is_some_and(|blob| blob.is_proxy())
+}
+
+/// Whether the piece's masks, appearance and children let an opaque image cover its knockout outline.
+fn covers_warp_outline(piece: &Node) -> bool {
+    let plain_appearance = |n: &Node| {
+        !n.appearance.effects.iter().any(|e| e.visible)
+            && !n.appearance.items.iter().any(|i| !i.paint().is_none() || i.effects().iter().any(|e| e.visible))
+    };
+    if !plain_appearance(piece) || piece.extras().mask.as_deref().is_some_and(|mask| !mask.disabled && !opaque_warp_mask_art(&mask.art)) {
+        return false;
+    }
+    match &piece.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, clip: true } if children.len() == 2 => {
+            piece.warp_piece_image().is_some_and(|image| plain_appearance(image) && image.extras().mask.as_deref().is_none_or(|mask| mask.disabled))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the mask art is a plain triangle filled with opaque white.
+fn opaque_warp_mask_art(art: &Node) -> bool {
+    let NodeKind::Path { path, live: None, clipping: false, guide: false, .. } = &art.kind else { return false };
+    let [triangle] = path.subpaths.as_slice() else { return false };
+    let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = art.appearance.items.as_slice() else { return false };
+    triangle.closed
+        && triangle.anchors.len() == 3
+        && triangle.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)
+        && art.visible
+        && art.opacity == 1.0
+        && art.blend == BlendMode::Normal
+        && art.extras == Default::default()
+        && art.appearance.effects.is_empty()
+        && *fill == FillLayer::new(Paint::solid(Color::WHITE))
+        && *stroke == StrokeLayer::new(Paint::None, 0.0)
+}
+
+/// For each piece, `None` means translucent and `Some` says whether the image alpha is unknown.
+/// Each distinct image is read once. With `trust_jpeg`, a JPEG with bytes is opaque without being read.
+fn warp_piece_reads<'a>(
+    doc: &'a Document,
+    pieces: &'a [&'a Node],
+    under: Option<&'a PieceAlpha>,
+    trust_jpeg: bool,
+) -> impl Iterator<Item = Option<bool>> + 'a {
     let under = under.filter(|a| !a.opaque());
-    let mut scanned: Vec<*const vectorcraft_doc::ImageBlob> = vec![];
-    for n in pieces {
-        let Some(image) = n.warp_piece_image() else { continue };
-        let NodeKind::Image(im) = &image.kind else { continue };
+    let mut scanned = HashMap::new();
+    pieces.iter().map(move |n| {
+        let Some(image) = n.warp_piece_image() else { return Some(true) };
+        let NodeKind::Image(im) = &image.kind else { return Some(true) };
         let e = image.extras();
-        if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
-            return true;
+        if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(n) {
+            return None;
         }
         if under.is_some_and(|a| a.over(doc, image, im)) {
-            return true;
+            return None;
         }
-        let Some(blob) = doc.image_blob(im) else { continue };
-        if scanned.contains(&std::ptr::from_ref(blob)) {
-            continue;
-        }
-        scanned.push(std::ptr::from_ref(blob));
-        if blob.has_transparency() {
-            return true;
-        }
-    }
-    false
+        let Some(blob) = doc.image_blob(im) else { return Some(true) };
+        *scanned.entry(std::ptr::from_ref(blob)).or_insert_with(|| {
+            let jpeg = trust_jpeg && blob.mime == "image/jpeg" && !blob.bytes.is_empty();
+            // Read recognized non-JPEG formats even if the blob is labeled JPEG.
+            if jpeg && craft_image_codecs::detect(&blob.bytes).is_none_or(|format| format == craft_image_codecs::Format::Jpeg) {
+                return Some(false);
+            }
+            match blob.known_transparency() {
+                Some(true) => None,
+                Some(false) => Some(false),
+                None => Some(true),
+            }
+        })
+    })
 }
 
 /// Which overlaps of the pieces of a mesh-warped image ([`Node::warp_piece_image`]) can show
@@ -1493,8 +1587,8 @@ pub struct WarpSeams {
 
 /// A piece of a mesh-warped image whose pixels decide whether its overlaps show through.
 struct SeamPiece {
-    /// The piece's triangle, in document space.
-    triangle: [craft_geom::Point; 3],
+    /// The corners of the convex shape that cuts the piece's image, in document space.
+    shape: Vec<craft_geom::Point>,
     /// Maps document space to the pixels of its image as decoded.
     to_pixels: craft_geom::Affine,
     /// The index of its image's alpha in [`WarpSeams::alphas`].
@@ -1526,10 +1620,10 @@ impl WarpSeams {
                 let image = n.warp_piece_image()?;
                 let NodeKind::Image(im) = &image.kind else { return None };
                 let e = image.extras();
-                if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
+                if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(n) {
                     return None;
                 }
-                let triangle = triangle(n.knockout_outline()?)?;
+                let shape = convex_corners(n.knockout_outline()?)?;
                 let alpha = match under.filter(|a| a.over(doc, image, im)) {
                     Some(a) => *combined.get_or_insert_with(|| {
                         alphas.push((a.width, a.height, a.alpha.to_vec()));
@@ -1552,20 +1646,21 @@ impl WarpSeams {
                     return None;
                 }
                 let scale = craft_geom::Affine::scale_non_uniform(f64::from(*w) / f64::from(im.width), f64::from(*h) / f64::from(im.height));
-                Some(SeamPiece { triangle, to_pixels: scale * im.xf.inverse(), alpha })
+                Some(SeamPiece { shape, to_pixels: scale * im.xf.inverse(), alpha })
             })
             .collect();
         WarpSeams { pieces, alphas }
     }
 
     /// Whether piece `above` (an index into the pieces) drawn over piece `below` can show the
-    /// lower piece through where they overlap: either piece or its image is partly transparent, a
-    /// color mask or a colorize paint changes its alpha, or a pixel of either image within
-    /// [`SEAM_MARGIN`] of the overlap is less than opaque. `true` for a piece that is not a
-    /// triangle of an image that can be decoded; `false` when the triangles do not overlap.
+    /// lower piece through where they overlap: either piece or its image is partly transparent, an
+    /// opacity mask that is not opaque white, a color mask or a colorize paint changes its alpha, or
+    /// a pixel of either image within [`SEAM_MARGIN`] of the overlap is less than opaque. `true` for
+    /// a piece that is not a convex, straight-sided part of an image that can be decoded; `false`
+    /// when the parts do not overlap.
     pub fn shows_through(&self, below: usize, above: usize) -> bool {
         let (Some(Some(a)), Some(Some(b))) = (self.pieces.get(below), self.pieces.get(above)) else { return true };
-        let overlap = convex_intersection(&a.triangle, &b.triangle);
+        let overlap = convex_intersection(&a.shape, &b.shape);
         overlap.len() >= 3 && [a, b].into_iter().any(|p| self.translucent_near(p, &overlap))
     }
 
@@ -1601,32 +1696,34 @@ impl WarpSeams {
     }
 }
 
-/// The three corners of the straight-sided triangle `outline` draws, in document space.
-fn triangle(outline: &Node) -> Option<[craft_geom::Point; 3]> {
+/// The corners of the one convex, straight-sided shape `outline` draws, in document space.
+fn convex_corners(outline: &Node) -> Option<Vec<craft_geom::Point>> {
     let (bp, _) = clip_outline(outline)?;
     let mut points = vec![];
     for el in bp.elements() {
         match el {
-            craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) if points.is_empty() || points.last() != Some(p) => points.push(*p),
-            craft_geom::PathEl::MoveTo(_) | craft_geom::PathEl::LineTo(_) | craft_geom::PathEl::ClosePath => {}
+            craft_geom::PathEl::MoveTo(p) if points.is_empty() => points.push(*p),
+            craft_geom::PathEl::LineTo(p) => points.push(*p),
+            craft_geom::PathEl::ClosePath => {}
             _ => return None,
         }
     }
-    if points.len() == 4 && points.first() == points.last() {
-        points.pop();
-    }
-    let [a, b, c] = points.as_slice() else { return None };
-    Some([*a, *b, *c])
+    let area = signed_area(&points).abs();
+    let hull = craft_geom::shapes::convex_hull(points);
+    // A convex shape fills its hull.
+    (hull.len() >= 3 && area > 0.0 && (signed_area(&hull).abs() - area).abs() <= 1e-6 * area).then_some(hull)
 }
 
-/// Twice the signed area of polygon `poly`.
-fn signed_area(poly: &[craft_geom::Point]) -> f64 {
-    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum()
+/// Twice the signed area of polygon `poly`, measured from its first corner: from the origin, the
+/// area of a small polygon far away is lost to rounding.
+pub(crate) fn signed_area(poly: &[craft_geom::Point]) -> f64 {
+    let Some(from) = poly.first() else { return 0.0 };
+    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| (*a - *from).cross(*b - *from)).sum()
 }
 
 /// The intersection of convex polygons `subject` and `clip`, as a convex polygon (empty when they
 /// do not overlap).
-fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
+pub(crate) fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
     let orientation = signed_area(clip).signum();
     if orientation == 0.0 {
         return vec![];

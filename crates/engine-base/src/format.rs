@@ -13,9 +13,10 @@ pub struct FormatOption {
     pub description: &'static str,
 }
 
-/// One file format: how `document.open` recognises it and what `document.export` writes.
+/// One file format: how `document.open` recognises it and what `document.export` writes. `R` is what
+/// reads its files, `()` in a crate that only describes the format.
 #[derive(Clone, Copy, Debug)]
-pub struct Format {
+pub struct Format<R = ()> {
     /// The `format` param value (`svg`, `png`, …).
     pub id: &'static str,
     /// Open/save dialog filter name.
@@ -29,9 +30,19 @@ pub struct Format {
     pub raster: bool,
     /// Options the encoder reads (writable formats).
     pub options: &'static [FormatOption],
+    /// What reads its files. It has no default, so that every format says how it is read.
+    pub reader: R,
 }
 
-impl Format {
+impl<R: Copy> Format<R> {
+    /// The same format, its files read by `reader`.
+    pub const fn with_reader<S: Copy>(&self, reader: S) -> Format<S> {
+        let Self { id, label, extensions, mime, read, write, raster, options, .. } = *self;
+        Format { id, label, extensions, mime, read, write, raster, options, reader }
+    }
+}
+
+impl<R> Format<R> {
     pub fn to_json(&self) -> Value {
         let options: serde_json::Map<String, Value> = self
             .options

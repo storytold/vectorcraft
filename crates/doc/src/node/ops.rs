@@ -72,7 +72,8 @@ impl Node {
     /// frame or path in document space, with the type path's own fills and strokes
     /// ([`crate::TextObject::type_path_appearance`]) and this node's id. In the art of a symbol
     /// instance that images are placed of, it counts them as the type does ([`ImageMarks`]). None for
-    /// anything else, for type in perspective, and for a type path without stored paint.
+    /// anything else, for type in perspective, and for a type path without stored paint, visible Crop
+    /// Marks or another effect that draws without paint.
     pub fn type_path_shape(&self) -> Option<Node> {
         let NodeKind::Text(t) = &self.kind else { return None };
         if self.extras().perspective.is_some() {
@@ -93,27 +94,42 @@ impl Node {
 
     /// Separate drawable type-path artwork from the characters for export preparation.
     /// The enclosing group owns the source identity, transparency and effects, but for a visible
-    /// Pathfinder effect with no 3D faces to combine, which does nothing on type
-    /// ([`Self::take_effects_on_pieces`]). Frame effects enclose only the path.
+    /// Pathfinder effect with no 3D faces to combine ([`Self::take_effects_on_pieces`]). The
+    /// characters keep that one, which combines them and not the frame
+    /// ([`Self::combines_letters`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
-        let mut text = self.clone();
+        let mut text = self.type_piece();
         let NodeKind::Text(t) = &mut text.kind else { return None };
         t.type_path_paint = None;
+        Some(self.group_of_type_pieces(vec![Arc::new(frame), Arc::new(text)]))
+    }
+
+    /// Type `self` as a member of the group that takes its place ([`Self::group_of_type_pieces`]):
+    /// without the name, transparency, attributes and object effects that the group carries.
+    pub fn type_piece(&self) -> Node {
+        let mut text = self.clone();
         text.name = None;
         text.opacity = 1.0;
         text.blend = BlendMode::Normal;
         text.isolate = false;
-        text.appearance.effects.clear();
+        let combines = self.combines_letters();
+        text.appearance.effects.retain(|e| combines && !e.goes_on_art());
         text.extras_mut().mask = None;
         text.extras_mut().attrs = None;
+        text
+    }
+
+    /// The group of `pieces` of type `self` that takes its place, with its identity, transparency
+    /// and effects ([`Self::take_effects_on_pieces`]).
+    pub fn group_of_type_pieces(&self, pieces: Vec<Arc<Node>>) -> Node {
         let mut group = self.clone();
-        group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
-        // The frame and characters still composite as one element inside a knockout group.
+        group.kind = NodeKind::Group { children: pieces, clip: false };
+        // The pieces still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
         group.appearance = Appearance::default().into();
         group.take_effects_on_pieces(self);
-        Some(group)
+        group
     }
 
     /// The effects that a plain group carries when it takes the place of this object, which is no
@@ -172,9 +188,25 @@ impl Node {
         self.extras().object_pieces && three_d(&self.appearance.effects)
     }
 
-    /// Would a visible Pathfinder effect on this object combine anything? On a group or layer that
-    /// is no clip group it combines the members. A clip group gives it faces to combine only with a
-    /// visible 3D effect of its own, and any other object when it has 3D faces ([`Node::has_faces`]).
+    /// Is this type with a visible Pathfinder effect that combines its letters? With a 3D effect it
+    /// combines the faces of the type instead ([`Node::has_faces`]), and a clipping path clips by all
+    /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
+    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]). An effect that leaves the
+    /// letters as they are does not combine them ([`crate::Effect::leaves_members`]).
+    pub fn combines_letters(&self) -> bool {
+        self.would_combine_letters() && !self.is_clipping_path()
+    }
+
+    /// [`Node::combines_letters`], whether or not this is a clipping path.
+    pub(crate) fn would_combine_letters(&self) -> bool {
+        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art() && !e.leaves_members()) && !self.has_faces()
+    }
+
+    /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
+    /// place? On a group or layer that is no clip group it combines the members. A clip group gives it
+    /// faces to combine only with a visible 3D effect of its own, and any other object when it has 3D
+    /// faces ([`Node::has_faces`]). The letters of type are combined before that group is made
+    /// ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self) -> bool {
         match self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
@@ -188,7 +220,7 @@ impl Node {
     /// blend, an envelope or a repeat itself. Other objects have no faces. Those of a symbol
     /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
     /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
-    fn has_faces(&self) -> bool {
+    pub fn has_faces(&self) -> bool {
         let on_object = three_d(&self.appearance.effects);
         match self.kind {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
@@ -206,7 +238,16 @@ impl Node {
     pub fn layer(id: NodeId, name: &str, color: LayerColor) -> Self {
         let mut n = Self::new(
             id,
-            NodeKind::Layer { color, template: false, printable: true, children: vec![], clip: false, preview: true, dim_images: None },
+            NodeKind::Layer {
+                color,
+                template: false,
+                printable: true,
+                children: vec![],
+                clip: false,
+                preview: true,
+                dim_images: None,
+                dim_all_art: false,
+            },
         );
         n.name = Some(name.to_string());
         n
@@ -356,6 +397,7 @@ impl Node {
             NodeKind::Group { clip: true, .. } => "Clip Group",
             NodeKind::Group { .. } if self.extras().objects_on_path.is_some() => "Objects on Path",
             NodeKind::Group { .. } if self.extras().compound_shape => "Compound Shape",
+            NodeKind::Group { .. } if crate::mockup::parts(self).is_some() => "Mockup",
             NodeKind::Group { .. } => "Group",
             NodeKind::Path { live: Some(l), .. } => l.label(),
             NodeKind::Path { guide: true, .. } => "Guide",
@@ -442,11 +484,12 @@ impl Node {
     }
 
     /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
-    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
+    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt). None for
+    /// type that follows another object's path ([`crate::TextObject::fitted`]): that path is the one to edit.
     pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(std::borrow::Cow::Borrowed(path)),
-            NodeKind::Text(t) if self.extras().perspective.is_none() => t.type_path().map(std::borrow::Cow::Owned),
+            NodeKind::Text(t) if self.extras().perspective.is_none() && t.fitted.is_none() => t.type_path().map(std::borrow::Cow::Owned),
             _ => None,
         }
     }
@@ -1037,8 +1080,8 @@ impl Node {
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
     /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
-    /// a path stands for between 9-slice guides and in a repeat, and the box and the art that its
-    /// gradients follow.
+    /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
+    /// gradients follow, and the transform an open parametric slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1052,6 +1095,9 @@ impl Node {
         }
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
+        }
+        if let Some(attrs) = &mut e.attrs {
+            crate::shape_data::transform(&mut attrs.data, a);
         }
         for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
@@ -1072,7 +1118,7 @@ impl Node {
         if !self.uses_port_frame() || (self.extras().port_frame.is_none() && (xx, yx, xy, yy) == (1.0, 0.0, 0.0, 1.0)) {
             return;
         }
-        let frame = self.extras().port_frame.unwrap_or_else(|| crate::orient::OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO }.to_doc());
+        let frame = self.extras().port_frame.unwrap_or_else(|| self.box_port_frame());
         let [xx, yx, xy, yy, _, _] = (a * frame).as_coeffs();
         let next = Affine::new([xx, yx, xy, yy, 0.0, 0.0]);
         let mut delta = self.extras().port_segment_delta;
@@ -1084,19 +1130,29 @@ impl Node {
         extras.port_segment_delta = delta;
     }
 
-    /// Drop a port frame that is back on the page's axes, within rounding, while the bounding box is square to the
-    /// page: the node has the same ports without it, so a transform and its inverse leave the node as it was. A frame
-    /// under a turned box stays. Call it once the box angle is final, since a node without a frame takes its ports from
-    /// its box.
-    pub fn drop_plain_port_frame(&mut self) {
+    /// Whether the node has a port frame that is, within rounding, the frame of its bounding box. The node has the same
+    /// ports without it until its box turns: ports without a frame turn with the box, and a frame holds them.
+    pub(crate) fn has_plain_port_frame(&self) -> bool {
         const ROUNDING: f64 = 1e-12;
-        if self.bbox_angle != 0.0 || self.extras().port_segment_delta.is_some() {
-            return;
+        self.extras().port_segment_delta.is_none()
+            && self.extras().port_frame.is_some_and(|frame| {
+                let along_box = self.box_port_frame().as_coeffs();
+                frame.as_coeffs().into_iter().zip(along_box).all(|(is, plain)| (is - plain).abs() <= ROUNDING)
+            })
+    }
+
+    /// Set a plain port frame ([`Self::has_plain_port_frame`]) to the frame of the bounding box without its rounding, so
+    /// that a path put back has the ports it had. A transform calls it; code that then sets the box angle calls it again.
+    pub fn settle_port_frame(&mut self) {
+        let along_box = self.box_port_frame();
+        if self.has_plain_port_frame() && self.extras().port_frame != Some(along_box) {
+            self.extras_mut().port_frame = Some(along_box);
         }
-        let Some(frame) = self.extras().port_frame else { return };
-        if frame.as_coeffs().into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(is, plain)| (is - plain).abs() <= ROUNDING) {
-            self.extras_mut().port_frame = None;
-        }
+    }
+
+    /// The frame that a node without a port frame takes its ports from: the axes of its bounding box.
+    pub(crate) fn box_port_frame(&self) -> Affine {
+        crate::orient::OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO }.to_doc()
     }
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
@@ -1162,6 +1218,7 @@ impl Node {
         if !self.is_layer() && !sc.keep_box_angle {
             self.bbox_angle = crate::orient::transformed_angle(self.bbox_angle, a);
         }
+        self.settle_port_frame();
         // Type and symbols in perspective keep looking the same, moved by `a`.
         self.transform_projection(a);
         // Refitting an unplaced gradient only reproduces moves and uniform scales.
@@ -1177,6 +1234,9 @@ impl Node {
         }
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
+        }
+        if crate::open_fills::has_part_paths(&self.appearance) {
+            crate::open_fills::transform_part_paths(&mut self.appearance, a);
         }
         if sc.patterns {
             crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
@@ -1507,6 +1567,13 @@ impl Node {
         }
     }
 
+    /// The outline ([`Self::knockout_outline`]) whose whole area this piece of a mesh-warped image knocks
+    /// out as an element of a knockout group. `None` when its opacity and mask define its knockout shape
+    /// ([`Self::knockout_shape`]): it then knocks out by its own alpha, as other objects do.
+    pub fn knocked_out_outline(&self) -> Option<&Arc<Node>> {
+        self.knockout_outline().filter(|_| !self.knockout_shape)
+    }
+
     /// The image a piece of a mesh-warped image draws ([`Self::knockout_outline`]): the piece itself
     /// when an opacity mask cuts it, else the image its clip group clips, below or above its
     /// clipping path ([`split_clipping_path`]). `None` for other objects.
@@ -1543,6 +1610,13 @@ impl Node {
         matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
     }
 
+    /// Can an effect in the list `item` names (a fill's or stroke's, or the object's own for `None`)
+    /// have [`ON_ART`](crate::appearance::ON_ART) on? Those of a whole path or compound path can, and
+    /// a guide's or clipping path's can't.
+    pub fn accepts_on_art(&self, item: Option<usize>) -> bool {
+        item.is_none() && !self.is_clipping_path() && matches!(self.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+    }
+
     /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).
     pub fn set_clipping_path(&mut self, on: bool) {
         let in_kind = if let NodeKind::Path { clipping, .. } = &mut self.kind {
@@ -1571,6 +1645,13 @@ impl Node {
     /// This clip group's or clipping layer's clipping path ([`Self::clipping_path_index`]).
     pub fn clipping_path(&self) -> Option<&Arc<Node>> {
         self.children()?.get(self.clipping_path_index()?)
+    }
+
+    /// Whether its child `child` is this object's clipping path ([`Self::clipping_path`]), by id. It
+    /// looks through the children only for a child that can be one: the first or a marked one.
+    pub fn clips_by(&self, child: &Node) -> bool {
+        let is_first = || self.children().and_then(|c| c.first()).is_some_and(|c| c.id == child.id);
+        (child.is_clipping_path() || is_first()) && self.clipping_path().is_some_and(|c| c.id == child.id)
     }
 
     /// This object's children, bottom to top, with its clipping path ([`Self::clipping_path`]) below
@@ -1677,15 +1758,16 @@ impl Node {
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
     /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
-    /// a paint), directly or through children that don't isolate their own blending. The art of the
-    /// symbols that instances and inline graphics show is left out: [`Self::blends_through_in`]
-    /// counts it.
+    /// a paint), directly or through children that don't isolate their own blending. The art that
+    /// symbol instances, inline graphics, placed documents and brushed strokes show is left out
+    /// ([`Self::shows_named_art`]): [`Self::blends_through_in`] counts it.
     pub fn blends_through(&self) -> bool {
         self.blends_through_with(&mut |c| c.blends_through())
     }
 
     /// [`Self::blends_through`] in the document of `symbols`, where an instance and an inline graphic
-    /// blend as their symbols' art does ([`SymbolBoxes::shown_art_blends`]).
+    /// blend as their symbols' art does, a placed document as the art of its file and a brushed
+    /// stroke as its brush's art ([`SymbolBoxes::shown_art_blends`]).
     pub fn blends_through_in(&self, symbols: &SymbolBoxes) -> bool {
         self.blends_through_with(&mut |c| c.blends_through_in(symbols)) || symbols.shown_art_blends(self)
     }

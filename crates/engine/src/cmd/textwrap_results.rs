@@ -1,116 +1,16 @@
 //! The text wrap options of art that takes the place of several objects.
 
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
-use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
+use vectorcraft_doc::{Document, Node, NodeId, TextWrap};
+use vectorcraft_flatten::wraps::holds_wrap;
+pub(super) use vectorcraft_flatten::wraps::{
+    WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects, warn_dropped,
+    with_dropped, wrapped_units, wraps_clip_region,
+};
 
-use super::Result;
 use super::textwrap::WrapRefreshBudget;
-
-/// The warning of a command whose art goes without the text wrap options of its sources because of
-/// a limit on the work of wrapping type around it: the outline limit of [`Node::take_text_wrap`],
-/// [`pieces_keep`] or [`drop_costly_wraps`].
-pub(super) const WRAPS_DROPPED: &str =
-    "Text Wrap: wrapping text around the new art would take too much work, so text wrap options were removed from it";
-
-thread_local! {
-    /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
-    static DROPPED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Note for [`with_dropped`] that art put in the document goes without its source's text wrap
-/// options when `dropped`, what [`Node::take_text_wrap`] returned for it.
-pub(super) fn note_dropped(dropped: bool) {
-    DROPPED.set(DROPPED.get() || dropped);
-}
-
-/// What `run` returns, and whether it noted a loss of text wrap options ([`note_dropped`]). A loss
-/// also counts for a `with_dropped` around this one. When `run` fails, its edit is undone and its
-/// losses do not count.
-pub(super) fn with_dropped<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
-    let outer = DROPPED.replace(false);
-    let out = run();
-    let dropped = DROPPED.replace(outer);
-    let out = out?;
-    note_dropped(dropped);
-    Ok((out, dropped))
-}
-
-/// What `run` returns. `run` changes a copy of the document, so the losses it notes
-/// ([`note_dropped`]) do not count.
-pub(super) fn on_copy<T>(run: impl FnOnce() -> T) -> T {
-    let outer = DROPPED.get();
-    let out = run();
-    DROPPED.set(outer);
-    out
-}
-
-/// Append a warning to the joined text and the list of individual warnings.
-pub(super) fn append_warning(reply: &mut Value, warning: &str) {
-    reply["warning"] = match reply["warning"].as_str() {
-        Some(before) if !before.is_empty() => json!(format!("{before}; {warning}")),
-        _ => json!(warning),
-    };
-    if let Some(details) = reply["warningDetails"].as_array_mut() {
-        details.push(json!(warning));
-    } else {
-        reply["warningDetails"] = json!([warning]);
-    }
-}
-
-/// Append [`WRAPS_DROPPED`] to both warning fields when `dropped` and it is absent from `warningDetails`.
-pub(super) fn warn_dropped(reply: &mut Value, dropped: bool) {
-    if dropped && !reply["warningDetails"].as_array().is_some_and(|details| details.iter().any(|detail| detail == WRAPS_DROPPED)) {
-        append_warning(reply, WRAPS_DROPPED);
-    }
-}
-
-/// Whether type looks for wrap objects inside `n`: only groups and layers hold any.
-pub(super) fn holds_objects(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-}
-
-/// The options type runs around `n` itself with. A layer has none.
-fn own_wrap(n: &Node) -> Option<TextWrap> {
-    n.extras().wrap.filter(|_| !n.is_layer())
-}
-
-/// Whether `n` is a wrap object that type runs around.
-pub(super) fn is_wrap_object(n: &Node) -> bool {
-    own_wrap(n).is_some()
-}
-
-/// Calls `f` with the visible wrap objects in `n` that type runs around: `n` itself, or the
-/// outermost ones in its groups and layers.
-fn each_wrap_object<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
-    if !n.visible {
-        return;
-    }
-    if is_wrap_object(n) {
-        f(n);
-    } else if holds_objects(n) {
-        n.children().into_iter().flatten().for_each(|c| each_wrap_object(c, f));
-    }
-}
-
-/// Whether type runs around `n` or something in it.
-pub(super) fn shows_wrap_object(n: &Node) -> bool {
-    n.visible && (is_wrap_object(n) || (holds_objects(n) && n.children().into_iter().flatten().any(|c| shows_wrap_object(c))))
-}
-
-/// The options that every wrap object in `art` has. `None` when they differ or there is no wrap
-/// object.
-pub(super) fn shared_by_wrap_objects<'a>(art: impl IntoIterator<Item = &'a Node>) -> Option<TextWrap> {
-    let (mut first, mut same) = (None, true);
-    for n in art {
-        each_wrap_object(n, &mut |w| same &= *first.get_or_insert(w.extras().wrap) == w.extras().wrap);
-    }
-    first.flatten().filter(|_| same)
-}
 
 /// The options type runs around all the art of `objects` with. `None` when they differ or some of
 /// the art has none.
@@ -131,69 +31,8 @@ fn wraps_whole(n: &Node) -> bool {
     if !holds_objects(n) {
         return false;
     }
-    let children = n.children().map(Vec::as_slice).unwrap_or_default();
-    let (clip, art) = children.split_at(usize::from(n.clips()).min(children.len()));
-    clip.iter().any(|c| wraps_clip_region(c)) || art.iter().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
-}
-
-/// Whether type runs around all of the region that clipping path `n` clips to: around `n` itself,
-/// around each of its members that clip, or around one of them when `n` clips to where they overlap,
-/// which lies in each.
-pub(super) fn wraps_clip_region(n: &Node) -> bool {
-    wraps_clip_part(n, n.clips_by_overlap())
-}
-
-/// [`wraps_clip_region`] of a clipping path or part of one. Only the members of a clipping path as a
-/// whole can clip to their `overlap`: groups inside it clip to all of theirs.
-fn wraps_clip_part(n: &Node, overlap: bool) -> bool {
-    if !n.visible || is_wrap_object(n) || !holds_objects(n) {
-        return n.visible && is_wrap_object(n);
-    }
-    let children = n.children().map(Vec::as_slice).unwrap_or_default();
-    if n.clips() {
-        return children.first().is_some_and(|c| wraps_clip_part(c, overlap));
-    }
-    let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_part(c, false));
-    if overlap { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
-}
-
-/// How much the outlines that type takes from the wrap objects in `art` hold, in anchors and
-/// subpaths.
-pub(super) fn wrapped_units<'a>(art: impl IntoIterator<Item = &'a Node>) -> usize {
-    let mut units = 0usize;
-    for n in art {
-        each_wrap_object(n, &mut |w| units = units.saturating_add(wrap_outline_units(w)));
-    }
-    units
-}
-
-/// The most anchors and subpaths that the pieces of a group have for type to run around their joined
-/// area. Past it, layout takes the box of the group without a negative offset, or one piece of it
-/// with Invert Wrap. The groups that type in one frame runs around share the work of joining, so
-/// layout can do the same for a smaller group next to others.
-const MAX_JOINED_UNITS: usize = 800;
-
-/// Whether a group of `pieces` keeps the options `wrap` of sources whose outlines hold
-/// `source_units` anchors and subpaths. Pieces with more than the sources and [`MAX_TAKEN_WRAP`] do
-/// not, nor do pieces that type would not run into, or inside, as it does with the sources.
-pub(super) fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) -> bool {
-    let units = pieces.iter().fold(0usize, |sum, n| sum.saturating_add(wrap_outline_units(n)));
-    let joins = || units <= MAX_JOINED_UNITS || pieces.iter().map(|n| wrap_members(n).len()).sum::<usize>() < 2;
-    units <= source_units.max(MAX_TAKEN_WRAP) && (!(wrap.invert || wrap.offset < 0.0) || joins())
-}
-
-fn holds_wrap(n: &Node) -> bool {
-    n.extras().wrap.is_some() || n.children().into_iter().flatten().any(|c| holds_wrap(c))
-}
-
-/// Gives `n` the options `wrap`, or none, and takes those of everything in it.
-pub(super) fn set_wrap_alone(n: &mut Node, wrap: Option<TextWrap>) {
-    if holds_wrap(n) {
-        clear_wraps(n);
-    }
-    if wrap.is_some() {
-        n.extras_mut().wrap = wrap;
-    }
+    let mut art = n.children_over_clipping_path().skip(usize::from(n.clips()));
+    n.clipping_path().is_some_and(|c| wraps_clip_region(c)) || art.by_ref().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
 }
 
 /// Takes the options off the objects among `made`, and in them, that `d` has and `before`, the
@@ -229,21 +68,6 @@ pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[Nod
     dropped
 }
 
-fn clear_wraps(n: &mut Node) {
-    if n.extras().wrap.is_some() {
-        n.extras_mut().wrap = None;
-    }
-    for c in n.children_mut().into_iter().flatten().filter(|c| holds_wrap(c)) {
-        clear_wraps(Arc::make_mut(c));
-    }
-}
-
-/// Gives `plain`, the art that `source` is drawn as, the options type runs around `source` with.
-/// Nothing in it has any: type does not run around the objects in the symbol of an instance.
-pub(super) fn carry_wrap(source: &Node, plain: &mut Node) {
-    set_wrap_alone(plain, own_wrap(source));
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -251,10 +75,10 @@ mod tests {
     use serde_json::{Value, json};
     use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, wrap_outline_units};
     use vectorcraft_doc::{Document, Node, NodeKind, TextWrap};
+    use vectorcraft_flatten::wraps::on_copy;
 
     use super::{
-        WRAPS_DROPPED, drop_costly_wraps, note_dropped, on_copy, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped, with_dropped,
-        wraps_whole,
+        WRAPS_DROPPED, drop_costly_wraps, note_dropped, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped, with_dropped, wraps_whole,
     };
     use crate::cmd::textwrap::FitLimit;
     use crate::{NodeId, Session};
@@ -958,6 +782,95 @@ mod tests {
             assert_eq!(wrap_outline_units(&clip) <= MAX_TAKEN_WRAP, kept, "{case}");
             assert_eq!(clip.extras().wrap, kept.then_some(NEAR), "{case}");
             assert_warns(&made, !kept, &case);
+        }
+    }
+
+    /// Expand Appearance puts the stroke of a clipping path in a group around the clip group, and an
+    /// effect of the clip group then gives the clip group in it another id. The clipping path keeps its
+    /// options within the limit, and past it Expand Appearance warns, with that effect or without it.
+    #[test]
+    fn expanded_clipping_path_with_a_stroke_warns_when_its_group_has_an_effect() {
+        let zig_zag =
+            vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({"size": 0.2, "ridges": 3, "points": "corner"}), visible: true };
+        let shift = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true };
+        for (count, kept) in [(10, true), (2000, false)] {
+            for effects in [vec![], vec![shift.clone()]] {
+                let case = format!("{count} triangles, {} effects", effects.len());
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    // A compound path: a plain path that is the clipping path itself keeps its effects.
+                    let kind = NodeKind::Compound { children: vec![filled(d, count).into()], rule: Default::default() };
+                    let mut clip = Node::new(d.alloc_id(), kind);
+                    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 0.1).into();
+                    clip.appearance.effects = vec![zig_zag.clone()];
+                    clip.extras_mut().wrap = Some(NEAR);
+                    let content = filled(d, 1);
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                    group.set_clips(true);
+                    group.appearance.effects = effects;
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, group)?]);
+                    Ok(())
+                })
+                .unwrap();
+                let made = run(&mut s, "effect.expandAppearance", json!({}));
+                let mut regions = vec![];
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+                    if n.clips() {
+                        regions.extend(n.clipping_path().cloned());
+                    }
+                });
+                let [region] = regions.as_slice() else { panic!("{case}: one clip group, got {}", regions.len()) };
+                assert_eq!(wrap_outline_units(region) <= MAX_TAKEN_WRAP, kept, "{case}");
+                assert_eq!(region.extras().wrap, kept.then_some(NEAR), "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Expand Appearance bakes the effects of a compound clipping path that lies above the art it clips
+    /// as it does for one below that art: the region keeps the text wrap options within the limit, and
+    /// past it Expand Appearance warns, with a stroke on the clipping path or without paint.
+    #[test]
+    fn expanded_clipping_path_above_its_art_keeps_wrap_within_the_outline_limit() {
+        let zig_zag =
+            vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({"size": 0.2, "ridges": 3, "points": "corner"}), visible: true };
+        for (count, kept) in [(10, true), (2000, false)] {
+            for (index, stroked) in [(0, false), (0, true), (1, false), (1, true)] {
+                let case = format!("{count} triangles, clipping path at {index}, stroked={stroked}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    let member = filled(d, count);
+                    let kind = NodeKind::Compound { children: vec![member.into()], rule: Default::default() };
+                    let mut clip = Node::new(d.alloc_id(), kind);
+                    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                    let stroke = if stroked { black } else { vectorcraft_color::Paint::None };
+                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, stroke, 0.1).into();
+                    clip.appearance.effects = vec![zig_zag.clone()];
+                    clip.extras_mut().wrap = Some(NEAR);
+                    clip.set_clipping_path(true);
+                    let mut members = vec![filled(d, 1).into()];
+                    members.insert(index, clip.into());
+                    let mut group = Node::group(d.alloc_id(), members);
+                    group.set_clips(true);
+                    assert_eq!(group.clipping_path_index(), Some(index));
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, group)?]);
+                    Ok(())
+                })
+                .unwrap();
+                let made = run(&mut s, "effect.expandAppearance", json!({}));
+                let mut regions = vec![];
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| regions.extend(n.clipping_path().cloned()));
+                let [region] = regions.as_slice() else { panic!("{case}: one clip group, got {}", regions.len()) };
+                assert!(region.path_data().is_some() && region.appearance.effects.is_empty(), "{case}: the region is baked");
+                assert_eq!(wrap_outline_units(region) <= MAX_TAKEN_WRAP, kept, "{case}");
+                assert_eq!(region.extras().wrap, kept.then_some(NEAR), "{case}");
+                assert_warns(&made, !kept, &case);
+            }
         }
     }
 

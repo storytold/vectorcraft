@@ -3,6 +3,9 @@ use vectorcraft_doc::{NodeId, NodeKind, TextObject};
 
 use crate::Session;
 
+#[path = "retype_inks_tests.rs"]
+mod both_inks;
+
 include!("../tests/support/cmd/retype/tests.rs");
 
 #[test]
@@ -695,13 +698,13 @@ fn image_letters_no_candidate_matched_are_compared_with_the_other_loaded_faces()
     db.add_font(vectorcraft_text::test_fonts::named_copy(false, ("Retype Rest S", "Regular", "Version 1.000", "RetypeRestS-Regular")).unwrap());
     let found = vec![vec![]; pieces.len()];
     let rest = |compared: &[u32]| {
-        let faces = super::loaded_rest_for_letters(&db, &pieces, &found, super::image::DEFAULT_TOLERANCE, compared).unwrap();
-        faces.iter().map(|f| f.family.clone()).collect::<Vec<_>>()
+        let (faces, left, _) = super::loaded_rest_for_letters(&db, &pieces, &found, super::image::DEFAULT_TOLERANCE, compared).unwrap();
+        (faces.iter().map(|f| f.family.clone()).collect::<Vec<_>>(), left.len())
     };
-    assert_eq!(rest(&compared), ["Retype Rest S"]);
-    // A face compared already is not compared again.
+    assert_eq!(rest(&compared), (vec!["Retype Rest S".to_string()], 0));
+    // A face compared already is not compared again, and every letter is left.
     let every: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
-    assert!(rest(&every).is_empty());
+    assert_eq!(rest(&every), (vec![], pieces.len()));
 }
 
 #[test]
@@ -931,6 +934,8 @@ fn light_ink_takes_the_mean_color_of_its_solid_pixels() {
         _ => [240, 230, 200, 255],
     });
     assert_eq!(color(&mixed, &letter), Color::rgb8(240, 230, 200));
+    let midtone = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| if (x, y) == (5, 5) { [255; 4] } else { [255, 165, 0, 255] });
+    assert_eq!(color(&midtone, &letter), Color::rgb8(255, 166, 3));
     let edges = vectorcraft_trace::Raster::from_fn(10, 10, |_, _| [150, 150, 150, 255]);
     assert_eq!(color(&edges, &letter), Color::rgb8(150, 150, 150));
     assert_eq!(color(&edges, &[]), Color::rgb8(255, 255, 255));
@@ -1014,7 +1019,7 @@ fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_
     let build = |faces| vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &keys, &near);
     let index = build(vec![source.clone(), crowd]);
     let groups = vec![vec![]; letters.len()];
-    let mut found = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance);
+    let (mut found, _) = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance, None, false);
     assert!(found[1].is_empty(), "the y matches nothing in the first index");
     let build_shared = |faces, near: &[vectorcraft_text::retype::NearKey]| {
         vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near)
@@ -1044,6 +1049,380 @@ fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_
     found[2].clear();
     let rescued = super::matched_in_shared_faces(&letters[1..3], &mut found[1..3], |_, _| panic!("unexpected index build"), tolerance, tolerance);
     assert!(rescued.is_empty());
+}
+
+/// The T and the y of "Type" traced from an image, and the y as an outline without a fill. Only near
+/// matching finds these shapes, as their contours are traced ones.
+fn traced_t_and_y(s: &mut Session) -> (super::Piece, super::Piece, super::Piece) {
+    use kurbo::Shape;
+    let (img, _) = lettering(s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let (mut letters, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(128)).unwrap();
+    letters.sort_by(|a, b| a.path.bounding_box().x0.total_cmp(&b.path.bounding_box().x0));
+    assert_eq!(letters.len(), 4, "T, y, p and e");
+    let (t, y) = (letters[0].clone(), letters[1].clone());
+    let outline = super::Piece { image: None, filled: false, ..y.clone() };
+    (t, y, outline)
+}
+
+#[test]
+fn outlines_that_use_up_the_comparisons_leave_an_image_letter_its_share() {
+    use vectorcraft_text::{
+        FontDb,
+        retype::{NEAR_WORK, RetypeIndex},
+    };
+    let mut s = session();
+    let (_, letter, outline) = traced_t_and_y(&mut s);
+    let db = FontDb::with_font_dirs(vec![]);
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(std::iter::once((&letter.path, &[][..])), tolerance);
+    // What matches with `work` comparisons, whether they ran out, and how many were made.
+    let matched = |pieces: &[super::Piece], kept: bool, work: u64| {
+        let index = RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near).with_near_work(work);
+        let groups = vec![vec![]; pieces.len()];
+        let (found, ran_out) = super::match_pieces(pieces, &groups, &[&index], tolerance, tolerance, None, kept);
+        let found: Vec<bool> = found.iter().map(|parts| !parts.is_empty()).collect();
+        (found, ran_out, work - index.near_work_left())
+    };
+    let alone = |pc: &super::Piece| {
+        let (found, ran_out, made) = matched(std::slice::from_ref(pc), false, NEAR_WORK);
+        assert!(found == [true] && ran_out == super::RanOut::default() && made > 0, "the shape alone matches nearly");
+        made
+    };
+    let one = alone(&letter).max(alone(&outline));
+    // Eight outlines come before the letter, with comparisons for three shapes.
+    let mut pieces = vec![outline; 8];
+    pieces.push(letter);
+    let (found, ran_out, _) = matched(&pieces, false, 3 * one);
+    assert!(found[0] && !found[7], "the outlines have comparisons for the first ones only: {found:?}");
+    assert!(found[8], "the image letter has its share");
+    assert!(ran_out.limited && ran_out.cut.is_empty(), "the result names the limit: {ran_out:?}");
+    // The outlines past their half take what the letter leaves.
+    let (found, ran_out, _) = matched(&pieces, false, 12 * one);
+    assert_eq!((found, ran_out), (vec![true; 9], super::RanOut::default()));
+    // Letters in the images' other ink are matched first: the outlines cut short are named for later.
+    let (found, ran_out, made) = matched(&pieces, true, 12 * one);
+    assert!(found[8] && !found[7] && !ran_out.limited, "{found:?}");
+    assert_eq!(ran_out.cut.last(), Some(&7), "{ran_out:?}");
+    assert!(made < 12 * one, "{made} of {}", 12 * one);
+}
+
+#[test]
+fn retry_matches_keep_partial_results_and_take_complete_ones() {
+    use vectorcraft_text::{FontDb, retype::GlyphMatch};
+
+    let db = FontDb::with_font_dirs(vec![]);
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    let serif = db.face("Source Serif 4", "Regular").unwrap();
+    let t = GlyphMatch {
+        face: face.clone(),
+        gid: 1,
+        ch: 'T',
+        scale: 1.0,
+        angle: 0.0,
+        origin: kurbo::Point::ORIGIN,
+        residual: 0.0,
+        exact: true,
+        contours: 1,
+        alts: vec![],
+        alt_residuals: vec![],
+        pose_residual: 0.0,
+    };
+    let y = GlyphMatch { ch: 'y', ..t.clone() };
+    let turned = GlyphMatch { angle: 1.0, ..t.clone() };
+    let serif_t = GlyphMatch { face: serif.clone(), ..t.clone() };
+    let near_t = GlyphMatch { exact: false, ..t.clone() };
+    let mut parts = vec![vec![t.clone()], vec![y.clone()]];
+
+    assert!(super::apply_retry(&mut parts, vec![vec![near_t, turned, serif_t, y.clone(), y.clone()], vec![y.clone(), t.clone()]], true));
+    let matches = |parts: &[Vec<GlyphMatch>]| {
+        parts.iter().map(|ms| ms.iter().map(|m| (m.face.id(), m.ch, m.angle, m.exact)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let expected = [
+        vec![(face.id(), 'T', 0.0, true), (face.id(), 'y', 0.0, true), (serif.id(), 'T', 0.0, true), (face.id(), 'T', 1.0, true)],
+        vec![(face.id(), 'T', 0.0, true), (face.id(), 'y', 0.0, true)],
+    ];
+    assert_eq!(matches(&parts), expected);
+
+    assert!(!super::apply_retry(&mut parts, vec![vec![t.clone()]], true));
+    assert!(!super::apply_retry(&mut parts, vec![], false));
+    assert_eq!(matches(&parts), expected);
+
+    assert!(super::apply_retry(&mut parts, vec![vec![y.clone()]], false));
+    assert_eq!(matches(&parts), [vec![(face.id(), 'y', 0.0, true)]]);
+
+    parts.clear();
+    assert!(super::apply_retry(&mut parts, vec![vec![t]], true));
+    assert_eq!(matches(&parts), [vec![(face.id(), 'T', 0.0, true)]]);
+}
+
+#[test]
+fn comparison_shares_retry_outlines_from_the_cut_after_image_letters() {
+    use vectorcraft_text::{FontDb, retype::RetypeIndex};
+
+    let mut s = session();
+    let (_, letter, _) = traced_t_and_y(&mut s);
+    let db = FontDb::with_font_dirs(vec![]);
+    let (keys, near) = super::lookup_keys(std::iter::once((&letter.path, &[][..])), super::image::DEFAULT_TOLERANCE);
+    let index = RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near).with_near_work(14);
+    let mut calls = Vec::new();
+    let ran_out = super::in_shares(&[0, 1, 2], &[3], false, &[&index], &mut |i, retry| {
+        let spent = index.take_near_work([4, 4, 1, 1][i]);
+        calls.push((i, retry, spent));
+    });
+
+    assert_eq!(calls, [(0, false, 4), (1, false, 3), (2, false, 0), (3, false, 1), (1, true, 4), (2, true, 1)]);
+    assert_eq!(ran_out, super::RanOut::default());
+}
+
+#[test]
+fn outlines_cut_short_take_what_the_other_ink_leaves() {
+    use kurbo::Shape;
+    use vectorcraft_text::{FontDb, retype::NEAR_WORK};
+    let mut s = session();
+    let (_, letter, outline) = traced_t_and_y(&mut s);
+    // Two letters in one outline: the search in the fonts of the shapes beside it compares it whole only.
+    let mut path = outline.path.clone();
+    path.extend((kurbo::Affine::translate((2.0 * path.bounding_box().width(), 0.0)) * outline.path.clone()).iter());
+    let outline = super::Piece { path, ..outline };
+    let other = super::Piece { other: Some(0), ..letter.clone() };
+    let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"], "tolerance": super::image::DEFAULT_TOLERANCE})).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let d = &s.doc().unwrap().doc;
+    let matched = |outlines: u64, work: u64| {
+        super::NEAR_LIMIT.with(|limit| limit.set(work));
+        let outlines = (0..outlines).map(|i| super::Piece { id: NodeId(1_000_000 + i), ..outline.clone() });
+        let pieces: Vec<super::Piece> = outlines.chain([letter.clone(), other.clone()]).collect();
+        let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
+        super::match_shapes(&db, d, (pieces, false, vec![]), &asked, Some(handed), false).unwrap()
+    };
+    // What the first index leaves is shared out with those of the other ink.
+    let left_in_all = |m: &super::Matched| m.indexes.iter().chain(&m.other.indexes).map(|ix| ix.near_work_left()).sum::<u64>();
+    let used = |m: &super::Matched| NEAR_WORK - m.other.used - left_in_all(m);
+    let left = |m: &super::Matched| m.pieces.iter().zip(&m.found).filter(|(pc, parts)| pc.image.is_none() && parts.is_empty()).count();
+
+    // What each outline takes, and what the letters in the two inks take.
+    let (one, two) = (matched(1, NEAR_WORK), matched(2, NEAR_WORK));
+    assert_eq!((left(&one), one.truncated, left(&two), two.truncated), (0, false, 0, false));
+    let each = used(&two) - used(&one);
+    assert!(each > 0 && one.other.used > 0, "both are matched nearly");
+    let count = 12 + (8 * one.other.used + used(&one)) / each;
+    // The outlines need three quarters of the comparisons, and the letters leave enough for them.
+    let enough = matched(count, count * each / 3 * 4);
+    assert_eq!((left(&enough), enough.truncated), (0, false), "{count} outlines");
+    // The outlines need more than all of the comparisons.
+    let short = matched(count, count * each / 3 * 2);
+    assert!(left(&short) > 0 && short.truncated, "{} of {count} outlines", left(&short));
+    super::NEAR_LIMIT.with(|limit| limit.set(NEAR_WORK));
+}
+
+#[test]
+fn the_second_comparison_stays_within_what_the_other_ink_leaves() {
+    use std::collections::HashSet;
+    use vectorcraft_text::{
+        FontDb,
+        retype::{NEAR_WORK, RetypeIndex},
+    };
+    let mut s = session();
+    let (_, _, outline) = traced_t_and_y(&mut s);
+    let db = FontDb::with_font_dirs(vec![]);
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(std::iter::once((&outline.path, &[][..])), tolerance);
+    // The comparisons left for the lookups in the font of a line, in the index of the outline and in
+    // those of the other ink, whose letters took `used` and left `kept` in each of their indexes.
+    let left = |used: u64, kept: &[u64]| {
+        let indexes = [RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near)];
+        let kept = kept.iter().map(|work| RetypeIndex::default().with_near_work(*work)).collect();
+        let other = super::inks::OtherInk { used, indexes: kept, ..Default::default() };
+        let (mut found, mut rescued) = ([vec![]], HashSet::from([0]));
+        let pieces = std::slice::from_ref(&outline);
+        let (votes, limited) = super::retry_cut(pieces, &[(0, &[])], &mut found, &mut rescued, &indexes, &other, tolerance).unwrap();
+        assert!(!found[0].is_empty() && votes.is_some() && !limited, "the outline matches nearly");
+        assert!(rescued.is_empty(), "its new matches replace those found in the fonts beside it");
+        indexes.iter().chain(&other.indexes).map(RetypeIndex::near_work_left).collect::<Vec<u64>>()
+    };
+    let cost = NEAR_WORK - left(0, &[])[0];
+    assert!(cost > 0, "the outline takes comparisons");
+    // Three indexes share the rest. One holds more than its share, and one holds less.
+    let used = NEAR_WORK / 2;
+    let rest = NEAR_WORK - used - cost;
+    let share = rest / 3;
+    assert_eq!(left(used, &[used, 5]), [rest - share - 5, share, 5]);
+}
+
+#[test]
+fn the_comparisons_are_shared_out_with_no_outline_to_compare_again() {
+    use vectorcraft_text::retype::{NEAR_WORK, RetypeIndex};
+    let index = |work| RetypeIndex::default().with_near_work(work);
+    let indexes = [index(NEAR_WORK)];
+    let used = NEAR_WORK / 2;
+    let other = super::inks::OtherInk { used, indexes: vec![index(used), index(5)], ..Default::default() };
+    let (votes, limited) = super::retry_cut(&[], &[], &mut [], &mut Default::default(), &indexes, &other, 1.0).unwrap();
+    assert!(votes.is_none() && !limited, "no outline is compared");
+    let left: Vec<u64> = indexes.iter().chain(&other.indexes).map(RetypeIndex::near_work_left).collect();
+    let share = (NEAR_WORK - used) / 3;
+    assert_eq!(left, [NEAR_WORK - used - share - 5, share, 5]);
+}
+
+#[test]
+fn outlines_read_as_united_letters_are_not_compared_again() {
+    use std::collections::{HashMap, HashSet};
+    let mut s = session();
+    let (letter, _, outline) = traced_t_and_y(&mut s);
+    // The letter is first here, so every outline's number is one more than its place in `groups`.
+    let outlines = (0..4).map(|i| super::Piece { id: NodeId(1_000_000 + i), ..outline.clone() });
+    let pieces: Vec<super::Piece> = std::iter::once(letter).chain(outlines).collect();
+    let groups: Vec<Vec<kurbo::BezPath>> = (0..4).map(|n| vec![outline.path.clone(); n]).collect();
+    let cut: HashMap<NodeId, usize> = (1..4).map(|i| (NodeId(1_000_000 + i as u64), i)).collect();
+    let again = super::still_cut(&pieces, &groups, &cut, &HashSet::from([3]));
+    let again: Vec<(usize, usize)> = again.iter().map(|(i, groups)| (*i, groups.len())).collect();
+    assert_eq!(again, [(2, 1), (4, 3)], "the first outline is not cut short, and the third is united letters");
+}
+
+#[test]
+fn a_closer_glyph_from_the_retry_comes_first() {
+    use vectorcraft_text::{FontDb, retype::GlyphMatch};
+    let db = FontDb::with_font_dirs(vec![]);
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    let glyph = |ch: char, residual: f64, angle: f64| GlyphMatch {
+        face: face.clone(),
+        gid: 1,
+        ch,
+        scale: 1.0,
+        angle,
+        origin: kurbo::Point::ORIGIN,
+        residual,
+        exact: false,
+        contours: 1,
+        alts: vec![],
+        alt_residuals: vec![],
+        pose_residual: residual,
+    };
+    let mut parts = vec![vec![glyph('I', 0.02, 0.0)]];
+    let exact = GlyphMatch { exact: true, ..glyph('d', 0.0, 2.0) };
+    assert!(super::apply_retry(&mut parts, vec![vec![glyph('l', 0.01, 0.0), glyph('i', 0.03, 0.0), glyph('z', 0.0, 1.0), exact]], true));
+    let order: Vec<char> = parts[0].iter().map(|m| m.ch).collect();
+    assert_eq!(order, ['d', 'l', 'I', 'i', 'z'], "the exact one first, then the upright ones, the closest first");
+}
+
+#[test]
+fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
+    use kurbo::Shape;
+    use vectorcraft_text::{FontDb, retype::NEAR_WORK};
+    let mut s = session();
+    let (t, y, _) = traced_t_and_y(&mut s);
+    let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"]})).unwrap();
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let db = FontDb::with_font_dirs(vec![]);
+    let (sans, serif) = (db.face("Source Sans 3", "Regular").unwrap(), db.face("Source Serif 4", "Regular").unwrap());
+    let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let d = &s.doc().unwrap().doc;
+    // The T in its own font, then the y with glyphs of another font alone.
+    let matched = |work: u64| {
+        let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
+        let pieces = vec![t.clone(), y.clone()];
+        let mut m = super::match_shapes(&db, d, (pieces, false, vec![]), &asked, Some(handed), false).unwrap();
+        assert_eq!((m.pieces.len(), m.truncated), (2, false));
+        m.found[0][0].retain(|own| own.face.id() == sans.id());
+        m.found[0][0].truncate(1);
+        for own in m.found[1].iter_mut().flatten() {
+            own.face = serif.clone();
+        }
+        m.indexes = m.indexes.into_iter().map(|ix| ix.with_near_work(work)).collect();
+        m
+    };
+    let comb = kurbo::BezPath::from_svg("M0 0H40V30H36V4H28V22H24V4H14V34H10V4H4V12H0Z").unwrap();
+    for (work, reported) in [(NEAR_WORK, false), (0, true)] {
+        let m = matched(work);
+        let mut line = super::new_line(&t, &m.found[0][0], tolerance).unwrap();
+        let mut truncated = false;
+        let own = super::join_in_line_face(&mut line, &y, &m.found[1][0], &m.indexes, tolerance, &mut truncated);
+        assert_eq!((own.is_some(), truncated), (!reported, reported), "{work} comparisons");
+        assert_eq!(m.set_in_lines(&asked, false).truncated, reported, "{work} comparisons");
+    }
+    // With comparisons left, a shape that the line's font has no glyph for.
+    let mut m = matched(NEAR_WORK);
+    m.pieces[1].path = comb;
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    // With none left, a shape of two contours: no glyph indexed for the T and the y has as many.
+    let mut m = matched(0);
+    m.pieces[1].path.extend(y.path.iter());
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    // A shape on the next row, and one with another paint than the line.
+    let mut m = matched(0);
+    let row = kurbo::Affine::translate((0.0, 3.0 * t.path.bounding_box().height()));
+    m.pieces[1].path = row * y.path.clone();
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    let mut m = matched(0);
+    m.pieces[1].opacity = 0.5;
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    // The shape below the line reaches it when the line's one glyph may turn to run downward.
+    let m = matched(0);
+    let mut turned = m.found[0][0][0].clone();
+    turned.angle = std::f64::consts::FRAC_PI_2;
+    let mut line = super::new_line(&t, &m.found[0][0], tolerance).unwrap();
+    let below = super::Piece { path: row * y.path.clone(), ..y.clone() };
+    assert!(!super::may_reach(&line, &below));
+    line.first_cands.push(turned);
+    assert!(super::may_reach(&line, &below));
+}
+
+#[test]
+fn outlines_that_use_up_the_shared_face_retry_leave_an_image_letter_its_share() {
+    use vectorcraft_text::{
+        FontDb,
+        retype::{NEAR_WORK, NearKey, RetypeIndex},
+    };
+    let mut s = session();
+    let (t, letter, outline) = traced_t_and_y(&mut s);
+    let db = FontDb::with_font_dirs(vec![]);
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(std::iter::once((&t.path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near);
+    let (first, _) = super::match_pieces(std::slice::from_ref(&t), &[vec![]], &[&index], tolerance, tolerance, None, false);
+    assert!(!first[0].is_empty(), "the T gives the retry its face");
+    // The shapes matched after the T with `work` comparisons, and how many are left.
+    let retried = |shapes: &[super::Piece], work: u64| {
+        let pieces: Vec<super::Piece> = std::iter::once(&t).chain(shapes).cloned().collect();
+        let mut found = first.clone();
+        found.resize(pieces.len(), vec![]);
+        let build = |faces, near: &[NearKey]| RetypeIndex::build_near(&db, faces, &std::collections::BTreeSet::new(), near).with_near_work(work);
+        let (rescued, left) = super::shared_face_matches(&pieces, &mut found, build, tolerance, tolerance);
+        (rescued, left.expect("an index for the shapes left"))
+    };
+    let alone = |pc: &super::Piece| {
+        let (rescued, left) = retried(std::slice::from_ref(pc), NEAR_WORK);
+        assert!(rescued.contains(&1) && left < NEAR_WORK, "the shape alone matches nearly");
+        NEAR_WORK - left
+    };
+    let one = alone(&letter).max(alone(&outline));
+    let mut shapes = vec![outline; 8];
+    shapes.push(letter);
+    let (rescued, left) = retried(&shapes, 3 * one);
+    assert!(rescued.contains(&1) && !rescued.contains(&8), "comparisons for the first outlines only: {rescued:?}");
+    assert!(rescued.contains(&9), "the image letter has its share: {rescued:?}");
+    assert_eq!(left, 0);
+    let (rescued, left) = retried(&shapes, 12 * one);
+    assert_eq!(rescued.len(), 9, "{rescued:?}");
+    assert!(left > 0);
+}
+
+#[test]
+fn a_reply_says_when_near_matching_ran_out_of_comparisons() {
+    use vectorcraft_text::{FontDb, retype::NEAR_WORK};
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"]})).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    for (work, truncated) in [(1, true), (NEAR_WORK, false)] {
+        super::NEAR_LIMIT.with(|limit| limit.set(work));
+        let traced = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(asked.threshold)).unwrap();
+        let handed = super::installed::Installed::default();
+        let matched = super::match_shapes(&db, &s.doc().unwrap().doc, traced, &asked, Some(handed), false).unwrap();
+        assert_eq!(matched.truncated, truncated, "type.retype with {work} comparisons");
+        let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+        assert_eq!(r["truncated"], json!(truncated), "type.retypeFonts with {work} comparisons: {r}");
+    }
 }
 
 #[test]
@@ -1108,6 +1487,8 @@ fn shared_face_retry_skips_new_keys_after_the_limit_and_keeps_known_keys() {
         blend: vectorcraft_color::BlendMode::Normal,
         keeps_outline: false,
         image: None,
+        other: None,
+        sampled: None,
     };
     let tolerance = super::image::DEFAULT_TOLERANCE;
     let mut pieces: Vec<_> = (0..=limit).map(piece).collect();
@@ -1154,6 +1535,46 @@ fn image_parts_stacked_over_a_letter_join_it_and_rows_read_in_order() {
     let parts = vec![rect(0.0, 0.0, 20.0, 100.0), rect(30.0, 40.0, 36.0, 70.0), rect(30.0, 75.0, 36.0, 86.0)];
     let boxes: Vec<kurbo::Rect> = super::image::grouped(parts).iter().map(kurbo::Shape::bounding_box).collect();
     assert_eq!(boxes, vec![kurbo::Rect::new(0.0, 0.0, 20.0, 100.0), kurbo::Rect::new(30.0, 40.0, 36.0, 86.0)]);
+}
+
+#[test]
+fn retype_does_not_mix_rows_inside_an_image_frame() {
+    use kurbo::{Rect, Shape};
+
+    let top_left = Rect::new(10.0, 10.0, 18.0, 15.0);
+    let top_right = Rect::new(30.0, 10.0, 38.0, 15.0);
+    let bottom_left = Rect::new(10.0, 35.0, 18.0, 40.0);
+    let bottom_right = Rect::new(30.0, 35.0, 38.0, 40.0);
+    let mut frame = Rect::new(0.0, 0.0, 50.0, 58.0).to_path(0.1);
+    frame.extend(Rect::new(3.0, 3.0, 47.0, 55.0).path_elements(0.1));
+    let mut counter = top_right.to_path(0.1);
+    counter.extend(Rect::new(32.0, 11.0, 36.0, 14.0).path_elements(0.1));
+    let parts = vec![frame, bottom_left.to_path(0.1), counter, bottom_right.to_path(0.1), top_left.to_path(0.1)];
+    let mut truncated = false;
+    let letters = super::image::letters_of(parts, |_| true, &mut truncated).unwrap();
+
+    assert_eq!(letters.iter().map(Shape::bounding_box).collect::<Vec<_>>(), [top_left, top_right, bottom_left, bottom_right]);
+    assert_eq!(letters[1].subpaths().count(), 2, "the letter keeps its counter");
+    assert!(!truncated);
+}
+
+#[test]
+fn specks_inside_a_counter_do_not_hide_the_letter() {
+    use kurbo::{Rect, Shape};
+
+    let outer = Rect::new(0.0, 0.0, 40.0, 60.0);
+    let mut letter = outer.to_path(0.1);
+    letter.extend(Rect::new(5.0, 5.0, 35.0, 55.0).path_elements(0.1));
+    let mut truncated = false;
+    let letters = super::image::letters_of(
+        vec![letter, Rect::new(17.0, 15.0, 23.0, 21.0).to_path(0.1), Rect::new(17.0, 39.0, 23.0, 45.0).to_path(0.1)],
+        |_| true,
+        &mut truncated,
+    )
+    .unwrap();
+
+    assert!(letters.iter().any(|letter| letter.bounding_box() == outer && letter.subpaths().count() == 2));
+    assert!(!truncated);
 }
 
 #[test]
@@ -1271,7 +1692,7 @@ fn images_past_the_piece_limit_are_validated_before_any_replacement() {
 
 #[test]
 fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
-    for change in ["none", "threshold", "selection", "content", "document"] {
+    for change in ["none", "threshold", "installed", "selection", "content", "document"] {
         let mut s = session();
         let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
         let run = super::RetypeRun::prepare(&s, "type.retype", &json!({"installed": false})).unwrap().unwrap();
@@ -1290,10 +1711,16 @@ fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
             _ => {}
         }
         let roots = super::selected_roots(&s).unwrap_or_default();
-        let threshold = if change == "threshold" { 0 } else { 128 };
-        let traced = super::installed::traced(&mut s, &roots, threshold);
-        assert_eq!(traced.is_some(), change == "none", "{change}");
-        assert!(super::installed::traced(&mut s, &roots, threshold).is_none(), "consumed once");
+        let params = if change == "threshold" { json!({"threshold": 0}) } else { json!({}) };
+        let ask = super::installed::Ask::Type(super::Asked::new(&params).unwrap());
+        let db = super::FontDb::global();
+        let installed = change == "installed";
+        let read = super::installed::read(&mut s, db, &roots, None, &ask, installed);
+        assert_eq!(read.is_some(), change == "none", "{change}");
+        assert!(super::installed::read(&mut s, db, &roots, None, &ask, installed).is_none(), "consumed once");
+        // A command that searches the installed fonts takes nothing from a search without them.
+        let fonts = super::installed::handed(&mut s, "type.retype", None).is_some();
+        assert_eq!(fonts, matches!(change, "threshold" | "selection" | "content"), "{change}: the fonts of the search");
     }
 }
 
@@ -1542,7 +1969,8 @@ fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
         }
     });
     assert_eq!(super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(80, 80, 80));
-    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 2 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
+    // The two shades each cover 32 of the ring's 64 retained pixels.
+    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 5 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
     assert_eq!(super::image::ink_color(&dark, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(20, 20, 20));
     assert_eq!(super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
     assert_eq!(super::image::ink_color(&raster, 128, &[]).unwrap(), Color::rgb8(0, 0, 0));
@@ -1650,7 +2078,7 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
     let NodeKind::Image(img) = &n.kind else { panic!("image") };
     for room in [0, 1, 2, 3] {
         let (mut next, mut cut) = (d.peek_next_id(), false);
-        let pieces = super::image::letters(d, n, img, 128, room, &mut next, &mut cut).unwrap();
+        let (pieces, _) = super::image::letters(d, n, img, 128, (room, 0), &mut next, &mut cut).unwrap();
         assert_eq!(pieces.len(), room.min(2));
         assert_eq!(cut, room < 2);
         if let Some(first) = pieces.first() {
@@ -1658,6 +2086,55 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
             assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
         }
     }
+}
+
+#[test]
+fn matched_image_letters_on_one_line_keep_distinct_colors_of_the_same_tone() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let mut s = session();
+    let raster = vectorcraft_trace::Raster::from_fn(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [120, 0, 0, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 120, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let (id, _) = placed_image(&mut s, &raster.encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(id)).unwrap();
+    let NodeKind::Image(img) = &n.kind else { panic!("image") };
+    let (mut next, mut cut) = (d.peek_next_id(), false);
+    let (pieces, _) = super::image::letters(d, n, img, 128, (2, 0), &mut next, &mut cut).unwrap();
+    let [a, b] = pieces.as_slice() else { panic!("two letters") };
+    assert_eq!(a.appearance, b.appearance, "matching still sees one ink");
+    let fills: Vec<_> = pieces.iter().map(|pc| pc.sampled.as_ref().and_then(|sample| sample.fill())).collect();
+    let style = CharStyle { fill: a.appearance.fill_paint(), ..CharStyle::default() };
+    let mut text = TextObject::point(kurbo::Point::ORIGIN, "A V", style.clone());
+    super::apply_image_ink(&mut text, &fills);
+
+    assert_eq!(text.plain_text(), "A V");
+    let [red, blue] = text.runs.as_slice() else { panic!("{:?}", text.runs) };
+    assert_eq!((&*red.text, &*blue.text), ("A ", "V"));
+    assert_eq!(red.style.fill, Paint::solid(Color::rgb8(120, 0, 0)));
+    assert_eq!(blue.style.fill, Paint::solid(Color::rgb8(0, 0, 120)));
+
+    // A second row or a one-letter result still starts with the pooled color.
+    for (letter, fill) in ["A", "V"].into_iter().zip(&fills) {
+        let mut line = TextObject::point(kurbo::Point::ORIGIN, letter, style.clone());
+        super::apply_image_ink(&mut line, std::slice::from_ref(fill));
+        assert_eq!(line.runs.len(), 1);
+        assert_eq!(&line.runs[0].style.fill, fill.as_ref().expect("the letter's sampled fill"));
+    }
+
+    // The matching pass can recover several characters from one connected ink shape.
+    let read = super::touching::Touching::new(0, vec![(a.path.clone(), vec![]), (a.path.clone(), vec![])], 1);
+    let split = super::touching::separated(pieces, vec![read], None);
+    let after: Vec<_> = split.pieces.iter().map(|pc| pc.sampled.as_ref().and_then(|sample| sample.fill())).collect();
+    assert_eq!(after, [fills[0].clone(), fills[0].clone(), fills[1].clone()]);
 }
 
 #[test]
@@ -1699,7 +2176,7 @@ fn image_letters_average_displayed_ink_without_changing_raw_recognition() {
         let n = d.node(NodeId(id)).unwrap();
         let NodeKind::Image(img) = &n.kind else { panic!("image") };
         let (mut next, mut cut) = (d.peek_next_id(), false);
-        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        let (pieces, _) = super::image::letters(d, n, img, 128, (1, 0), &mut next, &mut cut).unwrap();
         assert_eq!(pieces.len(), 1, "raw ink remains a single recognized contour");
         assert!(!cut);
         let Paint::Solid { color, .. } = pieces[0].appearance.fill_paint() else { panic!("a solid letter fill") };
@@ -1738,7 +2215,7 @@ fn image_letters_tagged_rgb(working: &str) {
         let NodeKind::Image(img) = &n.kind else { panic!("image") };
         let expected = tagged_working_display(&d.images[&img.key]);
         let (mut next, mut cut) = (d.peek_next_id(), false);
-        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        let (pieces, _) = super::image::letters(d, n, img, 128, (1, 0), &mut next, &mut cut).unwrap();
         assert_eq!(pieces.len(), 1);
         assert!(cut, "the second letter was omitted");
         let first = &pieces[0];

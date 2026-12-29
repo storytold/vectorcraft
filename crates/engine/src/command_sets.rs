@@ -66,9 +66,10 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// neighbors' anchors and curves the Shared Points tool moved and bent with the selected ones; and the flag
 /// that keeps a screen export from writing a second time), and the library New Swatch also added to,
 /// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 54] = [
+const REPLAY_ONLY: [(&str, &str); 55] = [
     ("object.nudge", "with"),
     ("path.moveAnchors", "with"),
+    ("action.batch", crate::cmd::fileio::REMEMBERS_EACH_PAINT),
     ("action.batch", "resolvedBatchSteps"),
     ("command.batch", crate::cmd::fileio::REMEMBERS_EACH_PAINT),
     ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
@@ -130,8 +131,10 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
 /// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
 /// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
+/// References to art ([`crate::action_art::PICKED_ART`]) go with the ids they stand for.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
+        let referring = p.get(crate::action_art::PICKED_ART).is_some().then(|| p.clone());
         if let Value::Object(m) = p {
             if id == "document.editSvgSource" && m.contains_key("recorded") {
                 m.retain(|key, _| key == "recorded");
@@ -147,6 +150,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
             {
                 *editing = Value::Bool(true);
             }
+        }
+        if let Some(recorded) = referring {
+            crate::action_art::drop_removed_references(p, &recorded);
         }
     };
     strip(id, p);

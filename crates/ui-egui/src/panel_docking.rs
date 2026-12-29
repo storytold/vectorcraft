@@ -25,8 +25,8 @@ use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
-    ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
-    GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
+    DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt, GroupDrag,
+    HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
 };
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
@@ -65,6 +65,8 @@ pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
 const GLYPHS_MIN_HEIGHT: f32 = 260.0;
 /// The initial Glyphs or Fonts group and icon flyout height, before the user resizes it.
 const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
+/// The panels whose body is a framework `Panel`, which has the panel padding itself. The library panels are too.
+const FRAMED_PANELS: [&str; 5] = ["colorGuide", "graphicStyles", "libraries", "symbols", crate::panels::links::ID];
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -217,7 +219,7 @@ pub(crate) fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     let windows: Vec<Value> = app.dock_rt.windows.iter().map(|(panel, viewport)| json!({"panel": panel, "viewport": viewport.0.value()})).collect();
     json!({
         "layout": layout,
-        "hidden": workspace.hidden().iter().map(|(panel, _)| panel).collect::<Vec<_>>(),
+        "hidden": workspace.hidden().iter().map(|(panel, _)| panel).filter(|panel| !REMOVED_PANELS.contains(&panel.as_str())).collect::<Vec<_>>(),
         "flyout": app.ui.open_panel,
         "focused": app.dock_rt.focused.as_ref().filter(|p| layout.contains(p)),
         "autoCollapse": app.session.prefs.auto_collapse_icon_panels,
@@ -316,10 +318,24 @@ pub(crate) fn builtin_workspace(fronts: &[&str], tools_steps: u16) -> Workspace<
 }
 
 /// Fits a loaded or switched-to workspace to the panels the app knows now ([`registered`]):
-/// unknown panels go back to hidden, missing default panels come back, the canvas always shows.
+/// unknown panels go back to hidden, missing default panels come back, the canvas always shows. A tab closed together
+/// with one of [`REMOVED_PANELS`] reopens without it, in the place it had.
 pub(crate) fn reconcile(ws: &mut Arc<Workspace<String>>) {
-    Arc::make_mut(ws).reconcile(|p: &String| registered(p), |p: &String| permissions(p), &default_workspace(&[]));
+    let ws = Arc::make_mut(ws);
+    ws.reconcile(|p: &String| registered(p), |p: &String| permissions(p), &default_workspace(&[]));
+    let removed = |p: &String| REMOVED_PANELS.contains(&p.as_str());
+    if ws.hidden().iter().any(|(_, place)| place.closed_with.iter().any(removed)) {
+        // The removed panel's own record stays: the place of a tab beside it can refer to it.
+        let mut hidden = ws.hidden().to_vec();
+        for (_, place) in &mut hidden {
+            place.closed_with.retain(|p| !removed(p));
+        }
+        ws.replace(Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec()));
+    }
 }
+
+/// Panels that a saved layout can hold and that no longer exist.
+const REMOVED_PANELS: [&str; 2] = ["generateImage", "artcraftLibrary"];
 
 /// Changes the workspace by `actions`, all or none. While a dock pass runs on `ctx` (a panel body
 /// ran the command) the area takes them and applies them when its pass ends, and this returns no
@@ -1062,8 +1078,11 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
     let members =
         app.ui.docking_hidden_groups.iter().find(|group| group.iter().any(|id| id == panel)).cloned().unwrap_or_else(|| vec![panel.to_owned()]);
     let ws = &app.ui.dock_workspace;
-    let mut actions: Vec<Action<String>> =
-        members.into_iter().filter(|member| ws.hidden().iter().any(|(id, _)| id == member)).flat_map(|member| dock_actions(ws, &member)).collect();
+    let mut actions: Vec<Action<String>> = members
+        .into_iter()
+        .filter(|member| registered(member) && ws.hidden().iter().any(|(id, _)| id == member))
+        .flat_map(|member| dock_actions(ws, &member))
+        .collect();
     actions.push(Action::activate(panel.to_owned()));
     let os_windows = float_host(app);
     let remembered = remembered_float_rect(&app.ui, panel, float_area(app), os_windows);
@@ -1752,7 +1771,7 @@ fn native_rect_in_app(ctx: Option<&egui::Context>, native: &Placement) -> Option
 
 /// Applies `actions` ([`apply`]) and brings `reveal`, the panel the command showed, into view ([`reveal_now`]). A closed
 /// panel that the actions open in a dock pass is in the layout only after the pass, and comes into view then.
-fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
+pub(crate) fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone();
     let changes = !actions.is_empty();
     let closed = apply(app, ctx.as_ref(), actions)?;
@@ -1842,6 +1861,10 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         "imageTrace" => egui::vec2(260.0, 460.0),
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
+        // Wide enough for two fields beside each other, and for the size buttons of Glyphs beside its slider.
+        "character" | "transform" | "glyphs" => egui::vec2(300.0, 360.0),
+        // Wide enough for its three buttons on one line in English.
+        "colorEffects" => egui::vec2(280.0, 360.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
         // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
         // above the Export button. A shorter dock area caps the window at its height.
@@ -2029,8 +2052,11 @@ impl PanelSpecs<String> for Specs {
         };
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
-        // The Fonts panel pads its own parts and draws its rules to the group's edges.
-        let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
+        // The Fonts panel pads its own parts and draws its rules to the group's edges. A framed panel's frame pads its
+        // body and its footer.
+        let pads_itself =
+            panel == crate::panels::FONTS_ID || FRAMED_PANELS.contains(&panel.as_str()) || crate::panels::library_panel::parse(panel).is_some();
+        let spec = if pads_itself { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         // A flyout holds the shown panel's minimum width only when that panel asks for a flyout width.
         let spec = if self.strip_flyout.contains(panel) { spec.flyout_width(width) } else { spec };
@@ -2414,7 +2440,6 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         .panel_menu_icon(IconId::new("menu"))
         .floating_rounded_body(true)
         .tab_look(PanelTabLook::Block)
-        .column_cards(ColumnCards::Stepped)
         .flush_docks(true)
         // A select or list that took the focus would read the letters of the tool shortcuts.
         .flyout_pointer_keeps_focus(true);

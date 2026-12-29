@@ -7,6 +7,8 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod art;
+pub mod limits;
+pub mod outlines;
 mod text_file;
 pub mod type_layout;
 

@@ -487,6 +487,36 @@ fn scribble_stores_an_earlier_variation_as_two_and_its_angle_within_180() {
     assert_eq!(params(&s), json!({"overlapVariation": 3, "spacingVariation": 1}));
 }
 
+/// `scribbleAngle: clockwise` turns the angle a Scribble takes, not another effect's; any other word
+/// but `counterclockwise` is refused.
+#[test]
+fn an_angle_given_clockwise_is_turned_for_a_scribble_only() {
+    for (effect, want) in [("stylize.scribble", -45.0), ("distort.twist", 45.0)] {
+        let (mut s, id) = session_with_rect();
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [id.0], "item": null, "params": {"angle": 10}})).unwrap();
+        let edit = |way: &str| json!({"index": 0, "params": {"angle": 45}, "ids": [id.0], "item": null, "scribbleAngle": way});
+        let angle = |s: &Session| node(s, id).appearance.effects[0].params["angle"].as_f64();
+        assert!(s.execute("effect.setParams", &edit("left")).is_err());
+        assert_eq!(angle(&s), Some(10.0), "{effect}: a refused edit");
+        s.execute("effect.setParams", &edit("clockwise")).unwrap();
+        assert_eq!(angle(&s), Some(want), "{effect}, clockwise");
+        s.execute("effect.setParams", &edit("counterclockwise")).unwrap();
+        assert_eq!(angle(&s), Some(45.0), "{effect}, counterclockwise");
+    }
+    // A saved step's null angle is the default one, which was clockwise too.
+    let (mut s, id) = session_with_rect();
+    s.execute("effect.apply", &json!({"effect": "stylize.scribble", "ids": [id.0], "item": null, "params": {"angle": 10}})).unwrap();
+    let step = json!({"index": 0, "params": {"angle": null}, "ids": [id.0], "item": null, "scribbleAngle": "clockwise"});
+    s.replay("effect.setParams", &step).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["angle"].as_f64(), Some(-30.0));
+
+    let step = json!({"index": 0, "params": {"spacing": 9}, "ids": [id.0], "item": null, "scribbleAngle": "clockwise"});
+    s.replay("effect.setParams", &step).unwrap();
+    let scribble = &node(&s, id).appearance.effects[0];
+    assert_eq!(scribble.params["spacing"].as_f64(), Some(9.0));
+    assert_eq!(scribble.params["angle"].as_f64(), Some(-30.0));
+}
+
 fn effects_for_test(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     effects::revolve_art(&node(s, id)).unwrap()
 }
@@ -902,18 +932,40 @@ fn pathfinder_effect_on_a_group_renders_live_and_expands() {
     assert!((ch[0].geometric_bounds().unwrap().width() - 50.0).abs() < 1e-6);
 }
 
-/// A Pathfinder effect on an object that isn't a group draws nothing, and Expand Appearance keeps
-/// it that way: the pieces of a path with a fill and a stroke, of its copies and of type are not
+/// Expand Appearance gives the shapes the canvas draws for a clip group in a group with a Pathfinder
+/// effect: Trim takes what the clip shows, and Add the whole art.
+#[test]
+fn expanding_a_pathfinder_effect_takes_a_clip_group_as_the_canvas_does() {
+    for (effect, right) in [("pathfinder.trim", 150.0), ("pathfinder.add", 200.0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let mut rect = |width: f64| s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": width, "height": 100})).unwrap()["id"].clone();
+        // The rectangle on top becomes the clipping path.
+        let ids = [rect(100.0), rect(50.0)];
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("effect.apply", &json!({"effect": effect})).unwrap();
+        let drawn = |s: &Session| {
+            let doc = s.doc().unwrap().doc.clone();
+            let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+            [125, 175].map(|x| img.pixel(x, 150)[3] > 0)
+        };
+        assert_eq!(drawn(&s), [true, right > 175.0], "{effect}");
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_eq!(drawn(&s), [true, right > 175.0], "{effect}, expanded");
+        let id = s.doc().unwrap().selection.objects[0];
+        let bounds = node(&s, id).geometric_bounds().unwrap();
+        assert!((bounds.x0 - 100.0).abs() < 0.05 && (bounds.x1 - right).abs() < 0.05, "{effect}: {bounds:?}");
+    }
+}
+
+/// A Pathfinder effect on an object that isn't a group or type draws nothing, and Expand Appearance
+/// keeps it that way: the pieces of a path with a fill and a stroke and of its copies are not
 /// combined, and an open path keeps its arrowhead.
 #[test]
 fn expand_appearance_does_not_run_the_pathfinder_effect_of_a_single_object() {
     fn made(s: &mut Session, what: &str) -> serde_json::Value {
-        if what == "type" {
-            let t = s.execute("text.create", &json!({"x": 50, "y": 250, "text": "HO", "size": 150})).unwrap();
-            s.execute("select.set", &json!({"ids": [t["id"]]})).unwrap();
-            s.execute("text.setStyle", &json!({"stroke": "#ff0000", "strokeWidth": 6})).unwrap();
-            return t["id"].clone();
-        }
         let d = if what == "arrow" { "M50 200L250 200" } else { "M50 50L200 50L200 200L50 200Z" };
         let id = s.execute("path.create", &json!({"d": d})).unwrap()["id"].clone();
         if what == "arrow" {
@@ -930,8 +982,7 @@ fn expand_appearance_does_not_run_the_pathfinder_effect_of_a_single_object() {
         vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &opts)
     };
     let copies = json!({"effect": "distort.transform", "params": {"moveH": 80, "moveV": 60, "copies": 1}});
-    let offset = json!({"effect": "path.offsetPath", "params": {"offset": 3}});
-    for (what, first) in [("square", None), ("square", Some(&copies)), ("arrow", None), ("type", Some(&offset)), ("type", Some(&copies))] {
+    for (what, first) in [("square", None), ("square", Some(&copies)), ("arrow", None)] {
         for op in ["pathfinder.add", "pathfinder.subtract"] {
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();

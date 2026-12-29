@@ -904,6 +904,31 @@ fn an_edited_text_item_is_saved_under_its_new_name() {
     assert_eq!(obj(&s, placed).plain_text(), "Deal now");
 }
 
+/// A text item that moves to another library while it is open is saved there, under the name it has
+/// there. The other library's item of its old name stays.
+#[test]
+fn an_edited_text_item_is_saved_in_the_library_it_moved_to() {
+    let (mut s, _) = sale();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    let other = text(&mut s, "Other sale");
+    run(&mut s, "library.add", json!({"library": to, "kind": "text", "ids": [other.0], "name": "Sale now"}));
+    run(&mut s, "library.editText", json!({"library": from, "item": "Sale now"}));
+    let id = type_object(&s);
+    let moved = run(&mut s, "library.moveItems", json!({"library": from, "items": [{"kind": "text", "item": "Sale now"}], "to": to}));
+    assert_eq!(moved["items"][0]["item"], "Sale now 2");
+    assert!(!s.doc().unwrap().is_dirty(), "the library still holds the text");
+    retype(&mut s, id, 0, 4, "Deals");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), &r["item"]), (Some(to.as_str()), &json!("Sale now 2")));
+    s.set_active(0);
+    for (item, want) in [("Sale now", "Other sale"), ("Sale now 2", "Deals now")] {
+        let placed = placed(&run(&mut s, "library.use", json!({"library": to, "kind": "text", "item": item})));
+        assert_eq!(obj(&s, placed).plain_text(), want);
+    }
+    assert_eq!(run(&mut s, "library.editText", json!({"library": to, "item": "Sale now 2"}))["index"], 1, "still the open document");
+}
+
 /// A failed `command.batch` that closed a text item's document and opened another item's puts the
 /// first one back, and Save there writes to its own item.
 #[test]
@@ -924,6 +949,43 @@ fn a_failed_batch_leaves_a_text_items_document_saving_to_it() {
     let other = kept(&s)[1].clone();
     assert_eq!(run(&mut s, "document.save", json!({}))["item"], "Sale now");
     assert_eq!(kept(&s)[1], other);
+}
+
+/// A failed `command.batch` that closed the document of an item and moved an equal item of another
+/// library onto it puts both documents back. Only the first saves to the item: the moved item's
+/// document is one that was never saved.
+#[test]
+fn a_failed_batch_that_moved_an_item_onto_a_closed_one_leaves_one_document_saving_to_it() {
+    let (mut s, _) = sale();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    let items = json!([{"kind": "text", "item": "Sale now"}]);
+    run(&mut s, "library.copyItems", json!({"library": from, "items": items, "to": to}));
+    run(&mut s, "library.editText", json!({"library": to, "item": "Sale now"}));
+    let there = type_object(&s);
+    run(&mut s, "library.editText", json!({"library": from, "item": "Sale now"}));
+    let moved = type_object(&s);
+    let steps = json!([
+        {"command": "file.close", "params": {"index": 1}},
+        {"command": "library.moveItems", "params": {"library": from, "items": items, "to": to}},
+        {"command": "library.removeItem", "params": {"library": to, "kind": "text", "item": "Nothing"}},
+    ]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert_eq!(s.documents().len(), 3);
+    let texts = |s: &Session| s.libraries.all().iter().find(|(id, _)| *id == to).unwrap().1.texts.clone();
+
+    s.set_active(1);
+    assert!(!s.doc().unwrap().is_dirty());
+    retype(&mut s, there, 0, 4, "Deal");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), &r["item"]), (Some(to.as_str()), &json!("Sale now")));
+    let saved = texts(&s);
+
+    s.set_active(2);
+    assert!(s.doc().unwrap().is_dirty(), "no item holds what the moved item's document has");
+    retype(&mut s, moved, 0, 4, "Look");
+    assert!(run(&mut s, "document.save", json!({}))["dataBase64"].is_string(), "saved as a document without a file");
+    assert_eq!(texts(&s), saved, "the item keeps what its own document saved");
 }
 
 /// A document without unsaved changes, put back by a failed `command.batch` that saved other text to
@@ -1042,6 +1104,54 @@ fn a_save_names_other_changed_items_only_while_they_are_open() {
             assert_eq!(s.doc().unwrap().title(), "Second");
             assert!(s.doc().unwrap().is_dirty(), "its document holds the only copy of the old text");
         }
+    }
+}
+
+/// A save refused in a `command.batch` also names the changed item whose document an earlier step
+/// closed or saved to a file: the failed batch brings that document back, and it saves to no item. One
+/// that had a file of its own before the batch does not count.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_refused_in_a_batch_names_the_item_of_a_document_that_comes_back() {
+    for (how, named) in [("closed", true), ("saved to a file", true), ("closed with a file", false)] {
+        let dir = vectorcraft_testkit::TempDir::new("library-edit-text-batch");
+        let folder = dir.join("libraries");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut s, _) = sale_on_disk(&folder);
+        let second = text(&mut s, "Second");
+        run(&mut s, "library.add", json!({"kind": "text", "ids": [second.0]}));
+        let id = opened(&mut s, "Sale now");
+        retype(&mut s, id, 0, 4, "Deal");
+        opened(&mut s, "Second");
+
+        let mut other = session();
+        other.libraries.set_dir(Some(folder.to_string_lossy().to_string()));
+        run(&mut other, "library.setCurrent", json!({"library": "Copy"}));
+        for item in ["Sale now", "Second"] {
+            let id = opened(&mut other, item);
+            retype(&mut other, id, 0, 4, "Look");
+            run(&mut other, "document.save", json!({}));
+        }
+
+        let own = dir.join("Second.vectorcraft").to_string_lossy().to_string();
+        if how == "closed with a file" {
+            run(&mut s, "document.save", json!({"path": own}));
+        }
+        let save = json!({"command": "document.save", "params": {"path": own}});
+        let first = if how == "saved to a file" { save } else { json!({"command": "file.close"}) };
+        let steps = json!([
+            first,
+            {"command": "library.editText", "params": {"item": "Sale now"}},
+            {"command": "document.save"},
+        ]);
+        let e = s.execute("command.batch", &json!({"commands": steps})).unwrap_err().to_string();
+        assert!(e.contains("changed or deleted in the library's file"), "{how}: {e}");
+        assert_eq!(e.contains("Other items open for editing"), named, "{how}: {e}");
+        assert_eq!(s.documents().len(), 3, "{how}");
+        s.set_active(2);
+        assert_eq!(s.doc().unwrap().is_dirty(), named, "{how}: without a file, its document holds the only copy of the old text");
+        let saved = run(&mut s, "document.save", json!({}));
+        assert_eq!((saved["dataBase64"].is_string(), saved["path"] == own.as_str()), (named, !named), "{how}: it saves to no item");
     }
 }
 

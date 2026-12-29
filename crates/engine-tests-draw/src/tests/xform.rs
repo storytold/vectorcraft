@@ -693,6 +693,224 @@ fn a_copy_run_during_an_alt_drag_copies_the_document_as_the_move_left_it() {
     assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 6, "the objects and two copies of each");
 }
 
+/// The boxes of the outlines [`Session::overlays`] shows of the art as it was before the drag.
+fn original_boxes(s: &mut Session, v: ViewInfo) -> Vec<Rect> {
+    let outlines = s.overlays(v).into_iter().filter_map(|o| match o {
+        vectorcraft_tools::Overlay::Outlines { paths, .. } => Some(paths.iter().map(craft_geom::Shape::bounding_box).collect::<Vec<_>>()),
+        _ => None,
+    });
+    outlines.flatten().collect()
+}
+
+/// With `reflectDragDrawsAxis` on, a Reflect drag outlines each member of a selected group, and the
+/// whole path when only some of its anchors are selected. With Real-time Drawing off the art itself
+/// stays in place until the release, so no outline of it is added.
+#[test]
+fn a_one_drag_reflect_axis_outlines_the_art_as_it_was() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let drag = |s: &mut Session| {
+        s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+        s.select_tool("reflect", v).unwrap();
+        for (kind, y) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 20.0)] {
+            s.pointer(&PointerEvent::new(kind, 400.0, y), v).unwrap();
+        }
+        original_boxes(s, v)
+    };
+    let squares = [100.0, 160.0, 220.0].map(|x| Rect::new(x, 100.0, x + 40.0, 140.0));
+    let mut s = group_and_rect();
+    assert_eq!(drag(&mut s), squares);
+    let mut s = group_and_rect();
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    assert_eq!(drag(&mut s), vec![]);
+    let (mut s, [_, b, _]) = three_squares();
+    s.edit("Pick", |_, sel| {
+        sel.anchors.insert(b, [(0, 0), (0, 1)].into());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(drag(&mut s), vec![Rect::new(200.0, 100.0, 240.0, 140.0)]);
+}
+
+/// A one-drag Reflect with an object selected in a symbol instance's art moves nothing, so it outlines nothing.
+#[test]
+fn a_one_drag_reflect_axis_outlines_no_art_it_leaves_in_place() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let mut s = session();
+    let ids = [100.0, 160.0].map(|x| rect(&mut s, x, 100.0, 40.0, 40.0).0);
+    let instance = s.execute("symbol.new", &json!({"name": "Pair", "ids": ids, "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": instance, "path": [1]})).unwrap();
+    s.select_tool("reflect", v).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    for (kind, y) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 20.0)] {
+        s.pointer(&PointerEvent::new(kind, 400.0, y), v).unwrap();
+    }
+    assert!(s.doc().unwrap().interaction.is_some(), "the drag is under way");
+    assert!(*s.doc().unwrap().doc == *before, "the instance stays where it is");
+    assert_eq!(original_boxes(&mut s, v), vec![]);
+}
+
+/// The outlines of the art as it was are the same set in every step of a Reflect drag, and a new set
+/// once a command run during the drag has moved the art.
+#[test]
+fn the_outlines_of_a_one_drag_reflect_axis_follow_an_edit_during_the_drag() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let (mut s, [_, b, _]) = three_squares();
+    s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    s.select_tool("reflect", v).unwrap();
+    let step = |s: &mut Session, kind, y| {
+        s.pointer(&PointerEvent::new(kind, 270.0, y), v).unwrap();
+        s.overlays(v).into_iter().find_map(|o| if let vectorcraft_tools::Overlay::Outlines { revision, .. } = o { Some(revision) } else { None })
+    };
+    assert_eq!(step(&mut s, PointerKind::Down, 50.0), None, "a press moves nothing");
+    let first = step(&mut s, PointerKind::Drag, 30.0);
+    assert!(first.is_some());
+    assert_eq!(step(&mut s, PointerKind::Drag, 20.0), first);
+    s.execute("object.transform", &json!({"ids": [b.0], "matrix": [1, 0, 0, 1, 0, 10]})).unwrap();
+    let moved = step(&mut s, PointerKind::Drag, 15.0);
+    assert!(moved.is_some() && moved != first, "{moved:?}");
+    assert_eq!(original_boxes(&mut s, v), vec![Rect::new(200.0, 110.0, 240.0, 150.0)]);
+}
+
+#[test]
+fn the_outlines_of_a_one_drag_reflect_axis_follow_real_time_drawing_samples() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let (mut s, [_, b, _]) = three_squares();
+    s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    s.select_tool("reflect", v).unwrap();
+    let at = |s: &mut Session, kind, y| s.pointer(&PointerEvent::new(kind, 270.0, y), v).unwrap();
+    let real_time = |s: &mut Session, on| s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": on})).unwrap();
+    let from = bounds(&s, b);
+    at(&mut s, PointerKind::Down, 50.0);
+    at(&mut s, PointerKind::Drag, 30.0);
+    let mirrored = bounds(&s, b);
+    assert!(!close(mirrored, from));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+
+    real_time(&mut s, false);
+    assert!(close(bounds(&s, b), mirrored));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+    at(&mut s, PointerKind::Drag, 25.0);
+    assert!(close(bounds(&s, b), from));
+    assert!(original_boxes(&mut s, v).is_empty());
+
+    real_time(&mut s, true);
+    assert!(close(bounds(&s, b), from));
+    assert!(original_boxes(&mut s, v).is_empty());
+    at(&mut s, PointerKind::Drag, 20.0);
+    assert!(close(bounds(&s, b), mirrored));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+    at(&mut s, PointerKind::Up, 20.0);
+}
+
+#[test]
+fn a_refused_reflect_preview_restores_the_art_and_clears_its_original_outline() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let mut s = session();
+    s.prefs.reflect_drag_draws_axis = true;
+    s.prefs.allow_snapping = false;
+    let edge = vectorcraft_doc::MAX_COORD;
+    let id = rect(&mut s, edge - 100.0, 100.0, 20.0, 20.0);
+    let from = bounds(&s, id);
+    s.select_tool("reflect", v).unwrap();
+    let x = edge - 30.0;
+    s.pointer(&PointerEvent::new(PointerKind::Down, x, 150.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, x - 20.0, 150.0), v).unwrap();
+    assert!(!close(bounds(&s, id), from));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Drag, x, 180.0), v).unwrap();
+    assert!(
+        requests.iter().any(|r| matches!(r, vectorcraft_engine::UiRequest::Status(text) if text.contains("coordinates out of range"))),
+        "{requests:?}"
+    );
+    assert_eq!(bounds(&s, id), from);
+    assert!(original_boxes(&mut s, v).is_empty());
+}
+
+#[test]
+fn a_canceled_reflect_drag_keeps_the_waiting_axis_only_if_the_baseline_stayed_the_same() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for deselect in [false, true] {
+        let (mut s, [_, id, _]) = three_squares();
+        s.prefs.reflect_drag_draws_axis = true;
+        s.prefs.allow_snapping = false;
+        s.select_tool("reflect", v).unwrap();
+        let at = |s: &mut Session, kind, x, y| s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+        let from = bounds(&s, id);
+        let undo = undo_len(&s);
+        at(&mut s, PointerKind::Down, 270.0, 50.0);
+        at(&mut s, PointerKind::Up, 270.0, 50.0);
+        assert!(s.tool_ends_on_escape(v));
+        at(&mut s, PointerKind::Down, 400.0, 50.0);
+        at(&mut s, PointerKind::Drag, 400.0, 20.0);
+        if deselect {
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        at(&mut s, PointerKind::Drag, 400.0, 50.0);
+        at(&mut s, PointerKind::Up, 400.0, 50.0);
+        assert_eq!((bounds(&s, id), undo_len(&s)), (from, undo));
+        assert_eq!(s.tool_ends_on_escape(v), !deselect);
+
+        at(&mut s, PointerKind::Down, 270.0, 200.0);
+        at(&mut s, PointerKind::Up, 270.0, 200.0);
+        if deselect {
+            assert_eq!((bounds(&s, id), undo_len(&s)), (from, undo));
+        } else {
+            assert!(close(bounds(&s, id), Rect::new(300.0, 100.0, 340.0, 140.0)));
+            assert_eq!(undo_len(&s), undo + 1);
+        }
+    }
+}
+
+/// With `reflectDragDrawsAxis` on, one drag with the Reflect tool reflects the selection across the
+/// vertical line it draws. While the button is down an outline shows where the art was; the
+/// release leaves the reflected object alone, or with Alt the original and a copy, in one undo step,
+/// and Escape leaves the document as it was.
+#[test]
+fn one_drag_of_the_reflect_tool_shows_both_sides_until_the_release() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let at = |s: &mut Session, kind, y, alt| {
+        s.pointer(&PointerEvent::new(kind, 270.0, y).with_mods(Mods { alt, ..Mods::default() }), v).unwrap();
+    };
+    let (from, mirrored) = (Rect::new(200.0, 100.0, 240.0, 140.0), Rect::new(300.0, 100.0, 340.0, 140.0));
+    for (alt, escape) in [(false, false), (true, false), (false, true)] {
+        let what = format!("Alt: {alt}, Escape: {escape}");
+        let (mut s, [a, b, c]) = three_squares();
+        assert!(!s.prefs.reflect_drag_draws_axis, "off by default");
+        s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        s.select_tool("reflect", v).unwrap();
+        at(&mut s, PointerKind::Down, 50.0, false);
+        at(&mut s, PointerKind::Drag, 35.0, false);
+        at(&mut s, PointerKind::Drag, 20.0, false);
+        assert!(close(bounds(&s, b), mirrored), "{what}: {:?}", bounds(&s, b));
+        assert_eq!(original_boxes(&mut s, v), vec![from], "{what}: the outline of the square as it was");
+        if escape {
+            s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+        }
+        at(&mut s, PointerKind::Up, 20.0, alt);
+        assert_eq!(original_boxes(&mut s, v), vec![], "{what}: no outline after the drag");
+        if escape {
+            assert!(*s.doc().unwrap().doc == *before, "{what}: Escape leaves nothing");
+            assert_eq!(undo_len(&s), undo, "{what}");
+            continue;
+        }
+        let reflected = s.doc().unwrap().selection.objects[0];
+        assert!(close(bounds(&s, reflected), mirrored), "{what}: {:?}", bounds(&s, reflected));
+        if alt {
+            assert_eq!(layer_kids(&s, 0), vec![a, b, reflected, c], "{what}: one copy");
+            assert!(close(bounds(&s, b), from), "{what}: the original stays");
+        } else {
+            assert_eq!(layer_kids(&s, 0), vec![a, b, c], "{what}: no copy");
+            assert_eq!(reflected, b, "{what}: the object itself");
+        }
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(*s.doc().unwrap().doc == *before, "{what}: Undo gives back the document");
+    }
+}
+
 /// A command that changes the drag's snapshot during an Alt-drag (showing the perspective grid)
 /// keeps its change in the moves after it, which copy the changed snapshot.
 #[test]
@@ -855,26 +1073,32 @@ fn only_an_alt_drag_copy_follows_draw_behind() {
     assert_eq!(undo_len(&s), undo);
 }
 
-/// In Draw Behind, the copy of a clip group's clipping path goes directly above it, so the clipping
-/// path stays the group's bottom child; the copy of the clipped art goes below that art.
+/// In Draw Behind, the copy of a clip group's clipping path goes directly below it as plain art, so
+/// the clipping path stays the group's clipping path; the copy of the clipped art goes below that art.
 #[test]
-fn a_copy_in_draw_behind_leaves_the_clipping_path_at_the_bottom() {
+fn a_copy_in_draw_behind_keeps_the_clipping_path() {
     let mut s = session();
     let art = rect(&mut s, 100.0, 100.0, 80.0, 80.0);
     rect(&mut s, 110.0, 110.0, 40.0, 40.0);
     s.execute("select.all", &json!({})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     let kids = |s: &Session| -> Vec<NodeId> { s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
-    let [mask, clipped] = kids(&s)[..] else { panic!("{:?}", kids(&s)) };
+    let clip_of = |s: &Session| s.doc().unwrap().doc.node(g).unwrap().clipping_path().map(|n| n.id);
+    let marked = |s: &Session| s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().filter(|n| n.is_clipping_path()).count();
+    let [clipped, mask] = kids(&s)[..] else { panic!("{:?}", kids(&s)) };
     assert_eq!(clipped, art);
+    assert_eq!(clip_of(&s), Some(mask));
     s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
     let params = |ids: [NodeId; 2]| json!({"matrix": [1, 0, 0, 1, 0, 80], "copy": true, "drawBehind": true, "ids": [ids[0].0, ids[1].0]});
     let copies = ids_of(&s.execute("object.transform", &params([mask, art])).unwrap());
-    assert_eq!(kids(&s), vec![mask, copies[0], copies[1], art]);
+    assert_eq!(kids(&s), vec![copies[1], art, copies[0], mask]);
+    assert!(s.doc().unwrap().doc.node(g).unwrap().clips());
+    assert_eq!((clip_of(&s), marked(&s)), (Some(mask), 1));
     s.execute("edit.undo", &json!({})).unwrap();
-    // An object listed twice is copied one at a time, over the clipping path too.
+    // An object listed twice is copied one at a time, below the clipping path each time.
     let copies = ids_of(&s.execute("object.transform", &params([mask, mask])).unwrap());
-    assert_eq!(kids(&s), vec![mask, copies[1], copies[0], art]);
+    assert_eq!(kids(&s), vec![art, copies[0], copies[1], mask]);
+    assert_eq!((clip_of(&s), marked(&s)), (Some(mask), 1));
 }
 
 /// Returns the `ids` of a command's reply.
@@ -2070,12 +2294,18 @@ fn distort_refuses_corners_type_and_symbol_instances_cannot_follow() {
         assert!(e.contains(&format!("{noun} {}", id.0)) && e.contains("convex"), "{e}");
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(undo_len(&s), undo);
-        // Near the edge of the canvas, the corners still reach the handles.
-        s.execute("object.move", &json!({"dx": 0, "dy": 3.9e6})).unwrap();
-        let b = bounds(&s, id);
+        // Near the edge of the canvas (3.9e6), the corners still reach the handles.
+        let far_id = if symbol {
+            rect(&mut s, 20.0, 3_900_030.0, 100.0, 60.0);
+            NodeId(s.execute("symbol.new", &json!({"name": "FarBox"})).unwrap()["id"].as_u64().unwrap())
+        } else {
+            NodeId(s.execute("text.create", &json!({"x": 20, "y": 3_900_080, "text": "Distort", "size": 40})).unwrap()["id"].as_u64().unwrap())
+        };
+        s.execute("select.set", &json!({"ids": [far_id.0]})).unwrap();
+        let b = bounds(&s, far_id);
         let want = [(0.4, 0.0), (0.6, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| Point::new(b.x0 + u * b.width(), b.y0 + v * b.height()));
         s.execute("object.distort", &json!({ "corners": want.map(|p| [p.x, p.y]) })).unwrap();
-        let got = drawn_corners(&s, id);
+        let got = drawn_corners(&s, far_id);
         assert_eq!(got.len(), 4, "{got:?}");
         assert!(got.iter().zip(want).all(|(g, w)| g.distance(w) < 1e-3), "{got:?} against {want:?}");
     }
@@ -3199,4 +3429,273 @@ fn several_artboards_move_and_delete_together() {
     s.execute("artboard.delete", &json!({"indices": [2, 0]})).unwrap();
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [before[1]]);
+}
+
+/// A transformation that moves an on-canvas object completely outside the drawing area is rejected
+/// with [`crate::OFF_DRAWING_AREA_ERR`] (#2284).
+#[test]
+fn transform_rejects_moving_completely_off_drawing_area() {
+    let mut s = session();
+    let r = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+
+    // 1. Moving an object completely past the 16,383 pt drawing area boundary fails:
+    let err = s.execute("object.move", &json!({"ids": [r.0], "dx": 20_000, "dy": 0})).unwrap_err().to_string();
+    assert_eq!(err, crate::OFF_DRAWING_AREA_ERR);
+    assert_eq!(s.doc().unwrap().doc, before, "document untouched");
+    assert_eq!(undo_len(&s), undo, "no undo recorded");
+
+    // 2. Scaling that pushes an object completely outside drawing area fails:
+    let err_scale =
+        s.execute("object.scale", &json!({"ids": [r.0], "sx": 1000.0, "sy": 1000.0, "origin": [-30_000.0, 0.0]})).unwrap_err().to_string();
+    assert_eq!(err_scale, crate::OFF_DRAWING_AREA_ERR);
+
+    // 3. Moving an object partially across the drawing area boundary succeeds:
+    // Drawing area extends from 400 - 8191.5 = -7791.5 to 400 + 8191.5 = 8591.5.
+    // Object is at [100, 150]. Moving dx: 8400 puts it at [8500, 8550] (partially overlapping edge 8591.5).
+    s.execute("object.move", &json!({"ids": [r.0], "dx": 8400, "dy": 0})).unwrap();
+    assert_eq!(bounds(&s, r).x0, 8500.0);
+
+    // 4. Direct-selected anchors moved completely off drawing area fails:
+    s.execute("select.anchors", &json!({"id": r.0, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]})).unwrap();
+    let err_anchors = s.execute("path.moveAnchors", &json!({"dx": 20_000, "dy": 0})).unwrap_err().to_string();
+    assert_eq!(err_anchors, crate::OFF_DRAWING_AREA_ERR);
+
+    // 5. Drag interaction committed after preview was rejected returns the drawing area error:
+    s.begin_interaction("Move").unwrap();
+    let prev_err = s.preview("object.move", &json!({"ids": [r.0], "dx": 20_000, "dy": 0}));
+    assert!(prev_err.is_err());
+    let commit_err = s.commit_interaction().unwrap_err().to_string();
+    assert_eq!(commit_err, crate::OFF_DRAWING_AREA_ERR);
+
+    // 6. Reshaping (bending) a curved segment whose handles move completely off the drawing area fails:
+    // Both endpoints are past da.x1 (8591.5) at x=9000, while both handles pull the curve back inside da at x=7000.
+    // Nudging the segment by dx=+3000 moves its handles to x=11000 so the whole curve lies at x >= 9000 (off da).
+    let curve_id =
+        vectorcraft_doc::NodeId(s.execute("path.create", &json!({"d": "M 9000 0 C 7000 0 7000 100 9000 100"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.segments", &json!({"id": curve_id.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+    let before_bend = s.doc().unwrap().doc.clone();
+    let err_bend = s.execute("object.nudge", &json!({"dx": 3000.0, "dy": 0.0})).unwrap_err().to_string();
+    assert_eq!(err_bend, crate::OFF_DRAWING_AREA_ERR);
+    assert_eq!(s.doc().unwrap().doc, before_bend, "rejected bend leaves document unchanged");
+}
+
+/// `object.transformEach`, `addon.arrange.offset` and `addon.cutting.nest` reject moving on-canvas
+/// objects completely outside the drawing area without modifying the document.
+#[test]
+fn transform_each_and_addons_reject_moving_off_drawing_area() {
+    let mut s = session();
+    let r = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [r.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    let err = s.execute("object.transformEach", &json!({"moveH": 30_000.0})).unwrap_err().to_string();
+    assert_eq!(err, crate::OFF_DRAWING_AREA_ERR);
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+
+    // Arrange Offset: a gap that pushes the second object off the drawing area fails.
+    let r2 = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [r.0, r2.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err_offset = s.execute("addon.arrange.offset", &json!({"direction": "row", "gap": 9000.0})).unwrap_err().to_string();
+    assert_eq!(err_offset, crate::OFF_DRAWING_AREA_ERR);
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    // Nest Shapes: placing onto an artboard far off the drawing area rejects moving on-area objects off-area.
+    s.execute("artboard.new", &json!({"x": 30_000.0, "y": 0.0, "width": 500.0, "height": 500.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [r.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err_nest = s.execute("addon.cutting.nest", &json!({"artboard": 1})).unwrap_err().to_string();
+    assert_eq!(err_nest, crate::OFF_DRAWING_AREA_ERR);
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// `artboard.move`, `artboard.align` and `artboard.duplicate` refuse moving an on-canvas artboard
+/// outside the drawing area, while an artboard already outside the area can still be moved.
+#[test]
+fn artboard_commands_guard_inside_to_outside_and_allow_moving_off_area() {
+    let mut s = session();
+    let before = s.doc().unwrap().doc.clone();
+
+    // 1. `artboard.move` refuses moving an on-canvas artboard outside the drawing area:
+    let err_move = s.execute("artboard.move", &json!({"index": 0, "dx": 20_000.0, "dy": 0.0})).unwrap_err().to_string();
+    assert!(err_move.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{err_move}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    // 2. `artboard.duplicate` refuses copying an on-canvas artboard outside the drawing area:
+    let da = s.doc().unwrap().doc.drawing_area();
+    s.execute("artboard.setProps", &json!({"index": 0, "x": da.x1 - 500.0, "y": 0.0, "width": 500.0, "height": 500.0})).unwrap();
+    let before_dup = s.doc().unwrap().doc.clone();
+    let err_dup = s.execute("artboard.duplicate", &json!({"index": 0, "side": "right"})).unwrap_err().to_string();
+    assert!(err_dup.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{err_dup}");
+    assert_eq!(s.doc().unwrap().doc, before_dup);
+
+    // 3. `artboard.align` refuses aligning an on-canvas artboard to an off-area artboard:
+    s.execute("artboard.new", &json!({"x": 30_000.0, "y": 0.0, "width": 500.0, "height": 500.0})).unwrap();
+    let before_align = s.doc().unwrap().doc.clone();
+    let err_align = s.execute("artboard.align", &json!({"index": 0, "horizontal": "left", "to": "artboard", "artboard": 1})).unwrap_err().to_string();
+    assert!(err_align.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{err_align}");
+    assert_eq!(s.doc().unwrap().doc, before_align);
+
+    // 4. An artboard that already starts outside the drawing area is NOT stuck: it can be moved.
+    s.execute("artboard.move", &json!({"index": 1, "dx": -1000.0, "dy": 0.0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[1].rect.x0, 29_000.0);
+}
+
+/// Several artboards copied together: when the copy of one of them would leave the drawing area, none
+/// is copied and no undo step is recorded. A copy that stays on it goes through.
+#[test]
+fn artboards_copied_together_all_stay_on_the_drawing_area_or_none_is_copied() {
+    let mut s = session();
+    let da = s.doc().unwrap().doc.drawing_area();
+    s.execute("artboard.new", &json!({"x": da.x1 - 600.0, "y": 0, "width": 500, "height": 500})).unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let copy = |dx: f64| json!({"indices": [0, 1], "dx": dx, "dy": 0, "copy": true});
+    let e = s.execute("artboard.move", &copy(200.0)).unwrap_err().to_string();
+    assert!(e.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("artboard.move", &copy(50.0)).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 4);
+    assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// `file.new` with 20 artboards of 612 × 792 centers the drawing area on the union of all 20
+/// artboards so none of them fall outside the 16,383 pt drawing area.
+#[test]
+fn new_document_with_twenty_artboards_centers_drawing_area() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 612, "height": 792, "artboards": 20})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards.len(), 20);
+    assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+    for (i, a) in doc.artboards.iter().enumerate() {
+        assert!(doc.artboard_fits_drawing_area(a.rect), "artboard {i} {:?} must fit inside drawing area {:?}", a.rect, doc.drawing_area());
+    }
+}
+
+/// An infinite canvas ignores the 16,383 pt drawing area bounds when moving art.
+#[test]
+fn infinite_canvas_allows_moving_art_past_drawing_area() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600, "canvas": "infinite"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 100.0, "y": 100.0, "width": 50.0, "height": 50.0})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 25_000.0, "dy": 0.0})).unwrap();
+    let b = s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap();
+    assert!((b.x0 - 25_100.0).abs() < 1e-6, "art moved past 16,383 pt on infinite canvas: {b:?}");
+}
+
+/// `object.align` rejects moving an on-area object completely outside the drawing area.
+#[test]
+fn align_rejects_moving_off_drawing_area() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.execute("artboard.new", &json!({"x": 20_000.0, "y": 0.0, "width": 500.0, "height": 500.0})).unwrap();
+    let on_area = s.execute("shape.rectangle", &json!({"x": 100.0, "y": 100.0, "width": 50.0, "height": 50.0})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [on_area]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("object.align", &json!({"horizontal": "left", "to": "artboard", "artboard": 1})).unwrap_err().to_string();
+    assert!(err.contains(crate::OFF_DRAWING_AREA_ERR), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// `artboard.rearrange` rejects pushing an on-area artboard completely outside the drawing area.
+#[test]
+fn rearrange_artboards_rejects_moving_off_drawing_area() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400, "artboards": 2})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("artboard.rearrange", &json!({"layout": "row", "spacing": 20_000.0, "moveArtwork": false})).unwrap_err().to_string();
+    assert!(err.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// `object.stepAndRepeat` rejects copies that land completely outside the drawing area.
+#[test]
+fn step_and_repeat_rejects_placing_off_drawing_area() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 100.0, "y": 100.0, "width": 50.0, "height": 50.0})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("object.stepAndRepeat", &json!({"rows": 1, "columns": 2, "gapX": 20_000.0})).unwrap_err().to_string();
+    assert!(err.contains(crate::OFF_DRAWING_AREA_ERR), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Script `view.zoom` accepts values below 3.13% on a Large Canvas standard document.
+#[test]
+fn script_view_set_zoom_uses_large_canvas_range() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 20_000, "height": 1000})).unwrap();
+    assert!(s.doc().unwrap().doc.is_large_canvas());
+    let uid = s.doc().unwrap().uid;
+    s.window_views = vec![(
+        (uid, 1),
+        crate::WindowView {
+            center: craft_geom::Point::new(10_000.0, 500.0),
+            zoom: 1.0,
+            zoom_baseline: 1.0,
+            rotation: 0.0,
+            size: [800.0, 600.0],
+            screen_mode: 0,
+            canvas: vectorcraft_doc::CanvasKind::Standard,
+        },
+    )];
+    let run = s
+        .execute(
+            "script.run",
+            &json!({"source": "app.activeDocument.views[0].zoom = 0.01; vc.log(app.activeDocument.views[0].zoom);", "name": "t.js"}),
+        )
+        .unwrap();
+    let got = run["log"][0].as_f64().unwrap_or(0.0);
+    assert!((got - 0.01).abs() < 1e-6, "got {run:?}");
+}
+
+/// Importing a multi-page PDF centers the drawing area on the union of all imported artboards.
+#[test]
+fn multipage_pdf_import_recenters_drawing_area() {
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 612, "height": 792, "artboards": 16})).unwrap();
+    let pdf_bytes = vectorcraft_engine::cmd::fileio::encode(&src.doc().unwrap().doc, "pdf", &json!({})).unwrap();
+    let imported = vectorcraft_pdf::import_with_report(&pdf_bytes, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+    let doc = imported.document;
+    assert_eq!(doc.artboards.len(), 16);
+    assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+    for (i, a) in doc.artboards.iter().enumerate() {
+        assert!(doc.artboard_fits_drawing_area(a.rect), "imported page {i} {:?} must fit inside {:?}", a.rect, doc.drawing_area());
+    }
+}
+
+/// Converting an infinite canvas with far-apart artboards back to standard recenters the drawing area.
+#[test]
+fn infinite_to_standard_canvas_recenters_drawing_area() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600, "canvas": "infinite"})).unwrap();
+    s.execute("artboard.new", &json!({"x": 30_000.0, "y": 0.0, "width": 800.0, "height": 600.0})).unwrap();
+    s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.is_large_canvas());
+    assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+    for (i, a) in doc.artboards.iter().enumerate() {
+        assert!(doc.artboard_fits_drawing_area(a.rect), "artboard {i} {:?} must fit inside {:?}", a.rect, doc.drawing_area());
+    }
+}
+
+/// `edit.undo` after a refused drag preview cancels the rejected interaction and undoes the earlier step.
+#[test]
+fn undo_succeeds_after_refused_drag_preview() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 100.0, "y": 100.0, "width": 50.0, "height": 50.0})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("object.move", &json!({"dx": 20.0, "dy": 0.0})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    assert!(s.preview("object.move", &json!({"dx": 25_000.0, "dy": 0.0})).is_err());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
 }

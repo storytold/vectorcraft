@@ -226,7 +226,11 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
         // Each patch gives at least one piece.
         NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
         NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
-        _ if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
+        // The clipping path is no object of its own.
+        _ if n.clips() => {
+            let (below, above) = kids(n).split_at(n.clipping_path_index().unwrap_or_default());
+            inside(below, placed).0.saturating_add(inside(above.get(1..).unwrap_or_default(), placed).0)
+        }
         // Its members can leave no area.
         _ if builds_area(n) => 0,
         // A Shaper group's original shapes are not drawn.
@@ -285,6 +289,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     if !needs(n) {
         return Ok(without_originals(n));
     }
+    let _shapes = crate::TypeOnOnePath::enter();
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
     let unmounted = doc.is_some_and(|d| shows_placed_document(&d.symbol_boxes(), n));
     let resolver = |room| Resolver {
@@ -818,6 +823,7 @@ impl Resolver<'_> {
                 }
                 let mut shapes = members_apart(n, self.label, self.room)?;
                 carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+                carried::pin_frames(&mut shapes);
                 // Copies cut as shapes of their own count beside the objects counted already.
                 self.count_apart(shapes.iter().filter(|s| s.is_copy).count())?;
                 let mut cut = vec![];
@@ -862,6 +868,7 @@ impl Resolver<'_> {
         }
         let mut shapes = vec![carried::profile_of(n, path, rule, items)];
         carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+        carried::pin_frames(&mut shapes);
         let more = made.saturating_mul(shapes.len().saturating_sub(1));
         self.count_apart(more)?;
         self.spend(more)?;

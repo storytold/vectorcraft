@@ -1,9 +1,10 @@
+pub(in super::super) use vectorcraft_flatten::envelope::{ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, envelope_art};
 use vectorcraft_render::effects::take_group_effects;
 
 use super::super::flatten::in_clipping_path;
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
-use super::common::{fix_ids, ids_json, in_knockout_group, is_envelope, keep_own_look, roots_param, selected_of, wrap};
+use super::common::{ids_json, in_knockout_group, is_envelope, selected_of, whole_roots_param, wrap};
 use super::mesh::{
     check_edited_mesh_bounds, contents_edited, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point,
     warp_point_stays, whole,
@@ -76,7 +77,7 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithWarp";
     let kind = warp_kind(p, C, None)?;
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
@@ -98,7 +99,7 @@ fn mesh_kind(map: &EnvelopeMap, maintain: bool, rows: u32, cols: u32) -> Envelop
 pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithMesh";
     let (rows, cols) = rows_cols(p, C, (4, 4))?;
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     let st = s.doc()?;
     let nodes: Vec<Arc<Node>> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).map(Arc::new).collect();
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
@@ -121,7 +122,7 @@ pub(super) fn outline_of(n: &Node) -> Option<PathData> {
 
 pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithTopObject";
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.len() < 2 {
         return Err(bad(C, "select the content and a path on top"));
     }
@@ -198,6 +199,9 @@ fn envelope_options_json(mut v: Value, o: &EnvelopeOptions, fidelity: f64) -> Va
     if o.bounds_margin != [0.0; 4] {
         v["boundsMargin"] = json!(o.bounds_margin);
     }
+    if o.keep_stroke_weight {
+        v["keepStrokeWeight"] = json!(true);
+    }
     v
 }
 
@@ -207,13 +211,19 @@ fn options_param(p: &Value, cmd: &str, cur: EnvelopeOptions) -> Result<EnvelopeO
         Some(v) => PreserveShape::parse(v).ok_or_else(|| bad(cmd, "preserveShape must be clippingMask|transparency"))?,
         None => cur.preserve_shape,
     };
+    let distort_appearance = switch_or(p, "distortAppearance", cur.distort_appearance, cmd)?;
+    // It says how Distort Appearance bends, and goes with it.
+    if switch_or(p, "keepStrokeWeight", false, cmd)? && !distort_appearance {
+        return Err(bad(cmd, "keepStrokeWeight needs distortAppearance"));
+    }
     Ok(EnvelopeOptions {
         anti_alias: switch_or(p, "antiAlias", cur.anti_alias, cmd)?,
         preserve_shape,
-        distort_appearance: switch_or(p, "distortAppearance", cur.distort_appearance, cmd)?,
+        distort_appearance,
         distort_linear_gradients: switch_or(p, "distortLinearGradients", cur.distort_linear_gradients, cmd)?,
         distort_pattern_fills: switch_or(p, "distortPatternFills", cur.distort_pattern_fills, cmd)?,
         bounds_margin: cur.bounds_margin,
+        keep_stroke_weight: distort_appearance && switch_or(p, "keepStrokeWeight", cur.keep_stroke_weight, cmd)?,
     })
 }
 
@@ -367,12 +377,6 @@ pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// The error for an envelope whose Distort Appearance needs a stroke outline that cannot be made.
-pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
-
-/// The error for an envelope whose content has a geometry effect that could not be applied in full.
-pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
-
 /// Replace envelope `id` by the group of its distorted content ([`envelope_art`]). An error leaves
 /// the envelope unchanged. In a clipping path, symbol instances add nothing to the region and stay
 /// undistorted instances, and the art of each placed document is clipped to its bent frame, so the
@@ -384,50 +388,11 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
     let framed = d.stored_in_clipping_path(id);
     let clipping = in_clipping_path(d, id);
-    let g = envelope_art(d, &n, enclosing, (clipping, false), |doc, n| {
+    let g = envelope_art(d, &n, enclosing, (clipping, false), "object.envelope.expand", |doc, n| {
         Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) })
     })?;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
-}
-
-/// Envelope `n` as a group of its distorted content (type outlined), which `expand` makes, with its
-/// id, name, transparency, opacity mask, object effects and object attributes ([`keep_own_look`],
-/// which takes `enclosing`); the generated pieces get ids of their own. `clipping` tells whether `n`
-/// is a clipping path or in one, where outlined type clips by its flat characters. `solid` tells
-/// whether a 3D effect around `n`, a copy that `d` does not hold, builds faces from it: type in the
-/// art is one object there
-/// ([`settle_object_pieces_in`](vectorcraft_render::effects::settle_object_pieces_in)). An error when
-/// `expand` gives one, when Distort Appearance needs the outline of a stroke too complex to outline
-/// completely, or when a geometry effect that the distorted content replaces could not be applied in
-/// full. The raised parts of an Intertwine in it stay marked for a compound shape or a Pathfinder
-/// effect around them ([`super::super::intertwine::evaluated_for`]).
-pub(in super::super) fn envelope_art(
-    d: &mut Document,
-    n: &Node,
-    enclosing: bool,
-    (clipping, solid): (bool, bool),
-    expand: impl FnOnce(&Document, &Node) -> Result<Node>,
-) -> Result<Node> {
-    use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
-    let doc = &*d;
-    let mut g = super::super::intertwine::evaluated_for(doc, n.id, || {
-        try_live_outlines(|| try_whole_effects(|| expand(doc, n)))
-            .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
-            .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?
-    })?;
-    keep_own_look(n, &mut g, enclosing);
-    // Edit Contents keeps this for the envelope only.
-    if g.extras().envelope_edit_margin.is_some() {
-        g.extras_mut().envelope_edit_margin = None;
-    }
-    vectorcraft_render::effects::settle_object_pieces_in(d, &mut g, clipping, solid);
-    fix_ids(d, &mut g);
-    // Outlined type's emoji take their pixels into the document.
-    d.adopt_pixels(&mut g);
-    // Outlined type repeats its object's id on its pieces.
-    vectorcraft_render::effects::fresh_ids(d, &mut g, &mut Default::default());
-    Ok(g)
 }
 
 /// Object → Expand: every envelope in `root`'s subtree (itself included) expanded

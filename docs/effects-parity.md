@@ -13,12 +13,12 @@ Part of [target-app-parity.md](target-app-parity.md); open work is in [gaps.md](
 |---|---:|---:|---:|---:|
 | Illustrator effects (vector and stylize) | 50 | 50 | 100% | — |
 | Photoshop effects (raster, Effect Gallery) | 57 | 57 | 100% | — |
-| 3D and Materials | 4 (+3 Classic) | 4 (+3 Classic; initial: Extrude & Bevel, Revolve, Inflate, Rotate, Extrude & Bevel (Classic), Revolve (Classic), Rotate (Classic)) | 67.5% (depth) | 20–37 |
+| 3D and Materials | 4 (+3 Classic) | 4 (+3 Classic; initial: Extrude & Bevel, Revolve, Inflate, Rotate, Extrude & Bevel (Classic), Revolve (Classic), Rotate (Classic)) | 74% (depth) | 20–37 |
 | Beyond Illustrator: Effect › Color Adjustments (6), effect plug-ins (WebAssembly) | — | 6 + plug-ins | — | — |
 
 ## Current implementation (2026-12-21)
 
-The catalogue counts above describe named menu entries. By depth, in the scored pass of 2026-12-23, live vector effects are at 93% (2–5 h left) and the raster effects at 40% (25–30 h left), because the look of 40 of the 57 filters is being reworked ([target-app-parity.md](target-app-parity.md#feature-areas)). The following changes are present on the main branch.
+The catalogue counts above describe named menu entries. By depth, in the scored pass of 2026-12-27, live vector effects are at 93.4% (2–5 h left) and the raster effects at 70% (4–10 h left). The look of 42 of the 57 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). Ink Outlines, Crosshatch, Sumi-e, Plastic Wrap, Colored Pencil, Rough Pastels and Underpainting need another pass ([target-app-parity.md](target-app-parity.md#feature-areas)). The following changes are present on the main branch.
 
 - **Effect Gallery and Appearance.** The Gallery uses separate preview, filter-folder and settings columns (#10980). The Effect menu and Gallery respect an Appearance-targeted layer (#11673, #12068). Editing a matching effect on multiple selected objects leaves other effects in place (#12601), and inline Warp and Rasterize editors apply their changes (#10982).
 - **Raster effects and output.** Preserve Spot Colors keeps spot inks in raster effect images (#11734). A transparent bitmap Rasterize retains black and clear pixels (#12206), including through Flatten Transparency (#12854). Large Rasterize images can export in bands on their own pixel grid within the band planner limits, including up to 64 million pixels and 32,768 pixels wide (#12619). When those limits or the available band work are exceeded, export uses the surrounding drawing resolution and reports a warning. In a legacy `.ai` symbol instance, bands past the pixels that symbol expansions may render leave the instance without its art's effects, with a warning. Use Preview Bounds measures the painted extent of shadows, glows, blurs, raster effects and group effects (#12452, #12835).
@@ -38,11 +38,11 @@ The catalogue counts above describe named menu entries. By depth, in the scored 
 | Crop Marks | Crop Marks | 1/1 | — |
 | Distort & Transform | Free Distort, Pucker & Bloat, Roughen, Transform, Tweak, Twist, Zig Zag | 7/7 | Free Distort's dialog has a handle on each corner of the object's bounds, moved by dragging or with the arrow keys; Zig Zag's ridges are evenly spaced along each segment (#1558), the ridge on a corner between straight sides stands square to the line between the points one step before and after it (a curved side counts with its direction at the corner), and Smooth points make a continuous wave whose peaks and valleys have handles along the path (#2343), half a step long on straight segments; Roughen with Smooth keeps turn-backs smooth instead of cusps that draw as spikes (#1646); Expand Appearance of a path whose Transform effect makes copies gives a group of one object per copy, each painted as the path, and a second Transform effect's copies nest in a group per copy of the first (#5612); drawn, each copy of a path with a fill and a stroke (or several, an even-odd fill or a partly transparent one) paints below the one before, the fills above covering the strokes of the copies below, instead of one path of every copy (#5920), and a group's copies each hold all its members except guides, the original group on top (#6316); a clipping group, a group with a fill or stroke of its own, a group whose type is kept as type, and a group with a member that carries a geometry, Pathfinder or 3D effect copy each member in its place; Twist's handles follow the rotation's derivative, so a strongly twisted path is a smooth spiral without kinks where its pieces join (#7069, `twist_joins_its_pieces_smoothly`). |
 | Path | Offset Path, Outline Object, Outline Stroke | 3/3 | — |
-| Pathfinder | Add, Intersect, Exclude, Subtract, Minus Back, Divide, Trim, Merge, Crop, Outline, Hard Mix, Soft Mix, Trap | 13/13 | Trap traps solid, gradient and pattern fills (freeform and contour gradients hide what is below them but don't trap) and spreads each colour's visible area as a whole; the public page gives no default values, so Trap's 0.25 pt, 100% and 40% are VectorCraft's own; Trim, Merge and Crop remove the members' strokes, and Merge joins members with the same fill, as the Pathfinder panel does ([Pathfinder panel overview](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/pathfinder-panel-overview.html)); each of the other Pathfinder effects keeps its own Precision, Remove Redundant Points and Divide and Outline Will Remove Unpainted Artwork, taken from Pathfinder Options when applied and edited in Pathfinder Options opened from its Appearance panel row ([Pathfinder effects](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)) |
+| Pathfinder | Add, Intersect, Exclude, Subtract, Minus Back, Divide, Trim, Merge, Crop, Outline, Hard Mix, Soft Mix, Trap | 13/13 | Trap traps solid, gradient and pattern fills (freeform and contour gradients hide what is below them but don't trap) and spreads each colour's visible area as a whole; the public page gives no default values, so Trap's 0.25 pt, 100% and 40% are VectorCraft's own; Trim, Merge and Crop remove the members' strokes, and Merge joins members with the same fill, as the Pathfinder panel does ([Pathfinder panel overview](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/pathfinder-panel-overview.html)); Hard Mix and Soft Mix mix in the color model of the members' fills, by VectorCraft's own formula for Mixing Rate; each of the other Pathfinder effects keeps its own Precision, Remove Redundant Points and Divide and Outline Will Remove Unpainted Artwork, taken from Pathfinder Options when applied and edited in Pathfinder Options opened from its Appearance panel row ([Pathfinder effects](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)) |
 | Rasterize | Rasterize… (as a live effect) | 1/1 | — |
-| Stylize | Drop Shadow, Feather, Inner Glow, Outer Glow, Round Corners, Scribble | 6/6 | — |
+| Stylize | Drop Shadow, Feather, Inner Glow, Outer Glow, Round Corners, Scribble | 6/6 | Wide Feather keeps art with an outline sharp and fades corners and narrow parts more than straight sides, matching the drawn look in `.ai` files. A new Feather has `wide` off. The `.ai`, PDF, and EPS editing data stores only the radius, so Feather read from that data has `wide` on. SVG export approximates the wide fade with a filter that fades less than the canvas does around holes or gaps narrower than the radius. When read from SVG markup, the exported wide fade opens as an SVG filter effect. An embedded native document restores Feather with its saved `wide` setting. |
 | SVG Filters | Apply SVG Filter… and the filter list | 1/1 | The submenu lists 14 default filters and then the document's own; the public page names no default set, so the set, names and values are VectorCraft's own, and a default is copied into the document when it is applied or edited. A filter that is the object's last effect is written to SVG as a `<filter>` element; otherwise SVG export draws the object as an image. A filter on a turned, skewed or unevenly scaled object in an imported SVG is kept and runs in that object's user space, and SVG export writes it back under the same transform. A blur or drop shadow that blurs more in one direction than another in the document (two different standard deviations, or one in a skewed or unevenly scaled user space) is kept as this effect rather than opened as an even Gaussian Blur or Drop Shadow |
-| Warp | Arc, Arc Lower, Arc Upper, Arch, Bulge, Shell Lower, Shell Upper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist | 15/15 | each style bends the bounds as one Bézier patch (`version` 1), so Arc's edges are cubic curves close to concentric arcs; warps saved without a version keep the earlier map, where Arc is a circular arc in the object's own proportions (#1578) |
+| Warp | Arc, Arc Lower, Arc Upper, Arch, Bulge, Shell Lower, Shell Upper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist | 15/15 | each style bends the bounds as one Bézier patch (`version` 1), so Arc's edges are cubic curves close to concentric arcs; warps saved without a version keep the earlier map, where Arc is a circular arc in the object's own proportions (#1578); `strokeBounds` measures a path with its strokes, for Twist too, and `.ai` import sets it where the stored look was made that way |
 
 Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image lowers
 its resolution, PDF export warns once per object with the requested and the lowest achieved ppi
@@ -83,11 +83,22 @@ soft grain, black takes light speckles and white stays clean. The tonal curve an
 are interpretations, not verified proprietary behaviour. Saturated colour channels may clip. The parameter
 ranges and defaults are chosen for VectorCraft, not asserted as measured proprietary defaults.
 
-Cutout (`artistic.cutout`) follows the same two public references, with an original algorithm. It softens the
-object's colours (Edge Simplicity, less with Edge Fidelity), splits each colour channel into Number of Levels
-steps, and paints each resulting piece in the average colour that falls into it, so hues survive. It keeps
-coverage, works in document units at any Document Raster Effects resolution, and uses the generic effect dialog
-with live preview. Ranges and defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/artistic.rs`,
+Cutout (`artistic.cutout`) follows the same two public references, with the `craft-cutout` crate of craft-libs. It
+splits the object's tones (the mean of red, green and blue) into Number of Levels steps and makes each connected
+area of one step a flat piece in the average color of that area. Colors of one tone that touch share a piece,
+whatever their hue. Parts that are separate on the traced copy keep their own colors, except in art such as many
+rings in one another, which is traced together. A single covered raster pixel covers a cell, so parts less than
+two points apart can count as touching on a one-point grid. Pieces below the Edge Simplicity area join a neighbor.
+The area is measured in pixels of the traced copy. At the default it is 100 square points when the object's raster
+covers up to about 2 million square points, and more for a larger raster. The outlines are straight-sided, simpler
+with Edge Simplicity and closer to the art with Edge Fidelity. The traced copy has one pixel per point, or fewer
+for larger rasters, and the pieces are filled at the raster's own size. Their edges are sharp, and the sizes are
+the same at any zoom and Document Raster Effects resolution. At fewer than two raster pixels per point, a blend
+along a straight edge can remain as a line a point wide. In a CMYK document the pieces are cut once from the screen
+colors and the result is separated, so all the plates hold the same shapes, and black ink alone can come out as a
+mix of inks. Cutout keeps coverage and uses the generic effect dialog with live preview. Art below about 6% opacity
+stays as it is only where it does not run on from more opaque art.
+Ranges and defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/cutout.rs`,
 the `artistic_*` and `cutout_*` tests in `crates/effects/src/pixel/tests.rs`, and
 `artistic_settings_survive_a_save_and_open` in `crates/engine-tests-paint/src/tests/rasterfilters.rs`.
 
@@ -214,11 +225,14 @@ which give no numbers for the ranges and defaults; those are VectorCraft's own. 
 
 Charcoal, Photocopy and Stamp (`sketch.charcoal`, `sketch.photocopy`,
 `sketch.stamp`, Effect › Sketch; `pixel/sketch_ink.rs`) redraw the object in black ink on white paper
-and keep its coverage. Charcoal smears dark areas with detail in them along both diagonals and draws thin
-lines along edges in light areas; flat areas stay paper (Thickness, Detail, Light/Dark Balance).
+and keep its coverage. Charcoal hatches dark areas full of detail along both diagonals, with thin
+lines around the strokes; flat areas stay paper, outlined where their edge rises to the right and, above
+Thickness 1, all the way round inside dark ones beside lighter art (Thickness, Detail, Light/Dark Balance).
 Photocopy prints where a pixel is darker than its surroundings, so large dark areas copy darkest along
 their edges and fade to paper inside (Detail widens the surroundings, Darkness sets the density of the
-black). Stamp reduces the object to solid black and white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
+black). Stamp reduces the object to solid black and white: the darkest areas print whole and lighter ones
+where they are darker than their surroundings, so a large even area beside lighter art prints as an outline (Light/Dark Balance,
+Smoothness). Neither filter compares the object with what is transparent around it. Sizes are in document points at any Document Raster Effects
 resolution, strokes and noise lie in document space around the object's centre, and all three preview
 live. Behaviour is an original visual approximation based on
 [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
@@ -233,15 +247,18 @@ Effect › Sketch › Chalk & Charcoal, Graphic Pen, Reticulation and Water Pape
 `pixel/brushstrokes.rs`) keep the object's coverage and draw nothing beyond it. Chalk & Charcoal draws the
 light areas in strokes of white chalk that rise to the right and the dark areas in strokes of black
 charcoal that fall to the right, on mid-gray paper. Graphic Pen fills the dark areas with black ink, leaves
-the light ones white and breaks the midtones into fine lines. Reticulation gathers the shadows into dark
-clumps with a gray grain and leaves light areas lightly speckled. Water Paper blends the object's colors
-into each other and lets the dark ones creep along horizontal and vertical fibers. Sizes are in document
+the light ones white and breaks the midtones into fine lines. Reticulation breaks the shadows into dark
+clumps between darker cracks and leaves light areas lightly speckled; at the default levels an object of nearly
+even dark or middle tones stays dark.
+Water Paper blends the object's colors into each other, and the white of what it leaves open within its bounds
+into them, farther along its horizontal and vertical fibers than across them. The dark ones creep farthest along two
+rows of fibers in four, which leaves a regular grid of threads. Sizes are in document
 points at any Document Raster Effects resolution. The filters are original visual approximations guided by
 the same public pages; the ranges and defaults are VectorCraft's own. Tests: `pixel::tests_ink::*`.
 
 Effect › Sketch › Halftone Pattern (`sketch.halftonePattern`) redraws the object in grays under a soft
-screen of dots, lines or rings, with its darkest tone black and its lightest white; the marks repeat every
-4 × Size + 2 points and Contrast 50 draws pure black and white. It is an original filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
+screen of dots, lines or rings, with its darkest tones black and its lightest white (what it leaves open within
+its bounds counts as white; an object of nearly even tones keeps them); the marks repeat every 4 × Size + 2 points and Contrast 50 draws pure black and white. It is an original filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (at any Document Raster Effects resolution).
 The public help pages name each control but publish no numeric defaults or slider limits; VectorCraft's ranges
 follow those control names and the halftone behaviour described there, while dialog defaults are chosen
@@ -277,7 +294,7 @@ slider ranges or defaults, so those are VectorCraft's own; an original approxima
 | Export 3D objects (OBJ, USDA, glTF) | initial: Asset Export's Export 3D Object, and the 3D and Materials panel's Export 3D Object button (which then shows Asset Export with the new assets selected, [three-d.md](three-d.md#3d-and-materials-panel)), collect an object with Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, and Export writes its solids as a USDA (the default), USDZ, glTF or OBJ mesh with a material in each solid's paint color, or a PNG texture of its gradient or pattern (some, such as a contour gradient or a gradient along a stroke, are exported in one color; [mcp.md](mcp.md#3d-assets) lists them) (`assets.add3D`, `assets.set3DFormat`, `assets.export3D`); graphics mapped onto a plane or Extrude & Bevel's caps are exported as PNG textures of those faces, flat and unlit, and the graphics on Revolve's side and on Extrude & Bevel's side as a texture of the side unrolled; the Map Art of Extrude & Bevel (Classic) and Revolve (Classic) is a texture of each mapped surface ([three-d.md](three-d.md#map-art)); every corner carries texture coordinates and a normal, smoothed across a curved bevel and over Inflate's puff ([three-d.md](three-d.md#3d-meshes)); glTF and USD carry each solid's Roughness and Metallic as its roughness and metallic factors ([three-d.md](three-d.md#material-properties)); all four formats carry the textures and factors of library materials, but OBJ leaves out ambient occlusion maps ([three-d.md](three-d.md#material-library)); lighting is not exported ([3D export help](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/export-3d-vector-artwork.html)) |
 
 The `three-d` crate (depends on `geom` and `pathops`, with no UI or GPU dependencies) builds, rotates, projects, shades and depth-sorts the surfaces;
-the effects crate turns them into art. Remaining depth includes Substance materials and a counterpart to the documented material library,
+the effects crate turns them into art. Remaining depth includes Substance materials,
 ray-traced rendering, exact visibility in the shaded view, the gradients and patterns that 3D export writes in one color, and Render Settings › Rendered for gradients, patterns, mapped graphics and group masks:
 20–37 h (estimated 2026-12-22).
 Turntable is counted with the generative AI features. In the shaded view, only the first light casts a shadow.

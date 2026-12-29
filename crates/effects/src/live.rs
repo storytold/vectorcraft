@@ -527,6 +527,45 @@ pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
     with_drawing_hooks(doc, |h| live::expand_live_hooks(n, h))
 }
 
+/// [`expand_live_for_drawing`] without a document, asking `take` before the geometry effects of an
+/// object are worked out to bend with it, in `n` and in the live objects `n` holds. `take` also gets
+/// whether the object is a clipping path or part of one, whose effects all shape its region, those of
+/// fills and strokes that don't paint included. For a clip group, it is asked about its clipping path
+/// when what that paints is taken out. The effects of an object that `take` refuses are not worked
+/// out: they stay on it.
+pub(crate) fn expand_live_taking(n: &Node, take: &dyn Fn(&Node, bool) -> bool) -> Vec<Node> {
+    with_drawing_hooks(None, |h| {
+        // The hooks give nothing for other objects, whose effects stay on their bent art.
+        let bakes = |n: &Node| {
+            matches!(
+                n.kind,
+                NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_)
+            ) || crate::has_solid(n)
+                || crate::has_revolve(n)
+                || crate::bake::bakes_container(n)
+        };
+        let clips = |n: &Node| match n.kind {
+            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => true,
+            NodeKind::Image(_) | NodeKind::Mesh(_) => !crate::has_item_geometry(n),
+            _ => false,
+        };
+        let taken = |n: &Node| !bakes(n) || take(n, false);
+        let appearance = |n: &Node| h.appearance.filter(|_| taken(n)).and_then(|hook| hook(n));
+        let type_appearance = |n: &Node| h.type_appearance.filter(|_| taken(n)).and_then(|hook| hook(n));
+        let clip_appearance = |n: &Node| h.clip_appearance.filter(|_| !clips(n) || take(n, true)).and_then(|hook| hook(n));
+        let separate_clip_paint =
+            |n: &Node| h.separate_clip_paint.filter(|_| n.clipping_path().is_none_or(|c| take(c, true))).and_then(|hook| hook(n));
+        let hooks = Hooks {
+            appearance: Some(&appearance),
+            type_appearance: Some(&type_appearance),
+            clip_appearance: Some(&clip_appearance),
+            separate_clip_paint: Some(&separate_clip_paint),
+            ..h
+        };
+        live::expand_live_hooks(n, hooks)
+    })
+}
+
 /// Live object `n` evaluated into a plain group ([`live::expanded_group_hooks`]): Expand.
 pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
@@ -907,7 +946,7 @@ mod tests {
         let canvas = paths(&live::expand_deep(&enveloped(path.clone(), options), Some(&glyphs)).children().unwrap()[1]);
         assert_ne!(member(false), canvas, "the group's envelope draws more than it clips to");
         assert_eq!(member(true), canvas, "an envelope in a group");
-        // Type that clips in the mask, unpainted, keeps the underline in its region there.
+        // Type that clips in the mask, unpainted and underlined, clips by the same region there.
         let mut underlined = unpainted(painted_type());
         if let NodeKind::Text(t) = &mut underlined.kind {
             t.runs[0].style.underline = true;
@@ -943,7 +982,8 @@ mod tests {
         let read = (file, Node::group(NodeId(0), vec![Arc::new(envelope)]), Rect::new(0.0, 0.0, 100.0, 100.0));
         vectorcraft_doc::placed_document::prime(&placed, Default::default(), read);
         let mask = Node::group(NodeId(34), vec![Arc::new(Node::new(NodeId(35), NodeKind::PlacedDocument(Box::new(placed))))]);
-        let doc = Document::new(100.0, 100.0);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert("mask-in-clipping-path".into(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
         let art = |clipping| paths(&crate::bake::with_clipping_path(clipping, || crate::reshape::outlined_mask_art(Some(&doc), &mask, None)));
         assert!(art(false).len() > 3, "the envelope's frame, and a fill and a stroke outline for each square");
         assert_eq!(art(true), art(false));

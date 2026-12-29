@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
-    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API,
-    TOOL_API, WRITES_API,
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, HOVER_API, IMPORT_PARTS_API, INPUTS_API, OUTPUT_KINDS_API,
+    PROGRESS_API, Permission, SCOPE_API, TOOL_API, TOOL_ICON_API, WRITES_API,
 };
 use crate::picked::MAX_FILES;
 use crate::translations::Translations;
@@ -846,6 +846,11 @@ pub struct Manifest {
     /// tool gives it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
     pub icon: Option<String>,
+    /// The icon a tool draws itself, as an SVG document, shown in place of `icon`
+    /// ([`crate::tool_icon::ToolIcon`]). Only a tool gives it. Hosts from before [`TOOL_ICON_API`]
+    /// ignore the key, so a tool of any level may give it beside an `icon` for them.
+    #[serde(default, rename = "iconSvg", skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub icon_svg: Option<String>,
     /// The pointer shown while a tool is chosen, one of [`crate::tool::CURSORS`] (the first of them
     /// when left out). Only a tool gives it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
@@ -855,6 +860,11 @@ pub struct Manifest {
     /// importer sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub place: bool,
+    /// An importer at `api` 10 that is handed no bytes of its file and reads the ranges it needs with
+    /// `vc_import_read` ([`crate::host::IMPORTS`]): `true` when the manifest has `"readsParts": true`.
+    /// Only an importer sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_parts: bool,
     /// How much a run may compute: only a filter or an exporter may be [`Budget::Heavy`].
     #[serde(default, skip_serializing_if = "Budget::is_light")]
     pub budget: Budget,
@@ -917,6 +927,9 @@ impl Manifest {
         if man.api < TOOL_API && man.kind != Kind::Tool {
             (man.tool_group, man.icon, man.cursor) = (None, None, None);
         }
+        if man.api < TOOL_ICON_API && man.kind != Kind::Tool {
+            man.icon_svg = None;
+        }
         man.validate()?;
         man.read_places()?;
         Ok(man)
@@ -944,8 +957,10 @@ impl Manifest {
             panel_events: Vec::new(),
             tool_group: None,
             icon: None,
+            icon_svg: None,
             cursor: None,
             place: false,
+            reads_parts: false,
             budget: Budget::Light,
             paint_output: false,
             appearance_output: false,
@@ -1063,6 +1078,7 @@ impl Manifest {
         if self.place && self.kind != Kind::Importer {
             return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
         }
+        self.validate_reads_parts()?;
         match (self.budget, self.kind) {
             (Budget::Light, _) | (Budget::Heavy, Kind::Filter | Kind::Exporter) => {}
             (Budget::Heavy, Kind::Effect) => {
@@ -1092,10 +1108,11 @@ impl Manifest {
 
     /// A tool needs `api` [`TOOL_API`], lists its `permissions`, names the toolbar group it joins
     /// and may choose its icon and pointer from the host's lists; another kind gives none of those
-    /// keys. Each error names the key it is about.
+    /// keys. The permission `ui.hover` needs `api` [`HOVER_API`]. Each error names the key it is
+    /// about.
     fn validate_tool(&self) -> Result<()> {
         if self.kind != Kind::Tool {
-            let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("cursor", &self.cursor)];
+            let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("iconSvg", &self.icon_svg), ("cursor", &self.cursor)];
             return match given.into_iter().find(|(_, v)| v.is_some()) {
                 Some((key, _)) => Err(Error::Manifest(format!("only a tool (`kind` \"tool\") declares `{key}`"))),
                 None => Ok(()),
@@ -1107,6 +1124,10 @@ impl Manifest {
         // Installing a tool always asks the user: its manifest lists what it may do.
         if self.permissions.is_none() {
             return Err(Error::Manifest("a tool lists its `permissions`, `ui.tool` among them".into()));
+        }
+        let hovers = self.permissions.iter().flatten().any(|name| name == Permission::UiHover.name());
+        if hovers && self.api < HOVER_API {
+            return Err(Error::Manifest(format!("the permission `ui.hover` needs plug-in API level {HOVER_API}: give `api` {HOVER_API}")));
         }
         let one_of = |key: &str, what: &str, given: &str, list: &[&str]| {
             if list.contains(&given) {
@@ -1121,6 +1142,9 @@ impl Manifest {
         one_of("toolGroup", "toolbar group", group, crate::tool::GROUPS)?;
         if let Some(icon) = &self.icon {
             one_of("icon", "icon", icon, crate::tool::ICONS)?;
+        }
+        if let Some(svg) = &self.icon_svg {
+            crate::tool_icon::ToolIcon::parse(svg)?;
         }
         match &self.cursor {
             Some(cursor) => one_of("cursor", "pointer", cursor, crate::tool::CURSORS),
@@ -1301,6 +1325,17 @@ impl Manifest {
         }
         if !self.permissions.as_ref().is_some_and(|names| names.iter().any(|name| name == Permission::DocRead.name())) {
             return Err(Error::Manifest("`inputScope` needs the permission `doc.read`".into()));
+        }
+        Ok(())
+    }
+
+    /// Only an importer at `api` [`IMPORT_PARTS_API`] or later sets `readsParts`.
+    fn validate_reads_parts(&self) -> Result<()> {
+        if self.reads_parts && self.kind != Kind::Importer {
+            return Err(Error::Manifest("`readsParts` is only for an importer (`kind` \"importer\")".into()));
+        }
+        if self.reads_parts && self.api < IMPORT_PARTS_API {
+            return Err(Error::Manifest(format!("`readsParts` needs plug-in API level {IMPORT_PARTS_API}: give `api` {IMPORT_PARTS_API}")));
         }
         Ok(())
     }
@@ -2160,6 +2195,28 @@ mod tests {
         }
     }
 
+    /// Only an importer at API level 10 sets `readsParts`, to a boolean, and it asks for no permission
+    /// beyond `import.read`; false, the default, isn't written back.
+    #[test]
+    fn only_an_importer_of_level_10_reads_its_file_in_parts() {
+        let parse = |rest: &str| Manifest::parse(format!(r#"{{"id":"a","name":"x",{rest}}}"#).as_bytes());
+        let m = parse(r#""kind":"importer","api":10,"extensions":["plt"],"readsParts":true"#).unwrap();
+        assert!(m.reads_parts);
+        assert_eq!(m.permissions(), [Permission::ImportRead]);
+        assert_eq!(serde_json::to_value(&m).unwrap()["readsParts"], json!(true));
+        let whole = parse(r#""kind":"importer","extensions":["plt"],"readsParts":false"#).unwrap();
+        assert!(!whole.reads_parts && serde_json::to_value(&whole).unwrap().get("readsParts").is_none());
+        for (bad, says) in [
+            (r#""kind":"importer","api":9,"extensions":["plt"],"readsParts":true"#, "`readsParts` needs plug-in API level 10"),
+            (r#""kind":"exporter","api":10,"extensions":["plt"],"readsParts":true"#, "`readsParts` is only for an importer"),
+            (r#""kind":"filter","api":10,"readsParts":true"#, "`readsParts` is only for an importer"),
+            (r#""kind":"importer","api":10,"extensions":["plt"],"readsParts":1"#, "invalid type"),
+        ] {
+            let e = parse(bad).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
     /// A filter or an exporter may ask for a heavy budget; a live effect runs while the document is
     /// drawn and an importer has an import's budget, so they can't. Light, the default, isn't
     /// written back.
@@ -2237,13 +2294,15 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":10}"#, "`api` is 10; this host implements plug-in API levels 1 to 9"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");
         }
+        let above = format!(r#"{{"id":"a","name":"x","kind":"filter","api":{}}}"#, API_LEVEL + 1);
+        let e = Manifest::parse(above.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains(&format!("`api` is {}; this host implements plug-in API levels 1 to {API_LEVEL}", API_LEVEL + 1)), "{e}");
     }
 
     /// A file parameter starts empty and takes no value: only the host fills it, from what a person
@@ -2337,6 +2396,8 @@ mod tests {
         assert_eq!((&written["toolGroup"], &written["icon"], &written["cursor"]), (&json!("rectangle"), &json!("ruler"), &json!("pen")));
         assert!(tool(json!({"toolGroup": "pen"})).is_ok(), "another drawing group");
         assert!(tool(json!({"icon": "star"})).is_ok(), "another icon of the list");
+        let hovers = tool(json!({"api": HOVER_API, "permissions": ["ui.hover", "ui.tool"]})).unwrap();
+        assert_eq!(hovers.permissions(), [Permission::UiTool, Permission::UiHover]);
         for (extra, says) in [
             (json!({"toolGroup": null}), "names its toolbar group in `toolGroup`"),
             (json!({"toolGroup": "selection"}), "`toolGroup` names an unknown toolbar group `selection`"),
@@ -2347,6 +2408,8 @@ mod tests {
             (json!({"permissions": null}), "a tool lists its `permissions`"),
             (json!({"permissions": ["doc.read"]}), "needs the permission `ui.tool`"),
             (json!({"api": 7}), "a tool needs plug-in API level 8"),
+            (json!({"api": HOVER_API - 1, "permissions": ["ui.tool", "ui.hover"]}), "`ui.hover` needs plug-in API level 10"),
+            (json!({"api": HOVER_API, "permissions": ["ui.hover"]}), "needs the permission `ui.tool`"),
             (json!({"budget": "heavy"}), "a tool answers the pointer while the user drags"),
             (json!({"commands": [{"id": "c", "label": "C"}]}), "only a filter or a live effect declares `commands`"),
             (json!({"commandAllowlist": ["shape.rectangle"]}), "`commandAllowlist` needs the permission `commands`"),
@@ -2381,6 +2444,30 @@ mod tests {
             let old = filter(7).unwrap();
             assert!(old.tool_group.is_none() && old.icon.is_none() && old.cursor.is_none(), "`{key}` is ignored below level 8");
         }
+    }
+
+    /// A tool of any level may bring its own icon beside a named one, a drawing the host refuses
+    /// refuses the manifest, and another kind may not give the key from the level that adds it.
+    #[test]
+    fn a_tool_may_bring_its_own_icon() {
+        let parse = |kind: &str, api: u32, svg: &str| {
+            let mut m = json!({"id": "a", "name": "x", "kind": kind, "api": api, "iconSvg": svg});
+            if kind == "tool" {
+                (m["permissions"], m["toolGroup"], m["icon"]) = (json!(["ui.tool"]), json!("pen"), json!("star"));
+            }
+            Manifest::parse(m.to_string().as_bytes())
+        };
+        let svg = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="teal"/></svg>"#;
+        for api in [TOOL_API, TOOL_ICON_API] {
+            let tool = parse("tool", api, svg).unwrap();
+            assert_eq!((tool.icon.as_deref(), tool.icon_svg.as_deref()), (Some("star"), Some(svg)), "api {api}");
+            assert_eq!(serde_json::to_value(&tool).unwrap()["iconSvg"], json!(svg));
+            let e = parse("tool", api, &svg.replace("teal", "#088")).unwrap_err().to_string();
+            assert!(e.contains("`iconSvg`: `fill` is `#088`"), "{e}");
+        }
+        let e = parse("filter", TOOL_ICON_API, svg).unwrap_err().to_string();
+        assert!(e.contains("declares `iconSvg`"), "{e}");
+        assert!(parse("filter", TOOL_ICON_API - 1, svg).unwrap().icon_svg.is_none(), "ignored below the level that adds it");
     }
 
     #[test]

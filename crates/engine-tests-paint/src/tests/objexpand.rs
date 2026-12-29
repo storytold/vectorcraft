@@ -55,9 +55,9 @@ fn selected(s: &Session) -> Node {
 
 /// A clip group's clipping path and contents.
 fn clip_parts(n: &Node) -> (&Node, Vec<&Node>) {
-    match &n.kind {
-        NodeKind::Group { clip: true, children } => (&children[0], children[1..].iter().map(|c| &**c).collect()),
-        k => panic!("expected a clip group, got {k:?}"),
+    match n.children().filter(|_| n.clips()).and_then(|children| vectorcraft_doc::split_clipping_path(children)) {
+        Some((clip, clipped)) => (&**clip, clipped.map(|c| &**c).collect()),
+        None => panic!("expected a clip group, got {:?}", n.kind),
     }
 }
 
@@ -1026,7 +1026,7 @@ fn reshaped_type_keeps_the_shadow_through_its_lowest_fill_when_expanded() {
         .0
         .iter()
         .zip(after.pixels.as_chunks::<4>().0.iter())
-        .filter(|(p, q)| through_fill(p) && p[2].abs_diff(q[2]) > 20)
+        .filter(|(p, q)| through_fill(p) && (0..3).any(|i| p[i].abs_diff(q[i]) > 20))
         .count();
     assert!(diff < 100, "{diff} pixels differ");
 }
@@ -1082,7 +1082,13 @@ fn a_blurred_type_fill_expands_with_its_frame_when_it_multiplies() {
             assert!(has_frame, "the painted frame stays a vector path");
             assert!(has_image, "the blurred fill expands into an image");
         } else {
-            assert!(matches!(expanded.kind, NodeKind::Image(_)), "the fill and frame expand into one image");
+            let mut blends = vec![];
+            expanded.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    blends.push(n.blend);
+                }
+            });
+            assert_eq!(blends, [BlendMode::Normal, BlendMode::Multiply], "an image of the frame under one of the fill");
         }
         let diff = differing(&before, &render(&s), 24);
         assert!(diff < 100, "{blend:?}: {diff} pixels differ");
@@ -1128,6 +1134,297 @@ fn each_copys_shadow_on_a_live_object_expands_as_the_canvas_draws_it() {
         }
         assert_eq!(seen.len(), count, "{command}: each object has an id of its own");
         assert_eq!(effects, 0, "{command}: no effects are left");
+    }
+}
+
+/// The radius of the blurs that the tests below compare on the canvas and in expanded images. [`render`]
+/// draws a point in one pixel, where a 1 pt blur is too narrow to show, and an expanded image is drawn
+/// larger and averaged, so it holds that blur.
+const VISIBLE_BLUR: f64 = 4.0;
+
+/// A type fill with a blur and a Multiply shadow after it expands into one image with the frame that the
+/// shadow blends with.
+#[test]
+fn a_blurred_type_fills_multiply_shadow_expands_blended_with_its_frame() {
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let mut s = session();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "HI", "size": 100}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": VISIBLE_BLUR})).unwrap();
+    let shadow = json!({"x": 25, "y": 8, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
+    let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+    fill.effects = vec![blur.clone(), shadow];
+    let mut frame_paint = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    frame_paint.effects.push(blur);
+    s.edit("Type appearance", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        let frame = craft_geom::shapes::rectangle(Rect::new(-10.0, -110.0, 170.0, 70.0));
+        t.kind = vectorcraft_doc::TextKind::Area { frame };
+        t.type_path_paint = Some(Box::new(frame_paint));
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        n.appearance.set_contents_at(1);
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert!(matches!(selected(&s).kind, NodeKind::Image(_)), "the fill and frame expand into one image");
+    let diff = differing(&before, &render(&s), 40);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
+/// A fill or stroke with a raster effect of type or of a path blends with the art behind the object
+/// after Expand Appearance as on the canvas: with its own blend mode when the effect changes it, and
+/// with that of its shadow.
+#[test]
+fn a_fill_with_a_raster_effect_expands_blended_with_the_art_behind_it() {
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let cyan = || Paint::solid(Color::rgb(0.0, 1.0, 1.0));
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": VISIBLE_BLUR})).unwrap();
+    let shadow = json!({"x": 25, "y": 8, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
+    let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
+    let mut blurred = vectorcraft_doc::FillLayer::new(cyan());
+    blurred.blend = BlendMode::Multiply;
+    blurred.effects.push(blur.clone());
+    let blurred = AppearanceItem::Fill(blurred);
+    let mut plain_blur = vectorcraft_doc::FillLayer::new(cyan());
+    plain_blur.effects.push(blur);
+    let plain_blur = AppearanceItem::Fill(plain_blur);
+    let mut cast = vectorcraft_doc::StrokeLayer::new(cyan(), 6.0);
+    cast.effects.push(shadow.clone());
+    let cast = AppearanceItem::Stroke(cast);
+    let cases = [
+        ("a blurred Multiply fill", vec![blurred.clone()], vec![]),
+        ("a stroke's Multiply shadow over a blurred fill", vec![blurred.clone(), cast.clone()], vec![]),
+        ("the object's Multiply shadow under a blurred fill", vec![plain_blur], vec![shadow.clone()]),
+        // The object's shadow falls from the stroke's shadow too.
+        ("the Multiply shadows of the object and of a stroke under a blurred fill", vec![cast, blurred], vec![shadow]),
+    ];
+    for on_type in [true, false] {
+        for (what, items, own) in &cases {
+            let mut s = session();
+            run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+            run(&mut s, "paint.setFill", json!({"color": "#ffff00"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            let made = if on_type {
+                // The letters' top is at a whole point, so that the images' pixels line up with those
+                // of the canvas.
+                run(&mut s, "text.create", json!({"x": 30, "y": 129.6, "text": "HI", "size": 100}))
+            } else {
+                run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 50, "height": 70}))
+            };
+            let id = NodeId(made["id"].as_u64().unwrap());
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            run(&mut s, "paint.setFill", json!({"none": true}));
+            s.edit("Appearance", |d, _| {
+                let n = d.node_mut(id).unwrap();
+                n.appearance.items.clone_from(items);
+                n.appearance.effects.clone_from(own);
+                n.appearance.set_contents_at(0);
+                Ok(())
+            })
+            .unwrap();
+            let before = render(&s);
+            let green = before.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] < 40 && p[1] > 215 && p[2] < 40).count();
+            assert!(green > 300, "type {on_type}, {what}: cyan multiplies with the yellow square on {green} pixels");
+            let out = run(&mut s, "effect.expandAppearance", json!({}));
+            assert!(out.get("warning").is_none(), "type {on_type}, {what}: {out}");
+            let mut live = 0;
+            selected(&s).walk(&mut |n| live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
+            assert_eq!(live, 0, "type {on_type}, {what}: the effects became images");
+            let diff = differing(&before, &render(&s), 40);
+            assert!(diff < 150, "type {on_type}, {what}: {diff} pixels differ");
+        }
+    }
+}
+
+#[test]
+fn a_path_with_a_blurred_multiply_fill_expands_as_one_knockout_element() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 80, "height": 70}))["id"].as_u64().unwrap());
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "object.setProps", json!({"id": group, "knockout": "on"}));
+    let mut blurred = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+    blurred.blend = BlendMode::Multiply;
+    blurred.effects.push(vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": VISIBLE_BLUR})).unwrap());
+    let base = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+    s.edit("Appearance", |d, _| {
+        d.raster_effects_ppi = 72.0;
+        d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(base), AppearanceItem::Fill(blurred)];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert_eq!(node(&s, id).knockout, vectorcraft_doc::Knockout::Off);
+    let diff = differing(&before, &render(&s), 40);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
+/// A fill with a blur and a Multiply shadow after it stays in one image with the fill under it, which the
+/// shadow blends with.
+#[test]
+fn a_blurred_fills_multiply_shadow_expands_blended_with_the_fill_under_it() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 80, "height": 70}))["id"].as_u64().unwrap());
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap();
+    let shadow = json!({"x": 0, "y": 0, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
+    let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
+    let lower = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+    // The shadow shows through the translucent fill that casts it.
+    let mut upper = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+    upper.opacity = 0.5;
+    upper.effects = vec![blur, shadow];
+    s.edit("Appearance", |d, _| {
+        d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(lower), AppearanceItem::Fill(upper)];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert!(matches!(selected(&s).kind, NodeKind::Image(_)), "the fills expand into one image");
+    let diff = differing(&before, &render(&s), 40);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
+/// The opacity of a fill does not fade the white that its Rasterize effect paints under it.
+#[test]
+fn a_translucent_fill_rasterized_on_white_expands_with_opaque_white() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 80, "height": 80}))["id"].as_u64().unwrap());
+    let raster = json!({"background": "white", "useDocumentResolution": false, "resolution": 72});
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.opacity = 0.5;
+    fill.blend = BlendMode::Multiply;
+    fill.effects.push(vectorcraft_render::effects::new_effect("rasterize", &raster).unwrap());
+    s.edit("Appearance", |d, _| {
+        d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(fill)];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    // Half red on white is pink, and pink multiplies with blue to half blue.
+    let half_blue = |p: &[u8; 4]| p[0] < 16 && p[1] < 16 && (112..=144).contains(&p[2]);
+    let count = before.pixels.as_chunks::<4>().0.iter().filter(|p| half_blue(p)).count();
+    assert!(count > 1000, "the pink image multiplies with the blue on {count} pixels");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let diff = differing(&before, &render(&s), 24);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
+/// The image of a Multiply fill's Rasterize effect, moved by a Transform effect of the fill or of the
+/// object, expands blended with the art behind the object, whose opacity stays. An image that also
+/// holds another fill does not blend, and the result says so.
+#[test]
+fn a_moved_rasterize_image_expands_blended_with_the_art_behind_it() {
+    let effect = |id: &str, params: Value| vectorcraft_render::effects::new_effect(id, &params).unwrap();
+    let rasterize = || effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72}));
+    let moved = || effect("distort.transform", json!({"moveH": 10}));
+    let cyan = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+        (fill.blend, fill.effects) = (BlendMode::Multiply, effects);
+        AppearanceItem::Fill(fill)
+    };
+    let under = || AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0))));
+    for (what, items, own, opacity, lost) in [
+        ("moved by the fill", vec![cyan(vec![rasterize(), moved()])], vec![], 1.0, false),
+        ("moved by the object", vec![cyan(vec![rasterize()])], vec![moved()], 1.0, false),
+        ("on a translucent object", vec![cyan(vec![rasterize(), moved()])], vec![], 0.5, false),
+        ("with a fill under it", vec![under(), cyan(vec![rasterize(), moved()])], vec![], 1.0, true),
+    ] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+        run(&mut s, "paint.setFill", json!({"color": "#ffff00"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 80, "height": 70}))["id"].as_u64().unwrap());
+        s.edit("Appearance", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            (n.opacity, n.appearance.items, n.appearance.effects) = (opacity, items, own);
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        // Cyan multiplies with yellow to green, half of it at half the opacity.
+        let red = if opacity < 1.0 { 112..=144 } else { 0..=16 };
+        let green = before.pixels.as_chunks::<4>().0.iter().filter(|p| red.contains(&p[0]) && p[1] > 239 && p[2] < 16).count();
+        assert!(green > 1000, "{what}: {green} pixels are green");
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(out.get("warning").is_some(), lost, "{what}: {out}");
+        // Beside the fill under it, the moved image no longer multiplies with the yellow square.
+        let diff = differing(&before, &render(&s), 40);
+        assert_eq!(diff >= 150, lost, "{what}: {diff} pixels differ");
+    }
+}
+
+const BLEND_LOSS_WARNING: &str =
+    "raster effects made some objects into images: the blend modes of their fills, strokes and shadows don't reach the art behind them";
+
+/// An image can hold one blend mode: Expand Appearance says so once when a fill has a blur and a
+/// Multiply shadow after it, on however many objects. A blur after the shadow takes it into its
+/// pixels on the canvas too, so nothing is lost.
+#[test]
+fn a_shadows_blend_mode_lost_in_an_image_warns_once() {
+    let shadow = ("stylize.dropShadow", json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"}));
+    let blur = ("blur.gaussian", json!({"radius": 3}));
+    for (effects, warning) in [([blur.clone(), shadow.clone()], json!([BLEND_LOSS_WARNING])), ([shadow, blur], Value::Null)] {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 110] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 40, "width": 50, "height": 50}))["id"].clone());
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
+            for (effect, params) in &effects {
+                run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "item": 0}));
+            }
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(out["warningDetails"], warning, "{effects:?}");
+    }
+}
+
+/// Two shadows with different modes share one image. Nothing is lost when only one of them shows, or
+/// when the object isolates its blending.
+#[test]
+fn shadows_with_two_modes_warn_only_when_a_blend_is_lost() {
+    let shadow = |mode: &str, opacity: f64| json!({"x": 6, "y": 6, "blur": 0, "opacity": opacity, "mode": mode});
+    for (hidden, isolate, warns) in [(false, false, true), (true, false, false), (false, true, false)] {
+        let mut s = session();
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 50}))["id"].as_u64().unwrap());
+        let multiply = shadow("multiply", if hidden { 0.0 } else { 75.0 });
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": multiply, "item": null}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow("normal", 75.0), "item": null}));
+        s.edit("Isolate", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            assert_eq!(n.appearance.effects.len(), 2, "both shadows");
+            n.isolate = isolate;
+            Ok(())
+        })
+        .unwrap();
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        let expected = warns.then(|| json!([BLEND_LOSS_WARNING]));
+        assert_eq!(out.get("warningDetails"), expected.as_ref(), "hidden {hidden}, isolated {isolate}: {out}");
+        let (mut images, mut live) = (0, 0);
+        selected(&s).walk(&mut |n| {
+            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+            live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>();
+        });
+        assert_eq!((images, live), (1, 0), "hidden {hidden}, isolated {isolate}: the shadows expand into one image");
     }
 }
 
@@ -2531,8 +2828,8 @@ fn a_random_transform_in_the_tile_art_draws_every_tile_alike() {
 
 /// Expanding a gradient or pattern fill leaves the fill below it, with a shadow and a random
 /// Transform effect of its own, where the canvas drew it: the effect takes its shares from the
-/// object's id, so the fill's new object keeps the outline and the shadow they made, with or
-/// without a Transform effect on the object.
+/// object's id, so the fill's new object has the effect with those shares as its values and Random
+/// off, with or without a Transform effect on the object.
 #[test]
 fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
     use vectorcraft_render::effects::new_effect;
@@ -2559,11 +2856,13 @@ fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
         let before = render(&s);
         run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
         let what = format!("pattern {pattern}, turned {turned}");
+        let mut kept = vec![];
         selected(&s).walk(&mut |n| {
-            let lists = std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects()));
-            assert!(lists.flatten().all(|e| e.id != "distort.transform"), "{what}: no copy keeps the random effect under another id");
+            let effects = n.appearance.items.iter().flat_map(|i| i.effects());
+            kept.extend(effects.filter(|e| e.id == "distort.transform").map(vectorcraft_render::effects::is_id_seeded));
             assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
         });
+        assert_eq!(kept, [false], "{what}: the fill keeps its Transform effect with Random off");
         let diff = mean_diff(&before, &render(&s));
         assert!(diff < 1.0, "{what}: mean difference {diff}");
     }
@@ -2606,13 +2905,313 @@ fn a_weightless_stroke_with_a_random_transform_keeps_its_background_beside_an_ex
         let mut kept = vec![];
         selected(&s).walk(&mut |n| {
             let strokes = n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(st) if st.width == 0.0 && !st.paint.is_none()));
-            kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            let seeded = vectorcraft_render::effects::is_id_seeded;
+            kept.extend(strokes.map(|i| i.effects().iter().map(|e| (e.id.clone(), seeded(e))).collect::<Vec<_>>()));
             assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
         });
-        assert_eq!(kept, [["rasterize"]], "{what}: the stroke stays with its Rasterize effect, its Transform effect applied");
+        let effects = [("rasterize".to_owned(), false), ("distort.transform".to_owned(), false)];
+        assert_eq!(kept, [effects], "{what}: the stroke stays with its effects, Random off");
         let diff = mean_diff(&before, &render(&s));
         assert!(diff < 1.0, "{what}: mean difference {diff}");
     }
+}
+
+/// The white image that a Rasterize effect makes of a stroke of no weight stays in its place, at its
+/// size, when the gradient or pattern fill over it expands: a Transform effect listed after the
+/// Rasterize, the stroke's own with Random on or the object's, scales the image with the space that
+/// Rasterize adds around the art. One undo step brings the object back.
+#[test]
+fn an_image_that_a_transform_scales_keeps_its_place_and_size_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, own, object) in
+        [(false, true, false), (false, false, true), (false, true, true), (true, true, false), (true, false, true), (true, true, true)]
+    {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 200}));
+        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+            stroke.effects = vec![new_effect("rasterize", &json!({"background": "white", "addAround": 20})).unwrap()];
+            if own {
+                stroke.effects.push(new_effect("distort.transform", &json!({"scaleH": 20, "scaleV": 20, "random": true})).unwrap());
+            }
+            let n = d.node_mut(id).unwrap();
+            n.appearance.items.insert(0, AppearanceItem::Stroke(stroke));
+            if object {
+                n.appearance.effects = vec![new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 150})).unwrap()];
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let after = render(&s);
+        let what = format!("pattern {pattern}, own Transform {own}, the object's {object}");
+        // Outside the box of the expanded fill, whose edges can differ a little.
+        let outside = |a: &vectorcraft_render::Rendered, b: &vectorcraft_render::Rendered| {
+            let pixels = a.pixels.as_chunks::<4>().0.iter().zip(b.pixels.as_chunks::<4>().0).enumerate();
+            let beside = pixels.filter(|(i, _)| !(78..122).contains(&(i % 200)) || !(68..132).contains(&(i / 200)));
+            beside.filter(|(_, (p, q))| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count()
+        };
+        assert_eq!(outside(&before, &after), 0, "{what}: the image as on the canvas");
+        let mut transforms = vec![];
+        selected(&s).walk(&mut |n| {
+            let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+            transforms.extend(effects.filter(|e| e.id == "distort.transform").map(vectorcraft_render::effects::is_id_seeded));
+        });
+        assert_eq!(transforms, vec![false; usize::from(own) + usize::from(object)], "{what}: the Transform effects stay, Random off");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().doc.node(id).is_some(), "{what}: one undo step");
+        assert_eq!(differing(&before, &render(&s), 0), 0, "{what}: the object is back");
+    }
+}
+
+/// The white image that a Rasterize effect makes of a fill, or of a stroke of no weight, stays in its
+/// place, at its size, when Outline Stroke or Expand outlines the stroke over it. The Transform effect
+/// listed after the Rasterize is the fill's own with Random on, which scales the 80 pt image to 75 %,
+/// the object's, which scales it to 50 % by 150 %, or both. With Scale Strokes & Effects on, the
+/// object's scales the outlined stroke too.
+#[test]
+fn an_image_that_a_transform_scales_keeps_its_place_and_size_beside_an_outlined_stroke() {
+    use vectorcraft_doc::random_transform::share;
+    use vectorcraft_render::effects::new_effect;
+    let on_object = |strokes: bool| Some(json!({"scaleH": 50, "scaleV": 150, "strokes": strokes}));
+    let effects = [(true, None), (false, on_object(false)), (true, on_object(false)), (false, on_object(true)), (true, on_object(true))];
+    let commands = [("object.path.outlineStroke", json!({})), ("object.expand", json!({"object": false, "steps": 64}))];
+    for (own, object) in &effects {
+        for (of_a_fill, (command, params)) in [true, false].into_iter().flat_map(|fill| commands.iter().map(move |c| (fill, c))) {
+            let mut s = session();
+            run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 200}));
+            run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            let id = gradient_rect(&mut s, Rect::new(80.0, 80.0, 120.0, 120.0), white_black(), true);
+            s.edit("Effects", |d, _| {
+                let mut effects = vec![new_effect("rasterize", &json!({"background": "white", "addAround": 20})).unwrap()];
+                if *own {
+                    // The object takes 25 % off by its share of this scale.
+                    let scale = |axis: u64| 100.0 - 25.0 / share(id.0, axis);
+                    let params = json!({"scaleH": scale(0), "scaleV": scale(1), "random": true});
+                    effects.push(new_effect("distort.transform", &params).unwrap());
+                }
+                let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+                let item = if of_a_fill {
+                    AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects, ..vectorcraft_doc::FillLayer::new(green) })
+                } else {
+                    let mut stroke = vectorcraft_doc::StrokeLayer::new(green, 0.0);
+                    stroke.effects = effects;
+                    AppearanceItem::Stroke(stroke)
+                };
+                let n = d.node_mut(id).unwrap();
+                n.appearance.items.insert(0, item);
+                n.appearance.effects = object.iter().map(|params| new_effect("distort.transform", params).unwrap()).collect();
+                Ok(())
+            })
+            .unwrap();
+            let before = render(&s);
+            run(&mut s, command, params.clone());
+            let what = format!("{command}, of a fill {of_a_fill}, own Transform {own}, the object's {object:?}");
+            // Outside the box of the gradient fill and its stroke, whose edges can differ a little.
+            let after = render(&s);
+            let pixels = before.pixels.as_chunks::<4>().0.iter().zip(after.pixels.as_chunks::<4>().0).enumerate();
+            let beside: Vec<_> = pixels.filter(|(i, _)| !(77..123).contains(&(i % 200)) || !(65..135).contains(&(i / 200))).map(|(_, p)| p).collect();
+            assert!(beside.iter().filter(|(p, _)| p[..3] == [255; 3]).count() > 300, "{what}: the image is white around the fill");
+            let off = beside.iter().filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+            assert_eq!(off, 0, "{what}: the image as on the canvas");
+            let mut transforms = vec![];
+            let mut stroked = false;
+            selected(&s).walk(&mut |n| {
+                let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+                transforms.extend(effects.filter(|e| e.id == "distort.transform").map(vectorcraft_render::effects::is_id_seeded));
+                stroked |= n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.width > 0.0));
+            });
+            let kept = usize::from(*own) + usize::from(object.is_some());
+            assert_eq!(transforms, vec![false; kept], "{what}: the Transform effects stay, Random off");
+            assert!(!stroked, "{what}: the stroke is outlined");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.doc().unwrap().doc.node(id).is_some(), "{what}: one undo step");
+            assert_eq!(differing(&before, &render(&s), 0), 0, "{what}: the object is back");
+        }
+    }
+}
+
+/// What [`image_object`] paints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Painted {
+    Stroke,
+    Gradient,
+    Pattern,
+}
+
+/// A white 72 ppi Rasterize effect with 20 pt around the art.
+fn white_image() -> vectorcraft_doc::Effect {
+    let params = json!({"background": "white", "addAround": 20, "useDocumentResolution": false, "resolution": 72});
+    vectorcraft_render::effects::new_effect("rasterize", &params).unwrap()
+}
+
+/// On a black page, the selected square from 80 to 120 with an 8 pt blue stroke, a gradient fill or a
+/// pattern fill, the effects `own` on that stroke or fill and `object` on the square.
+fn image_object(painted: Painted, own: &[vectorcraft_doc::Effect], object: &[vectorcraft_doc::Effect]) -> (Session, NodeId) {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 200}));
+    run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+    let id = if painted == Painted::Pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+    s.edit("Effects", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        if painted == Painted::Stroke {
+            let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 8.0);
+            n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+        }
+        n.appearance.items.retain(|i| !i.paint().is_none());
+        for item in &mut n.appearance.items {
+            *item.effects_mut() = own.to_vec();
+        }
+        n.appearance.effects = object.to_vec();
+        Ok(())
+    })
+    .unwrap();
+    (s, id)
+}
+
+/// Outline Stroke and Expand of a stroke, and Expand of a gradient or pattern fill, keep the look of the
+/// Rasterize image that a Transform effect listed after the Rasterize places: both effects on the
+/// stroke or fill, both on the object, or the Rasterize on the stroke or fill and the Transform on the
+/// object. The Transform scales the image to 50 % with the room around the art, or makes one copy of it
+/// at that size beside it. A Transform listed before the Rasterize scales the art and not that room. One
+/// undo step brings the object back.
+#[test]
+fn a_transform_places_the_image_of_the_stroke_or_fill_that_becomes_art() {
+    use vectorcraft_render::effects::new_effect;
+    let outline = ("object.path.outlineStroke", json!({}));
+    let expand = ("object.expand", json!({"object": false, "steps": 64}));
+    let commands = [(Painted::Stroke, outline), (Painted::Stroke, expand.clone()), (Painted::Gradient, expand.clone()), (Painted::Pattern, expand)];
+    let half = json!({"scaleH": 50, "scaleV": 50});
+    let transforms = [half.clone(), json!({"scaleH": 50, "scaleV": 50, "moveH": 50, "copies": 1})];
+    for (painted, (command, params)) in &commands {
+        let mut lists = vec![];
+        for transform in &transforms {
+            let placing = new_effect("distort.transform", transform).unwrap();
+            lists.push((vec![white_image(), placing.clone()], vec![]));
+            lists.push((vec![], vec![white_image(), placing.clone()]));
+            lists.push((vec![white_image()], vec![placing]));
+        }
+        let first = new_effect("distort.transform", &half).unwrap();
+        lists.push((vec![first.clone(), white_image()], vec![]));
+        lists.push((vec![], vec![first, white_image()]));
+        for (own, object) in &lists {
+            let (mut s, id) = image_object(*painted, own, object);
+            let before = render(&s);
+            run(&mut s, command, params.clone());
+            let after = render(&s);
+            let what = format!("{painted:?}, {command}, own effects {own:?}, the object's {object:?}");
+            let white = before.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3] == [255; 3]).count();
+            assert!(white > 300, "{what}: the image is white around the art");
+            // The edges of the art in the image can differ a little.
+            let off = differing(&before, &after, 64);
+            assert!(off < 100, "{what}: {off} pixels off the canvas");
+            let stays = |i: &&AppearanceItem| match painted {
+                Painted::Stroke => !i.is_fill(),
+                Painted::Gradient => matches!(i.paint(), Paint::Gradient(_)),
+                Painted::Pattern => matches!(i.paint(), Paint::Pattern { .. }),
+            };
+            let mut left = 0;
+            selected(&s).walk(&mut |n| left += n.appearance.items.iter().filter(stays).count());
+            assert_eq!(left, 0, "{what}: the stroke or fill is art");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.doc().unwrap().doc.node(id).is_some(), "{what}: one undo step");
+            assert_eq!(differing(&before, &render(&s), 0), 0, "{what}: the object is back");
+        }
+    }
+}
+
+/// Expand keeps a gradient fill when placing its expanded art would exceed the Rasterize room limit.
+#[test]
+fn expand_keeps_a_gradient_whose_placed_image_needs_too_much_room() {
+    use vectorcraft_render::effects::new_effect;
+    let mut rasterize = white_image();
+    rasterize.params["addAround"] = json!(600);
+    let scale = new_effect("distort.transform", &json!({"scaleH": 200, "scaleV": 200})).unwrap();
+    let (mut s, id) = image_object(Painted::Gradient, &[], &[rasterize, scale]);
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false, "steps": 64})).unwrap_err();
+    assert_eq!(error.to_string(), "Expand: a geometry effect could not be applied in full");
+    let mut left = 0;
+    node(&s, id).walk(&mut |n| left += n.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count());
+    assert_eq!(left, 1, "the gradient fill stays on the original object");
+}
+
+/// The staged art counts its surrounding image and copies until it is placed in the document.
+#[test]
+fn a_placed_image_keeps_its_marks_while_its_art_is_staged() {
+    use vectorcraft_render::effects::{PlacedImage, new_effect};
+    let copies = new_effect("distort.transform", &json!({"moveH": 50, "copies": 1})).unwrap();
+    let (s, id) = image_object(Painted::Gradient, &[], &[white_image(), copies]);
+    let image = PlacedImage::of(&node(&s, id)).unwrap();
+    let marks = image.art.extras().image_marks.as_deref().unwrap();
+    assert_eq!((marks.images, marks.draws), (1, 2));
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let placed = image.placed(&mut doc, image.art.clone(), usize::MAX).unwrap();
+    assert!(placed.extras().image_marks.is_none());
+}
+
+/// The outline of a stroke keeps the Transform effect that places its Rasterize image live, here one
+/// that turns the image about the top left corner of the path. It turns the outline about the same
+/// point, also after the outline is moved.
+#[test]
+fn an_outlined_stroke_keeps_the_transform_that_turns_its_image() {
+    use vectorcraft_render::effects::new_effect;
+    let turn = new_effect("distort.transform", &json!({"rotate": 30, "scaleH": 50, "reference": 0})).unwrap();
+    for on_object in [false, true] {
+        let effects = [white_image(), turn.clone()];
+        let (own, object) = if on_object { (vec![], effects.to_vec()) } else { (effects.to_vec(), vec![]) };
+        let (mut s, _) = image_object(Painted::Stroke, &own, &object);
+        let before = render(&s);
+        run(&mut s, "object.path.outlineStroke", json!({}));
+        let after = render(&s);
+        let what = format!("effects on the object {on_object}");
+        let off = differing(&before, &after, 64);
+        assert!(off < 40, "{what}: {off} pixels off the canvas");
+        let outlined = selected(&s);
+        let (mut transforms, mut strokes) = (0, 0);
+        outlined.walk(&mut |n| {
+            transforms += n.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform").count();
+            strokes += n.appearance.items.iter().filter(|i| !i.is_fill()).count();
+        });
+        assert_eq!((transforms, strokes), (1, 0), "{what}: the outline has the Transform effect");
+        s.edit("Move", |d, _| {
+            d.node_mut(outlined.id).unwrap().transform(craft_geom::Affine::translate((10.0, 0.0)), false);
+            Ok(())
+        })
+        .unwrap();
+        let moved = render(&s);
+        let (from, to) = (after.pixels.as_chunks::<4>().0, moved.pixels.as_chunks::<4>().0);
+        let shifted = (0..200 * 200).filter(|i| i % 200 < 190);
+        let off = shifted.filter(|&i| from[i].iter().zip(&to[i + 10]).any(|(a, b)| a.abs_diff(*b) > 64)).count();
+        assert!(off < 40, "{what}: {off} pixels off the image once moved");
+    }
+}
+
+/// The white background that an object's Rasterize effect gives its image stays opaque when the object's
+/// one fill, at 50 % opacity, expands.
+#[test]
+fn the_background_of_an_object_image_stays_opaque_around_an_expanded_fill_with_opacity() {
+    let (mut s, id) = image_object(Painted::Gradient, &[], &[white_image()]);
+    s.edit("Opacity", |d, _| {
+        for item in &mut d.node_mut(id).unwrap().appearance.items {
+            if let AppearanceItem::Fill(f) = item {
+                f.opacity = 0.5;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 40, "{off} pixels off the canvas");
 }
 
 #[test]

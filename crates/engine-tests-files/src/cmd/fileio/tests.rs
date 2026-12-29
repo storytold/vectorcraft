@@ -55,6 +55,7 @@ fn opens_every_readable_format() {
         let r = open(&mut s, name, &bytes);
         assert_eq!(r["format"], format, "{name}");
         assert_eq!(r["title"], if format == "vectorcraft" { "Untitled-1" } else { name }, "{name}");
+        assert!(r.get("imageId").is_none(), "{name}: non-raster files answer no imageId: {r}");
         assert!(s.doc().unwrap().doc.node_count() >= 2, "{name}: the rectangle came through");
     }
     for (name, kind) in [
@@ -68,7 +69,12 @@ fn opens_every_readable_format() {
         let r = open(&mut s, name, &image_bytes(5, 4, kind));
         assert_eq!(r["format"], format(name.rsplit('.').next().unwrap()).unwrap().id, "{name}");
         let im = image_of(&s);
+        let expected_id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+        assert_eq!(r["imageId"], json!(expected_id), "{name}: {r}");
+        assert!(s.doc().unwrap().selection.objects.is_empty(), "{name}: selection stays empty");
         assert_eq!((im.width, im.height), (5, 4), "{name}");
+        let info = s.execute("image.info", &json!({"id": r["imageId"]})).unwrap();
+        assert_eq!((info["id"].clone(), info["pixelWidth"].clone(), info["pixelHeight"].clone()), (json!(expected_id), json!(5), json!(4)), "{name}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards[0].rect.width(), doc.artboards[0].rect.height()), (5.0, 4.0));
         // Browser-safe formats keep their bytes; TIFF and BMP are stored as PNG.
@@ -242,6 +248,61 @@ fn a_tiff_with_alpha_after_another_extra_sample_places_with_its_alpha() {
     }
 }
 
+/// Open and Place warn of the channels of a TIFF that aren't shown, in RGB, Lab, gray and CMYK, and
+/// not of its alpha.
+#[test]
+fn a_tiff_with_channels_that_are_not_shown_opens_and_places_with_a_warning() {
+    const ONE: &str = "an extra channel of this TIFF image isn't shown";
+    const TWO: &str = "2 extra channels of this TIFF image aren't shown";
+    for (photometric, color) in [(1, 1), (2, 3), (5, 4), (8, 3)] {
+        for (extra, want) in [(&[2][..], None), (&[0][..], Some(ONE)), (&[2, 0][..], Some(ONE)), (&[0, 0][..], Some(TWO))] {
+            let what = format!("photometric {photometric}, extra samples {extra:?}");
+            let file = hand_tiff(photometric, 8, extra, false, &vec![vec![100; 6]; color + extra.len()]);
+            let note = |r: &Value| {
+                let warnings = r["warnings"].as_array().unwrap();
+                warnings.iter().filter_map(Value::as_str).find(|w| w.contains("TIFF image")).map(str::to_string)
+            };
+            let mut s = Session::new();
+            let opened = note(&open(&mut s, "a.tif", &file));
+            let args = json!({"name": "a.tif", "dataBase64": vectorcraft_format::base64_encode(&file)});
+            let placed = note(&s.execute("file.place", &args).unwrap());
+            for got in [opened, placed] {
+                assert_eq!(got.is_some(), want.is_some(), "{what}: {got:?}");
+                assert!(want.is_none_or(|want| got.is_some_and(|got| got.contains(want))), "{what}");
+            }
+        }
+    }
+}
+
+/// A 16-bit gray BigTIFF with alpha opens with its samples at 16 bits.
+#[test]
+fn a_gray_bigtiff_with_alpha_keeps_its_depth() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let samples = [300u16, 65_535, 40_000, 1000];
+    let data = samples.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+    let img = Image::from_raw(2, 1, ChannelLayout::GrayA, SampleType::U16, data).unwrap();
+    let file = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: true, ..Default::default() }).unwrap();
+    let opened = raster_image(&file).unwrap();
+    match image::load_from_memory(&opened.blob.bytes).unwrap() {
+        image::DynamicImage::ImageLumaA16(img) => assert_eq!(img.into_raw(), samples),
+        other => panic!("16-bit gray with alpha: {:?}", other.color()),
+    }
+    assert_eq!(opened.note, None);
+}
+
+/// A BigTIFF of CMYK inks opens with its inks, as a TIFF does.
+#[test]
+fn a_cmyk_bigtiff_opens_with_its_inks() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    let inks = [10, 20, 30, 40, 50, 60, 70, 80];
+    let mut out = Cursor::new(Vec::new());
+    TiffEncoder::new_big(&mut out).unwrap().write_image::<CMYK8>(2, 1, &inks).unwrap();
+    let mut s = Session::new();
+    open(&mut s, "a.tif", &out.into_inner());
+    let blob = &s.doc().unwrap().doc.images[&image_of(&s).key];
+    assert_eq!(blob.cmyk().map(|i| i.data), Some(inks.to_vec()));
+}
+
 /// A TIFF whose first directory is a reduced copy with alpha opens and places as the full image
 /// after it, at that image's resolution and the way its orientation turns it.
 #[test]
@@ -334,7 +395,7 @@ fn tiffs_whose_samples_pass_the_allowance_are_too_large() {
         file[at..at + 4].copy_from_slice(&side.to_le_bytes());
     }
     let e = raster_image(&file).err().expect("refused");
-    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw");
+    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw: it needs 2.3 GB of memory, and one image can use up to 2 GB");
 }
 
 /// A planar CMYK TIFF opens and places with its ink amounts, stored as a TIFF the image decoder
@@ -636,6 +697,7 @@ fn export_extensions_name_every_writable_format() {
             "plt",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pct",
             "dwg"
@@ -675,6 +737,7 @@ fn formats_query_lists_readers_writers_and_options() {
             "hpgl",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pict",
             "dwg"
@@ -1028,6 +1091,32 @@ fn a_save_refuses_disagreeing_options_and_names_unread_native_ones() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A native export that the encoder refuses, or that is canceled, leaves the file at its path as it
+/// was, and no temporary file behind.
+#[test]
+fn a_native_export_that_fails_leaves_the_file_as_it_was() {
+    let d = vectorcraft_testkit::TempDir::new("native-export-fails");
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let path = d.join("a.vectorcraft");
+    std::fs::write(&path, b"before").unwrap();
+    let canceled = crate::cancel::CancelToken::new();
+    canceled.cancel();
+    for command in ["document.export", "document.exportSelection"] {
+        let e = s.execute(command, &json!({"path": path, "version": 1, "compress": true})).unwrap_err();
+        assert!(!matches!(e, EngineError::Cancelled), "{command}: {e}");
+        let e = crate::cancel::scope(&canceled, None, || s.execute(command, &json!({"path": path}))).unwrap_err();
+        assert!(matches!(e, EngineError::Cancelled), "{command}: {e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{command}");
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 1, "{command} left a temporary file");
+    }
+    // With options the encoder takes, both write the file.
+    for command in ["document.export", "document.exportSelection"] {
+        let r = s.execute(command, &json!({"path": path})).unwrap();
+        assert_eq!(r["bytes"], std::fs::metadata(&path).unwrap().len(), "{command}: {r}");
+    }
+}
+
 /// A native save whose file write fails partway (a full disk) leaves the file as it was, and no
 /// temporary file behind.
 #[test]
@@ -1064,7 +1153,7 @@ fn a_save_that_fails_while_streaming_leaves_the_file_as_it_was() {
         let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "compress": compress})).unwrap();
         let job = save_job(&mut s, plan).unwrap();
         let e = job.write_streamed(&mut |p, fill| super::write_file_with(p, &mut |w| fill(&mut FailAfter { inner: w, left: 10_000 }))).unwrap_err();
-        assert!(e.to_string().contains("disk full") || e.to_string().contains("couldn't be encoded"), "{e}");
+        assert_eq!(e.to_string(), format!("{path}: disk full"), "compress: {compress}");
         assert_eq!(std::fs::read(&path).unwrap(), before, "compress: {compress}");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
     }

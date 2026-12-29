@@ -9,13 +9,11 @@ use std::sync::Arc;
 
 use craft_geom::Rect;
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, reserve_placement_work};
+pub use vectorcraft_doc::marks::CROP_MARKS;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
 
 use crate::group::PlacedTotal;
-
-/// The effect id.
-pub const CROP_MARKS: &str = "cropMarks";
 
 /// Is `e` a visible Crop Marks effect?
 pub(crate) fn draws_marks(e: &Effect) -> bool {
@@ -24,7 +22,7 @@ pub(crate) fn draws_marks(e: &Effect) -> bool {
 
 /// Does `n` carry a visible Crop Marks effect?
 pub fn has_crop_marks(n: &Node) -> bool {
-    n.appearance.effects.iter().any(draws_marks)
+    n.appearance.has_crop_marks()
 }
 
 /// Does `n` carry a visible Crop Marks effect whose marks go around its whole art, rather than
@@ -130,6 +128,7 @@ fn holds_type(n: &Node) -> bool {
 fn keeps_shape(n: &Node) -> bool {
     !crate::has_geometry(&n.appearance.effects)
         && !crate::has_pathfinder(n)
+        && !n.combines_letters()
         && !reshapes_type_path(n)
         && !n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && crate::has_geometry(i.effects()))
         && !n.clipping_path().is_some_and(|c| crate::clip::clip_takes_geometry(c, true))
@@ -303,13 +302,13 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
     };
     let symbol_reaches = |name: &str| symbols.has_effects(name) || symbols.brush_width(name).is_some();
     // A type path without a fill or stroke that paints draws only what an effect such as a Rasterize
-    // on white paints.
+    // on white paints, and its own Crop Marks.
     let type_path_reaches = |path: &Node| {
         let effects = &path.appearance.effects;
         let object = if path.appearance.items.iter().any(crate::paints) {
             reaches(effects)
         } else {
-            crate::preview::needs_extent(&crate::raster_effects(effects))
+            has_crop_marks(path) || crate::preview::needs_extent(&crate::raster_effects(effects))
         };
         object || paints_past_marks(symbols, path)
     };
@@ -411,7 +410,14 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
-    g.extras_mut().attrs = object.extras_mut().attrs.take();
+    // The group carries the attributes. The object keeps tool data and slice options so the slice
+    // follows the object's bounds without the marks.
+    let slice = object.extras().slice.clone();
+    crate::reshape::move_attributes(&mut object, &mut g);
+    if slice.is_some() {
+        g.extras_mut().slice = None;
+        object.extras_mut().slice = slice;
+    }
     if let Some(ch) = g.children_mut() {
         *ch = vec![Arc::new(object), Arc::new(marks)];
     }
@@ -423,7 +429,7 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use serde_json::json;
-    use vectorcraft_doc::Appearance;
+    use vectorcraft_doc::{Appearance, SliceOptions};
 
     #[test]
     fn the_marks_surround_the_object_and_follow_it() {
@@ -450,6 +456,24 @@ mod tests {
         let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
         assert_eq!([art.visible, object.visible, marks.visible], [false, true, true]);
         assert_eq!([art.locked, object.locked, marks.locked], [true, false, false]);
+    }
+
+    #[test]
+    fn crop_marks_group_carries_attributes_and_the_object_keeps_its_slice() {
+        let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default_art());
+        n.edit_attrs(|attrs| {
+            attrs.svg_id = Some("art".into());
+            attrs.url = "https://example.com/art".into();
+        });
+        n.extras_mut().slice = Some(Box::new(SliceOptions { name: "art-slice".into(), ..Default::default() }));
+        n.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
+
+        let art = crop_marks_art(None, &n).unwrap();
+        let [object, _] = art.children().unwrap().as_slice() else { panic!() };
+        assert_eq!(art.extras().attrs, n.extras().attrs);
+        assert!(art.extras().slice.is_none());
+        assert_eq!(object.extras().slice, n.extras().slice);
+        assert!(object.extras().attrs.is_none());
     }
 
     /// A locked layer stays locked in the group with its marks.

@@ -20,7 +20,7 @@ use craft_geom::shapes::CornerKind as DocCornerKind;
 use egui::{Color32, Pos2, Response, vec2};
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, OrientedBox};
 use vectorcraft_tools::corners::CornerWidgetGeometry;
-use vectorcraft_tools::{blendwidget, objects_on_path, pie, sidewidget, typewidget};
+use vectorcraft_tools::{blendwidget, mockupwidget, objects_on_path, pie, sidewidget, typewidget};
 
 use super::BodyKind;
 use crate::VectorcraftApp;
@@ -351,6 +351,14 @@ impl ShapeWidgets {
             for w in blendwidget::BlendWidget::of(&st.doc, &st.selection, zoom, up) {
                 let filling = if w.control == blendwidget::BlendControl::Easing { Filling::Layer } else { Filling::Hollow };
                 marks.push(Mark::new(Form::Disc, filling, w.at, blendwidget::RADIUS_PX, layer(w.id)).joined(w.on));
+            }
+        }
+        if tool == "selection"
+            && let Some(w) = mockupwidget::MockupWidget::of(&st.doc, &st.selection)
+        {
+            for (handle, at) in w.handles.iter().rev() {
+                let form = if *handle == mockupwidget::MockupHandle::Artwork { Form::Diamond } else { Form::Square };
+                marks.push(Mark::new(form, Filling::Hollow, *at, mockupwidget::RADIUS_PX, layer(w.id)));
             }
         }
         if matches!(tool, "selection" | "objectsOnPath") {

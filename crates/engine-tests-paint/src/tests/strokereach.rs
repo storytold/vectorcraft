@@ -26,7 +26,7 @@ fn click(s: &mut Session, x: f64, y: f64) -> Vec<NodeId> {
     s.active().unwrap().selection.objects.clone()
 }
 
-/// The artboard after Fit to Selected Art (which fits the selection's visual bounds).
+/// The artboard after Fit to Selected Art, which takes in the whole stroke of the selection.
 fn fitted(s: &mut Session) -> craft_geom::Rect {
     s.execute("artboard.fitToSelection", &json!({})).unwrap();
     s.doc().unwrap().doc.artboards[0].rect

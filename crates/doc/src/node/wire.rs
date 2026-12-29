@@ -4,11 +4,21 @@ use super::ids::NodeId;
 use super::kind::NodeKind;
 use super::opacity::{Knockout, OpacityMask};
 use super::{Appearance, BlendMode, Deserialize, Node, PathData, Serialize, one, yes};
+use crate::source::{Chunks, need_memory};
 
 /// Field `name` of a [`Node`] written as `v`, or skipped. A function of its own, so the long field
 /// list stays one straight run of calls.
 fn write_field<S: serde::ser::SerializeStruct, T: Serialize + ?Sized>(st: &mut S, skip: bool, name: &'static str, v: &T) -> Result<(), S::Error> {
     if skip { st.skip_field(name) } else { st.serialize_field(name, v) }
+}
+
+impl Node {
+    /// The node that `v` holds. Outside this crate, use this instead of `serde_json::from_value`,
+    /// which compiles the reader of every object kind again in each crate that calls it.
+    #[inline(never)]
+    pub fn from_value(v: serde_json::Value) -> Result<Node, serde_json::Error> {
+        serde_json::from_value(v)
+    }
 }
 
 /// How a [`Node`] is written: the flat field list of the file format, in its order, borrowed from
@@ -37,7 +47,9 @@ impl Serialize for Node {
             e.auto_layer_name.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
+            is_default(&e.graph_axes),
             is_default(&e.graph_design_art),
+            e.filled_line.is_none(),
             is_default(&e.type_outlines),
             is_default(&e.pixelated),
             e.shaper.is_none(),
@@ -48,6 +60,7 @@ impl Serialize for Node {
             is_default(&self.bbox_angle),
             e.perspective.is_none(),
             e.dimension.is_none(),
+            e.mockup.is_none(),
             e.connector.is_none(),
             e.port_frame.is_none(),
             e.port_segment_delta.is_none(),
@@ -102,7 +115,9 @@ impl Serialize for Node {
         field!("auto_layer_name", &e.auto_layer_name);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
+        field!("graph_axes", &e.graph_axes);
         field!("graph_design_art", &e.graph_design_art);
+        field!("filled_line", &e.filled_line);
         field!("type_outlines", &e.type_outlines);
         field!("pixelated", &e.pixelated);
         field!("shaper", &e.shaper);
@@ -124,6 +139,7 @@ impl Serialize for Node {
         field!("bbox_angle", &self.bbox_angle);
         field!("perspective", &e.perspective);
         field!("dimension", &e.dimension);
+        field!("mockup", &e.mockup);
         field!("connector", &e.connector);
         field!("port_frame", &e.port_frame);
         field!("port_segment_delta", &e.port_segment_delta);
@@ -158,35 +174,81 @@ impl Serialize for Node {
     }
 }
 
-/// Most objects [`with_node_budget`] lets a document read: 4M (about 1 GB of the smallest
-/// objects), 512K in the web build. Paths have their own anchor budget
+/// Most objects one chunk of a document may hold when it is read ([`with_node_budget_in_chunks`]):
+/// 4M (about 1 GB of the smallest objects), 512K in the web build. Paths have their own anchor budget
 /// ([`craft_geom::path::MAX_READ_ANCHORS`]); this one bounds the objects themselves.
 pub const MAX_READ_NODES: usize = if cfg!(target_arch = "wasm32") { 512 << 10 } else { 4 << 20 };
 
+/// How many times the free memory is checked while as many objects as one chunk may hold are read, past
+/// the first chunk's.
+const MEMORY_CHECKS: usize = 8;
+/// About the memory an object takes with its paths, in bytes.
+const NODE_MEMORY: u64 = 1 << 10;
+
+/// The objects a read may still hold.
+#[derive(Clone, Copy)]
+struct NodeBudget {
+    left: usize,
+    /// The most objects of all the chunks.
+    max: usize,
+    /// The objects that are read before the free memory is checked: those of one chunk.
+    chunk: usize,
+}
+
+impl NodeBudget {
+    fn new(max: usize, chunk: usize) -> Self {
+        Self { left: max, max, chunk }
+    }
+
+    /// Takes one object. Past the first chunk's objects, the free memory has to have room for the next.
+    fn take<E: serde::de::Error>(mut self) -> Result<Self, E> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| E::custom(format!("the document has more than {} objects", self.max)))?;
+        let past = (self.max - self.left).saturating_sub(self.chunk);
+        let step = (self.chunk / MEMORY_CHECKS).max(1);
+        if past > 0 && (past - 1).is_multiple_of(step) {
+            need_memory(NODE_MEMORY.saturating_mul(step as u64)).map_err(E::custom)?;
+        }
+        Ok(self)
+    }
+}
+
 std::thread_local! {
-    /// Objects the document being read on this thread may still have, and the budget they come
-    /// from ([`with_node_budget`]).
-    static NODES_LEFT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    /// The budget of the document being read on this thread ([`with_node_budget`]).
+    static NODES_LEFT: std::cell::Cell<Option<NodeBudget>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run `f` (which reads nodes with serde) letting it read at most `max` objects together; reading
 /// more fails. A compressed file of repeated empty objects stays small while they take gigabytes
 /// once read, about 270 bytes each against some 50 in the file (#3587).
 pub fn with_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<(usize, usize)>);
+    with_node_budget_in_chunks(max, Chunks::default(), f)
+}
+
+/// [`with_node_budget`] for a document read in `chunks` of at most `max` objects each. Reading more
+/// objects than one chunk may hold also fails, with [`SourceError::Memory`]'s text, when the free memory
+/// has no room for them ([`need_memory`]).
+///
+/// [`SourceError::Memory`]: crate::source::SourceError::Memory
+pub fn with_node_budget_in_chunks<T>(max: usize, chunks: Chunks, f: impl FnOnce() -> T) -> T {
+    within(NodeBudget::new(chunks.count(max), max), f)
+}
+
+/// Run `f` with `budget`, and put the budget around it back.
+fn within<T>(budget: NodeBudget, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<NodeBudget>);
     impl Drop for Restore {
         fn drop(&mut self) {
             NODES_LEFT.set(self.0);
         }
     }
-    let _restore = Restore(NODES_LEFT.replace(Some((max, max))));
+    let _restore = Restore(NODES_LEFT.replace(Some(budget)));
     f()
 }
 
 /// Give retained object metadata its own budget, with the same limit as the object list.
 pub(crate) fn with_separate_node_budget<T>(read: impl FnOnce() -> T) -> T {
-    let max = NODES_LEFT.get().map_or(MAX_READ_NODES, |(_, max)| max);
-    with_node_budget(max, read)
+    let budget = NODES_LEFT.get().map_or(NodeBudget::new(MAX_READ_NODES, MAX_READ_NODES), |b| NodeBudget::new(b.max, b.chunk));
+    within(budget, read)
 }
 
 /// A node's id, counting the node against [`with_node_budget`]. Every node has exactly one id, so
@@ -199,9 +261,8 @@ fn counted_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<NodeId, D::Error
 
 /// Count one object against [`with_node_budget`].
 fn count_one<E: serde::de::Error>() -> Result<(), E> {
-    if let Some((left, max)) = NODES_LEFT.get() {
-        let left = left.checked_sub(1).ok_or_else(|| E::custom(format!("the document has more than {max} objects")))?;
-        NODES_LEFT.set(Some((left, max)));
+    if let Some(budget) = NODES_LEFT.get() {
+        NODES_LEFT.set(Some(budget.take()?));
     }
     Ok(())
 }
@@ -268,7 +329,11 @@ pub(super) struct NodeWire {
     #[serde(default)]
     series_index: Option<u32>,
     #[serde(default)]
+    graph_axes: bool,
+    #[serde(default)]
     graph_design_art: bool,
+    #[serde(default)]
+    filled_line: Option<bool>,
     #[serde(default)]
     type_outlines: bool,
     #[serde(default)]
@@ -288,6 +353,8 @@ pub(super) struct NodeWire {
     perspective: Option<Box<crate::PerspectiveAttachment>>,
     #[serde(default)]
     dimension: Option<Box<crate::dimension::Dimension>>,
+    #[serde(default, deserialize_with = "crate::mockup::from_file")]
+    mockup: Option<Box<crate::mockup::MockupSpec>>,
     #[serde(default)]
     connector: Option<crate::connector::Connector>,
     #[serde(default)]
@@ -576,13 +643,16 @@ impl From<NodeWire> for Node {
             auto_layer_name: w.auto_layer_name,
             graph: w.graph,
             series_index: w.series_index,
+            graph_axes: w.graph_axes,
             graph_design_art: w.graph_design_art,
+            filled_line: w.filled_line,
             type_outlines: w.type_outlines,
             type_rows_below: 0..0,
             inline_art: false,
             operand_instance: false,
             outlined_text_stroke: false,
             shape_source: None,
+            woven: vec![],
             hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
@@ -604,6 +674,7 @@ impl From<NodeWire> for Node {
             slice: w.slice,
             perspective: w.perspective,
             dimension: w.dimension,
+            mockup: w.mockup,
             connector: w.connector,
             port_frame: w.port_frame,
             port_segment_delta: w.port_segment_delta,
@@ -667,6 +738,7 @@ impl From<NodeWire> for Node {
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
         };
         node.drop_marks_of_other_kinds();
+        crate::mockup::drop_unusable(&mut node);
         node
     }
 }

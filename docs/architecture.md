@@ -22,13 +22,17 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 | L2 | `brush`, `trace`, `text`, `effects`, `plugins`, `three-d` | Brushes; Image Trace; fonts, shaping (HarfRust, skrifa), bidi and layout; live effects and raster filters; WebAssembly plug-ins (wasmi); 3D geometry, projection and shading |
 | L2 | `engine-base` | the engine's error type, panic guard and description of a file format, and the folders automation may read and write, for the crates below the engine |
 | L3 | `render`, `svg`, `pdf`, `format`, `eps-read`, `eps`, `cad`, `metafile`, `cut` | document to pixels (`vello_cpu`, multithreaded); SVG, PDF, native JSON, EPS/PostScript (`eps-read` holds the reader with its own interpreter, `eps` the writers), DXF, EMF/WMF readers and writers |
+| L3 | `engine-art` | the layout refresh of edited type and the helpers that make, place and paint art, which the engine and the feature crates below it share |
+| L4 | `flatten` | art made plain: Flatten Transparency, and strokes, patterns, Repeats, symbols, envelopes and placed documents as plain art |
+| L4 | `graph` | the axes, labels and series art that Object › Graph draws from a graph's data |
 | L4 | `quicklook` | bounded extraction of a native file's embedded preview, scaled to a thumbnail |
 | L4 | `import` | image files and foreign drawings to art: PSD and its layers, JPEG 2000, JPEG XL, HEIF, AVIF, PCX, TGA, Pixar, `.pcraft`, CorelDRAW, FreeHand and Affinity |
+| L4 | `addons` | the part of the built-in add-ons that needs no session: cutting, packaging, print marks, cleanup, color masks and path tools |
 | L4 | `script` | what a script's run uses without a document: its limits, console, files, includes, dialogs, ScriptUI windows and option classes |
 | L4 | `text-import` | plain text, RTF and Word files to area type, with the pictures in a Word document |
 | L4 | `tools` | tool state machines: pointer events in, commands and overlays out (Pen, Direct Selection, smart guides…) |
 | L5 | `engine` | sessions, history (unlimited undo by structural sharing), selection, the command registry, file I/O |
-| L6 | `ui-egui`, `ui-dialogs`, `mcp`, `overlay-gpu` | the egui front end (menus, panels, dialogs, canvas, i18n); dialogs that reach the front end only through the `HostApp` trait; the MCP server (JSON-RPC over stdio); the wgpu drawing that inverts the colors under selected text |
+| L6 | `ui-egui`, `ui-dialogs`, `mcp`, `overlay-gpu` | the egui front end (menus, panels, dialogs, canvas, i18n); dialogs and panel modules that reach the front end only through the `HostApp` trait; the MCP server (JSON-RPC over stdio); the wgpu drawing that inverts the colors under selected text |
 | Apps and tooling | `apps/vectorcraft`, `apps/vectorcraft-cli`, `apps/vectorcraft-web`, `apps/vectorcraft-plugin-worker`, `apps/vectorcraft-ql`, `apps/vectorcraft-thumbnail-handler`, `xtask` | Desktop app (eframe, wgpu), CLI (`run`, `convert`, `info`, `bench`, `perf`, `mcp`), browser runner (WebGPU, WebGL2 fallback), plug-in worker, system preview and thumbnail helpers, build tooling |
 
 `testkit` holds test helpers (fixtures, generators, render comparison) and is only a dev-dependency.

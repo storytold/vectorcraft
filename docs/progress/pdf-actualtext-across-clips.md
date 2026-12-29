@@ -1,0 +1,1 @@
+PDF import divides `ActualText` over lines that are in different clips, transparency groups, blend modes or soft masks. Each line stays in the ones the file draws it in. Glyphs after a path or an image drawn in the span still get no text.

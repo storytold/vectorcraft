@@ -55,7 +55,9 @@ use vectorcraft_pdf::{
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::form;
+use crate::background::JobReply;
 use crate::file_asks::{self, Owner};
+use crate::menus::opt_text;
 use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers, PrinterOption};
 use crate::{VectorcraftApp, graphics};
@@ -569,14 +571,14 @@ fn last_paper(kept: &Map<String, Value>) -> PrintSettings {
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
 /// (default: [Default]).
 pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    let s = |k: &str| params.get(k).and_then(Value::as_str);
-    let (base, name, editing) = match s("name") {
+    let preset = opt_text(params, "preset")?.unwrap_or(DEFAULT_PRESET);
+    let (base, name, editing) = match opt_text(params, "name")? {
         Some(name) => {
             let p = app.session.prefs.print_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()));
             let p = p.ok_or_else(|| format!("no saved print preset named `{name}` ({DEFAULT_PRESET} is protected: start a new one from it)"))?;
             (p.name.clone(), p.name.clone(), p.name.clone())
         }
-        None => (s("preset").unwrap_or(DEFAULT_PRESET).to_string(), app.session.new_print_preset_name(), String::new()),
+        None => (preset.to_string(), app.session.new_print_preset_name(), String::new()),
     };
     let set = app.session.print_preset_settings(&base).ok_or_else(|| format!("no print preset named `{base}`"))?;
     start(app, PrintMode::PresetEditor, None, fields_of(&set)?, base, (editing, name))
@@ -784,17 +786,9 @@ fn discover(app: &mut VectorcraftApp) -> mpsc::Receiver<Vec<Printer>> {
     let (tx, rx) = mpsc::channel();
     match shared_printers(app) {
         Some(find) => {
-            let ctx = app.ui_ctx.clone();
-            app.jobs().spawn(
-                "printer-discovery",
-                Box::new(move || {
-                    // The dialog may have closed and dropped the receiver; nothing waits for the list then.
-                    let _ = tx.send(listed(find(), true));
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                }),
-            );
+            let reply = JobReply::new(tx, app.ui_ctx.clone());
+            // The dialog may close and drop the receiver before the list is ready.
+            app.jobs().spawn("printer-discovery", Box::new(move || reply.send(listed(find(), true))));
         }
         None => {
             // The receiver is held by the dialog, so the send cannot fail.
@@ -1160,6 +1154,17 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         Ok(_) => Some(tl!("Nothing to print")),
         Err(_) => Some(tl!("Can't print these settings: see the Summary")),
     };
+    // The chosen printer's driver, from the verdict the dialog's printer list prefetched: Send as
+    // PostScript is offered only where the driver reads it — or while it is already on, so a kept
+    // setting can be turned off when the driver cannot be read.
+    let send_as_postscript = d.settings["sendAsPostscript"].as_bool() == Some(true);
+    let driver_postscript = send_as_postscript
+        || on(dialogs, |p| p.state().settings.destination.clone()).is_some_and(|destination| match destination {
+            Destination::Printer(name) if !is_file(&name) => {
+                app.services.print.as_mut().and_then(|service| service.cached_postscript(Some(&name))).flatten() == Some(true)
+            }
+            _ => false,
+        });
     on(dialogs, |p| {
         let pending = open.discovery.is_some() || p.state().discovering();
         p.set_sheet(sheet);
@@ -1168,6 +1173,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         for (key, on) in postscript_companions(open.mode, &p.state().settings.destination, level2) {
             p.set_field(key, on.into());
         }
+        p.set_field(DRIVER_POSTSCRIPT, driver_postscript.into());
         p.set_message(message.map(Into::into));
     });
     write_summary(ctx, dialogs, open, pv, &d.settings, has_doc, changed);
@@ -1778,8 +1784,7 @@ fn save_preset(app: &mut VectorcraftApp, open: &Open, name: &str, settings: Valu
         json!({ "name": open.editing, "newName": name, "settings": settings })
     };
     let r = app.run("print.presets.save", p)?;
-    super::print_presets::open(app, r["name"].as_str());
-    Ok(())
+    super::print_presets::open(app, r["name"].as_str())
 }
 
 /// A `[x0, y0, x1, y1]` array as a rectangle.
@@ -2084,6 +2089,8 @@ fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
 /// Set by the pump while the Printer is PostScript File (or a preset is edited, which keeps them for it): Graphics ›
 /// Data Format takes input.
 const POSTSCRIPT_ON: &str = "__postscript.on";
+/// Set by the pump when the chosen printer's driver reads PostScript: Send as PostScript is offered.
+const DRIVER_POSTSCRIPT: &str = "__driver.postscript";
 /// Set by the pump while Graphics › Language level takes input: PostScript File without a PPD below Level 3.
 const POSTSCRIPT_LEVEL: &str = "__postscript.level";
 
@@ -2128,6 +2135,9 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
             .enabled_when("artboards", PrintArtboards::Range.id())
             .under_option(PrintArtboards::Range.id()),
         flag("skipBlank", tl!("Skip Blank Artboards")).enabled_when_in("artboards", [PrintArtboards::All.id(), PrintArtboards::Range.id()]),
+        flag("sendAsPostscript", tl!("Send as PostScript"))
+            .visible_when(DRIVER_POSTSCRIPT, true)
+            .tooltip(tl!("Send the job to this printer as RAW PostScript, so spot inks such as CutContour reach its RIP by name. The printer's Setup… settings and Printer Options do not apply.")),
         Param::section(tl!("Media")),
         // The web build reads no files by path: it has no PPD row.
         Param::new("ppd.path", tl!("PPD:"), ParamKind::text(""))

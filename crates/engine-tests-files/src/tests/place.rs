@@ -338,6 +338,18 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(none.prepare_place(&p).err().map(|e| e.to_string()), err(none.execute("file.place", &p)));
     let q = json!({"files": [p]});
     assert_eq!(none.prepare_place_queue(&q).err().map(|e| e.to_string()), err(none.execute("file.place.queue", &q)));
+    let mut s = session();
+    let wrong_paths = json!({"paths": "red.png", "files": [p]});
+    let wrong_files = json!({"paths": ["red.png"], "files": p});
+    for (q, message) in [(wrong_paths, "`paths` must be a list"), (wrong_files, "`files` must be a list")] {
+        let expected = s.execute("file.place.queue", &q).unwrap_err().to_string();
+        assert!(expected.contains(message), "{expected}");
+        assert_eq!(s.prepare_place_queue(&q).err().map(|e| e.to_string()), Some(expected));
+    }
+    let q = json!({"path": "red.png", "dataBase64": 5});
+    let expected = s.execute("file.place", &q).unwrap_err().to_string();
+    assert!(expected.contains("`dataBase64` must be a string"), "{expected}");
+    assert_eq!(s.prepare_place(&q).err().map(|e| e.to_string()), Some(expected));
 }
 
 /// Replace swaps the object selected when Place started, even when another one is selected by the
@@ -1608,6 +1620,22 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     let read = c.prepare_place_queue(&none).unwrap().read().unwrap();
     assert!(c.place_queue_read(read).unwrap_err().to_string().contains("not a format"));
     assert_eq!(c.tool_id(), "selection");
+}
+
+/// A saved `file.place.queue` step plays with a key the command does not read, whatever its type. The same step run now
+/// is refused.
+#[test]
+fn a_saved_place_queue_step_plays_with_a_key_it_does_not_read() {
+    let dir = vectorcraft_testkit::TempDir::new("place-queue-saved-key");
+    let path = dir.join("image.png");
+    std::fs::write(&path, png(40, 20, [9, 9, 9, 255], None)).unwrap();
+    let step = json!({"paths": [path.to_string_lossy()], "path": []});
+    let mut s = session();
+    let refused = s.prepare_place_queue(&step).map(drop).unwrap_err().to_string();
+    assert!(refused.contains("`path` must be a string"), "{refused}");
+    s.replay("file.place.queue", &step).unwrap();
+    assert_eq!(s.tool_id(), "place");
+    assert_eq!(s.tool_options()["names"], json!(["image.png"]));
 }
 
 #[test]

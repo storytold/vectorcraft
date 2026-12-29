@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
+use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Gradient, GradientStop, Paint};
 use vectorcraft_doc::inks::shown_gradient;
 use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer, TextKind, TextObject};
@@ -160,7 +161,14 @@ pub fn in_mode(color: Color, mode: ColorMode) -> Color {
 /// The full color of the spot or global swatch `name`, which a color linked to it is written by, and
 /// whether it is a spot color; `None` for another swatch, whose colors are written as plain colors.
 pub fn full_color(doc: &Document, name: &str) -> Option<(Color, bool)> {
-    let sw = doc.swatch(name).filter(|s| s.global || s.spot)?;
+    swatch_full_color(doc.swatch(name)?)
+}
+
+/// The full color and spot flag of a global or spot swatch with a solid color of its own.
+pub fn swatch_full_color(sw: &Swatch) -> Option<(Color, bool)> {
+    if !(sw.global || sw.spot) {
+        return None;
+    }
     let Paint::Solid { color, swatch: None, .. } = sw.paint else { return None };
     Some((color, sw.spot))
 }
@@ -359,9 +367,113 @@ pub fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
     vectorcraft_effects::DashPen::shortest_list(pattern, DASH_LIST)
 }
 
+/// The dash list `dash` is written as. Dashes aligned to corners fit a whole number of the list
+/// between them, so a shorter list that repeats alike would draw otherwise: theirs is held as it is
+/// or not at all.
+pub fn written_dashes(dash: &vectorcraft_doc::Dash) -> Option<&[f64]> {
+    let count = dash.pattern.len();
+    if dash.align_corners { matches!(count, 1..=4 | 6).then_some(&dash.pattern[..]) } else { dash_pattern(&dash.pattern) }
+}
+
 /// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.
 pub fn dash_fits(st: &StrokeLayer) -> bool {
     st.dash.as_ref().filter(|d| d.is_dashed()).is_none_or(|d| dash_pattern(&d.pattern).is_some())
+}
+
+/// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
+pub fn matrix(m: Affine) -> String {
+    let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
+    format!("[{}]", n.join(" "))
+}
+
+/// `v` rounded to ten decimals, without trailing zeros (0 when not finite).
+pub fn precise(v: f64) -> String {
+    let r = (v * 1e10).round() / 1e10;
+    if !r.is_finite() {
+        return if v.is_finite() { format!("{}", v + 0.0) } else { "0".into() };
+    }
+    format!("{}", r + 0.0)
+}
+
+/// The operator that paints fills (with `stroke`, strokes) with the pattern defined as `name`, placed by `m` (the
+/// pattern's space, y up from the lower left corner of its tile → art space): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p`,
+/// `P` for strokes (§5.4).
+pub fn pattern_paint(name: &str, m: Affine, stroke: bool) -> String {
+    format!("{} 0 0 1 1 0 0 0 0 0 {} {}\n", ps::bytes(name.as_bytes()), matrix(m), if stroke { 'P' } else { 'p' })
+}
+
+/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
+/// space with y down from the tile's upper left corner, and back: it is its own inverse.
+pub fn tile_flip(height: f64) -> Affine {
+    Affine::translate((0.0, height)) * Affine::FLIP_Y
+}
+
+/// Can the pattern placement `xf` be inverted: are its numbers and its determinant finite, and is the
+/// determinant not too small?
+pub(crate) fn pattern_inverts(xf: Affine) -> bool {
+    let det = xf.determinant();
+    xf.is_finite() && det.is_finite() && det.abs() >= 1e-12
+}
+
+/// Does the pattern placement `xf` flatten the tile to a line or a point, so that the pattern paints
+/// nothing? Files have such a matrix (`[0 0 0 0 x y]`) for a pattern whose scale was never set, and
+/// the canvas draws nothing for it.
+pub(crate) fn pattern_paints_nothing(xf: Affine) -> bool {
+    xf.is_finite() && xf.determinant() == 0.0
+}
+
+/// `placed`, the pattern placement `xf` carried into another space, still flat when `xf` is. Rounding
+/// can turn a flat placement into a thin sliver that paints, as it is carried or as it is written:
+/// it then becomes a point at its origin. The `placed` of an `xf` that is not flat is unchanged,
+/// however thin: its pattern paints.
+pub fn keep_flat(xf: Affine, placed: Affine) -> Affine {
+    let stays = pattern_paints_nothing(placed) && pattern_paints_nothing(matrix_as_written(placed));
+    if !pattern_paints_nothing(xf) || !placed.is_finite() || stays {
+        return placed;
+    }
+    let [.., x, y] = placed.as_coeffs();
+    Affine::new([0.0, 0.0, 0.0, 0.0, x, y])
+}
+
+/// [`keep_flat`] for a placement read from a file, whose decimal numbers can be flat where the numbers
+/// read from them are not. A `placed` that can't be inverted, and whose determinant is only what
+/// rounding leaves of its two products, is flat too.
+pub(crate) fn keep_read_flat(xf: Affine, placed: Affine) -> Affine {
+    let [a, b, c, d, x, y] = placed.as_coeffs();
+    let products = (a * d).abs() + (b * c).abs();
+    let rounded = products.is_finite() && placed.determinant().abs() <= 8.0 * f64::EPSILON * products;
+    let flat = placed.is_finite() && !pattern_inverts(placed) && rounded;
+    keep_flat(if flat { Affine::new([0.0, 0.0, 0.0, 0.0, x, y]) } else { xf }, placed)
+}
+
+/// The matrix that writes a pattern placed by `xf`, in art drawn through `to_art`, from a tile
+/// `height` high with y up ([`tile_flip`]). A flat `xf` is written flat. `None` for a matrix that is
+/// not finite, and for an `xf` that paints and whose matrix can't be inverted once it is written.
+pub fn written_placement(xf: Affine, to_art: Affine, height: f64) -> Option<Affine> {
+    // Flattened before the flip, which would move a point's origin to the tile's other corner.
+    let m = keep_flat(xf, to_art * xf) * tile_flip(height);
+    let reads_back = if pattern_paints_nothing(xf) { written_places(m) } else { written_inverts(m) };
+    reads_back.then_some(m)
+}
+
+/// `m` with its numbers as they are written ([`matrix`]).
+fn matrix_as_written(m: Affine) -> Affine {
+    Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10))
+}
+
+/// Can `m`, which places a pattern swatch, still be inverted once it is written ([`matrix`])? Not
+/// where rounding widens or mirrors a nearly flat matrix: the written one has to cover from half to
+/// twice the area.
+pub fn written_inverts(m: Affine) -> bool {
+    let written = matrix_as_written(m);
+    pattern_inverts(written) && (0.5..=2.0).contains(&(written.determinant() / m.determinant()))
+}
+
+/// Does a fill or stroke whose pattern is placed by `m` read back as it is once `m` is written
+/// ([`matrix`]): can the written matrix be inverted, or do both paint nothing? A matrix that only
+/// its rounding flattens does not: its pattern paints.
+fn written_places(m: Affine) -> bool {
+    written_inverts(m) || (pattern_paints_nothing(m) && pattern_paints_nothing(matrix_as_written(m)))
 }
 
 /// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.
@@ -370,7 +482,8 @@ pub fn plain_stroke(st: &StrokeLayer) -> bool {
 }
 
 /// The stroke's width, cap, join, miter limit and dashes: `w J j M d`. Callers check
-/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback.
+/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback. Where the
+/// alignment to corners isn't written, a list too long for it is written shortened.
 pub fn line_style(s: &mut String, st: &StrokeLayer) {
     let cap = match st.cap {
         LineCap::Butt => ps::LineCap::Butt,
@@ -382,13 +495,56 @@ pub fn line_style(s: &mut String, st: &StrokeLayer) {
         LineJoin::Round => ps::LineJoin::Round,
         LineJoin::Bevel => ps::LineJoin::Bevel,
     };
-    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| dash_pattern(&d.pattern).map(|p| (p, d.offset)));
+    let list = |d| written_dashes(d).or_else(|| dash_pattern(&d.pattern));
+    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| list(d).map(|p| (p, d.offset)));
     ps::push_line_style(s, st.width, cap, join, st.miter_limit, dash);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::Dash;
+
+    /// A placement that flattens its pattern is written and stays flat in another space, and one that
+    /// only the written digits flatten is not written. A swatch's has to be invertible.
+    #[test]
+    fn a_flat_pattern_placement_is_written_and_a_rounded_one_is_not() {
+        let (point, line) = (Affine::new([0.0, 0.0, 0.0, 0.0, 5.0, 6.0]), Affine::new([0.3, 0.7, 0.6, 1.4, 5.0, 6.0]));
+        // Turned by 0.1, the determinant of the long one is rounded past the least that inverts.
+        let long = Affine::new([100.0, 200.0, 300.0, 600.0, 5.0, 6.0]);
+        for flat in [point, line, long] {
+            for space in [Affine::IDENTITY, Affine::rotate(0.1), Affine::rotate(0.5), Affine::scale(1.0 / 3.0)] {
+                let placed = keep_flat(flat, space * flat);
+                assert!(pattern_paints_nothing(placed) && written_places(placed) && !written_inverts(placed), "{flat:?} in {space:?}: {placed:?}");
+            }
+        }
+        // One that paints isn't flattened, and one out of range stays out of range.
+        let thin = Affine::scale_non_uniform(1.0, 1e-13);
+        let anisotropic = Affine::scale_non_uniform(1e7, 1e-7);
+        let nearly_collinear = Affine::new([1e6, 1e6, 1e6, 1000000.000000001, 0.0, 0.0]);
+        for paints in [thin, anisotropic, nearly_collinear] {
+            assert_eq!(keep_flat(paints, paints), paints);
+            assert_eq!(keep_read_flat(paints, paints), paints);
+        }
+        assert!(!written_places(thin));
+        // One that is flat but for its last digit is flat when a file gives it, and paints otherwise.
+        let last_digit = Affine::new([1.0, 1.0, 1.0, 1.0 + f64::EPSILON, 5.0, 6.0]);
+        assert_eq!(keep_read_flat(last_digit, last_digit), point);
+        assert_eq!(keep_flat(last_digit, last_digit), last_digit);
+        for space in [Affine::IDENTITY, Affine::rotate(0.1), Affine::rotate(0.5), Affine::scale(1.0 / 3.0)] {
+            assert_eq!(written_placement(last_digit, space, 10.0), None, "{space:?}");
+            assert!(written_placement(line, space, 10.0).is_some_and(pattern_paints_nothing), "{space:?}");
+        }
+        // GUARDS: the written digits of this one can be inverted, so it was written, mirrored.
+        let widened = Affine::new([1.0, 3.0, 1.0 / 3.0, 1.0 - f64::EPSILON / 2.0, 5.0, 6.0]);
+        assert!(widened.determinant() < 0.0 && matrix_as_written(widened).determinant() > 1e-12);
+        assert_eq!(written_placement(widened, Affine::IDENTITY, 10.0), None);
+        // A small one keeps its shape, and is written though it only inverts once it is rounded.
+        let small = Affine::scale(9.9999e-7);
+        assert!(!pattern_inverts(small) && written_inverts(small));
+        assert!(!written_places(keep_flat(point, Affine::translate((f64::INFINITY, 0.0)) * point)));
+        assert!(written_places(Affine::scale(1e-5)) && written_inverts(Affine::scale(1e-5)));
+    }
 
     /// Objects that share a gradient whose stops mix inks take the ramp converted for the first,
     /// and the ramps kept for them have no more stops than the cache holds.
@@ -430,5 +586,28 @@ mod tests {
         assert!(converted.stops[0].swatch.is_none());
         assert_eq!(cache.stop_count, 0);
         assert!(cache.ramps.is_empty());
+    }
+
+    /// A list aligned to corners is held at its own length of up to four or of six entries, and a longer
+    /// one that repeats still fits a line style that has no alignment. Other lists are shortened.
+    #[test]
+    fn aligned_dash_lists_keep_their_length() {
+        let twice = [3.0, 2.0, 3.0, 2.0];
+        let dash = |pattern: &[f64], align_corners| Dash { pattern: pattern.to_vec(), offset: 0.0, align_corners };
+        assert_eq!(written_dashes(&dash(&twice, true)), Some(&twice[..]));
+        assert_eq!(written_dashes(&dash(&twice, false)), Some(&twice[..2]));
+        assert_eq!(written_dashes(&dash(&twice.repeat(2), false)), Some(&twice[..2]));
+        assert_eq!(written_dashes(&dash(&twice.repeat(2), true)), None);
+        assert_eq!(written_dashes(&dash(&[1.0, 2.0, 3.0, 4.0, 5.0], true)), None);
+
+        let solid = vectorcraft_color::Paint::solid(Color::BLACK);
+        let stroke = |align| StrokeLayer { dash: Some(dash(&twice.repeat(2), align)), ..StrokeLayer::new(solid.clone(), 1.0) };
+        assert!(dash_fits(&stroke(true)));
+        let line = |align| {
+            let mut s = String::new();
+            line_style(&mut s, &stroke(align));
+            s
+        };
+        assert_eq!(line(true), line(false));
     }
 }

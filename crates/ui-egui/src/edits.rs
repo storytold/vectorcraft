@@ -584,7 +584,7 @@ pub(crate) fn end_preview(app: &mut VectorcraftApp, reason: CancelReason) {
     let keep = reason.document_moved() || reason == CancelReason::Removed;
     let ended = if keep { app.session.commit_interaction() } else { app.session.cancel_interaction() };
     if let Err(e) = ended {
-        app.ui.status = e.to_string();
+        app.status(e.to_string());
     }
     app.sync_views();
 }

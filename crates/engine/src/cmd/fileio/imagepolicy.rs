@@ -25,12 +25,13 @@ use craft_geom::FillRule;
 use image::DynamicImage;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Intent, Policy, ProfileKind};
-use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, tiff_is_rgb, untagged_cmyk_tiff, valid_icc};
+use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, untagged_cmyk_tiff, valid_icc};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
-use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, image_clip, png_with_clip, stored};
+use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
 use super::psdread::{NOT_CMYK, NOT_RGB};
-use super::{pcraftread, pcxread, psdread, pxrread, tgaread};
+use super::{pcxread, psdread, pxrread, tgaread};
 use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::{CMYK_BPC_WARNING, ProfileChoice, ProfileQuestion};
@@ -76,11 +77,14 @@ pub(crate) enum ImageProfile {
 impl ImageProfile {
     /// That of the images of `d`, the document that `file`, a raster image file of format `format`,
     /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
-    /// one. `None` for a file without images. Decodes no pixels.
-    pub(super) fn of(d: &Document, format: &str, file: &[u8]) -> Option<Self> {
+    /// one. `None` for a file without images. `stores_rgb` is what the reader of the file says
+    /// ([`super::Reading::stores_rgb`]). Decodes no pixels. Without `stores_rgb`, a file on disk is one
+    /// of a format whose first bytes tell about its colors, or of which this reads the parts that do.
+    pub(super) fn of(d: &Document, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<Option<Self>> {
         if d.images.is_empty() {
-            return None;
+            return Ok(None);
         }
+        let file = source.head();
         let blobs = || d.images.values().filter(|blob| !blob.is_separated());
         let mut cmyk = blobs().filter(|blob| blob.is_cmyk()).peekable();
         if cmyk.peek().is_some() {
@@ -91,31 +95,32 @@ impl ImageProfile {
                 let own = IccProfile::from_bytes(None, &icc).ok().filter(used)?;
                 Some(Self::Embedded { model: ColorMode::Cmyk, icc, own: Arc::new(own) })
             });
-            return Some(embedded.unwrap_or(Self::Missing(ColorMode::Cmyk)));
+            return Ok(Some(embedded.unwrap_or(Self::Missing(ColorMode::Cmyk))));
         }
         let mut rgb = blobs().filter_map(|blob| rgb_icc(&blob.bytes)).peekable();
         if rgb.peek().is_none() {
-            return Some(Self::Unasked);
+            return Ok(Some(Self::Unasked));
         }
         let embedded = rgb.find_map(|icc| {
             let own = usable_rgb(&icc).ok().filter(converts)?;
             Some(Self::Embedded { model: ColorMode::Rgb, icc, own: Arc::new(own) })
         });
-        let untagged = || match format {
+        if embedded.is_some() {
+            return Ok(embedded);
+        }
+        let untagged = match format {
+            _ if let Some(stores_rgb) = stores_rgb => stores_rgb,
             // An image without a profile from these readers may have been converted to sRGB from the
             // colors its file stores.
             "heif" | "avif" | "jpeg2000" | "jxl" => false,
-            "psd" | "psb" => psdread::untagged_rgb(file),
-            "pcraft" => pcraftread::untagged_rgb(file),
             // Grays that are read as RGB, and a BMP's profile, which its reader leaves out.
             "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),
-            "pcx" => !pcxread::is_gray(file),
+            "pcx" => !pcxread::is_gray(source)?,
             "pxr" => !pxrread::is_gray(file),
             "tga" => !tgaread::is_gray(file),
-            "tiff" => tiff_is_rgb(file),
             _ => true,
         };
-        Some(embedded.unwrap_or_else(|| if untagged() { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
+        Ok(Some(if untagged { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
     }
 
     /// The question about it under the working settings `working` (whether or not they ask it): none
@@ -783,7 +788,7 @@ fn is_cmyk_space(cms: &Cms, icc: &[u8]) -> bool {
 /// can't be read. Reads only the file's headers.
 pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageDecoder as _;
-    let mut decoder = image::ImageReader::new(vectorcraft_doc::cmyk::shown_image(bytes)?).with_guessed_format().ok()?.into_decoder().ok()?;
+    let mut decoder = vectorcraft_doc::cmyk::image_reader(bytes)?.into_decoder().ok()?;
     if !decoder.color_type().has_color() {
         return None;
     }
@@ -822,7 +827,7 @@ fn bmp_is_gray(file: &[u8]) -> Option<bool> {
 
 /// The RGB pixels of `blob`, as its file stores them.
 fn rgb_pixels(blob: &ImageBlob) -> std::result::Result<DynamicImage, &'static str> {
-    match vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_RASTER_ALLOC) {
+    match vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::raster_allowance(&blob.bytes)) {
         Ok(Some((pixels, _))) if pixels.color().has_color() => Ok(pixels),
         _ => Err(NOT_REWRITTEN),
     }

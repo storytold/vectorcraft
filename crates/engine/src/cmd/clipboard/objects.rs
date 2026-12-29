@@ -5,7 +5,9 @@
 //! carry (effects, brushes, width profiles, opacity masks, patterns, live objects, ...) is listed
 //! in the node's `requires` under a VectorCraft name no reader knows, so every reader draws the
 //! node's fallback: the node expanded as Object › Expand expands it, or, where that still holds
-//! something the core can't carry, a rendered PNG.
+//! something the core can't carry, a rendered PNG. A node without a fallback can't have `requires`, so
+//! a copy with an object that draws something and gets no fallback, in itself or in an object that
+//! holds it, goes without this format, and other apps paste one of the copy's other formats.
 //!
 //! Paste ([`from_objects`]) bakes each node's transform into its geometry (VectorCraft has no
 //! per-node transform; images keep theirs) and returns a [`Clipboard`] the existing paste path

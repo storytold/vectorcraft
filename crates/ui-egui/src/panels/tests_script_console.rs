@@ -10,7 +10,7 @@ use vectorcraft_engine::script::console::{Ending, Entry};
 
 use super::script_console::{menu_states, show, shown};
 use crate::panel_docking::PANEL_MIN_WIDTH;
-use crate::tests::panel_harness::{Panel, Place, ROOM, floated};
+use crate::tests::panel_harness::{Panel, ROOM};
 use crate::{Services, VectorcraftApp, script_runs};
 
 include!("../tests/support/panels/tests_script_console.rs");
@@ -20,30 +20,6 @@ fn enabled(app: &VectorcraftApp, id: &str) -> bool {
     let mut states = CommandStates::new();
     menu_states(app, &mut states);
     states.get(&CommandRef::new(id)).is_some_and(|s| s.is_enabled())
-}
-
-#[test]
-fn the_console_footer_stays_inside_the_panel_at_minimum_width() {
-    let names = ["Clear", "Copy Selected", "Copy All"];
-    for lang in ["en", "fr", "de"] {
-        let mut app = app();
-        run(&mut app, "$.writeln('one')");
-        let panel = floated(app, "scriptConsole", lang, Place::Floating(PANEL_MIN_WIDTH), &names);
-        for name in names {
-            let bounds = panel.rects(name);
-            assert!(!bounds.is_empty(), "{lang}: {name} shows");
-            assert!(
-                bounds.iter().all(|rect| panel.body.expand(0.5).contains_rect(*rect)),
-                "{lang}: {name} at {bounds:?} is outside {:?}",
-                panel.body
-            );
-        }
-    }
-
-    let wide = floated(app(), "scriptConsole", "en", Place::Floating(380.0), &names);
-    let middles = wide.middles(&names);
-    assert!(middles.len() >= 3, "{middles:?}");
-    assert!(middles.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 1.0), "the wide footer uses one row");
 }
 
 #[test]

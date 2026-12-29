@@ -1188,6 +1188,26 @@ fn touch_type_moves_a_right_to_left_character_along_its_line_and_up() {
 }
 
 #[test]
+fn touch_type_rotation_moves_the_next_character_by_the_advance_change() {
+    let mut s = session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 100, "y": 100, "text": "HHH", "size": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "kerning": 0})).unwrap();
+    let t = obj(&s, id);
+    let flat = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let before = glyph_pens(&s, id);
+    s.execute("text.touchType", &json!({"id": id.0, "start": 1, "rotation": 90})).unwrap();
+    let after = glyph_pens(&s, id);
+    let grown = t.runs[0].style.size - flat.glyphs[1].advance;
+    assert!(grown > 0.1);
+    assert!(near(moved_by(&before, &after, 0), (0.0, 0.0)));
+    assert!(near(moved_by(&before, &after, 2), (grown, 0.0)));
+    s.execute("text.touchType", &json!({"id": id.0, "start": 1, "dx": 5, "dy": 3})).unwrap();
+    let moved = glyph_pens(&s, id);
+    assert!(near(moved_by(&after, &moved, 1), (5.0, -3.0)));
+    assert!(near(moved_by(&after, &moved, 2), (0.0, 0.0)));
+}
+
+#[test]
 fn touch_type_scales_and_rotates_one_character() {
     let mut s = session();
     let id = NodeId(s.execute("text.create", &json!({"x": 100, "y": 100, "text": "Type", "size": 40})).unwrap()["id"].as_u64().unwrap());
@@ -2856,14 +2876,67 @@ fn area_type_from_a_circle_keeps_glyphs_inside() {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert!(lay.lines.len() > 5);
     let c = Point::new(220.0, 220.0);
+    // A line has the room from nine tenths of its cap height, more than 0.59 em, down to its baseline.
+    let up = 0.59 * t.first_style().size;
     for g in lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()) {
-        let l = &lay.lines[g.line];
-        for q in [Point::new(g.origin.x, l.baseline - l.ascent), Point::new(g.origin.x + g.advance, l.baseline + l.descent)] {
-            assert!((t.xf * q - c).hypot() <= 120.5, "{q:?}");
+        let baseline = lay.lines[g.line].baseline;
+        for y in [baseline - up, baseline] {
+            for q in [Point::new(g.origin.x, y), Point::new(g.origin.x + g.advance, y)] {
+                assert!((t.xf * q - c).hypot() <= 120.5, "{q:?}");
+            }
         }
     }
     assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
     assert!(s.execute("text.createInPath", &json!({"path": 9999})).is_err());
+}
+
+/// The baseline of the first line of type `id`.
+fn first_baseline(s: &Session, id: NodeId) -> f64 {
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(s, id));
+    lay.lines.first().map_or(f64::NAN, |l| l.baseline)
+}
+
+/// Type made in a circle stays at the circle's top when it is edited. A document saved without how
+/// its lines are measured has its first line lower, and keeps it there when the type is edited.
+#[test]
+fn editing_type_in_a_circle_leaves_its_first_line_where_it_is() {
+    let mut s = session();
+    let path = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 240, "height": 240})).unwrap()["id"].clone();
+    let text = vectorcraft_engine_placeholder();
+    let made = s.execute("text.createInPath", &json!({"path": path, "mode": "area", "text": text})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let edited = |s: &mut Session| {
+        let before = first_baseline(s, id);
+        s.execute("text.editRange", &json!({"id": id.0, "start": text.len(), "end": text.len(), "insert": "More."})).unwrap();
+        assert!((first_baseline(s, id) - before).abs() < 1e-6, "{} from {before}", first_baseline(s, id));
+        (before, obj(s, id).cap_height_lines)
+    };
+    let mut older = vectorcraft_doc::Document::clone(&s.doc().unwrap().doc);
+    let (new, on) = edited(&mut s);
+    assert!(on);
+    let Some(NodeKind::Text(t)) = older.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+    t.cap_height_lines = false;
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&older));
+    s.execute("document.open", &json!({"name": "older.vectorcraft", "dataBase64": data})).unwrap();
+    let (old, on) = edited(&mut s);
+    assert!(!on);
+    assert!(old > new, "{old} under {new}");
+}
+
+/// Area type is made with its lines measured by their cap height whichever command makes it; type
+/// on a path isn't area type.
+#[test]
+fn every_new_area_frame_measures_its_lines_by_their_cap_height() {
+    let mut s = session();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a", "area": {"width": 80, "height": 40}})).unwrap();
+    assert!(obj(&s, NodeId(made["id"].as_u64().unwrap())).cap_height_lines);
+    let point = text(&mut s, "Point");
+    assert!(!obj(&s, point).cap_height_lines);
+    s.execute("type.convertToAreaType", &json!({"ids": [point.0]})).unwrap();
+    assert!(obj(&s, point).cap_height_lines);
+    let path = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 90, "height": 90})).unwrap()["id"].clone();
+    let along = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "a"})).unwrap();
+    assert!(!obj(&s, NodeId(along["id"].as_u64().unwrap())).cap_height_lines);
 }
 
 fn vectorcraft_engine_placeholder() -> String {
@@ -3553,7 +3626,7 @@ fn touch_type_rtl_move_keeps_neighbors_and_undo_restores_the_original() {
 }
 
 #[test]
-fn touch_type_rtl_move_keeps_rotated_font_placement() {
+fn touch_type_rtl_moves_a_turned_character_without_pair_placement() {
     use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
     vectorcraft_text::FontDb::global().add_font(pair_kerning_font().unwrap());
     let mut s = session();
@@ -3569,7 +3642,7 @@ fn touch_type_rtl_move_keeps_rotated_font_placement() {
     let original = obj(&s, id);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &original);
     let glyph = lay.glyphs.iter().find(|g| g.byte == 4).unwrap();
-    assert!(glyph.rtl && glyph.width_start.abs() > 0.1, "fixture needs RTL font x-placement");
+    assert!(glyph.rtl && (glyph.xf * glyph.pivot).distance(glyph.xf * Point::ZERO) < 1e-6, "the rotated pair has no font offset");
     let before = glyph_pens(&s, id);
     s.execute("text.touchType", &json!({"id": id.0, "start": 4, "dx": 5, "dy": 3})).unwrap();
     let after = glyph_pens(&s, id);
@@ -3579,6 +3652,37 @@ fn touch_type_rtl_move_keeps_rotated_font_placement() {
     }
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(obj(&s, id), original);
+}
+
+/// One call that moves and turns a right-to-left character gives what a turn and then a move give.
+#[test]
+fn touch_type_rtl_moves_and_turns_a_character_in_one_call() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, RIGHT_TO_LEFT_OPTICAL_FAMILY, pair_kerning_font, right_to_left_optical_font};
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(right_to_left_optical_font().unwrap());
+    db.add_font(pair_kerning_font().unwrap());
+    let pens = |text: &str, font: &str, start: usize, calls: &[Value]| {
+        let mut s = session();
+        let created = s.execute("text.create", &json!({"x": 300, "y": 250, "text": text, "size": 100, "font": font}));
+        let id = NodeId(created.unwrap()["id"].as_u64().unwrap());
+        for call in calls {
+            let mut call = call.clone();
+            call["id"] = json!(id.0);
+            call["start"] = json!(start);
+            s.execute("text.touchType", &call).unwrap();
+        }
+        let raised = obj(&s, id).runs.iter().map(|r| r.style.baseline_shift.abs()).fold(0.0, f64::max);
+        assert!(raised < 1e-6, "nothing raises the character: {raised}");
+        glyph_pens(&s, id)
+    };
+    // The second font moves a character of a pair along the line when it kerns the pair.
+    for (text, font, bytes) in [("אבא", RIGHT_TO_LEFT_OPTICAL_FAMILY, [0, 2, 4]), ("\u{202e}SSS\u{202c}", PAIR_KERNING_FAMILY, [3, 4, 5])] {
+        let once = pens(text, font, bytes[1], &[json!({"dx": 5, "rotation": 90})]);
+        let twice = pens(text, font, bytes[1], &[json!({"rotation": 90}), json!({"dx": 5})]);
+        for byte in bytes {
+            assert!(near(moved_by(&twice, &once, byte), (0.0, 0.0)), "{font}, byte {byte}: {:?}", moved_by(&twice, &once, byte));
+        }
+    }
 }
 
 #[test]
@@ -3722,6 +3826,35 @@ fn a_fill_chosen_with_characters_selected_colours_only_them() {
     assert!(obj(&s, id).runs.iter().all(|r| r.style.fill == before));
 }
 
+/// A pattern swatch chosen for selected characters that have a pattern keeps that pattern's placement,
+/// as on a path (#1970).
+#[test]
+fn a_pattern_swatch_chosen_with_characters_selected_keeps_the_placement() {
+    let mut s = session();
+    for name in ["Dots", "Bars"] {
+        let tile = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"ids": [tile], "name": name, "edit": false})).unwrap();
+    }
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    click(&mut s, 50.0, 300.0);
+    let id = s.doc().unwrap().selection.objects[0];
+    s.tool_text("Sample Text", v).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 6}));
+    for (cmd, fill) in [("paint.setFill", true), ("paint.setStroke", false)] {
+        let paint = |s: &Session| {
+            let t = obj(s, id);
+            assert_eq!(t.runs[0].text, "Sample");
+            if fill { t.runs[0].style.fill.clone() } else { t.runs[0].style.stroke.clone() }
+        };
+        s.execute(cmd, &json!({"pattern": "Dots", "patternMatrix": [2, 0, 0, 2, 5, 7]})).unwrap();
+        let Paint::Pattern { xf, .. } = paint(&s) else { panic!("{cmd}: no pattern") };
+        assert_ne!(xf, craft_geom::Affine::IDENTITY);
+        s.execute(cmd, &json!({"swatch": "Bars"})).unwrap();
+        assert_eq!(paint(&s), Paint::Pattern { pattern: "Bars".into(), xf }, "{cmd}");
+    }
+}
+
 /// A fill or stroke that the characters selected with the Type tool have already records no undo
 /// step: the step to redo stays and the document stays unmodified.
 #[test]
@@ -3737,6 +3870,11 @@ fn a_fill_the_selected_characters_have_records_no_undo_step() {
     // A blue fill, undone, leaves a step to redo.
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
+    // A glyph choice on the S, in a run that goes on past it, as a file may have.
+    let id = s.doc().unwrap().selection.objects[0];
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+    text.runs[0].style.glyph_alternate = Some(vectorcraft_doc::GlyphChoice { ch: 'S', gid: 1, font: "Other".into(), version: String::new() });
     s.doc_mut().unwrap().mark_saved();
     let history = |s: &Session| {
         let st = s.doc().unwrap();
@@ -3747,6 +3885,11 @@ fn a_fill_the_selected_characters_have_records_no_undo_step() {
     s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     assert_eq!(history(&s), before);
+    // Part of the run has them too, and the run stays whole.
+    s.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!((history(&s), obj(&s, id).runs[0].text.as_str()), (before, "Sample"));
 }
 
 fn left(s: &Session, id: NodeId) -> f64 {

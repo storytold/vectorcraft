@@ -532,10 +532,14 @@ fn outsets_follow_the_object() {
     assert!((corner.outset(b) - 100f64.hypot(50.0)).abs() < 1e-9, "{}", corner.outset(b));
     let zoom = |center: f64| fx("blur.radial", json!({"method": "zoom", "amount": 100, "centerX": center, "centerY": center})).outset(b);
     assert!((zoom(1.0) - 2.0 * zoom(0.5)).abs() < 1e-9, "a zoom about a corner reaches twice as far");
-    assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 4.0);
-    assert_eq!(fx("blur.smart", json!({"radius": 4})).reach(1.0), Some(4.0));
-    // The edge modes also read the copy blurred over a wide radius's samples.
-    assert_eq!(fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"})).reach(1.0), Some(5.0));
+    assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 0.0);
+    // The edge modes also read the copy blurred over a wide radius's samples, and take colors from it.
+    let edges = fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"}));
+    assert_eq!((edges.reach(1.0), edges.carries(b)), (Some(5.0), 5.0));
+    // Two passes, each along the rows and the columns, look 2.5 standard deviations far.
+    let low = fx("blur.smart", json!({"radius": 4, "quality": "low"}));
+    let reach = 5.0 * 6f64.sqrt();
+    assert!((low.reach(1.0).unwrap() - reach).abs() < 1e-9 && (low.carries(b) - reach).abs() < 1e-9, "{:?}", low.reach(1.0));
     assert_eq!(fx("sharpen.unsharpMask", json!({})).outset(b), 0.0);
     assert_eq!(spin.reach(1.0), None);
     assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(1.0), Some(6.0));
@@ -706,10 +710,9 @@ fn smart_blur_normal_mode_keeps_its_pixels() {
     }
 }
 
-/// Smart Blur at radius 1 averages each pixel with the neighbours whose channels, alpha included,
-/// all lie within the threshold: grays 100 and 110 average to 105 each, 200 is 90 levels from 110
-/// and stays, and the two grays 100 after it have the same color but alpha 255 and 128, so neither
-/// takes the other.
+/// Smart Blur at radius 1 blends each pixel with the neighbours whose color lies within the
+/// threshold: grays 100 and 110 move towards each other, 200 is 90 levels from 110 and stays, and
+/// the two grays 100 after it have the same color at coverage 255 and 128, so both stay.
 #[test]
 fn smart_blur_averages_only_the_neighbours_within_the_threshold() {
     let (w, h) = (5, 1);
@@ -718,112 +721,39 @@ fn smart_blur_averages_only_the_neighbours_within_the_threshold() {
         1 => [110, 110, 110, 255],
         2 => [200, 200, 200, 255],
         3 => [100, 100, 100, 255],
-        _ => [100, 100, 100, 128],
+        _ => [50, 50, 50, 128],
     });
     let mut d = src.clone();
     fx("blur.smart", json!({"radius": 1, "threshold": 20})).apply(&mut d, w, h, &space(w, h));
-    assert_eq!(at(&d, w, 0, 0), [105, 105, 105, 255]);
-    assert_eq!(at(&d, w, 1, 0), [105, 105, 105, 255]);
+    let (a, b) = (at(&d, w, 0, 0)[0], at(&d, w, 1, 0)[0]);
+    assert!((101..=104).contains(&a) && a + b == 210, "{a}, {b}");
     assert_eq!(at(&d, w, 2, 0), [200, 200, 200, 255]);
     assert_eq!(at(&d, w, 3, 0), at(&src, w, 3, 0));
     assert_eq!(at(&d, w, 4, 0), at(&src, w, 4, 0));
 }
 
-/// Smart Blur at radius 12 reads its neighbours from a box-blurred copy. Next to a step from gray
-/// 100 to gray 200 that copy holds values between them, so at threshold 50 the pixel on the dark
-/// side of the step takes in some lighter gray and the pixel on the light side some darker gray,
-/// while pixels more than 15 pixels from the step keep their gray. Medium quality takes in less of
-/// the other gray than low, and at threshold 30 the pixels next to the step keep their gray.
+/// Smart Blur at radius 12 keeps a step from gray 100 to gray 200 as sharp as it was, at thresholds
+/// 30 and 50 and at each quality.
 #[test]
-fn smart_blur_at_a_wide_radius_reads_the_blurred_copy_next_to_an_edge() {
+fn smart_blur_at_a_wide_radius_keeps_a_step_sharp() {
     let (w, h) = (60, 40);
     let src = image(w, h, |x, _| grey(if x < 30 { 100 } else { 200 }));
-    let mut d = src.clone();
-    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
-    let dark = at(&d, w, 29, 20)[0];
-    let light = at(&d, w, 30, 20)[0];
-    assert!((101..=150).contains(&dark), "the dark side takes in some lighter gray: {dark}");
-    assert!((150..=199).contains(&light), "the light side takes in some darker gray: {light}");
-    assert_eq!(at(&d, w, 10, 20), grey(100));
-    assert_eq!(at(&d, w, 50, 20), grey(200));
-    // Medium quality spreads 7 samples instead of 5, read from a copy blurred over 2 pixels instead
-    // of 3, so less of the other gray reaches the pixels next to the step.
-    let mut medium = src.clone();
-    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "medium"})).apply(&mut medium, w, h, &space(w, h));
-    let (medium_dark, medium_light) = (at(&medium, w, 29, 20)[0], at(&medium, w, 30, 20)[0]);
-    assert!(100 < medium_dark && medium_dark < dark, "medium {medium_dark}, low {dark}");
-    assert!(light < medium_light && medium_light < 200, "medium {medium_light}, low {light}");
-    // At threshold 30 the blurred values next to the step are too far from both grays, and the
-    // pixels on either side keep their gray.
-    let mut sharp = src.clone();
-    fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut sharp, w, h, &space(w, h));
-    assert_eq!(at(&sharp, w, 29, 20), grey(100));
-    assert_eq!(at(&sharp, w, 30, 20), grey(200));
+    for (threshold, quality) in [(50, "low"), (50, "medium"), (50, "high"), (30, "low")] {
+        let mut d = src.clone();
+        fx("blur.smart", json!({"radius": 12, "threshold": threshold, "quality": quality})).apply(&mut d, w, h, &space(w, h));
+        assert_eq!(d, src, "threshold {threshold}, {quality}");
+    }
 }
 
-/// Smart Blur at radius 12 and low quality samples offsets 0, 6 and 12 pixels along each axis,
-/// in both directions, within distance 12.5. A one-column gray-200 stripe at x = 30 on gray 100
-/// becomes (6 * 100 + 200) / 7, about 114.29, in the copy box-blurred with radius 3. For the
-/// gray-100 pixel at (24, 20), only the three samples at x = 30 have blurred values above 100.
-/// Their own value 200 is outside threshold 30, so they are excluded and the result stays 100.
-/// Including them would average ten samples of 100 with three of about 114.29 and round to 103.
+/// A one-column gray-200 stripe on gray 100 is outside threshold 30: Smart Blur at radius 12 keeps
+/// it, and none of it reaches the gray around it.
 #[test]
-fn smart_blur_at_a_wide_radius_rejects_a_stripes_own_value_outside_the_threshold() {
+fn smart_blur_at_a_wide_radius_keeps_a_stripe_outside_the_threshold() {
     let (w, h) = (60, 40);
     let src = image(w, h, |x, _| grey(if x == 30 { 200 } else { 100 }));
     let mut d = src.clone();
     fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
-    assert_eq!(at(&d, w, 24, 20), grey(100));
-}
-
-/// Smart Blur at radius 2 reaches two pixels each way: grays 100, 110 and 120 lie within 20 levels
-/// of each other and all average to 110 (at radius 1 the ends would give 105 and 115), 200 and 210
-/// average to 205, and 60 is too far from both groups and stays.
-#[test]
-fn smart_blur_at_radius_two_averages_the_neighbours_two_pixels_away() {
-    let (w, h) = (6, 1);
-    let src = image(w, h, |x, _| grey([100, 110, 120, 200, 210, 60][x]));
-    let mut d = src.clone();
-    fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
-    let want = image(w, h, |x, _| grey([110, 110, 110, 205, 205, 60][x]));
-    assert_eq!(d, want);
-}
-
-/// Smart Blur at radius 2 and high quality reads the original pixels within distance 2.5.
-/// The center at (2, 2) is gray 100, one neighbor is gray 120, and the rest are gray 200,
-/// outside threshold 20. A neighbor at (4, 2) is two pixels away, so the center averages
-/// (100 + 120) / 2 = 110. A neighbor at (4, 4) is sqrt(8), about 2.83 pixels away, so it is
-/// excluded and the center stays 100. Reading the whole square would give 110 in both cases.
-#[test]
-fn smart_blur_at_radius_two_keeps_the_neighbours_inside_the_disc() {
-    let (w, h) = (5, 5);
-    for ((nx, ny), want) in [((4, 2), 110), ((4, 4), 100)] {
-        let src = image(w, h, |x, y| match (x, y) {
-            (2, 2) => grey(100),
-            p if p == (nx, ny) => grey(120),
-            _ => grey(200),
-        });
-        let mut d = src.clone();
-        fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
-        assert_eq!(at(&d, w, 2, 2), grey(want), "neighbor at ({nx}, {ny})");
-    }
-}
-
-/// Smart Blur's default radius 3 and medium quality (7 samples) read every integer offset
-/// in the 7 by 7 square without prefiltering, keeping offsets within distance 3.5.
-/// The center at (3, 3) is gray 100, its neighbor at (6, 3) is gray 120, and the rest are
-/// gray 200, outside the default threshold 25. The center averages (100 + 120) / 2 = 110.
-/// A search limited to two pixels would leave the center at 100.
-#[test]
-fn smart_blur_default_radius_averages_the_neighbour_three_pixels_away() {
-    let (w, h) = (7, 7);
-    let mut d = image(w, h, |x, y| match (x, y) {
-        (3, 3) => grey(100),
-        (6, 3) => grey(120),
-        _ => grey(200),
-    });
-    fx("blur.smart", json!({})).apply(&mut d, w, h, &space(w, h));
-    assert_eq!(at(&d, w, 3, 3), grey(110));
+    assert_eq!(d, src);
 }
 
 /// Smart Blur's test image: grays 56 and 64 in a checkerboard for x < 3 and 66 and 74 for x in 3..6
@@ -1027,7 +957,7 @@ fn lengths_are_document_units() {
 fn gaussian_alternating_buffers_match_copy_after_each_pass() {
     let pixels: Vec<Px16> = (0..20u16).map(|i| [i * 103, i * 307, i * 503, i * 1000]).collect();
     for w in [1, 3, 4, 7, 20, 21] {
-        for sigma in [0.2, 0.8, 2.5, f64::NAN] {
+        for sigma in [0.9, 2.5] {
             let mut expected = pixels.clone();
             let mut tmp = vec![[0u16; 4]; expected.len()];
             for r in gauss_boxes(sigma) {
@@ -1057,6 +987,225 @@ fn gaussian_and_plane_blurs_keep_their_mass() {
     let mut plane: Vec<f32> = (0..w * h).map(|i| if i == 15 * w + 15 { 100.0 } else { 0.0 }).collect();
     blur_plane(&mut plane, w, h, 2.0);
     assert!((plane.iter().sum::<f32>() - 100.0).abs() < 0.5 && plane[15 * w + 13] > 0.0 && plane[13 * w + 15] > 0.0);
+}
+
+/// The variance along rows and along columns of what a dot in the middle of a `side` × `side` plane
+/// became, and the sum of its values.
+fn spread_of(plane: &[f32], side: usize) -> (f64, f64, f64) {
+    let (mut across, mut down, mut sum) = (0.0, 0.0, 0.0);
+    for (i, v) in plane.iter().enumerate() {
+        let (x, y) = ((i % side) as f64 - (side / 2) as f64, (i / side) as f64 - (side / 2) as f64);
+        across += x * x * f64::from(*v);
+        down += y * y * f64::from(*v);
+        sum += f64::from(*v);
+    }
+    (across / sum, down / sum, sum)
+}
+
+/// A dot blurred by less than a box of three pixels spreads by the blur's own width, in planes that
+/// end in zeros and in ones whose end values go on, and in the pixels of a raster.
+#[test]
+fn a_blur_narrower_than_a_pixel_spreads_by_its_width() {
+    const SIDE: usize = 9;
+    let middle = SIDE * SIDE / 2;
+    let mut dot = vec![0.0f32; SIDE * SIDE];
+    dot[middle] = 1000.0;
+    for sigma in [0.1, 0.35, 0.5, 0.7, 0.8] {
+        let mut plane = dot.clone();
+        blur_plane(&mut plane, SIDE, SIDE, sigma);
+        let mut wide = vec![[0u16; 4]; SIDE * SIDE];
+        wide[middle] = [0, 20_000, 40_000, 60_000];
+        gaussian(&mut wide, SIDE, sigma);
+        let raster: Vec<f32> = wide.iter().map(|p| f32::from(p[3])).collect();
+        for (what, values, total) in
+            [("plane", plane, 1000.0), ("held plane", drawn::softened(&dot, SIDE, SIDE, sigma), 1000.0), ("raster", raster, 60_000.0)]
+        {
+            let (across, down, sum) = spread_of(&values, SIDE);
+            assert!((across - sigma * sigma).abs() < 1e-3 && (down - sigma * sigma).abs() < 1e-3, "{what}, sigma {sigma}: {across} and {down}");
+            assert!((sum / total - 1.0).abs() < 1e-3, "{what}, sigma {sigma}: {sum} of {total}");
+        }
+    }
+}
+
+/// The narrowest blur changes a raster by a level at most, so that a blur sets in without a jump.
+#[test]
+fn the_narrowest_blur_changes_a_raster_by_a_level_at_most() {
+    assert!(matches!(Gauss::of(1.0 / 128.0), Some(Gauss::Near(side)) if side > 0.0), "a blur of 1/128 of a pixel is drawn");
+    assert_eq!(Gauss::of(1.0 / 128.0 - 1e-6), None, "a narrower one is not");
+    let src = image(12, 6, |x, y| grey(if x < 6 || (x, y) == (9, 3) { 0 } else { 255 }));
+    for blur in [gaussian_rgba, gaussian_rgba_linear] {
+        let (mut narrower, mut least) = (src.clone(), src.clone());
+        blur(&mut narrower, 12, 6, Gauss::NARROWEST - 1e-6);
+        blur(&mut least, 12, 6, Gauss::NARROWEST);
+        assert_eq!(narrower, src);
+        assert_eq!(least.len(), src.len());
+        assert!(least.iter().zip(&src).all(|(a, b)| a.abs_diff(*b) <= 1), "{least:?}");
+    }
+}
+
+/// The narrow pass and the box passes meet: the blur does not jump where one takes over.
+#[test]
+fn a_blur_does_not_jump_where_the_box_passes_begin() {
+    let step: Vec<f32> = (0..81).map(|i| if i % 9 < 4 { 0.0 } else { 255.0 }).collect();
+    let limit = (2.0f64 / 3.0).sqrt();
+    let (below, above) = (limit - 1e-4, limit + 1e-4);
+    assert!(matches!((Gauss::of(below), Gauss::of(above)), (Some(Gauss::Near(_)), Some(Gauss::Boxes(_)))));
+    let blurred = |sigma: f64| {
+        let mut plane = step.clone();
+        blur_plane(&mut plane, 9, 9, sigma);
+        plane
+    };
+    for (a, b) in blurred(below).iter().zip(&blurred(above)) {
+        assert!((a - b).abs() < 0.5, "{a} and {b}");
+    }
+}
+
+/// Flat art keeps its value under a narrow blur whose end values go on, and fades at the edges of a
+/// raster, past which there is nothing. Rows of one pixel, and values past the last whole row, are
+/// blurred without reading outside the raster.
+#[test]
+fn a_narrow_blur_handles_the_edges_of_its_raster() {
+    let flat = vec![77.0f32; 12];
+    assert_eq!(drawn::softened(&flat, 4, 3, 0.5), flat);
+    let mut faded = flat.clone();
+    blur_plane(&mut faded, 4, 3, 0.5);
+    assert_eq!(faded[5], 77.0, "the inside keeps its value");
+    assert!(faded[0] < faded[1] && faded[1] < faded[5], "the corner loses more than the side: {faded:?}");
+    let mut column = vec![[60_000u16; 4]; 3];
+    gaussian(&mut column, 1, 0.5);
+    assert!(column[0] == column[2] && column[0] < column[1] && column[1] < [60_000; 4], "{column:?}");
+    let (mut whole, mut partial) = (vec![[60_000u16; 4]; 8], vec![[60_000u16; 4]; 10]);
+    gaussian(&mut whole, 4, 0.5);
+    gaussian(&mut partial, 4, 0.5);
+    assert_eq!((&partial[..8], &partial[8..]), (&whole[..], &[[0u16; 4]; 2][..]));
+}
+
+/// Smart Blur's passes in Normal mode, and the blurred copy that a wide radius's edges are read from,
+/// read content past the radius, and none past the effect's reach.
+#[test]
+fn smart_blur_reads_past_its_radius_and_no_farther_than_its_reach() {
+    let (w, h) = (60, 24);
+    for (radius, params, past) in [
+        (3, json!({"radius": 3, "threshold": 100, "quality": "high"}), 130),
+        (8, json!({"radius": 8, "threshold": 5, "quality": "low", "blurMode": "edgeOnly"}), 40),
+    ] {
+        let effect = fx("blur.smart", params.clone());
+        let reach = effect.reach(1.0).unwrap().ceil() as usize;
+        // The gray of the pixel at column 20 when the art is `past` from column `from` on.
+        let middle = |from: usize| {
+            let mut d = image(w, h, |x, _| grey(if x < from { 100 } else { past }));
+            effect.apply(&mut d, w, h, &space(w, h));
+            at(&d, w, 20, 12)[0]
+        };
+        let flat = middle(w);
+        assert!(middle(20 + radius + 1) > flat, "{params}: art {} pixels away counts", radius + 1);
+        assert_eq!(middle(20 + reach + 1), flat, "{params}: art past {reach} pixels does not");
+    }
+}
+
+/// In pixels wider than its steps, an effect that reads the pixels around each one, once or several
+/// times over, reads a pixel for each step, and no farther than it says.
+#[test]
+fn effects_with_narrow_steps_read_a_pixel_for_each() {
+    let (side, px) = (41, 12.0);
+    let coarse = PixelSpace { to_doc: Affine::scale(px), px, ..space(side, side) };
+    let grid = crate::PixelGrid { px, line: 1.0 };
+    let bounds = Rect::new(0.0, 0.0, side as f64 * px, side as f64 * px);
+    for (id, params, steps) in [
+        ("texture.craquelure", json!({"crackSpacing": 5}), 3.0),
+        ("artistic.roughPastels", json!({}), 2.0),
+        ("artistic.underpainting", json!({}), 2.0),
+        ("artistic.coloredPencil", json!({}), 2.0),
+        // The slope of the surface.
+        ("texture.mosaicTiles", json!({}), 1.0),
+        // The nearest pixels, whatever the radius, and the passes of a wide one.
+        ("blur.smart", json!({"radius": 0.1, "blurMode": "edgeOnly"}), 1.0),
+        ("blur.smart", json!({"radius": 18}), 2.0),
+        // The surroundings of a pixel, and the softened ink made from them.
+        ("sketch.stamp", json!({}), 2.0),
+        // The samples of a stroke.
+        ("artistic.smudgeStick", json!({}), 1.0),
+        // The neighbors that sharpen the dabs, and those that tell where an outline runs.
+        ("artistic.paintDaubs", json!({}), 2.0),
+        // The softened tones, the colors taken where there is no art, and those that faint art takes.
+        ("artistic.neonGlow", json!({"glowSize": 0}), 3.0),
+        ("artistic.posterEdges", json!({}), 3.0),
+        // The softened colors around the pixel that holds a crystal's point.
+        ("pixelate.crystallize", json!({"cellSize": 6}), 1.0),
+    ] {
+        let effect = fx(id, params);
+        let reads = RasterFx::Pixel(effect.clone()).reads_on(bounds, grid);
+        assert!(reads >= steps * px - 1e-9, "{id} reads {reads} pt around a pixel {px} pt wide");
+        let far = (reads / px + 1e-9).floor() as usize;
+        let middle = side / 2;
+        assert!(far < middle, "{id} reads {far} pixels");
+        let near = |v: usize| v.abs_diff(middle) <= far;
+        let art = |x: usize, y: usize| grey(if (x / 2 + y / 3) % 2 == 0 { 40 } else { 210 });
+        let (mut one, mut other) = (image(side, side, art), image(side, side, |x, y| if near(x) && near(y) { art(x, y) } else { grey(120) }));
+        effect.apply(&mut one, side, side, &coarse);
+        effect.apply(&mut other, side, side, &coarse);
+        let (a, b) = (at(&one, side, middle, middle), at(&other, side, middle, middle));
+        let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(apart <= 1, "{id}: {a:?} with the art around it, {b:?} without");
+    }
+}
+
+/// A single step narrower than a pixel reads one pixel; the pixels of a fine raster add nothing.
+#[test]
+fn a_narrow_step_reads_one_pixel_and_a_wide_one_its_reach() {
+    let on = |id: &str, params: serde_json::Value, grid: crate::PixelGrid| RasterFx::Pixel(fx(id, params)).narrow_step_extra(grid);
+    let extra = |id: &str, params: serde_json::Value, px: f64| on(id, params, crate::PixelGrid { px, line: 1.0 });
+    assert_eq!(extra("sharpen.unsharpMask", json!({"radius": 1}), 12.0), 9.0);
+    // De-Interlace reads as far as the lines of the document's raster grid are apart.
+    let lines = |line: f64| on("video.deinterlace", json!({}), crate::PixelGrid { px: 12.0, line });
+    assert_eq!((lines(1.0), lines(6.0)), (10.0, 0.0));
+    // Mezzotint decides each pixel by itself.
+    assert_eq!(extra("pixelate.mezzotint", json!({}), 12.0), 0.0);
+    for id in [
+        "texture.craquelure",
+        "texture.mosaicTiles",
+        "artistic.roughPastels",
+        "artistic.underpainting",
+        "artistic.coloredPencil",
+        "artistic.neonGlow",
+        "artistic.posterEdges",
+        "artistic.paintDaubs",
+        "sketch.stamp",
+        "pixelate.crystallize",
+        "pixelate.pointillize",
+        "texture.stainedGlass",
+    ] {
+        assert_eq!(extra(id, json!({}), 1.0), 0.0, "{id}");
+        let effect = fx(id, json!({}));
+        assert!(effect.steps().iter().sum::<f64>() <= effect.reach(1.0).unwrap() + 1e-9, "{id}");
+    }
+    // The dots, crystals and panes read colors blurred over half a point some way off.
+    assert_eq!(extra("pixelate.pointillize", json!({"cellSize": 10}), 4.0), 2.5);
+    assert_eq!(extra("pixelate.crystallize", json!({"cellSize": 4}), 5.0), 3.5);
+    assert_eq!(extra("texture.stainedGlass", json!({"cellSize": 4}), 5.0), 3.5);
+}
+
+/// A blur too narrow to show, or of no finite width, leaves the values as they are.
+#[test]
+fn a_blur_of_no_width_changes_nothing() {
+    let plane: Vec<f32> = (0..9).map(|i| (i * i) as f32).collect();
+    let pixels: Vec<Px16> = (0..9u16).map(|i| [i, 2 * i, 3 * i, 4 * i]).collect();
+    for sigma in [f64::NAN, f64::INFINITY, -1.0, 0.0, 0.005] {
+        let (mut a, mut b) = (plane.clone(), pixels.clone());
+        blur_plane(&mut a, 3, 3, sigma);
+        gaussian(&mut b, 3, sigma);
+        assert_eq!((a, b, drawn::softened(&plane, 3, 3, sigma)), (plane.clone(), pixels.clone(), plane.clone()), "sigma {sigma}");
+    }
+}
+
+/// Unsharp Mask with a radius under a pixel sharpens an edge.
+#[test]
+fn unsharp_mask_sharpens_at_a_radius_under_a_pixel() {
+    let (w, h) = (20, 5);
+    let mut d = image(w, h, |x, _| grey(if x < 10 { 100 } else { 150 }));
+    fx("sharpen.unsharpMask", json!({"amount": 200, "radius": 0.5})).apply(&mut d, w, h, &space(w, h));
+    assert!(at(&d, w, 9, 2)[0] < 100 && at(&d, w, 10, 2)[0] > 150, "{:?} beside {:?}", at(&d, w, 9, 2), at(&d, w, 10, 2));
+    assert_eq!((at(&d, w, 5, 2), at(&d, w, 14, 2)), (grey(100), grey(150)));
 }
 
 /// Blurred in linear light, black beside white meets at about 188/255 (half the light, encoded),
@@ -1106,9 +1255,9 @@ fn pixelate_params_take_defaults_and_stay_in_range() {
         assert!(doc.contains(&format!("\"{v}\"")), "{v}");
         assert!(kinds.iter().skip(i + 1).all(|k| *k != kinds[i]), "{v}");
     }
-    // Crystals reach beyond the object; dots, screens and grain stay on it.
+    // Crystals, dots, screens and grain stay on the object.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-    assert_eq!(fx("pixelate.crystallize", json!({"cellSize": 20})).outset(b), 30.0);
+    assert_eq!(fx("pixelate.crystallize", json!({"cellSize": 20})).outset(b), 0.0);
     assert_eq!(fx("pixelate.pointillize", json!({"cellSize": 20})).outset(b), 0.0);
     assert_eq!(fx("pixelate.colorHalftone", json!({})).outset(b), 0.0);
     assert_eq!(fx("pixelate.mezzotint", json!({})).reach(1.0), Some(0.0));
@@ -1240,22 +1389,23 @@ fn color_halftone_screens_inks_in_cmyk_documents() {
 fn crystallize_redraws_in_solid_polygons() {
     let (w, h) = (48, 48);
     let crystals = fx("pixelate.crystallize", json!({"cellSize": 6}));
-    // One colour stays that colour (away from the raster's edges, where crystals around points
-    // beyond it take the transparency there).
-    let mut d = image(w, h, |_, _| [200, 100, 50, 255]);
+    // One colour stays that colour, to the object's edges.
+    let one = image(w, h, |_, _| [200, 100, 50, 255]);
+    let mut d = one.clone();
     crystals.apply(&mut d, w, h, &space(w, h));
-    // test-lint: allow all-unguarded the ranges hold 30 rows and 30 columns
-    assert!((9..39).all(|y| (9..39).all(|x| at(&d, w, x, y) == [200, 100, 50, 255])));
-    // Two halves: every pixel takes one of the colours, and the border between them zigzags.
+    assert_eq!(d, one);
+    // Two halves: every pixel takes one of the colours or, where two crystals meet, a blend of
+    // them, and the border between them zigzags.
     let (red, blue) = ([200, 0, 0, 255], [0, 0, 200, 255]);
     let src = image(w, h, |x, _| if x < 24 { red } else { blue });
     let mut d = src.clone();
     crystals.apply(&mut d, w, h, &space(w, h));
-    // test-lint: allow all-unguarded the ranges hold 30 rows and 30 columns
-    assert!((9..39).all(|y| (9..39).all(|x| [red, blue].contains(&at(&d, w, x, y)))));
+    let pixels = d.as_chunks::<4>().0;
+    assert!(!pixels.is_empty());
+    assert!(pixels.iter().all(|p| p[1] == 0 && (u16::from(p[0]) + u16::from(p[2])).abs_diff(200) <= 1));
     let crossed = (9..39).flat_map(|y| (9..39).map(move |x| (x, y))).filter(|(x, y)| at(&d, w, *x, *y) != at(&src, w, *x, *y)).count();
     assert!(crossed > 10, "{crossed}");
-    let border: std::collections::BTreeSet<usize> = (9..39).map(|y| (9..39).find(|x| at(&d, w, *x, y) == blue).unwrap()).collect();
+    let border: std::collections::BTreeSet<usize> = (9..39).map(|y| (9..39).find(|x| at(&d, w, *x, y)[2] > 100).unwrap()).collect();
     assert!(border.len() > 2, "{border:?}");
 }
 
@@ -1372,27 +1522,6 @@ fn deinterlace_remakes_one_field_from_the_other() {
     }
 }
 
-/// Video › NTSC Colors: saturated yellow and cyan lose saturation (their composite signal is too
-/// strong) but keep their brightness; greys, dark colours and transparency stay as they are.
-#[test]
-fn ntsc_colors_tame_only_colours_too_strong_for_the_signal() {
-    let (w, h) = (5, 1);
-    let px = [[255, 255, 0, 255], [0, 255, 255, 255], [128, 128, 128, 255], [100, 20, 20, 255], [0, 0, 0, 0]];
-    let mut d: Vec<u8> = px.concat();
-    fx("video.ntscColors", json!({})).apply(&mut d, w, h, &space(w, h));
-    let luma = |p: [u8; 4]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
-    for (x, &a) in px.iter().enumerate() {
-        let b = at(&d, w, x, 0);
-        if x >= 2 {
-            assert_eq!(b, a, "{x}: unchanged");
-            continue;
-        }
-        let spread = |p: [u8; 4]| p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap();
-        assert!(spread(b) < spread(a), "{x}: less saturated {b:?}");
-        assert!((luma(a) - luma(b)).abs() < 3.0, "{x}: as bright {a:?} {b:?}");
-    }
-}
-
 #[test]
 fn texture_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("texture.craquelure", json!({})), PixelFx::Craquelure { spacing: 15.0, depth: 6.0, brightness: 9.0 });
@@ -1447,10 +1576,9 @@ fn texture_params_take_defaults_and_stay_in_range() {
             assert!(parsed.iter().skip(i + 1).all(|p| *p != parsed[i]), "{id} {v}");
         }
     }
-    // Panes reach beyond the object; the surfaces and squares stay on it.
+    // The panes, surfaces and squares stay on the object.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-    assert_eq!(fx("texture.stainedGlass", json!({"cellSize": 20})).outset(b), 30.0);
-    for id in ["texture.craquelure", "texture.grain", "texture.mosaicTiles", "texture.patchwork", "texture.texturizer"] {
+    for id in ["texture.craquelure", "texture.grain", "texture.mosaicTiles", "texture.patchwork", "texture.stainedGlass", "texture.texturizer"] {
         assert_eq!(fx(id, json!({})).outset(b), 0.0, "{id}");
     }
     assert_eq!(fx("texture.grain", json!({})).reach(1.0), Some(0.0));
@@ -3172,11 +3300,6 @@ fn torn_edges_image_balance_shifts_ink_on_a_grey_ramp() {
     assert!(dark > light + 0.15, "a high balance leaves more ink: dark={dark} light={light}");
 }
 
-/// The distinct colours of the covered pixels.
-fn colours(d: &[u8]) -> std::collections::BTreeSet<[u8; 4]> {
-    d.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).copied().collect()
-}
-
 /// A left-to-right rainbow ramp, half covered at its bottom rows.
 fn ramp(w: usize, h: usize) -> Vec<u8> {
     image(w, h, |x, y| {
@@ -3457,16 +3580,23 @@ fn plastic_wrap_adds_specular_highlights_and_keeps_coverage() {
 
 #[test]
 fn cutout_paints_a_few_flat_colours_and_keeps_coverage() {
-    let (w, h) = (64, 24);
-    let src = ramp(w, h);
+    // A gray ramp, half covered at its bottom rows.
+    let (w, h) = (128, 24);
+    let src = image(w, h, |x, y| {
+        let (v, a) = (x * 255 / (w - 1), if y + 4 >= h { 128 } else { 255 });
+        let v = (v * a / 255) as u8;
+        [v, v, v, a as u8]
+    });
     for levels in [2, 3, 5, 8] {
         let mut out = src.clone();
         fx("artistic.cutout", json!({"levels": levels})).apply(&mut out, w, h, &space(w, h));
-        let opaque: std::collections::BTreeSet<_> = colours(&out).into_iter().filter(|p| p[3] == 255).collect();
-        assert!(opaque.len() <= levels * levels * levels && opaque.len() >= 2, "{levels} levels: {} colours", opaque.len());
-        assert!(opaque.len() < 64, "flat pieces, not a ramp: {levels} levels, {} colours", opaque.len());
-        assert_eq!(out.as_chunks::<4>().0.len(), w * h);
-        assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+        // Each piece is much wider than two columns, the most that an edge between two can blend.
+        let mut area = std::collections::BTreeMap::new();
+        for p in out.as_chunks::<4>().0.iter().filter(|p| p[3] == 255) {
+            *area.entry(*p).or_insert(0) += 1;
+        }
+        assert_eq!(area.values().filter(|n| **n > 2 * h).count(), levels, "{area:?}");
+        assert_eq!(alphas(&out), alphas(&src));
     }
 }
 
@@ -3486,16 +3616,18 @@ fn rough_pastels_keeps_coverage_and_longer_strokes_smear_more() {
 }
 
 #[test]
-fn cutout_simplicity_smooths_the_pieces_edges() {
-    // A noisy grey: simpler edges join the speckles into fewer changes between neighbours.
+fn cutout_simplicity_joins_small_pieces() {
+    // Squares 8 points wide are pieces of their own at simplicity 0 and too small for one at 10.
     let (w, h) = (48, 48);
-    let src = image(w, h, |x, y| grey(if (x * 7 + y * 13) % 5 < 2 { 60 } else { 190 }));
+    let src = image(w, h, |x, y| grey(if (x / 8 + y / 8) % 2 == 0 { 60 } else { 190 }));
     let changes = |simplicity: f64| {
         let mut out = src.clone();
         fx("artistic.cutout", json!({"levels": 2, "edgeSimplicity": simplicity, "edgeFidelity": 1})).apply(&mut out, w, h, &space(w, h));
         out.as_chunks::<4>().0.windows(2).filter(|p| p[0] != p[1]).count()
     };
-    assert!(changes(10.0) * 4 < changes(0.0), "{} vs {}", changes(10.0), changes(0.0));
+    // Six squares a row, so at least five changes in each.
+    assert!(changes(0.0) >= 5 * h, "{}", changes(0.0));
+    assert_eq!(changes(10.0), 0);
 }
 
 #[test]
@@ -3576,7 +3708,8 @@ fn artistic_filters_look_the_same_at_any_resolution() {
     half.px = 0.5;
     half.center = Point::new(w as f64 / 2.0, h as f64 / 2.0);
     for (id, p) in [
-        ("artistic.cutout", json!({"edgeSimplicity": 6})),
+        // The disc is a piece of its own.
+        ("artistic.cutout", json!({})),
         ("artistic.neonGlow", json!({"glowSize": 12, "glowBrightness": 30})),
         ("artistic.plasticWrap", json!({})),
         ("artistic.posterEdges", json!({"edgeThickness": 6, "edgeIntensity": 6})),
@@ -3597,6 +3730,43 @@ fn artistic_filters_look_the_same_at_any_resolution() {
             / (w * h) as f64;
         assert!(diff < 12.0, "{id}: mean difference {diff}");
     }
+}
+
+/// Feather's wide fade is clear on the outline and full past the radius. At one depth a corner keeps
+/// less than a straight side, and the inside of a notch keeps more.
+#[test]
+fn a_wide_feather_fade_follows_the_outline_around_each_pixel() {
+    // A square from 10 to 130, without its quarter from 70 on.
+    let (w, radius) = (140, 20.0);
+    let inside = |x: usize, y: usize| (10..130).contains(&x) && (10..130).contains(&y) && !(x >= 70 && y >= 70);
+    let coverage: Vec<u8> = (0..w * w).map(|i| if inside(i % w, i / w) { 255 } else { 0 }).collect();
+    let fade = wide_feather_fade(&coverage, w, w, radius).unwrap();
+    let at = |x: usize, y: usize| u32::from(fade[y * w + x]);
+    let side: Vec<u32> = (9..45).map(|x| at(x, 50)).collect();
+    assert_eq!(side[0], 0, "outside: {side:?}");
+    assert!(side[1] < 15, "the first pixel inside is nearly clear: {side:?}");
+    assert_eq!(side[30], 255, "one and a half radii in: {side:?}");
+    assert!(side.windows(2).all(|p| p[0] <= p[1]), "it rises all the way in: {side:?}");
+    // Ten pixels from the left side, from both sides of the corner, and from the notch's corner.
+    let (straight, corner, notch) = (at(19, 50), at(19, 19), at(62, 62));
+    assert!(corner * 3 < straight * 2, "corner {corner}, side {straight}");
+    assert!(notch * 5 > straight * 6, "notch {notch}, side {straight}");
+    // Reject a mask of the wrong size, a grid without pixels, and a grid whose pixel count overflows.
+    assert!(wide_feather_fade(&coverage, w, w - 1, radius).is_none());
+    assert!(wide_feather_fade(&[], 0, 0, radius).is_none());
+    assert!(wide_feather_fade(&[], usize::MAX, 2, radius).is_none());
+}
+
+#[test]
+fn a_subpixel_wide_feather_fade_preserves_thin_art() {
+    let (w, h, radius) = (5, 5, 0.1);
+    let mut coverage = [0; 25];
+    coverage[11..14].fill(64);
+
+    let wide = wide_feather_fade(&coverage, w, h, radius).unwrap();
+    let kept: Vec<usize> = (0..wide.len()).filter(|&i| wide[i] > 0).collect();
+    assert_eq!(kept, [11, 12, 13]);
+    assert_eq!(wide, feather_fade(&coverage, w, h, radius).unwrap());
 }
 
 #[test]

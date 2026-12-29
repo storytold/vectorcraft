@@ -8,165 +8,28 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
-use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Paint, Swatch};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::super::super::appearance::{count_changed, series_children_in_paint_order, without_design_art};
 use super::super::super::edit::{outermost, refuse_symbol_part, roots_of};
 use super::super::super::graph::{
-    RowWrites, capture_line_row_writes, capture_series_opacity, capture_series_overprint, capture_series_top_paints, graph_line, is_series_group,
-    kept_graph_stroke, kept_line_rows, label_rows, line_slot, without_banded_series,
+    RowWrites, SeriesBands, SeriesCounts, capture_line_row_writes, capture_series_opacity, capture_series_overprint, capture_series_top_paints,
+    graph_line, in_graph, kept_graph_stroke, kept_line_rows, label_rows, line_slot, without_bands,
 };
 use super::super::super::overprint::edit_counted;
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
 use crate::{Result, Session};
 
-/// Document unknown key: the role table, `{role id: swatch name}`.
-pub(crate) const ROLES_KEY: &str = "packagingRoles";
+use vectorcraft_addons::packaging::roles::{ROLES_KEY, SET_ROLE, give_role, role_paint, unfit_swatch};
+pub(crate) use vectorcraft_addons::packaging::roles::{Role, RoleTable, role_swatch_edited};
+pub(super) use vectorcraft_addons::packaging::roles::{can_carry, editable_members, role_targets};
 
-const SET_ROLE: &str = "addon.packaging.setRole";
 const ROLES: &str = "addon.packaging.roles";
 const SET_ROLE_SWATCH: &str = "addon.packaging.setRoleSwatch";
-
-/// What a fold line does when the blank is cut and folded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
-    /// Separates the material.
-    Cut,
-    /// A fold.
-    Crease,
-    /// A fold cut part way through the board.
-    PartialCut,
-    /// A fold along a line of cuts.
-    Perforation,
-}
-
-impl Role {
-    pub(crate) const ALL: [Role; 4] = [Role::Cut, Role::Crease, Role::PartialCut, Role::Perforation];
-
-    /// The role's id in params and in the role table.
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Role::Cut => "cut",
-            Role::Crease => "crease",
-            Role::PartialCut => "partialCut",
-            Role::Perforation => "perforation",
-        }
-    }
-
-    /// The role's name, which is also its default swatch's name.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Role::Cut => "Cut",
-            Role::Crease => "Crease",
-            Role::PartialCut => "Partial Cut",
-            Role::Perforation => "Perforation",
-        }
-    }
-
-    pub(crate) fn from_id(id: &str) -> Option<Role> {
-        Role::ALL.into_iter().find(|r| r.id() == id)
-    }
-
-    /// The color a missing role swatch is made with (VectorCraft's own values): Cut 100% magenta,
-    /// Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan.
-    fn color(self) -> Color {
-        match self {
-            Role::Cut => Color::cmyk(0.0, 1.0, 0.0, 0.0),
-            Role::Crease => Color::cmyk(1.0, 0.0, 0.0, 0.0),
-            Role::PartialCut => Color::cmyk(0.0, 0.0, 1.0, 0.0),
-            Role::Perforation => Color::cmyk(0.5, 0.5, 0.0, 0.0),
-        }
-    }
-
-    fn index(self) -> usize {
-        Role::ALL.iter().position(|r| *r == self).unwrap_or(0)
-    }
-}
-
-/// The swatch each role is carried by, in [`Role::ALL`] order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RoleTable([String; 4]);
-
-impl RoleTable {
-    /// The document's role table, with each missing or damaged entry at its default. When a damaged
-    /// table names one swatch for two roles, the later role takes its default name instead, or
-    /// "Crease 2" and so on when an earlier role has that.
-    pub(crate) fn of(d: &Document) -> RoleTable {
-        let stored = d.unknown.get(ROLES_KEY).and_then(Value::as_object);
-        let mut names: Vec<String> = Vec::with_capacity(Role::ALL.len());
-        for r in Role::ALL {
-            let name = match stored.and_then(|m| m.get(r.id())).and_then(Value::as_str) {
-                Some(name) if !name.is_empty() && !names.iter().any(|n| n == name) => name.to_string(),
-                _ => {
-                    let base = r.name();
-                    std::iter::once(base.to_string())
-                        .chain((2..).map(|i| format!("{base} {i}")))
-                        .find(|n| !names.contains(n))
-                        .unwrap_or_else(|| base.to_string())
-                }
-            };
-            names.push(name);
-        }
-        RoleTable(Role::ALL.map(|r| names.get(r.index()).cloned().unwrap_or_else(|| r.name().to_string())))
-    }
-
-    /// The swatch of `role`.
-    pub(crate) fn swatch(&self, role: Role) -> &str {
-        self.0.get(role.index()).map_or("", String::as_str)
-    }
-
-    /// The role swatch `name` carries.
-    pub(crate) fn role_of_swatch(&self, name: &str) -> Option<Role> {
-        Role::ALL.into_iter().find(|r| self.swatch(*r) == name)
-    }
-
-    /// The role of object `n`: the role of the swatch its top stroke is painted with.
-    pub(crate) fn role_of(&self, n: &Node) -> Option<Role> {
-        if !can_carry(n) {
-            return None;
-        }
-        match &n.appearance.stroke()?.paint {
-            Paint::Solid { swatch: Some(name), .. } => self.role_of_swatch(name),
-            _ => None,
-        }
-    }
-
-    fn to_value(&self) -> Value {
-        Value::Object(Role::ALL.into_iter().map(|r| (r.id().to_string(), json!(self.swatch(r)))).collect::<Map<_, _>>())
-    }
-}
 
 /// The swatch names the role table stored in `d` holds: none while the roles have never been used.
 pub(crate) fn stored_role_swatches(d: &Document) -> impl Iterator<Item = &str> {
     d.unknown.get(ROLES_KEY).and_then(Value::as_object).into_iter().flat_map(Map::values).filter_map(Value::as_str)
-}
-
-/// Swatch `from` of `d` is now named `to`, and `global` says whether it is still a global color.
-/// A role it carried keeps it under the new name, as the strokes linked to it do; when it stopped
-/// being global, which unlinks those strokes, the role moves to a new name that `setRole` makes a
-/// swatch for. Another role that named `to` without such a swatch moves to a new name too, so no
-/// two roles share a swatch.
-pub(crate) fn role_swatch_edited(d: &mut Document, from: &str, to: &str, global: bool) {
-    let before = RoleTable::of(d);
-    let mut table = before.clone();
-    for r in Role::ALL {
-        let name = table.swatch(r).to_string();
-        let moved = if name == from && global {
-            Some(to.to_string())
-        } else if name == from || (name == to && from != to) {
-            Some(free_role_name(d, &table, r))
-        } else {
-            None
-        };
-        if let (Some(new), Some(slot)) = (moved, table.0.get_mut(r.index())) {
-            *slot = new;
-        }
-    }
-    if table != before {
-        d.unknown.insert(ROLES_KEY.to_string(), table.to_value());
-    }
 }
 
 /// Swatches `merged` of `d` were merged into swatch `kept`, and `linked` says whether their strokes
@@ -185,28 +48,6 @@ pub(crate) fn role_swatches_merged(d: &mut Document, merged: &[String], kept: &s
     d.unknown.insert(ROLES_KEY.to_string(), table.to_value());
 }
 
-/// A name for `role`'s swatch that no swatch, color group or other role of `table` uses: the
-/// role's name, else "Cut 2", "Cut 3"… The document holds finitely many names, so the search
-/// always ends at a free one.
-fn free_role_name(d: &Document, table: &RoleTable, role: Role) -> String {
-    let free = |n: &str| !d.swatch_name_taken(n) && Role::ALL.into_iter().all(|r| r == role || table.swatch(r) != n);
-    let base = role.name();
-    if free(base) {
-        return base.to_string();
-    }
-    (2usize..).map(|i| format!("{base} {i}")).find(|n| free(n)).unwrap_or_else(|| base.to_string())
-}
-
-/// Whether `n` can carry a role: a path (a live shape too) that is neither a clipping path nor a
-/// guide, or a compound path.
-pub(super) fn can_carry(n: &Node) -> bool {
-    match &n.kind {
-        NodeKind::Path { clipping, guide, .. } => !clipping && !guide,
-        NodeKind::Compound { .. } => true,
-        _ => false,
-    }
-}
-
 /// The objects a command that changes roles or angles takes for params `p`: `ids` (the outermost of
 /// them), or else the selection (as `selected_roots` takes it), with a path of a compound path that
 /// is locked or hidden, or in a locked or hidden group or layer, or on a locked artboard, left out
@@ -221,67 +62,6 @@ pub(super) fn taken_roots(s: &Session, p: &Value, command: &str) -> Result<(Vec<
     // An object inside another selected one is left out first, as it is from `ids`.
     let (kept, left) = editable_members(&st.doc, outermost(&st.doc, st.selection.in_paint_order(&st.doc)));
     Ok((roots_of(&st.doc, kept), left))
-}
-
-/// `ids` less the paths of compound paths among them that are locked or hidden (or in a locked or
-/// hidden group or layer, or on a locked artboard), and how many different ones were left out.
-pub(super) fn editable_members(d: &Document, ids: Vec<NodeId>) -> (Vec<NodeId>, usize) {
-    let ok = d.editable();
-    let member = |id: NodeId| d.parent_of(id).is_some_and(|p| matches!(d.node(p).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
-    let mut left = std::collections::HashSet::new();
-    let kept = ids
-        .into_iter()
-        .filter(|id| {
-            let out = member(*id) && !ok(*id);
-            if out {
-                left.insert(*id);
-            }
-            !out
-        })
-        .collect();
-    (kept, left.len())
-}
-
-/// The objects under the outermost objects `roots` that can carry a role, through groups and clip
-/// groups, each once, and
-/// how many of `roots` and their members can't (text, images, symbol instances and other objects).
-/// With `editable`, objects that are locked or hidden, are in a locked or hidden group or layer, or
-/// are on a locked artboard are left out and counted as skipped.
-pub(super) fn role_targets(d: &Document, roots: &[NodeId], editable: bool) -> (Vec<NodeId>, usize) {
-    fn walk(n: &Node, out: &mut Vec<NodeId>, skipped: &mut usize) {
-        match &n.kind {
-            NodeKind::Group { children, .. } => {
-                for c in children {
-                    // A group's clipping path draws no stroke: it is skipped.
-                    if matches!(c.kind, NodeKind::Path { clipping: true, .. }) {
-                        *skipped += 1;
-                    } else {
-                        walk(c, out, skipped);
-                    }
-                }
-            }
-            _ if can_carry(n) => out.push(n.id),
-            _ => *skipped += 1,
-        }
-    }
-    let (mut out, mut skipped) = (vec![], 0);
-    // A path of a compound path is painted with the compound's appearance: the compound takes the
-    // role. `roots` come from `checked_ids_or_selection`, which keeps only outermost objects, so a
-    // group and its member are never both roots.
-    let mut seen = std::collections::HashSet::new();
-    let compound_of = |id: NodeId| d.parent_of(id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
-    for n in roots.iter().map(|id| compound_of(*id).unwrap_or(*id)).filter(|id| seen.insert(*id)).filter_map(|id| d.node(id)) {
-        walk(n, &mut out, &mut skipped);
-    }
-    if editable {
-        // Named directly or not, a locked or hidden object, or one in a locked or hidden group or
-        // layer or on a locked artboard, stays as it is.
-        let ok = d.editable();
-        let before = out.len();
-        out.retain(|id| ok(*id));
-        skipped += before - out.len();
-    }
-    (out, skipped)
 }
 
 /// Every object of the document that can carry a role, through layers and groups.
@@ -305,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Fold Line",
             ["Object", "Plug-ins", "Packaging Tools"],
             None,
-            "{role: cut|crease|partialCut|perforation|none, ids?: [id…] (default: the selection), overprint?: bool (true)} give each path, compound path and live shape among the objects (through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) a fold line role: its top stroke is painted with the role's swatch (addon.packaging.roles) at 100% and shown, a path without a stroke gets a 1 pt stroke, and the stroke overprints, or with overprint: false does not. A missing role swatch is made as a global spot swatch (Cut 100% magenta, Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan, in the document's color mode; named \"Cut 2\" and so on, in the role table too, when a color group or a swatch that can't carry a role, such as a process color that is not global, has the name). none takes the role away: a role stroke keeps the color it shows, no longer linked to the swatch, and stops overprinting. A line keeps its own fold angle (addon.packaging.setFoldAngle) through a role change and through none. A graph keeps the paint and overprint of the stroke for a mark's whole series, and for its axis lines, tick marks and radar rings, when it is drawn again; a series that draws Filled Lines bands keeps no stroke, and giving its marks a role returns their IDs in notKept and a warning that the role is lost when the graph is drawn again. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped and counted. One undo step, none when nothing changes → {ids (the objects that can carry a role), changed (the number of target nodes changed), storedChanged (whether stored graph strokes change), skipped, notKept?, warning?}",
+            "{role: cut|crease|partialCut|perforation|none, ids?: [id…] (default: the selection), overprint?: bool (true)} give each path, compound path and live shape among the objects (through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) a fold line role: its top stroke is painted with the role's swatch (addon.packaging.roles) at 100% and shown, a path without a stroke gets a 1 pt stroke, and the stroke overprints, or with overprint: false does not. A missing role swatch is made as a global spot swatch (Cut 100% magenta, Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan, in the document's color mode; named \"Cut 2\" and so on, in the role table too, when a color group or a swatch that can't carry a role, such as a process color that is not global, has the name). none takes the role away: a role stroke keeps the color it shows, no longer linked to the swatch, and stops overprinting. A line keeps its own fold angle (addon.packaging.setFoldAngle) through a role change and through none. A graph keeps the paint and overprint of the stroke for a mark's whole series, and for its axis lines, tick marks and radar rings, when it is drawn again; it keeps no stroke for its Filled Lines bands and its drop shadows, and giving them a role returns their IDs in notKept and a warning that the role is lost when the graph is drawn again. The markers and legend swatch beside Filled Lines bands keep theirs, which becomes the stroke of the series' line when Filled Lines is turned off. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped and counted. One undo step, none when nothing changes → {ids (the objects that can carry a role), changed (the number of target nodes changed), storedChanged (whether stored graph strokes change), skipped, notKept?, warning?}",
             has_selection,
             set_role
         ),
@@ -314,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fold Lines",
             [],
             None,
-            "{ids?: [id…] (default: the selection)} the fold line roles → {roles: [{role: cut|crease|partialCut|perforation, name, swatch (the swatch that carries it), exists (the document has the swatch), count}], scope: ids|selection|document, selected (objects given or selected), foldLines, foldAngle, ownAngles, storedAngles}; count is how many of the paths, compound paths and live shapes among the objects (through groups, locked and hidden members included, each object once) have the role, or among every object of the document while nothing is selected and ids is left out. foldLines is how many of the Crease, Partial Cut and Perforation lines among them addon.packaging.setFoldAngle can change (those not locked or hidden; none while nothing is selected and ids is left out, or while the selection holds only a layer and objects in it), foldAngle the angle in degrees they all fold at (their own or their role's), null when they fold at different angles or there are none, ownAngles how many of them have an angle of their own, and storedAngles how many hold stored angle text, an angle or not, which setFoldAngle's reset: true removes",
+            "{ids?: [id…] (default: the selection)} the fold line roles → {roles: [{role: cut|crease|partialCut|perforation, name, swatch (the swatch that carries it), exists (the document has the swatch), count}], scope: ids|selection|document, selected (objects given or selected), foldLines, foldAngle, ownAngles, storedAngles}; count is how many of the paths, compound paths and live shapes among the objects (through groups, locked and hidden members included, each object once) have the role, or among every object of the document while nothing is selected and ids is left out. foldLines is how many of the Crease, Partial Cut and Perforation lines among them addon.packaging.setFoldAngle can change (those not locked or hidden; none while nothing is selected and ids is left out, or while the selection holds only a layer and objects in it), foldAngle the angle in degrees they all fold at (their own or their role's), null when they fold at different angles or there are none, ownAngles how many of them have an angle of their own, and storedAngles how many hold angle text or have a fold angle their graph stores for their series or line kind, both cleared by setFoldAngle with reset: true",
             has_doc,
             roles
         ),
@@ -341,113 +121,11 @@ fn role_param(p: &Value, cmd: &str, none: bool) -> Result<Option<Role>> {
     }
 }
 
-/// Why swatch `name` of `d` can't carry a role, if it can't.
-fn unfit_swatch(d: &Document, name: &str) -> Option<String> {
-    if name == REGISTRATION || name == "[None]" {
-        return Some(format!("`{name}` can't carry a role"));
-    }
-    let Some(sw) = d.swatch(name) else { return Some(format!("no swatch `{name}`")) };
-    match &sw.paint {
-        Paint::Solid { swatch: Some(_), .. } => Some(format!("`{name}` is a tint swatch: pick its base or another global or spot color")),
-        Paint::Solid { .. } if sw.global => None,
-        Paint::Solid { .. } => Some(format!("`{name}` is a process color: pick a global or spot color")),
-        _ => Some(format!("`{name}` isn't a color swatch")),
-    }
-}
-
-/// `role`'s swatch in `d`, made as a global spot swatch in the document's color mode when `d`
-/// lacks it → its paint at 100%. When a color group or a swatch that can't carry a role (a process
-/// color that is not global, a tint, a gradient) has the swatch's name, the swatch is made under a
-/// free name, which the role table then gives the role.
-fn role_paint(d: &mut Document, role: Role) -> Result<Paint> {
-    let mut table = RoleTable::of(d);
-    let current = table.swatch(role);
-    let taken = match d.swatch(current) {
-        Some(_) => unfit_swatch(d, current).is_some(),
-        None => d.swatch_name_taken(current),
-    };
-    if taken {
-        let free = free_role_name(d, &table, role);
-        if let Some(slot) = table.0.get_mut(role.index()) {
-            *slot = free;
-        }
-        d.unknown.insert(ROLES_KEY.to_string(), table.to_value());
-    }
-    let name = table.swatch(role);
-    if d.swatch(name).is_none() {
-        let model = d.color_mode.model();
-        let color = role.color();
-        let color = if color.model() == model {
-            color
-        } else {
-            let cms = vectorcraft_color::cms::active();
-            cms.convert(&color, model, cms.settings().intent)
-        };
-        d.swatches.push(Swatch { name: name.to_string(), paint: Paint::solid(color), global: true, spot: true });
-    }
-    if let Some(why) = unfit_swatch(d, name) {
-        return Err(bad(SET_ROLE, format!("{why} (the {} role's swatch; addon.packaging.setRoleSwatch picks another)", role.name())));
-    }
-    d.tint_paint(name, 1.0).ok_or_else(|| bad(SET_ROLE, format!("`{name}` isn't a global or spot color")))
-}
-
-/// Gives object `id` of `d` `role`'s `paint` (`None`: takes its role away) → the index of the stroke row it wrote when
-/// that row is shown, also when the row already looked that way.
-fn give_role(
-    d: &mut Document,
-    table: &RoleTable,
-    id: NodeId,
-    paint: Option<&Paint>,
-    overprint: bool,
-    bands: &mut HashMap<(NodeId, usize), bool>,
-) -> Option<usize> {
-    let had = table.role_of(d.node(id)?);
-    if paint.is_none() && had.is_none() {
-        let kept_role = match kept_graph_stroke(d, id, bands) {
-            Some(Paint::Solid { swatch: Some(name), .. }) => table.role_of_swatch(name),
-            _ => None,
-        };
-        kept_role?;
-        // A stale mark clears the graph's role without changing its own stroke.
-        let items = &d.node(id)?.appearance.items;
-        return items.iter().rposition(|it| !it.is_fill()).filter(|at| items.get(*at).is_some_and(AppearanceItem::visible));
-    }
-    let n = d.node_mut(id)?;
-    let mut a = (*n.appearance).clone();
-    match paint {
-        Some(paint) => {
-            a.set_stroke(paint.clone());
-            if let Some(st) = a.stroke_mut() {
-                if st.width <= 0.0 {
-                    st.width = 1.0;
-                }
-                // A hidden stroke would carry the role without drawing or printing the line.
-                st.visible = true;
-                st.overprint = overprint;
-            }
-        }
-        None => {
-            had?;
-            if let Some(st) = a.stroke_mut() {
-                if let Paint::Solid { color, .. } = st.paint {
-                    st.paint = Paint::solid(color);
-                }
-                st.overprint = false;
-            }
-        }
-    }
-    let row = a.items.iter().rposition(|it| !it.is_fill()).filter(|at| a.items.get(*at).is_some_and(AppearanceItem::visible));
-    if a != *n.appearance {
-        n.appearance = vectorcraft_doc::Shared::new(a);
-    }
-    row
-}
-
 /// Stores on their graphs the stroke paint and overprint that a role edit (from `before` to `d`) wrote to the series marks
 /// and graph lines of `written` (each with its topmost shown stroke row), so that they are there when a graph is drawn
 /// again. They are stored too when a mark or line already showed them. Giving a role preserves the line kind's finite
-/// positive weight or replaces a missing or zero weight in kept rows with the line's own weight. A series that draws Filled Lines bands
-/// stores no stroke paint, so the overprint it stores stays as it is. Returns whether what a graph stores changed.
+/// positive weight or replaces a missing or zero weight in kept rows with the line's own weight. `marks` leaves out Filled
+/// Lines bands, whose stroke a graph does not store ([`without_bands`]). Returns whether what a graph stores changed.
 fn keep_on_graphs(before: &Document, d: &mut Document, written: &[(NodeId, usize)], mut marks: Vec<NodeId>, gives: bool) -> bool {
     let mut graphs = HashSet::new();
     for id in marks.iter().copied().chain(written.iter().filter_map(|(id, _)| graph_line(d, *id).map(|(graph, _)| graph))) {
@@ -517,25 +195,10 @@ fn keep_on_graphs(before: &Document, d: &mut Document, written: &[(NodeId, usize
     })
 }
 
-fn excluded_marks<T: Eq + std::hash::Hash>(marks: Vec<T>, kept: Vec<T>) -> Vec<T> {
-    let kept: HashSet<T> = kept.into_iter().collect();
-    marks.into_iter().filter(|id| !kept.contains(id)).collect()
-}
-
-/// Whether a series' last mark is its legend swatch and draws the role stroke again.
-fn swatch_keeps_role(d: &Document, id: NodeId, table: &RoleTable) -> bool {
-    let Some(group) = d.parent_of(id).and_then(|id| d.node(id)) else { return false };
-    let Some(index) = group.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
-    let Some(g) = d.parent_of(group.id).and_then(|id| d.node(id)).and_then(|n| n.extras().graph.as_deref()) else { return false };
-    if group.children().and_then(|children| children.last()).is_none_or(|n| n.id != id) {
-        return false;
-    }
-    let nser = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    super::super::super::graph::has_swatch(g, nser, index)
-        && g.series_paints.get(index).and_then(|p| p.stroke.as_ref()).is_some_and(|paint| {
-            matches!(paint, Paint::Solid { swatch: Some(name), .. } if table.role_of_swatch(name).is_some())
-                && d.node(id).and_then(|n| n.appearance.stroke()).is_some_and(|stroke| &stroke.paint == paint)
-        })
+/// Whether object `id` loses its stroke when a graph around it is drawn again: the graph keeps another stroke, or none,
+/// for it ([`kept_graph_stroke`]). An object outside a graph keeps its own.
+fn loses_stroke(d: &Document, id: NodeId, bands: &mut SeriesBands, counts: &mut SeriesCounts) -> bool {
+    in_graph(d, id) && kept_graph_stroke(d, id, bands, counts) != d.node(id).and_then(|n| n.appearance.stroke()).map(|stroke| &stroke.paint)
 }
 
 fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
@@ -562,24 +225,25 @@ fn set_role(s: &mut Session, p: &Value) -> Result<Value> {
         // A role swatch made again (its strokes may still name it) is a change of its own.
         let made = (d.swatches.len(), d.unknown.get(ROLES_KEY).cloned()) != swatches;
         let table = RoleTable::of(d);
-        let mut bands = HashMap::new();
+        let mut bands = SeriesBands::new();
+        let mut counts = SeriesCounts::default();
         let written: Vec<(NodeId, usize)> =
-            ids.iter().filter_map(|id| Some((*id, give_role(d, &table, *id, paint.as_ref(), overprint, &mut bands)?))).collect();
+            ids.iter().filter_map(|id| Some((*id, give_role(d, &table, *id, paint.as_ref(), overprint, &mut bands, &mut counts)?))).collect();
         let mut marks = series_children_in_paint_order(d, &written.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        marks.retain(|id| d.parent_of(*id).and_then(|parent| d.node(parent)).is_some_and(|group| is_series_group(d, group)));
-        let kept = without_banded_series(d, marks.clone());
-        if role.is_some() {
-            not_kept = excluded_marks(marks, kept.clone()).into_iter().filter(|id| !swatch_keeps_role(d, *id, &table)).map(|id| id.0).collect();
-        }
+        marks.retain(|id| d.parent_of(*id).and_then(|parent| d.node(parent)).is_some_and(|group| counts.is_group(d, group)));
+        let marks = without_bands(d, marks, &mut bands, &mut counts);
         changed = count_changed(d, &before, &ids);
-        stored_changed = keep_on_graphs(&before, d, &written, kept, role.is_some());
+        stored_changed = keep_on_graphs(&before, d, &written, marks, role.is_some());
+        if role.is_some() {
+            not_kept = written.iter().filter(|(id, _)| loses_stroke(d, *id, &mut bands, &mut counts)).map(|(id, _)| id.0).collect();
+        }
         Ok(changed + usize::from(made) + usize::from(stored_changed))
     })?;
     let mut result =
         json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed, "storedChanged": stored_changed, "skipped": skipped });
     if !not_kept.is_empty() {
         result["notKept"] = json!(not_kept);
-        result["warning"] = json!("Filled Lines bands lose their fold line role when the graph is drawn again");
+        result["warning"] = json!("Filled Lines bands and drop shadows lose their fold line role when the graph is drawn again");
     }
     Ok(result)
 }
@@ -607,13 +271,14 @@ fn roles(s: &mut Session, p: &Value) -> Result<Value> {
     let mut counts = [0usize; 4];
     let editable = d.editable();
     let mut angles = super::angle::FoldAngles::default();
+    let mut series_counts = SeriesCounts::default();
     for n in ids.iter().filter_map(|id| d.node(*id)) {
         let Some(r) = table.role_of(n) else { continue };
         if let Some(c) = counts.get_mut(r.index()) {
             *c += 1;
         }
-        if left == 0 && angles_of_all && super::angle::folds(r) && editable(n.id) {
-            angles.add(n, r);
+        if left == 0 && angles_of_all && super::angle::folds(r) && editable(n.id) && super::angle::takes_edit(d, n, false, &mut series_counts) {
+            angles.add(d, n, r, &mut series_counts);
         }
     }
     if !whole && left > 0 {
@@ -754,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn filled_lines_warning_excludes_a_legend_swatch_that_keeps_the_role() {
+    fn filled_lines_warning_lists_only_the_marks_that_lose_the_role() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
         let csv = ",A\nOne,3\nTwo,5";
@@ -767,18 +432,15 @@ mod tests {
             group.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>()
         };
         let ids = marks(&s.doc().unwrap().doc);
-        assert!(ids.len() >= 2);
-        let swatch = *ids.last().unwrap();
+        assert_eq!(ids.len(), 4, "a band, two markers and the legend swatch");
         let result = s.execute(SET_ROLE, &json!({"role": "cut", "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
-        let excluded = result["notKept"].as_array().unwrap();
-        assert!(!excluded.is_empty());
-        assert!(!excluded.contains(&json!(swatch.0)));
+        assert_eq!(result["notKept"], json!([ids[0].0]), "the markers that already had the role keep it");
         assert!(result["warning"].is_string());
         s.execute("graph.setData", &json!({"id": graph.0, "csv": csv})).unwrap();
         let d = &s.doc().unwrap().doc;
-        let drawn = marks(d);
-        assert_eq!(RoleTable::of(d).role_of(d.node(*drawn.last().unwrap()).unwrap()), Some(Role::Cut));
-        assert!(drawn.iter().any(|id| RoleTable::of(d).role_of(d.node(*id).unwrap()).is_none()));
+        let table = RoleTable::of(d);
+        let drawn: Vec<_> = marks(d).into_iter().map(|id| table.role_of(d.node(id).unwrap())).collect();
+        assert_eq!(drawn, [None, Some(Role::Cut), Some(Role::Cut), Some(Role::Cut)], "what notKept says");
     }
 
     #[test]
@@ -850,7 +512,7 @@ mod tests {
         let id = group.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).unwrap().id;
         let before = d.clone();
         let paint = role_paint(d, Role::Cut).unwrap();
-        let row = give_role(d, &RoleTable::of(&before), id, Some(&paint), true, &mut HashMap::new()).unwrap();
+        let row = give_role(d, &RoleTable::of(&before), id, Some(&paint), true, &mut HashMap::new(), &mut SeriesCounts::default()).unwrap();
         let graph_before = d.node(graph).unwrap().extras().graph.clone();
         assert!(!keep_on_graphs(&before, d, &[(id, row)], Vec::new(), true));
         assert_eq!(d.node(graph).unwrap().extras().graph, graph_before);
@@ -893,35 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn excluded_marks_use_linear_membership_work_and_preserve_order() {
-        use std::cell::Cell;
-        use std::hash::{Hash, Hasher};
-        use std::rc::Rc;
-
-        #[derive(Clone)]
-        struct Mark(usize, Rc<Cell<usize>>);
-        impl PartialEq for Mark {
-            fn eq(&self, other: &Self) -> bool {
-                self.1.set(self.1.get() + 1);
-                self.0 == other.0
-            }
-        }
-        impl Eq for Mark {}
-        impl Hash for Mark {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.0.hash(state);
-            }
-        }
-
-        let comparisons = Rc::new(Cell::new(0));
-        let marks: Vec<_> = (0..4096).map(|id| Mark(id, comparisons.clone())).collect();
-        let kept = marks.iter().filter(|id| id.0 % 2 == 0).cloned().collect();
-        let excluded = excluded_marks(marks, kept);
-        assert_eq!(excluded.into_iter().map(|id| id.0).collect::<Vec<_>>(), (0..4096).filter(|id| id % 2 != 0).collect::<Vec<_>>());
-        assert!(comparisons.get() < 4096 * 16, "membership work stays proportional to the mark count");
-    }
-
-    #[test]
     fn stored_strokes_are_checked_only_for_stale_removal_and_cache_each_series() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
@@ -935,14 +568,15 @@ mod tests {
         let paint = role_paint(d, Role::Cut).unwrap();
         let table = RoleTable::of(d);
         let mut bands = HashMap::new();
-        assert!(give_role(d, &table, ids[0], Some(&paint), true, &mut bands).is_some());
+        let mut counts = SeriesCounts::default();
+        assert!(give_role(d, &table, ids[0], Some(&paint), true, &mut bands, &mut counts).is_some());
         assert!(bands.is_empty(), "assignment does not look up a stored stroke");
-        assert!(give_role(d, &table, ids[1], None, true, &mut bands).is_none());
+        assert!(give_role(d, &table, ids[1], None, true, &mut bands, &mut counts).is_none());
         assert_eq!(bands.len(), 1);
-        assert!(give_role(d, &table, ids[2], None, true, &mut bands).is_none());
+        assert!(give_role(d, &table, ids[2], None, true, &mut bands, &mut counts).is_none());
         assert_eq!(bands.len(), 1, "stale marks share the series check");
         bands.clear();
-        assert!(give_role(d, &table, ids[0], None, true, &mut bands).is_some());
+        assert!(give_role(d, &table, ids[0], None, true, &mut bands, &mut counts).is_some());
         assert!(bands.is_empty(), "a shown role does not look up a stored stroke");
     }
 }

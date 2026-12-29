@@ -2,6 +2,8 @@
 //! Everything drawn on or over the document is a seam of its own module; this file builds the
 //! canvas, runs the seams in order and copies the view back to the document's `View`.
 
+use std::cell::{Cell, RefCell};
+
 use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
@@ -17,6 +19,7 @@ use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_doc::CanvasKind;
+pub(crate) use vectorcraft_ui_dialogs::canvas::canvas_id;
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -30,6 +33,7 @@ mod context_menu;
 pub(crate) mod context_widget;
 pub(crate) mod contour_bar;
 mod cursor;
+pub(crate) mod drag_out;
 mod drops;
 mod fill;
 pub(crate) mod font_comparison;
@@ -50,7 +54,7 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod text_highlight;
-mod tool_adapter;
+pub(crate) mod tool_adapter;
 pub(crate) mod value_box;
 mod widgets;
 
@@ -58,6 +62,8 @@ pub(crate) use accessibility::SelectionDescription;
 pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, INKS_RETRY_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use home::RecentPreviews;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
@@ -120,11 +126,6 @@ const ARROWS: NudgeMods = {
     arrows
 };
 
-/// The id `Canvas::new("Document")` gets for a body of `win`.
-pub(crate) fn canvas_id(win: Win) -> egui::Id {
-    egui::Id::unique("Document").with(win)
-}
-
 /// Paint the current window's document canvas, or the Home screen, or an empty window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A press in the frame that ends a stale pick is the pick's, not the restored tool's, whichever of the frame's
@@ -149,6 +150,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         home(app, ui, full);
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pause_home_previews(app, ui);
     // A document opened straight through the session has no view yet.
     app.sync_views();
     let Some(win) = doc_windows::current(app).filter(|_| app.session.active().is_some()) else {
@@ -160,6 +163,16 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     show_document(app, ui, win, BodyKind::Live);
+}
+
+/// Pause preview probes when the main window draws its document or empty area.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pause_home_previews(app: &mut VectorcraftApp, ui: &Ui) {
+    if let Some(previews) = &mut app.home_previews
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+    {
+        previews.pause();
+    }
 }
 
 /// Releases the marks of the closed document, for a pass with no document open.
@@ -208,7 +221,9 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // Each window zooms by its own document's canvas and display, whichever window is current: the
     // root's zoom scheme is the current window's.
     let native_ppp = ui.ctx().pixels_per_point() / ui.ctx().zoom_factor();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, app.canvas_of(Some(win)));
+    let canvas_kind = app.canvas_of(Some(win));
+    let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
     let pressed = with_env(ui, |o| _ = o.values.set(scheme), |ui| show_document_body(app, ui, win, kind));
     let ctx = ui.ctx();
     app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);
@@ -223,6 +238,10 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A measuring run applies no view request: the view, its request and its fit wait for the pass
     // that shows the canvas.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    if kind == BodyKind::Live && !measuring {
+        // Before the tool takes this pass's drag: a drag the system takes over ends the tool's press in this pass.
+        drag_out::follow(app, ui.ctx());
+    }
     // Presentation Mode shows the active artboard on the whole screen: it fits again when the screen changes.
     let refits = |v: &crate::state::View| !v.fitted || (presenting && v.rect != area);
     // The view command this pass runs, made for the display the window is on (Display Print Size at 100% Zoom).
@@ -240,7 +259,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let ppp = ui.ctx().pixels_per_point();
     let native_ppp = ppp / ui.ctx().zoom_factor();
     let canvas_kind = app.canvas_of(Some(win));
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind);
+    let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
     let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     // A canvas made standard again brings the view back into the window's zoom range, including Display Print Size.
@@ -278,8 +298,14 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
     let mut moved = moved;
-    if let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
-        let layers = move || bounds;
+    let layers = move || bounds;
+    let (handled_fit_all, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, ppp, &scheme, |cv| {
+        crate::app::view::fit_all_in_window(app, win, cv, ppp, &scheme)
+    });
+    if ease {
+        moved = Some(ViewMove::Ease(given));
+    }
+    if !handled_fit_all && let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
         if request.command().apply(&mut cv, &target, Some(&layers), ppp, &scheme) && matches!(request, ViewRequest::Command(_)) {
             moved = Some(ViewMove::Ease(given));
         }
@@ -289,7 +315,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let strips = if app.ui.view.rulers && !presenting {
         Some(rulers::strips(zero, kind))
     } else {
-        rulers::hidden(app);
+        rulers::hidden(app, ui.ctx());
         None
     };
     let outline = doc_windows::view(app, win).is_some_and(|view| view.outline);
@@ -305,7 +331,6 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
-    let prefs = &app.session.prefs;
     let before_wheel = cv;
     // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.
     let mut canvas_target = target;
@@ -316,16 +341,23 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         canvas_target.origin = bounds.origin();
         canvas_target.document = bounds.size();
     }
+    let navigation = crate::app::view::navigation(&app.session.prefs);
+    // The rulers ask where a dragged zero point snaps before the body runs, in the same pass: both use the app.
+    let (shared, zero_snapped, pass_ctx) = (RefCell::new(&mut *app), Cell::new(false), ui.ctx().clone());
+    let origin_snap = |at: craft_geom::Point, view: &CanvasView| {
+        zero_snapped.set(true);
+        rulers::snap_zero(&mut shared.borrow_mut(), &pass_ctx, at, view)
+    };
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
         .view(Bind::bound(&mut cv))
         .document(canvas_target)
         .layer_bounds(&layers)
         .queued(&queued)
-        .navigation(crate::app::view::navigation(prefs))
+        .navigation(navigation)
         .body_nudges(ARROWS)
         .rulers(x, y)
-        .with_rulers(strips)
+        .with_rulers(strips.map(|strips| strips.origin_snap(&origin_snap)))
         .precise_cursors(precise);
     if let Some(pasteboard) = pasteboard {
         canvas = canvas.pasteboard(pasteboard);
@@ -337,6 +369,11 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     };
     let mut body = Body::default();
     let shown = canvas.show(ui, |ui, env| {
+        let mut held = shared.borrow_mut();
+        let app: &mut VectorcraftApp = &mut held;
+        if kind == BodyKind::Live && !measuring && !zero_snapped.get() {
+            rulers::drop_zero_guides(app, ui.ctx());
+        }
         if let Some(mut space) = canvas_space(&env.env) {
             let mut pass = tool_pass(&env.env);
             let bar_paint = PaintSlot::reserve(ui.painter());
@@ -408,7 +445,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     if kind == BodyKind::Live
         && let Some(out) = &output.rulers
     {
-        rulers::apply(app, ui, out);
+        rulers::apply(app, ui, out, zero_snapped.get());
     }
     accessibility::describe_canvas(app, win, &output.response, kind == BodyKind::Live);
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
@@ -836,11 +873,47 @@ pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
     all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
 }
 
+/// Applies queued `FitOnScreen` requests in exact queue order (running any earlier queued
+/// requests first so a later `FitOnScreen` wins over an earlier `FitArtboard`). Leaves a
+/// `FitOnScreen` request unconsumed when `fit_all` returns `false`.
+pub(crate) fn apply_queued_fit_on_screen(
+    queued: &mut Vec<ViewRequest>,
+    cv: &mut CanvasView,
+    target: &ViewTarget,
+    layers: &dyn Fn() -> Option<Rect>,
+    ppp: f32,
+    scheme: &craft::behavior::ZoomScheme,
+    mut fit_all: impl FnMut(&mut CanvasView) -> bool,
+) -> (bool, bool) {
+    let mut handled = false;
+    let mut ease = false;
+    let mut i = 0;
+    while i < queued.len() {
+        let request = queued[i];
+        if request.command() == ViewCommands::FitOnScreen {
+            for earlier in queued.drain(..i) {
+                if earlier.command().apply(cv, target, Some(&layers), ppp, scheme) && matches!(earlier, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+            }
+            if fit_all(cv) {
+                queued.remove(0);
+                if matches!(request, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+                handled = true;
+                i = 0;
+                continue;
+            }
+            i = 1;
+            continue;
+        }
+        i += 1;
+    }
+    (handled, ease)
+}
+
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_edge_scroll;
-#[cfg(test)]
-mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;

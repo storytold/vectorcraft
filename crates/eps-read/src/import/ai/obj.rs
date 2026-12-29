@@ -163,7 +163,7 @@ pub(crate) const SWATCH_NAMES_SHORTENED: &str = "swatch names past VectorCraft's
 /// with a hash of the whole name, so two long names that start alike stay apart. A shortened name is
 /// read as it is, so it stays the same when a file saved with it is opened again. A color whose own
 /// name is that text shares its swatch.
-pub(crate) fn short_swatch_name(name: &str) -> Option<String> {
+pub fn short_swatch_name(name: &str) -> Option<String> {
     if name.len() <= MAX_SWATCH_NAME {
         return None;
     }
@@ -397,6 +397,11 @@ impl Names {
         }
     }
 
+    /// `bytes` read as a name of any length, without a note.
+    pub(super) fn whole_bytes(&self, bytes: &[u8]) -> String {
+        self.encoding.decode(bytes).text
+    }
+
     /// `bytes` read as the name of a color swatch (see [`Names::swatch`]).
     pub(super) fn swatch_bytes(&mut self, bytes: &[u8]) -> String {
         let d = self.encoding.decode(bytes);
@@ -613,6 +618,8 @@ pub(super) struct Obj {
     pub partly_read: bool,
     /// The warnings about that art, given once the mask is known to be enabled.
     pub notes: Vec<&'static str>,
+    /// Where the ASCII85 data of a `/Binary` dictionary is in the editing data (the first).
+    pub data: Option<std::ops::Range<usize>>,
 }
 
 impl Obj {

@@ -28,6 +28,44 @@ fn assert_same(got: Affine, want: Affine, what: &str) {
     assert!(close, "{what}: {got:?}, expected {want:?}");
 }
 
+#[test]
+fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
+    use vectorcraft_doc::{Document, Scaling, pattern::place_art};
+
+    let doc = Document::new(120.0, 100.0);
+    let paths = |art: &Node| {
+        let mut paths = Vec::new();
+        art.walk(&mut |n| paths.extend(n.path_data().cloned()));
+        paths
+    };
+    let cases = [
+        ("distort.transform", json!({"rotate": 45}), Affine::scale_non_uniform(2.0, 1.0)),
+        ("warp.flag", json!({"bend": 50}), Affine::scale_non_uniform(-1.0, 1.0)),
+        ("distort.tweak", json!({"h": 27, "v": 14, "relative": true, "seed": 12}), Affine::scale_non_uniform(-1.0, 1.0)),
+        ("distort.freeDistort", json!({"corners": [[0, 0], [1, -0.6], [1, 1], [0, 1]], "version": 1}), Affine::scale_non_uniform(-1.0, 1.0)),
+    ];
+    for (id, params, placement) in cases {
+        let mut path = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
+        path.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        path.appearance.effects.push(fx(id, params));
+        let mut expected = crate::reshape::own_effects_art(Some(&doc), &path).unwrap();
+        let mut actual = crate::placed::materialize_path_effects(&path, &doc, placement).unwrap();
+        let scaling = Scaling { strokes: true, ..Default::default() };
+        place_art(&mut actual, placement, scaling);
+        place_art(&mut expected, placement, scaling);
+        follow_placement(&mut actual, placement, Later::NONE);
+        let expected_paths = paths(&expected);
+        assert!(!expected_paths.is_empty(), "{id}");
+        assert_eq!(paths(&actual), expected_paths, "{id}");
+        assert_eq!(actual.visual_bounds(), expected.visual_bounds(), "{id}");
+        assert_eq!(actual.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract, "{id}");
+    }
+
+    let mut path = Node::path(NodeId(32), triangle(30.0), Appearance::default_art());
+    path.appearance.effects.push(transform(json!({"rotate": 90})));
+    assert!(crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0)).is_none());
+}
+
 /// Under reflections and quarter turns a Transform effect does to the placed art what it does to
 /// the art of the file, about each reference point.
 #[test]
@@ -361,7 +399,7 @@ fn a_reference_point_after_a_distance_at_its_limit_keeps_the_box_of_the_file() {
     for a in turned_placements(false) {
         for reference in 0..9 {
             let turn = json!({"rotate": 30, "reference": reference});
-            let effects = [fx("blur.smart", json!({"radius": 100})), transform(turn.clone())];
+            let effects = [fx("blur.gaussian", json!({"radius": crate::GAUSSIAN_BLUR_MAX_RADIUS})), transform(turn.clone())];
             // The effect adds room in the file.
             if reference == 0 {
                 assert_ne!(draw(&effects, &file), draw(&[transform(turn)], &file));
@@ -522,6 +560,48 @@ fn a_move_map_from_a_file_is_limited() {
         let params = json!({"moveH": 1.0e300, "moveV": 1.0e300, "moveMap": map});
         assert_eq!(transform_affine(Rect::ZERO, &params, 0).translation().x, want, "{params}");
     }
+}
+
+/// Art that joins a document has the placed move of each Transform effect in its plain values, on
+/// fills, type paths and in opacity masks too. The effect does the same, unless Random takes its
+/// shares of the new values or the move is over the longest one. Other effects stay as they are.
+#[test]
+fn art_that_joins_a_document_has_plain_transform_effects() {
+    use vectorcraft_doc::color::Paint;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, OpacityMask};
+
+    let quarter = Affine::new([0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);
+    let random = placed(json!({"moveH": 40, "moveV": 6, "scaleH": 150, "random": true}), quarter);
+    assert!(random.get("moveMap").is_some() && random["scaleSharesSwapped"] == json!(true), "{random}");
+    let limited = json!({"moveH": 3.0, "moveV": 4.0, "moveMap": [2.0, 0.0, 0.0, 1.0e8]});
+    let other = json!({"x": 5, "moveMap": [1.0, 0.0, 0.0, 1.0]});
+    let square = |id: u64, effect: Effect| {
+        let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+        look.effects = vec![effect.clone()];
+        look.items[0].effects_mut().push(effect);
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+    };
+    let mut text = TextObject::point(Point::ZERO, "a", CharStyle::default());
+    text.type_path_paint = Some(Box::new(Appearance::clone(&square(1, fx("distort.transform", random)).appearance)));
+    let mut masked = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(square(3, fx("distort.transform", limited)), true)));
+    let mut art = Node::group(NodeId(4), vec![masked.into(), square(5, fx("stylize.dropShadow", other.clone())).into()]);
+    crate::plain_transforms(&mut art);
+
+    let effects = |look: &Appearance| [&look.effects[0], &look.items[0].effects()[0]].map(|e| e.params.clone());
+    let [masked, shadowed] = art.children().unwrap().as_slice() else { panic!("two members") };
+    let NodeKind::Text(t) = &masked.kind else { panic!("type") };
+    for e in effects(t.type_path_paint.as_deref().unwrap()) {
+        assert_eq!((e["moveH"].as_f64(), e["moveV"].as_f64()), (Some(-12.0), Some(80.0)), "{e}");
+        assert_eq!((e.get("moveMap"), e.get("scaleSharesSwapped"), &e["random"]), (None, None, &json!(true)), "{e}");
+    }
+    for e in effects(&masked.extras().mask.as_ref().unwrap().art.appearance) {
+        assert!(e.get("moveMap").is_none(), "{e}");
+        let (h, v) = (e["moveH"].as_f64().unwrap(), e["moveV"].as_f64().unwrap());
+        assert!((h - 0.15).abs() < 1e-9 && (v - 1.0e7).abs() < 1e-3, "the longest move in the same direction: {e}");
+    }
+    assert_eq!(effects(&shadowed.appearance), [other.clone(), other]);
 }
 
 /// A drop shadow before Transform effects draws where the placement takes it, whether those

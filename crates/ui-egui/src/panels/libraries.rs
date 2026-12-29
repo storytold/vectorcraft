@@ -497,7 +497,7 @@ fn model_value(color: &Color) -> Option<String> {
 }
 
 /// The values of a color in its own model: [`model_value`], or the hex of an RGB color.
-pub(super) fn own_value(color: &Color) -> String {
+pub(crate) fn own_value(color: &Color) -> String {
     model_value(color).unwrap_or_else(|| color.to_hex())
 }
 

@@ -1,11 +1,11 @@
 use super::bidi::{is_rtl, para_bidi_with, visual_order};
 use super::breaking::{
     CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, closes, drawn_after_tab, drawn_width, hangs,
-    leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
+    largest_em, leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
 };
 use super::region::Region;
 use super::vertical::{
-    EM_CENTER, MojikumiRules, align_shift, compress_punctuation, dot_quarter, em_along, glyph_em, halve_punctuation, punct_half,
+    EM_CENTER, MojikumiRules, align_share, align_shift, compress_punctuation, dot_quarter, em_along, halve_punctuation, punct_half,
     space_japanese_and_latin,
 };
 use super::{
@@ -14,7 +14,9 @@ use super::{
     is_word_space, kashida, mark_word_ends, style_metrics,
 };
 use crate::justify::is_format_control;
-use crate::shape::{keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range};
+use crate::shape::{
+    Turn, hyphen_source, keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range,
+};
 use std::cell::Cell;
 
 mod mojikumi;
@@ -47,6 +49,39 @@ const REFIT_STEPS: usize = 24;
 /// rectangular cells without text wrap.
 fn constant_width(regions: Option<&[Region]>) -> bool {
     regions.is_some_and(|r| r.iter().all(|r| (r.rect || r.polys.is_empty()) && r.wraps.is_empty()))
+}
+
+/// Whether the lines of `t` in a frame that isn't a rectangle are measured by their cap height
+/// ([`Pen::measure_caps`]) whether or not they are its file's. A column of vertical type has no cap
+/// height along its frame: it is measured across its full width.
+fn measures_caps(t: &TextObject) -> bool {
+    t.cap_height_lines && !t.vertical
+}
+
+/// Whether how far the inline graphics of `t` reach ([`Metrics::art`]) decides where a line goes in
+/// `regions`: some cell is shaped, without wrap objects, and its lines are measured by their cap
+/// height, or may be because its file's lines are. Elsewhere a line has room for its full ascent and
+/// descent, which hold its graphics.
+fn measures_art(t: &TextObject, regions: Option<&[Region]>) -> bool {
+    (measures_caps(t) || (t.source_lines.is_some() && !t.vertical))
+        && regions.is_some_and(|r| r.iter().any(|r| !r.rect && !r.polys.is_empty() && r.wraps.is_empty()))
+}
+
+/// Let the inline graphics of `sg` not decide where a line goes ([`measures_art`]).
+fn clear_art(sg: &mut [SGlyph]) {
+    for graphic in sg.iter_mut().filter_map(|glyph| glyph.inline.as_mut()) {
+        (graphic.reach, graphic.align) = ((0.0, 0.0), 0.0);
+    }
+}
+
+/// Set how Character Alignment moves the inline graphics of `sg` ([`crate::shape::InlineBox::align`]).
+fn align_art(cx: &Ctx<'_>, sg: &mut [SGlyph]) {
+    for glyph in sg.iter_mut().filter(|glyph| glyph.inline.is_some()) {
+        let share = align_share(glyph, cx.style_at(glyph.byte).char_align, cx.vertical);
+        if let Some(graphic) = &mut glyph.inline {
+            graphic.align = share;
+        }
+    }
 }
 
 /// Advance removed at the start of the current line. A custom gap can add space instead.
@@ -213,8 +248,8 @@ const SOURCE_LINE_RAG: f64 = 1.0 / 6.0;
 /// The breaks of left-to-right paragraph `pr` (glyphs `sg`, the first `marker` its list marker's)
 /// as its file laid it out in `lines`: the glyph each line ends before and whether a hyphen ends
 /// it, as [`compose_para`] gives them. None, so that the paragraph is composed, when the file has no
-/// break in it, a break falls inside a glyph, or the lines don't suit the room there is here: one
-/// runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
+/// break in it (one line where every line is as wide), a break falls inside a glyph, or the lines
+/// don't suit the room there is here: one runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
 /// word would have fit (an object it wraps round in the file is hidden or was moved). A line is as
 /// wide as it is set: a justified one with its spacing closed as far as `flex` lets it, an aligned
 /// one without the tracking after its last character, and each without what hangs outside it
@@ -235,8 +270,16 @@ pub(super) fn source_breaks(
     let kinsoku = KinsokuRules::of(para);
     let mut out: Vec<(usize, bool)> = vec![];
     let mut sim = pen.clone();
+    sim.measure_caps(true);
     let mut placed = true;
-    for (byte, hyphenated) in lines.within(pr.start, pr.end)? {
+    let within = lines.within(pr.start, pr.end);
+    let one = match &within {
+        Some(_) => None,
+        // A paragraph of one line has no break, but where the line goes depends on the frame's shape.
+        None if !constant_width(pen.regions) && lines.one_line(pr.start, pr.end) => Some((pr.end, false)),
+        None => return None,
+    };
+    for (byte, hyphenated) in within.into_iter().flatten().chain(one) {
         let from = out.last().map_or(0, |&(end, _)| end);
         let end = marker + sg.get(marker..)?.partition_point(|g| g.byte < byte);
         if end <= from || sg.get(end).map_or(pr.end, |g| g.byte) != byte {
@@ -269,7 +312,8 @@ pub(super) fn source_breaks(
         if forced {
             sim.queued.clear();
         }
-        let hyphen = if hyphenated { sg.get(end - 1).map(hyphen_glyph) } else { None };
+        // A soft hyphen that no face has a hyphen for ends its line without one.
+        let hyphen = if hyphenated { sg.get(end - 1).map(hyphen_glyph).filter(|h| h.gid != 0) } else { None };
         let last = trimmed.checked_sub(1).filter(|&k| k >= from).and_then(|k| sg.get(k));
         let end_trim = trim.map_or(0.0, |(_, trim)| trim);
         // The mark that may hang past the line's end, as `prepare_line_geometry` hangs it.
@@ -297,7 +341,10 @@ pub(super) fn source_breaks(
         // The tracking after its last character, which an aligned line is set without.
         let tail = sg.get(trimmed..end).unwrap_or_default();
         let aligned = matches!(para.justify, Justify::Center | Justify::Right | Justify::JustifyCenter | Justify::JustifyRight) && !justified;
-        let trailing = last
+        let trailing = shown_end(sg, from..trimmed, tail.is_empty() && end < sg.len())
+            .checked_sub(1)
+            .filter(|&k| k >= from)
+            .and_then(|k| sg.get(k))
             .filter(|g| aligned && hyphen.is_none() && hang.is_none() && opt_r == 0.0 && g.tracking.is_finite())
             .filter(|_| ends_as_drawn(tail, end < sg.len()))
             .map_or(0.0, |g| g.tracking);
@@ -348,6 +395,16 @@ fn ends_as_drawn(tail: &[SGlyph], goes_on: bool) -> bool {
     }
 }
 
+/// The end of what glyphs `line` of `sg` show: a soft hyphen the line wraps at (`wraps`) without a
+/// drawn hyphen is not its last character.
+fn shown_end(sg: &[SGlyph], line: Range<usize>, wraps: bool) -> usize {
+    let (start, end) = (line.start, line.end);
+    if !wraps {
+        return end;
+    }
+    sg.get(line).and_then(|line| line.iter().rposition(|g| !g.is_soft_hyphen())).map_or(end, |k| start + k + 1)
+}
+
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
 /// counted per level through consecutive list paragraphs from [`TextObject::list_counts`], as
 /// [`vectorcraft_doc::text::ParaList::next_marker`] counts them.
@@ -389,6 +446,7 @@ pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, reg
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(super::breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
+        cap_lines: false,
     };
     let markers = list_markers(t, paras);
     for (pi, pr) in paras.iter().enumerate() {
@@ -485,6 +543,10 @@ fn prepare_paragraph<'a, 'text>(
         let ends = t.polytonic_ends;
         cx.mark_polytonic(&pr, (pi == 0 && ends.first) || (pr.end == text.len() && ends.last), &mut sg);
     }
+    // The lines of area type alone break inside words.
+    if regions.is_some() {
+        cx.find_hyphens(para.hyphenate, &mut sg);
+    }
     // Thai, Lao, Khmer and Myanmar break lines between words, not at spaces.
     mark_word_ends(text.get(pr.clone()).unwrap_or_default(), pr.start, &mut sg);
     // Korean breaks between words, unless Korean Line Break Anywhere lets it break between syllables.
@@ -550,6 +612,11 @@ fn prepare_paragraph<'a, 'text>(
             glyph.leading = auto_leading(cx.style_at(glyph.byte));
         }
     }
+    if measures_art(t, pen.regions) {
+        align_art(cx, &mut sg);
+    } else {
+        clear_art(&mut sg);
+    }
     let pm = {
         let face = cx.face_at(pr.start);
         let (asc, desc, _) = style_metrics(face.as_deref(), cx.style_at(pr.start));
@@ -557,7 +624,7 @@ fn prepare_paragraph<'a, 'text>(
         let style = cx.style_at(pr.start);
         let (cap, xh) = cap_x_heights(face.as_deref(), style);
         let centre = face.map_or(EM_CENTER, |face| face.ideographic_centre());
-        Metrics { asc, desc, lead, cap, xh, top: (centre + 0.5) * style.size * style.v_scale / 100.0 }
+        Metrics { asc, desc, lead, cap, xh, top: (centre + 0.5) * style.size * style.v_scale / 100.0, art: (0.0, 0.0) }
     };
     if pi > 0 {
         pen.pending += para.space_before;
@@ -583,6 +650,8 @@ fn prepare_paragraph<'a, 'text>(
     };
     let line_end = if custom_pairs.is_some() || end_rules.trims_line_end() { line_ends(end_rules) } else { vec![] };
     let full_line_end = end_rules.with_full_end().map(line_ends).unwrap_or_default();
+    // The paragraph above may have had its file's lines.
+    pen.measure_caps(measures_caps(t));
     let kept = if rtl || continued || cx.vertical || custom_pairs.is_some() || bidi.as_ref().is_some_and(|b| b.has_rtl()) {
         None
     } else {
@@ -591,7 +660,13 @@ fn prepare_paragraph<'a, 'text>(
             super::shaped::Budget::check_source(pen, |pen| source_breaks(lines, &pr, marker, &sg, &line_end, &flex, share, para, pen))
         })
     };
+    let from_file = kept.is_some();
+    if !from_file && !measures_caps(t) {
+        // The file's lines don't suit the room here: the paragraph's own have their full height.
+        clear_art(&mut sg);
+    }
     let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), (&line_end, &full_line_end), para, pen, rtl, continued));
+    pen.measure_caps(from_file || measures_caps(t));
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
     let zone = if cx.opts.composer.unwrap_or(para.composer).is_single_line() { para.hyphenation.zone } else { 0.0 };
@@ -646,6 +721,8 @@ struct PlacementContext<'a> {
     para_line: usize,
     /// Optical Margin Alignment or Roman Hanging Punctuation is on.
     hanging: bool,
+    /// [`measures_caps`].
+    cap_lines: bool,
 }
 
 struct LinePosition {
@@ -681,6 +758,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
         index: i,
         para_line,
         hanging,
+        cap_lines,
     } = context;
     let n = sg.len();
     let est = if *i < n { Metrics::of(&sg[*i]) } else { *pm };
@@ -700,6 +778,10 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     // A composed line in a frame whose lines are not all as wide is placed at its own tallest
     // metrics, as the composer placed it (`shaped::Shaped`): its room is the room across its height.
     let composed_line = composed.as_ref().and_then(|lines| lines.get(*para_line)).is_some_and(|&(end, _)| end > *i);
+    if !composed_line {
+        // Past the last line the file laid out, a line is broken and placed as any other.
+        pen.measure_caps(*cap_lines);
+    }
     let mut est = match composed.as_ref().and_then(|lines| lines.get(*para_line)) {
         Some(&(end, _)) if end > *i && !constant_width(pen.regions) => sg.get(*i..end).and_then(Metrics::max).unwrap_or(est),
         _ => est,
@@ -956,9 +1038,11 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
             index,
             para_line: line_in_paragraph,
             hanging: t.optical_margin || paragraph.para.roman_hanging,
+            cap_lines: measures_caps(t),
         };
         let Some(position) = place_flow_line(cx, pen, &mut placement) else { return false };
-        hyphen_run = if position.hyph && position.end > index { hyphen_run + 1 } else { 0 };
+        hyphen_run =
+            if position.hyph && position.end > index && hyphen_source(&paragraph.sg[position.end - 1]).is_some() { hyphen_run + 1 } else { 0 };
         pen.pending = 0.0;
         let geometry = prepare_line_geometry(cx, t, &mut paragraph, position, index);
         let justification = justify_flow_line(cx, &paragraph, &geometry);
@@ -1023,12 +1107,14 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     while trimmed > index && (sg[trimmed - 1].is_space() || sg[trimmed - 1].ch == '\u{2028}') {
         trimmed -= 1;
     }
-    let hyphen = (position.hyph && position.end > index).then(|| hyphen_glyph(&sg[position.end - 1]));
+    // A soft hyphen that no face has a hyphen for ends its line without one.
+    let hyphenated = position.hyph && position.end > index;
+    let hyphen = hyphenated.then(|| hyphen_glyph(&sg[position.end - 1])).filter(|h| h.gid != 0);
     let rules = MojikumiRules { wakan: !paragraph.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(paragraph.rtl);
     let last = trimmed.checked_sub(1).filter(|&k| k >= index);
     let mut end_trim = last.map_or(0.0, |k| {
         if paragraph.custom_pairs.is_some() {
-            line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphen.is_some())
+            line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphenated)
         } else if rules.trims_line_end() {
             line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k, cx.vertical)
         } else {
@@ -1159,7 +1245,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     // last character hangs, and vertical and right-to-left lines keep the tracking.
     let tail = sg.get(trimmed..position.end).unwrap_or_default();
     let ends_drawn = ends_as_drawn(tail, position.end < n);
-    let aligned_end = trimmed
+    let aligned_end = shown_end(sg, index..trimmed, tail.is_empty() && position.end < n)
         .checked_sub(1)
         .and_then(|k| sg.get(k))
         .filter(|g| trimmed > index && !g.level.is_rtl() && !cx.vertical && !paragraph.rtl && hyphen.is_none() && hang.is_none() && opt_r == 0.0);
@@ -1713,6 +1799,9 @@ fn emit_line_glyph(
         if let Some(out) = cx.out.glyphs.last_mut() {
             out.scale = scale;
             out.width_start += own_shift;
+            if glyph.turn.is_some() {
+                out.width_start += transform.translation().x - origin.x;
+            }
         }
         return;
     };
@@ -1817,6 +1906,44 @@ fn line_end_gap(paragraph: &ParagraphData<'_, '_>, line: &LineGeometry, justific
     }
 }
 
+/// The last turned cluster of a line: its byte and length, its fitted scale and, once its base is
+/// drawn, the center it turns about.
+type TurnedScale = ((usize, usize), f64, Option<f64>);
+
+/// Turned word space `glyph` with `extra` of justification in its cell, half on each side of its
+/// center. `None` for another glyph, and for one drawn at a `scale` of its own.
+fn widened_space(glyph: &SGlyph, scale: f64, extra: f64) -> Option<SGlyph> {
+    let mut turn = glyph.turn.filter(|_| scale == 1.0 && is_word_space(glyph))?;
+    turn.cell += extra * 0.5;
+    turn.width += extra;
+    let mut widened = glyph.clone();
+    widened.turn = Some(turn);
+    Some(widened)
+}
+
+/// The fitted scale of a mark in turned cluster `cluster`, and the center it turns about once its base
+/// is drawn. A cluster that `turned` doesn't hold yet takes the scale `ahead` finds and is noted there.
+fn mark_scale(turned: &mut Option<TurnedScale>, cluster: (usize, usize), ahead: impl FnOnce() -> f64) -> (f64, Option<f64>) {
+    if let Some((_, scale, center)) = turned.filter(|(key, ..)| *key == cluster) {
+        return (scale, center);
+    }
+    let scale = ahead();
+    *turned = Some((cluster, scale, None));
+    (scale, None)
+}
+
+/// Where the pen of `glyph`, turned by `turn` and drawn at `scale`, starts, for a pen at `x`. A base
+/// is noted in `turned`. A mark of a scaled base starts at its own pen but turns around the base's
+/// center.
+fn turned_start(turned: &mut Option<TurnedScale>, glyph: &SGlyph, turn: Turn, scale: f64, x: f64, base_center: Option<f64>) -> f64 {
+    let offset = scale * (turn.cell + glyph.kern_shift - glyph.lead);
+    if !turn.follows {
+        *turned = Some(((glyph.byte, glyph.len), scale, Some(x + offset)));
+        return x;
+    }
+    base_center.filter(|_| scale != 1.0).map_or(x, |center| center - offset)
+}
+
 /// Lay out `line` of `paragraph` as `justification` aligns it: each glyph placed along the
 /// baseline (tabs as [`tab_glyph`] sets them), its hyphen, and the line's record, then the pen
 /// moved on past it.
@@ -1833,7 +1960,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     let line_index = cx.out.lines.len();
     let glyph_start = cx.out.glyphs.len();
     // Character Alignment lines smaller characters up with the line's largest em box.
-    let line_em = sg.get(index..position.end).map_or(0.0, |glyphs| glyphs.iter().map(glyph_em).fold(0.0, f64::max));
+    let line_em = sg.get(index..position.end).map_or(0.0, largest_em);
     // Tab stops are measured from the frame's left edge (point type: the origin).
     let tab_origin = if paragraph.regions.is_some() { position.x0 } else { 0.0 };
     // A line with tabs is measured as if it started at the left (see `drawn_width`), then
@@ -1856,6 +1983,13 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     // character it repeats when it is a repeat mark.
     let first = index.max(paragraph.marker);
     let repeat = line_start_repeat(cx, paragraph, first, position.end);
+    let can_scale = |j: usize| j < body && !is_tab_fixed(&justification.fixed, index, j);
+    let flex_at = |j: usize| {
+        let custom = justification.custom_gaps.get(j - index).copied().flatten();
+        let flex = flow_line_flex(j, &paragraph.flex, &line.held, &line.hung, custom.is_some());
+        (custom, flex)
+    };
+    let mut turned_scale: Option<TurnedScale> = None;
     for (order_index, &offset) in order.iter().enumerate() {
         let glyph_index = index + offset;
         let Some(glyph) = sg.get(glyph_index) else { continue };
@@ -1868,9 +2002,8 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let mut leader = "";
         if glyph.ch == '\t' && order_index >= leading {
             (advance, leader) = tab_glyph(paragraph, line, justification, (glyph_index, order_index), x, (tab_origin, tab_shift), advance);
-        } else if glyph_index < body && !is_tab_fixed(&justification.fixed, index, glyph_index) {
-            let custom = justification.custom_gaps.get(glyph_index - index).copied().flatten();
-            let flex = flow_line_flex(glyph_index, &paragraph.flex, &line.held, &line.hung, custom.is_some());
+        } else if can_scale(glyph_index) {
+            let (custom, flex) = flex_at(glyph_index);
             if let Some(spacing) = custom {
                 advance += spacing + justification.fit.glyph(&flex);
                 scale = justification.fit.glyph_scale(&flex);
@@ -1881,6 +2014,20 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
                 scale = justification.fit.glyph_scale(&flex);
                 advance += justified_flow_gap(paragraph, line, justification, glyph, glyph_index, cx.vertical);
             }
+        }
+        // A mark takes its base's fitted scale even when it carries spacing.
+        let mut base_center = None;
+        if glyph.turn.is_some_and(|turn| turn.follows) && !is_word_space(glyph) {
+            let cluster = (glyph.byte, glyph.len);
+            (scale, base_center) = mark_scale(&mut turned_scale, cluster, || {
+                order[order_index + 1..]
+                    .iter()
+                    .map(|&offset| index + offset)
+                    .take_while(|&j| sg.get(j).is_some_and(|g| (g.byte, g.len) == cluster))
+                    .find(|&j| sg.get(j).and_then(|g| g.turn).is_some_and(|t| !t.follows))
+                    .filter(|&j| can_scale(j))
+                    .map_or(1.0, |j| justification.fit.glyph_scale(&flex_at(j).1))
+            });
         }
         // The kashida before a cluster in the text is drawn at the cluster's right, between
         // it and the letter before it, and the cluster's last glyph advances over it: the
@@ -1894,13 +2041,15 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
             .map(|item| item.1);
         advance += kashida.unwrap_or(0.0);
         let y = line.position.baseline - align_shift(glyph, cx.style_at(glyph.byte).char_align, line_em, cx.vertical);
-        // A glyph scaled to fill the line keeps its Insert Aki before it at its width.
+        let widened = widened_space(glyph, scale, advance - glyph.adv - start_gap - edge_after);
+        let glyph = widened.as_ref().unwrap_or(glyph);
+        // Keep Insert Aki at its own width when stretching a glyph.
         let aki = if scale != 1.0 && glyph.aki_shift.is_finite() { glyph.aki_shift * (1.0 - scale) } else { 0.0 };
-        let transform = if scale != 1.0 {
-            Affine::translate((x + aki + start_gap, y)) * Affine::scale_non_uniform(scale, 1.0)
-        } else {
-            Affine::translate((x + start_gap, y))
-        };
+        let mut draw_x = x + start_gap + aki;
+        if let Some(turn) = glyph.turn.filter(|_| !is_word_space(glyph)) {
+            draw_x = turned_start(&mut turned_scale, glyph, turn, scale, draw_x, base_center);
+        }
+        let transform = Affine::translate((draw_x, y)) * Affine::scale_non_uniform(scale, 1.0);
         if glyph_index < paragraph.marker {
             let at = cx.out.glyphs.len();
             marker_glyphs = Some(marker_glyphs.map_or(at..at + 1, |range: Range<usize>| range.start.min(at)..range.end.max(at + 1)));

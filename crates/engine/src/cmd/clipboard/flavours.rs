@@ -270,6 +270,36 @@ const MAX_TEXT: usize = 1 << 20;
 /// data than this offers its SVG under its own type and its PNG, not as text.
 const COPY_TEXT_IMAGE_BYTES: usize = 1 << 20;
 
+/// Bytes of the images SVG markup `svg`, as the SVG writer makes it, embeds as base64. Only the `data:`
+/// URIs of images count: a quotation mark in a label is written as `&quot;`, so its text can't look like
+/// one.
+fn embedded_image_bytes(svg: &str) -> usize {
+    let mut bytes = 0;
+    for image in svg.split('<').filter(|tag| tag.starts_with("image ") || tag.starts_with("feImage ")) {
+        let Some((attributes, _)) = image.split_once('>') else { continue };
+        // The writer escapes quotes inside attribute values.
+        let mut parts = attributes.split('"');
+        while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+            if !(name.ends_with(" href=") || name.ends_with(" xlink:href=")) {
+                continue;
+            }
+            if let Some((_, data)) = value.strip_prefix("data:image/").and_then(|uri| uri.split_once(";base64,")) {
+                // Each `=` at the end stands for a byte that is not there.
+                let padding = data.len() - data.trim_end_matches('=').len();
+                // A filter keeps the percent escapes in its URLs: each is one character.
+                let chars = data.len().saturating_sub(2 * data.matches('%').count());
+                bytes += (chars / 4 * 3).saturating_sub(padding);
+            }
+        }
+    }
+    bytes
+}
+
+/// Does SVG markup `svg` go out as plain text too?
+fn goes_as_text(svg: &str) -> bool {
+    embedded_image_bytes(svg) <= COPY_TEXT_IMAGE_BYTES
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -386,6 +416,9 @@ fn type_only(n: &Node) -> bool {
 /// A PNG of the copied objects: (bytes, width, height in pixels, the encoder's warnings).
 pub type Png = (Vec<u8>, u32, u32, Vec<String>);
 
+/// The copied objects as SVG: (the markup, the encoder's warnings).
+pub type Svg = (String, Vec<String>);
+
 fn has_area(b: &Rect) -> bool {
     b.width() > 0.0 && b.height() > 0.0
 }
@@ -397,11 +430,13 @@ fn png_scale(b: Rect) -> Option<f64> {
     Some((COPY_PNG_SIDE / b.width().max(b.height())).min(1.0)).filter(|s| *s >= MIN_COPY_PNG_SCALE)
 }
 
-/// A PNG of `doc`, whose one artboard is `b`, at `scale` pixels per point.
-fn png_of(doc: &Document, b: Rect, scale: f64) -> Result<Png> {
+/// A PNG of `doc`, whose one artboard is `b` and whose links are looked for from `base`, at `scale`
+/// pixels per point.
+fn png_of(doc: &Document, base: links::LinkBase<'_>, b: Rect, scale: f64) -> Result<Png> {
     const C: &str = "clipboard.exportPng";
     let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
-    let (png, warnings) = fileio::encode_with_warnings(doc, "png", &json!({ "scale": scale, "background": "transparent" }))?;
+    let options = json!({ "scale": scale, "background": "transparent" });
+    let (png, warnings) = fileio::encode_with_warnings_and_base(doc, "png", &options, base)?;
     Ok((png, w, h, warnings))
 }
 
@@ -449,7 +484,7 @@ impl Clipboard {
     /// when there are no objects or their visual bounds have no area.
     fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
         let visual = self.bounds().filter(has_area)?;
-        let doc = self.picture_document();
+        let doc = self.shown_document();
         // The visual bounds, with room for rounding.
         let whole = visual.inflate(0.01, 0.01);
         let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
@@ -461,36 +496,40 @@ impl Clipboard {
     }
 
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
-    /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
+    /// [`fileio::encode_with_warnings_and_base`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
-        let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
-        let (png, w, h, warnings) = self.in_source_colors(|| png_of(&doc, b, scale))?;
-        notes.extend(warnings);
-        Ok(Some((png, w, h, notes)))
+        self.as_copied(|| {
+            let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
+            let (png, w, h, warnings) = png_of(&doc, self.copy_scope.links.base(), b, scale)?;
+            notes.extend(warnings);
+            Ok(Some((png, w, h, notes)))
+        })
     }
 
-    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`] but in the active
-    /// color settings: those of the payload when it is a fallback in one.
+    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`], its colors
+    /// converted through the active color spaces: those of the payload when it is a fallback in one.
     #[cfg(feature = "craft-objects")]
     pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
-        png_of(&fileio::with_single_artboard(self.picture_document(), b, "Clipboard"), b, scale)
+        self.with_copy_scope(|| png_of(&fileio::with_single_artboard(self.shown_document(), b, "Clipboard"), self.copy_scope.links.base(), b, scale))
     }
 
     /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
     /// make the picture too large for one: then no bytes, and the note that says so.
     fn copy_png(&self) -> (Option<Vec<u8>>, Vec<String>) {
-        let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
-        let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
-        match self.in_source_colors(|| png_of(&doc, b, scale)) {
-            Ok((png, _, _, warnings)) => {
-                notes.extend(warnings);
-                (Some(png), notes)
+        self.as_copied(|| {
+            let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
+            let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
+            match png_of(&doc, self.copy_scope.links.base(), b, scale) {
+                Ok((png, _, _, warnings)) => {
+                    notes.extend(warnings);
+                    (Some(png), notes)
+                }
+                Err(e) => {
+                    log::warn!("clipboard PNG: {e}");
+                    (None, vec![])
+                }
             }
-            Err(e) => {
-                log::warn!("clipboard PNG: {e}");
-                (None, vec![])
-            }
-        }
+        })
     }
 
     /// A one-page PDF of the objects (without the native document inside) → (bytes, the encoder's
@@ -502,20 +541,26 @@ impl Clipboard {
     /// The objects over the box of their pictures ([`Self::cropped`]) as a `format` file with options
     /// `p` → (bytes, the notes); `None` when there are none.
     fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-        let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
-        let (bytes, warnings) = self.in_source_colors(|| fileio::encode_with_warnings(&doc, format, p))?;
-        notes.extend(warnings);
-        Ok(Some((bytes, notes)))
+        self.as_copied(|| {
+            let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
+            let base = self.copy_scope.links.base();
+            let (bytes, warnings) = fileio::encode_with_warnings_and_base(&doc, format, p, base)?;
+            notes.extend(warnings);
+            Ok(Some((bytes, notes)))
+        })
     }
 
     /// An enhanced metafile (EMF) of the objects, its frame the box of what they draw, with the
     /// encoder's warnings; `None` when there are none.
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
-        let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
-        let made = self.in_source_colors(|| fileio::encode_all(&doc, "emf", &json!({})))?;
-        warnings.extend(made.notes());
-        let changes_look = made.metafile_changes_look;
-        Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
+        self.as_copied(|| {
+            let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
+            let base = self.copy_scope.links.base();
+            let made = fileio::encode_all_with_base(&doc, "emf", &json!({}), base)?;
+            warnings.extend(made.notes());
+            let changes_look = made.metafile_changes_look;
+            Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
+        })
     }
 
     fn has_legacy_paths(&self) -> bool {
@@ -576,11 +621,11 @@ impl Clipboard {
         self.flavours_with_warnings(svg, pdf, emf).0
     }
 
-    /// [`Self::flavours`], with the warnings of the PDF, EMF and PNG encoders, each once (an image
-    /// that couldn't be decoded, type in the fallback font).
+    /// [`Self::flavours`], with the warnings of the SVG, PDF, EMF and PNG encoders, each once (an
+    /// image that couldn't be decoded, type in the fallback font).
     pub fn flavours_with_warnings(&self, svg: bool, pdf: bool, emf: bool) -> (Vec<Flavour>, Vec<String>) {
         let types = self.flavour_types(svg, pdf, emf);
-        let svg = types.contains(&SVG).then(|| self.svg()).flatten();
+        let svg = types.contains(&SVG).then(|| self.copy_svg()).flatten();
         let mut out = vec![];
         let mut warnings: Vec<String> = self.copy_note().into_iter().collect();
         let mut changes_look = false;
@@ -607,15 +652,17 @@ impl Clipboard {
     }
 
     /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to
-    /// render, which the PNG's notes say). `svg` makes the SVG markup, which the SVG and, for art
-    /// other than type, the text are.
-    pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> MadeFlavour {
-        let text = |text: Option<String>| MadeFlavour { data: text.map(String::into_bytes), ..MadeFlavour::default() };
+    /// render, which the PNG's notes say). `svg` makes the SVG markup ([`Self::copy_svg`]), which the
+    /// SVG and, for art other than type, the text are. Markup with more than [`COPY_TEXT_IMAGE_BYTES`]
+    /// of images makes no text: [`Self::flavour_types`] counts the images the clipboard holds, and the
+    /// markup also holds those of the effects drawn as pixels, and linked files read again.
+    pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<Svg>) -> MadeFlavour {
         let split = |made: Option<(Vec<u8>, Vec<String>)>| {
             made.map_or_else(MadeFlavour::default, |(bytes, notes)| MadeFlavour { data: Some(bytes), notes, changes_look: false })
         };
+        let text = |made: Option<Svg>| split(made.map(|(text, notes)| (text.into_bytes(), notes)));
         match mime {
-            TEXT => text(self.text().or_else(svg)),
+            TEXT => text(self.text().map(|text| (text, vec![])).or_else(|| svg().filter(|(svg, _)| goes_as_text(svg)))),
             SVG => text(svg()),
             AICB => MadeFlavour { data: self.legacy_paths(), ..MadeFlavour::default() },
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
@@ -652,11 +699,15 @@ impl Session {
     }
 
     /// The MIME types of [`Self::clipboard_flavours`], in its order. Only the EMF is made, when one
-    /// is offered beside a PNG: its place depends on whether it shows the art as it looks.
+    /// is offered beside a PNG, as its place depends on whether it shows the art as it looks, and the
+    /// SVG markup, when it is offered as text, as its images can be too large for that.
     pub fn clipboard_flavour_types(&self) -> Vec<&'static str> {
         let mut types = self.clipboard.flavour_types(self.clipboard_svg_offered(), self.prefs.copy_as_pdf, self.clipboard_metafile);
         if types.contains(&EMF) && types.contains(&PNG) && self.clipboard.flavour_data(EMF, || None).changes_look {
             put_metafile_after_picture(&mut types, |mime| mime);
+        }
+        if types.contains(&TEXT) && self.clipboard.text().is_none() && self.clipboard.svg().is_some_and(|svg| !goes_as_text(&svg)) {
+            types.retain(|mime| *mime != TEXT);
         }
         types
     }
@@ -1170,15 +1221,16 @@ fn drop_center_marks(nodes: &mut Vec<Arc<Node>>) {
             path.anchor_count() != 1 || shows_a_point(path.subpaths.iter().any(|s| s.closed), &node.appearance)
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } if node.appearance.items.is_empty() && node.appearance.effects.is_empty() => {
-            let clips = node.clips();
+            let clip_at = node.clipping_path_index();
             let Some(children) = Arc::make_mut(node).children_mut().filter(|c| !c.is_empty()) else { return true };
-            // The first object of a clip group is its clipping path, whatever it is.
-            let clipping = clips.then(|| children.remove(0));
+            // The clipping path of a clip group stays, whatever it is, below or on top of the art left.
+            let clipping = clip_at.map(|at| children.remove(at));
             let clipped = !children.is_empty();
             drop_center_marks(children);
             let emptied = clipped && children.is_empty();
             let clip_shows = clipping.as_ref().is_some_and(|c| !matches!(c.kind, NodeKind::Path { .. }) || c.appearance.paints_members());
-            children.splice(0..0, clipping);
+            let at = if clip_at == Some(0) { 0 } else { children.len() };
+            children.splice(at..at, clipping);
             !emptied || clip_shows
         }
         _ => true,
@@ -1299,7 +1351,8 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
 
 fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importPdf";
-    let bytes = data_param(p, C)?;
+    // Each read below shares the file rather than copying it.
+    let bytes = Arc::new(data_param(p, C)?);
     let page = match p.get("page") {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_u64().filter(|n| (1..=100_000).contains(n)).ok_or_else(|| bad(C, "page must be a whole number from 1"))? as usize,
@@ -1313,7 +1366,7 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
-        match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
+        match vectorcraft_doc::cancel::quiet(|| fileio::load_shared_with("Clipboard.ai", &bytes, &opts)) {
             Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded, fonts),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
@@ -1323,11 +1376,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Cancelled => e,
         _ => bad(C, e.to_string()),
     };
-    let (mut doc, warnings) = match fileio::page_document(&bytes, page - 1, &opts) {
+    let (mut doc, warnings) = match fileio::shared_page_document(&bytes, page - 1, &opts) {
         // For a .ai saved without PDF compatibility, the clipboard takes every object of its
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
-            let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
+            let loaded = fileio::load_shared_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
             return import_loaded(s, p, C, loaded, fonts);
         }
         read => read.map_err(import_error)?,
@@ -1346,6 +1399,38 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The images of SVG markup count at their size as files, without base64 padding. The text of a
+    /// label counts for nothing.
+    #[test]
+    fn embedded_images_count_at_their_size() {
+        let image = |n| format!(r#"<image href="data:image/png;base64,{}"/>"#, vectorcraft_format::base64_encode(&vec![0; n]));
+        let images = [1, 2, 3, 100].map(image).concat();
+        assert_eq!(embedded_image_bytes(&images), 106);
+        let label = vectorcraft_svg::xml_escape(r#"x="data:image/png;base64,AAAAAAAA""#);
+        assert_eq!(embedded_image_bytes(&format!("<text>{label}</text>")), 0);
+    }
+
+    #[test]
+    fn embedded_bytes_counts_only_image_payloads() {
+        let svg = concat!(
+            r#"<text>&lt;image href=&quot;data:image/png;base64,AAAA&quot;/&gt;</text>"#,
+            r#"<image id=" href=&quot;data:image/png;base64,AAAA&quot;" href="https://example.com/image.png"/>"#,
+            r#"<a xlink:href="data:image/png;base64,AAAA"/>"#,
+            r#"<image href="data:image/png;base64,AAAA"/>"#,
+            r#"<image xlink:href="data:image/png;base64,AAA="/>"#,
+        );
+        assert_eq!(embedded_image_bytes(svg), 5);
+
+        // The images in SVG filters count too.
+        let svg = r#"<filter id="f"><feImage result="a" xlink:href="data:image/png;base64,AAAA"/><feFlood/></filter><image href="data:image/png;base64,AAA="/>"#;
+        assert_eq!(embedded_image_bytes(svg), 5);
+        let svg = r#"<feImage xlink:href="data:image/png;base64,AA%2BA%2FAAA"/>"#;
+        assert_eq!(embedded_image_bytes(svg), 6, "a percent escape is one character");
+
+        let svg = format!(r#"<image xlink:href="data:image/png;base64,{}AA=="/>"#, "AAAA".repeat(COPY_TEXT_IMAGE_BYTES / 3));
+        assert_eq!(embedded_image_bytes(&svg), COPY_TEXT_IMAGE_BYTES);
+    }
 
     /// A reader that panics is its command's internal error, so a paste goes on to other formats.
     #[test]

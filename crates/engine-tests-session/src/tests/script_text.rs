@@ -340,7 +340,7 @@ fn bad_text_paint_is_refused_without_a_change() {
     for (src, want) in [
         ("r.fillColor = 'red';", "fillColor must be a color object"),
         ("var c = new RGBColor(); c.red = 300; r.strokeColor = c;", "RGBColor.red"),
-        ("r.fillColor = new GradientColor();", "not available yet"),
+        ("var c = new GradientColor(); c.gradient = null; r.fillColor = c;", "GradientColor.gradient is null"),
         ("r.strokeWeight = -1;", "strokeWeight must be from 0 to 1000"),
         ("r.characterAttributes.strokeWeight = 'thick';", "strokeWeight must be a finite number"),
     ] {
@@ -617,7 +617,7 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textPath;");
-    assert!(e.contains("TextFrame.textPath is not available yet"), "{e}");
+    assert!(e.contains("TextFrame.textPath is for area type and type on a path only"), "{e}");
     let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textPath;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");
@@ -1265,8 +1265,7 @@ fn text_frames_of_a_layer_or_group_put_new_type_in_it() {
     assert_eq!(undo_steps(&s), before);
 }
 
-/// `textFrames.removeAll()` on type that clips a group releases the mask, so the object above the
-/// type stays an ordinary member and is not made the clipping path.
+/// `textFrames.removeAll()` on type that clips a group releases the mask and leaves the art plain.
 #[test]
 fn text_frames_remove_all_releases_a_mask_the_type_clips() {
     let mut s = Session::new();
@@ -1277,8 +1276,8 @@ fn text_frames_remove_all_releases_a_mask_the_type_clips() {
     s.execute("select.set", &json!({"ids": [a, b, t]})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    let first = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().first().map(|c| c.id);
-    assert_eq!(first(&s), Some(NodeId(t)), "the type is the clipping path");
+    let path = |s: &Session| s.active().unwrap().doc.node(g).unwrap().clipping_path().map(|c| c.id);
+    assert_eq!(path(&s), Some(NodeId(t)), "the type is the clipping path");
     let steps = undo_steps(&s);
     let out = log(&mut s, "app.activeDocument.textFrames.removeAll(); vc.log(app.activeDocument.groupItems[0].clipped);");
     assert_eq!(out, [json!(false)]);
@@ -1289,7 +1288,7 @@ fn text_frames_remove_all_releases_a_mask_the_type_clips() {
     assert_eq!(undo_steps(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.active().unwrap().doc.node(g).unwrap().clips());
-    assert_eq!(first(&s), Some(NodeId(t)));
+    assert_eq!(path(&s), Some(NodeId(t)));
 }
 
 #[test]

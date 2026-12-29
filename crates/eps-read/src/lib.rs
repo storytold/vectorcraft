@@ -9,11 +9,11 @@
 //! checks what it writes against the reader here. The modules both halves use are here too:
 //!
 //! - [`mod@import`]: the PostScript interpreter and the `.ai` reader.
+//! - `file`: the sections of a file that is in memory, or on disk and read in parts ([`EpsFile`]).
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
 //! - [`ps`]: numbers, strings, paths and the data encodings (ASCII85, run-length, Flate).
 //! - [`tiff`]: the TIFF preview.
 //! - [`latin`]: the character codes of legacy type.
-//! - [`ink_names`]: the shortened names PostScript pages give spot inks with long names.
 //! - [`ai_ops`]: the path and line style operators the two `.ai` writers write.
 //! - [`ai_graph`]: the records of a live graph those two write around its group, and what the reader
 //!   checks a graph's art against.
@@ -26,23 +26,26 @@ pub mod ai_editing;
 pub mod ai_graph;
 pub mod ai_ops;
 pub mod dcs;
+mod file;
 pub mod gradient_key;
 pub mod import;
-pub mod ink_names;
 pub mod latin;
 pub mod legacy_ai;
 pub mod ps;
 pub mod symbol_guides;
 pub mod tiff;
 
+use vectorcraft_doc::source::Source;
+
+pub use file::{EpsFile, ReadError};
 #[cfg(any(test, feature = "work-count"))]
 pub use import::blend_work;
 pub use import::{
     AiLayers, Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, STYLES_UNREAD,
     ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, family_style, import, import_ai, import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss,
-    is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page, page_picture_key, page_widths_note,
+    decode_ai_private, family_style, import, import_ai, import_file, import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss,
+    is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page, page_picture_key, page_widths_note, put_back_on_layers,
 };
 
 #[cfg(any(test, feature = "work-count"))]
@@ -95,23 +98,6 @@ pub const END_DATA: &str = "%VectorCraft_EndData";
 pub const NATIVE: &str = "native";
 /// The data section of the thumbnail.
 pub const THUMBNAIL: &str = "thumbnail";
-/// Largest native document [`native`] inflates (bytes).
-const MAX_NATIVE: u64 = 1 << 30;
-
-/// The bytes of data section `name` in the PostScript `ps`, when it has one that decodes.
-fn read_data(ps: &[u8], name: &str) -> Option<Vec<u8>> {
-    let text = String::from_utf8_lossy(ps);
-    let mut lines = text.lines();
-    lines.find(|l| l.strip_prefix(BEGIN_DATA).is_some_and(|n| n.trim() == name))?;
-    let mut encoded = String::new();
-    for l in lines {
-        if l.starts_with(END_DATA) {
-            return ps::ascii85_decode(&encoded);
-        }
-        encoded.push_str(l.strip_prefix('%').unwrap_or(l));
-    }
-    None
-}
 
 pub use craft_eps::{DOS_HEADER, DOS_MAGIC, Sections, is_eps};
 
@@ -134,30 +120,20 @@ pub fn metafile_preview(bytes: &[u8]) -> Option<&[u8]> {
 
 /// The native document an EPS file VectorCraft wrote carries, if any.
 pub fn native(bytes: &[u8]) -> Option<Vec<u8>> {
-    let (ps, _) = sections(bytes)?;
-    ps::inflate(&read_data(ps, NATIVE)?, MAX_NATIVE)
+    EpsFile::open(Source::Borrowed(bytes)).ok()?.native().ok()?
 }
 
 /// Does the EPS file carry a native document (readable or not)?
 pub fn has_native(bytes: &[u8]) -> bool {
-    let marker = format!("{BEGIN_DATA}{NATIVE}");
-    sections(bytes).is_some_and(|(ps, _)| ps.windows(marker.len()).any(|w| w == marker.as_bytes()))
+    EpsFile::open(Source::Borrowed(bytes)).is_ok_and(|file| file.has_native().unwrap_or(false))
 }
 
 /// Whether an EPS we wrote carries an additional editing section after its printing program.
 pub fn has_editable_eps_data(bytes: &[u8]) -> bool {
-    sections(bytes).is_some_and(|(ps, _)| {
-        let mut lines = ps.split(|byte| *byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
-        let mut printing_end = false;
-        lines.any(|line| {
-            let found = printing_end && line == b"%AI9_PrivateDataBegin";
-            printing_end = line == b"%AI9_PrintingDataEnd";
-            found
-        })
-    })
+    EpsFile::open(Source::Borrowed(bytes)).is_ok_and(|file| file.has_editable_data().unwrap_or(false))
 }
 
 /// The PNG thumbnail an EPS file VectorCraft wrote carries, if any.
 pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
-    read_data(sections(bytes)?.0, THUMBNAIL)
+    file::section(sections(bytes)?.0, THUMBNAIL)
 }

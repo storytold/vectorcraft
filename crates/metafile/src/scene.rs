@@ -6,6 +6,7 @@
 //! as one colour in both formats.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
@@ -17,6 +18,7 @@ use vectorcraft_doc::{
     AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef, StrokeLayer,
     SymbolBoxes,
 };
+use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
 
 use craft_metafile::write::Image;
@@ -179,10 +181,14 @@ fn images_have_clear_pixels(ops: &[Op]) -> bool {
     ops.iter().any(|op| matches!(op, Op::Image { image, .. } if image.rgba.iter().skip(3).step_by(4).any(|a| *a < u8::MAX)))
 }
 
-/// Does the `outline` a clipping path clips to ([`vectorcraft_effects::clip_outline`]) reach
-/// `region`? Making it here reports no stroke lobes, as nothing is written from it.
-fn clip_reaches(region: Rect, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> bool {
-    stroke::without_lobe_fallback(outline).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
+/// The `outline` of a clipping path ([`vectorcraft_effects::clip_outline_for_output`]) if it shows
+/// the art it clips, in `region` when one is given, and whether making it kept a stroke's inner
+/// lobes, which is not reported here. Nothing to clip by hides the clipped art (as on the canvas),
+/// and so does an outline that encloses no area.
+fn shown_clip(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> (Option<(BezPath, FillRule)>, bool) {
+    let (outline, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(outline));
+    let shows = |path: &BezPath, rule| region.is_none_or(|r| overlaps(path.bounding_box(), r)) && encloses_area(path, rule);
+    (outline.filter(|(path, rule)| shows(path, *rule)), lobes)
 }
 
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
@@ -217,10 +223,9 @@ pub(crate) struct Scene<'a> {
     /// Maps the space being drawn in into the document: the placements of the pattern tiles around
     /// the current object.
     placed: Affine,
-    /// How large the canvas draws the image of the pattern tiles around the current object, as a
-    /// share of their size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]): 1 outside of
-    /// tiles.
-    drawn_share: f64,
+    /// Maps the page to the space the canvas draws the image of the pattern tiles around the current
+    /// object in ([`vectorcraft_doc::PatternDef::drawn_space`]): the identity outside of tiles.
+    drawn_space: Affine,
     /// The format clips (EMF).
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
@@ -267,10 +272,10 @@ impl<'a> Scene<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes().quick(),
-            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(),
+            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach),
             region,
             placed: Affine::IDENTITY,
-            drawn_share: 1.0,
+            drawn_space: Affine::IDENTITY,
             clips,
             outline_pen: false,
             ops: vec![],
@@ -372,8 +377,9 @@ impl<'a> Scene<'a> {
             return;
         }
         // Whether the visual box of `n` is off the region, so only what paints past it is written.
+        // A layer without a clipping path is not measured, as its members are tested one by one.
         let mut off = false;
-        if !n.is_layer() && !self.whole_tiles {
+        if !matches!(n.kind, NodeKind::Layer { clip: false, .. }) && !self.whole_tiles {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.region) => {
                     // Off the region, an object is still written when its type, or the brush art along
@@ -398,7 +404,7 @@ impl<'a> Scene<'a> {
         let raster = self.raster;
         self.raster = raster || vectorcraft_effects::has_raster_effects(n);
         match &n.kind {
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip, off),
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
                     self.shape(n, &path.to_bezpath(), *rule, off);
@@ -549,15 +555,15 @@ impl<'a> Scene<'a> {
     /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
     /// again one by one.
     fn brush_art_reaches_region(&self, n: &Node) -> bool {
-        let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.region))
     }
 
     /// A container's children. A clipping container's clipping path clips the rest (its fill paints
-    /// below them, its stroke over them); without clipping they are written whole. If the group's
-    /// visual box is off the region (`off`), its fill and clipped art are written only if the
-    /// clipping outline reaches the region.
-    fn children(&mut self, children: &[Arc<Node>], clip: bool, off: bool) {
+    /// below them, its stroke over them); without clipping they are written whole. The fill and the
+    /// clipped art are written only if the outline of the clipping path encloses an area, on the region
+    /// unless pattern tiles are written whole.
+    fn children(&mut self, children: &[Arc<Node>], clip: bool) {
         let Some((clip_path, rest)) = clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() else {
             children.iter().for_each(|c| self.node(c, false));
             return;
@@ -567,21 +573,12 @@ impl<'a> Scene<'a> {
             self.node(background, false);
         }
         // The stroke lobes baked into the outline are reported once art is written inside it.
-        let (outline, lobes) = if self.clips {
-            // Nothing to clip by hides the clipped art (as on the canvas).
-            let (outline, lobes) =
-                stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| vectorcraft_effects::clip_outline_for_output(clip_path)));
-            let Some((path, rule)) = outline else { return };
-            (Some((path, rule)), lobes)
-        } else {
-            (None, false)
-        };
-        let clipped = outline.is_some();
-        let mut clipped_art = false;
-        if !off || clip_reaches(self.region, || vectorcraft_effects::clip_outline(clip_path)) {
+        let region = (!self.whole_tiles).then_some(self.region);
+        let (outline, lobes) = shown_clip(region, || vectorcraft_effects::clip_outline_for_output(clip_path));
+        if let Some((path, rule)) = outline {
             let start = self.painted;
             let outer_crop = self.crop;
-            if let Some((path, rule)) = outline {
+            if self.clips {
                 if let Some(c) = self.crop {
                     let b = (self.placed * &path).bounding_box();
                     self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
@@ -593,21 +590,20 @@ impl<'a> Scene<'a> {
             }
             let before = self.painted;
             rest.for_each(|c| self.node(c, false));
-            clipped_art = self.painted > before;
-            if lobes && (!off || self.painted > start) {
+            // Clipped art off the region is left out, not written whole.
+            if !self.clips && self.painted > before {
+                self.warn(CLIPPING);
+            }
+            if self.clips && lobes && self.painted > start {
                 stroke::note_lobe_fallback();
             }
             self.crop = outer_crop;
-            if clipped {
+            if self.clips {
                 self.ops.push(Op::Unclip);
             }
         }
         if let Some(s) = &paint.stroke {
             self.node(s, false);
-        }
-        // Clipped art that is left out is not written whole, whatever the outline itself paints.
-        if !clipped && clipped_art {
-            self.warn(CLIPPING);
         }
     }
 
@@ -653,7 +649,7 @@ impl<'a> Scene<'a> {
         if bp.elements().is_empty() {
             return;
         }
-        if n.appearance.keeps_outline() {
+        if !off && n.appearance.keeps_outline() {
             self.ops.push(Op::Unpainted { path: bp.clone() });
         }
         let bounds = bp.bounding_box();
@@ -732,8 +728,8 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
                 self.pattern_depth += 1;
-                let share = self.drawn_share;
-                self.drawn_share *= def.drawn_share((self.placed * *xf).determinant().abs().sqrt() * share);
+                let drawn = self.drawn_space;
+                self.drawn_space = def.drawn_space(self.placed * *xf, drawn);
                 let merged = if let Some(per_tile) = per_tile {
                     self.try_merge_tiles(&tiles, per_tile)
                 } else {
@@ -742,7 +738,7 @@ impl<'a> Scene<'a> {
                     self.whole_tiles = whole;
                     false
                 };
-                self.drawn_share = share;
+                self.drawn_space = drawn;
                 self.pattern_depth -= 1;
                 self.nest -= 1;
                 if self.painted > painted {
@@ -914,7 +910,8 @@ impl<'a> Scene<'a> {
             }
             // Its colors at the box's edge run on past the box, as on the canvas.
             let in_inks = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-            let cells = placed.page_grid(b, self.placed.determinant().abs().sqrt() * self.drawn_share / up, in_inks);
+            let scale = (self.drawn_space * self.placed).determinant().abs().sqrt();
+            let cells = placed.page_grid(b, scale / up, in_inks);
             let field = placed.model_field(spread_scale(b)).padded(b, cells);
             field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
@@ -1199,28 +1196,36 @@ fn painted_bounds(n: &Node) -> Option<Rect> {
 /// Write a pattern fill's tiles (`ops` from each start in `starts` to the next, the last to the
 /// end) with fewer shapes, when every tile drew the same plain fills: each tile's clip is left out
 /// where what it clips lies inside it already, then the n-th fill of every tile becomes one path.
-/// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. → whether they merged.
+/// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. The outline of each tile is
+/// dropped once it is in its merged path. → whether they merged; `ops` is unchanged when they did not.
 fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let Some(&first) = starts.first() else { return false };
     let ends = starts.iter().skip(1).copied().chain([ops.len()]);
-    let mut tiles: Vec<Vec<(BezPath, FillRule, [u8; 3])>> = Vec::with_capacity(starts.len());
+    let mut tiles: Vec<Range<usize>> = Vec::with_capacity(starts.len());
     for (start, end) in starts.iter().copied().zip(ends) {
         let Some(fills) = ops.get(start..end).and_then(plain_fills) else { return false };
         // A tile off the page draws nothing.
         if !fills.is_empty() {
-            tiles.push(fills);
+            tiles.push(start + fills.start..start + fills.end);
         }
     }
+    let look = |at: usize| match ops.get(at) {
+        Some(Op::Fill { rule, rgb, .. }) => Some((*rule, *rgb)),
+        _ => None,
+    };
     let Some((shape, rest)) = tiles.split_first() else { return false };
-    let same = |t: &Vec<(BezPath, FillRule, [u8; 3])>| t.len() == shape.len() && t.iter().zip(shape).all(|(a, b)| (a.1, a.2) == (b.1, b.2));
-    if shape.is_empty() || !rest.iter().all(same) {
+    let same = |t: &Range<usize>| t.len() == shape.len() && t.clone().zip(shape.clone()).all(|(a, b)| look(a) == look(b));
+    if !rest.iter().all(same) {
         return false;
     }
-    let mut merged: Vec<Op> = shape.iter().map(|(_, rule, rgb)| Op::Fill { path: BezPath::new(), rule: *rule, rgb: *rgb, paint: None }).collect();
-    for tile in &tiles {
-        for (op, (path, _, _)) in merged.iter_mut().zip(tile) {
-            if let Op::Fill { path: all, .. } = op {
-                all.extend(path.elements().iter().copied());
+    let mut merged: Vec<Op> = Vec::with_capacity(shape.len());
+    for tile in tiles {
+        for (k, op) in ops.get_mut(tile).into_iter().flatten().enumerate() {
+            let Op::Fill { path, rule, rgb, .. } = op else { continue };
+            let path = std::mem::take(path);
+            match merged.get_mut(k) {
+                Some(Op::Fill { path: all, .. }) => all.extend(path),
+                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None }),
             }
         }
     }
@@ -1229,26 +1234,18 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     true
 }
 
-/// A tile's ops as plain fills: fills, or fills inside one clip that lies around them all
-/// already (a tile clipped to its cell). `None` for anything else (strokes, images, clips that cut).
-fn plain_fills(ops: &[Op]) -> Option<Vec<(BezPath, FillRule, [u8; 3])>> {
-    let inner = match ops {
+/// Where the fills are in a tile's ops when it draws plain fills: fills alone, or fills inside one clip
+/// that lies around them all already (a tile clipped to its cell). `None` for anything else (strokes,
+/// images, clips that cut).
+fn plain_fills(ops: &[Op]) -> Option<Range<usize>> {
+    match ops {
         [Op::Clip { path, .. }, inner @ .., Op::Unclip] => {
             let hull = convex_polygon(path)?;
-            inner
-                .iter()
-                .all(|op| matches!(op, Op::Fill { path, .. } if path.elements().iter().all(|el| el_points(el).all(|p| inside(&hull, p)))))
-                .then_some(inner)?
+            let within = |op: &Op| matches!(op, Op::Fill { path, .. } if path.elements().iter().all(|el| el_points(el).all(|p| inside(&hull, p))));
+            inner.iter().all(within).then_some(1..1 + inner.len())
         }
-        all => all,
-    };
-    inner
-        .iter()
-        .map(|op| match op {
-            Op::Fill { path, rule, rgb, .. } => Some((path.clone(), *rule, *rgb)),
-            _ => None,
-        })
-        .collect()
+        all => all.iter().all(|op| matches!(op, Op::Fill { .. })).then_some(0..all.len()),
+    }
 }
 
 /// The points of a path element (a curve lies inside its control points' hull).
@@ -1358,13 +1355,14 @@ mod merge_tests {
     fn testing_a_clip_against_the_region_reports_no_lobes() {
         let region = Rect::new(0.0, 0.0, 100.0, 100.0);
         for (x, reaches) in [(50.0, true), (150.0, false)] {
-            let (reached, reported) = stroke::with_lobe_fallback(|| {
-                clip_reaches(region, || {
+            let ((shown, lobes), reported) = stroke::with_lobe_fallback(|| {
+                shown_clip(Some(region), || {
                     stroke::note_lobe_fallback();
                     Some((poly(&[(x, 10.0), (x + 40.0, 10.0), (x + 40.0, 40.0)]), FillRule::NonZero))
                 })
             });
-            assert_eq!(reached, reaches, "x={x}");
+            assert_eq!(shown.is_some(), reaches, "x={x}");
+            assert!(lobes, "x={x}");
             assert!(!reported, "x={x}");
         }
     }
@@ -1378,6 +1376,41 @@ mod merge_tests {
         assert!(plain_fills(&[clip.clone(), past, Op::Unclip]).is_none());
         let within =
             Op::Fill { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
-        assert_eq!(plain_fills(&[clip, within, Op::Unclip]).map(|f| f.len()), Some(1));
+        assert_eq!(plain_fills(&[clip, within, Op::Unclip]), Some(1..2));
+    }
+
+    /// The outlines of tiles that merge move into the merged paths and are not copied. Tiles in other
+    /// colors keep theirs.
+    #[test]
+    fn tiles_merge_without_a_copy_of_their_outlines() {
+        let square = |x: f64| poly(&[(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)]);
+        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None };
+        let clip = |x: f64| Op::Clip { path: square(x), rule: FillRule::NonZero };
+        let paths = |ops: &[Op]| -> Vec<BezPath> {
+            let path = |op: &Op| if let Op::Fill { path, .. } = op { Some(path.clone()) } else { None };
+            ops.iter().filter_map(path).collect()
+        };
+        // What is before the tiles stays, and a tile off the page draws nothing.
+        let mut ops = vec![clip(0.0), clip(0.0), fill(0.0, 1), fill(0.0, 2), Op::Unclip, clip(20.0), fill(20.0, 1), fill(20.0, 2), Op::Unclip];
+        assert!(merge_tiles(&mut ops, &[1, 5, 9]));
+        assert!(matches!(ops.as_slice(), [Op::Clip { .. }, Op::Fill { rgb: [1, 0, 0], .. }, Op::Fill { rgb: [2, 0, 0], .. }]));
+        let both: BezPath = square(0.0).into_iter().chain(square(20.0)).collect();
+        assert_eq!(paths(&ops), [both.clone(), both]);
+
+        let mut one = vec![fill(0.0, 1)];
+        let outline = |ops: &[Op]| if let [Op::Fill { path, .. }] = ops { Some(path.elements().as_ptr()) } else { None };
+        let before = outline(&one);
+        assert!(before.is_some() && merge_tiles(&mut one, &[0]));
+        assert_eq!(outline(&one), before, "the outline is the same memory");
+
+        // Another color, another fill rule and another number of fills.
+        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None };
+        for second in [vec![fill(20.0, 2)], vec![even_odd], vec![fill(20.0, 1), fill(40.0, 1)]] {
+            let mut mixed = vec![fill(0.0, 1)];
+            mixed.extend(second);
+            let before = paths(&mixed);
+            assert!(!merge_tiles(&mut mixed, &[0, 1]));
+            assert_eq!(paths(&mixed), before);
+        }
     }
 }

@@ -2183,14 +2183,15 @@ fn paste_in_back_of_a_clipping_path_keeps_it_the_clipping_path() {
     sel(&mut s, &[art2, c]);
     let g2 = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
     for (g, clipping, target, copies) in [(g, mask, mask, vec![loose, group]), (g2, c, a, vec![group])] {
-        assert_eq!(children(&s, g)[0], clipping);
+        assert_eq!(children(&s, g).last(), Some(&clipping), "on top");
         for copied in copies {
             copy(&mut s, &[copied]);
             sel(&mut s, &[target]);
             let pasted = ids_of(&s.execute("edit.pasteInBack", &json!({})).unwrap());
             let ch = children(&s, g);
-            assert_eq!(ch[0], clipping, "the clipping path stays the bottom child");
-            assert_eq!(&ch[1..2], &pasted[..], "right above the clipping path");
+            let k = ch.iter().position(|c| *c == clipping).unwrap();
+            assert_eq!(&ch[k - 1..k], &pasted[..], "right behind the clipping path");
+            assert_eq!(doc(&s).node(g).unwrap().clipping_path().map(|c| c.id), Some(clipping), "which stays the clipping path");
         }
     }
 }
@@ -2536,6 +2537,28 @@ fn paste_remembers_layers_restores_the_source_layers() {
     assert!(ids.iter().all(|id| doc(&s).parent_of(*id) == Some(other)));
 }
 
+/// Paste puts area type and a wrap object of the layer above it on the current layer, where the type
+/// flows around the object. With Paste Remembers Layers they stay on layers of their own, and it does
+/// not.
+#[test]
+fn pasted_type_flows_around_a_wrap_object_of_another_layer_only_on_one_layer() {
+    for (remember, shapes) in [(false, 1), (true, 0)] {
+        let mut s = session();
+        let area = json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": {"width": 200, "height": 200}});
+        let text = id_of(&s.execute("text.create", &area).unwrap());
+        s.execute("layer.new", &json!({"name": "Art"})).unwrap();
+        let art = rect(&mut s, 50.0, 60.0, 60.0, 60.0);
+        s.execute("object.textWrap.make", &json!({"ids": [art.0]})).unwrap();
+        copy(&mut s, &[text, art]);
+        new_doc(&mut s);
+        s.execute("layer.pasteRemembersLayers", &json!({"on": remember})).unwrap();
+        let ids = ids_of(&s.execute("edit.paste", &json!({})).unwrap());
+        let NodeKind::Text(t) = &node(&s, ids[0]).kind else { panic!("the first object is not the type") };
+        assert_eq!(t.wrap.len(), shapes, "remember: {remember}");
+        assert!(node(&s, ids[1]).extras().wrap.is_some(), "remember: {remember}");
+    }
+}
+
 /// A sublayer `name` made inside `parent`; it becomes the current layer.
 fn sublayer(s: &mut Session, parent: NodeId, name: &str) -> NodeId {
     id_of(&s.execute("layer.newSublayer", &json!({"parent": parent.0, "name": name})).unwrap())
@@ -2723,6 +2746,98 @@ fn artwork_drop_uses_source_ids_hotspot_and_one_target_undo_step() {
     assert_eq!(s.doc().unwrap().doc, target.doc);
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().selection.objects, ids);
+}
+
+/// The art of a drag into another app is what a Copy of the objects holds, on an artboard and on the pasteboard, also
+/// while another document is active, and the clipboard keeps what it held.
+#[test]
+fn a_drag_clip_holds_what_a_copy_of_the_objects_does() {
+    for x in [10.0, 5000.0] {
+        let mut s = session();
+        let back = rect(&mut s, x, 10.0, 40.0, 40.0);
+        let front = rect(&mut s, x + 20.0, 20.0, 50.0, 40.0);
+        let source = s.doc().unwrap().clone();
+        copy(&mut s, &[front, back]);
+        let copied = s.clipboard.clone();
+        assert_eq!(copied.source_artboard.is_some(), x < 100.0, "x {x}");
+        new_doc(&mut s);
+        let other = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+        copy(&mut s, &[other]);
+        let held = s.clipboard.clone();
+        let clip = s.drag_clip(source.uid, &[front, back]).unwrap();
+        assert_eq!(clip.nodes, copied.nodes, "x {x}");
+        assert_eq!(clip.source_artboard, copied.source_artboard, "x {x}");
+        assert_eq!(s.clipboard, held);
+        assert_eq!(s.documents()[0].doc, source.doc);
+        assert!(s.drag_clip(source.uid, &[NodeId(u64::MAX)]).is_err(), "no such object");
+        assert!(s.drag_clip(u64::MAX, &[back]).is_err(), "no such document");
+        let layer = s.documents()[0].doc.layers[0].id;
+        for ids in [vec![], vec![layer]] {
+            assert!(s.drag_clip(source.uid, &ids).is_err(), "no object in {ids:?}");
+        }
+    }
+    // The bounds of this group cross the artboard between its members.
+    let (mut s, group) = pasteboard_group();
+    copy(&mut s, &[group]);
+    let clip = s.drag_clip(s.doc().unwrap().uid, &[group]).unwrap();
+    assert_eq!((clip.source_artboard, s.clipboard.source_artboard), (None, None));
+}
+
+/// A compound path's member that is dragged alone goes as an ordinary path, and all its members as the compound, as
+/// a Copy takes them.
+#[test]
+fn a_drag_clip_takes_the_members_of_a_compound_path_as_a_copy_does() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let uid = s.doc().unwrap().uid;
+    for ids in [vec![a], vec![a, b]] {
+        copy(&mut s, &ids);
+        let clip = s.drag_clip(uid, &ids).unwrap();
+        assert_eq!(clip.nodes, s.clipboard.nodes, "{ids:?}");
+        assert_eq!(clip.nodes.len(), 1, "{ids:?}");
+        assert_eq!(matches!(clip.nodes[0].kind, NodeKind::Compound { .. }), ids.len() == 2, "{ids:?}");
+    }
+}
+
+/// A compound path's member dropped in another document arrives alone, as an ordinary path, and all its members arrive
+/// as the compound path. The source keeps its compound path.
+#[test]
+fn an_artwork_drop_takes_the_members_of_a_compound_path_as_a_copy_does() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let (uid, source) = (s.doc().unwrap().uid, doc(&s).clone());
+    for (ids, compound, width) in [(vec![a], false, 20.0), (vec![b, a], true, 50.0)] {
+        new_doc(&mut s);
+        s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": ids, "grab": [0, 0], "at": [5, 5]})).unwrap();
+        let placed = doc(&s).layers[0].children().unwrap();
+        assert_eq!(placed.len(), 1, "{ids:?}");
+        assert_eq!(matches!(placed[0].kind, NodeKind::Compound { .. }), compound, "{ids:?}");
+        assert_eq!(placed[0].geometric_bounds().unwrap().width(), width, "{ids:?}");
+    }
+    assert_eq!(*s.documents()[0].doc, source);
+}
+
+#[test]
+fn an_artwork_drop_keeps_the_members_of_an_isolated_compound_path_separate() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+    let uid = s.doc().unwrap().uid;
+
+    new_doc(&mut s);
+    assert_ne!(s.doc().unwrap().uid, uid);
+    assert_eq!(s.documents()[0].isolation, Some(compound));
+    s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": [a, b], "grab": [0, 0], "at": [5, 5]})).unwrap();
+
+    let placed = doc(&s).layers[0].children().unwrap();
+    assert_eq!(placed.len(), 2);
+    assert!(placed.iter().all(|node| matches!(node.kind, NodeKind::Path { .. })));
 }
 
 /// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.

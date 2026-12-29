@@ -375,7 +375,8 @@ fn headless_does_not_send_keyboard_only_commands_to_connect() {
     let mut s = server();
     rpc(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION}));
     s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-    for (n, id) in ["attributes.openUrl", "file.export.svg.browser", "file.saveForWeb.browser", "file.showPackage"].iter().enumerate() {
+    let ids = ["attributes.openUrl", "file.export.svg.browser", "file.reveal", "file.saveForWeb.browser", "file.showPackage", "links.reveal"];
+    for (n, id) in ids.iter().enumerate() {
         assert!(crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| cid == id), "{id} is not a desktop UI command");
         let r = call(&mut s, 10 + n as u64, "command_run", json!({"id": id, "params": {}}));
         assert_eq!(r["isError"], true, "{id}: {r}");
@@ -1048,11 +1049,11 @@ fn fake_app_with(refusal: Option<&'static str>, set_answer: SetAnswer) -> (Strin
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut seen = vec![];
         // A dialog is open until `ui.dialog.cancel` closes it; then `ui.dialog.set` is refused, as in the app.
         let mut dialog_open = true;
-        for line in BufReader::new(stream).lines() {
+        for line in BufReader::new(&stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let reply = match msg["method"].as_str().unwrap() {
                 "auth" if msg["params"]["token"] == TOKEN => json!({"ok": true}),
@@ -1280,9 +1281,9 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(timeout)).unwrap();
             stream.set_write_timeout(Some(timeout)).unwrap();
-            let mut out = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
-            accept_sign_in(&mut reader, &out);
+            let mut out = &stream;
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, out);
             for _ in 0..2 {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -1407,6 +1408,11 @@ fn headless_file_tools_send_paths_as_given() {
     call(&mut s, 3, "export", json!({"path": "rel/out.png"}));
     call(&mut s, 4, "export", json!({"format": "svg", "options": {"path": "rel/opt.svg"}}));
     call(&mut s, 5, "screenshot", json!({"path": "rel/shot.png"}));
+    // A path that is not a string is refused before anything is sent.
+    for tool in ["save_file", "screenshot"] {
+        let r = call(&mut s, 6, tool, json!({"path": ["rel/a.svg"]}));
+        assert_eq!(r["isError"], true, "{tool}: {r}");
+    }
     let seen = seen.borrow();
     assert_eq!(seen.len(), 5, "{seen:?}");
     assert_eq!(seen[0]["path"], "rel/in.svg");
@@ -1449,9 +1455,9 @@ fn remote_rejects_uncorrelated_replies_without_replaying() {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(timeout)).unwrap();
                 stream.set_write_timeout(Some(timeout)).unwrap();
-                let mut out = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(stream);
-                accept_sign_in(&mut reader, &out);
+                let mut out = &stream;
+                let mut reader = BufReader::new(&stream);
+                accept_sign_in(&mut reader, out);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let msg: Value = serde_json::from_str(&line).unwrap();
@@ -1499,9 +1505,9 @@ fn remote_rejects_a_reply_with_a_mismatched_id_and_reconnects() {
         let mut seen = vec![];
         for stream in listener.incoming().flatten().take(2) {
             stream.set_read_timeout(Some(WAIT)).unwrap();
-            let mut out = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
-            accept_sign_in(&mut reader, &out);
+            let mut out = &stream;
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, out);
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 continue;
@@ -1535,14 +1541,14 @@ fn remote_reports_the_reason_of_a_refusal_without_an_id() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
-        let (mut refused, _) = listener.accept().unwrap();
+        let (refused, _) = listener.accept().unwrap();
         // The request is read first, so the refusal answers it and the close is orderly.
         refused.set_read_timeout(Some(WAIT)).unwrap();
-        let mut reader = BufReader::new(refused.try_clone().unwrap());
+        let mut reader = BufReader::new(&refused);
         accept_sign_in(&mut reader, &refused);
         let _ = reader.read_line(&mut String::new());
-        writeln!(refused, "{}", json!({"id": null, "ok": false, "error": "request exceeds 16 bytes"})).unwrap();
-        drop((reader, refused));
+        writeln!(&refused, "{}", json!({"id": null, "ok": false, "error": "request exceeds 16 bytes"})).unwrap();
+        drop(refused);
         let (mut over, _) = listener.accept().unwrap();
         over.set_read_timeout(Some(WAIT)).unwrap();
         writeln!(over, "{}", json!({"id": null, "ok": false, "error": "connection limit reached"})).unwrap();
@@ -1551,10 +1557,10 @@ fn remote_reports_the_reason_of_a_refusal_without_an_id() {
         drop(over);
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &out);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, out);
         reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
@@ -1644,7 +1650,7 @@ fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Con
         let app = scope.spawn(|| {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(WAIT)).unwrap();
-            accept_sign_in(&mut BufReader::new(stream.try_clone().unwrap()), &stream);
+            accept_sign_in(&mut BufReader::new(&stream), &stream);
             stream
         });
         let remote = Remote::connect_with(&addr, TOKEN, connect).unwrap();
@@ -1688,15 +1694,14 @@ fn remote_edit_succeeds_once_when_app_restarts() {
         let timeout = WAIT;
         old_connection.set_read_timeout(Some(timeout)).unwrap();
         old_connection.set_write_timeout(Some(timeout)).unwrap();
-        let mut reader = BufReader::new(old_connection.try_clone().unwrap());
-        let mut writer = old_connection;
+        let mut reader = BufReader::new(&old_connection);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let message: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(message["method"], "document.inspect");
         let result = Headless::with_document().call("document.inspect", message["params"].clone()).unwrap();
-        writeln!(writer, "{}", json!({"id": message["id"], "ok": true, "result": result})).unwrap();
-        writer
+        writeln!(&old_connection, "{}", json!({"id": message["id"], "ok": true, "result": result})).unwrap();
+        old_connection
     });
     let inspected = remote.call("document.inspect", json!({})).unwrap();
     assert!(inspected["objects"].as_u64().unwrap() > 0);
@@ -1724,12 +1729,12 @@ fn remote_edit_succeeds_once_when_app_restarts() {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(timeout)).unwrap();
         stream.set_write_timeout(Some(timeout)).unwrap();
-        let mut writer = stream.try_clone().unwrap();
+        let mut writer = &stream;
         let mut backend = Headless::with_document();
         let base = backend.call("document.inspect", json!({})).unwrap()["objects"].as_u64().unwrap();
         let mut requests = 0;
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &writer);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, writer);
         for line in reader.lines() {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let result = backend.call(message["method"].as_str().unwrap(), message["params"].clone()).unwrap();
@@ -1760,10 +1765,10 @@ fn remote_does_not_send_on_a_connection_with_a_stray_line() {
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &out);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, out);
         reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
@@ -1797,6 +1802,93 @@ fn remote_call_reports_nothing_sent_when_reconnect_is_refused() {
     assert!(error.contains("nothing was sent"), "{error}");
     assert!(!error.contains("operation may have completed"), "{error}");
     drop(held);
+}
+
+/// The app takes the new connection and answers nothing (it is suspended): a canceled call stops
+/// waiting for the sign-in, and one that isn't canceled stops when its time is up. Its request is
+/// not sent, also when the app answers the sign-in later: the next call goes out on that connection,
+/// or on a new one when the app closes it instead.
+#[test]
+fn a_remote_call_stops_waiting_for_a_sign_in_the_app_does_not_answer() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    for (canceled, app_closes) in [(true, false), (false, false), (true, true)] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut remote, old_connection) = signed_in(&listener);
+        drop(old_connection);
+        wait_until_unusable(&remote);
+        if !canceled {
+            remote.set_sign_in_timeout(std::time::Duration::ZERO);
+        }
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let (returned, call_ended) = std::sync::mpsc::channel::<()>();
+        let app = std::thread::spawn(move || {
+            let accept = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream
+            };
+            let mut stream = accept();
+            let mut reader = BufReader::new(&stream);
+            reader.fill_buf().unwrap();
+            if canceled {
+                raise.cancel();
+            }
+            let ended = call_ended.recv_timeout(WAIT);
+            if app_closes {
+                drop(stream);
+                stream = accept();
+                reader = BufReader::new(&stream);
+            }
+            accept_sign_in(&mut reader, &stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            (ended, request["method"].clone())
+        });
+        let call = json!({"command": "shape.rectangle", "params": {}});
+        let error = cancel::scope(&token, None, || remote.call("engine.execute", call)).unwrap_err();
+        returned.send(()).ok();
+        let why = if canceled { "canceled" } else { "did not answer the sign-in in time" };
+        let case = format!("canceled: {canceled}, the app closes: {app_closes}");
+        assert!(error.contains(why) && error.contains("nothing was sent"), "{case}: {error}");
+        remote.set_sign_in_timeout(WAIT);
+        let next = cancel::scope(&CancelToken::new(), None, || remote.call("document.inspect", json!({})));
+        assert_eq!(next, Ok(json!(7)), "{case}");
+        assert_eq!(app.join().unwrap(), (Ok(()), json!("document.inspect")), "{case}");
+    }
+}
+
+/// A canceled call opens no new connection, except the one that closes an atomic batch's undo group.
+#[test]
+fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut remote, old_connection) = signed_in(&listener);
+    drop(old_connection);
+    wait_until_unusable(&remote);
+    let token = CancelToken::new();
+    token.cancel();
+    let error = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "shape.rectangle"}))).unwrap_err();
+    assert!(error.contains("canceled") && error.contains("nothing was sent"), "{error}");
+    // Nor in place of an earlier sign-in that failed while the call waited for it.
+    let started = cancel::scope(&token, None, || remote.start_sign_in());
+    assert_eq!(started.err().as_deref(), Some(crate::agents::SIGN_IN_CANCELED));
+
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, &stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["params"]["command"].clone()
+    });
+    // This one also has longer to sign in than other calls. Canceled, it doesn't wait for the reply.
+    remote.set_sign_in_timeout(std::time::Duration::ZERO);
+    let _ = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
+    assert_eq!(app.join().unwrap(), "edit.undoGroup.end");
 }
 
 #[test]
@@ -2085,6 +2177,43 @@ fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
     assert!(warnings[1].contains("inner lobes may be visible"), "{warnings:?}");
     assert!(warnings[2].contains("Nonexistent Sans Probe"), "{warnings:?}");
     assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
+}
+
+#[test]
+fn headless_render_warns_when_a_trace_view_draws_a_linked_source_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+
+    for (view, split, shows_preview) in [
+        ("sourceImage", 0.5, true),
+        ("outlinesWithSourceImage", 0.5, true),
+        ("split", 0.5, true),
+        ("split", 0.0, false),
+        ("outlines", 0.5, false),
+        ("tracingResultWithOutlines", 0.5, false),
+        ("tracingResult", 0.5, false),
+    ] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": split})).unwrap();
+        for trace_views in [true, false] {
+            let r = h.call("ui.render", json!({"traceViews": trace_views})).unwrap();
+            let warns = r["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w.as_str().is_some_and(|w| w.contains("1 linked image output as its preview")));
+            assert_eq!(warns, trace_views && shows_preview, "{view} at {split}, traceViews {trace_views}: {}", r["warnings"]);
+        }
+    }
 }
 
 // ---------- workflow tools ----------

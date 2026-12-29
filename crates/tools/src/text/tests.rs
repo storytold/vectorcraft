@@ -66,6 +66,111 @@ fn type_hover_exit_preserves_the_caret_edit() {
     assert!(tool.wants_text());
 }
 
+/// Point type "Hello" with its baseline starting at `at`, added on top of `d`'s first layer.
+fn add_hello(d: &mut Document, at: Point) -> NodeId {
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    let t = TextObject::point(at, "Hello", CharStyle { size: 20.0, ..Default::default() });
+    d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    id
+}
+
+/// The hover names the type that a click at the same point starts to edit, and none where the click
+/// makes new type: beside the type and over locked or hidden type.
+#[test]
+fn the_hover_names_the_type_a_click_edits() {
+    let (mut d, id) = doc_with_text("Hello");
+    let (sel, p) = (Selection::default(), paint());
+    let over = Point::new(110.0, 95.0);
+    let agree = |d: &Document, at: Point, tool: &str| {
+        let c = cx(d, &sel, &p);
+        let hovered = TypeTool::new(tool).hover_object(&c, at, Mods::default());
+        assert!(hovered.as_ref().is_none_or(|h| h.arrow.is_none()), "{tool}: no side of a path");
+        let mut clicked = TypeTool::new(tool);
+        let acts = click(&mut clicked, &c, at.x, at.y);
+        assert_eq!(hovered.as_ref().map(|h| h.id), clicked.editing, "{tool} at {at:?}");
+        assert_eq!(hovered.is_none(), made(&acts).is_some(), "{tool} at {at:?}: new type where no type is named");
+        hovered.map(|h| h.id)
+    };
+    for tool in ["type", "verticalAreaType"] {
+        assert_eq!(agree(&d, over, tool), Some(id));
+        assert_eq!(agree(&d, Point::new(400.0, 400.0), tool), None);
+    }
+    d.node_mut(id).unwrap().locked = true;
+    assert_eq!(agree(&d, over, "type"), None, "locked");
+    let n = d.node_mut(id).unwrap();
+    (n.locked, n.visible) = (false, false);
+    assert_eq!(agree(&d, over, "type"), None, "hidden");
+}
+
+/// While type is edited, the hover names other type, which a click would edit next, and not the
+/// type being edited, where a click moves the caret.
+#[test]
+fn the_hover_leaves_out_the_type_being_edited() {
+    let (mut d, _, tool) = editing("Hello");
+    let other = add_hello(&mut d, Point::new(300.0, 300.0));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    assert_eq!(tool.hover_object(&c, Point::new(110.0, 95.0), Mods::default()), None);
+    assert_eq!(tool.hover_object(&c, Point::new(310.0, 295.0), Mods::default()).map(|h| h.id), Some(other));
+}
+
+/// Over the type being edited, other type in front of it changes nothing: the hover names none, and
+/// a click moves the caret. With no edit, the hover and the click take the type in front.
+#[test]
+fn the_type_being_edited_comes_before_type_in_front_of_it() {
+    let (mut d, id, mut tool) = editing("Hello");
+    let front = add_hello(&mut d, Point::new(100.0, 100.0));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let at = Point::new(120.0, 95.0);
+    assert_eq!(TypeTool::new("type").hover_object(&c, at, Mods::default()).map(|h| h.id), Some(front));
+    assert_eq!(tool.hover_object(&c, at, Mods::default()), None);
+    click(&mut tool, &c, at.x, at.y);
+    assert_eq!(tool.editing, Some(id));
+    assert!(tool.caret > 0, "the caret moved from the start");
+}
+
+/// Smart Guides go over the type being edited also where a shape is in front of it.
+#[test]
+fn no_smart_guides_show_over_edited_type_behind_a_shape() {
+    let (mut d, _) = crate::testutil::doc_with_rect();
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    let t = TextObject::point(Point::new(140.0, 155.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    // Beside the center of the rectangle, which a new object snaps to.
+    let over = PointerEvent::new(PointerKind::Move, 151.0, 150.0);
+    let mut tool = TypeTool::new("type");
+    tool.pointer(&c, &over);
+    assert_ne!(tool.overlays(&c), [], "a click there makes new type");
+    tool.start_editing(id, 0);
+    tool.pointer(&c, &over);
+    // Only what editing draws without the pointer, such as the caret.
+    let mut away = TypeTool::new("type");
+    away.start_editing(id, 0);
+    assert_eq!(tool.overlays(&c), away.overlays(&c));
+}
+
+/// Smart Guides show where a click would put new type. They go when the pointer comes over type
+/// that the click would edit instead, also the type being edited.
+#[test]
+fn no_smart_guides_show_over_type_a_click_edits() {
+    let (mut d, _) = crate::testutil::doc_with_rect();
+    let id = add_hello(&mut d, Point::new(145.0, 335.0));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut edits = TypeTool::new("type");
+    edits.start_editing(id, 0);
+    for mut tool in [TypeTool::new("type"), edits] {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 98.0, 102.0));
+        assert!(says_anchor(&tool, &c), "{:?}", tool.overlays(&c));
+        // In line with the middle of the rectangle, over the type.
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 151.0, 330.0));
+        assert!(tool.snap.guides().is_empty(), "{:?}", tool.snap.guides());
+    }
+}
+
 fn key(tool: &mut TypeTool, d: &Document, k: ToolKey, mods: Mods) -> Vec<Action> {
     let (sel, p) = (Selection::default(), paint());
     tool.key(&cx(d, &sel, &p), k, mods)
@@ -708,6 +813,36 @@ fn the_caret_is_an_overlay_of_its_own() {
     assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::TextCaret { .. })), "a selection has no caret");
 }
 
+/// On a path the marks of a split caret and the direction tick are turned with the type.
+#[test]
+fn a_split_caret_on_a_turned_path_draws_both_marks_and_the_tick() {
+    let s = "abc שלום";
+    let at = s.find('ש').unwrap();
+    let (mut d, id) = doc_with_text(s);
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    // Straight down the page: letters lean on their sides, and right to left runs up.
+    let down = craft_geom::Line::new((0.0, 0.0), (0.0, 300.0)).to_path(0.1);
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&down), start: 0.0, end: None };
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(id, 0);
+    (tool.anchor, tool.caret) = (at, at);
+    let (sel, p) = (Selection::default(), paint());
+    let marks: Vec<_> = tool
+        .overlays(&cx(&d, &sel, &p))
+        .into_iter()
+        .filter_map(|o| if let Overlay::TextCaret { a, b, dashed, at } = o { Some((a, b, dashed, at)) } else { None })
+        .collect();
+    let [(top, bottom, false, _), (other_top, other_bottom, true, _), (tick, tip, false, _)] = marks[..] else {
+        panic!("the caret, the second mark and the tick: {marks:?}")
+    };
+    assert_eq!(marks.iter().map(|m| m.3).collect::<Vec<_>>(), [at; 3]);
+    for (a, b) in [(top, bottom), (other_top, other_bottom)] {
+        assert!((a.y - b.y).abs() < 1e-6 && a.x > b.x, "a mark lies across the path: {a:?} {b:?}");
+    }
+    assert!(other_top.y + 1.0 < top.y, "the second mark stands before the Hebrew, the caret past it");
+    assert!(tick == top && (tip.x - tick.x).abs() < 1e-6 && tip.y < tick.y, "the tick points back along the path");
+}
+
 #[test]
 fn drag_selects_and_overlay_highlights() {
     let (d, id, mut tool) = editing("Select me please");
@@ -914,6 +1049,59 @@ fn a_paste_that_brings_resources_moves_the_caret_once_it_has_run() {
     edit::replace_text(t, 1, 2, "xyz", None);
     tool.notify(&cx(&d, &sel, &p), "text.paste");
     assert_eq!((tool.anchor, tool.caret), (4, 4));
+}
+
+/// The tool tells what it would insert only while it edits type: with none edited it inserts nothing.
+#[test]
+fn text_is_inserted_only_in_edited_type() {
+    let (d, _, mut tool) = editing("abc");
+    let (sel, p) = (Selection::default(), paint());
+    let cx = cx(&d, &sel, &p);
+    assert_eq!(tool.text_as_inserted(&cx, "x").as_deref(), Some("x"));
+    tool.edit_none();
+    assert_eq!(tool.text_as_inserted(&cx, "x"), None);
+    assert!(tool.text_input(&cx, "x").is_empty());
+}
+
+/// The answers beside the copied type go to `text.paste` with the characters, and keys that answer nothing are refused.
+#[test]
+fn a_paste_that_brings_resources_passes_the_answers_on() {
+    let (d, id, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let (sel, p) = (Selection::default(), paint());
+    let copy = |clipboard: Value| json!({"runs": [TextRun::new("xyz", CharStyle::default())], "clipboard": clipboard});
+    let answers = json!({"swatchConflict": {"Brand": "add"}, "profileMismatch": "convert"});
+    assert_eq!(tool.check_option("copy", &copy(answers.clone())), Ok(()));
+    for taken in [
+        json!({"swatchConflict": "merge", "profileMismatch": "preserveNumbers"}),
+        json!({"swatchConflict": null, "profileMismatch": {"rgb": "convert", "cmyk": "preserveNumbers"}}),
+        json!({}),
+        json!(true),
+        json!(false),
+    ] {
+        assert_eq!(tool.check_option("copy", &copy(taken.clone())), Ok(()), "{taken}");
+    }
+    for refused in [
+        json!({"end": 0}),
+        json!({"end": null}),
+        json!({"swatchConflict": true}),
+        json!({"swatchConflict": "convert"}),
+        json!({"swatchConflict": {"Brand": 1}}),
+        json!({"profileMismatch": 42}),
+        json!({"profileMismatch": "merge"}),
+        json!({"profileMismatch": {"rgb": null}}),
+        json!({"profileMismatch": {"lab": "convert"}}),
+    ] {
+        let error = tool.check_option("copy", &copy(refused.clone())).unwrap_err();
+        assert!(error.contains("swatchConflict?, profileMismatch?"), "{refused}: {error}");
+    }
+    tool.set_option("copy", &copy(answers));
+    let acts = tool.text_input(&cx(&d, &sel, &p), "xyz");
+    let [Action::Exec(cmd, params), Action::Notify(_)] = &acts[..] else { panic!("{acts:?}") };
+    assert_eq!(cmd, "text.paste");
+    let expected = json!({"id": id.0, "start": 1, "end": 2, "clear": [], "swatchConflict": {"Brand": "add"}, "profileMismatch": "convert"});
+    assert_eq!(params, &expected);
 }
 
 #[test]
@@ -1235,8 +1423,8 @@ fn hover(tool: &TypeTool, c: &ToolContext, at: (f64, f64), mods: Mods) -> Option
 
 /// While the pointer hovers where a click sets type in or along a path, the tool names that path,
 /// selected or not, with an arrow to the pointer's side when the type goes along it. The path is the
-/// one the click then uses and the arrow's side the one it takes. Over empty canvas, inside a shape,
-/// over type and while type is being edited there is none.
+/// one the click then uses and the arrow's side the one it takes. Over empty canvas, inside a shape
+/// and while type is being edited there is none, and over type there is the type.
 #[test]
 fn hovering_names_the_path_the_click_uses_and_the_side_the_type_takes() {
     let (mut d, rect, line) = doc_with_rect_and_line();
@@ -1271,7 +1459,7 @@ fn hovering_names_the_path_the_click_uses_and_the_side_the_type_takes() {
     let mut c = cx(&d, &sel, &p);
     c.type_path_only = true;
     let mut tool = TypeTool::new("type");
-    assert_eq!(hover(&tool, &c, (100.0, 150.0), Mods::default()), None, "the click edits the type over the outline");
+    assert_eq!(hover(&tool, &c, (100.0, 150.0), Mods::default()), Some((tid, None)), "the click edits the type over the outline");
     assert_eq!(tool.cursor(&c, Point::new(100.0, 150.0), Mods::default()), Cursor::Text);
     assert!(made(&gesture(&mut TypeTool::new("type"), &c, (100.0, 150.0), None, Mods::default(), Mods::default())).is_none());
     assert!(hover(&tool, &c, (250.0, 400.0), Mods::default()).is_some());

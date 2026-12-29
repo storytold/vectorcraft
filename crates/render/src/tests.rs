@@ -11,12 +11,15 @@ mod blend;
 mod changed;
 mod charstroke;
 mod clip;
+mod clipped_art;
 mod cmykblend;
 mod colorize;
 mod colrglyphs;
 mod container;
 mod curvedstrokeedges;
 mod dither;
+mod effectorder;
+mod filetiles;
 pub(super) mod fontchange;
 mod framebuffer;
 mod freeform;
@@ -48,11 +51,13 @@ mod stackedmasks;
 mod strokegradient;
 mod strokeunion;
 mod symbolartstrokes;
+mod thinart;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
 mod typeitemfx;
 mod viewraster;
+mod weightlessrows;
 mod widelayer;
 mod widenedcull;
 mod widthzoom;
@@ -2612,6 +2617,41 @@ fn a_gray_image_draws_its_gray_levels() {
     assert_eq!((r.pixel(5, 10), r.pixel(35, 10)), ([40, 40, 40, 255], [200, 200, 200, 255]));
 }
 
+/// With smoothing off and `smooth_shrunk_images` on, an enlarged checker keeps its two grays, and
+/// one drawn smaller than its pixels is the same as with smoothing on.
+#[test]
+fn only_enlarged_images_keep_hard_pixels_with_smooth_shrunk_images() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let img = image::GrayImage::from_fn(32, 32, |x, y| image::Luma([if (x + y) % 2 == 0 { 40 } else { 200 }]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let draw = |scale: f64, smooth_images: bool, smooth_shrunk_images: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("checker".into(), ImageBlob::new("image/png", png.clone()));
+        let id = d.alloc_id();
+        let im = ImageObject {
+            key: "checker".into(),
+            width: 32,
+            height: 32,
+            xf: Affine::scale(scale),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        let opts = RenderOptions { smooth_images, smooth_shrunk_images, ..Default::default() };
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let side = (32.0 * scale) as u32 - 1;
+        (1..side).flat_map(|y| (1..side).map(move |x| (x, y))).map(|(x, y)| r.pixel(x, y)[0]).collect::<Vec<u8>>()
+    };
+    let hard = |pixels: &[u8]| pixels.iter().all(|v| [40, 200].contains(v));
+    assert!(hard(&draw(3.0, false, true)), "enlarged");
+    assert!(!hard(&draw(3.0, true, true)), "enlarged, smoothing on");
+    assert!(hard(&draw(0.75, false, false)), "shrunk, without smooth_shrunk_images");
+    assert_eq!(draw(0.75, false, true), draw(0.75, true, false), "shrunk");
+    assert!(!hard(&draw(0.75, false, true)), "shrunk");
+}
+
 /// Runs `f` with the decode allowance of one image on this thread set to `bytes`.
 fn with_allowance<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
     paint::TEST_ALLOWANCE.with(|c| c.set(Some(bytes)));
@@ -2669,17 +2709,20 @@ fn a_png_past_the_allowance_draws_at_reduced_size() {
     };
     assert_eq!(with_allowance(600_000, || paint::reduced_size(&wide(1310))), Some((1310, 60)));
     assert_eq!(with_allowance(600_000, || paint::reduced_size(&wide(1311))), None);
-    // An image of more pixels than the allowance has bytes is not read: 1,000 × 400 8-bit gray
-    // pixels are drawn at 500 × 200 within 400,000 bytes, and 1,000 × 401 are not.
+    // An image of more pixels than the allowance has bytes is read when its file is long enough for
+    // them: 1,000 × 601 8-bit gray pixels are, and as many after a header alone are not.
     let gray = |h: u32| encoded(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(1000, h, image::Luma([90]))), image::ImageFormat::Png);
-    assert_eq!(with_allowance(400_000, || paint::reduced_size(&gray(400))), Some((500, 200)));
-    assert_eq!(with_allowance(400_000, || paint::reduced_size(&gray(401))), None);
+    assert_eq!(with_allowance(600_000, || paint::reduced_size(&gray(600))), Some((500, 300)));
+    let past = gray(601);
+    let pm = with_allowance(600_000, || paint::decode_pixmap(&past)).expect("read a row at a time");
+    assert_eq!((pm.width(), pm.height(), pm.sample(9, 9).r), (499, 300, 90));
+    assert_eq!(with_allowance(600_000, || paint::reduced_size(&past[..64])), None);
 }
 
 /// A JPEG whose RGB samples are within the allowance but whose RGBA is past it is decoded whole
 /// and shrunk to the largest size within the allowance; an image whose decoded samples are past it
-/// and can't be read a row at a time (a GIF, 4 bytes a pixel) is still not decoded, counted, and
-/// noted as undecodable.
+/// and can't be read a row at a time (a GIF, 4 bytes a pixel) is not decoded while the free memory
+/// isn't known, counted, and noted as undecodable.
 #[test]
 fn a_jpeg_past_the_allowance_as_rgba_is_shrunk_and_a_gif_past_it_is_not_decoded() {
     let jpeg = encoded(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(80, 60, image::Rgb([30, 120, 200]))), image::ImageFormat::Jpeg);
