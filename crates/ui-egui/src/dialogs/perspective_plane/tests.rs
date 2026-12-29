@@ -37,3 +37,20 @@ fn double_clicking_a_plane_widget_opens_its_options_and_ok_moves_it() {
     assert_eq!(title(Plane::Ground), "Horizontal Plane");
     assert!(app.run("ui.perspectivePlane", json!({"plane": "up"})).is_err());
 }
+
+/// The options of a plane and Save Grid as Preset show nothing of the default grid when the document's own
+/// can't be read.
+#[test]
+fn dialogs_of_the_grid_do_not_open_on_one_that_cannot_be_read() {
+    use vectorcraft_tools::distort::perspective::DOC_KEY;
+
+    let mut app = app();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.unknown.get_mut(DOC_KEY).unwrap()["plane"] = json!("ceiling");
+    for (command, params) in [("ui.perspectivePlane", json!({"plane": "left"})), ("ui.savePerspectivePreset", json!({}))] {
+        let error = app.run(command, params).unwrap_err();
+        assert!(error.contains("ceiling"), "{command}: {error}");
+    }
+    assert!(host(&app, |h| h.open_dialogs().is_empty()));
+}
