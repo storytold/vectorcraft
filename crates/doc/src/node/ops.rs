@@ -1030,7 +1030,7 @@ impl Node {
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                 });
                 let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(self, symbol, *xf, Default::default));
-                let shown = symbols.filter(|_| repainted.is_none()).and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, true));
+                let shown = symbols.filter(|_| repainted.is_none()).and_then(|s| s.painted_visual(self, symbol, *xf));
                 self.projected(craft_geom::union_opt(Some(b), shown)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {

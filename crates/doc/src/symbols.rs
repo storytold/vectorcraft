@@ -458,6 +458,8 @@ pub struct SymbolBoxes<'a> {
     repainted_placements: RefCell<HashMap<(PlacementMeasure, SlicedPaints), Option<Rect>>>,
     /// The boxes [`Self::scaled_estimate`] has made, by the placement and paints.
     scaled_estimates: RefCell<HashMap<(Placing, Option<SlicedPaints>), Option<Rect>>>,
+    /// What [`Self::nested_instances_use_guides`] has found, by the placement.
+    nested_guides: RefCell<HashMap<Placing, bool>>,
     /// The effect reaches measured so far, by what they measure, symbol name and the paints that the
     /// instance overrides ([`ReachKey`]), and the bits of the linear part of the transform that
     /// places the art.
@@ -902,6 +904,7 @@ impl Document {
             shown_placements: RefCell::default(),
             repainted_placements: RefCell::default(),
             scaled_estimates: RefCell::default(),
+            nested_guides: RefCell::default(),
             reaches: RefCell::default(),
             holders: Cell::new(0),
             farthest: RefCell::default(),
@@ -1718,6 +1721,20 @@ impl<'a> SymbolBoxes<'a> {
         self.measure_repainted(inst, name, paints, xf, Affine::IDENTITY, strokes).filter(|_| !self.geometric_work_limit_hit())
     }
 
+    /// What the paints of instance `inst` of the symbol named `name`, placed by `xf`, add to the visual
+    /// box of its unpainted art where [`Self::repainted_visual`] is `None`: [`Self::shown_by_paint`] and,
+    /// when the paints change placement through guides, the repainted geometric box
+    /// ([`Self::guided_box`]) grown by the reach of the art's strokes.
+    pub(crate) fn painted_visual(&self, inst: &Node, name: &str, xf: Affine) -> Option<Rect> {
+        let shown = self.shown_by_paint(inst, name, xf, Affine::IDENTITY, true);
+        let moved = self.moved_paints(inst, name, xf).and_then(|_| {
+            let art = self.art(name)?;
+            let reach = if self.art_strokes() { art.placed_reach(self.placed_stretch(name, xf), inst.art_stroke_scale()) } else { 0.0 };
+            Some(self.guided_box(inst, name, art, xf)?.inflate(reach, reach))
+        });
+        craft_geom::union_opt(shown, moved)
+    }
+
     /// The visual box, in `frame`, of instance `inst` of the symbol named `name`, placed by `xf`,
     /// which draws the strokes in its art scaled by [`Node::art_stroke_scale`]: its art as the
     /// instance shows it, placed by `xf` as the canvas places it (through its 9-slice guides when it
@@ -2146,13 +2163,13 @@ impl<'a> SymbolBoxes<'a> {
         // 9-slice guides move the outlines inside the box of the art, and place objects that draw symbol
         // art in one piece, so the geometric box is measured through the guides too.
         let map = self.slice_map(name, xf);
-        let art = match map.map(|_| self.doc.symbol_art_with_open_fills_hidden(name, art)) {
+        let art = if map.is_some() { Arc::clone(art) } else { self.drawn_art(name, art) };
+        self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.charges_repeats()))?;
+        let art = match map.map(|_| self.doc.symbol_art_with_open_fills_hidden(name, &art)) {
             // Open paths can draw without their fills, so a fill that is held back keeps no path whole.
             Some(Cow::Owned(drawn)) => Arc::new(drawn),
-            Some(Cow::Borrowed(_)) => Arc::clone(art),
-            None => self.drawn_art(name, art),
+            _ => art,
         };
-        self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.charges_repeats()))?;
         if visual || map.is_some() {
             self.measure_rebuilt(&art, map, xf, axes, visual)
         } else if !self.may_copy_art(&art) {
@@ -3147,8 +3164,9 @@ impl<'a> SymbolBoxes<'a> {
         }
     }
 
-    /// The geometric box of instance `inst` of the symbol named `name`, placed by `xf`, without the
-    /// groups that only its overrides show ([`Self::shown_by_paint`]): the box the 9-slice guides place
+    /// The geometric box of instance `inst` of the symbol named `name`, placed by `xf`. The groups that
+    /// only its overrides show ([`Self::shown_by_paint`]) are measured apart, and this box holds them
+    /// only where the overrides change how the guides place the art. It is the box the 9-slice guides place
     /// the art in ([`Self::guided_box`]), the measured art ([`Self::placed_geometric`]) or its placed
     /// art box, or [`SYMBOL_SQUARE`] when [`Self::art`] is `None`.
     pub(crate) fn instance_geometric(&self, inst: &Node, name: &str, xf: Affine) -> Rect {
@@ -3363,8 +3381,20 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Whether a nested instance uses its guides in the definition of `name` or after placement by `linear`.
-    /// Returns true when the object budget runs out.
+    /// Returns true when the object budget runs out. Searched once for each symbol and `linear`.
     fn nested_instances_use_guides(&self, name: &str, linear: Affine) -> bool {
+        let [a, b, c, d, ..] = linear.as_coeffs();
+        let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
+        if let Some(&uses) = self.nested_guides.borrow().get(&key) {
+            return uses;
+        }
+        let uses = self.search_nested_guides(name, linear);
+        self.nested_guides.borrow_mut().insert(key, uses);
+        uses
+    }
+
+    /// The search of [`Self::nested_instances_use_guides`].
+    fn search_nested_guides(&self, name: &str, linear: Affine) -> bool {
         let mut pending = vec![(name, Affine::IDENTITY)];
         let mut seen = HashSet::new();
         let mut left = MAX_NESTED_SLICE_OBJECTS;
@@ -8348,9 +8378,62 @@ mod tests {
                         let Rect { x0, y0, x1, y1 } = *drawn;
                         let want = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|p| place * Point::from(p));
                         assert!(got.iter().zip(want).all(|(a, b)| a.distance(b) < 1e-6), "{name}, {place:?}: {got:?}, expected {want:?}");
+                        // The stroke reaches 2 pt past the path, times the scale of the instance's strokes.
+                        for k in [1.0, 2.0] {
+                            let mut n = n.clone();
+                            n.extras_mut().art_stroke_scale = (k != 1.0).then_some(k);
+                            let stroked = place.transform_rect_bbox(*drawn).inflate(2.0 * k, 2.0 * k);
+                            let got = n.visual_bounds_with(&boxes).unwrap();
+                            assert!(near(got.union(stroked), got), "{name}, {place:?}, strokes times {k}: {got:?} holds {stroked:?}");
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// The box measured along the axes of a turned instance holds the art as its override paints it.
+    #[test]
+    fn a_pattern_override_counts_in_the_visual_box_along_the_axes_of_an_instance() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let shown = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 4.0);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Plain", vec![shown, frame]);
+        d.set_symbol_nine_slice("Plain", Some(crate::SymbolNineSlice::default()));
+        let turn = Affine::rotate(0.5);
+        let mut n = instance(&mut d, "Plain", turn * Affine::scale_non_uniform(3.0, 1.0));
+        let fill = Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY };
+        n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0], fill: Some(fill), ..Default::default() }];
+        // The middle cell places the path whole from x -15 to 85, and the stroke adds 2 pt.
+        let stroked = Rect::new(-17.0, -2.0, 87.0, 12.0);
+        let got = n.bounds_in_frame(&d.symbol_boxes(), turn.inverse(), true).unwrap();
+        assert!(near(got.union(stroked), got), "{got:?} holds {stroked:?}");
+    }
+
+    /// An estimate copies the art it places, so it is not made without room for that copy, and then
+    /// takes nothing from the work of later estimates.
+    #[test]
+    fn an_estimate_of_nested_sliced_art_needs_room_for_its_copy() {
+        let mut d = Document::new(400.0, 200.0);
+        let art = vec![rect(&mut d, Rect::new(0.0, 0.0, 80.0, 40.0), 0.0), hidden(rect(&mut d, Rect::new(90.0, 0.0, 100.0, 40.0), 0.0))];
+        symbol(&mut d, "Panel", art);
+        d.set_symbol_nine_slice("Panel", Some(crate::SymbolNineSlice::default()));
+        let panel = instance(&mut d, "Panel", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![panel]);
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let n = instance(&mut d, "Holder", wide);
+        for (room, expected) in [(None, Some(Rect::new(0.0, 0.0, 180.0, 40.0))), (Some(0), None)] {
+            let boxes = d.symbol_boxes().quick();
+            boxes.art("Holder").unwrap();
+            let before = boxes.estimate_work.get();
+            boxes.copy_room.set(room);
+            let got = boxes.scaled_estimate(&n, "Holder", None, wide);
+            assert_eq!(got, expected, "room {room:?}");
+            assert_eq!(boxes.estimate_work.get() == before, expected.is_none(), "room {room:?}");
         }
     }
 
