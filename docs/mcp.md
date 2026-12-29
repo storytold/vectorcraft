@@ -17026,8 +17026,9 @@ the drag moves the whole selection, the points picked on other shapes with the p
 The arrow keys also move the corners that a drag would take along, and bend the curves that lie on a picked one. With
 `doubleClickAddsAnchorPoints` on, a double-click on a shared edge adds an anchor wherever that edge is visible through its clipping masks.
 Straight segments that lie on each other for a part of their length count as shared too: they are picked and move together,
-each one whole. `mods.alt` alone adds an anchor on a shared edge or on an edge that passes through the pressed corner
-(`path.insertAnchor`). `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
+each one whole. Anchors and edges that clipping masks hide where they are shared are not picked and do not move.
+`mods.alt` alone adds an anchor on a shared edge or on each straight edge that passes through the pressed corner
+(`path.insertAnchor`); a curved edge that passes through the corner stays as it is. `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
 takes one undo step. The press finds its first path as a plain click does. A fill over all candidate paths blocks the edit.
 Once a visible path is hit, the edit includes shared anchors or edges covered by a fill. Clipping masks still limit which
 anchors and edges take part. A press that finds
@@ -30232,7 +30233,9 @@ a stroke when it has `rect`. With both `rect` and `points`, the command also tou
 `press_key` Escape during a Shape Builder drag, a marquee included, cancels it: the release sends no
 `shapeBuilder.merge`. During a pending merge, Escape cancels a queued press that is still held and lets the merge
 finish. Otherwise, Escape cancels the pending merge and the clicks waiting for it. Escape also cancels a released
-gesture waiting for its first region map.
+gesture waiting for its first region map. With more than 128 path segments selected, or art clipped by type, a group or
+a path with an effect, the art is read on another thread too, so the window goes on and Escape works during that time.
+The web build has no other threads: there the window waits while the art is read, and Escape cannot stop it.
 
 A clip group with filled art, an image or type in it is one object for the Shape Builder, with the outline of its
 clipping path. Its edges cannot be erased on their own. Deleting or merging a region makes the clipping path smaller
@@ -30243,7 +30246,8 @@ where their masks show them. When a region or edge is removed from a closed, str
 its own outline under the masks. Contours the masks hide completely are dropped.
 The merged shape goes in place of its style source. If a surrounding mask would hide part of the union, it goes in
 place of the front-most contributor whose surrounding masks show the whole union, and keeps the opacity and blending
-mode that the groups around the style source gave it. If no placement shows the whole
+mode that the groups around the style source gave it. Its own opacity goes no higher than 100%, so in a group with a
+lower opacity than that look it shows at the group's: a shape from a 50% group that goes into a 20% group shows at 20%. If no placement shows the whole
 union, the merge returns an error and changes nothing.
 
 ```json
@@ -30261,8 +30265,8 @@ found, no part of it bounds an area, and an area it crosses or comes within the 
 when every mask around it reaches that area. While the
 pointer hovers an area, the tool outlines it in red and the pointer shows the bucket with paint; elsewhere the pointer
 shows the empty bucket, and a click there does nothing. The new path appears on the press and is kept on the release;
-Escape or a canceled touch before the release takes it back. In a document of more than 128 path segments the tool looks
-for the hovered area on another thread, and the outline appears when that search is done. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
+Escape or a canceled touch before the release takes it back. In a document of more than 128 path segments, or with art clipped by type, a group
+or a path with an effect, the tool reads the paths and looks for the hovered area on another thread, and the outline appears when that search is done. The web build does both at once, and the window waits for them. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
 length (`gap`, 0 with Gap Detection off) and its `openFilledAsClosed`: the two tools share `gapDetection`, `gapLength`
 and `openFilledAsClosed`, so `tool.setOption` on either one sets them for both, and `fillArea` has no other options.
 Double-clicking the Fill Area tool opens the Shape Builder Tool Options (`tool.options {tool: "fillArea"}`, dialog
