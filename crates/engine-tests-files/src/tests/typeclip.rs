@@ -1039,6 +1039,58 @@ fn creating_outlines_of_clipping_type_without_letters_keeps_the_art_hidden() {
     }
 }
 
+/// Outlines of clipping type without letters that paints only its frame, with an effect that reshapes it
+/// and Crop Marks, keep the frame below the hidden art and the marks above it.
+#[test]
+fn creating_outlines_of_clipping_type_without_letters_keeps_its_crop_marks_over_its_frame() {
+    fn only_frame(t: &mut TextObject) {
+        framed(t);
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
+        }
+    }
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(only_frame, true, None, false);
+    let text = the_type(&s.doc().unwrap().doc);
+    s.execute("text.setText", &json!({"ids": [text.0], "text": "  "})).unwrap();
+    for (effect, params) in [("distort.transform", json!({"moveH": 30.0})), ("cropMarks", json!({}))] {
+        s.execute("effect.apply", &json!({"ids": [text.0], "effect": effect, "params": params, "item": null})).unwrap();
+    }
+    let before = picture(&s.doc().unwrap().doc);
+    create_outlines(&mut s, mask, "only the frame");
+    let doc = &s.doc().unwrap().doc;
+    same_look("only the frame", &before, &picture(doc)).unwrap();
+    let art = doc.node(mask).unwrap().children().unwrap();
+    let marked = |n: &Node| {
+        let mut marked = false;
+        n.walk(&mut |c| marked |= c.appearance.has_crop_marks());
+        marked
+    };
+    let pieces: Vec<(bool, bool)> = art.iter().map(|c| (c.clips(), marked(c))).collect();
+    assert_eq!(pieces, [(false, false), (true, false), (false, true)], "the frame, the clip group and the marks, bottom to top");
+}
+
+/// Outlines of painted clipping type with an effect that reshapes it and Crop Marks have the marks on
+/// the art over the clip group and not on the clipping path.
+#[test]
+fn creating_outlines_of_reshaped_clipping_type_moves_its_crop_marks_off_the_clipping_path() {
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(painted, false, None, false);
+    let text = the_type(&s.doc().unwrap().doc);
+    for (effect, params) in [("distort.transform", json!({"moveH": 30.0})), ("cropMarks", json!({}))] {
+        s.execute("effect.apply", &json!({"ids": [text.0], "effect": effect, "params": params, "item": null})).unwrap();
+    }
+    create_outlines(&mut s, mask, "painted");
+    let marked = |n: &Node| {
+        let mut marked = false;
+        n.walk(&mut |c| marked |= c.appearance.has_crop_marks());
+        marked
+    };
+    let art = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap();
+    let pieces: Vec<(bool, bool)> = art.iter().map(|c| (c.clips(), marked(c))).collect();
+    assert_eq!(pieces, [(true, false), (false, true)], "the clip group and the strokes with the marks, bottom to top");
+}
+
 /// A clip group of a blue rectangle whose clipping path is the group of two threaded frames of type with `change`, painting as
 /// its members do ([`vectorcraft_doc::NodeExtras::clip_pieces`]): the session, the clip group and the frames.
 fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {

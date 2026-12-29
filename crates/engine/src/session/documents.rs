@@ -79,6 +79,8 @@ impl Session {
         // geometry effects draw them.
         vectorcraft_doc::hit::set_drawn_art(|symbols, n| whole_geometry_work(|| vectorcraft_render::effects::preview::drawn_art(symbols, n)));
         vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_render::effects::has_geometry(&n.appearance.effects));
+        // The Crop Marks of a clipping path go around what plug-in effects make of its shape.
+        vectorcraft_doc::hit::set_plugin_reshapes(vectorcraft_render::effects::is_geometry_only);
         vectorcraft_doc::hit::set_trimmed_stroke_hit(
             stroke::trimmed_stroke_hit,
             stroke::trimmed_stroke_hit_segment,

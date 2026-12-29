@@ -1847,9 +1847,8 @@ impl Renderer {
                     });
                     self.in_warp_piece = outer_piece;
                     self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
-                } else if n.clipping_path().is_some_and(|clip| matches!(clip.kind, NodeKind::Text(_))) {
-                    // Type without letters can still have underline and strikethrough bars with a stroke.
-                    self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
+                } else {
+                    self.draw_stroke_without_region(ctx, f, n, stroke.as_ref(), &mut shared, source.as_ref());
                 }
             }
             NodeKind::Path { path, rule, guide, .. } => {

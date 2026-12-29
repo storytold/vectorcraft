@@ -199,6 +199,32 @@ fn nothing_to_clip_by_hides_the_art() {
     assert_eq!(r.pixel(50, 50), CLEAR);
 }
 
+/// Pieces of a clipping path that have no region in common hide the art they clip. The canvas still
+/// draws the Crop Marks of their group, around both pieces, without the pieces' strokes.
+#[test]
+fn crop_marks_of_clipping_pieces_without_a_region_are_drawn() {
+    use vectorcraft_doc::marks::CROP_MARKS;
+    for marked in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let square = |d: &mut Document, x: f64, stroke: Paint| {
+            Arc::new(Node::path(d.alloc_id(), rect(Rect::new(x, 40.0, x + 20.0, 60.0)), Appearance::basic(Paint::None, stroke, 4.0)))
+        };
+        let pieces = vec![square(&mut d, 30.0, Paint::solid(Color::rgb(0.0, 1.0, 0.0))), square(&mut d, 55.0, Paint::None)];
+        let mut clip = Node::group(d.alloc_id(), pieces);
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        clip.appearance.effects.push(vectorcraft_doc::Effect { id: CROP_MARKS.into(), params: serde_json::json!({}), visible: marked });
+        clip.set_clipping_path(true);
+        let image = clipped(d, Arc::new(clip));
+        let drawn = |keep: &dyn Fn(u32, u32) -> bool| {
+            (0..100_u32).flat_map(|y| (0..100_u32).map(move |x| (x, y))).filter(|&(x, y)| keep(x, y) && image.pixel(x, y)[3] > 0).count()
+        };
+        let inside = |x: u32, y: u32| (28..75).contains(&x) && (38..62).contains(&y);
+        assert_eq!(drawn(&inside), 0, "marked: {marked}: neither the art nor a stroke is drawn");
+        assert_eq!(drawn(&|x, y| !inside(x, y)) > 0, marked, "marked: {marked}: the marks around the pieces");
+    }
+}
+
 /// Crop Marks on the frame of area type draw around it though nothing paints the frame, behind type
 /// that clips and behind type that does not, on the canvas and in the art an export writes. Geometry
 /// effects on the type or its group move the marks with the frame, and the art bounds hold them.

@@ -677,6 +677,8 @@ impl From<NodeWire> for Node {
             drawn_instance: false,
             image_marks: None,
             measured_by_last: false,
+            carries_marks: false,
+            marks_around: None,
             inside_symbols: None,
             kept_shape: false,
             flat_of: None,

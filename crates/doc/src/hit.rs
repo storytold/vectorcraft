@@ -329,6 +329,26 @@ pub fn set_live_reshapes(f: LiveReshapes) {
     let _ = LIVE_RESHAPES.set(f);
 }
 
+/// Is an effect id that of an installed plug-in effect, or of one that is missing, that changes shapes
+/// and returns no paint of its own? Plug-ins are registered above this crate, so the engine registers
+/// one with [`set_plugin_reshapes`].
+pub type PluginReshapes = fn(&str) -> bool;
+
+static PLUGIN_RESHAPES: OnceLock<PluginReshapes> = OnceLock::new();
+
+/// Register how plug-in effects that only change shapes are told from those that paint (the first
+/// registration stays).
+pub fn set_plugin_reshapes(f: PluginReshapes) {
+    // Already set: the same engine, registered by another session.
+    let _ = PLUGIN_RESHAPES.set(f);
+}
+
+/// Is `id` that of a plug-in effect that only changes shapes ([`PluginReshapes`])? `false` for a built-in
+/// effect and while nothing is registered.
+pub(crate) fn plugin_reshapes(id: &str) -> bool {
+    id.starts_with("plugin.") && PLUGIN_RESHAPES.get().is_some_and(|reshapes| reshapes(id))
+}
+
 /// The shapes that [`ImagePaint`] gives for one object.
 type Painted = Vec<(BezPath, FillRule, AppearanceItem)>;
 

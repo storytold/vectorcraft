@@ -150,6 +150,13 @@ pub struct NodeExtras {
     /// effect and, last, the art that effect draws. The effects around it take only that art into their
     /// reference box. Copies keep it. Documents do not save it.
     pub measured_by_last: bool,
+    /// While effects run on art: this group holds an object and, last, the crop marks that it carries,
+    /// also where the objects of the art have the id 0. Copies keep it. Documents do not save it.
+    pub carries_marks: bool,
+    /// On the box that the Crop Marks of clipping type with inline graphics go around
+    /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
+    /// document. Copies keep it. Documents do not save it.
+    pub marks_around: Option<std::sync::Arc<Node>>,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -462,6 +469,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     drawn_instance: false,
     image_marks: None,
     measured_by_last: false,
+    carries_marks: false,
+    marks_around: None,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,

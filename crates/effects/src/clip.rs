@@ -373,7 +373,8 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     if clip_outline(first).is_some() {
         return Some(m);
     }
-    // `m` holds only what is painted outside the clip. Type without an outline strokes nothing.
+    // `m` holds only what is painted outside the clip, and of a group's strokes only the Crop Marks.
+    // Type without an outline strokes nothing, and its Crop Marks draw.
     let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
     // An empty path is within the outline limit.
@@ -381,8 +382,12 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(&rest);
     let pieces = m.children_mut()?;
-    if first.clips_as_type() {
-        pieces.drain(background..pieces.len() - (rest.len() - guides));
+    if matches!(first.kind, NodeKind::Text(_)) {
+        let marks = first.clip_crop_marks().map(|mut marks| {
+            marks.set_clipping_path(false);
+            std::sync::Arc::new(marks)
+        });
+        pieces.splice(background..pieces.len() - (rest.len() - guides), marks);
     }
     if pieces.len() == rest.len() - guides {
         return clipped_to(empty);
