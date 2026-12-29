@@ -300,6 +300,9 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
                 _ => {}
             }
         }
+        if parts != InkParts::Steps {
+            unlink_other_mixes(d, &mut out);
+        }
         with_stops(g, out)
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
@@ -361,6 +364,22 @@ pub fn prints_both(s: &GradientStop) -> bool {
 fn linked_paint(d: &Document, name: &str, tint: f32, shown: &Color) -> Option<Paint> {
     let paint = d.tint_paint(name, tint).filter(|_| tint > NO_INK)?;
     (has_plate(d, name) || same_color(d, &paint.color()?, shown, 1.0)).then_some(paint)
+}
+
+/// Unlink the `stops` of a mesh from a process swatch where the colors between two of them aren't its
+/// tints ([`linked_paint`]): a patch between two tints, or a tint and white, shows the tints in between.
+fn unlink_other_mixes(d: &Document, stops: &mut [GradientStop]) {
+    let other = |a: &GradientStop, b: &GradientStop| {
+        let mixed = Gradient::new(GradientKind::Linear, vec![a.clone(), b.clone()]).stop_at((a.offset + b.offset) / 2.0);
+        mixed.swatch.as_ref().is_some_and(|name| mixed.tint > NO_INK && linked_paint(d, name, mixed.tint, &mixed.color).is_none())
+    };
+    let apart: Vec<bool> = stops.windows(2).map(|w| w[0].offset < w[1].offset && other(&w[0], &w[1])).collect();
+    for (i, s) in stops.iter_mut().enumerate() {
+        let before = i.checked_sub(1).and_then(|i| apart.get(i));
+        if (before == Some(&true) || apart.get(i) == Some(&true)) && s.swatch.as_ref().is_some_and(|name| !has_plate(d, name)) {
+            (s.swatch, s.tint) = (None, 1.0);
+        }
+    }
 }
 
 /// Do `a` and `b` show as one color in `d`, within `levels` color levels?
