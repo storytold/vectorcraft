@@ -27,7 +27,7 @@ pub use vectorcraft_flatten::{FlattenOptions, FlattenReport, FlattenerPreset, Hi
 pub(crate) use vectorcraft_flatten::{draws_faces, instance_group, outlined_text, outlined_text_with_marked_graphics};
 
 use super::edit::{outermost, roots_of};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, named_ids, str_param, switch_or, targets, unique_name};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, named_ids, str_param, switch_or, targets, unique_name_from};
 
 mod commands;
 mod options;
