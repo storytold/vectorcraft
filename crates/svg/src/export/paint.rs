@@ -436,10 +436,28 @@ impl Writer<'_> {
         }
     }
 
-    /// `#rrggbb` for `color`, noted with [`Self::note_color`].
+    /// `#rrggbb` for `color` as the canvas shows it ([`Self::shown_solid`]), noted with
+    /// [`Self::note_color`].
     fn hex(&mut self, color: &Color, swatch: Option<&str>) -> String {
         self.note_color(color, swatch);
-        color.to_hex()
+        self.shown_solid(color).to_hex()
+    }
+
+    /// Solid color `color` as the canvas shows it in the art being written: in the inks of a CMYK
+    /// document ([`vectorcraft_doc::inks::shown_solid`]), but as it is in an opacity mask. Where the
+    /// two differ, the definition it is in serves only art in a mask or only art outside one.
+    fn shown_solid(&mut self, color: &Color) -> Color {
+        if !self.separates(color) {
+            return *color;
+        }
+        let shown = vectorcraft_doc::inks::shown_solid(self.doc, color);
+        self.canvas_space.mask_images += usize::from(shown.to_rgba8(1.0) != color.to_rgba8(1.0));
+        if self.canvas_space.in_mask { *color } else { shown }
+    }
+
+    /// Does the document draw `color` outside opacity masks in the inks it separates into?
+    fn separates(&self, color: &Color) -> bool {
+        self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !matches!(color, Color::Cmyk { .. })
     }
 
     /// Note each of gradient `g`'s own stops with [`Self::note_color`] (the in-between stops the
@@ -475,14 +493,9 @@ impl Writer<'_> {
         }
     }
 
-    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, opaque: bool) -> super::ColorizedKey {
-        let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let source = opaque.then(|| match color {
-            Color::Rgb { r, g, b } => [0, r.to_bits(), g.to_bits(), b.to_bits(), 0],
-            Color::Cmyk { c, m, y, k } => [1, c.to_bits(), m.to_bits(), y.to_bits(), k.to_bits()],
-            Color::Gray { k } => [2, k.to_bits(), 0, 0, 0],
-            Color::Lab { l, a, b } => [3, l.to_bits(), a.to_bits(), b.to_bits(), 0],
-        });
+    /// The key of the pixels of `im` colorized with `color`, which shows as `rgb`.
+    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, rgb: [u8; 3], opaque: bool) -> super::ColorizedKey {
+        let source = opaque.then(|| (color.key(), self.canvas_space.in_mask && self.separates(&color)));
         (im.key.clone(), im.width, im.height, (self.tiny() || opaque).then_some(rgb), opaque, source)
     }
 
@@ -493,8 +506,12 @@ impl Writer<'_> {
     /// `swatch` is the swatch `color` is linked to, if any.
     pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, swatch: Option<&str>, blob: &ImageBlob) {
         let opaque = n.colorize_opaque();
-        let key = self.colorized_key(im, color, opaque);
-        let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let shown = self.shown_solid(&color);
+        // The tints of an opaque image can show otherwise in a mask when its color does not.
+        self.canvas_space.mask_images += usize::from(opaque && self.separates(&color));
+        let [r, g, b, _] = shown.to_rgba8(1.0);
+        let rgb = [r, g, b];
+        let key = self.colorized_key(im, color, rgb, opaque);
         // An image with pixels of its own (a glyph's art) has a key that names no image of the document.
         let (image, bilevel) = if let Some(made) = self.colorized.get(&key).filter(|_| im.pixels.is_none()) {
             made.clone()
@@ -522,8 +539,8 @@ impl Writer<'_> {
                 rgba.extend_from_slice(&if opaque {
                     let own = own_alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
                     // Scale the source inks before converting, once per darkness level.
-                    let [r, g, b] = *tints[usize::from(alpha)]
-                        .get_or_insert_with(|| color.tinted(f32::from(alpha) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    let [r, g, b, _] =
+                        *tints[usize::from(alpha)].get_or_insert_with(|| self.shown_solid(&color.tinted(f32::from(alpha) / 255.0)).to_rgba8(1.0));
                     [r, g, b, own]
                 } else if self.tiny() {
                     [rgb[0], rgb[1], rgb[2], alpha]
@@ -584,7 +601,7 @@ impl Writer<'_> {
         self.depth += 1;
         self.line(&format!("<g transform=\"{transform}\">"));
         self.depth += 1;
-        self.line(&format!("<rect width=\"{}\" height=\"{}\" fill=\"{}\"{sampling}/>", im.width, im.height, color.to_hex()));
+        self.line(&format!("<rect width=\"{}\" height=\"{}\" fill=\"{}\"{sampling}/>", im.width, im.height, shown.to_hex()));
         self.depth -= 1;
         self.line("</g>");
         self.depth -= 1;
@@ -1659,11 +1676,13 @@ impl Writer<'_> {
                 ),
                 None => String::new(),
             };
-            if let RasterFx::DropShadow { color, darkness: None, .. } | RasterFx::OuterGlow { color, .. } | RasterFx::InnerGlow { color, .. } = f {
-                self.note_color(color, None);
-            }
-            let flood = |c: &vectorcraft_color::Color, o: f32| {
-                format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", c.to_hex(), fmt_num(o as f64, 3))
+            let flood = match f {
+                RasterFx::DropShadow { color, opacity, darkness: None, .. }
+                | RasterFx::OuterGlow { color, opacity, .. }
+                | RasterFx::InnerGlow { color, opacity, .. } => {
+                    format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", self.hex(color, None), fmt_num(f64::from(*opacity), 3))
+                }
+                _ => String::new(),
             };
             let gain = match f {
                 RasterFx::InnerGlow { .. } => self.glow_gain(n, item, fx.get(..k).unwrap_or_default()).map(|gain| fmt_num(gain, 6)),
@@ -1680,23 +1699,19 @@ impl Writer<'_> {
                     fmt_num(*opacity as f64, 3),
                     offset = fmt_num(-f64::from(*darkness), 4)
                 ),
-                RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => format!(
-                    "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\"/><feOffset dx=\"{}\" dy=\"{}\" result=\"shadow\"/>{}<feComposite in2=\"shadow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
+                RasterFx::DropShadow { dx, dy, blur, .. } => format!(
+                    "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\"/><feOffset dx=\"{}\" dy=\"{}\" result=\"shadow\"/>{flood}<feComposite in2=\"shadow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
                     sd(*blur),
                     self.num(*dx),
-                    self.num(*dy),
-                    flood(color, *opacity)
+                    self.num(*dy)
                 ),
                 // The glow blurs a solid silhouette (alpha × 255 makes any alpha full) grown by a quarter raster pixel.
-                RasterFx::OuterGlow { opacity, blur, color, .. } => format!(
-                    "<feComponentTransfer in=\"SourceAlpha\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer><feMorphology operator=\"dilate\" radius=\"{}\"/><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>{}<feComposite in2=\"glow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
+                RasterFx::OuterGlow { blur, .. } => format!(
+                    "<feComponentTransfer in=\"SourceAlpha\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer><feMorphology operator=\"dilate\" radius=\"{}\"/><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>{flood}<feComposite in2=\"glow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
                     fmt_num(grow, 3),
-                    sd(*blur),
-                    flood(color, *opacity)
+                    sd(*blur)
                 ),
-                RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
-                    inner_glow_filter(*blur, *center, &flood(color, *opacity), gain.as_deref())
-                }
+                RasterFx::InnerGlow { blur, center, .. } => inner_glow_filter(*blur, *center, &flood, gain.as_deref()),
                 RasterFx::Feather { radius, wide: true } => wide_feather_filter(*radius),
                 RasterFx::Feather { radius, .. } => {
                     let painted = filters_paint_silhouette(fx.get(..k).unwrap_or_default());
@@ -2099,28 +2114,27 @@ pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
 /// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
 /// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
 fn wide_feather_filter(radius: f64) -> String {
-    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
-    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
+    let [edge, soft] = crate::import::WIDE_FEATHER_STEPS;
+    let levels = |(share, slope, intercept): (f64, f64, f64), name: &str| {
         format!(
             "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
-            sd(2.0 * sigma),
+            sd(2.0 * share * radius),
             fmt_num(slope, 4),
             fmt_num(intercept, 4)
         )
     };
-    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
-    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
+    let (edge, soft) = (levels(edge, "edge"), levels(soft, "soft"));
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
     format!("{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>")
 }
 
 /// How far past the art the region of an Inner Glow's or a Feather's filter reaches, as far as its blur
 /// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
-/// and some renderers draw a blur that is cut at the region's edge differently inside the region too. A
-/// Feather with the wide fade has none: it opens as an SVG filter effect, whose reach is its region.
+/// and some renderers draw a blur that is cut at the region's edge differently inside the region too.
 fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
-    use vectorcraft_effects::RasterFx;
+    use vectorcraft_effects::{RasterFx, pixel::WIDE_FEATHER_BLUR};
     match f {
+        RasterFx::Feather { radius, wide: true } => 3.0 * WIDE_FEATHER_BLUR * radius,
         RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
         _ => 0.0,
     }

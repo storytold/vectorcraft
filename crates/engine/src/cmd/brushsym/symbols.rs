@@ -116,7 +116,7 @@ fn registration_param(p: &Value, cmd: &str) -> Result<Option<SymbolRegistration>
 }
 
 fn export_type_param(p: &Value, cmd: &str) -> Result<Option<SymbolExportType>> {
-    match str_param(p, "exportType") {
+    match crate::cmd::text_param(p, "exportType", cmd)? {
         None => Ok(None),
         Some(s) => SymbolExportType::from_id(s).map(Some).ok_or_else(|| bad(cmd, format!("exportType must be movieClip or graphic, not `{s}`"))),
     }
@@ -428,7 +428,7 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
     let mut art = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
     let (art, size, c) = normalize(art)?;
-    let name = s.doc()?.doc.unique_symbol_name(str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("New Symbol"));
+    let name = s.doc()?.doc.unique_symbol_name(crate::cmd::trimmed_param(p, "name", C)?.unwrap_or("New Symbol"));
     let reg = registration_param(p, C)?.unwrap_or(SymbolRegistration::CENTER);
     let export = export_type_param(p, C)?.unwrap_or_default();
     let nine = nine_slice_param(p, C, None)?.flatten();
@@ -534,7 +534,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
     let nine = nine_slice_param(p, C, s.doc()?.doc.symbol_nine_slice(&name))?;
     let dynamic = type_param(p, C)?;
     let pixel = pixel_grid_param(p, C)?;
-    let new_name = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let new_name = crate::cmd::trimmed_param(p, "newName", C)?.map(str::to_string);
     if new_name.is_none() && export.is_none() && reg.is_none() && nine.is_none() && dynamic.is_none() && pixel.is_none() {
         return Err(bad(C, "pass newName, registration, exportType, nineSlice, type and/or alignToPixelGrid"));
     }
@@ -619,7 +619,7 @@ fn options_json(d: &Document, name: &str) -> Value {
 
 /// The symbol `name` names, else the current symbol. A variant's name stands for its base symbol.
 fn resolve_symbol(d: &Document, p: &Value, cmd: &str) -> Result<String> {
-    match str_param(p, "name") {
+    match crate::cmd::text_param(p, "name", cmd)? {
         Some(n) if d.symbols.iter().any(|s| s.name == n) => Ok(d.base_symbol(n).to_string()),
         Some(n) => Err(bad(cmd, format!("no symbol named `{n}`"))),
         None => current_symbol(d).ok_or_else(|| EngineError::Other("the document has no symbols".into())),
@@ -1250,7 +1250,7 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let name = d.base_symbol(name_param(p, C)?).to_string();
     let sym = d.symbols.iter().find(|x| x.name == name).cloned().ok_or_else(|| bad(C, format!("no symbol named `{name}`")))?;
-    let given = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty());
+    let given = crate::cmd::trimmed_param(p, "newName", C)?;
     let new = d.unique_symbol_name(&given.map_or_else(|| format!("{} copy", name.trim()), str::to_string));
     let size = natural_size(d, &name);
     let reg = d.symbol_registration(&name);
@@ -1813,7 +1813,8 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                             (None, _) if delta.hypot() > 1e-9 => (c - *q).cross(delta).signum() * 0.1 * w,
                             (None, _) => 0.05 * w,
                         };
-                        n.transform(about(Affine::rotate(if alt && avg.is_none() { -a } else { a })), false);
+                        let turn = about(Affine::rotate(if alt && avg.is_none() { -a } else { a }));
+                        n.transform(turn, vectorcraft_doc::Scaling::default().for_edit());
                     }
                     "stain" | "style" => {
                         // The Styler's paint is the chosen style's fill; Average, which may have

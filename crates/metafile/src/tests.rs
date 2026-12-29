@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 use crate::*;
 
 mod cgm;
+mod document_inks;
 mod import;
 mod pict;
 mod pict_export;
