@@ -1316,7 +1316,7 @@ fn guarded_tests(file: &File, run: &TestFn, to: usize) -> Vec<String> {
 fn guarded_test(file: &File, guard: usize) -> Option<String> {
     let m = &file.m;
     let open = skip_ws(m, guard + m[guard..].iter().take_while(|&&c| is_ident(c)).count());
-    let name = Some(skip_ws(m, open + 1)).filter(|_| m.get(open) == Some(&b'('))?;
+    let name = (m.get(open) == Some(&b'(')).then(|| skip_ws(m, open + 1))?;
     literal(file, name).map(|(path, _)| path)
 }
 
