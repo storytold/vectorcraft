@@ -43,7 +43,7 @@ fn a_pointer_event_keeps_the_physical_control_key() {
     let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).mods(cmd);
     let ev = pointer_event(PointerKind::Drag, &pointer, &cx, true);
     // Off macOS the folded Cmd is cleared so a Ctrl-held Rotate press is not lent to Selection.
-    assert!(ev.mods.ctrl && (!ev.mods.cmd || crate::keymap::platform().is_mac()), "{:?}", ev.mods);
+    assert!(ev.mods.ctrl && ev.mods.cmd == crate::keymap::platform().is_mac(), "{:?}", ev.mods);
     let ev = pointer_event(PointerKind::Drag, &pointer, &cx, false);
     assert!(ev.mods.cmd && !ev.mods.ctrl, "{:?}", ev.mods);
 }
@@ -64,12 +64,8 @@ fn physical_control_is_scoped_to_rotate() {
 fn release_ctrl_uses_the_release_event_not_the_end_of_pass_modifiers() {
     let ctx = crate::testing::ui_context();
     let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
-    let up = |modifiers| egui::Event::PointerButton {
-        pos: egui::pos2(100.0, 100.0),
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers,
-    };
+    let up =
+        |modifiers| egui::Event::PointerButton { pos: egui::pos2(100.0, 100.0), button: egui::PointerButton::Primary, pressed: false, modifiers };
     let run = |events: Vec<egui::Event>| {
         let raw =
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };

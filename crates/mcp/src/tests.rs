@@ -25,6 +25,7 @@ mod persp;
 mod place;
 mod plugin_tool;
 mod protocol;
+mod rotatectrl;
 mod shapewidgets;
 mod svg;
 

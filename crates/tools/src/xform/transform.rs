@@ -390,7 +390,8 @@ impl TransformTool {
     /// The other tools do not read `angle`: Scale stretches along the page's axes, and Reflect's
     /// default axis and Shift's 45° steps start from them.
     pub fn matrix_in(&self, angle: f64, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, String) {
-        let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE, level: None, ctrl: false });
+        let (m, a, b) =
+            self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE, level: None, ctrl: false });
         (m, self.label(angle, a, b))
     }
 

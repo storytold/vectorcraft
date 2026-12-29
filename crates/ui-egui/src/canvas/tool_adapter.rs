@@ -165,9 +165,9 @@ pub(crate) fn release_ctrl(ctx: &egui::Context, button: craft::behavior::Pointer
         return false;
     };
     ctx.input(|i| {
-        i.raw.events.iter().rev().any(|event| {
-            matches!(event, egui::Event::PointerButton { button, pressed: false, modifiers, .. } if *button == egui_button && modifiers.ctrl)
-        })
+        i.raw.events.iter().rev().any(
+            |event| matches!(event, egui::Event::PointerButton { button, pressed: false, modifiers, .. } if *button == egui_button && modifiers.ctrl),
+        )
     })
 }
 
