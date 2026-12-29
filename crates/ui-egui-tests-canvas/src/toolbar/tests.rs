@@ -375,6 +375,11 @@ fn draw_inside_is_dimmed_without_one_object_to_draw_into() {
     let status = app.ui.status.clone();
     click(&mut app, &ctx, t + 11.0, named_rect(&nodes, INSIDE).center(), 2000.0);
     assert_eq!((drawing(&app), &app.ui.status), (inside, &status), "a click keeps the mode and reports nothing");
+    // With another path selected, a click on the pressed button draws into that path.
+    app.run("select.set", json!({"ids": [ids[0]]})).unwrap();
+    let nodes = settled(&mut app, &ctx, t + 20.0, 2000.0);
+    click(&mut app, &ctx, t + 21.0, named_rect(&nodes, INSIDE).center(), 2000.0);
+    assert_eq!(drawing(&app), (vectorcraft_engine::DrawMode::Inside, Some(ids[0])));
 }
 
 /// A Learn link's tool in a collapsed group of the Tools panel opens that group's flyout with the tool in it, and
