@@ -54,6 +54,10 @@ pub struct RasterImage {
     /// as Color Settings' CMYK policy has it (the engine's `ImagePolicies` sets it). `None` when
     /// no policy was applied: an object that shows another image already keeps what it has.
     pub embedded_profile: Option<bool>,
+    /// The linked file is black-and-white or gray ([`super::freehand::is_gray`]).
+    /// A palette of grays or a gray PSD with pixels stored in RGB keeps its own look.
+    /// The engine warns if it leaves off see-through white or a color other than black.
+    pub gray: bool,
 }
 
 /// An error with the text of `e`.
@@ -529,7 +533,7 @@ pub fn stored(
     }
     let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None })
+    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None, gray: false })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
@@ -721,6 +725,7 @@ fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -
         note: (!note.is_empty()).then_some(note),
         icc_left_out: false,
         embedded_profile: None,
+        gray: false,
     }))
 }
 

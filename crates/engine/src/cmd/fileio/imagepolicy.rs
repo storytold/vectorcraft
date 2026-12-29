@@ -451,7 +451,7 @@ impl ImagePolicies {
                 let made = self.with_rgb_numbers(&img);
                 cancel::check()?;
                 return Ok(match made {
-                    Ok(made) => (RasterImage { note: img.note, ..made }, why.map(|why| unusable("RGB", &why))),
+                    Ok(made) => (RasterImage { note: img.note, gray: img.gray, ..made }, why.map(|why| unusable("RGB", &why))),
                     Err(why) => (img, Some(format!("the image was not given the assigned profile: {why}"))),
                 });
             }
@@ -463,7 +463,7 @@ impl ImagePolicies {
         // A cancel stops a conversion part way.
         cancel::check()?;
         Ok(match made {
-            Ok(made) => (RasterImage { note: img.note, ..made }, bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())),
+            Ok(made) => (RasterImage { note: img.note, gray: img.gray, ..made }, bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())),
             Err(why) => {
                 let what = if self.chosen(space == "CMYK") {
                     "the choice made when the file was opened".to_owned()
@@ -510,8 +510,18 @@ impl ImagePolicies {
             let Some(blob) = blobs.get(&im.key).filter(|_| !made.contains_key(&im.key)) else { continue };
             let (key, blob, ppi) = (im.key.clone(), blob.clone(), super::ppi::resolution(&blob.bytes));
             let clip = image_clip(&blob).map(|path| (path, FillRule::EvenOdd));
-            let img =
-                RasterImage { key, blob, width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None };
+            let img = RasterImage {
+                key,
+                blob,
+                width: im.width,
+                height: im.height,
+                ppi,
+                clip,
+                note: None,
+                icc_left_out: false,
+                embedded_profile: None,
+                gray: false,
+            };
             let (img, note) = self.recolored(img)?;
             notes.extend(note.filter(|note| !notes.contains(note)));
             made.insert(im.key.clone(), img);

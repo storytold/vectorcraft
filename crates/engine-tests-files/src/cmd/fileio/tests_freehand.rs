@@ -393,6 +393,160 @@ fn a_missing_linked_picture_is_named_and_keeps_its_place_when_it_is_relinked() {
     assert_in_place(&images);
 }
 
+/// The color of each linked picture and whether its white is solid.
+fn picture_colors(s: &Session) -> Vec<(Option<vectorcraft_color::Paint>, bool)> {
+    let mut found = vec![];
+    s.doc().unwrap().doc.visit_images(|n, _| found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_opaque)));
+    found
+}
+
+/// Writes a drawing to `file` with a picture whose white is see-through, linked to `logo.png` → its path.
+fn write_see_through(file: std::path::PathBuf) -> String {
+    std::fs::write(&file, vectorcraft_freehand::synth::linked_image_with("logo.png", b"Disk:art:logo.png", 9, true)).unwrap();
+    file.to_string_lossy().into_owned()
+}
+
+/// A picture is read when its drawing opens, when it turns up later (Update Links), or from another
+/// file (Relink).
+#[test]
+fn a_linked_gray_picture_takes_the_see_through_white_of_the_drawing_and_a_color_one_does_not() {
+    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let grays = |file: &std::path::Path| {
+        image::GrayImage::from_fn(3, 2, |x, _| image::Luma([if x == 0 { 0 } else { 255 }])).save_with_format(file, image::ImageFormat::Png).unwrap();
+    };
+    // Still a gray file, though its pixels are read as colors.
+    let gray_palette = |file: &std::path::Path| {
+        let level = |x| if x == 0 { 0 } else { 255 };
+        let frame = image::Frame::new(image::RgbaImage::from_fn(3, 2, |x, _| image::Rgba([level(x), level(x), level(x), 255])));
+        image::codecs::gif::GifEncoder::new(std::fs::File::create(file).unwrap()).encode_frames([frame]).unwrap();
+    };
+    let files: [(&str, &dyn Fn(&std::path::Path), bool); _] =
+        [("gray", &grays, true), ("palette of grays", &gray_palette, false), ("color", &write_picture, false)];
+    for (what, write, takes) in files {
+        for how in ["open", "links.update", "links.relink"] {
+            let case = format!("{what}, {how}");
+            let dir = vectorcraft_testkit::TempDir::new("freehand-linked-gray");
+            let drawing = write_see_through(dir.join("mark.fh9"));
+            let name = if how == "links.relink" { "other.png" } else { "logo.png" };
+            let file = dir.join(name);
+            let mut s = Session::new();
+            let r = if how == "open" {
+                write(&file);
+                s.execute("document.open", &json!({"path": drawing})).unwrap()
+            } else {
+                s.execute("document.open", &json!({"path": drawing})).unwrap();
+                assert_eq!(picture_colors(&s), vec![(Some(black.clone()), false); 2], "{case}: kept for the file");
+                let ids: Vec<u64> = linked_ids(&s);
+                write(&file);
+                let params = if how == "links.update" { json!({}) } else { json!({"ids": ids, "path": file.to_string_lossy()}) };
+                s.execute(how, &params).unwrap()
+            };
+            let sizes: Vec<_> = linked_images(&s).iter().map(|image| (image.width, image.height)).collect();
+            assert_eq!(sizes, [(3, 2); 2], "{case}: read");
+            assert_eq!(picture_colors(&s), vec![(takes.then(|| black.clone()), false); 2], "{case}");
+            assert_eq!(notes_of(&r, name), usize::from(what == "palette of grays"), "{case}: {r}");
+        }
+    }
+}
+
+fn linked_ids(s: &Session) -> Vec<u64> {
+    let mut ids = vec![];
+    s.doc().unwrap().doc.visit_images(|n, _| ids.push(n.id.0));
+    ids
+}
+
+/// A process color can't color a gray image with an alpha channel. See-through white then leaves the
+/// picture black, and solid white leaves it as it is.
+#[test]
+fn a_linked_gray_picture_with_an_alpha_channel_leaves_the_color_off_with_a_warning() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let opaque_gray = |file: &std::path::Path| {
+        image::GrayImage::from_pixel(3, 2, image::Luma([90])).save_with_format(file, image::ImageFormat::Png).unwrap();
+    };
+    let files: [(&str, &dyn Fn(&std::path::Path), bool); _] = [("alpha", &write_gray_with_alpha, false), ("opaque", &opaque_gray, true)];
+    for (what, write, takes) in files {
+        for solid in [false, true] {
+            let case = format!("{what}, solid white {solid}");
+            let dir = vectorcraft_testkit::TempDir::new("freehand-linked-alpha");
+            let mut s = open_colored(&dir, &red, solid);
+            let file = dir.join("other.png");
+            write(&file);
+            let r = s.execute("links.relink", &json!({"ids": linked_ids(&s), "path": file.to_string_lossy()})).unwrap();
+            let kept = if takes { Some(red.clone()) } else { (!solid).then(|| black.clone()) };
+            assert_eq!(picture_colors(&s), vec![(kept, solid); 2], "{case}");
+            assert_eq!(notes_of(&r, "other.png"), usize::from(!takes), "{case}: {r}");
+        }
+    }
+}
+
+#[test]
+fn replacing_a_missing_picture_with_gray_pixels_that_refuse_its_color_warns() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-replace-embedded");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, true);
+    let file = dir.join("other.png");
+    write_gray_with_alpha(&file);
+    let data = vectorcraft_format::base64_encode(&std::fs::read(&file).unwrap());
+    let r = s.execute("links.replaceEmbedded", &json!({"ids": linked_ids(&s), "dataBase64": data})).unwrap();
+    assert_eq!(picture_colors(&s), [(None, true), (None, true)]);
+    assert_eq!(r["warnings"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+/// A gray picture with an alpha channel.
+fn write_gray_with_alpha(file: &std::path::Path) {
+    image::GrayAlphaImage::from_pixel(3, 2, image::LumaA([90, 120])).save_with_format(file, image::ImageFormat::Png).unwrap();
+}
+
+/// A drawing in `dir` opened without its linked file, its pictures in `paint`, with solid white or not.
+fn open_colored(dir: &vectorcraft_testkit::TempDir, paint: &vectorcraft_color::Paint, solid: bool) -> Session {
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": write_see_through(dir.join("mark.fh9"))})).unwrap();
+    let ids = linked_ids(&s);
+    s.edit("Color", |d, _| {
+        for id in ids {
+            let mut extras = d.node_mut(vectorcraft_doc::NodeId(id)).unwrap().extras_mut();
+            extras.colorize = Some(Box::new(paint.clone()));
+            extras.colorize_opaque = solid;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s
+}
+
+/// How many warnings of reply `r` are about the file `name`.
+fn notes_of(r: &serde_json::Value, name: &str) -> usize {
+    let warnings = r["warnings"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
+    warnings.filter(|w| w.starts_with(&format!("{name}: "))).count()
+}
+
+#[test]
+fn an_export_warns_of_a_color_that_a_picture_found_later_does_not_take() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-export-alpha");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    write_gray_with_alpha(&dir.join("logo.png"));
+    let r = s.execute("document.export", &json!({"format": "png", "path": dir.join("out.png").to_string_lossy()})).unwrap();
+    assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+}
+
+/// Export reads a file that turned up after the drawing was opened, before Update Links does.
+#[test]
+fn an_export_draws_a_color_picture_that_turned_up_later_in_its_own_colors() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-export-later");
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": write_see_through(dir.join("mark.fh9"))})).unwrap();
+    write_picture(&dir.join("logo.png"));
+    let out = dir.join("out.png");
+    s.execute("document.export", &json!({"format": "png", "path": out.to_string_lossy()})).unwrap();
+    let pixels = image::open(&out).unwrap().into_rgba8();
+    // The red pixel of the turned picture is at its lower left, on a page 200 pt wide.
+    let at = |points: u32| points * pixels.width() / 200;
+    let [r, g, b, a] = pixels.get_pixel(at(57), at(163)).0;
+    assert!(r > 200 && g < 60 && b < 60 && a == 255, "{:?}", [r, g, b, a]);
+}
+
 /// The files all get one link path, because the folders of stored paths of another system are left off.
 #[test]
 fn relinking_all_instances_keeps_apart_files_of_one_name_from_different_folders() {

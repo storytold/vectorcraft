@@ -375,8 +375,13 @@ pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
 /// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
 /// of `d`, black or white?
 pub fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+    colorizes_transparency_with(paint, |name| d.swatch(name).is_some_and(|w| w.spot))
+}
+
+/// [`colorizes_transparency`] for a document in which `spot` says whether a name is a spot swatch's.
+pub fn colorizes_transparency_with(paint: &Paint, spot: impl FnOnce(&str) -> bool) -> bool {
     match paint {
-        Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
+        Paint::Solid { color, swatch, .. } => swatch.as_deref().is_some_and(spot) || black_or_white(color),
         _ => true,
     }
 }
