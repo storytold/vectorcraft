@@ -8,6 +8,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect, shapes};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
 
@@ -3401,7 +3402,8 @@ fn a_composite_font_is_noted_by_its_cid_font_name() {
         let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default())
+            .unwrap();
         fonts.into_values().map(|f| f.name).collect::<Vec<_>>()
     };
     let type0 = |base: &str, enc: &str, descendant: &str| {
@@ -3429,7 +3431,15 @@ fn a_form_drawn_many_times_reads_its_font_resources_once() {
     let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&[page], &[&form], None)).unwrap();
     let mut fonts = crate::import_scan::FontNames::new();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
+    let walk = crate::import_scan::walk_page(
+        &pdf.pages()[0],
+        &mut ocgs,
+        false,
+        false,
+        &mut fonts,
+        pdf.decode_limits().max_decoded_stream(),
+        Chunks::default(),
+    );
     assert_eq!(walk.font_dicts.len(), 1);
     assert_eq!(walk.fonts.len(), 1);
 }
@@ -3504,7 +3514,8 @@ fn a_type3_font_on_every_page_has_its_glyph_procedures_read_once() {
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
     crate::import_scan::TEST_CHARPROC_DECODES.with(|d| d.set(0));
     for page in pdf.pages().iter() {
-        let scan = crate::import_scan::scan_page(page, &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        let scan =
+            crate::import_scan::scan_page(page, &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default()).unwrap();
         let mapped: std::collections::HashSet<(u128, bool)> = scan.type3_cache_map.values().copied().collect();
         let noted: std::collections::HashSet<(u128, bool)> = fonts.keys().map(|k| (*k, false)).collect();
         assert_eq!(scan.type3_cache_map.len(), 2 * 257);
@@ -3529,7 +3540,8 @@ fn fonts_are_noted_past_font_resources_the_reader_cannot_parse() {
         let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default())
+            .unwrap();
         let noted: Vec<_> = fonts.into_values().map(|f| (f.name, f.embedded)).collect();
         assert_eq!(noted, [("Helvetica".to_string(), false)], "{junk}");
     }

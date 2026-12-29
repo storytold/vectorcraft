@@ -9,11 +9,16 @@
 //! gray; a missing color channel is 0 and a missing A is opaque; a null tile is transparent when
 //! the picture has A and black otherwise. The x and y offsets are not read.
 //!
-//! On disk, the tile pointer table is read first, then the tiles in file order.
+//! On disk, the tile pointer table is read first, then the tiles in file order. [`Bands`] reads the
+//! picture a few rows at a time instead.
 
-use vectorcraft_doc::source::Source;
+use std::ops::Range;
+
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::source::{Source, need_memory};
 
 use super::Result;
+use super::by_rows::filled;
 use super::load::err;
 use super::window::Window;
 
@@ -24,13 +29,16 @@ const HEADER: usize = 512;
 /// first.
 const MAGIC: [u8; 4] = [0x80, 0xe8, 0x00, 0x00];
 
+/// The tiles of the tile pointer table read between two checks for a canceled read.
+const CHECK_EVERY: u32 = 1 << 16;
+
 /// The message for a file whose header, tile table or tile data ends early, or that holds a tile
 /// whose writing was not finished.
 const TRUNCATED: &str = "the Pixar file is cut short";
 
 /// The message for a header whose sizes, channels, storage mode or alpha mode the format doesn't
 /// define.
-const DAMAGED: &str = "the Pixar file's header is damaged";
+pub(super) const DAMAGED: &str = "the Pixar file's header is damaged";
 
 /// The message for a tile pointer into the header or the tile pointer table, and for encoded tile
 /// data with a packet the format doesn't define, or one that runs past the end of its scan line.
@@ -43,6 +51,16 @@ const CHANNELS: [u16; 4] = [8, 4, 2, 1];
 /// Does `bytes` start with a Pixar picture header's magic number?
 pub fn is_pxr(bytes: &[u8]) -> bool {
     bytes.starts_with(&MAGIC)
+}
+
+/// The width and height that a Pixar picture's header gives, whether or not they are ones it can have.
+pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let le = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+    if !is_pxr(bytes) {
+        return None;
+    }
+    // The height comes first.
+    Some((le(418)?, le(416)?))
 }
 
 /// Is R the only color channel of Pixar picture `bytes`, so that it is gray? It is read as RGB.
@@ -94,6 +112,11 @@ impl Layout {
         Ok(base)
     }
 
+    /// The color of the pixels of a tile that isn't stored.
+    fn empty(&self) -> [u8; 4] {
+        if self.alpha { [0; 4] } else { [0, 0, 0, 255] }
+    }
+
     /// The color a pixel of stored samples is shown in: gray from R, and straight color from color
     /// matted to black (0 where A is 0).
     fn shown(&self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
@@ -117,37 +140,197 @@ fn bytes_at<'b>(bytes: &'b mut Window<'_>, at: u64, len: usize) -> Result<&'b [u
 /// The pixels of Pixar picture `file`, which [`is_pxr`] accepts, refused when they take more
 /// than `max_alloc` bytes as RGBA before anything is decoded.
 pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImage> {
-    let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
-    let le = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
-    let (h, w, tile_h, tile_w) = (le(416), le(418), le(420), le(422));
-    let (format, storage, block, alpha_mode) = (le(424), le(426), le(428), le(430));
-    // Sizes must be positive; the format field holds only the four channel bits; the storage modes
-    // are 0 to 3 and the alpha modes 0 and 1.
-    if w == 0 || h == 0 || tile_w == 0 || tile_h == 0 {
-        return Err(err(DAMAGED));
-    }
-    if format == 0 || format > 15 || storage > 3 || alpha_mode > 1 {
-        return Err(err(DAMAGED));
-    }
-    let (w, h, tile_w, tile_h) = (usize::from(w), usize::from(h), usize::from(tile_w), usize::from(tile_h));
-    if w as u64 * h as u64 * 4 > max_alloc {
+    let header = Header::read(file)?;
+    let (w, h) = (header.w as u32, header.h as u32);
+    if u64::from(w) * u64::from(h) * 4 > max_alloc {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
-    let stored: Vec<usize> = CHANNELS.iter().enumerate().filter(|(_, bit)| format & **bit != 0).map(|(i, _)| i).collect();
-    let wide = storage % 2 == 1;
-    let layout = Layout { gray: only_red(format), matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
-    let (across, down) = (w.div_ceil(tile_w), h.div_ceil(tile_h));
-    // Both counts are at most 65,535.
-    let count = across as u64 * down as u64;
+    let mut picture = Picture::new(file, header)?;
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba(picture.layout.empty()));
+    let mut tiles = std::mem::take(&mut picture.tiles);
+    tiles.sort_unstable();
+    for (pointer, n) in tiles {
+        let (x0, y0, tile) = picture.tile(n)?;
+        let mut place = Place { at: u64::from(pointer), block_ended: false };
+        picture.draw(&mut place, tile, 0..tile.shown_h, &mut |x, y, px| img.put_pixel((x0 + x) as u32, (y0 + y) as u32, image::Rgba(px)))?;
+    }
+    Ok(img)
+}
+
+/// The width and height that the header of `file` gives, neither of them 0. An error for a header that
+/// the reader refuses, where [`size`] gives what it says.
+pub(super) fn checked_size(file: Source<'_>) -> Result<(u32, u32)> {
+    let header = Header::read(file)?;
+    Ok((header.w as u32, header.h as u32))
+}
+
+/// The geometry and encoding of a Pixar picture.
+struct Header {
+    w: usize,
+    h: usize,
+    tile_w: usize,
+    tile_h: usize,
+    format: u16,
+    storage: u16,
+    block: u16,
+    alpha_mode: u16,
+}
+
+impl Header {
+    /// Reads the picture and tile sizes and checks the channel, storage and alpha fields.
+    fn read(file: Source<'_>) -> Result<Self> {
+        let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
+        let le = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
+        let [h, w, tile_h, tile_w] = [416, 418, 420, 422].map(|at| usize::from(le(at)));
+        let (format, storage, block, alpha_mode) = (le(424), le(426), le(428), le(430));
+        if w == 0 || h == 0 || tile_w == 0 || tile_h == 0 || format == 0 || format > 15 || storage > 3 || alpha_mode > 1 {
+            return Err(err(DAMAGED));
+        }
+        Ok(Self { w, h, tile_w, tile_h, format, storage, block, alpha_mode })
+    }
+
+    /// The number of entries in the tile pointer table.
+    fn tile_count(&self) -> u64 {
+        self.w.div_ceil(self.tile_w) as u64 * self.h.div_ceil(self.tile_h) as u64
+    }
+}
+
+/// A Pixar picture file whose header and tile pointer table are read.
+struct Picture<'a> {
+    bytes: Window<'a>,
+    layout: Layout,
+    /// The size of the picture and that of a tile, in pixels.
+    w: usize,
+    h: usize,
+    tile_w: usize,
+    tile_h: usize,
+    /// How the tiles are encoded; `None` when they are dumped.
+    encoded: Option<Encoded>,
+    /// Where each stored tile is and which one it is, by row from the top and from the left in each row.
+    tiles: Vec<(u32, u32)>,
+}
+
+/// The encoded data of a file.
+struct Encoded {
+    /// The bytes of a disk block.
+    block: u64,
+    /// The data left to read in all, which a file whose tiles each hold their own data stays within.
+    left: u64,
+}
+
+impl<'a> Picture<'a> {
+    fn new(file: Source<'a>, header: Header) -> Result<Self> {
+        let Header { w, h, tile_w, tile_h, format, storage, block, alpha_mode } = header;
+        let stored: Vec<usize> = CHANNELS.iter().enumerate().filter(|(_, bit)| format & **bit != 0).map(|(i, _)| i).collect();
+        let wide = storage % 2 == 1;
+        let layout =
+            Layout { gray: only_red(format), matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
+        let mut bytes = Window::new(file);
+        let tiles = tile_table(&mut bytes, header.tile_count())?;
+        let encoded = (storage < 2).then_some(Encoded { block: u64::from(block), left: file.len() });
+        Ok(Self { bytes, layout, w, h, tile_w, tile_h, encoded, tiles })
+    }
+
+    /// The tiles in each row of them.
+    fn across(&self) -> usize {
+        self.w.div_ceil(self.tile_w)
+    }
+
+    /// Where the top left pixel of tile `n` is in the picture, and the tile's sizes. The pixels of border
+    /// tiles past the picture's edges are stored and skipped.
+    fn tile(&self, n: u32) -> Result<(usize, usize, Tile)> {
+        let n = usize::try_from(n).map_err(|_| err(TRUNCATED))?;
+        let (x0, y0) = (n % self.across() * self.tile_w, n / self.across() * self.tile_h);
+        let (w, h) = (self.tile_w, self.tile_h);
+        Ok((x0, y0, Tile { w, h, shown_w: w.min(self.w - x0), shown_h: h.min(self.h - y0) }))
+    }
+
+    /// Gives `put` the pixels of the rows `ys` of `tile`, whose data is read on from `place`: the rows of a
+    /// tile are asked for in order.
+    fn draw(&mut self, place: &mut Place, tile: Tile, ys: Range<usize>, put: &mut impl FnMut(usize, usize, [u8; 4])) -> Result<()> {
+        let Self { bytes, layout, encoded: data, .. } = self;
+        let layout = &*layout;
+        let mut put = |x: usize, y: usize, px: [u8; 4]| put(x, y, layout.shown(px));
+        match data {
+            Some(data) => encoded(bytes, place, tile, ys, layout, data, &mut put),
+            None => dumped(bytes, place.at, tile, ys, layout, &mut put),
+        }
+    }
+}
+
+/// The rows of a Pixar picture from the top, a few at a time.
+pub(super) struct Bands<'a> {
+    picture: Picture<'a>,
+    /// The row of tiles at hand, its tiles in the picture's list, and how far each of them is read.
+    row: usize,
+    tiles: Range<usize>,
+    places: Vec<Place>,
+}
+
+impl<'a> Bands<'a> {
+    /// Those of Pixar picture `file`, which [`is_pxr`] accepts. The free memory has to hold the list of its
+    /// tiles.
+    pub(super) fn new(file: Source<'a>) -> Result<Self> {
+        let header = Header::read(file)?;
+        let table = header.tile_count() * 8;
+        // The list takes up to twice the table, and its old half once more while it grows. A file shorter
+        // than its table is refused.
+        need_memory(table.min(file.len()) * 3)?;
+        Ok(Self { picture: Picture::new(file, header)?, row: 0, tiles: 0..0, places: vec![] })
+    }
+
+    /// The RGBA pixels of the rows `ys`, which follow those of the last call.
+    pub(super) fn read(&mut self, ys: Range<u32>) -> Result<Vec<u8>> {
+        let (w, from, to) = (self.picture.w, ys.start as usize, ys.end as usize);
+        let mut out = filled(w as u32, ys.end - ys.start, self.picture.layout.empty())?;
+        let mut y = from;
+        while y < to {
+            let tile_h = self.picture.tile_h;
+            if y == 0 || y / tile_h != self.row {
+                self.go_to(y / tile_h);
+            }
+            let end = ((self.row + 1) * tile_h).min(to);
+            for (i, place) in self.tiles.clone().zip(&mut self.places) {
+                let Some(&(_, n)) = self.picture.tiles.get(i) else { continue };
+                let (x0, y0, tile) = self.picture.tile(n)?;
+                self.picture.draw(place, tile, y - y0..end - y0, &mut |x, y, px| {
+                    let at = ((y0 + y - from) * w + x0 + x) * 4;
+                    if let Some(slot) = out.get_mut(at..at + 4) {
+                        slot.copy_from_slice(&px);
+                    }
+                })?;
+            }
+            y = end;
+        }
+        Ok(out)
+    }
+
+    /// Goes to the start of row `row` of the tiles, whose tiles are then read in the order of the file.
+    fn go_to(&mut self, row: usize) {
+        let across = self.picture.across();
+        let tiles = &mut self.picture.tiles;
+        let first = |row: usize| tiles.partition_point(|(_, n)| (*n as usize) / across < row);
+        self.tiles = first(row)..first(row + 1);
+        self.row = row;
+        let tiles = tiles.get_mut(self.tiles.clone()).unwrap_or_default();
+        tiles.sort_unstable();
+        self.places = tiles.iter().map(|(pointer, _)| Place { at: u64::from(*pointer), block_ended: false }).collect();
+    }
+}
+
+/// The pointers of the tile pointer table of `count` tiles to the tiles that are stored, each with the
+/// number of its tile. They take no more bytes than the table does in the file.
+fn tile_table(bytes: &mut Window<'_>, count: u64) -> Result<Vec<(u32, u32)>> {
     let table_end = HEADER as u64 + count * 8;
-    if table_end > file.len() {
+    if table_end > bytes.len() {
         return Err(err(TRUNCATED));
     }
     let count = u32::try_from(count).map_err(|_| err(TRUNCATED))?;
-    // Where each stored tile is and which one it is: no more bytes than the table takes in the file.
     let mut tiles = Vec::new();
-    let mut bytes = Window::new(file);
     for n in 0..count {
+        if n.is_multiple_of(CHECK_EVERY) {
+            cancel::check()?;
+        }
         let [p0, p1, p2, p3, l0, l1, l2, l3] = bytes.array(HEADER as u64 + u64::from(n) * 8)?.ok_or_else(|| err(TRUNCATED))?;
         let pointer = u32::from_le_bytes([p0, p1, p2, p3]);
         let length = i32::from_le_bytes([l0, l1, l2, l3]);
@@ -155,7 +338,7 @@ pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImag
             continue;
         }
         // A tile that starts past the end of the file.
-        if length == -1 || u64::from(pointer) >= file.len() {
+        if length == -1 || u64::from(pointer) >= bytes.len() {
             return Err(err(TRUNCATED));
         }
         // Tile data follows the tile pointer table; a pointer into the header or the table would
@@ -166,29 +349,15 @@ pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImag
         tiles.try_reserve(1).map_err(|_| err("the Pixar tile table is too large to read"))?;
         tiles.push((pointer, n));
     }
-    tiles.sort_unstable();
+    Ok(tiles)
+}
 
-    let empty = if layout.alpha { [0; 4] } else { [0, 0, 0, 255] };
-    let mut img = image::RgbaImage::from_pixel(w as u32, h as u32, image::Rgba(empty));
-    // The encoded data read in all, which a file whose tiles each hold their own data stays within.
-    let mut left = file.len();
-    for (pointer, n) in tiles {
-        let pointer = u64::from(pointer);
-        let n = usize::try_from(n).map_err(|_| err(TRUNCATED))?;
-        let (x0, y0) = (n % across * tile_w, n / across * tile_h);
-        // The part of the tile inside the picture; the pixels of border tiles past its edges are
-        // stored and skipped.
-        let tile = Tile { w: tile_w, h: tile_h, shown_w: tile_w.min(w - x0), shown_h: tile_h.min(h - y0) };
-        let mut put = |x: usize, y: usize, px: [u8; 4]| {
-            img.put_pixel((x0 + x) as u32, (y0 + y) as u32, image::Rgba(layout.shown(px)));
-        };
-        if storage >= 2 {
-            dumped(&mut bytes, pointer, tile, &layout, &mut put)?;
-        } else {
-            encoded(&mut bytes, pointer, tile, u64::from(block), &layout, &mut left, &mut put)?;
-        }
-    }
-    Ok(img)
+/// How far a tile is read.
+struct Place {
+    /// Where its next scan line is; the start of a dumped tile.
+    at: u64,
+    /// Did its last packet end the disk block?
+    block_ended: bool,
 }
 
 /// A tile's size, and the size of its part inside the picture (the pixels that are drawn).
@@ -200,16 +369,16 @@ struct Tile {
     shown_h: usize,
 }
 
-/// Read a dumped tile at `at`: its pixels row by row, each pixel's samples in channel order. The
-/// whole tile must be in the file; only its part inside the picture is read.
-fn dumped(bytes: &mut Window<'_>, at: u64, tile: Tile, layout: &Layout, put: &mut impl FnMut(usize, usize, [u8; 4])) -> Result<()> {
+/// Read the rows `ys` of a dumped tile at `at`: its pixels row by row, each pixel's samples in channel
+/// order. The whole tile must be in the file; only its part inside the picture is read.
+fn dumped(bytes: &mut Window<'_>, at: u64, tile: Tile, ys: Range<usize>, layout: &Layout, put: &mut impl FnMut(usize, usize, [u8; 4])) -> Result<()> {
     let size = layout.stored.len() * layout.sample;
     // The sides are at most 65,535 pixels of at most 8 bytes, and `at` has 32 bits.
     let line = tile.w as u64 * size as u64;
     if at + line * tile.h as u64 > bytes.len() {
         return Err(err(TRUNCATED));
     }
-    for y in 0..tile.shown_h {
+    for y in ys {
         let row = bytes_at(bytes, at + y as u64 * line, tile.shown_w * size)?;
         for x in 0..tile.shown_w {
             put(x, y, layout.pixel(row, x * size, &layout.stored, [0, 0, 0, 255])?);
@@ -218,7 +387,7 @@ fn dumped(bytes: &mut Window<'_>, at: u64, tile: Tile, layout: &Layout, put: &mu
     Ok(())
 }
 
-/// Read an encoded tile at `at`: each scan line is a series of packets, each headed by a 16-bit
+/// Read the rows `ys` of an encoded tile on from `place`: each scan line is a series of packets, each headed by a 16-bit
 /// value whose top 4 bits are its kind and whose low 12 bits are its count less one.
 ///
 /// - 0 ends the disk block: reading goes on at the next multiple of `block` bytes in the file.
@@ -234,17 +403,18 @@ fn dumped(bytes: &mut Window<'_>, at: u64, tile: Tile, layout: &Layout, put: &mu
 /// the whole file: tiles that share their data are refused once it is used up.
 fn encoded(
     bytes: &mut Window<'_>,
-    mut at: u64,
+    place: &mut Place,
     tile: Tile,
-    block: u64,
+    ys: Range<usize>,
     layout: &Layout,
-    left: &mut u64,
+    Encoded { block, left }: &mut Encoded,
     put: &mut impl FnMut(usize, usize, [u8; 4]),
 ) -> Result<()> {
+    let block = *block;
     let all = &layout.stored;
     let colors: Vec<usize> = all.iter().copied().filter(|c| *c != 3).collect();
-    let mut block_ended = false;
-    for y in 0..tile.shown_h {
+    let Place { mut at, mut block_ended } = *place;
+    for y in ys {
         let mut x = 0;
         while x < tile.w {
             let start = at;
@@ -307,5 +477,6 @@ fn encoded(
             *left = left.checked_sub(at - start).ok_or_else(|| err(BAD_DATA))?;
         }
     }
+    *place = Place { at, block_ended };
     Ok(())
 }

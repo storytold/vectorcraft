@@ -58,10 +58,12 @@ impl Document {
             color_mode,
             normal_char_default_color,
             canvas,
+            canvas_center,
             artboards,
             layers: _,
             swatches,
             swatch_groups,
+            tint_sources,
             graphic_styles,
             materials,
             char_styles,
@@ -99,6 +101,7 @@ impl Document {
             color_profiles,
             profile_owners: _,
             export_settings,
+            large_canvas,
             extra,
             slices,
             slices_clip_to_artboard,
@@ -151,9 +154,11 @@ impl Document {
             && *color_mode == other.color_mode
             && *normal_char_default_color == other.normal_char_default_color
             && *canvas == other.canvas
+            && *canvas_center == other.canvas_center
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
+            && *tint_sources == other.tint_sources
             && *graphic_styles == other.graphic_styles
             && *materials == other.materials
             && *char_styles == other.char_styles
@@ -202,6 +207,7 @@ impl Document {
             && *layers_open == other.layers_open
             && *color_profiles == other.color_profiles
             && *export_settings == other.export_settings
+            && *large_canvas == other.large_canvas
             && *extra == other.extra
             && *slices == other.slices
             && *slices_clip_to_artboard == other.slices_clip_to_artboard
@@ -296,6 +302,31 @@ impl Document {
         Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
+    /// Center of the union of all artboards (or [`Point::ORIGIN`] when there are none).
+    pub fn artboards_center(&self) -> Point {
+        self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).map_or(Point::ORIGIN, |r| r.center())
+    }
+
+    /// Sets [`Self::canvas_center`] to the center of all current artboards, and switches to Large
+    /// Canvas mode when the union of those artboards exceeds [`crate::DRAWING_AREA_SIDE`].
+    pub fn recenter_canvas(&mut self) {
+        if let Some(u) = self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)) {
+            self.canvas_center = Some(u.center());
+            if !self.canvas.is_infinite() && (u.width() > crate::DRAWING_AREA_SIDE || u.height() > crate::DRAWING_AREA_SIDE) {
+                self.large_canvas = true;
+            }
+        } else {
+            self.canvas_center = Some(Point::ORIGIN);
+        }
+    }
+
+    /// Ensure the document has a fixed canvas center, initializing it from the artboards if unset.
+    pub fn ensure_canvas_center(&mut self) {
+        if self.canvas_center.is_none() {
+            self.recenter_canvas();
+        }
+    }
+
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").
     pub fn new(width: f64, height: f64) -> Self {
         Self::new_with_mode(width, height, ColorMode::Rgb)
@@ -316,6 +347,7 @@ impl Document {
             color_mode: mode,
             normal_char_default_color: None,
             canvas: CanvasKind::Standard,
+            canvas_center: Some(Point::new(width / 2.0, height / 2.0)),
             artboards: vec![Artboard {
                 id: 1,
                 name: "Artboard 1".into(),
@@ -331,6 +363,7 @@ impl Document {
             layers: vec![],
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
+            tint_sources: Default::default(),
             graphic_styles: default_graphic_styles(mode).into(),
             materials: Vec::new().into(),
             char_styles: Default::default(),
@@ -368,6 +401,7 @@ impl Document {
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
             export_settings: Default::default(),
+            large_canvas: width > crate::DRAWING_AREA_SIDE || height > crate::DRAWING_AREA_SIDE,
             extra: Default::default(),
             slices: vec![],
             slices_clip_to_artboard: true,
@@ -1250,6 +1284,83 @@ impl Document {
         self.layers.iter().map(|l| l.count()).sum()
     }
 
+    /// The object and anchor counts used when reading this document's saved form.
+    pub fn native_read_size(&self) -> (usize, usize) {
+        use crate::geom::path::PathData;
+        use crate::{Appearance, AppearanceItem, Arrowhead, EnvelopeKind, LiveShape, RepeatKind, StoredRoot, text::TextKind};
+
+        fn appearance_anchors(appearance: &Appearance) -> usize {
+            appearance
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
+                    _ => None,
+                })
+                .flatten()
+                .map(|arrow| match arrow {
+                    Some(Arrowhead::Custom(head)) => head.path.anchor_count(),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        let mut objects = self.saved_guides.len() + self.materials.len();
+        let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
+            + self.repeater_styles.values().map(|grid| grid.boundary_outline_anchors()).sum::<usize>();
+        let mut count = |node: &Node| {
+            let extras = node.extras();
+            objects += 1
+                + extras.intertwine_tiers.len()
+                + extras.symbol_overrides.len()
+                + extras.clip_paint_bounds.as_ref().map_or(0, |bounds| bounds.paint.len());
+            points += appearance_anchors(&node.appearance)
+                + extras.intertwine.as_deref().map_or(0, PathData::anchor_count)
+                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>()
+                + extras.shaper.iter().flat_map(|shaper| shaper.looks()).map(appearance_anchors).sum::<usize>();
+            points += match &node.kind {
+                NodeKind::Path { path, live, .. } => {
+                    let base = match live.as_deref() {
+                        Some(LiveShape::Path { base, .. }) => base.anchor_count(),
+                        _ => 0,
+                    };
+                    path.anchor_count() + base
+                }
+                NodeKind::Text(text) => {
+                    let frame = match &text.kind {
+                        TextKind::Area { frame } => frame.anchor_count(),
+                        TextKind::OnPath { path, .. } => path.anchor_count(),
+                        TextKind::Point => 0,
+                    };
+                    frame
+                        + text.wrap.iter().map(|shape| shape.path.anchor_count()).sum::<usize>()
+                        + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
+                }
+                NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, PathData::anchor_count),
+                NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+                    EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+                    _ => 0,
+                },
+                NodeKind::Repeat(repeat) => match &repeat.kind {
+                    RepeatKind::Repeater(grid) => grid.boundary_outline_anchors(),
+                    _ => 0,
+                },
+                _ => 0,
+            };
+        };
+        self.visit_stored(|node, place| {
+            if !matches!(place.root, StoredRoot::Mounted(_)) {
+                count(node);
+            }
+        });
+        if let Some(original) = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()) {
+            for root in &original.art {
+                crate::swatches::walk_with_masks(root, &mut count);
+            }
+        }
+        (objects, points)
+    }
+
     /// Is the node (and every ancestor) visible and unlocked, and not on a locked artboard
     /// ([`Document::on_locked_artboard`])?
     pub fn is_editable(&self, id: NodeId) -> bool {
@@ -1389,6 +1500,37 @@ mod tests {
         let read = |limit| crate::node::with_node_budget(limit, || read_svg_source_ids(&mut serde_json::Deserializer::from_str(data)));
         assert_eq!(read(2).unwrap().len(), 1);
         assert!(read(1).is_err(), "duplicate metadata entries still count against the assignment limit");
+    }
+
+    /// Reading the saved form counts the anchors of a custom arrowhead on an edited Shaper edge or face.
+    #[test]
+    fn the_read_size_counts_the_arrowheads_of_shaper_edits() {
+        use crate::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
+        use crate::{AppearanceItem, Arrowhead, CustomArrowhead, StrokeLayer};
+        use vectorcraft_color::Paint;
+
+        let anchor = Point::new(0.5, 0.5);
+        let points = [Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)];
+        let head = CustomArrowhead::new("Wedge".into(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)));
+        let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(head)));
+        let mut look = crate::Appearance::default_art();
+        look.items = vec![AppearanceItem::Stroke(stroke)];
+        let edge = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor, erase: false, paint: Some(look.clone()) };
+        let face = FaceEdit {
+            selector: FaceSelector { sources: vec![0], anchor },
+            erase: false,
+            erase_edges: false,
+            paint_source: None,
+            merge: None,
+            paint: Some(look),
+        };
+
+        let mut doc = Document::new(100., 100.);
+        let layer = doc.layers[0].id;
+        let plain = doc.native_read_size();
+        doc.node_mut(layer).unwrap().extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![face], edges: vec![edge] }));
+        assert_eq!(doc.native_read_size(), (plain.0, plain.1 + 2 * points.len()));
     }
 
     #[test]

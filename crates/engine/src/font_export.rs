@@ -169,7 +169,7 @@ pub(crate) fn assign_glyphs(session: &mut crate::Session, p: &Value) -> crate::R
     let requested_auto_space = p.get("autoSpace").map(|value| value.as_bool().ok_or_else(|| bad(CMD, "autoSpace must be a boolean."))).transpose()?;
     let doc = &session.doc()?.doc;
     let saved = doc.unknown.get(KEY);
-    let settings = saved.map(|saved| serde_json::from_value::<Settings>(saved.clone()).map_err(|error| bad(CMD, error.to_string()))).transpose()?;
+    let settings = saved.map(|saved| read_saved_settings::<Settings>(saved).map_err(|error| bad(CMD, error))).transpose()?;
     let sequence = settings.as_ref().map_or("", |settings| settings.sequence.as_str());
     let converting = !sequence.is_empty();
     if converting && !use_names {
@@ -1704,7 +1704,8 @@ pub(crate) fn save(session: &mut crate::Session, p: &Value, cmd: &str, step: &st
     let letters =
         validated_draft_letters(&st.doc, &settings.sequence, settings.baseline, settings.auto_space, &settings.features).map_err(|e| bad(cmd, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(cmd, e))?;
-    if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
+    // Saved settings that cannot be read are always replaced.
+    if st.doc.unknown.get(KEY).and_then(|saved| read_saved_settings::<Settings>(saved).ok()).as_ref() == Some(&settings) {
         return Ok(false);
     }
     let value = serde_json::to_value(&settings).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1967,6 +1968,7 @@ pub(crate) fn parse_font_options<'a>(
     ignore_saved_null: bool,
     use_sample: bool,
 ) -> crate::Result<FontOptions<'a>> {
+    check_saved_option_shape(saved, cmd)?;
     let option = |key: &str| p.get(key).or_else(|| saved.and_then(|s| s.get(key)).filter(|v| !ignore_saved_null || !v.is_null()));
     let text = |key: &str| -> crate::Result<Option<&str>> {
         option(key).map(|v| v.as_str().ok_or_else(|| bad(cmd, format!("{key} must be text.")))).transpose()
@@ -2094,19 +2096,60 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     fileio::write_or_return(path, &bytes, result)
 }
 
-/// The saved family name and style of a drawing, or `None` when it has no saved font settings.
-pub fn saved_family_style(doc: &Document) -> Option<(String, Style)> {
-    let settings: Settings = serde_json::from_value(doc.unknown.get(KEY)?.clone()).ok()?;
-    Some((settings.family.trim().to_owned(), settings.features.style))
+/// Why the font settings saved in a drawing cannot be used.
+pub const UNREADABLE_SETTINGS: &str = "The font settings saved in the drawing cannot be read.";
+
+/// Checks that the saved font settings `saved` and their features are objects. A list would be read by position.
+pub(crate) fn check_saved_objects(saved: &Value) -> Result<(), &'static str> {
+    let object = saved.as_object().ok_or("Specify a font settings object.")?;
+    if object.get("features").is_some_and(|features| !features.is_object()) {
+        return Err("Specify a font features object.");
+    }
+    Ok(())
+}
+
+fn unreadable_settings(cause: impl std::fmt::Display) -> String {
+    format!("{UNREADABLE_SETTINGS}\n{cause}")
+}
+
+/// Checks the shape of any saved options before a command uses or overrides them.
+pub(crate) fn check_saved_option_shape(saved: Option<&Value>, cmd: &str) -> crate::Result<()> {
+    if let Some(saved) = saved {
+        check_saved_objects(saved).map_err(|cause| bad(cmd, unreadable_settings(cause)))?;
+    }
+    Ok(())
+}
+
+/// Reads the font settings `saved` in a drawing. An error is [`UNREADABLE_SETTINGS`] with the cause on a second line.
+pub fn read_saved_settings<T: serde::de::DeserializeOwned>(saved: &Value) -> Result<T, String> {
+    check_saved_objects(saved).map_err(unreadable_settings)?;
+    T::deserialize(saved).map_err(unreadable_settings)
+}
+
+/// Checks that `saved` has the font settings a collection needs. [`save_settings`] always writes such settings.
+pub fn check_saved_settings(saved: &Value) -> Result<(), String> {
+    read_saved_settings::<Settings>(saved).map(drop)
+}
+
+/// The font settings that a drawing needs for a collection, or why it has none.
+fn collection_settings(doc: &Document) -> Result<Settings, String> {
+    read_saved_settings(doc.unknown.get(KEY).ok_or("Save font settings in each drawing of the collection.")?)
+}
+
+/// The saved family name of a drawing, also when its other font settings cannot be read.
+pub(crate) fn saved_family(doc: &Document) -> Option<&str> {
+    doc.unknown.get(KEY)?.get("family")?.as_str().map(str::trim)
+}
+
+/// The saved family name and style of a drawing. An error when it has no saved font settings or they cannot be read.
+pub fn saved_family_style(doc: &Document) -> Result<(String, Style), String> {
+    let settings = collection_settings(doc)?;
+    Ok((settings.family.trim().to_owned(), settings.features.style))
 }
 
 /// Exports a drawing with its saved font settings, as `document.exportFont` does without overrides.
 pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, String> {
-    let settings: Settings = doc
-        .unknown
-        .get(KEY)
-        .and_then(|saved| serde_json::from_value(saved.clone()).ok())
-        .ok_or("Save font settings in each drawing of the collection.")?;
+    let settings = collection_settings(doc)?;
     let mut letters = collect_outlines(
         doc,
         &settings.sequence,
@@ -6952,6 +6995,51 @@ mod tests {
     }
     use craft_geom::{Point, Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
+
+    #[test]
+    fn font_exports_refuse_saved_lists_with_an_explicit_family() -> crate::Result<()> {
+        let mut doc = component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?;
+        doc.unknown.insert(KEY.into(), json!(["Draft"]));
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let expected = format!("{UNREADABLE_SETTINGS}\nSpecify a font settings object.");
+        for (command, params) in
+            [("document.exportFont", json!({"family": "Draft", "format": "ttf"})), ("document.exportFontSpecimen", json!({"family": "Draft"}))]
+        {
+            let result = session.execute(command, &params);
+            assert!(matches!(&result, Err(crate::EngineError::BadParams { cmd, msg }) if cmd == command && msg == &expected), "{result:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_assignment_refuses_saved_lists() -> crate::Result<()> {
+        let mut doc = component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?;
+        let list = json!(["Draft", {}, false, 70, "", 800, "", "", "", {}]);
+        doc.unknown.insert(KEY.into(), list.clone());
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute("document.assignFontGlyphs", &json!({"indices": [0], "characters": "B"}));
+        let expected = format!("{UNREADABLE_SETTINGS}\nSpecify a font settings object.");
+        assert!(matches!(&result, Err(crate::EngineError::BadParams { msg, .. }) if msg == &expected), "{result:?}");
+        assert_eq!(session.doc()?.doc.unknown.get(KEY), Some(&list));
+        Ok(())
+    }
+
+    /// A list holds the settings by position. It is not read as settings, so saving the same values replaces it.
+    #[test]
+    fn saving_the_values_of_an_unreadable_list_replaces_it() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?, None);
+        let settings = json!({"family": "Draft", "margin": 70});
+        session.execute("document.setFontSettings", &settings)?;
+        let list = json!(["Draft", session.doc()?.doc.unknown[KEY]["features"], false, 70, "", 800, "", "", "", {}]);
+        assert!(serde_json::from_value::<Settings>(list.clone()).is_ok_and(|read| read.margin == 70));
+        std::sync::Arc::make_mut(&mut session.doc_mut()?.doc).unknown.insert(KEY.into(), list);
+        assert_eq!(session.execute("document.setFontSettings", &settings)?, json!({"changed": true}));
+        assert_eq!(session.doc()?.doc.unknown[KEY]["margin"], 70);
+        Ok(())
+    }
 
     #[test]
     fn draft_checks_composed_ligature_carets_against_the_first_source() -> crate::Result<()> {

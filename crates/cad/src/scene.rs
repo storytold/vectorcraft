@@ -49,6 +49,9 @@ fn no_unit_code(unit: Unit, metric: bool) -> String {
 
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
+/// The warning for a fill whose overlapping subpaths could not be united.
+pub(crate) const UNRESOLVED_FILLS: &str =
+    "fills too complex to unite are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
@@ -1293,15 +1296,16 @@ impl<'a> Scene<'a> {
             return;
         }
         let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
-        let normalized = (rule == FillRule::NonZero && several && !clean)
-            .then(|| craft_pathops::try_normalize(&PathData::from_bezpath(bp), rule).ok())
-            .flatten()
-            .map(|p| p.to_bezpath());
-        let outline = normalized.as_ref().unwrap_or(bp);
+        let united = (rule == FillRule::NonZero && several && !clean)
+            .then(|| craft_pathops::try_normalize_in_parts(&PathData::from_bezpath(bp), rule).map(|p| p.to_bezpath()));
+        let outline = united.as_ref().and_then(|u| u.as_ref().ok()).unwrap_or(bp);
         // A fill with no loop of three points or more encloses no area: no outline and no hatch.
         let loops: Vec<Vec<Point>> = polygons(outline).into_iter().filter(|p| p.len() >= 3).collect();
         if loops.is_empty() {
             return;
+        }
+        if matches!(united, Some(Err(_))) {
+            self.warn(UNRESOLVED_FILLS);
         }
         // The outlines close as the fill does, so an open path's fill keeps its closing edge.
         self.lines(&closed_fill(outline), style, 0.0, None);
@@ -1814,10 +1818,11 @@ impl<'a> Scene<'a> {
             }
         }
         .map_err(|e| format!("an image could not be written: {e}"))?;
-        // A CMYK image's pixels depend on the profile too, so its file is named after what is
-        // written: drawings with different profiles in one folder don't replace each other's.
-        let name = if converted { format!("cmyk-{}", vectorcraft_doc::links::hash_bytes(&bytes)) } else { blob.content_key() };
-        Ok((DxfImage { name: format!("{name}.{}", self.o.raster.extension()), bytes }, size))
+        // Name the encoded bytes. An SVG can link the source image in the same folder, and two
+        // drawings can encode different pixels from the same source through different profiles.
+        let key = vectorcraft_doc::links::hash_bytes(&bytes);
+        let prefix = if converted { "cmyk-" } else { "" };
+        Ok((DxfImage { name: format!("{prefix}{key}.{}", self.o.raster.extension()), bytes }, size))
     }
 }
 

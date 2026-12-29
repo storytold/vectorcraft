@@ -8,9 +8,16 @@ use std::sync::{Mutex, PoisonError};
 
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::Source;
+#[cfg(not(target_family = "wasm"))]
+use vectorcraft_doc::source::need_disk;
 
 /// The largest [`Rendition`] that stays in memory (64 MiB).
 const IN_MEMORY: usize = 64 << 20;
+
+/// How many bytes further the disk is asked for room each time a [`Rendition`] in a file has used the room
+/// it asked for (16 MiB).
+#[cfg(not(target_family = "wasm"))]
+const DISK_STEP: u64 = 16 << 20;
 
 /// Bytes that can be read from any place.
 pub(crate) trait ReadFrom {
@@ -73,6 +80,8 @@ pub(crate) struct Rendition {
     len: u64,
     /// The most bytes that stay in memory.
     in_memory: usize,
+    /// How many bytes the disk had room for when it was last asked ([`DISK_STEP`]).
+    on_disk: u64,
 }
 
 /// Where the bytes of a [`Rendition`] are.
@@ -84,15 +93,39 @@ enum Kept {
     File(Mutex<std::fs::File>),
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+thread_local! {
+    /// Whether new renditions on this thread go straight to disk.
+    static FORCE_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sends renditions created by `f` to disk.
+#[cfg(all(test, not(any(target_family = "wasm", all(target_os = "freebsd", target_arch = "aarch64")))))]
+pub(crate) fn on_disk<T>(f: impl FnOnce() -> T) -> T {
+    /// Restores the previous rendition setting.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_DISK.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCE_DISK.replace(true));
+    f()
+}
+
 impl Rendition {
     /// An empty one to write to.
     pub fn new() -> Self {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if FORCE_DISK.get() {
+            return Self::within(0);
+        }
         Self::within(IN_MEMORY)
     }
 
     /// An empty one that keeps at most `in_memory` bytes in memory.
     pub fn within(in_memory: usize) -> Self {
-        Self { kept: Kept::Memory(Vec::new()), len: 0, in_memory }
+        Self { kept: Kept::Memory(Vec::new()), len: 0, in_memory, on_disk: 0 }
     }
 
     /// How many bytes were written.
@@ -100,19 +133,37 @@ impl Rendition {
         self.len
     }
 
-    /// Moves the bytes to a temporary file when `more` bytes would take them past what stays in memory. The
-    /// web build has no files, and keeps them in memory.
+    /// Moves the bytes to a temporary file when `more` bytes would take them past what stays in memory, and
+    /// fails with [`io::ErrorKind::StorageFull`] when the disk has no room for them. The web build has no
+    /// files, and keeps them in memory.
     fn make_room(&mut self, more: usize) -> io::Result<()> {
         #[cfg(not(target_family = "wasm"))]
-        if let Kept::Memory(bytes) = &self.kept
-            && bytes.len().saturating_add(more) > self.in_memory
         {
-            let mut file = tempfile::tempfile()?;
-            file.write_all(bytes)?;
-            self.kept = Kept::File(Mutex::new(file));
+            let written = match &self.kept {
+                Kept::Memory(bytes) if bytes.len().saturating_add(more) <= self.in_memory => return Ok(()),
+                Kept::Memory(_) => 0,
+                Kept::File(_) => self.len,
+            };
+            let needed = self.len.saturating_add(more as u64);
+            if needed > self.on_disk {
+                let ahead = needed.saturating_add(DISK_STEP);
+                let room_to = |end: u64| need_disk(&std::env::temp_dir(), end.saturating_sub(written));
+                // Near a full disk, each write asks for the room it needs.
+                self.on_disk = if room_to(ahead).is_ok() {
+                    ahead
+                } else {
+                    room_to(needed).map_err(|_| io::ErrorKind::StorageFull)?;
+                    needed
+                };
+            }
+            if let Kept::Memory(bytes) = &self.kept {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                self.kept = Kept::File(Mutex::new(file));
+            }
         }
         #[cfg(target_family = "wasm")]
-        let _ = (more, self.in_memory);
+        let _ = (more, self.in_memory, self.on_disk);
         Ok(())
     }
 }
@@ -201,6 +252,29 @@ mod tests {
         assert_eq!(&word, b"SEC");
         two.seek(SeekFrom::Current(-3)).unwrap();
         assert_eq!(rest(&mut two), whole[2..]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_rendition_the_disk_has_no_room_for_stops_before_it_is_full() {
+        use vectorcraft_doc::source::with_free;
+
+        let mut dxf = Rendition::within(8);
+        let full = |r: io::Result<()>| r.unwrap_err().kind() == io::ErrorKind::StorageFull;
+        // Bytes that stay in memory need no disk.
+        with_free(None, Some(0), || dxf.write_all(b"0\nSECT").unwrap());
+        assert!(with_free(None, Some(9), || full(dxf.write_all(b"ION\n"))));
+        assert!(matches!(dxf.kept, Kept::Memory(_)), "no file was made");
+        with_free(None, Some(DISK_STEP + 10), || dxf.write_all(b"ION\n").unwrap());
+        // The disk is asked again once the room it had is used.
+        let step = vec![b'0'; DISK_STEP as usize];
+        with_free(None, Some(0), || {
+            dxf.write_all(&step).unwrap();
+            assert!(full(dxf.write_all(b"0")));
+        });
+        // A write that fits is not refused for the step past it.
+        with_free(None, Some(1), || dxf.write_all(b"0").unwrap());
+        assert!(with_free(None, Some(1), || full(dxf.write_all(b"\nE"))));
     }
 
     #[test]

@@ -7,7 +7,8 @@
 //! A time says nothing in a test run beside others, so the test here compares only what doesn't
 //! depend on the machine: the bytes each reader allocates for a file and for one four times as
 //! large, once it has read all of both. The memory a native export to a file holds is checked here
-//! too, where bytes are counted.
+//! too, where bytes are counted, and so are the objects and memory that every writer takes for art that
+//! multiplies (`writers.rs`).
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -17,8 +18,11 @@ mod cases;
 mod counting;
 mod files;
 mod pictures;
+mod presets;
 #[path = "../../../affinity/tests/support/text_fixture.rs"]
 mod text_fixture;
+mod word;
+mod writers;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -28,6 +32,7 @@ use counting::Counts;
 use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::text::Justify;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
@@ -249,8 +254,14 @@ fn an_ai_file_that_opens_as_its_page_counts_as_refused() {
     let _one = measuring();
     let open = |file: Vec<u8>| Reader::Open("a.ai").prepare(file)().err();
     assert_eq!(open(files::ai_paths(3)), None);
-    let refused = open(files::pdf_paths(3)).unwrap();
-    assert!(refused.starts_with("a.ai opened from another part of the file"), "{refused}");
+    // The program of the second one runs, with an operator of its own that the layers can't be read with.
+    assert_eq!(open(files::legacy_ai_run(3)), None);
+    let program = String::from_utf8(files::legacy_ai_run(3)).unwrap();
+    let program = program.replace("%%EndProlog\n", "/frobnicate {} def\n%%EndProlog\n").replace("\nLB\n", "\nfrobnicate\nLB\n");
+    for page in [files::pdf_paths(3), program.into_bytes()] {
+        let refused = open(page).unwrap();
+        assert!(refused.starts_with("a.ai opened from another part of the file"), "{refused}");
+    }
 }
 
 /// A PSD file that opens as its merged image says nothing about the reader of its layers.
@@ -286,6 +297,53 @@ fn a_font_whose_faces_are_not_all_read_counts_as_refused() {
     // The last byte of the number of faces.
     file[11] = 4;
     assert_eq!(Reader::Font.prepare(file)().err().as_deref(), Some("3 of 4 faces were added"));
+}
+
+/// A legacy `.ai` file opens with the layers and the rectangles of its program, whether the program
+/// runs to its end or not.
+#[test]
+fn the_legacy_ai_files_open_with_all_their_layers_and_paths() {
+    let _one = measuring();
+    let layers = |file: Vec<u8>| {
+        let Ok(Output::Document(doc)) = Reader::Open("a.ai").prepare(file)() else { panic!("not read") };
+        let layer = |l: &std::sync::Arc<Node>| (l.name.clone().unwrap_or_default(), l.children().map_or(0, Vec::len));
+        doc.layers.iter().map(layer).collect::<Vec<_>>()
+    };
+    let named: Vec<(String, usize)> = (0..30).map(|i| (format!("Layer {i}"), 1)).collect();
+    assert_eq!(layers(files::legacy_ai_layers(30)), named);
+    assert_eq!(layers(files::legacy_ai_paths(300)), [("Art".to_string(), 300)]);
+    assert_eq!(layers(files::legacy_ai_run(300)), [("Art".to_string(), 300)]);
+    assert_eq!(layers(files::legacy_ai_written(300)), [("Layer 1".to_string(), 300)]);
+}
+
+/// The text of the `.doc` cases is placed with the size of each part, over several pages of
+/// properties and to the last one, and with the alignment of each paragraph.
+#[test]
+fn the_word_documents_of_many_parts_are_read_to_the_last_one() {
+    let _one = measuring();
+    set_up();
+    let place = Reader::Command("file.place", r#"{"name": "a.doc"}"#);
+    let read = |file: Vec<u8>| {
+        let Ok(Output::Result(s, _)) = place.prepare(file)() else { panic!("not read") };
+        let (mut sizes, mut aligned) = (vec![], vec![]);
+        s.doc().unwrap().doc.walk(|n| {
+            let NodeKind::Text(text) = &n.kind else { return };
+            for run in &text.runs {
+                // Each part has one "w".
+                sizes.extend(run.text.matches('w').map(|_| run.style.size));
+            }
+            aligned.extend(text.paragraph_styles().iter().map(|p| p.justify));
+        });
+        (sizes, aligned)
+    };
+    let written: Vec<f64> = (0..130).map(|i| word::size(i) as f64).collect();
+    let (sizes, aligned) = read(word::paragraphs(130));
+    assert_eq!(sizes, written);
+    let turns = [Justify::Left, Justify::Center, Justify::Right];
+    assert_eq!(aligned, turns.into_iter().cycle().take(130).collect::<Vec<_>>());
+    let (sizes, aligned) = read(word::runs(130));
+    assert_eq!(sizes, written);
+    assert_eq!(aligned, [Justify::Left]);
 }
 
 /// The rectangles of the style rule case alone make its document grow, so this checks that they open
@@ -350,6 +408,15 @@ fn the_pictures_of_many_parts_open_with_all_of_them() {
     let (size, pixels) = opened("a.pxr", pictures::pxr_rows(300));
     let rgb: Vec<[u8; 4]> = last_row.as_chunks::<3>().0.iter().map(|[r, g, b]| [*r, *g, *b, 255]).collect();
     assert_eq!((size, &pixels[299 * 256..]), ((256, 300), &rgb[..]));
+
+    // A row of the wide picture has a color for each of its runs. This one has more than 32 MiB of
+    // samples, so it is stored a band of rows at a time.
+    const ROWS: usize = 1400;
+    let row = pictures::WIDE / pictures::RUN;
+    let colors = pictures::noise(row * ROWS * 3);
+    let last: Vec<[u8; 4]> = colors.as_chunks::<3>().0[row * (ROWS - 1)..].iter().flat_map(|[b, g, r]| [[*r, *g, *b, 255]; pictures::RUN]).collect();
+    let (size, pixels) = opened("a.tga", pictures::tga_wide_rows(ROWS));
+    assert_eq!((size, &pixels[(ROWS - 1) * pictures::WIDE..]), ((pictures::WIDE as u32, ROWS as u32), &last[..]));
 
     let (size, pixels) = opened("a.pcraft", pictures::pcraft_tiles(3));
     assert_eq!((size, pixels.last()), ((256, 768), Some(&[128; 4])));

@@ -17,6 +17,7 @@ use write_fonts::types::{FWord, Version16Dot16};
 use crate::FontFace;
 pub(crate) use crate::sfnt::cmap;
 use crate::sfnt::{os2_for, sfnt};
+use crate::table_order;
 
 /// What a font's licence lets a document do with it (OS/2 `fsType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +26,8 @@ pub enum Embedding {
     Subset,
     /// The font may be embedded whole only (no subsetting).
     Whole,
-    /// Restricted licence, or bitmap embedding only: the outlines may not be embedded.
+    /// Restricted licence, bitmap embedding only, or a font that may be embedded whole only of which
+    /// just a part is at hand ([`FontFace::embedding`]): the outlines may not be embedded.
     Forbidden,
 }
 
@@ -45,17 +47,21 @@ impl Embedding {
     }
 }
 
-/// The license flags (OS/2 `fsType`) of `a` and `b` that allow less: a restricted font beats one
-/// that may be embedded whole, which beats one that may be embedded as a subset; `a` when they
-/// allow the same. A font without flags reads as print and preview (4), as a font built from it
-/// does ([`crate::build_file_font`]).
+/// The license flags (OS/2 `fsType`) of a font with glyphs of a font with flags `a` and of one with
+/// flags `b`, in either order: the usage permission that allows less (restricted, then preview and
+/// print, then editable, then installable), read as [`Embedding::from_fs_type`] reads it, with the
+/// limits of both on subsetting (bit 8) and to bitmaps (bit 9). A font without flags reads as
+/// preview and print (4), as a font built from it does ([`crate::build_file_font`]); equal flags
+/// stay as they are.
 pub fn stricter_fs_type(a: Option<u16>, b: Option<u16>) -> Option<u16> {
-    let rank = |f: Option<u16>| match Embedding::from_fs_type(f.unwrap_or(4)) {
-        Embedding::Subset => 0,
-        Embedding::Whole => 1,
-        Embedding::Forbidden => 2,
-    };
-    if rank(b) > rank(a) { b } else { a }
+    if a == b {
+        return a;
+    }
+    let (a, b) = (a.unwrap_or(4), b.unwrap_or(4));
+    // The most permissive bit set; the lower the bit, the less it allows. None for installable.
+    let usage = |fs: u16| [0x0008, 0x0004, 0x0002].into_iter().find(|bit| fs & bit != 0);
+    let stricter = [usage(a), usage(b)].into_iter().flatten().min().unwrap_or(0);
+    Some(stricter | ((a | b) & 0x0300))
 }
 
 /// A font file a document carries.
@@ -89,9 +95,14 @@ pub fn fs_type_of(font: &skrifa::FontRef<'_>) -> Option<u16> {
 }
 
 impl FontFace {
-    /// What the face's licence allows (a face without an `OS/2` table states no restriction).
+    /// What the face's licence allows (a face without an `OS/2` table states no restriction). A font
+    /// kept with a document ([`crate::FontDb::keep_file_font`]) has only the glyphs its file shows,
+    /// so one that may be embedded whole only may not be embedded.
     pub fn embedding(&self) -> Embedding {
-        Embedding::from_fs_type(self.fs_type())
+        match Embedding::from_fs_type(self.fs_type()) {
+            Embedding::Whole if self.partial => Embedding::Forbidden,
+            allowed => allowed,
+        }
     }
 
     /// The face as a font file to embed: the glyphs of `chars` alone when its licence allows
@@ -102,7 +113,8 @@ impl FontFace {
     /// characters only in a Mac Roman table, which browsers refuse, gets a Unicode `cmap`, also
     /// when it is embedded whole. One without an `OS/2` or `post` table, or with one too short,
     /// gets that table: browsers refuse a font without them. `None` when the licence forbids
-    /// embedding or the font can't be read.
+    /// embedding, a kept partial font's licence forbids subsetting ([`Self::embedding`]), or the
+    /// font can't be read.
     pub fn embed(&self, chars: &[char]) -> Option<EmbeddedFont> {
         let font = self.skrifa()?;
         let cff = [b"CFF ", b"CFF2"].iter().any(|t| font.table_data(Tag::new(t)).is_some());
@@ -127,17 +139,22 @@ impl FontFace {
     }
 
     /// The font file to take a subset of the face from, and the face's index in it: the face's own
-    /// file ([`Self::file_data`]), or a copy of the face alone when its `post` table is damaged: cut
-    /// inside its header, or of version 2 without a name index for every glyph. The subsetter can fail
-    /// on such a table. The copy has one without glyph names, which keeps the header's whole fields. `None` when the copy can't be made.
+    /// file ([`Self::file_data`]), or a copy of the face alone when its tables are listed
+    /// out of order or its `post` table is damaged: cut inside its header, or of version 2 without a
+    /// name index for every glyph. The subsetter can fail on such a file. The copy has its tables in
+    /// order, and a `post` table without glyph names, which keeps the header's whole fields, in place
+    /// of a damaged one. `None` when the copy can't be made.
     pub fn subset_source(&self) -> Option<(Cow<'_, [u8]>, u32)> {
         let font = self.skrifa()?;
         let glyphs = font.maxp().map_or(0, |m| m.num_glyphs());
-        if font.table_data(POST).is_none_or(|post| post_is_whole(post.as_bytes(), glyphs)) {
+        let whole_post = font.table_data(POST).is_none_or(|post| post_is_whole(post.as_bytes(), glyphs));
+        if whole_post && table_order::in_order(&font) {
             return Some((Cow::Borrowed(self.data()), self.index()));
         }
         let mut tables = tables(&font);
-        put(&mut tables, POST, Cow::Owned(nameless_post(&font)?));
+        if !whole_post {
+            put(&mut tables, POST, Cow::Owned(nameless_post(&font)?));
+        }
         Some((Cow::Owned(sfnt(font.table_directory.sfnt_version(), tables)?), 0))
     }
 }

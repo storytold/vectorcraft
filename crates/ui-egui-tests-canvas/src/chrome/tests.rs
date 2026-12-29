@@ -468,7 +468,7 @@ fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     }
 }
 
-/// `view.statusBarShow` takes only the five readouts, leaving the choice as it was otherwise, and the
+/// `view.statusBarShow` takes only the readouts of the Show menu, leaving the choice as it was otherwise, and the
 /// choice is saved with the UI state, which reads a value it does not know as Current Tool.
 #[test]
 fn the_status_bar_show_choice_is_checked_and_saved() {
@@ -477,7 +477,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(app.run("view.statusBarShow", json!({"show": "dateTime"})).unwrap(), json!("dateTime"));
     for bad in [json!({}), json!({"show": "zoom"}), json!({"show": 2}), json!({"show": null}), json!({"show": "DateTime"})] {
         let err = app.run("view.statusBarShow", bad.clone()).unwrap_err();
-        assert!(err.contains("`show` must be one of artboardName, currentTool, dateTime, undos, colorProfile"), "{bad}: {err}");
+        let choices = "artboardName, currentTool, dateTime, undos, colorProfile, selectedObjects, selectionPathMetrics";
+        assert!(err.contains(&format!("`show` must be one of {choices}")), "{bad}: {err}");
         assert_eq!(app.ui.status_bar_show, super::StatusBarShow::DateTime, "{bad} leaves the choice");
     }
     let saved = serde_json::to_value(&app.ui).unwrap();
@@ -486,6 +487,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(read.status_bar_show, super::StatusBarShow::DateTime);
     for (stored, shown) in [
         (json!("colorProfile"), super::StatusBarShow::ColorProfile),
+        (json!("selectedObjects"), super::StatusBarShow::SelectedObjects),
+        (json!("selectionPathMetrics"), super::StatusBarShow::SelectionPathMetrics),
         (json!("zoom"), super::StatusBarShow::CurrentTool),
         (json!(7), super::StatusBarShow::CurrentTool),
     ] {
@@ -1945,6 +1948,21 @@ fn the_zoom_hint_follows_animated_zoom() {
     bar.app().run("prefs.set", json!({"key": "animatedZoom", "value": false})).unwrap();
     let off = hint(&mut bar);
     assert!(off.contains(" to zoom into an area") && !off.contains("Hold"), "{off}");
+}
+
+/// The Reflect tool's hint says that a drag draws the line while Selection & Anchor Display › Draw the
+/// Reflect Axis with One Drag is on.
+#[test]
+fn the_reflect_hint_follows_the_one_drag_axis() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.select_tool("reflect");
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), super::hint_bar);
+    let hint = |bar: &mut Shown| bar.settle().texts().into_iter().map(|t| t.text).collect::<String>();
+    let off = hint(&mut bar);
+    assert!(off.contains(" to transform") && !off.contains(" along the line"), "{off}");
+    bar.app().run("prefs.set", json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    let on = hint(&mut bar);
+    assert!(on.contains(" along the line to reflect across") && !on.contains(" to transform"), "{on}");
 }
 
 /// With no document the window's title names the app.
@@ -4236,6 +4254,54 @@ fn the_control_bar_align_to_menu_chooses_what_align_aligns_to() {
     assert_eq!(key(&bar), None, "the key object is let go");
     assert_eq!(bar.app().ui.align_to, crate::panels::align::AlignTo::Selection);
     assert_eq!(menu(&mut bar).1.as_deref(), Some("Align to Selection"));
+}
+
+/// Below the choices, the Control bar's Align To menu has the Align panel's rows that change how Align measures objects.
+/// Each is checked while its preference is on, and a pick turns it on or off. With the Artboard tool chosen the menu
+/// has the choices alone.
+#[test]
+fn the_control_bar_align_to_menu_sets_how_align_measures() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 40, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    let open = |bar: &mut Shown| {
+        let opener = bar.settle().named("Align To:");
+        bar.click_on(&opener).settle();
+    };
+    let on = |bar: &Shown| {
+        let app = bar.app();
+        let prefs = &app.session.prefs;
+        [prefs.use_preview_bounds, prefs.align_optical_centers, prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area]
+    };
+    open(&mut bar);
+    let (last_choice, first_row) = (bar.named("Align to Artboard").rect, bar.named("Use Preview Bounds").rect);
+    assert!(last_choice.bottom() < first_row.top(), "the choices come first");
+    bar.key(egui::Key::Escape);
+    let rows = [("Use Preview Bounds", false), ("Align by Optical Center", false), ("Point Text", true), ("Area Text", true)];
+    for (i, (name, submenu)) in rows.into_iter().enumerate() {
+        for was_on in [false, true] {
+            open(&mut bar);
+            if submenu {
+                bar.click("Align to Glyph Bounds").settle();
+            }
+            let row = bar.named(name);
+            assert_eq!(bar.tree().toggled_of(row.node), Some(Mixed::Same(was_on)), "{name} checked");
+            bar.click_on(&row).settle();
+            let mut expected = [false; 4];
+            expected[i] = !was_on;
+            assert_eq!(on(&bar), expected, "{name} changes its preference alone");
+            assert!(bar.find("Align to Artboard").is_none(), "the menu closes");
+        }
+    }
+    // The Artboard tool's buttons align artboards, which none of the rows changes.
+    bar.app().select_tool("artboard");
+    open(&mut bar);
+    assert!(bar.find("Align to Artboard").is_some(), "the menu is open");
+    for name in ["Use Preview Bounds", "Align by Optical Center", "Align to Glyph Bounds"] {
+        assert!(bar.find(name).is_none(), "{name} is left out");
+    }
 }
 
 /// What the latest frame paints in the Control bar's Style field.

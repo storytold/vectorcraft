@@ -46,6 +46,7 @@ use super::library_panel::{self, LibraryKind};
 use super::memo::Memo;
 use super::{active_paint, color_json, proxy_cmd};
 use crate::VectorcraftApp;
+use crate::color_fields;
 use crate::panel_drag::PanelDrag;
 
 mod actions;
@@ -812,7 +813,11 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if let Some(out) = paired {
         super::run_proxy(app, &out);
     }
-    if let Some(c) = recent {
+    // The panel gives its swatches to the active color field of another panel; a Fill or Stroke popover paints.
+    let to_field = columns == 0;
+    if let Some(c) = recent
+        && !(to_field && color_fields::take_color(app, c))
+    {
         apply_recent(app, c, super::alt_held(ui));
     }
     // The rows being dragged from the list are checked on every pass, so the footer's drop finds
@@ -824,7 +829,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         if let Some((at, _, alt)) = out.used
             && let Some(entry) = data.get(at.group).and_then(|g| g.entries.get(at.index))
         {
-            apply(app, &entry.name, alt);
+            let params = app.session.active().map(|st| swatch_params(&st.doc, &entry.name));
+            if !(to_field && params.is_some_and(|params| color_fields::take_swatch(app, &params))) {
+                apply(app, &entry.name, alt);
+            }
         }
         rename_edits(app, &out.edits);
         for event in out.events {

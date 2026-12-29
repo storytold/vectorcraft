@@ -8,7 +8,7 @@ use super::{OpenFile, SourceError};
 /// The most bytes read at a time.
 const AHEAD: usize = 64 << 10;
 
-/// Reads an [`OpenFile`] through a handle of its own, so it can outlive that file.
+/// Reads an [`OpenFile`] through the handle they share, so it can outlive that file.
 ///
 /// Its reads check for a cancel and count towards the progress of the file, as those of a
 /// [`super::SourceReader`] do, and its errors turn back into a [`SourceError`] in the same way. Small
@@ -25,16 +25,17 @@ pub struct DetachedReader {
 
 impl OpenFile {
     /// A reader of the file from its start that doesn't borrow it.
-    pub fn detached(&self) -> Result<DetachedReader, SourceError> {
+    pub fn detached(&self) -> DetachedReader {
         let file = Self {
-            file: self.file.try_clone()?,
+            file: Arc::clone(&self.file),
             path: self.path.clone(),
+            in_place: self.in_place,
             version: self.version,
             head: Vec::new(),
             whole: OnceLock::new(),
             read: Arc::clone(&self.read),
         };
-        Ok(DetachedReader { file, at: 0, buffer: Vec::new(), buffer_at: 0 })
+        DetachedReader { file, at: 0, buffer: Vec::new(), buffer_at: 0 }
     }
 }
 
@@ -106,7 +107,7 @@ mod tests {
     #[test]
     fn a_detached_reader_outlives_the_open_file_and_reads_the_same_bytes() {
         let (_dir, file, bytes) = open(AHEAD * 3 + 5);
-        let mut reader = file.detached().unwrap();
+        let mut reader = file.detached();
         drop(file);
         let mut all = vec![];
         reader.read_to_end(&mut all).unwrap();
@@ -133,8 +134,8 @@ mod tests {
     #[test]
     fn a_detached_reader_reads_ahead_only_in_order() {
         let (_dir, file, _) = open(HEAD * 4);
-        let mut reader = file.detached().unwrap();
-        let read = |file: &OpenFile| file.read.load(std::sync::atomic::Ordering::Relaxed);
+        let mut reader = file.detached();
+        let read = |file: &OpenFile| file.read.bytes.load(std::sync::atomic::Ordering::Relaxed);
         let start = read(&file);
         let mut part = [0; 512];
         for at in [HEAD * 3, HEAD, HEAD * 2] {
@@ -150,7 +151,7 @@ mod tests {
     #[test]
     fn a_detached_reader_stops_for_a_cancel_with_bytes_buffered() {
         let (_dir, file, _) = open(AHEAD);
-        let mut reader = file.detached().unwrap();
+        let mut reader = file.detached();
         let token = CancelToken::new();
         scope(&token, None, || {
             let mut part = [0; 4];
@@ -169,7 +170,7 @@ mod tests {
         let reported = Rc::new(Cell::new(0));
         let seen = Rc::clone(&reported);
         let sink: ProgressSink = Rc::new(move |done, _, _| seen.set(done));
-        let mut reader = file.detached().unwrap();
+        let mut reader = file.detached();
         scope(&token, Some(sink), || {
             io::copy(&mut reader, &mut io::sink()).unwrap();
             assert_eq!(reported.get(), file.len(), "its reads are the file's progress");

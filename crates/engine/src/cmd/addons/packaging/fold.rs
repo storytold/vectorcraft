@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_three_d::fold::{Blank, Issue, fold, pick};
 
+use super::super::super::paired_pdf::is_live_of_lines;
 use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number_or};
 use super::check::{TOLERANCE, document_lines, found, issue_rows, lines, tolerance};
-use super::roles::{RoleTable, can_carry};
+use super::roles::RoleTable;
 use crate::{Result, Session};
 
 const FOLD: &str = "addon.packaging.fold";
@@ -32,19 +33,21 @@ pub fn fold_source(d: &Document) -> (Vec<Blank>, Vec<Issue>) {
 }
 
 /// The objects the print on a folded blank leaves out: the layers that do not print and, unless
-/// `fold_lines`, every object with a line role.
+/// `fold_lines`, every object whose role stroke draws and every blend, envelope, repeat and Intertwine
+/// object that draws nothing but such lines. One that mixes lines with artwork prints whole.
 pub fn print_hidden(d: &Document, fold_lines: bool) -> Vec<NodeId> {
-    fn walk(n: &Node, table: &RoleTable, fold_lines: bool, out: &mut Vec<NodeId>) {
+    fn walk(n: &Node, hides: &dyn Fn(&Node) -> bool, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::Layer { printable: false, .. } => out.push(n.id),
-            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().for_each(|c| walk(c, table, fold_lines, out)),
-            _ if !fold_lines && can_carry(n) && table.role_of(n).is_some() => out.push(n.id),
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().for_each(|c| walk(c, hides, out)),
+            _ if hides(n) => out.push(n.id),
             _ => {}
         }
     }
     let table = RoleTable::of(d);
+    let hides = |n: &Node| !fold_lines && (table.drawn_role_of(n).is_some() || is_live_of_lines(d, n, &table));
     let mut out = vec![];
-    d.layers.iter().for_each(|l| walk(l, &table, fold_lines, &mut out));
+    d.layers.iter().for_each(|l| walk(l, &hides, &mut out));
     out
 }
 

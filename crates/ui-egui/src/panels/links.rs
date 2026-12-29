@@ -344,11 +344,8 @@ fn set_nested_picks(app: &mut VectorcraftApp, ids: Vec<u64>) {
 /// the layer tree picked in the panel.
 fn selected_links(app: &VectorcraftApp) -> Vec<u64> {
     let mut ids = selected_images(app);
-    for id in nested_picks(app) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
+    let mut listed: HashSet<u64> = ids.iter().copied().collect();
+    ids.extend(nested_picks(app).into_iter().filter(|id| listed.insert(*id)));
     ids
 }
 
@@ -865,7 +862,7 @@ fn file_tip(r: &Value) -> String {
         "missing" => crate::i18n::fmt(tl!("Missing: {path}"), &[("path", path)]),
         "modified" => crate::i18n::fmt(tl!("Modified since it was read: {path}"), &[("path", path)]),
         "embedded" => tl!("Embedded").into(),
-        _ => path.to_string(),
+        _ => format!("{} {path}", crate::i18n::colon(tl!("Linked"))),
     };
     let tip = if r["dcsTransparency"] == true {
         format!("{tip}\n{}", tl!("Transparent, or overlaps transparent objects: check its separations"))
@@ -1120,7 +1117,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     }
                 });
                 if let Some(page) = r["page"].as_u64() {
-                    row = row.trailing(page.to_string());
+                    row = row.trailing_named(page.to_string(), format!("{} {page}", crate::i18n::colon(tl!("Page"))));
                 }
                 if r["dcsTransparency"] == true {
                     row = row.trailing_icon(IconId::new("warning"), tip.clone());

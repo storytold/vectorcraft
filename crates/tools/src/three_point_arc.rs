@@ -9,7 +9,8 @@
 //! steps). `direction` is set in the tool's Tool Options and kept with the preferences; `]` (with
 //! or without Shift) switches it while the ends are placed. Every point snaps to Smart Guides.
 //! With the `join` option on (Tool Options, or J while the ends are placed), an end placed within
-//! reach of an end of an open path lands on it, and the arc is joined to that path. With
+//! reach of an end of an open path lands on it, and the arc is joined to that path; the pointer over
+//! such an end shows whether the arc continues the path, joins another one or closes it. With
 //! `tangentSnap` on (the default), in direction mode, when the direction line starts at an end of
 //! an open path, the third point snaps onto the line along which the arc carries on the path, the
 //! same way or turned back, and the tool shows that line dashed.
@@ -24,8 +25,9 @@
 use craft_geom::shapes::CircularArc;
 use craft_geom::{PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::canvas::coord_limit;
+use vectorcraft_doc::hit::drawn_as_stored;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::guides::{DrawSnap, Leave};
 use crate::select::past_mark;
@@ -60,15 +62,17 @@ enum Press {
     Third,
 }
 
-/// An end of an open path under an end of the arc: where it is, and the direction a path carrying
-/// on from it heads in (none for a path of one anchor).
+/// An end of an open path under an end of the arc: where it is, the direction a path carrying
+/// on from it heads in (none for a path of one anchor), and the path and subpath it is an end of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OpenEnd {
     at: Point,
     out: Option<Vec2>,
+    of: (NodeId, usize),
 }
 
-/// The end of an open subpath of an editable path (not a guide) within reach of `p`.
+/// The end of an open subpath of an editable path (not a guide) within reach of `p`. A path that a
+/// blend draws elsewhere or turned is passed over, as `shape.threePointArc`'s `join` does.
 fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
     let tol = cx.tol(END_PX).max(cx.point_tol());
     let editable = cx.doc.editable();
@@ -78,7 +82,7 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
     let mut best: Option<(OpenEnd, f64, bool)> = None;
     cx.doc.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
-        let mut open = path.subpaths.iter().filter(|sp| !sp.closed).peekable();
+        let mut open = path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed).peekable();
         if open.peek().is_none() || !editable(n.id) {
             return;
         }
@@ -88,15 +92,16 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
             return;
         }
         let chosen = chain.iter().any(|id| cx.selection.objects.contains(id));
-        for sp in open {
-            let ends = [false, true].map(|at_first| end_of(sp, at_first));
+        for (si, sp) in open {
+            let ends = [false, true].map(|at_first| end_of(sp, at_first, (n.id, si)));
             let near = match ends {
                 [Some(last), Some(first)] => Some(if last.at.distance(p) <= first.at.distance(p) { last } else { first }),
                 [last, first] => last.or(first),
             };
             let Some(e) = near else { continue };
             let d = e.at.distance(p);
-            if d <= tol && best.is_none_or(|(_, bd, was)| d < bd || (d == bd && (chosen || !was))) {
+            let nearer = best.is_none_or(|(_, bd, was)| d < bd || (d == bd && (chosen || !was)));
+            if d <= tol && nearer && drawn_as_stored(cx.doc, n.id) {
                 best = Some((e, d, chosen));
             }
         }
@@ -105,8 +110,8 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
 }
 
 /// The end of the open subpath `sp` (its first anchor when `at_first`), with the direction a path
-/// carrying on from it heads in.
-fn end_of(sp: &SubPath, at_first: bool) -> Option<OpenEnd> {
+/// carrying on from it heads in. `of` is the path and the subpath's index in it.
+fn end_of(sp: &SubPath, at_first: bool, of: (NodeId, usize)) -> Option<OpenEnd> {
     let n = sp.anchors.len();
     let (end, next) =
         if at_first { (sp.anchors.first()?, sp.anchors.get(1)) } else { (sp.anchors.last()?, n.checked_sub(2).and_then(|i| sp.anchors.get(i))) };
@@ -116,7 +121,7 @@ fn end_of(sp: &SubPath, at_first: bool) -> Option<OpenEnd> {
         back.extend([if at_first { q.h_in } else { q.h_out }, q.p]);
     }
     let out = back.into_iter().map(|q| end.p - q).find(|v| v.hypot() > 0.0).map(|v| v / v.hypot());
-    Some(OpenEnd { at: end.p, out })
+    Some(OpenEnd { at: end.p, out, of })
 }
 
 pub struct ThreePointArcTool {
@@ -207,10 +212,21 @@ impl ThreePointArcTool {
         self.snap.clear();
     }
 
+    /// The open path end the first end is on, as near as `shape.threePointArc` takes it. One placed beside
+    /// that end before `join` was turned on is not on it.
+    fn first_open(&self) -> Option<OpenEnd> {
+        self.open[0].filter(|first| self.start.is_some_and(|start| first.at.distance(start) < 1e-6))
+    }
+
+    /// Whether the second end can join the path at the first end.
+    fn can_join_end(&self, cx: &ToolContext, end: OpenEnd) -> bool {
+        self.first_open().is_none_or(|first| !cx.doc.join_takes_clipping_path(first.of.0, end.of.0))
+    }
+
     /// The end `which` (0 the first, 1 the second) placed at `p`: the open path end under it is
     /// noted, and with `join` on the end lands on it.
     fn place(&mut self, cx: &ToolContext, which: usize, p: Point) -> Point {
-        let found = open_end(cx, p);
+        let found = open_end(cx, p).filter(|&end| !self.join || which == 0 || self.can_join_end(cx, end));
         if let Some(slot) = self.open.get_mut(which) {
             *slot = found;
         }
@@ -252,7 +268,7 @@ impl ThreePointArcTool {
         }
         let (o, end) = if self.at_end { (b, self.open[1]) } else { (a, self.open[0]) };
         // The direction line starts on the path's end itself, so the arc carries the path on.
-        let Some(OpenEnd { at, out: Some(t) }) = end.filter(|e| e.at == o) else { return q };
+        let Some(OpenEnd { at, out: Some(t), .. }) = end.filter(|e| e.at == o) else { return q };
         let k = (q - at).dot(t);
         let foot = at + t * k;
         if k != 0.0 && q.distance(foot) <= cx.tol(TANGENT_PX) {
@@ -291,6 +307,26 @@ impl ThreePointArcTool {
     /// that fits.
     fn arc(&self) -> Option<(CircularArc, PathData)> {
         arc_of(self.start?, self.end?, self.pointer?, self.direction, self.at_end)
+    }
+
+    /// With `join` on, the Pen's cursor for the open path end that the arc's end being placed at `p`
+    /// lands on: it continues that path, joins it to the one the arc starts on, or closes that one.
+    fn end_cursor(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        if !self.join || self.end.is_some() {
+            return None;
+        }
+        let found = open_end(cx, self.pointer.unwrap_or(p))?;
+        let Some(start) = self.start else { return Some(Cursor::PenContinue) };
+        // Its own start is no place for the arc to end.
+        if found.at.distance(start) <= cx.tol(REACH_PX) {
+            return None;
+        }
+        let closes = self.first_open().is_some_and(|first| first.of == found.of);
+        // `shape.threePointArc` joins no clipping path on to the path the arc starts on.
+        if !self.can_join_end(cx, found) {
+            return None;
+        }
+        Some(if closes { Cursor::PenClose } else { Cursor::PenJoin })
     }
 }
 
@@ -411,6 +447,7 @@ impl Tool for ThreePointArcTool {
                     }
                     if let (Some(a), Some(_), Some(e)) = (self.start, self.end, self.open[1])
                         && a.distance(e.at) > reach
+                        && self.can_join_end(cx, e)
                     {
                         self.end = Some(e.at);
                     }
@@ -498,8 +535,8 @@ impl Tool for ThreePointArcTool {
         o
     }
 
-    fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
-        Cursor::ThreePointArc
+    fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
+        self.end_cursor(cx, p).unwrap_or(Cursor::ThreePointArc)
     }
 
     fn options(&self) -> Value {

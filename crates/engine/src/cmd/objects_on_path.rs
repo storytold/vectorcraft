@@ -104,10 +104,11 @@ pub fn specs() -> Vec<CommandSpec> {
 /// object in one.
 pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));
         if let Some(g) = group
-            && !out.contains(&g)
+            && seen.insert(g)
         {
             out.push(g);
         }

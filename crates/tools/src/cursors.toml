@@ -73,8 +73,8 @@ shown_when = [
     "The Anchor Point tool over a segment, and while it reshapes one.",
     "The Pen with Alt held over a segment of a selected path, and while it reshapes one.",
 ]
-hotspot = "The arrowhead's tip."
-look = "Says \"a drag bends this segment\": an arrowhead with a small curve between two anchor marks."
+hotspot = "The arrow's tip."
+look = "Says \"a drag bends this segment\": ArrowHollow with a small curve between two anchor marks."
 
 [[cursor]]
 id = "GroupSelection"
@@ -85,7 +85,7 @@ shown_when = [
     "Over a panel where a click or a drop adds something, such as the strip under the Gradient panel's ramp, where a click adds a stop, or the Layers panel's list while rows are Alt-dragged, where the drop adds copies (where the system has no copy cursor the app can show).",
 ]
 hotspot = "The arrow's tip."
-look = "ArrowHollow with a plus badge."
+look = "ArrowHollow with a black plus badge. AddStop has the same plus in white."
 
 [[cursor]]
 id = "SharedPoints"
@@ -95,21 +95,35 @@ shown_when = [
     "While a Shared Points drag of points or objects snaps to a point or a guide (the solid arrow turns hollow).",
 ]
 hotspot = "The arrow's tip."
-look = "ArrowHollow with a badge of one point where the outlines of two shapes meet. The other SharedPoints cursors share the badge."
+look = "ArrowHollow with a badge of three anchor squares stacked behind one another."
+
+[[cursor]]
+id = "SharedPointsAdd"
+group = "Selection"
+shown_when = ["The Shared Points tool with Alt held, except over a direction handle, a corner widget or a selected mesh's point: a click adds an anchor to every path that overlaps there."]
+hotspot = "The arrow's tip."
+look = "SharedPoints with a plus below the arrow."
+
+[[cursor]]
+id = "SharedPointsDelete"
+group = "Selection"
+shown_when = ["The Shared Points tool with Cmd (Ctrl elsewhere) held, except over a direction handle, a corner widget or a selected mesh's point: a click deletes every anchor under the pointer."]
+hotspot = "The arrow's tip."
+look = "SharedPoints with a minus below the arrow."
 
 [[cursor]]
 id = "SharedPointsAnchor"
 group = "Selection"
 shown_when = ["The Shared Points tool over an anchor of a path that isn't selected."]
 hotspot = "The arrow's tip."
-look = "SharedPoints with a hollow square for the point (an unselected anchor)."
+look = "ArrowHollow with a hollow square where the outlines of two shapes meet (an unselected anchor)."
 
 [[cursor]]
 id = "SharedPointsAnchorSelected"
 group = "Selection"
 shown_when = ["The Shared Points tool over an anchor of a selected path."]
 hotspot = "The arrow's tip."
-look = "SharedPoints with a filled square for the point (a selected anchor)."
+look = "ArrowHollow with a filled square where the outlines of two shapes meet (a selected anchor)."
 
 [[cursor]]
 id = "SharedPointsSegment"
@@ -121,16 +135,16 @@ look = "ArrowHollow with a small curve between two anchor marks and a second out
 [[cursor]]
 id = "SharedPointsMove"
 group = "Selection"
-shown_when = ["Dragging anchors, a straight segment or an object with the Shared Points tool. A direction handle, which moves alone, shows Arrow."]
+shown_when = ["Dragging anchors, a straight segment or an object with the Shared Points tool. A direction handle shows Arrow."]
 hotspot = "The arrow's tip."
-look = "Arrow with the badge of SharedPoints."
+look = "Arrow with a point where the outlines of two shapes meet."
 
 [[cursor]]
 id = "SharedPointsCopy"
 group = "Selection"
-shown_when = ["Alt-dragging a copy with the Shared Points tool."]
+shown_when = ["Dragging whole objects with the Shared Points tool with Alt held after the press, which leaves a copy."]
 hotspot = "The front arrowhead's tip."
-look = "SelectionCopy with the badge of SharedPoints."
+look = "SelectionCopy with a point where the outlines of two shapes meet."
 
 [[cursor]]
 id = "SelectByPath"
@@ -148,8 +162,8 @@ shown_when = [
     "Alt-dragging a copy with the Selection tool (the drag leaves the original behind).",
     "Alt-dragging a copy with Direct Selection, dragging a path whole (by its fill, or by an anchor of a path selected whole).",
 ]
-hotspot = "The front arrowhead's tip."
-look = "Says \"a copy\": a double arrowhead, one in front of the other."
+hotspot = "The arrow's tip."
+look = "Says \"a copy\": the Selection arrow with a badge of two overlapping squares."
 
 [[cursor]]
 id = "LivePaintSelectFace"
@@ -262,7 +276,18 @@ shown_when = [
     "With Use Precise Cursors on, the crosshair shows instead.",
 ]
 hotspot = "The nib's tip."
-look = "A fountain-pen nib pointing up-left along the selection arrow's axis (so swapping to the selection tools doesn't rotate the cursor), its slit widening into the breather hole and its heel clipped at the back; the shape approximates the pen tool's icon. Every Pen-family cursor is this nib with a different badge."
+look = "A white fountain-pen nib with a black outline and a collar, pointing up-left along the selection arrow's axis (so swapping to the selection tools doesn't rotate the cursor), its slit ending in the breather hole, with an asterisk badge below right. Every Pen-family cursor is this nib with a different badge."
+
+[[cursor]]
+id = "QuickPen"
+group = "Pen"
+shown_when = [
+    "The Quick Pen, with no path being drawn, where a click starts a new path.",
+    "Elsewhere the Quick Pen shows PenDrawing, PenClose, PenContinue, PenJoin, DirectAnchor, DirectAnchorSelected and Move for what a click there does.",
+    "With Use Precise Cursors on, the crosshair shows instead.",
+]
+hotspot = "The nib's tip."
+look = "The Pen nib with a badge of an arc crossed by short ticks."
 
 [[cursor]]
 id = "PenDrawing"
@@ -302,6 +327,7 @@ group = "Pen"
 shown_when = [
     "The Pen or the Quick Pen while drawing, over the first anchor of the path (a click closes it).",
     "The Curvature tool over its first point (three points or more), or near the other end of the current open path.",
+    "The Line Segment, Arc or Three-Point Arc tool with Join to Open Path Ends on, over the other end of the path it continues: ending there closes the path.",
 ]
 hotspot = "The nib's tip."
 look = "The Pen nib with a ring badge (closing the loop)."
@@ -313,6 +339,7 @@ shown_when = [
     "The Pen (not drawing) over an end of an open path (a click continues it).",
     "The Curvature tool over an open end.",
     "The Quick Pen (not drawing) over an end of an open path (a click continues it, a drag on a selected path's end moves it).",
+    "The Line Segment, Arc, Three-Point Arc or Paintbrush tool with Join to Open Path Ends on, before a press over an end of an open path: what is drawn from there continues the path.",
 ]
 hotspot = "The nib's tip."
 look = "The Pen nib with a slash badge."
@@ -320,7 +347,10 @@ look = "The Pen nib with a slash badge."
 [[cursor]]
 id = "PenJoin"
 group = "Pen"
-shown_when = ["The Pen or the Quick Pen while drawing, over an end of another open path (a click joins the two)."]
+shown_when = [
+    "The Pen or the Quick Pen while drawing, over an end of another open path (a click joins the two).",
+    "The Line Segment, Arc, Three-Point Arc or Paintbrush tool with Join to Open Path Ends on, while drawing over an end of another open path: ending there joins that path.",
+]
 hotspot = "The nib's tip."
 look = "The Pen nib with a badge showing a line running into an end point."
 
@@ -571,7 +601,7 @@ shown_when = [
     "The freeform gradient over its line or the art.",
 ]
 hotspot = "The arrow's tip."
-look = "Arrow with a plus badge. RemoveStop is the same with a minus."
+look = "ArrowHollow with a white plus badge in a black outline. RemoveStop is the same with a minus."
 
 [[cursor]]
 id = "RemoveStop"
@@ -581,7 +611,7 @@ shown_when = [
     "The freeform gradient while a point is dragged out.",
 ]
 hotspot = "The arrow's tip."
-look = "Arrow with a minus badge."
+look = "ArrowHollow with a white minus badge in a black outline."
 
 [[cursor]]
 id = "MeshAdd"
@@ -728,7 +758,7 @@ group = "Drawing and editing tools"
 shown_when = [
     "The Pencil tool with Alt pressed after the drag starts, when Alt key toggles to Smooth Tool is off: releasing the mouse button with Alt still held closes the path. A drag started with Shift or Alt held draws an open straight line and does not show this cursor.",
     "The Pencil tool while a freehand stroke is drawn back to within Close Paths When Ends Are Within of its start: releasing the mouse button there closes the path.",
-    "The Pencil tool while a stroke continuing a selected open path, freehand or a straight line, is drawn to within Close Paths When Ends Are Within of that path's other end: releasing the mouse button there closes the path.",
+    "The Pencil tool while a stroke continuing a selected open path, freehand or a straight line, is drawn to within Close Paths When Ends Are Within of that path's other end, or onto that end with Join to Open Path Ends on: releasing the mouse button there closes the path.",
 ]
 hotspot = "The lead tip."
 look = "The Pencil cursor with a ring badge (closing the loop), like PenClose."
@@ -748,6 +778,7 @@ group = "Drawing and editing tools"
 shown_when = [
     "The Pencil tool over an end of a selected open path, within Edit Selected Paths, before a press, except with Alt held when Alt key toggles to Smooth Tool is on: the press continues the path from that end, freehand, or with a straight line when Shift or Alt is held.",
     "The Pencil tool while a stroke continuing a selected path ends within Edit Selected Paths of an open end of another path selected at the press: releasing the mouse button connects the two.",
+    "The Pencil tool with Join to Open Path Ends on, over an end of any open path before a press (the stroke continues it) or while a stroke ends there (the stroke joins it).",
 ]
 hotspot = "The lead tip."
 look = "The Pencil cursor with a short badge line rising to the right, where PencilClose has its ring (the stroke carries on from the path)."
@@ -765,6 +796,7 @@ group = "Drawing and editing tools"
 shown_when = [
     "The Paintbrush tool with Alt held while drawing, or before a press when no path is selected that the Smooth tool can act on (with one selected, Smooth shows): releasing the mouse button with Alt still held closes the path.",
     "The Paintbrush tool while a stroke is drawn back to within Close Paths When Ends Are Within of its start: releasing the mouse button there closes the path.",
+    "The Paintbrush tool with Join to Open Path Ends on, while a stroke that continues a path ends on that path's other end: releasing the mouse button there closes the path.",
 ]
 hotspot = "The bristle tip."
 look = "The Paintbrush cursor with a ring badge (closing the loop), like PenClose."
@@ -799,8 +831,8 @@ look = "The Pencil cursor with a small smooth wave badge."
 id = "PathEraser"
 group = "Drawing and editing tools"
 shown_when = ["The Path Eraser tool: a drag along a selected path erases that part of it."]
-hotspot = "The middle of the eraser's working end."
-look = "A block eraser with a dark working end down-left and a broken line beside it."
+hotspot = "The lower left corner of the mark at the eraser's working end."
+look = "A block eraser with a dark working end down-left, a small corner mark at its point and a broken line beside it."
 
 [[cursor]]
 id = "Join"
@@ -823,15 +855,15 @@ look = "A knife pointing down-left: a white blade with a straight back and a cur
 id = "Scissors"
 group = "Drawing and editing tools"
 shown_when = ["The Scissors tool over a path segment, Alt up: a click splits the path there."]
-hotspot = "Where the blades cross, exact enough to cut where aimed."
-look = "Scissors. ScissorsNotAllowed is this drawing with a badge."
+hotspot = "The upper left corner of the mark at the blades' points, exact enough to cut where aimed."
+look = "Scissors with a small corner mark between the blades' points."
 
 [[cursor]]
 id = "ScissorsNotAllowed"
 group = "Drawing and editing tools"
 shown_when = ["The Scissors tool away from every path segment, Alt up: a click does nothing."]
 hotspot = "The same point as Scissors."
-look = "The Scissors with a small not-allowed badge, so the cursor keeps its size and shape and only the badge says a click won't cut."
+look = "The Scissors, in the same place, with a small not-allowed badge and no corner mark, since a click won't cut."
 
 [[cursor]]
 id = "Shaper"
@@ -852,7 +884,7 @@ id = "MagicWand"
 group = "Drawing and editing tools"
 shown_when = ["The Magic Wand tool: a click selects objects like the one clicked (per the Magic Wand options); Shift adds, Alt subtracts."]
 hotspot = "The wand's tip."
-look = "A dark wand with a white tip up-left and two sparkles beside it."
+look = "A white wand with a black outline and a band near its tip, up-left, and three sparkles beside it."
 
 [[cursor]]
 id = "PuppetPin"

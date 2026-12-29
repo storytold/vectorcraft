@@ -21,6 +21,7 @@ use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacin
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
+use crate::shaper_rules::ShaperRules;
 
 /// A shaped glyph with all character-style effects resolved, in points (y down).
 #[derive(Clone, Debug)]
@@ -292,10 +293,10 @@ impl SGlyph {
         self.lead *= k;
     }
 
-    /// A space between words. Not a space inside a warichu block, which is set with its block and
-    /// takes no part in justifying or breaking its line.
+    /// A space between words. Spaces inside a tate-chu-yoko or warichu block are set with the block
+    /// and take no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {
-        self.inline.is_none() && self.wari.is_none() && matches!(self.ch, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
+        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && matches!(self.ch, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
     }
     /// A line may break after this glyph.
     pub fn break_after(&self) -> bool {
@@ -775,6 +776,34 @@ pub fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
 }
 
+/// East Asian letters by Unicode script, plus CJK punctuation, width forms and compatibility symbols.
+pub fn is_east_asian_character(c: char) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
+    let east_asian_letter = |script| east_asian_script(script) || matches!(script, Script::Tangut | Script::Nushu | Script::Khitan_Small_Script);
+    let east_asian = |c: char| {
+        is_cjk(c)
+            || matches!(c as u32, 0x203B | 0xFE10..=0xFE1F | 0xFE30..=0xFE6F | 0x16FE0..=0x16FFF | 0x1D372..=0x1D376 | 0x1F200..=0x1F265)
+            || east_asian_letter(c.script())
+            || {
+                // Shared punctuation can also belong to scripts used in ordinary Latin text.
+                let mut scripts = c.script_extension().iter();
+                scripts.next().is_some_and(|first| east_asian_letter(first) && scripts.all(east_asian_letter))
+            }
+    };
+    if east_asian(c) {
+        return true;
+    }
+    let mut found = false;
+    unicode_normalization::char::decompose_compatible(c, |part| found |= east_asian(part));
+    found
+}
+
+fn east_asian_script(script: Script) -> bool {
+    matches!(script, Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo | Script::Yi)
+}
+
 /// The faces of a text's runs ([`FontDb::style_face`] of each run's style), each looked up the first
 /// time layout asks for it and kept for the rest of that layout.
 pub(crate) type RunFaces = [std::cell::OnceCell<Option<Arc<FontFace>>>];
@@ -944,7 +973,11 @@ pub(crate) fn shape_runs(
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
-            let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
+            // A U+FFFD with a chosen glyph of the primary font needs no glyph of its own there.
+            let face = if seg.face.id() != primary.id() && takes_unseen(&seg.face, cluster) {
+                // Keep hidden characters with the fallback letters.
+                seg.face.clone()
+            } else if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) || drawn_by_choice(own_runs, i, cluster, &primary) {
                 primary.clone()
             } else {
                 let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
@@ -1258,7 +1291,7 @@ fn profile_correction(
 /// Does `c` take part in Optical spacing? Ideographs, kana, hangul and the fullwidth and CJK
 /// punctuation forms sit on the em grid and dashes join end to end: they keep the font's spacing.
 fn optical_spaces(c: char) -> bool {
-    !matches!(c.script(), Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo | Script::Yi)
+    !east_asian_script(c.script())
         && !matches!(c, '\u{3000}'..='\u{303F}' | '\u{3200}'..='\u{33FF}' | '\u{FE30}'..='\u{FE4F}' | '\u{FF00}'..='\u{FFEF}')
         && !matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2E3A}' | '\u{2E3B}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}')
 }
@@ -1771,10 +1804,23 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 
 /// The characters of `text` drawn in style `st` ([`cased_chars`]) that `face` has no glyph for (all
 /// of them without a face). A letter and its marks need no glyphs of their own in a face that has
-/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`.
+/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A U+FFFD that starts
+/// `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
-    undrawn_in(face.character_map().as_ref(), text, &[], st).collect()
+    undrawn_in(face, face.character_map().as_ref(), text, &[], st).collect()
+}
+
+impl Piece<'_> {
+    /// Each grapheme cluster of the piece as typed, and whether one run holds all of it.
+    pub(crate) fn clusters(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.text.grapheme_indices(true).map(move |(at, cluster)| (cluster, !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()))))
+    }
+
+    /// `cluster`, one of [`Self::clusters`], as the shaper reads it ([`cased_text`]).
+    pub(crate) fn cased_cluster(&self, cluster: &str) -> String {
+        cased_text(cluster, self.st.digits, self.st.all_caps || small_capital(cluster, self.st))
+    }
 }
 
 /// [`undrawn_chars`] of each of [`shaped_texts`] of `runs`, in the face that `face_of` gives for its
@@ -1783,23 +1829,29 @@ pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<
     let mut undrawn = vec![];
     for Piece { st, text, starts, .. } in shaped_pieces(runs).into_iter().filter(|p| !p.inline) {
         match face_of(st) {
-            Some(face) => undrawn.extend(undrawn_in(face.character_map().as_ref(), &text, &starts, st)),
+            Some(face) => undrawn.extend(undrawn_in(&face, face.character_map().as_ref(), &text, &starts, st)),
             None => undrawn.extend(cased_chars(&text, st)),
         }
     }
     undrawn
 }
 
-/// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in the face with
-/// character map `map`.
-fn undrawn_in<'a>(map: Option<&'a CharacterMap<'_>>, text: &'a str, starts: &'a [usize], st: &'a CharStyle) -> impl Iterator<Item = char> {
+/// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in `face`, whose
+/// character map is `map`.
+fn undrawn_in<'a>(
+    face: &'a FontFace,
+    map: Option<&'a CharacterMap<'_>>,
+    text: &'a str,
+    starts: &'a [usize],
+    st: &'a CharStyle,
+) -> impl Iterator<Item = char> {
     let has = move |c| in_face(map, c);
     text.grapheme_indices(true).flat_map(move |(at, cluster)| {
-        if cluster_chars(cluster, st).all(has) {
+        if cluster_chars(cluster, st).all(has) || drawn_by_choice(&[(0..text.len(), st)], at, cluster, face) {
             return vec![];
         }
         let whole = !starts_inside(starts, |s| *s, &(at..at + cluster.len()));
-        crate::coverage::undrawn(&cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st)), whole, has)
+        crate::coverage::undrawn(&cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st)), whole, Some(face), has)
     })
 }
 
@@ -1815,7 +1867,7 @@ pub fn drawn_clusters(runs: &[TextRun]) -> Vec<(usize, bool)> {
 }
 
 /// [`cased_chars`] of one grapheme cluster, which is drawn in capitals or as typed as a whole.
-fn cluster_chars<'a>(cluster: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
+pub(crate) fn cluster_chars<'a>(cluster: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
     let upper = st.all_caps || small_capital(cluster, st);
     drawn_chars(cluster, st.digits).flat_map(move |c| {
         let (typed, capitals) = if upper { (None, Some(c.to_uppercase())) } else { (Some(c), None) };
@@ -1837,10 +1889,28 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
     st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
+/// Is `cluster`, at byte `at`, a U+FFFD that starts one of `runs` and is drawn in `face` with the
+/// glyph chosen for it ([`CharStyle::glyph_alternate`])? U+FFFD holds the place of a glyph that no
+/// character stands for. Any other character that `face` has no glyph for is drawn in a font that
+/// has one, which a choice of `face` does not fit. A choice is not drawn in All Caps.
+fn drawn_by_choice(runs: &[(Range<usize>, &CharStyle)], at: usize, cluster: &str, face: &FontFace) -> bool {
+    const PLACEHOLDER: char = char::REPLACEMENT_CHARACTER;
+    let Some((run, st)) = runs.get(runs.partition_point(|(r, _)| r.start < at)) else { return false };
+    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| run.start == at && !st.all_caps) else { return false };
+    cluster.strip_prefix(PLACEHOLDER) == Some("") && face.draws(choice, PLACEHOLDER)
+}
+
 /// Does the face with character map `map` have a glyph for `c`? Yes for a face that cannot be read
 /// (`None`); a face with an empty map has none.
 fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
+}
+
+/// Is the grapheme cluster `cluster` made of hidden characters, which a line break isn't, and does
+/// `face` have glyphs for them or hide them ([`crate::coverage::hides`])?
+fn takes_unseen(face: &FontFace, cluster: &str) -> bool {
+    let has = |c| face.covers(c);
+    cluster.chars().all(|c| crate::coverage::is_hidden(c) && (has(c) || crate::coverage::hides(c, has)))
 }
 
 /// Does shaping `piece` with primary face `face` send a visible character to a fallback face, because
@@ -1848,7 +1918,7 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
 /// ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining mark does.
 pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
     let map = face.character_map();
-    undrawn_in(map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
+    undrawn_in(face, map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
 }
 
 /// The face of a grapheme cluster drawn as `drawn` ([`cased_text`]) that the primary face
@@ -1857,21 +1927,22 @@ pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
 /// it is the first fallback face that draws all of it, so that a letter's marks are shaped with it
 /// and attach to it (#4491); when there is none, the face its first character takes on its own.
 fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str, whole: bool) -> Arc<FontFace> {
-    let draws = |has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, has).is_empty();
-    if draws(&|c| in_face(pmap, c)) {
+    let draws = |face: &FontFace, has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, Some(face), has).is_empty();
+    if draws(primary, &|c| in_face(pmap, c)) {
         return primary.clone();
     }
     let fallback = |c| db.fallback_for_style(c, primary.id(), primary.weight, primary.italic);
     let typed: Vec<char> = drawn_chars(drawn, Digits::Default).collect();
-    let mut wanted = typed.clone();
-    if whole && typed.len() > 1 {
-        // A face with the composed letter alone is found by that letter.
-        wanted.extend(typed.iter().copied().nfc());
-    }
+    // A face with the composed letter alone is found by that letter, and one that draws the cluster with
+    // another letter on the way there, or with only some of the marks composed, by that one.
+    let composes = whole && typed.len() > 1;
+    let composed = typed.iter().copied().nfc().filter(|_| composes);
+    let others = std::iter::once_with(|| crate::coverage::characters_of_other_fonts(drawn)).filter(|_| composes).flatten();
+    let wanted = typed.iter().copied().chain(composed).chain(others);
     // Each character and each face is tried once, so that a long run of marks takes linear time.
     let (mut seen, mut tried) = (HashSet::new(), HashSet::new());
-    let mut faces = wanted.into_iter().filter(|c| seen.insert(*c)).filter_map(fallback).filter(|face| tried.insert(face.id()));
-    if let Some(face) = faces.find(|face| draws(&|c| face.covers(c))) {
+    let mut faces = wanted.filter(|c| seen.insert(*c)).filter_map(fallback).filter(|face| tried.insert(face.id()));
+    if let Some(face) = faces.find(|face| draws(face, &|c| face.covers(c))) {
         return face;
     }
     let own = typed.first().copied().filter(|&c| !in_face(pmap, c)).and_then(fallback);
@@ -1902,7 +1973,7 @@ fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upp
     for (at, cluster) in text.grapheme_indices(true) {
         let drawn = cased_text(cluster, digits, upper);
         if !drawn_chars(&drawn, Digits::Default).all(has)
-            && let Some(composed) = crate::coverage::composed(&drawn, has)
+            && let Some(composed) = crate::coverage::composed(&drawn, ShaperRules::of(face, &drawn), has)
         {
             // A format character would show as a glyph of the letter, so it is left out.
             glyphs.extend(composed.into_iter().filter(|&c| !crate::justify::is_format_control(c)).map(|c| glyph(c, at)));
@@ -2212,7 +2283,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             shape_segment(text, context, &Segment { range: start..end, ..seg.clone() }, feats, out);
         }
     };
-    let uses_turn_cell = |s: &CharStyle| !feats.vertical && !feats.pen_rotation && !s.warichu;
+    // The characters of a stacked warichu block turn in the block.
+    let uses_turn_cell = |s: &CharStyle| !feats.vertical && !feats.pen_rotation && (!s.warichu || feats.warichu_in_line);
     let turns = |s: &CharStyle| s.rotation != 0.0 && uses_turn_cell(s);
     let manual = |byte: usize| run_at(byte).1.kerning.is_some();
     let mixed_kerning = boundaries().any(|b| manual(b) != manual(range.start));

@@ -9,7 +9,10 @@
 //!
 //! After every edit, [`refresh`] puts the text of each path that changed back along it.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use craft_geom::Point;
 use serde_json::{Value, json};
@@ -325,6 +328,7 @@ fn break_apart(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = fitted_targets(s, p, C)?;
     let d = &s.doc()?.doc;
     let (mut texts, mut paths, mut groups) = (Vec::with_capacity(ids.len()), vec![], vec![]);
+    let (mut seen_paths, mut seen_groups) = (HashSet::new(), HashSet::new());
     for id in &ids {
         let (Some(source), Some(group), Some((t, _))) = (source_of(d, *id), d.parent_of(*id), d.node(*id).and_then(fitted)) else { continue };
         if let Some(why) = d.node(*id).and_then(|n| text_refused(d, n)) {
@@ -332,10 +336,10 @@ fn break_apart(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let text = super::addons::released_text(t).ok_or_else(|| bad(C, format!("object {id} can't be set as point type")))?;
         texts.push((*id, text));
-        if !paths.contains(&source.id) {
+        if seen_paths.insert(source.id) {
             paths.push(source.id);
         }
-        if !groups.contains(&group) {
+        if seen_groups.insert(group) {
             groups.push(group);
         }
     }

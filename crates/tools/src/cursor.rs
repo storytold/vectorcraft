@@ -42,12 +42,16 @@ pub enum Cursor {
     /// Direct Selection over an anchor of a selected path: the white arrow with a filled square.
     DirectAnchorSelected,
     /// Over a segment a drag reshapes (Direct Selection, the Anchor Point tool, the Pen with Alt):
-    /// an arrowhead with a small curve between two anchor marks.
+    /// the white arrow with a small curve between two anchor marks.
     ReshapeSegment,
     /// The Group Selection tool, and Direct Selection with Alt held: the white arrow with a plus.
     GroupSelection,
-    /// The Shared Points tool at rest: the white arrow with a point where two outlines meet.
+    /// The Shared Points tool at rest: the white arrow with three stacked anchor squares.
     SharedPoints,
+    /// The Shared Points tool with Alt held: [`Self::SharedPoints`] with a plus.
+    SharedPointsAdd,
+    /// The Shared Points tool with Cmd (Ctrl elsewhere) held: [`Self::SharedPoints`] with a minus.
+    SharedPointsDelete,
     /// The Shared Points tool over an anchor of a path that isn't selected: the white arrow with a
     /// hollow square where two outlines meet.
     SharedPointsAnchor,
@@ -59,11 +63,12 @@ pub enum Cursor {
     SharedPointsSegment,
     /// The Shared Points tool dragging a point or a segment: the black arrow with the shared point.
     SharedPointsMove,
-    /// Alt-dragging a copy with the Shared Points tool: a double arrowhead with the shared point.
+    /// Dragging a copy with the Shared Points tool, Alt held after the press: a double arrowhead with the shared point.
     SharedPointsCopy,
     /// The Select by Path tool: a hollow arrow with a curved selection path.
     SelectByPath,
-    /// Alt-dragging a copy with the Selection or Direct Selection tool: a double arrowhead.
+    /// Alt-dragging a copy with the Selection or Direct Selection tool: the arrow with two overlapping
+    /// squares.
     SelectionCopy,
     /// The Selection arrow over movable artwork.
     SelectionMove,
@@ -89,6 +94,8 @@ pub enum Cursor {
     CornerRadius,
     /// The Pen with the new-path asterisk: a click starts a new path.
     Pen,
+    /// The Quick Pen where a click starts a new path: the pen nib with a ticked arc.
+    QuickPen,
     /// The Pen without a badge, while a path is being drawn: a click adds its next anchor.
     PenDrawing,
     PenAdd,
@@ -100,7 +107,8 @@ pub enum Cursor {
     AnchorPoint,
     /// The Curvature tool: the pen nib with a curve badge.
     Curvature,
-    /// While drawing, over an end of another open path (a click joins the two).
+    /// While drawing, over an end of another open path (a click joins the two). Also the line and arc
+    /// tools and the Paintbrush with Join to Open Path Ends on, where ending there joins the path.
     PenJoin,
     /// Over the last anchor of the path being drawn: a click retracts its outgoing handle.
     PenConvert,
@@ -173,7 +181,8 @@ pub enum Cursor {
     /// The Pencil tool before a press over an end of a selected open path: the stroke, freehand or a
     /// straight line, continues the path from that end. Also while a continuing stroke ends near an
     /// open end of another path selected at the press, where releasing the mouse button connects the
-    /// two. The pencil with a short line rising to the right.
+    /// two. With Join to Open Path Ends on, over an end of any open path. The pencil with a short line
+    /// rising to the right.
     PencilContinue,
     /// The Paintbrush tool.
     Paintbrush,
@@ -323,13 +332,14 @@ impl Cursor {
         }
     }
 
-    /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's in every state, the
-    /// Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
+    /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's and the Quick Pen's in
+    /// every state, the Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
     /// on Path tool's, the Live Paint tools', the line, arc, spiral and grid tools') become a plain
     /// crosshair at the hotspot.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen
+            | Cursor::QuickPen
             | Cursor::PenDrawing
             | Cursor::PenAdd
             | Cursor::PenDelete

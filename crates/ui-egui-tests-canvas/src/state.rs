@@ -15,8 +15,8 @@ mod tests {
             let baseline = zoom_baseline(display_print_size);
             assert!((zoom_display_percent(baseline, display_print_size) - 100.0).abs() < 1e-9, "{display_print_size:?}");
             assert!((zoom_from_display_percent(100.0, display_print_size) - baseline).abs() < 1e-9, "{display_print_size:?}");
-            let up = next_zoom(baseline, true, display_print_size, CanvasKind::Standard);
-            let down = next_zoom(baseline, false, display_print_size, CanvasKind::Standard);
+            let up = next_zoom(baseline, true, display_print_size, CanvasKind::Standard, false);
+            let down = next_zoom(baseline, false, display_print_size, CanvasKind::Standard, false);
             assert!(up > baseline && down < baseline, "{display_print_size:?}: {down} < {baseline} < {up}");
             assert!(zoom_display_percent(up, display_print_size) > 100.0, "{display_print_size:?}");
         }
@@ -40,11 +40,11 @@ mod tests {
         assert_eq!(zoom_label(zoom_from_display_percent(100.0, dense), dense), "100%");
         let thin = print_ppi(true, Some(40.0));
         let standard = CanvasKind::Standard;
-        assert!(next_zoom(0.0313, false, thin, standard) >= 0.0313, "the last stop down stays in the zoom range");
-        assert!(next_zoom(600.0, true, print_ppi(true, Some(900.0)), standard) <= 640.0, "and the last stop up");
+        assert!(next_zoom(0.0313, false, thin, standard, false) >= 0.0313, "the last stop down stays in the zoom range");
+        assert!(next_zoom(600.0, true, print_ppi(true, Some(900.0)), standard, false) <= 640.0, "and the last stop up");
         let reference = print_ppi(true, None);
-        assert!(next_zoom(0.0313, false, reference, standard) <= 0.0313, "past the last stop, zooming out does not zoom in");
-        assert!(next_zoom(640.0, true, thin, standard) >= 640.0, "nor zooming in out");
+        assert!(next_zoom(0.0313, false, reference, standard, false) <= 0.0313, "past the last stop, zooming out does not zoom in");
+        assert!(next_zoom(640.0, true, thin, standard, false) >= 640.0, "nor zooming in out");
     }
 
     #[test]

@@ -2,12 +2,10 @@ use super::super::{brush, plates};
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::ops::appearance_from_art_style;
+use super::ops::{appearance_from_art_style, same_fitted_place};
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
-use super::types::{
-    APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black,
-};
+use super::types::{APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
     Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
@@ -15,10 +13,12 @@ use super::{
 use crate::import::ai::obj::ReadAs;
 use crate::import::ai::type_paint::NewNames;
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
+use vectorcraft_color::GradientKind;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
 use vectorcraft_doc::{
-    AppearanceItem, Arrowhead, DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables,
+    Appearance, AppearanceItem, Arrowhead, DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind,
+    Variables,
 };
 
 /// The note when a variable binding names a group whose type masks went out of it, all of them or all but the first.
@@ -1183,7 +1183,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     r.settle_definitions(&mut []);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
     let links = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
-    let links = with_copies(links, room.copies());
+    let links = with_copies(links, room.copies(), r.node_room.most);
     if !links.is_empty() {
         for symbol in &mut r.doc.symbols {
             link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
@@ -1761,6 +1761,7 @@ impl<'a> Reader<'a> {
         self.perspective_art(o);
         self.placed_page(o);
         self.trace_dictionary(o);
+        self.live_paint_dictionary(o);
         self.blend_role(o);
         // An envelope (a distortion, `AIDeformStyle` / `DeformValue`) is written on `%_` lines as
         // a group holding the mesh that shapes it (or its contents, while they are being edited);
@@ -1824,6 +1825,9 @@ impl<'a> Reader<'a> {
             // It had no object to go to, and what it doesn't read matters to none.
         } else if self.leave_out_unread && enabled && (mask.art.is_none() || !mask.unread.is_empty()) {
             return self.leave_out_mask_owner(mask, owner_shows);
+        } else if self.leave_out_unread && self.after_unread_object {
+            // It goes with its owner, which isn't read.
+            return Ok(());
         } else if let Some(art) = &mask.art {
             if enabled {
                 self.skipped += mask.skipped;
@@ -2417,10 +2421,32 @@ impl<'a> Reader<'a> {
             .iter()
             .any(|name| !renamed.contains_key(name))
             .then(|| "some gradient meshes lose their spot inks because local process swatches have the same names".to_string());
+        // Before the links of placed inks join `renamed`: they aren't names of the file.
+        self.source_tints(doc, &renamed);
         place_inks(doc, placed, &mut renamed, |base| free_swatch_name(&mut taken, &mut next, base));
         // A process color like the ink can't be told from it.
         process.retain(|name, color| inks_apart.get(name) != Some(color));
         (NewNames { renamed, process }, warning)
+    }
+
+    /// Record in `doc` the RGB color that the tints of each spot swatch of the file are mixed from
+    /// ([`Document::tint_sources`]), for swatches with the CMYK color the file gives beside it.
+    /// `renamed` has the names swatches got for their names in the file.
+    fn source_tints(&self, doc: &mut Document, renamed: &HashMap<String, String>) {
+        if self.names.sources.is_empty() {
+            return;
+        }
+        let in_file: HashMap<&str, &str> = renamed.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
+        let mut sources = std::collections::BTreeMap::new();
+        for w in doc.swatches_iter().filter(|w| w.spot) {
+            let name = in_file.get(w.name.as_str()).copied().unwrap_or(&w.name);
+            if let Some(source) = self.names.tint_source(name)
+                && w.paint.color() == Some(source.shown)
+            {
+                sources.entry(w.name.clone()).or_insert(source);
+            }
+        }
+        doc.tint_sources = sources.into();
     }
 
     /// The names that mesh corners are linked to, each with whether it is a spot ink of one.
@@ -2654,7 +2680,7 @@ impl<'a> Reader<'a> {
         // VectorCraft wrote may be sRGB numbers: those images stay untagged.
         let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
         let (groups, tiles) = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.foreign_tiles));
-        let Some(into) = IntoProfile::new(doc, &images, &groups) else { return untagged };
+        let Some(into) = IntoProfile::new(doc, &images, &groups, self.node_room.chunks) else { return untagged };
         let mut into = into.with_tiles(&tiles);
         doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
         if let Some(lib) = brushes {
@@ -2763,9 +2789,16 @@ impl<'a> Reader<'a> {
         for p in std::mem::take(&mut self.envelopes) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        // So does an Image Trace object, and its source image stays hidden.
+        self.settle_unclosed_plugins();
+    }
+
+    /// Warn when Image Trace or Live Paint keeps its drawn art and hidden source.
+    pub(super) fn settle_unclosed_plugins(&mut self) {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
+        }
+        if self.live_paint.pending.take().is_some() {
+            self.warn(super::live_paint::DRAWN);
         }
     }
 
@@ -2864,6 +2897,7 @@ impl<'a> Reader<'a> {
                 guide_label: None,
             }];
         }
+        doc.recenter_canvas();
         doc.opened_artboard = active.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
         if !self.ruler_guides.is_empty() {
             let ids: Vec<u32> = doc.artboards.iter().map(|a| a.id).collect();
@@ -2963,7 +2997,7 @@ impl<'a> Reader<'a> {
         let styles_read = !styles.is_empty();
         if styles_read {
             let links = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
-            let links = with_copies(links, &self.step_copies);
+            let links = with_copies(links, &self.step_copies, self.node_room.most);
             if !links.is_empty() {
                 self.link_art_to_styles(&mut doc, &links, &styles);
                 for art in self.drawn_steps.objects_mut() {
@@ -3145,10 +3179,10 @@ fn link_look_styles(looks: &mut std::collections::BTreeMap<NodeId, Node>, links:
 }
 
 /// `links`, the graphic styles of objects by id, with those of the copies `copies` made of them for the
-/// steps of blends ([`StepRoom::copies`]), up to as many as the reader keeps.
-fn with_copies(mut links: HashMap<NodeId, u32>, copies: &[(NodeId, NodeId)]) -> HashMap<NodeId, u32> {
+/// steps of blends ([`StepRoom::copies`]), up to `most`, as many as the reader keeps.
+fn with_copies(mut links: HashMap<NodeId, u32>, copies: &[(NodeId, NodeId)], most: usize) -> HashMap<NodeId, u32> {
     let copied = for_copies(copies, &links);
-    let room = MAX_NODES.saturating_sub(links.len());
+    let room = most.saturating_sub(links.len());
     links.extend(copied.into_iter().take(room));
     links
 }
@@ -3196,7 +3230,8 @@ fn link_styles(nodes: &mut [Arc<Node>], links: &HashMap<NodeId, u32>, styles: &[
             }
             // A panel style's gradients name no swatch. One fitted to the object does, and has the
             // style's stops all the same.
-            if g.transparency_matches(n) && g.appearance_on(n).is_style_of(&appearance) {
+            let style = g.appearance_on(n);
+            if g.transparency_matches(n) && (style.is_style_of(&appearance) || fit_style_gradients(n, &style, &mut appearance)) {
                 let n = Arc::make_mut(n);
                 n.appearance = appearance.into();
                 n.extras_mut().graphic_style = Some(*id);
@@ -3212,6 +3247,47 @@ fn link_styles(nodes: &mut [Arc<Node>], links: &HashMap<NodeId, u32>, styles: &[
         {
             link_styles(c, links, styles, depth + 1);
         }
+    }
+}
+
+/// A linked path may carry the fitted panel gradient as a placed gradient in its drawn look.
+/// Restore the fit only when placing the style on this path gives the same gradient and appearance.
+fn fit_style_gradients(n: &Node, style: &Appearance, appearance: &mut Appearance) -> bool {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !style.has_unplaced_gradient() {
+        return false;
+    }
+    let Some(bounds) = n.geometric_bounds() else { return false };
+    let mut placed = style.clone();
+    let mut fitted = appearance.clone();
+    for (expected, actual) in placed.items.iter_mut().zip(&mut fitted.items) {
+        let bounds = match expected {
+            AppearanceItem::Stroke(stroke) => stroke.paint_bounds(bounds),
+            AppearanceItem::Fill(_) => bounds,
+        };
+        if let (Paint::Gradient(expected), Paint::Gradient(actual)) = (expected.paint_mut(), actual.paint_mut())
+            && !expected.is_placed()
+            && matches!(expected.gradient.kind, GradientKind::Linear | GradientKind::Radial)
+            && actual.is_placed()
+        {
+            expected.pin(bounds);
+            if !same_fitted_place(expected, actual) {
+                return false;
+            }
+            expected.geom = actual.geom;
+            if expected.swatch.is_none() {
+                expected.swatch.clone_from(&actual.swatch);
+            }
+            let angle = expected.angle;
+            expected.angle = actual.angle;
+            actual.geom = None;
+            actual.angle = angle;
+        }
+    }
+    if placed.is_style_of(appearance) && style.is_style_of(&fitted) {
+        *appearance = fitted;
+        true
+    } else {
+        false
     }
 }
 
@@ -3918,6 +3994,34 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_large_linked_gradient_keeps_a_placement_beyond_file_rounding() {
+        use super::*;
+        use craft_geom::{Vec2, shapes};
+        use vectorcraft_color::{Gradient, GradientPaint};
+
+        let bounds = Rect::new(0.0, 0.0, 100_000.0, 100.0);
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let style = Appearance::basic(gradient, Paint::None, 0.0);
+        let n = Node::path(NodeId(1), shapes::rectangle(bounds), style.clone());
+        let placed = |shift| {
+            let mut appearance = style.clone();
+            appearance.pin_gradients(bounds);
+            let Paint::Gradient(g) = appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+            let geom = g.geom.as_mut().unwrap();
+            geom.start += Vec2::new(shift, 0.0);
+            geom.end += Vec2::new(shift, 0.0);
+            appearance
+        };
+
+        let mut exact = placed(0.0002);
+        assert!(fit_style_gradients(&n, &style, &mut exact));
+        assert_eq!(exact, style);
+        let mut offset = placed(5.0);
+        assert!(!fit_style_gradients(&n, &style, &mut offset));
+        assert_eq!(offset, placed(5.0));
+    }
+
     use super::*;
     use std::rc::Rc;
 

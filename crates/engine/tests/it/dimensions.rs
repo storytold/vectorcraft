@@ -2196,6 +2196,74 @@ fn dimension_measurement_can_return_to_its_initial_units_during_a_panel_interact
     assert_eq!(s.tool_options_of("dimension")["style"]["units"], "pt");
 }
 
+/// An appearance edit keeps the measurements in use and leaves a document with valid defaults unchanged.
+#[test]
+fn a_dimension_style_without_measurement_keys_keeps_the_measurements_in_use() {
+    let mut s = session();
+    let saved = |s: &Session| {
+        let state = s.doc().unwrap();
+        (state.doc.dimension_measurement.clone(), state.history.undo.len())
+    };
+    let set = |s: &mut Session, style: Value| {
+        s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":style}})).unwrap();
+    };
+    let steps = saved(&s).1;
+    set(&mut s, json!({"units":"mm","precision":3,"scale":"1:10"}));
+    let mut expected = s.tool_options_of("dimension")["style"].clone();
+    let doc = s.doc().unwrap().doc.clone();
+    for (per_document, color) in [(false, [10, 20, 30]), (true, [40, 50, 60])] {
+        run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":per_document}));
+        set(&mut s, json!({"lineColor":color}));
+        expected["lineColor"] = json!(color);
+        assert_eq!(s.tool_options_of("dimension")["style"], expected);
+        assert!(*s.doc().unwrap().doc == *doc);
+        assert_eq!(saved(&s), (None, steps));
+    }
+
+    set(&mut s, expected.clone());
+    let (measurement, undo) = saved(&s);
+    assert_eq!(serde_json::to_value(&measurement).unwrap(), json!({"units":"mm","precision":3,"scale":"1:10"}));
+    assert_eq!(undo, steps + 1);
+    set(&mut s, json!({"lineColor":[70, 80, 90]}));
+    expected["lineColor"] = json!([70, 80, 90]);
+    assert_eq!(s.tool_options_of("dimension")["style"], expected);
+    assert_eq!(saved(&s), (measurement, undo));
+
+    // A saved precision that cannot be read or is out of range makes the document store the fallback measurements.
+    for precision in [json!("invalid"), json!(9)] {
+        let mut s = session();
+        run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+        let mut expected = s.tool_options_of("dimension")["style"].clone();
+        let mut invalid = expected.clone();
+        invalid["precision"] = precision;
+        s.prefs.tool_settings.entry("dimension".into()).or_default().insert("style".into(), invalid);
+        let steps = saved(&s).1;
+        set(&mut s, json!({"lineColor":[10, 20, 30]}));
+        expected["lineColor"] = json!([10, 20, 30]);
+        assert_eq!(s.tool_options_of("dimension")["style"], expected);
+        let (measurement, undo) = saved(&s);
+        assert!(measurement.is_some());
+        assert_eq!(undo, steps + 1);
+        run(&mut s, "file.new", json!({"width":600,"height":500}));
+        assert!(saved(&s).0.is_none());
+        assert_eq!(s.tool_options_of("dimension")["style"]["lineColor"], expected["lineColor"]);
+    }
+
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    let invalid = serde_json::from_value(json!({"units":"in","precision":9,"scale":"1:10"})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).dimension_measurement = Some(invalid);
+    s.prefs.tool_settings.entry("dimension".into()).or_default().insert("style".into(), json!({"units":"mm","precision":"invalid"}));
+    let mut expected = s.tool_options_of("dimension")["style"].clone();
+    set(&mut s, json!({"lineColor":[10, 20, 30]}));
+    expected["lineColor"] = json!([10, 20, 30]);
+    assert_eq!(s.tool_options_of("dimension")["style"], expected);
+    assert_eq!(
+        serde_json::to_value(saved(&s).0.unwrap()).unwrap(),
+        json!({"units":expected["units"],"precision":expected["precision"],"scale":expected["scale"]})
+    );
+}
+
 /// Measurement defaults saved while a Dimension drag is open stay with the document after
 /// Escape cancels the drag.
 #[test]

@@ -8,6 +8,66 @@ use serde_json::{Value, json};
 
 include!("../../tests/support/cmd/fileio/tests_pdfedit.rs");
 
+/// PDF, SVG, and EPS export visible artwork when the native attachment cannot be saved.
+#[test]
+fn oversized_editing_data_is_omitted_with_a_warning() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+
+    let warning = format!("Editing data was left out: {}", vectorcraft_format::FormatError::TooMuchArt);
+    for (format, params) in [
+        ("pdf", json!({"format": "pdf", "preserveEditing": true})),
+        ("svg", json!({"format": "svg", "preserveEditing": true})),
+        ("eps", json!({"format": "eps", "editableEps": true, "previewFormat": "none", "thumbnails": false})),
+        ("eps", json!({"format": "eps", "includeLinkedFiles": true, "previewFormat": "none", "thumbnails": false})),
+    ] {
+        let out = vectorcraft_format::with_save_node_budget(0, || s.execute("document.serialize", &params)).unwrap();
+        assert!(out["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning.as_str())), "{format}: {}", out["warnings"]);
+        let bytes = match format {
+            "svg" => out["text"].as_str().unwrap().as_bytes().to_vec(),
+            _ => b64(&out),
+        };
+        let opened = load::load_with(&format!("drawing.{format}"), &bytes, &LoadOptions::default()).unwrap();
+        assert!(!opened.restored && !opened.editing_data && !opened.native_editable_eps, "{format}");
+        assert!(opened.doc.art_bounds().is_some(), "{format}");
+        match format {
+            "pdf" => {
+                assert!(vectorcraft_pdf::editing(&bytes).is_none());
+                assert!(!vectorcraft_pdf::has_illustrator_data(&bytes, None));
+            }
+            "svg" => assert!(vectorcraft_svg::editing(std::str::from_utf8(&bytes).unwrap()).is_none()),
+            _ => {
+                let source = vectorcraft_doc::source::Source::Borrowed(&bytes);
+                assert!(!vectorcraft_eps::EpsFile::open(source).unwrap().has_native().unwrap());
+            }
+        }
+    }
+}
+
+/// Save is an error where Export leaves the editing data out: the file at the path stays as it was, and the
+/// document has its unsaved changes.
+#[test]
+fn a_save_whose_editing_data_cannot_be_written_is_an_error() {
+    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let why = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for format in ["eps", "pdf", "svg", "svgz"] {
+        let path = tmp(&scratch, &format!("drawing.{format}"));
+        std::fs::write(&path, b"before").unwrap();
+        let params = json!({"path": path, "preserveEditing": true});
+        let error = vectorcraft_format::with_save_node_budget(0, || s.execute("document.save", &params)).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { msg, .. } if *msg == why), "{format}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{format}");
+        assert!(s.doc().unwrap().is_dirty(), "{format}");
+    }
+    s.execute("document.save", &json!({"path": tmp(&scratch, "drawing.eps")})).unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+}
+
 /// `pdf` with `from` replaced by `to` (the same length).
 fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());

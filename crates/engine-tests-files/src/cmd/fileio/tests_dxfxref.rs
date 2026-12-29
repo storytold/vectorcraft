@@ -10,6 +10,7 @@ use vectorcraft_engine::file_access::{AutomationRoots, confine};
 use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_dxfxref.rs");
+include!("../../../../engine/src/tests/support/cmd/fileio/tests_dxfxref_read.rs");
 
 #[test]
 fn a_reference_is_found_from_the_drawings_folder_with_windows_separators() {
@@ -398,6 +399,11 @@ fn dxf_info_looks_for_as_many_references_as_an_import_and_lists_the_rest_uncheck
         assert_eq!(r["path"], json!("plan.dxf"));
         assert_eq!(r["found"].is_string(), r["checked"] == json!(true), "{r}");
     }
+    // Where the free memory is known, an import looks for all of them.
+    let info =
+        vectorcraft_doc::source::with_free(Some(u64::MAX), None, || Session::new().execute("document.dxfInfo", &json!({"path": path}))).unwrap();
+    let rows = info["xrefs"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|r| r["found"].is_string()).count(), count);
 }
 
 #[test]

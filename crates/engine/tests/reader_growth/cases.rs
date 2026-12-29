@@ -1,15 +1,16 @@
 //! The table of `cargo xtask reader-growth`: for each reader, files made of repeated parts, and the
 //! most memory the reader may hold for each byte of the file.
 //!
-//! To check another reader or another kind of file, write its builder in `files.rs` (pictures and
-//! fonts in `pictures.rs`) and add a row here. A case that fails is fixed first and added after.
+//! To check another reader or another kind of file, write its builder in `files.rs` (pictures, fonts
+//! and materials in `pictures.rs`, `.doc` files in `word.rs`, presets in `presets.rs`) and add a row
+//! here. A case that fails is fixed first and added after.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::{Session, cmd, cmd::fileio, dwg};
 use vectorcraft_text::FontDb;
 
-use crate::{files, pictures};
+use crate::{files, pictures, presets, word};
 
 /// One kind of file of one reader.
 pub struct Case {
@@ -125,7 +126,7 @@ impl Reader {
 /// weren't read.
 fn opened(name: &str, bytes: &[u8]) -> Result<Document, String> {
     let l = fileio::load(name, bytes).map_err(|e| e.to_string())?;
-    if stands_in(&l) {
+    if stands_in(&l, bytes) {
         return Err(format!("{name} opened from another part of the file: {}", l.warnings.join("; ")));
     }
     // The readers that keep a part of a file say in a warning that the rest is missing.
@@ -138,14 +139,15 @@ fn opened(name: &str, bytes: &[u8]) -> Result<Document, String> {
 
 /// Checks whether the file opened from another part of the file. This includes previews such as
 /// the reduced `.pcraft` preview, PDF pages in `.ai` files, and merged images in PSD files.
-fn stands_in(l: &fileio::Loaded) -> bool {
-    // The PSD fixture has a layer named "Layer 0" even when it has only one part.
+fn stands_in(l: &fileio::Loaded, bytes: &[u8]) -> bool {
+    // A legacy `.ai` file is a PostScript program, with no editing data beside it. The PSD fixture has
+    // a layer named "Layer 0" even when it has only one part.
     l.preview_only
         || l.eps_preview
-        || (l.format.id == "ai" && !l.editing_data)
+        || (l.format.id == "ai" && !l.editing_data && !bytes.starts_with(b"%!"))
         || (l.format.id == "pcraft" && l.warnings.iter().any(|w| w.contains(" preview of this ") && w.contains(" pixel .pcraft document was read:")))
         || (l.format.id == "psd" && !l.doc.layers.iter().any(|layer| layer.name.as_deref() == Some("Layer 0")))
-        || l.warnings.iter().any(|w| w.contains("opened as its merged image"))
+        || l.warnings.iter().any(|w| w.contains("opened as its merged image") || w.contains("layers weren't read"))
 }
 
 /// Whether a command's `result` says that it read only some of the file: a count of parts `skipped`,
@@ -170,15 +172,16 @@ const fn run(name: &'static str, command: (&'static str, &'static str), file: Fi
 
 const PLACE: &str = "file.place";
 const SWATCHES: &str = "swatch.library.load";
+const MATERIAL: &str = "material.import";
 pub const SVG_FILTERS: Reader = Reader::Command("svgFilter.import", "{}");
 
 /// The words of the errors at the readers' own limits.
 const SVG_LIMIT: &str = "the SVG expands to more than";
 const CDR_LIMIT: &str = "past the chunk count limit";
 const AFFINITY_LIMIT: &str = "too many layers";
-const TXT_LIMIT: &str = "the text file is too large";
 const RTF_LIMIT: &str = "too many paragraphs or formatting changes";
-const DOCX_LIMIT: &str = "too much text or formatting";
+/// What more than one chunk of a file asks for, which the tests don't say is free.
+const MEMORY_LIMIT: &str = "there isn't enough memory";
 const ASE_LIMIT: &str = "colors and groups";
 
 /// Many small parts.
@@ -189,11 +192,18 @@ const SHAPES: (usize, usize) = (500, 128_000);
 const LONG: (usize, usize) = (50, 51_200);
 /// The points of one line, which are quick to read. An EMF record of more than 2,000,000 is left out.
 const POINTS: (usize, usize) = (480, 1_966_080);
+/// Paragraphs or runs of a `.doc` file. The reader takes 100,000 per 4 MiB chunk, and each test file fits in one chunk.
+const WORD_PARTS: (usize, usize) = (375, 96_000);
 /// Rows of a picture. The formats number at most 65,535.
 const ROWS: (usize, usize) = (60, 61_440);
 /// Rows of a picture that the document stores as PNG. From 32 MiB of samples on, another writer makes
-/// that PNG in more time and fewer bytes, so all the pictures stay below that.
+/// that PNG in more time and fewer bytes, so all the pictures stay below that. Those of
+/// `LARGE_ROWS` are all above it.
 const STORED_ROWS: (usize, usize) = (30, 30_720);
+/// Rows of [`pictures::tga_wide_rows`], whose smallest file has 32.8 MiB of samples.
+const LARGE_ROWS: (usize, usize) = (1400, 5600);
+/// Presets, of which the readers of most kinds take 1,000 from a file.
+const PRESETS: (usize, usize) = (250, 1000);
 /// Rows of a picture whose format has fewer of them, or whose decoder takes longer for each.
 const FEWER_ROWS: (usize, usize) = (60, 15_360);
 
@@ -234,6 +244,10 @@ static CASES: &[Case] = &[
     open("ai: one long path", "a.ai", files::ai_long_path, SMALL, 250),
     open("ai: layers", "a.ai", files::ai_layers, LONG, 250),
     open("ai: nested groups", "a.ai", files::ai_nested_groups, LONG, 250),
+    open("legacy ai: paths", "a.ai", files::legacy_ai_paths, SMALL, 350),
+    open("legacy ai: layers", "a.ai", files::legacy_ai_layers, LONG, 350),
+    open("legacy ai: paths of a program that runs", "a.ai", files::legacy_ai_run, SMALL, 350),
+    open("legacy ai: paths this app wrote", "a.ai", files::legacy_ai_written, SMALL, 350),
     open("eps: paths", "a.eps", files::eps_paths, SMALL, 350),
     open("eps: one long path", "a.eps", files::eps_long_path, SMALL, 350),
     open("eps: one procedure called many times", "a.eps", files::eps_calls, SMALL, 350),
@@ -278,6 +292,8 @@ static CASES: &[Case] = &[
     pixels("gif: rows", "a.gif", pictures::gif_rows, ROWS, 40),
     pixels("webp: rows", "a.webp", pictures::webp_rows, FEWER_ROWS, 20),
     open("tga: rows", "a.tga", pictures::tga_rows, STORED_ROWS, 20),
+    // The file is run-length encoded.
+    open("tga: rows of a large picture", "a.tga", pictures::tga_wide_rows, LARGE_ROWS, 400),
     open("pcx: rows", "a.pcx", pictures::pcx_rows, STORED_ROWS, 20),
     open("pxr: rows", "a.pxr", pictures::pxr_rows, STORED_ROWS, 20),
     open("jpeg xl: rows", "a.jxl", pictures::jxl_rows, FEWER_ROWS, 40),
@@ -289,13 +305,18 @@ static CASES: &[Case] = &[
     open("pcraft: tiles", "a.pcraft", pictures::pcraft_tiles, (7, 112), 40_000),
     // At most 256 faces of a collection are read.
     Case { name: "font: faces", reader: Reader::Font, file: pictures::font_faces, start: 4, most: 256, memory: 20, limit: None },
-    run("txt: paragraphs", (PLACE, r#"{"name": "a.txt"}"#), files::plain_text, SMALL, 60).refused(TXT_LIMIT),
+    run("txt: paragraphs", (PLACE, r#"{"name": "a.txt"}"#), files::plain_text, SMALL, 60).refused(MEMORY_LIMIT),
     run("rtf: paragraphs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_paragraphs, SMALL, 200).refused(RTF_LIMIT),
     run("rtf: runs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_runs, SMALL, 400).refused(RTF_LIMIT),
-    run("docx: paragraphs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_paragraphs, SMALL, 60).refused(DOCX_LIMIT),
-    run("docx: runs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_runs, SMALL, 60).refused(DOCX_LIMIT),
+    run("docx: paragraphs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_paragraphs, SMALL, 60).refused(MEMORY_LIMIT),
+    run("docx: runs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_runs, SMALL, 60).refused(MEMORY_LIMIT),
     // The reader keeps the first 4096 styles and still parses the rest, which the larger files measure.
     run("docx: styles", (PLACE, r#"{"name": "a.docx"}"#), files::docx_styles, LONG, 60).refused("parts of the file were left out"),
+    run("doc: paragraphs", (PLACE, r#"{"name": "a.doc"}"#), word::paragraphs, WORD_PARTS, 60),
+    run("doc: runs", (PLACE, r#"{"name": "a.doc"}"#), word::runs, WORD_PARTS, 250),
+    // A document grows with the maps of a material, and not with the nodes beside it.
+    run("glb: picture rows and nodes", (MATERIAL, r#"{"name": "a.glb"}"#), pictures::glb_material, ROWS, 60),
+    run("materialx: picture rows and nodes", (MATERIAL, r#"{"name": "a.zip"}"#), pictures::materialx_material, ROWS, 60),
     run("ase: colors", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_colors, SMALL, 60).refused(ASE_LIMIT),
     run("ase: groups", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_groups, SMALL, 60).refused(ASE_LIMIT),
     run("gpl: colors", (SWATCHES, r#"{"name": "a.gpl"}"#), files::gpl_colors, SMALL, 60),
@@ -306,6 +327,16 @@ static CASES: &[Case] = &[
     Case { name: "svg filters: filters", reader: SVG_FILTERS, file: files::svg_filters, start: 16, most: 64, memory: 60, limit: None },
     run("shortcut set: entries", ("shortcutSet.read", "{}"), files::shortcut_entries, (300, 19_200), 120),
     run("action set: steps", ("actionSet.read", "{}"), files::action_steps, (500, 32_000), 60),
+    run("flattener presets: presets", ("flattener.presets.import", "{}"), presets::flattener, SMALL, 60),
+    run("flattener presets: presets of one name", ("flattener.presets.import", "{}"), presets::flattener_of_one_name, SMALL, 60),
+    run("print presets: presets", ("print.presets.import", "{}"), presets::print, PRESETS, 60),
+    run("pdf presets: presets", ("pdf.preset.import", "{}"), presets::pdf, PRESETS, 60),
+    run("perspective presets: presets", ("perspective.presets.import", "{}"), presets::perspective, PRESETS, 60),
+    run("screen export presets: presets", ("document.exportPresets.import", "{}"), presets::screen_export, PRESETS, 60),
+    run("trace presets: presets", ("imageTrace.presets.import", "{}"), presets::trace, PRESETS, 60),
+    // A document holds 256 of these fonts and of these sets.
+    run("composite fonts: fonts", ("type.compositeFonts.import", "{}"), presets::composite_fonts, (64, 256), 60),
+    run("mojikumi sets: sets", ("type.mojikumiSets.import", "{}"), presets::mojikumi_sets, (64, 256), 60),
     run("data sets: rows", ("dataset.import", "{}"), files::data_set_rows, (250, 1000), 60),
     run("variable library: data sets", ("variable.loadLibrary", "{}"), files::variable_library, (250, 1000), 60),
     // A graph holds 10,000 rows.

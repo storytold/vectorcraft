@@ -575,6 +575,8 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
     spread_to_edges(&mut px, filled, w, h);
     let pm = Arc::new(vello_cpu::Pixmap::from_parts(px, w as u16, h as u16));
     ctx.set_transform(Affine::translate((x0, y0)));
+    // The last paint set can leave one: that of a pattern, or of a gradient drawn as pixels.
+    ctx.reset_paint_transform();
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler: peniko::ImageSampler::default() });
     ctx.fill_path(&grown_outline(&(Affine::translate((-x0, -y0)) * f.view * outline), 0.5));
     ctx.set_transform(Affine::IDENTITY);
@@ -1054,14 +1056,22 @@ impl Renderer {
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
                 self.with_placed_resources(f, a, |r, f| {
-                    // The flag holds while this blend is drawn (see `draw_live`).
-                    if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
-                        r.draw_knockout(ctx, f, &items);
-                    } else {
-                        for c in items.iter() {
-                            r.draw_arc(ctx, f, c);
+                    r.drawing_made_art(|r| {
+                        // The flag holds while this blend is drawn (see `draw_live`).
+                        if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
+                            r.draw_knockout(ctx, f, &items);
+                            if !kept {
+                                items.iter().for_each(|c| r.forget_made(c));
+                            }
+                        } else {
+                            for c in items.iter() {
+                                r.draw_arc(ctx, f, c);
+                                if !kept {
+                                    r.forget_made(c);
+                                }
+                            }
                         }
-                    }
+                    });
                 });
                 self.made_again = outer;
                 self.ask_for_placed_files(f, a, &items);
@@ -1093,6 +1103,7 @@ impl Renderer {
         });
         let m = normalized.as_ref().unwrap_or(m);
         let quads = self.mesh_quads(f, a, m, level, cache);
+        self.count_drawn(quads.len() as u64);
         ctx.set_fill_rule(peniko::Fill::NonZero);
         let alpha = self.alpha;
         if draw_mesh_raster(ctx, f, m, &quads, alpha) {
@@ -1191,6 +1202,57 @@ mod tests {
         vectorcraft_brush::scope_placed_brushes(&mut scoped);
         let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
         assert_ne!(resources_key(&doc.symbol_boxes(), 0, 0, &n).0, resources_key(&scoped.symbol_boxes(), 0, 0, &n).0);
+    }
+
+    /// A mesh is drawn whole above art whose paint has a transform of its own, which the drawing context
+    /// keeps after that art.
+    #[test]
+    fn a_mesh_is_whole_above_a_pattern_and_gradients_drawn_as_pixels() {
+        use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+        use vectorcraft_doc::{Appearance, NodeId, PatternDef};
+
+        let square = |r: Rect, paint: Paint| Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+        let gradient = |kind: GradientKind, dither: bool| {
+            let stops = vec![GradientStop::new(0.0, Color::rgb(0.0, 0.0, 1.0)), GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0))];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient { dither, ..Gradient::new(kind, stops) })))
+        };
+        let below = [
+            ("a pattern", Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }),
+            ("a diamond gradient", gradient(GradientKind::Diamond, false)),
+            ("a conic gradient", gradient(GradientKind::Conic, false)),
+            ("a dithered gradient", gradient(GradientKind::Linear, true)),
+        ];
+        let mut wrong = vec![];
+        for (what, paint) in below {
+            for opacity in [1.0, 0.5] {
+                let mut d = Document::new(100.0, 100.0);
+                let tile = square(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+                let mut mesh =
+                    GradientMesh::from_surface(2, 2, &|u, v| Point::new(50.0 + 40.0 * u, 50.0 + 40.0 * v), &|_, _| Color::rgb(1.0, 0.0, 0.0));
+                mesh.points.iter_mut().for_each(|p| p.opacity = opacity);
+                let mesh = Node::new(NodeId(0), NodeKind::Mesh(mesh));
+                for (i, mut n) in [square(Rect::new(5.0, 5.0, 45.0, 45.0), paint.clone()), mesh].into_iter().enumerate() {
+                    n.id = d.alloc_id();
+                    d.insert(d.default_layer(), i, n).unwrap();
+                }
+                for scale in [1.0, 4.0] {
+                    let drawn = Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 100.0, 100.0), scale, true);
+                    let pixel = |x: f64, y: f64| {
+                        let at = ((y * scale) as usize * drawn.width as usize + (x * scale) as usize) * 4;
+                        [drawn.pixels[at], drawn.pixels[at + 1], drawn.pixels[at + 2]]
+                    };
+                    let other = (255.0 * (1.0 - opacity)).round() as i32;
+                    for (x, y) in [(52.5, 52.5), (70.5, 70.5), (87.5, 52.5), (52.5, 87.5), (87.5, 87.5)] {
+                        let [r, g, b] = pixel(x, y).map(i32::from);
+                        if r < 253 || (g - other).abs() > 2 || (b - other).abs() > 2 {
+                            wrong.push(format!("above {what}, opacity {opacity}, scale {scale}: {:?} at ({x}, {y})", [r, g, b]));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

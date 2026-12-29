@@ -119,7 +119,7 @@ fn pdf_does_not_reuse_shadows_of_live_rounded_rectangles() {
 }
 
 #[test]
-fn pdf_does_not_reuse_isolated_shadows_across_colors_phases_or_effects() {
+fn pdf_shares_ordinary_shadows_across_fill_colors_but_keeps_phases_and_effects() {
     let mut d = Document::new(340.0, 100.0);
     for (x, fill, blur) in [
         (10.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
@@ -138,7 +138,19 @@ fn pdf_does_not_reuse_isolated_shadows_across_colors_phases_or_effects() {
     effect.params["color"] = json!("#B23F1F");
     effect.params["shade"] = json!("color");
     add(&mut d, with(n, effect));
-    assert_eq!(shadow_passes(&d), 5);
+    assert_eq!(shadow_passes(&d), 4);
+}
+
+#[test]
+fn pdf_reuses_integrally_translated_shadows_with_fractional_blur() {
+    let mut d = Document::new(240.0, 100.0);
+    for (x, blur) in [(10.0, 2.25), (60.0, 2.25), (110.0, 2.5), (160.0, 2.5)] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+        let mut effect = shadow();
+        effect.params["blur"] = json!(blur);
+        add(&mut d, with(n, effect));
+    }
+    assert_eq!(shadow_passes(&d), 2);
 }
 
 #[test]
@@ -1103,6 +1115,41 @@ fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
         n.appearance.effects = vec![inner.clone()];
         add(&mut d, n);
         assert_eq!(warns(&d), translucent, "translucent characters: {translucent}");
+    }
+}
+
+/// The Multiply Inner Glow of a group or an image blends with the art behind it where a shadow listed
+/// before the glow painted past the art, unless the object isolates its blending.
+#[test]
+fn pdf_warns_of_the_inner_glow_of_a_group_or_an_image_over_its_shadow() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let inner = effect("stylize.innerGlow", json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}));
+    let shadow = effect("stylize.dropShadow", json!({"mode": "normal", "opacity": 50}));
+    let cases = [
+        (vec![shadow.clone(), inner.clone()], false, true),
+        (vec![shadow.clone(), inner.clone()], true, false),
+        (vec![inner.clone(), shadow], false, false),
+        (vec![inner], false, false),
+    ];
+    for on_image in [false, true] {
+        for (own, isolate, warned) in &cases {
+            let (mut d, square) = over_blue_square(false);
+            let mut n = if on_image {
+                d.images.insert("pic".into(), ImageBlob::new("image/png", png(40, 30)));
+                let xf = Affine::translate((40.0, 50.0)) * Affine::scale(2.5);
+                let image = ImageObject { key: "pic".into(), width: 40, height: 30, xf, link: None, placement: Default::default(), pixels: None };
+                Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+            } else {
+                Node::group(d.alloc_id(), vec![Arc::new(square)])
+            };
+            n.appearance.effects = own.clone();
+            n.isolate = *isolate;
+            add(&mut d, n);
+            let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+            assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), *warned, "image {on_image}, isolated {isolate}: {own:?}");
+        }
     }
 }
 

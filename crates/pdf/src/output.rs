@@ -327,6 +327,31 @@ pub fn keeps_process_numbers(doc: &Document, set: &PdfSettings) -> bool {
     ColorOut::new(doc, set).is_ok_and(|o| (!o.tagged || o.device_cmyk()) && o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk && d.keep))
 }
 
+/// Whether `set` writes the RGB images of `doc`, in either color mode, in the inks that the color
+/// settings give them: a CMYK destination in the document's own CMYK profile, with the same rendering
+/// intent and black point compensation.
+pub fn separates_images_as_shown(doc: &Document, set: &PdfSettings) -> bool {
+    let own = |out: &ColorOut, dest: &Cms| {
+        let profiles = out.source.cmyk_icc_bytes().ok().zip(dest.cmyk_icc_bytes().ok());
+        let same = profiles.is_some_and(|(a, b)| cms::same_cmyk_profile(&a, &b));
+        same && out.intent == out.source.settings().intent && dest.settings().bpc == out.source.settings().bpc
+    };
+    let separates = |out: &ColorOut| out.dest.as_ref().is_some_and(|d| d.model == Model::Cmyk && own(out, &d.cms));
+    ColorOut::new(doc, set).is_ok_and(|out| separates(&out))
+}
+
+/// Whether `set` converts the CMYK images of `doc` that carry the document's CMYK profile while the
+/// ones without a profile keep their ink amounts: the file keeps CMYK numbers in a CMYK destination
+/// of another profile ([`ColorOut::recode_cmyk_image`]).
+pub fn converts_profiled_images(doc: &Document, set: &PdfSettings) -> bool {
+    let another = |source: &Cms, dest: &Cms| {
+        let profiles = source.cmyk_icc_bytes().ok().zip(dest.cmyk_icc_bytes().ok());
+        profiles.is_some_and(|(a, b)| !cms::same_cmyk_profile(&a, &b))
+    };
+    let converts = |out: &ColorOut| out.dest.as_ref().is_some_and(|d| d.keep && d.model == Model::Cmyk && another(&out.source, &d.cms));
+    ColorOut::new(doc, set).is_ok_and(|out| converts(&out))
+}
+
 /// Whether `set` writes the images of `doc` with their spot plates: with process inks, so not when
 /// colors are converted to RGB, nor in a PDF/A file.
 pub fn keeps_spot_plates(doc: &Document, set: &PdfSettings) -> bool {

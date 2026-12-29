@@ -160,6 +160,25 @@ fn a_pressed_corner_does_not_undo_a_command_that_came_before_the_drag() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// Another tool chosen while a handle is dragged puts the Mockup back and records no step, for a
+/// corner and for the artwork.
+#[test]
+fn another_tool_during_a_handle_drag_puts_the_mockup_back() {
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for (x, y) in [(200.0, 100.0), (150.0, 150.0)] {
+        let (mut s, _, _, id) = mockup();
+        s.select_tool("selection", view).unwrap();
+        s.prefs.allow_snapping = false;
+        s.prefs.real_time_drawing = true;
+        let (before, steps) = (info(&mut s, id), undo_steps(&s));
+        s.pointer(&PointerEvent::new(PointerKind::Down, x, y), view).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, x + 20.0, y - 10.0), view).unwrap();
+        assert_ne!(info(&mut s, id), before, "the drag from {x}, {y} shows on the Mockup");
+        s.select_tool("rectangle", view).unwrap();
+        assert_eq!((info(&mut s, id), undo_steps(&s)), (before, steps), "{x}, {y}");
+    }
+}
+
 /// The corners of a Mockup whose top right one is dragged through `moves`, with `edit` run after the
 /// first of them.
 fn corners_dragged_over(moves: &[(f64, f64)], edit: impl Fn(&mut Session, NodeId)) -> Value {
@@ -226,10 +245,16 @@ fn the_artwork_follows_its_photo() {
     }
 }
 
+/// Makes the canvas infinite, so that no drawing area ends before the coordinates do → how far they reach.
+fn infinite_edge(s: &mut Session) -> f64 {
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    s.doc().unwrap().doc.coord_limit()
+}
+
 #[test]
 fn making_a_mockup_refuses_artwork_beyond_the_canvas() {
     let (mut s, photo) = photo();
-    let edge = s.doc().unwrap().doc.coord_limit();
+    let edge = infinite_edge(&mut s);
     s.execute("object.move", &json!({"ids": [photo.0], "dx": edge - 500.0, "dy": 0})).unwrap();
     let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     refused(&mut s, "object.mockup.make", json!({"photo": photo.0, "ids": [square.0], "placement": {"x": 250}}), "artwork reaches beyond the canvas");
@@ -238,7 +263,7 @@ fn making_a_mockup_refuses_artwork_beyond_the_canvas() {
 #[test]
 fn rebuilding_a_mockup_refuses_artwork_beyond_the_canvas() {
     let (mut s, photo, _, id) = mockup();
-    let edge = s.doc().unwrap().doc.coord_limit();
+    let edge = infinite_edge(&mut s);
     select(&mut s, &[photo]);
     s.execute("object.move", &json!({"dx": edge - 500.0, "dy": 0})).unwrap();
     select(&mut s, &[]);
@@ -255,7 +280,7 @@ fn rebuilding_a_mockup_refuses_artwork_beyond_the_canvas() {
 #[test]
 fn a_mockup_drag_keeps_its_last_place_inside_the_canvas() {
     let (mut s, photo, _, id) = mockup();
-    let edge = s.doc().unwrap().doc.coord_limit();
+    let edge = infinite_edge(&mut s);
     select(&mut s, &[photo]);
     s.execute("object.move", &json!({"dx": edge - 500.0, "dy": 0})).unwrap();
     select(&mut s, &[id]);
@@ -495,7 +520,53 @@ fn the_artwork_follows_the_folds_or_a_depth_picture() {
         s.execute("object.mockup.set", &json!({"id": id.0, "strength": 0})).unwrap();
         assert!(near(artwork(&mut s, id), flat), "{source}");
         s.execute("object.mockup.relief", &json!({"id": id.0, "source": "none"})).unwrap();
-        assert_eq!(info(&mut s, id)["strength"], Value::Null);
+        let at = info(&mut s, id);
+        assert_eq!(at["strength"], Value::Null);
+        // What is reported can be given back, and changes nothing.
+        let steps = undo_steps(&s);
+        s.execute("object.mockup.set", &json!({"id": id.0, "strength": at["strength"]})).unwrap();
+        assert_eq!((undo_steps(&s), info(&mut s, id)), (steps, at), "{source}");
+    }
+}
+
+/// A linked picture whose file is missing shows a preview or a crossed-out tile, or nothing at all. No
+/// relief is read from it: the relief the Mockup has and the undo history stay. A linked picture with
+/// its own pixels beside the preview gives relief.
+#[test]
+fn a_linked_picture_without_its_file_gives_no_relief() {
+    let (mut s, photo, _, id) = mockup();
+    let depth = place(&mut s, "depth.png", (450.0, 0.0, 100.0), folds(100.0, 0.05));
+    let tile = Arc::new(vectorcraft_doc::links::missing_placeholder().unwrap());
+    s.edit("Link Photo", |d, _| {
+        let NodeKind::Image(im) = &mut d.node_mut(photo).unwrap().kind else { panic!("{photo} is an image") };
+        im.link = Some(vectorcraft_doc::LinkInfo::new("/no/such/picture.png"));
+        let key = im.key.clone();
+        let blob = d.images.get_mut(&key).unwrap();
+        assert!(!Arc::ptr_eq(&blob.bytes, &tile));
+        blob.proxy = Some(Arc::clone(&tile));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo", "strength": 30})).unwrap();
+    assert_eq!(info(&mut s, id)["strength"], 30.0);
+    let mut preview = vectorcraft_doc::ImageBlob::png(vec![]);
+    (preview.bytes, preview.proxy) = (Arc::clone(&tile), Some(tile));
+    let unreadable = vectorcraft_doc::ImageBlob::png(vec![]);
+    for (blob, reason) in [(preview, "shows its preview"), (unreadable, "pixels can't be read")] {
+        s.edit("Lose Files", |d, _| {
+            for image in [photo, depth] {
+                let NodeKind::Image(im) = &mut d.node_mut(image).unwrap().kind else { panic!("{image} is an image") };
+                im.link = Some(vectorcraft_doc::LinkInfo::new("/no/such/picture.png"));
+                let key = im.key.clone();
+                d.images.insert(key, blob.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+        for params in [json!({"id": id.0, "source": "photo"}), json!({"id": id.0, "source": "depth", "depth": depth.0})] {
+            refused(&mut s, "object.mockup.relief", params, reason);
+        }
+        assert_eq!(info(&mut s, id)["strength"], 30.0);
     }
 }
 
@@ -626,6 +697,49 @@ fn releasing_a_mockup_in_a_blend_keeps_one_key() {
     assert_eq!(keys(&s, group), [photo, square]);
 }
 
+/// The opacity, blend mode and effects of a Mockup itself stay on its group around the photo and the
+/// artwork when it is released, also as a key of a blend.
+#[test]
+fn releasing_a_mockup_keeps_its_own_look() {
+    for (effect, in_blend) in [(None, false), (Some("stylize.dropShadow"), false), (Some("pathfinder.add"), false), (None, true)] {
+        let (mut s, photo, square, id) = mockup();
+        let blend = in_blend.then(|| {
+            let other = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
+            let made = s.execute("object.blend.make", &json!({"ids": [id.0, other.0], "steps": 1})).unwrap();
+            (id_of(&made), other)
+        });
+        let effects: Vec<_> =
+            effect.iter().map(|effect| vectorcraft_doc::Effect { id: (*effect).into(), params: json!({}), visible: true }).collect();
+        s.edit("Fade Mockup", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            // An effect alone is a look too.
+            if effects.is_empty() {
+                (n.opacity, n.blend) = (0.5, vectorcraft_color::BlendMode::Multiply);
+            }
+            n.appearance.effects = effects.clone();
+            Ok(())
+        })
+        .unwrap();
+        let what = format!("effect {effect:?}, in a blend {in_blend}");
+        let before = s.doc().unwrap().doc.node(id).unwrap();
+        let look = (before.opacity, before.blend);
+
+        let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+        assert_eq!(released["ids"], json!([id.0]), "{what}");
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(id).unwrap();
+        assert_eq!((n.opacity, n.blend), look, "{what}");
+        assert_eq!(n.appearance.effects, effects, "{what}");
+        assert!(n.extras().mockup.is_none(), "{what}");
+        let parts: Vec<_> = n.children().unwrap().iter().map(|c| (c.id, c.opacity)).collect();
+        assert_eq!(parts, [(photo, 1.0), (square, 1.0)], "{what}");
+        if let Some((blend, other)) = blend {
+            let keys: Vec<NodeId> = d.node(blend).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+            assert_eq!(keys, [id, other], "{what}");
+        }
+    }
+}
+
 /// Artwork whose envelope is locked stays locked, also in the group that keeps the envelope's
 /// opacity, and artwork whose envelope is not locked stays editable.
 #[test]
@@ -664,6 +778,46 @@ fn replaced_artwork_keeps_the_center_and_its_own_proportions() {
     let flat = s.doc().unwrap().doc.node(new).unwrap().geometric_bounds().unwrap();
     assert!((flat.width() - 40.0).abs() < 1e-3 && (flat.height() - 20.0).abs() < 1e-3, "{flat:?}");
     assert!(s.doc().unwrap().doc.node(id).is_none());
+}
+
+/// Artwork of the first shape is as large as at first after artwork of another shape, on a surface
+/// three times as wide as high.
+#[test]
+fn artwork_replaced_and_put_back_keeps_its_size() {
+    let (mut s, photo) = photo();
+    let wide = rect(&mut s, 50.0, 150.0, 300.0, 100.0);
+    let id = id_of(&s.execute("object.mockup.make", &json!({"ids": [photo.0, wide.0]})).unwrap());
+    let first = info(&mut s, id)["placement"].clone();
+    for (w, h) in [(40.0, 40.0), (60.0, 20.0)] {
+        let new = rect(&mut s, 500.0, 300.0, w, h);
+        s.execute("object.mockup.replaceArtwork", &json!({"id": id.0, "ids": [new.0]})).unwrap();
+        let b = artwork(&mut s, id);
+        assert!((b.width() / b.height() - w / h).abs() < 0.01, "{b:?}");
+    }
+    let back = info(&mut s, id)["placement"].clone();
+    for key in ["width", "height"] {
+        assert!((back[key].as_f64().unwrap() - first[key].as_f64().unwrap()).abs() < 1.0, "{key}: {first} {back}");
+    }
+}
+
+/// Artwork taken out of an envelope that type wraps around still has type wrap around it in the Mockup:
+/// the options go to the envelope around it there, and the envelope it leaves keeps its own.
+#[test]
+fn replacement_artwork_takes_the_text_wrap_of_the_envelope_it_leaves() {
+    let (mut s, .., id) = mockup();
+    let (new, stays) = (rect(&mut s, 500.0, 300.0, 40.0, 20.0), rect(&mut s, 560.0, 300.0, 40.0, 20.0));
+    select(&mut s, &[new, stays]);
+    let left = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap());
+    s.execute("object.textWrap.make", &json!({"ids": [left.0], "offset": 11})).unwrap();
+    let wrap_of = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().extras().wrap;
+    let wrap = wrap_of(&s, left);
+    assert_eq!(wrap.map(|w| w.offset), Some(11.0));
+    let around = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    assert_eq!([wrap_of(&s, new), wrap_of(&s, around)], [None, None]);
+
+    s.execute("object.mockup.replaceArtwork", &json!({"id": id.0, "ids": [new.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(new), Some(around));
+    assert_eq!([around, new, left, stays].map(|id| wrap_of(&s, id)), [wrap, None, wrap, None]);
 }
 
 /// The new artwork is not stretched with a photo that was stretched before it came.
@@ -723,6 +877,110 @@ fn nested_mockup_artwork_cannot_replace_its_outer_mockups_artwork() {
     let d = &s.doc().unwrap().doc;
     assert!(d.node(inner).is_none());
     assert!(d.ancestry(outside).unwrap().contains(&outer));
+}
+
+/// Settings that can't be used, out of order corners or a surface that vanishes under the artwork,
+/// leave the photo and the artwork as a plain group in a file, with a warning, and refuse a patch.
+#[test]
+fn settings_that_cannot_be_used_warn_in_a_file_and_refuse_a_patch() {
+    let crossed = [(1.0, 0.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(Point::from);
+    let vanishing = [(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)].map(Point::from);
+    for (corners, y) in [(crossed, 0.5), (vanishing, -1.0)] {
+        let (mut s, .., id) = mockup();
+        let shape = artwork(&mut s, id);
+        let mut broken = Document::clone(&s.doc().unwrap().doc);
+        {
+            let mut extras = broken.node_mut(id).unwrap().extras_mut();
+            let spec = extras.mockup.as_mut().unwrap();
+            (spec.corners, spec.placement.y) = (corners, y);
+        }
+        let file = vectorcraft_format::base64_encode(&vectorcraft_format::save(&broken, false));
+        let mut opened = Session::new();
+        let out = opened.execute("document.open", &json!({"name": "mug.vectorcraft", "dataBase64": file})).unwrap();
+        assert_eq!(out["warnings"], json!(vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes()), "{y}");
+        let group = opened.doc().unwrap().doc.node(id).unwrap();
+        assert_eq!(group.extras().mockup, None);
+        let children = group.children().unwrap();
+        assert_eq!(children.len(), 2);
+        assert!(near(children[1].geometric_bounds().unwrap(), shape), "the artwork is where the file draws it");
+
+        // Sent with its photo and artwork, or without them to keep the ones it has.
+        let whole = json!(broken.node(id).unwrap());
+        let mut alone = whole.clone();
+        alone["kind"].as_object_mut().unwrap().remove("children").unwrap();
+        for node in [whole, alone] {
+            let patch = replacing(&mut s, node);
+            refused(&mut s, "document.patch", patch, "the settings of a Mockup can't be used");
+        }
+    }
+}
+
+/// The parameters of `document.patch` that put `node` in the place of the object with its id.
+fn replacing(s: &mut Session, node: Value) -> Value {
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [node]})
+}
+
+/// A patch that sets a Mockup's surface and leaves out its photo and artwork lays the artwork on
+/// that surface, as `object.mockup.set` does.
+#[test]
+fn a_patched_surface_moves_the_artwork() {
+    let (mut s, .., id) = mockup();
+    let before = mesh(&mut s, id);
+    let old = json!(s.doc().unwrap().doc.node(id).unwrap());
+    let corners = json!([[50, 60], [250, 50], [260, 250], [40, 240]]);
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": corners})).unwrap();
+    let laid = mesh(&mut s, id);
+    let mut node = json!(s.doc().unwrap().doc.node(id).unwrap());
+    node["kind"].as_object_mut().unwrap().remove("children").unwrap();
+    let back = replacing(&mut s, old);
+    s.execute("document.patch", &back).unwrap();
+    assert_eq!(mesh(&mut s, id), before);
+    // Locked artwork stays where it is, unless the patch may change locked objects.
+    let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    s.edit("Lock Artwork", |d, _| {
+        d.node_mut(envelope).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let mut patch = replacing(&mut s, node);
+    refused(&mut s, "document.patch", patch.clone(), "locked");
+    patch["editLocked"] = json!(true);
+    s.execute("document.patch", &patch).unwrap();
+    assert_eq!(mesh(&mut s, id), laid);
+    assert_ne!(laid, before);
+}
+
+#[test]
+fn a_patch_checks_the_surface_of_a_mockup_inserted_in_parts() {
+    let (mut s, .., id) = mockup();
+    let before = mesh(&mut s, id);
+    let doc = &s.doc().unwrap().doc;
+    let parent = doc.parent_of(id).unwrap();
+    let mut node = json!(doc.node(id).unwrap());
+    let children = std::mem::replace(&mut node["kind"]["children"], json!([]));
+    let corners = json!([[50, 60], [250, 50], [260, 250], [40, 240]]);
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": corners})).unwrap();
+    let laid = mesh(&mut s, id);
+    assert_ne!(laid, before);
+    node["mockup"] = json!(s.doc().unwrap().doc.node(id).unwrap())["mockup"].clone();
+    let mut patch = replacing(&mut s, node.clone());
+    patch.as_object_mut().unwrap().remove("replace");
+    patch["insert"] = json!([
+        {"parent": parent.0, "node": node},
+        {"parent": {"new": 0}, "node": children[0]},
+        {"parent": {"new": 0}, "node": children[1]},
+    ]);
+
+    let mut broken = patch.clone();
+    let surface = &mut broken["insert"][0]["node"]["mockup"];
+    surface["corners"] = json!([(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)].map(Point::from));
+    surface["placement"]["y"] = json!(-1.0);
+    refused(&mut s, "document.patch", broken, "the settings of a Mockup can't be used");
+
+    let result = s.execute("document.patch", &patch).unwrap();
+    let copy = NodeId(result["ids"][0].as_u64().unwrap());
+    assert_eq!(mesh(&mut s, copy), laid);
 }
 
 /// Saved and opened, a Mockup keeps its surface, relief and artwork, and can still be changed.

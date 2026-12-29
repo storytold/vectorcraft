@@ -751,6 +751,51 @@ fn the_opening_window_is_drawn_in_the_interface_language() {
     }
 }
 
+/// A drawing file that changed before it was read is reported as changed, also where it can't be read.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_changed_drawing_that_cannot_be_read_is_reported_as_changed() {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+
+    let dir = crate::tests_folder::Folder::new("opening-changed-drawing");
+    let path = dir.join("plan.dxf");
+    std::fs::write(&path, "not a drawing\n").unwrap();
+    let file = Held::OnDisk(Arc::new(OpenFile::open(&path).unwrap()));
+    let changed = SourceError::Changed.to_string();
+    let error = |file: &Held| read_drawing(file, false).err().unwrap();
+    assert_ne!(error(&file), changed, "the file is as it was opened");
+    std::fs::write(&path, "no drawing here either\n").unwrap();
+    assert_eq!(error(&file), changed);
+}
+
+/// Cancel stops a drawing read that has started in the background for Place.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cancel_stops_an_in_flight_drawing_read() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let (reading, started) = channel();
+    let (resume, wait) = channel();
+    let file = Held::Bytes(Arc::new(b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n".to_vec()));
+    convert_drawing_with(&mut app, "plan.dxf", file, (None, ReadOrigin::default()), Some(json!({})), move |file, _| {
+        let mut chunks = file.source().chunks(1);
+        chunks.next().unwrap().map_err(|e| e.to_string())?;
+        reading.send(()).unwrap();
+        wait.recv().unwrap();
+        for chunk in chunks {
+            chunk.map_err(|e| e.to_string())?;
+        }
+        Ok((vectorcraft_cad::info_of(file.source())?, None))
+    });
+    let (_, unused) = channel();
+    let done = std::mem::replace(&mut app.opening.converting[0].done, unused);
+    started.recv().unwrap();
+    assert_eq!(cancel_all(&mut app)["cancelled"], 1);
+    resume.send(()).unwrap();
+    let (_, result) = done.recv().unwrap();
+    assert_eq!(result.err(), Some(cancel::Cancelled.to_string()));
+}
+
 /// The titles of a file being opened and a drawing being converted keep the file's name, also one
 /// that reads like a message with a translation of its own.
 #[test]

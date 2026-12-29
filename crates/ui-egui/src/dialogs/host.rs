@@ -108,10 +108,12 @@ pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
 /// image, Width Point Edit against the selected stroke, Transform Each against the canvas), follow a preference (the
-/// tools' dialogs) or check a name against a list (Tracing Presets), and loads the tool settings of a machine chosen in
-/// Cut.
+/// tools' dialogs) or check a name against a list (the preset managers), and loads the tool settings of a machine chosen
+/// in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::tracing_presets::sync(app);
+    super::preset_manager::sync(app);
+    super::perspective_presets::sync(app);
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
     super::transform_each::sync(app);
@@ -142,8 +144,6 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::closed_docs::pump,
         super::safe_mode::pump,
         crate::updates_ui::pump,
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::artcraft_generate::pump,
         super::profile_mismatch::pump,
         crate::recovery::pump,
         super::missing_links::pump,
@@ -196,6 +196,8 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::mojikumi_sets::pump,
         super::composite_fonts::pump,
         super::compare_fonts::pump,
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::fonts::sources::pump,
         crate::font_studio::add_art::pump,
         crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,

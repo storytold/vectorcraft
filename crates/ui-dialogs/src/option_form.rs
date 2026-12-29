@@ -129,7 +129,7 @@ impl Rows<'_> {
     pub(crate) fn radios(&mut self, ui: &mut Ui, key: &str, label: &str, options: &[(&str, &str)]) {
         let mut chosen = self.text(key).to_owned();
         RadioGroup::new(word(label), Bind::bound(&mut chosen)).show(ui, |ui, _| {
-            Row::new().show(ui, |ui, _| {
+            Row::new().wrap(true).show(ui, |ui, _| {
                 for (value, text) in options {
                     Radio::new((*value).to_owned()).label(word(text)).show(ui);
                 }
@@ -141,12 +141,12 @@ impl Rows<'_> {
     }
 
     /// A number field over `values[key]`, counting `unit`, kept within `range`.
-    pub(crate) fn number(&mut self, ui: &mut Ui, key: &str, label: &str, range: RangeInclusive<f64>, unit: UnitKind, enabled: bool) {
+    pub(crate) fn number(&mut self, ui: &mut Ui, key: &'static str, label: &str, range: RangeInclusive<f64>, unit: UnitKind, enabled: bool) {
         let current = self.float(key, *range.start());
         let symbol = Env::of(ui).units().symbol(unit);
         let field = NumberField::new(word(label), Bind::given(Some(current))).range(range).unit_kind(unit).unit(symbol).enabled(enabled);
         let number = if let Some(show) = &mut self.inline_number {
-            show(ui, field, current, enabled)
+            show(ui, key, field, current, enabled)
         } else {
             field.show(ui).edit.events.landed().copied().flatten()
         };
@@ -242,23 +242,35 @@ pub struct ToolColorPick {
     id: DialogId,
     document: (u64, u64),
     tool: &'static str,
+    /// The color option of `tool` that the picker sets.
+    key: &'static str,
     before: Value,
 }
 
-type InlineNumber<'a> = dyn FnMut(&mut Ui, NumberField<'_>, f64, bool) -> Option<f64> + 'a;
+/// Draws the number field of an option, by its key, over the value it shows and whether it takes input. Answers the
+/// field's new value.
+type InlineNumber<'a> = dyn FnMut(&mut Ui, &'static str, NumberField<'_>, f64, bool) -> Option<f64> + 'a;
+
+/// The rows the Properties panel shows for `tool`. The Fill Area tool shows the options it shares with the Shape
+/// Builder.
+fn tool_spec(tool: &str) -> Option<&'static OptionSpec> {
+    Some(match tool {
+        "livePaintBucket" => &live_paint_bucket::SPEC,
+        "livePaintSelection" => &live_paint_selection::SPEC,
+        "shapeBuilder" => &shape_builder_options::SPEC,
+        "fillArea" => &shape_builder_options::FILL_AREA,
+        _ => return None,
+    })
+}
 
 /// The rows of `tool`'s options in the Properties panel. `show_number` draws a number field and answers its new value.
-pub fn live_paint_properties(
+pub fn tool_properties(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     tool: &'static str,
-    show_number: &mut impl FnMut(&mut Ui, NumberField<'_>, f64, bool) -> Option<f64>,
+    show_number: &mut impl FnMut(&mut Ui, &'static str, NumberField<'_>, f64, bool) -> Option<f64>,
 ) {
-    let spec = match tool {
-        "livePaintBucket" => &live_paint_bucket::SPEC,
-        "livePaintSelection" => &live_paint_selection::SPEC,
-        _ => return,
-    };
+    let Some(spec) = tool_spec(tool) else { return };
     let options = app.session().tool_options_of(tool);
     let mut values = tool_values(spec, &options);
     let mut rows = Rows { values: &mut values, lengths: crate::lengths::general_lengths(app), inline_number: Some(show_number), request: None };
@@ -274,35 +286,37 @@ pub fn live_paint_properties(
         app.status(error);
     }
     if let Some(mut request) = request
+        && let Some(key) = spec.colors.first().copied()
         && let Some(doc) = app.session().active()
         && let Some(dialogs) = app.dialogs()
     {
         let document = (doc.uid, doc.reverts);
-        let before = app.session().tool_options_of(tool)["color"].clone();
-        request.key = "livePaintToolColor".into();
+        let before = app.session().tool_options_of(tool)[key].clone();
+        request.key = "toolOptionColor".into();
         let picker = ColorPickerDialog::from_request(request).swatch_view(app.picker_swatches());
         let id = dialogs.with(|host| host.open(picker));
-        app.open_dialogs_mut().live_paint_color = Some(ToolColorPick { id, document, tool, before });
+        app.open_dialogs_mut().tool_color = Some(ToolColorPick { id, document, tool, key, before });
     }
 }
 
 fn settle_tool_color(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs) {
-    let Some(pick) = &app.open_dialogs().live_paint_color else { return };
+    let Some(pick) = &app.open_dialogs().tool_color else { return };
     let Some(answer) = dialogs.with(|host| host.take_by_id::<ColorPickerDialog>(pick.id)) else { return };
-    let Some(pick) = app.open_dialogs_mut().live_paint_color.take() else { return };
+    let Some(pick) = app.open_dialogs_mut().tool_color.take() else { return };
     let Some(answer) = answer.ok() else { return };
+    let Some(spec) = tool_spec(pick.tool) else { return };
     let options = app.session().tool_options_of(pick.tool);
     if !app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == pick.document)
         || app.session().tool_id() != pick.tool
-        || options["color"] != pick.before
-        || pick.tool == "livePaintBucket" && !options["highlight"].as_bool().unwrap_or(false)
+        || options[pick.key] != pick.before
+        || (spec.inactive)(&tool_values(spec, &options), pick.key)
     {
         return;
     }
     let mut values = Map::new();
     layer_color::apply_answers(
         &mut values,
-        "color",
+        pick.key,
         &[HostAnswer::Color { key: craft::color_ui::ui::ColorChoice::CUSTOM_KEY.into(), color: answer.picked.color }],
     );
     if let Err(error) = set_tool_options(app, pick.tool, &values) {
