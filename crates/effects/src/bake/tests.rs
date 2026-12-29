@@ -1860,7 +1860,7 @@ fn an_instances_shape_art_and_bent_art_hold_no_pathfinder_effect() {
 
     let d = doc_with_united_instance(vec![]);
     let hook = |n: &Node| crate::outline_object(Some(&d), n);
-    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None };
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None, axes: None };
     let content = [Arc::new(d.node(NodeId(900)).unwrap().clone())];
     let bent = vectorcraft_doc::live::envelope_expand(&content, &kind, 50.0, Some(&hook));
     let mut paths = 0;
