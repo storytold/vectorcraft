@@ -212,7 +212,13 @@ impl Renderer {
             }
             NodeKind::SymbolInstance { .. } => self.instance_shape(snap, art, grid),
             NodeKind::Envelope { .. } if holds_painted_parts(art) || holds_white_image(art) => {
-                let made = self.fx_art(snap.symbols, source, false);
+                let made = if effects::has_geometry(&art.appearance.effects) || art.projection().is_some() {
+                    self.fx_art(snap.symbols, source, false)
+                } else {
+                    // The members as the canvas draws them, with the art of symbol instances bent.
+                    let members = self.live_expanded(snap.symbols, source, false);
+                    Arc::new(Node::group(art.id, Arc::unwrap_or_clone(members)))
+                };
                 if matches!(made.kind, NodeKind::Envelope { .. }) {
                     return None;
                 }
