@@ -1691,6 +1691,20 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
     added
 }
 
+/// Run `draw`, which makes the members of `art`, the art of symbol instance `n`, into the art they draw, and
+/// then add the effects of `n`'s active fill and stroke to it ([`add_instance_row_effects`]). A stroke of type
+/// that `draw` makes a filled path takes the effects of the stroke.
+pub(crate) fn add_row_effects_to_drawn(doc: Option<&Document>, n: &Node, art: &mut Node, draw: impl FnOnce(&mut Node)) {
+    let marks = has_item_geometry(n);
+    let marked = marks.then(MarkedStrokes::enter);
+    draw(art);
+    drop(marked);
+    add_instance_row_effects(doc, n, art);
+    if marks && !marks_character_strokes() {
+        unmark_strokes(art);
+    }
+}
+
 /// Take [`vectorcraft_doc::NodeExtras::outlined_text_stroke`] off the paths in `n` and its opacity
 /// masks. Art without a marked path is not copied.
 fn unmark_strokes(n: &mut Node) {
@@ -4048,7 +4062,6 @@ fn outlined_art(
     // An instance's own geometry effects and projection reshape what the live objects in its symbol's
     // art draw.
     let evaluates_live = evaluates_live_members(n);
-    let reshaped_instance = evaluates_live && !geometry_effects(n).is_empty();
     // Held until the effects of what `n` holds are applied, those the boundary's effects follow included.
     let _total = if evaluates_live { crate::group::PlacedTotal::enter() } else { live_total(n) };
     let marked_type = MarkedCharacterStrokes::for_instance(n);
@@ -4098,13 +4111,10 @@ fn outlined_art(
         crate::group::members_as_drawn(paint_doc, &mut art);
     }
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        // The instance's own geometry effects reshape what the symbol's members draw.
+        // The instance's own geometry effects and projection reshape what the symbol's members draw.
         let marked = marked_live.then(MarkedStrokes::enter);
-        if reshaped_instance {
+        if evaluates_live {
             crate::group::instance_members_as_drawn(paint_doc, n, &mut art);
-        } else if evaluates_live {
-            // The projection reaches the raised parts of the Intertwine groups.
-            crate::group::in_symbol_of(n, || group_intertwines(paint_doc, &mut art));
         }
         drop(marked);
         add_instance_row_effects(symbols, n, &mut art);
@@ -4878,7 +4888,7 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
             draw_members(doc, c, nodes, shown, fits);
             if let Some(h) = c.extras_if_any().and_then(|e| e.flat_of.take()) {
                 // What the effects of hidden art leave out is no loss either.
-                let mut draw = || draw_instance_on_plane(doc, c, *h, nodes);
+                let mut draw = || draw_instance_on_plane(doc, c, *h, nodes, false);
                 *fits = *fits && if shown { draw() } else { crate::trial_effects(draw).0 };
                 if !*fits {
                     leave_out(c, shown);
@@ -4901,7 +4911,7 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
             let mut fits = true;
             draw_members(doc, n, nodes, true, &mut fits);
             if let Some(h) = n.extras_if_any().and_then(|e| e.flat_of.take()) {
-                fits = fits && draw_on_plane(doc, n, *h, nodes);
+                fits = fits && draw_on_plane(doc, n, *h, nodes, false);
                 if !fits {
                     leave_out(n, true);
                 }
@@ -4917,8 +4927,8 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
 /// Its geometry effects run on the flat art, as on the page, and are gone from `n`. The objects they
 /// add count toward `nodes` and the placement limit too, and the copies that the Transform effects of
 /// `n` and of the groups in it ask for, and the characters of the type that the effects outline, are
-/// counted before any is made.
-pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes) -> bool {
+/// counted before any is made. `solid` tells that a 3D effect builds from the art.
+pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes, solid: bool) -> bool {
     use vectorcraft_doc::live;
 
     if !live::reserve_placement_work(|| 0) {
@@ -4945,16 +4955,49 @@ pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: cr
             *n = art;
         }
     }
-    draw_on_plane(doc, n, h, nodes)
+    draw_on_plane(doc, n, h, nodes, solid)
+}
+
+/// Apply the effects of the members of flat art `n`, before a plane takes it
+/// ([`crate::group::members_before_plane`]), with `solid` for a 3D effect around `n`. The 3D effects in it stay
+/// for the art on the plane. The objects that the effects add count toward `nodes`. `false` when that or the
+/// placement limit has no room for them, before the copies that the Transform effects of groups ask for are
+/// made.
+fn draw_flat_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, solid: bool) -> bool {
+    let copied = shown_copies(n);
+    if copied > nodes.left() || !vectorcraft_doc::live::has_work_room(usize::try_from(copied).unwrap_or(usize::MAX)) {
+        return false;
+    }
+    let before = n.count_with_masks() as u64;
+    crate::group::members_before_plane(doc, n, false, solid);
+    let added = (n.count_with_masks() as u64).saturating_sub(before);
+    added == 0 || nodes.charge_count(added)
+}
+
+/// How many objects the Transform effects of the visible groups and layers in `n` add to it before a plane
+/// takes it. Those of a hidden object make no copies, and those of one with a 3D effect run after the plane
+/// ([`crate::group::members_before_plane`]).
+pub(crate) fn shown_copies(n: &Node) -> u64 {
+    fn copied(n: &Node) -> u64 {
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return n.count_with_masks() as u64 };
+        let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
+        let shown = |c: &Node| if c.visible { copied(c) } else { c.count_with_masks() as u64 };
+        let count = children.iter().fold(mask.saturating_add(1), |count, c| count.saturating_add(shown(c)));
+        let stays = crate::has_solid(n) || crate::has_revolve(n);
+        if !stays && own_transform_copies(n) > 1 { copied_art_nodes(n, n, count) } else { count }
+    }
+    let added = |c: &Arc<Node>| copied(c).saturating_sub(c.count_with_masks() as u64);
+    n.children().into_iter().flatten().filter(|c| c.visible).fold(0, |sum, c| sum.saturating_add(added(c)))
 }
 
 /// Draw flat art `n` on the plane of `h`, the type in it outlined and the live objects in it
-/// evaluated, those with effects of their own as they draw. Type and a live object become a group. The
-/// symbol art made counts toward `nodes`, and every object made toward the placement limit running here
-/// ([`vectorcraft_doc::live::reserve_placement_work`]): copies, blend steps, symbol art and the
+/// evaluated, those with effects of their own as they draw. The effects of the other members run first
+/// too ([`draw_flat_members`]), with `solid` for a 3D effect around the art. Type and a live object become a
+/// group. The symbol art made counts toward `nodes`, and every object made toward the placement limit
+/// running here ([`vectorcraft_doc::live::reserve_placement_work`]): copies, blend steps, symbol art and the
 /// characters of type before they are made. `false` when either, or the evaluation around it, has no
 /// room for the art, and `n` is then incomplete.
-fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes) -> bool {
+fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes, solid: bool) -> bool {
     use vectorcraft_doc::live;
 
     let refusals = live::generation_refusals();
@@ -4982,6 +5025,9 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
             return None;
         }
         outline_nested_text(doc, n, false);
+        if !draw_flat_members(doc, n, nodes, solid) {
+            return None;
+        }
         transform_items(n, doc);
         // As `project_leaves` projects it, with the type in each mask reserved as well.
         let room = |typed: usize| live::reserve_placement_work(|| typed);
@@ -8572,6 +8618,28 @@ fn project_instances_with_masks(n: &mut Node, h: &craft_geom::Homography, outlin
             project_placed_mask(symbol, h, None);
         }
     });
+}
+
+/// Apply the effects of the members of `art`, the flat print artwork of `n`, before
+/// [`project_leaves_reserving`] projects it, as the canvas does for a symbol instance
+/// ([`crate::group::members_before_plane`]). The effects that the instance's active fill and stroke pass on
+/// to the members run after the projection. Members whose fills and strokes paint apart keep their
+/// effects when the instance passes on geometry effects. The objects that the effects make come out of
+/// `left`, which limits them while they are made. `false` when it has no room for them, and `art` is then
+/// incomplete.
+pub fn draw_print_members(art: &mut Node, n: &Node, doc: Option<&Document>, left: &mut usize) -> bool {
+    if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return true;
+    }
+    if shown_copies(art) > *left as u64 {
+        return false;
+    }
+    let draw = || {
+        let before = art.count_with_masks();
+        crate::group::in_symbol_of(n, || crate::group::members_before_plane(doc, art, false, has_item_geometry(n)));
+        ((), art.count_with_masks().saturating_sub(before))
+    };
+    vectorcraft_doc::live::with_inner_placement_work(left, draw).is_some()
 }
 
 /// [`project_leaves`] for print artwork, whose live objects are evaluated first, as a projection reaches

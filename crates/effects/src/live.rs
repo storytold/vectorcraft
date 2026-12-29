@@ -1522,7 +1522,7 @@ mod tests {
         let combines = |n: &Node| n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
 
         let mut flat = Node::group(NodeId(30), vec![Arc::new(united.clone())]);
-        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default()));
+        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default(), true));
         assert!(boxes(&flat).len() > 1, "the fills are objects of their own");
         flat.walk(&mut |n| assert!(!crate::group::has_pathfinder(n), "{n:?}"));
 
@@ -1564,8 +1564,26 @@ mod tests {
         }
     }
 
+    /// The Offset Path of a group in the symbol of an instance in perspective runs before the plane draws the
+    /// group in an envelope: the 25 pt square grows to 35 pt first.
+    #[test]
+    fn envelopes_bend_the_effect_of_a_group_as_the_plane_draws_it() {
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut grown = Node::group(NodeId(30), vec![Arc::new(square(31, look()))]);
+        let params = serde_json::json!({"offset": 5});
+        grown.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        let doc = doc_with_symbols(vec![("Grown", Node::group(NodeId(29), vec![Arc::new(grown)]))]);
+        let whole = Node::path(NodeId(31), shapes::rectangle(Rect::new(0.0, 0.0, 35.0, 35.0)), look());
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let want = bent(&doc, projected(Node::group(NodeId(30), vec![Arc::new(whole.clone())])), options);
+            let got = bent(&doc, on_plane(instance(10, "Grown")), options);
+            assert_drawn_alike(&got, &want, &format!("distort appearance: {distort_appearance}"));
+        }
+    }
+
     /// The geometry effect of a painted clipping path in the symbol of an instance in perspective
-    /// reshapes its region and its stroke alike, both after the plane draws the path.
+    /// reshapes its region and its stroke alike, both before the plane draws the path.
     #[test]
     fn envelopes_clip_on_the_plane_where_the_stroke_of_the_clipping_path_is() {
         let mut clip = square(31, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
@@ -1573,8 +1591,9 @@ mod tests {
         clip.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
         let doc = doc_with_symbols(vec![("Clipped", clipping(clip))]);
         let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
-        let drawn = projected(outline_object(Some(&doc), &instance(10, "Clipped")).unwrap());
-        let want = bent(&doc, drawn, options);
+        let mut flat = outline_object(Some(&doc), &instance(10, "Clipped")).unwrap();
+        crate::group::members_as_drawn(Some(&doc), &mut flat);
+        let want = bent(&doc, projected(flat), options);
         let mut regions = 0;
         want.walk(&mut |n| regions += usize::from(n.clips()));
         assert_eq!(regions, 1, "the stroke is apart from the clip group: {want:?}");

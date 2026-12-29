@@ -4,7 +4,6 @@ In exports and Expand Appearance, an object's color adjustment recolors the shad
 
 The object is recolored first in these cases.
 
-- A visible fill or stroke has a color adjustment of its own.
 - A 3D effect makes a Rendered image, or two or more fills or strokes have Rendered 3D effects that can make images. The object is recolored first even if one of those fills or strokes falls back to shaded faces. When the object has a visible 3D effect of its own, only its own effect list counts.
 - A 3D effect or Vector Bevel makes no faces, as can happen on an image.
 

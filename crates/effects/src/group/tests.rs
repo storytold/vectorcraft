@@ -5408,11 +5408,23 @@ fn the_effects_in_the_live_objects_of_an_instance_in_perspective_run_before_its_
     assert!((b.x0 - sides[0]).abs() < 1e-3 && (b.x1 - sides[1]).abs() < 1e-3, "{b:?}, not {sides:?}");
 }
 
-/// The live objects in the symbol of an instance that only its perspective reshapes are drawn on its plane:
-/// each 100 pt square they draw has its corners projected, also in a group with a geometry, Pathfinder or 3D
-/// effect and in a compound shape.
+/// The box of flat rectangle `r` as [`on_plane`] draws it: its near side is the taller one.
+fn on_plane_box(r: Rect) -> Rect {
+    let (near_side, far_side) = (1.0 + r.x0 / 1000.0, 1.0 + r.x1 / 1000.0);
+    Rect::new(r.x0 / near_side, r.y0 / far_side, r.x1 / far_side, r.y1 / near_side)
+}
+
+/// The art in the symbol of an instance that only its perspective reshapes is drawn on its plane: each 100 pt
+/// square has its corners projected. The geometry and Pathfinder effects of the groups, compound shapes and
+/// objects in the symbol, those in a group with a 3D effect included, run before that, and are then gone.
 #[test]
-fn the_live_objects_of_an_instance_in_perspective_are_drawn_on_its_plane() {
+fn the_art_of_an_instance_in_perspective_is_drawn_on_its_plane_with_its_effects() {
+    fn shapes_in(n: &Node, boxes: &mut Vec<Rect>) {
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if !n.is_clipping_path() => boxes.extend(n.geometric_bounds()),
+            _ => n.children().into_iter().flatten().for_each(|c| shapes_in(c, boxes)),
+        }
+    }
     let pair = || {
         let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 0.0);
         if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
@@ -5430,33 +5442,65 @@ fn the_live_objects_of_an_instance_in_perspective_are_drawn_on_its_plane() {
     let vectorcraft_doc::live::EnvelopeKind::Warp { bend, .. } = &mut **kind else { panic!("a warp") };
     *bend = 0.0;
     let empty = || serde_json::json!({});
-    let cases: [(&str, Node, &[f64]); _] = [
-        ("an envelope", envelope, &[100.0]),
-        ("a placed document", Node::new(NodeId(12), placed_square("in-a-symbol-in-perspective")), &[100.0]),
-        ("a repeat in a group with a Pathfinder effect", with_effect(around(pair()), effect("pathfinder.add", empty())), &[100.0, 210.0]),
-        ("a repeat in a group with a 3D effect", with_effect(around(pair()), effect("threeD.extrude", empty())), &[100.0, 210.0]),
-        ("a repeat", pair(), &[100.0, 210.0]),
-        ("a blend", blend_of_squares(), &[100.0, 200.0, 300.0]),
-        ("an Intertwine group", woven, &[100.0]),
-        ("a repeat in a group with an effect", with_effect(around(pair()), offset_10()), &[100.0, 210.0]),
-        ("a repeat in a compound shape", shape, &[100.0, 210.0]),
+    let extrude = || effect("threeD.extrude", empty());
+    let grown = || with_effect(around(square_at_100()), offset_10());
+    let solid = with_effect(square_at_100(), extrude());
+    let halved = with_effect(around(with_effect(square_at_100(), scaled(50.0))), extrude());
+    // The left and right sides of the flat shapes, and how far they reach above and below the square.
+    type Shapes<'a> = (&'a [(f64, f64)], f64);
+    let cases: [(&str, Node, Shapes); _] = [
+        ("an envelope", envelope, (&[(100.0, 200.0)], 0.0)),
+        ("a placed document", Node::new(NodeId(12), placed_square("in-a-symbol-in-perspective")), (&[(100.0, 200.0)], 0.0)),
+        ("a repeat in a group with a Pathfinder effect", with_effect(around(pair()), effect("pathfinder.add", empty())), (&[(100.0, 310.0)], 0.0)),
+        ("a repeat in a group with a 3D effect", with_effect(around(pair()), extrude()), (&[(100.0, 200.0), (210.0, 310.0)], 0.0)),
+        ("a repeat", pair(), (&[(100.0, 200.0), (210.0, 310.0)], 0.0)),
+        ("a blend", blend_of_squares(), (&[(100.0, 200.0), (200.0, 300.0), (300.0, 400.0)], 0.0)),
+        ("an Intertwine group", woven, (&[(100.0, 200.0)], 0.0)),
+        ("a repeat in a group with an effect", with_effect(around(pair()), offset_10()), (&[(90.0, 210.0), (200.0, 320.0)], 10.0)),
+        ("a repeat in a compound shape", shape, (&[(100.0, 310.0)], 0.0)),
+        ("a group with an effect", grown(), (&[(90.0, 210.0)], 10.0)),
+        ("a group with an effect in a plain group", around(grown()), (&[(90.0, 210.0)], 10.0)),
+        ("a square with an effect", with_effect(square_at_100(), offset_10()), (&[(90.0, 210.0)], 10.0)),
+        ("a group with an effect in one with a 3D effect", with_effect(around(grown()), extrude()), (&[(90.0, 210.0)], 10.0)),
+        // The square is halved to 50 pt before the offset adds 10 pt on each side.
+        ("a halved square in a 3D group with an effect around it", with_effect(around(halved), offset_10()), (&[(115.0, 185.0)], -15.0)),
+        ("a group with an effect around an object with a 3D effect", with_effect(around(solid), offset_10()), (&[(90.0, 210.0)], 10.0)),
     ];
-    for (what, live, lefts) in cases {
-        let symbol = Node::group(NodeId(21), vec![Arc::new(live)]);
+    for (what, member, (sides, reach)) in cases {
+        let symbol = Node::group(NodeId(21), vec![Arc::new(member)]);
         let doc = doc_with_symbols(vec![("s", symbol.clone())]);
         let art = crate::reshape::as_art(Some(&doc), &on_plane(instance_of(6, "s")), Some(&symbol)).unwrap();
+        art.walk(&mut |n| assert!(crate::reshape::geometry_effects(n).is_empty(), "{what}: an effect is left on {n:?}"));
         let mut boxes = vec![];
-        art.walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Path { .. }) && !n.is_clipping_path() {
-                boxes.extend(n.geometric_bounds());
-            }
-        });
+        shapes_in(&art, &mut boxes);
         boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
-        assert_eq!(boxes.len(), lefts.len(), "{what}: {boxes:?}");
-        for (got, x) in boxes.iter().zip(lefts) {
-            let (near_side, far_side) = (1.0 + x / 1000.0, 1.0 + (x + 100.0) / 1000.0);
-            let want = Rect::new(x / near_side, 100.0 / far_side, (x + 100.0) / far_side, 200.0 / near_side);
+        assert_eq!(boxes.len(), sides.len(), "{what}: {boxes:?}");
+        for (got, &(left, right)) in boxes.iter().zip(sides) {
+            let want = on_plane_box(Rect::new(left, 100.0 - reach, right, 200.0 + reach));
             assert!(near(*got, want), "{what}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// The effects of a group and of an object in a symbol also run before the plane when an instance in
+/// perspective takes part in a Pathfinder operation, and when the instance in perspective is in another
+/// symbol or places another instance.
+#[test]
+fn an_instance_in_perspective_takes_part_with_the_effects_in_its_symbol_run_first() {
+    let group = with_effect(Node::group(NodeId(13), vec![Arc::new(square_at_100())]), offset_10());
+    let want = on_plane_box(Rect::new(90.0, 90.0, 210.0, 210.0));
+    for (what, member) in [("group", group), ("object", with_effect(square_at_100(), offset_10()))] {
+        let holding = |n: Node| Node::group(NodeId(21), vec![Arc::new(n)]);
+        let doc = doc_with_symbols(vec![
+            ("s", holding(member)),
+            ("on a plane", holding(on_plane(instance_of(7, "s")))),
+            ("flat", holding(instance_of(7, "s"))),
+        ]);
+        let shown =
+            [("direct", on_plane(instance_of(6, "s"))), ("nested", instance_of(6, "on a plane")), ("around", on_plane(instance_of(6, "flat")))];
+        for (place, n) in shown {
+            let boxes = leaf_boxes(&doc, &n);
+            assert!(matches!(boxes[..], [b] if near(b, want)), "{what}, {place}: {boxes:?}, not {want:?}");
         }
     }
 }

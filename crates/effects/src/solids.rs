@@ -493,6 +493,15 @@ pub(crate) fn label_of(id: &str) -> &'static str {
     crate::effect_info(id).map_or("This effect", |e| e.label.trim_end_matches('…'))
 }
 
+/// The label of the 3D effect that builds the art of `n`: its first visible Revolve with `revolves`, else its
+/// first visible Extrude & Bevel, Inflate or Rotate. The object's own effects come before those of its fills
+/// and strokes.
+fn built_label(n: &Node, revolves: bool) -> &'static str {
+    let rows = n.appearance.items.iter().filter(|i| i.visible()).flat_map(AppearanceItem::effects);
+    let builds = |e: &&Effect| e.visible && is_three_d(&e.id) && crate::is_revolve(&e.id) == revolves;
+    n.appearance.effects.iter().chain(rows).find(builds).map_or("This effect", |e| label_of(&e.id))
+}
+
 /// Validate before a command changes the document; the evaluator bounds loaded files too.
 pub fn validate_solid(n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_in(None, n, id, p)
@@ -4131,7 +4140,7 @@ fn meshes_within(symbols: Option<&MapSource>, n: &Node, total: &mut usize, limit
     if !crate::has_revolve(n) && !has_solid(n) {
         return Err("the object has no 3D effect (Extrude & Bevel, Revolve, Inflate or Rotate)".into());
     }
-    let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
+    let label = built_label(n, builds_revolve(n));
     let n = &*source::resolve_placed(doc, n, label)?;
     // The object's adjustments are in the colors of the meshes, and recolor the art mapped onto them too.
     let recolor = crate::adjust::color_map(&n.appearance.effects).map(Arc::new);

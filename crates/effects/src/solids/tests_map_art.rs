@@ -880,6 +880,28 @@ fn each_mapped_surface_is_a_mesh_of_its_own() {
     assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
 }
 
+/// Invert Colors on the object also inverts the symbol that Map Art puts on a face of its meshes.
+#[test]
+fn map_art_on_a_mesh_takes_the_adjustments_of_the_object() {
+    let d = document();
+    let colors = |n: &Node| {
+        let parts = meshes(n);
+        let mapped = parts.iter().filter_map(|m| m.graphics.as_ref()).find(|g| g.map.is_some()).expect("a mapped face");
+        let art = super::super::mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(1), mapped).unwrap().unwrap();
+        let mut out = std::collections::HashSet::new();
+        art.walk(&mut |c| out.extend(c.appearance.items.iter().filter_map(|i| i.paint().color()).map(|c| c.to_hex())));
+        out
+    };
+    let plain = object(CLASSIC_EXTRUDE, json!({"mapArt": corners_on(&[1])}));
+    let mut inverted = plain.clone();
+    inverted.appearance.effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+    let (plain, inverted) = (colors(&plain), colors(&inverted));
+    for (color, opposite) in [("#ff0000", "#00ffff"), ("#0000ff", "#ffff00"), ("#00ff00", "#ff00ff")] {
+        assert!(plain.contains(color) && !plain.contains(opposite), "{plain:?}");
+        assert!(inverted.contains(opposite) && !inverted.contains(color), "{inverted:?}");
+    }
+}
+
 /// The walls of a mapped ring share the full painted outline, including the hole. The caps take
 /// their paint in the plane of the art.
 #[test]

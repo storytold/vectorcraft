@@ -769,7 +769,10 @@ impl<'a> CharacterOutlines<'a> {
                         false
                     }
                 };
-                if !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
+                let mut left = self.remaining.get();
+                let drawn = effects::draw_print_members(&mut art, node, Some(self.doc), &mut left);
+                self.remaining.set(left);
+                if !drawn || !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
                     return Err(failure.into_inner().unwrap_or_else(|| self.row_effect_error()));
                 }
             }
