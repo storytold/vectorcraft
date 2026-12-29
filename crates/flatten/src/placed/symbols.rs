@@ -360,6 +360,10 @@ struct Copy {
 /// The four linear coefficients of a transform, [`rounded`].
 type Linear = [u64; 4];
 
+/// A symbol as an instance shows it: its place in the list, its slice state, whether its width needs
+/// adjustment, [`Fitter::keep_live`], and its linear transform.
+type Met = (usize, Option<bool>, bool, bool, Linear);
+
 /// A [`Copy`] with its size [`rounded`], to compare copies, and what its art takes of the placement:
 /// the transform when it draws in the file's coordinates, else the scale when that changes its
 /// effects. The last is the transform its corners are cut for ([`Copy::corners`]).
@@ -400,9 +404,8 @@ struct Fitter<'a> {
     pieces: HashMap<usize, Rc<InstancePieces>>,
     /// The [`weight`] of the symbols copied more than once.
     weights: HashMap<usize, usize>,
-    /// The copy in this placement for each symbol, its slice state, whether its width needs adjustment,
-    /// [`Self::keep_live`], and its linear transform.
-    known: HashMap<(usize, Option<bool>, bool, bool, Linear), Option<usize>>,
+    /// The copy in this placement for each [`Met`].
+    known: HashMap<Met, Option<usize>>,
     /// The symbols being resolved, each shown in the one before.
     open: Vec<usize>,
     /// The copy that each [`Look`] gives.
