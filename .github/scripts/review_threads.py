@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 
+# One page of a pull request's review threads, with the link of each thread's first comment.
 QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -55,7 +56,10 @@ def unresolved_threads(read_page):
         answer = read_page(cursor)
         try:
             threads = answer["data"]["repository"]["pullRequest"]["reviewThreads"]
-            for thread in threads["nodes"]:
+            nodes = threads["nodes"]
+            if not isinstance(nodes, list):
+                raise ReadError(f"the review threads are not a list: {nodes!r}")
+            for thread in nodes:
                 resolved = thread["isResolved"]
                 if not isinstance(resolved, bool):
                     raise ReadError(f"a thread is neither resolved nor unresolved: {resolved!r}")
@@ -67,7 +71,7 @@ def unresolved_threads(read_page):
             raise ReadError(f"the answer has no review threads: {error!r}") from error
         if more is False:
             return links
-        if more is not True or not cursor or cursor in seen:
+        if more is not True or not isinstance(cursor, str) or not cursor or cursor in seen:
             raise ReadError("the answer does not say where the next page starts")
         seen.add(cursor)
 

@@ -908,7 +908,8 @@ The builds and tests start when a person with triage access to the repository ad
 
 1. The author answers the review, and every review thread is resolved. An outdated thread also has to be resolved.
 2. The person adds the label. The check `start / review threads` fails when a thread is unresolved or the threads
-   cannot be read, and then no test starts. Its log has the number of unresolved threads and a link to each one.
+   cannot be read, and then no test starts. Its log has the number of unresolved threads and a link to each one, or
+   the reason why they could not be read.
 3. To start the tests again, for example after a new push or after resolving the last thread, remove the label and
    add it again. While `full-ci` is on the pull request, `run-ci` also tests every crate.
 
@@ -931,11 +932,11 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
   test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
   no such limit.
-- On a pull request and on main, CI builds the tests in one job for each group of crates in
+- On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in one job for each group of crates in
   `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui` and `-tests`), `engine`
   (`vectorcraft-engine` and its test crates) and `rest`, which has every crate that no other group
   names. The job of `rest` is called `gate / build (ubuntu-24.04)`. Each job runs its tests as soon as
-  its own build ends. On a pull request a job tests the crates of its group that the changes reach,
+  its own build ends. With the label `run-ci` a job tests the crates of its group that the changes reach,
   and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all three
   passed.
 - `cargo xtask ci group engine` builds and runs one group as CI does, and `cargo xtask shards` lists

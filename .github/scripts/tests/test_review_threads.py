@@ -70,6 +70,8 @@ class ReviewThreadsTests(unittest.TestCase):
         ended = page()
         no_cursor = page(after="")
         unknown = page({"isResolved": None, "comments": {"nodes": []}})
+        no_list = page()
+        no_list["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] = {}
         for name, pages in {
             "an error": {None: review_threads.ReadError("HTTP 502\nbad gateway")},
             "an error on the second page": {None: page(after="1"), "1": review_threads.ReadError("HTTP 502")},
@@ -78,6 +80,8 @@ class ReviewThreadsTests(unittest.TestCase):
             "no cursor for the next page": {None: no_cursor},
             "the same page again": {None: page(after="1"), "1": page(after="1")},
             "a thread with no state": {None: unknown},
+            "threads that are no list": {None: no_list},
+            "a cursor that is no text": {None: page(after=1)},
         }.items():
             with self.subTest(name):
                 code, lines, output = self.check(pages)
@@ -105,6 +109,8 @@ class ReviewThreadsTests(unittest.TestCase):
         ):
             with self.subTest(result), run(**result), self.assertRaises(review_threads.ReadError):
                 review_threads.github_page("owner/app", "7", None)
+        with run(return_value=ended(4)), self.assertRaisesRegex(review_threads.ReadError, "exit code 4"):
+            review_threads.github_page("owner/app", "7", None)
 
 
 if __name__ == "__main__":
