@@ -740,6 +740,26 @@ fn a_flattened_image_that_cant_be_decoded_gives_the_raster_note_once() {
     assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{w:?}");
 }
 
+/// A `flattener` that is no object is refused, and a saved step flattens with its preset alone, as when it was
+/// recorded.
+#[test]
+fn a_saved_export_flattens_without_a_flattener_of_the_wrong_type() {
+    let mut s = session(200.0, 200.0, 1);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 100, "height": 100})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let step = json!({"previewFormat": "none", "thumbnails": false, "cmykPostScript": false, "flattener": 5});
+    let e = s.execute("document.exportEps", &step).unwrap_err().to_string();
+    assert!(e.contains("EPS flattener"), "{e}");
+    let ps = postscript(&b64(&s.replay("document.exportEps", &step).unwrap()));
+    let colors: Vec<&str> = ps.lines().filter(|l| l.ends_with(" rg")).collect();
+    assert_eq!(colors, ["1 0.5 0.5 rg"], "{ps}");
+    let step = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": 5});
+    let e = s.execute("document.exportPdf", &step).unwrap_err().to_string();
+    assert!(e.contains("PDF flattener"), "{e}");
+    assert!(b64(&s.replay("document.exportPdf", &step).unwrap()).starts_with(b"%PDF-1.3"));
+}
+
 #[test]
 fn bad_eps_options_are_refused_and_formats_list_eps() {
     let mut s = session(100.0, 100.0, 1);

@@ -45,7 +45,8 @@ fn print_lengths_show_and_take_the_documents_general_unit() {
     // A4's width, and 10 mm, both stored in points.
     set(&mut app, "width", json!(595.2756));
     set(&mut app, "placement.x", json!(28.346457));
-    let texts = window_texts(&mut app);
+    // The window is tall enough to show the Placement rows without scrolling.
+    let texts = window_texts_in(&mut app, egui::vec2(1400.0, 1300.0));
     let shows = |text: &str| texts.iter().any(|(t, _)| t == text);
     assert!(shows("210 mm"), "Width shows in millimeters: {texts:?}");
     assert!(shows("10 mm"), "the placement X shows in millimeters: {texts:?}");
