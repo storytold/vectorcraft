@@ -1581,7 +1581,7 @@ pub(crate) fn inside(cx: &ToolContext, r: Rect, ids: Vec<NodeId>) -> Vec<NodeId>
     let within = |b: Rect| r.min_x() <= b.min_x() && b.max_x() <= r.max_x() && r.min_y() <= b.min_y() && b.max_y() <= r.max_y();
     // Locked or hidden guides, which the marquee leaves out, don't count toward the box of the object
     // that holds them (#8538).
-    let mut without_guides = (!cx.guides).then(|| ArtWithoutGuides::new(cx.doc));
+    let mut without_guides = (!cx.guides_pickable).then(|| ArtWithoutGuides::new(cx.doc));
     let mut measure = |id: NodeId| {
         let n = cx.doc.node(id)?;
         let art = without_guides.as_mut().and_then(|art| art.of(n));
@@ -2918,7 +2918,7 @@ impl Tool for SelectionTool {
                 if r.width() < Self::drag_threshold(cx) && r.height() < Self::drag_threshold(cx) {
                     return if toggle { vec![] } else { vec![Action::Exec("select.none".into(), json!({}))] };
                 }
-                let touched = marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides);
+                let touched = marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides_pickable);
                 let enclosed = marquee_enclosed(cx, enclosed, marquee_direction(cx, start, p, directional_inside));
                 let ids = if enclosed { inside(cx, r, touched) } else { touched };
                 let art = Action::Exec(if toggle { "select.toggle" } else { "select.set" }.into(), json!({ "ids": json_ids(&ids) }));
@@ -3537,7 +3537,7 @@ pub fn isolates(kind: &vectorcraft_doc::NodeKind) -> bool {
 /// (`view.guides.release {ids}`). It returns None without both keys, while guides are hidden or
 /// locked, or when no guide is at `p`.
 pub(crate) fn release_guide_at(cx: &ToolContext, p: Point, m: Mods) -> Option<Action> {
-    if !(m.cmd && m.shift && cx.guides) {
+    if !(m.cmd && m.shift && cx.guides_pickable) {
         return None;
     }
     if let Some(i) = crate::rulerguide::guide_at(cx, p) {

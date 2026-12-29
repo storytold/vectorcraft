@@ -789,7 +789,7 @@ fn drawn_points_land_on_intersections() {
     d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 300.0));
     d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 150.0));
     let (s, p) = (Selection::default(), paint());
-    let c = ToolContext { guides: true, ..cx(&d, &s, &p) };
+    let c = ToolContext { guides_pickable: true, ..cx(&d, &s, &p) };
     let t = Targets::for_drawing(&d, &[], None, None).styled(&c).with_rulers(&c);
     let (q, ov) = t.snap_from(Point::new(152.0, 101.5), None, 4.0);
     assert!((q - Point::new(150.0, 100.0)).hypot() < 1e-9, "{q:?}");
@@ -1019,7 +1019,7 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     let q = snap.press(&c, Point::new(312.0, 311.0), &[], Some(&from));
     assert!((q - Point::new(313.0, 313.0)).hypot() < 1e-9, "{q:?}");
     // Lock Guides leaves them pulling, and hiding the guides does not.
-    let locked = ToolContext { guides: false, ..c };
+    let locked = ToolContext { guides_pickable: false, ..c };
     assert_eq!(snap.press(&locked, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 313.0), "locked");
     assert_eq!(snap.press(&guides_hidden(&c), Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0), "hidden");
     // Snap to Point off: Smart Guides alone don't use the ruler guides.
@@ -1961,13 +1961,13 @@ fn angle_guides_hide_guide_paths_without_hiding_artwork() {
     let targets = Targets::for_drawing(&doc, &[], None, None).styled(&context);
     let (a, b) = (Point::new(200.0, 200.0), Point::new(280.0, 240.0));
     assert!(targets.parallel_edge(&context, a, b).is_some());
-    let locked = ToolContext { guides: false, ..context };
+    let locked = ToolContext { guides_pickable: false, ..context };
     assert!(targets.parallel_edge(&locked, a, b).is_some(), "visible locked guides still match");
-    let hidden = ToolContext { guides: false, guides_visible: false, ..context };
+    let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..context };
     assert!(targets.parallel_edge(&hidden, a, b).is_none(), "a cached visible guide must disappear when hidden");
     assert!(targets.parallel_edge(&context, a, b).is_some());
     angle_guide_path(&mut doc, &path, false);
-    let hidden = ToolContext { guides: false, guides_visible: false, ..cx(&doc, &selection, &paint) };
+    let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..cx(&doc, &selection, &paint) };
     for targets in [Targets::for_drawing(&doc, &[], None, None), Targets::for_angle_guides(&hidden, &[])] {
         assert!(targets.parallel_edge(&hidden, a, b).is_some(), "ordinary artwork still matches");
     }
@@ -1986,7 +1986,7 @@ fn a_drawn_point_leaves_hidden_guide_objects_alone() {
     add_guide_object(&mut d, guide_triangle());
     let (s, p) = (Selection::default(), paint());
     let shown = cx(&d, &s, &p);
-    let locked = ToolContext { guides: false, ..shown };
+    let locked = ToolContext { guides_pickable: false, ..shown };
     let hidden = guides_hidden(&shown);
     let corner = Point::new(310.0, 320.0);
     let near = corner + Vec2::new(1.5, 1.0);
@@ -2235,7 +2235,7 @@ fn a_drag_follows_guides_locked_then_hidden() {
     add_guide_object(&mut d, guide_triangle());
     let (s, p) = (Selection::default(), paint());
     let shown = cx(&d, &s, &p);
-    let locked = ToolContext { guides: false, ..shown };
+    let locked = ToolContext { guides_pickable: false, ..shown };
     let hidden = guides_hidden(&shown);
     let snap = PointSnap::new(&shown, || Targets::for_drawing(&d, &[], None, None));
     for (c, ruler, object) in [(&shown, 455.0, 310.0), (&locked, 455.0, 310.0), (&hidden, 456.5, 311.5), (&shown, 455.0, 310.0)] {
@@ -2284,7 +2284,7 @@ fn forgotten_guide_objects_leave_the_art_as_it_was() {
     let (shown, expected) = (cx(&d, &s, &p), gather(&without));
     for (mut t, expected) in gather(&d).into_iter().zip(expected) {
         let gathered = (t.points.len(), t.boxes.clone());
-        t.forget_hidden_guides(&ToolContext { guides: false, ..shown });
+        t.forget_hidden_guides(&ToolContext { guides_pickable: false, ..shown });
         assert_eq!((t.points.len(), t.boxes.clone()), gathered, "locked guides stay");
         t.forget_hidden_guides(&guides_hidden(&shown));
         assert_ne!((t.points.len(), t.boxes.clone()), gathered);

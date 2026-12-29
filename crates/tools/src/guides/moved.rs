@@ -88,7 +88,7 @@ impl MovedArt {
     /// without the ones selected themselves while the guides are locked. Each preview of the move starts
     /// from the selection the drag began with, so once the guides are unlocked those move again.
     pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
-        let left_out = match (cx.guides_visible, cx.guides) {
+        let left_out = match (cx.guides_visible, cx.guides_pickable) {
             (false, _) => &self.without_guides,
             (true, false) => &self.without_locked,
             (true, true) => &None,
@@ -580,7 +580,7 @@ mod tests {
         let (mut s, p) = (Selection::default(), paint());
         s.add(id);
         let size = |art: &MovedArt| (art.points.len(), art.segments.len());
-        let (on, off) = (cx(&d, &s, &p), ToolContext { guides: false, guides_visible: false, ..cx(&d, &s, &p) });
+        let (on, off) = (cx(&d, &s, &p), ToolContext { guides_pickable: false, guides_visible: false, ..cx(&d, &s, &p) });
         let shown = MovedArt::of(&on, false);
         assert_eq!(size(shown.shown(&on)), (16, 12), "the guide object too");
         assert_eq!(size(shown.shown(&off)), (12, 8), "the guides are hidden during the move");

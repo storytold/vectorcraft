@@ -752,7 +752,7 @@ pub(crate) mod testutil {
 
     /// `c` with the guides hidden (View → Hide Guides).
     pub fn guides_hidden<'a>(c: &ToolContext<'a>) -> ToolContext<'a> {
-        ToolContext { guides: false, guides_visible: false, ..*c }
+        ToolContext { guides_pickable: false, guides_visible: false, ..*c }
     }
 
     /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
@@ -1122,7 +1122,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             snap_size_reference: None,
             snap_to_slices: false,
-            guides: true,
+            guides_pickable: true,
             guides_visible: true,
             allow_snapping: true,
             hide_templates: false,

@@ -28,7 +28,7 @@ pub fn guide_at(cx: &ToolContext, p: Point) -> Option<usize> {
 
 /// [`guide_at`], with the guide.
 fn guide_under(cx: &ToolContext, p: Point) -> Option<(usize, Guide)> {
-    if !cx.guides {
+    if !cx.guides_pickable {
         return None;
     }
     let tol = cx.pick_tol();
@@ -58,7 +58,7 @@ pub fn marquee_select(cx: &ToolContext, r: Rect, enclosed: bool) -> Option<Actio
 
 /// The editable ruler guides intersecting marquee rectangle `r`, with their `guide.list` indexes.
 fn guides_in_rect(cx: &ToolContext, r: Rect) -> Vec<(usize, Guide)> {
-    if !cx.guides {
+    if !cx.guides_pickable {
         return vec![];
     }
     cx.doc
