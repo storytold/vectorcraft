@@ -296,23 +296,32 @@ pub(crate) fn takes_member_paths(n: &Node) -> bool {
     live_takes_paths
         || n.extras().shaper.is_some()
         || n.is_compound_shape()
-        || crate::has_geometry(&n.appearance.effects)
+        || effects_take_paths(n)
         || crate::has_pathfinder(n)
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::group::has_own_paint(n)
 }
 
+/// Does a visible geometry effect of `n` take the paths of its art as shapes? On type, a Transform
+/// effect that makes no copies only places the outlines, all of them alike, so it does not count.
+pub(crate) fn effects_take_paths(n: &Node) -> bool {
+    let is_type = matches!(n.kind, NodeKind::Text(_));
+    n.appearance.effects.iter().any(|e| e.visible && crate::is_geometry(&e.id) && !(is_type && only_places(e)))
+}
+
+/// Is `e` a Transform effect that makes no copies?
+fn only_places(e: &Effect) -> bool {
+    e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &crate::merged_params(&e.id, &e.params), 0).1 == 0
+}
+
 /// Do the fills and strokes of the type `n` stay on one path once it is outlined? A geometry effect
-/// of the type reshapes both alike only there. A visible 3D effect on the type or on a visible fill
-/// or stroke takes its profile and its paints from that path, and an effect of one can read the
-/// others there ([`reads_sibling_rows`]). They do under a [`TypeOnOnePath`] too.
+/// of the type that reshapes its outlines ([`effects_take_paths`]) reshapes both alike only there. A
+/// visible 3D effect on the type or on a visible fill or stroke takes its profile and its paints from
+/// that path, and an effect of one can read the others there ([`reads_sibling_rows`]). They do under a
+/// [`TypeOnOnePath`] too.
 pub fn outlines_as_one_path(n: &Node) -> bool {
-    ON_ONE_PATH.get()
-        || crate::has_geometry(&n.appearance.effects)
-        || crate::has_solid(n)
-        || crate::has_revolve(n)
-        || reads_sibling_rows(&n.appearance.items)
+    ON_ONE_PATH.get() || effects_take_paths(n) || crate::has_solid(n) || crate::has_revolve(n) || reads_sibling_rows(&n.appearance.items)
 }
 
 /// Does a visible effect of a visible fill or stroke among `items` read the others? Outline Stroke

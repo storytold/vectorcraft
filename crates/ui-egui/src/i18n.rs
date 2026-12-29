@@ -861,6 +861,20 @@ fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     localized_list(catalog, lang, &entries?, "{0} and {1}")
 }
 
+/// The catalog context of the page box names in a Crop To menu. The plain rows of "Crop", "Trim" and
+/// "Art" name the Pathfinder operations and artwork.
+const PAGE_BOX_CONTEXT: &str = "page-box";
+
+/// The name of a PDF page box in the current language: its `page-box` row, or English without one.
+pub(crate) fn page_box_name(page_box: vectorcraft_pdf::CropTo) -> &'static str {
+    page_box_name_in(i18n(), current(), page_box)
+}
+
+fn page_box_name_in(catalog: &I18n, lang: Lang, page_box: vectorcraft_pdf::CropTo) -> &str {
+    let name = page_box.label();
+    catalog.get(lang, PAGE_BOX_CONTEXT, name).unwrap_or(name)
+}
+
 /// `entries`, already in `lang`, joined with the catalog's list rows. A missing row joins with a comma, and
 /// before the last entry with `end`.
 fn localized_list(catalog: &I18n, lang: Lang, entries: &[String], end: &str) -> Option<String> {
