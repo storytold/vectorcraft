@@ -1,4 +1,5 @@
-Click a Find or Replace color chip or its text field to make that field active. The Swatch Strip and the dockable
+Click a Find or Replace color chip to make that field active. Each side also has a clear button that empties only that
+side's color condition. The Swatch Strip and the dockable
 Swatches panel can then set the field from a solid color swatch or None without painting the art. Choosing a gradient
 or pattern swatch leaves the field as it is and shows a status message. A second click on the chip opens the Color
 Picker. The eyedropper samples the canvas, or the screen when released outside the window. The first Escape turns off
