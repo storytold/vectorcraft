@@ -1129,6 +1129,8 @@ fn read_pages(
     #[cfg(test)]
     tests::ASSEMBLES_PAGES.set(true);
     let mut clips = clip_layers(&mut group_art, &std::mem::take(&mut b.shared_clips), &ocgs);
+    // The import has no room for another knockout group of type, on any layer.
+    let mut full = false;
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
@@ -1143,7 +1145,6 @@ fn read_pages(
             let lines = std::mem::take(&mut b.lines);
             let pages = std::mem::take(&mut b.pages);
             let outlined_lines = std::mem::take(&mut b.outlined_lines);
-            let mut full = false;
             let mut ids = || {
                 let id = if full { None } else { b.group_id() };
                 full = id.is_none();
@@ -1153,11 +1154,11 @@ fn read_pages(
             b.lines = lines;
             b.pages = pages;
             b.outlined_lines = outlined_lines;
-            if full {
-                b.warn(TYPE_STROKES_SHOW_FILLS);
-            }
         }
         doc.layers.push(Arc::new(layer));
+    }
+    if full {
+        b.warn(TYPE_STROKES_SHOW_FILLS);
     }
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);

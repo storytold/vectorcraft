@@ -704,6 +704,121 @@ fn strokes_over_parts_of_a_line_and_leaning_strokes_replace_the_fill() {
     }
 }
 
+/// A see-through stroke over the end of a line without replacement text, whose operator filled its glyphs,
+/// is in a knockout group with the line, with text knockout on or off. A stroke of another operator is in
+/// one over the line of its text object with text knockout on alone, and none is over a line it is clear of.
+#[test]
+fn a_stroke_over_part_of_a_line_that_replaces_its_fill_is_in_a_knockout_group() {
+    const HALF: f32 = 128.0 / 255.0;
+    let show = |show: &str| format!("/G gs BT /F1 48 Tf 1 0 0 1 20 80 Tm {show} 0 Tr ET");
+    let end = show("0 Tr (AB) Tj 2 Tr (C) Tj");
+    let start = show("0 Tr (ABC) Tj 1 Tr 1 0 0 1 20 80 Tm (A) Tj");
+    let apart = show("0 Tr (ABC) Tj ET BT /F1 48 Tf 1 Tr 1 0 0 1 20 80 Tm (A) Tj");
+    let clear = show("0 Tr (ABC) Tj 1 Tr 1 0 0 1 220 80 Tm (A) Tj");
+    for (state, content, fill, stroked, groups) in [
+        ("/ca 1 /CA 0.5", &end, 1.0, "C", 1),
+        ("/ca 0.5 /CA 0.5", &end, HALF, "C", 1),
+        ("/ca 1 /CA 0.5 /TK false", &end, 1.0, "C", 1),
+        ("/ca 1 /CA 0.5", &start, 1.0, "A", 1),
+        ("/ca 1 /CA 0.5 /TK false", &start, 1.0, "A", 0),
+        ("/ca 1 /CA 0.5", &apart, 1.0, "A", 0),
+        ("/ca 1 /CA 0.5", &clear, 1.0, "A", 0),
+    ] {
+        let d = with_states(&format!("/G << {state} >>"), content);
+        let look = |text: &str, opacity, characters| -> TypeLook { (text.to_string(), opacity, characters, vec![]) };
+        assert_eq!(type_looks(&d), [look("ABC", fill, (true, false)), look(stroked, HALF, (false, true))], "{state}: {content}");
+        assert_eq!(knocked_out(&d), vec![vec!["type", "type"]; groups], "{state}: {content}");
+    }
+}
+
+/// An opaque stroke of a span goes in the knockout group of its line with a see-through one after it that
+/// touches it, below that one as in the file.
+#[test]
+fn an_opaque_stroke_before_a_see_through_one_of_its_line_goes_in_their_knockout_group() {
+    let states = "/F << /ca 0.5 /CA 1 >> /R << /ca 0.5 /CA 0.25 >>";
+    let content = in_span("AB", "/F gs 2 Tr (A) Tj /R gs (B) Tj");
+    let d = with_states(states, &content);
+    let opacities: Vec<f32> = type_looks(&d).into_iter().map(|look| look.1).collect();
+    assert_eq!(opacities, [128.0 / 255.0, 1.0, 64.0 / 255.0], "{content}");
+    assert_eq!(knocked_out(&d), [["type"; 3]], "{content}");
+}
+
+/// The strokes of a text object with text knockout on that touch each other go in the knockout group of the
+/// line below them in their order, past type clear of them. Type of another text object that they touch
+/// keeps its place between the line and them.
+#[test]
+fn strokes_that_touch_go_in_one_knockout_group_past_type_clear_of_them_only() {
+    let text = |n: &Node| if let NodeKind::Text(t) = &n.kind { t.plain_text() } else { String::new() };
+    for (x, want) in [(200.0, vec![vec!["AB", "A", "B"], vec!["CD"]]), (40.0, vec![vec!["AB"], vec!["CD"], vec!["A"], vec!["B"]])] {
+        let mut d = Document::new(300.0, 100.0);
+        let mut lines = vec![
+            typed_line(&mut d, "AB", 20.0, red_fill(), 0.5),
+            typed_line(&mut d, "CD", x, red_fill(), 0.5),
+            typed_line(&mut d, "A", 20.0, blue_stroke(), 1.0),
+            typed_line(&mut d, "B", 50.0, blue_stroke(), 0.25),
+        ];
+        for (at, (_, facts)) in lines.iter_mut().enumerate() {
+            facts.knockout_object = Some(usize::from(at == 1));
+        }
+        let nodes = rebuilt(&mut d, lines, |_| {});
+        let texts: Vec<Vec<String>> =
+            nodes.iter().map(|n| n.children().map_or_else(|| vec![text(n)], |of| of.iter().map(|n| text(n)).collect())).collect();
+        assert_eq!(texts, want, "CD at {x}");
+    }
+}
+
+/// A see-through stroke replaces a gradient fill, and a fill in two colors, in a knockout group.
+#[test]
+fn a_see_through_stroke_replaces_a_fill_of_more_than_one_color() {
+    let gradient = "/P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
+                    /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>";
+    // The resources go on with the patterns after the graphics state.
+    let resources = format!("/G << /ca 1 /CA 0.5 >> >> /Pattern << {gradient}");
+    let colors = in_span("AB", "/G gs 1 0 0 rg 2 Tr (A) Tj 0 0 1 rg (B) Tj");
+    let shaded = "/G gs /Pattern cs /P0 scn BT /F1 48 Tf 20 80 Td 2 Tr (AB) Tj 0 Tr ET".to_string();
+    for (content, gradients, fills) in [(shaded, true, 1), (colors, false, 2)] {
+        let d = with_states(&resources, &content);
+        assert_eq!(knocked_out(&d), [["type", "type"]], "{content}");
+        let mut runs = vec![];
+        d.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                runs.push(t.runs.iter().map(|r| r.style.fill.clone()).collect::<Vec<_>>());
+            }
+        });
+        let [filled, stroked] = runs.as_slice() else { panic!("{content}: {runs:?}") };
+        assert_eq!(filled.len(), fills, "{content}: {filled:?}");
+        assert_eq!(filled.iter().filter(|p| matches!(p, Paint::Gradient(_))).count(), usize::from(gradients), "{content}: {filled:?}");
+        assert_eq!(stroked.iter().filter(|p| !p.is_none()).count(), 0, "{content}: {stroked:?}");
+    }
+}
+
+/// A knockout group of type that reaches past the page's edge is in one clip to the page. Without room for
+/// the group the filled type and the stroked type are in one clip, and a warning tells that the fill shows.
+#[test]
+fn a_knockout_group_past_the_pages_edge_is_clipped_to_the_page() {
+    // Strokes over a whole line, and over its last glyph.
+    let whole = "2 Tr (AB) Tj";
+    let part = "0 Tr (A) Tj 2 Tr (B) Tj";
+    for (show, objects, grouped) in [(whole, 3, true), (whole, 2, false), (part, 3, true)] {
+        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 1 0 0 1 10 1 Tm {show} 0 Tr ET");
+        let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 0.5", &content);
+        let old = crate::import::TEST_MAX_OBJECTS.replace(objects);
+        let r = crate::import::read(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        let r = r.unwrap();
+        let d = &r.document;
+        let case = format!("{objects} objects: {content}");
+        assert_eq!(r.warnings.iter().any(|w| w == crate::import::TYPE_STROKES_SHOW_FILLS), !grouped, "{case}: {:?}", r.warnings);
+        let [clip] = &d.layers[0].children().unwrap()[..] else { panic!("{case}: {:?}", d.layers[0].children()) };
+        let NodeKind::Group { children, clip: true } = &clip.kind else { panic!("{case}: {clip:?}") };
+        assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{case}: {children:?}");
+        let types = |nodes: &[std::sync::Arc<Node>]| nodes.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        let (beside, inside) = (types(children), children[1].children().map_or(0, |of| types(of)));
+        assert_eq!((children.len(), beside, inside), if grouped { (2, 0, 2) } else { (3, 2, 0) }, "{case}: {children:?}");
+        assert_eq!(knocked_out(d).len(), usize::from(grouped), "{case}");
+    }
+}
+
 /// Type filled and stroked at less than full opacity is in the file's colors and stroke width. The
 /// fill and stroke of one operator are a knockout group, so that the fill doesn't show through a
 /// stroke that isn't opaque (PDF Reference 1.7, section 7.6.3, "Special Path-Painting
