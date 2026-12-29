@@ -63,7 +63,7 @@ impl SpotInks {
 
     /// The inks that fill or stroke `i` prints, those of its brush included.
     pub(super) fn item(&mut self, ex: &Exporter, i: &AppearanceItem) -> InkSet {
-        self.item_at(ex, i, 0)
+        self.item_at(ex, i, false, 0)
     }
 
     /// The spot inks of `doc` that have a plate of their own.
@@ -141,8 +141,11 @@ impl SpotInks {
         self.shared(ex, std::ptr::from_ref(symbol).addr(), [&*symbol.art], level)
     }
 
-    fn item_at(&mut self, ex: &Exporter, i: &AppearanceItem, level: usize) -> InkSet {
-        if !paints(i) || i.opacity() <= 0.0 || self.document(ex.doc).is_empty() {
+    /// The inks of fill or stroke `i`. A step of a blend can take the paint of a row from one key, and its
+    /// visibility, opacity and width from the other, so in a key (`in_blend`) a row that is not drawn counts.
+    fn item_at(&mut self, ex: &Exporter, i: &AppearanceItem, in_blend: bool, level: usize) -> InkSet {
+        let drawn = if in_blend { !i.paint().is_none() } else { paints(i) && i.opacity() > 0.0 };
+        if !drawn || self.document(ex.doc).is_empty() {
             return 0;
         }
         let brush = match i {
@@ -214,31 +217,32 @@ impl SpotInks {
         if level > MAX_LEVELS || !art.into_iter().all(|n| self.add_shown(n, &mut objects, false)) {
             return self.every(ex.doc);
         }
-        objects.into_iter().fold(0, |inks, m| inks | self.object(ex, m, level))
+        objects.into_iter().fold(0, |inks, (m, in_blend)| inks | self.object(ex, m, in_blend, level))
     }
 
-    /// Adds `n` and the objects in it that are drawn to `objects`. Returns `false` once past the limit.
-    /// A compound path paints its members with its own fills and strokes, and only some objects paint as a
-    /// clipping path ([`Node::clip_paint`]). The steps of a blend can show its hidden keys, also when `n` is
-    /// a member of one (`in_blend`).
-    fn add_shown<'n>(&mut self, n: &'n Node, objects: &mut Vec<&'n Node>, in_blend: bool) -> bool {
+    /// Adds `n` and the objects in it that are drawn to `objects`, each with whether it is in a key of a
+    /// blend. Returns `false` once past the limit. A compound path paints its members with its own fills and
+    /// strokes, and only some objects paint as a clipping path ([`Node::clip_paint`]), whose Crop Marks draw
+    /// too. The steps of a blend can show its hidden keys, also when `n` is a member of one (`in_blend`).
+    fn add_shown<'n>(&mut self, n: &'n Node, objects: &mut Vec<(&'n Node, bool)>, in_blend: bool) -> bool {
         self.visited = self.visited.saturating_add(1);
         if self.visited > MAX_VISITED {
             return false;
         }
-        objects.push(n);
+        objects.push((n, in_blend));
         if matches!(n.kind, NodeKind::Compound { .. }) {
             return true;
         }
         let (clip, blended) = (n.clipping_path_index(), shows_hidden_members(n, in_blend));
         let members = n.children().into_iter().flatten().enumerate();
-        let paints = |at: usize, c: &Node| Some(at) != clip || c.paints_as_clip() || c.clips_as_type();
+        let paints = |at: usize, c: &Node| Some(at) != clip || c.paints_as_clip() || c.clips_as_type() || c.appearance.has_crop_marks();
         let mut drawn = members.filter(|(at, c)| (blended || shows(c)) && paints(*at, c));
         drawn.all(|(_, c)| self.add_shown(c, objects, blended))
     }
 
-    /// The inks of object `n`, without those of the objects in it.
-    fn object(&mut self, ex: &Exporter, n: &Node, level: usize) -> InkSet {
+    /// The inks of object `n`, which can be in a key of a blend (`in_blend`), without those of the objects in
+    /// it. Crop Marks are drawn in Registration.
+    fn object(&mut self, ex: &Exporter, n: &Node, in_blend: bool, level: usize) -> InkSet {
         let type_path = match &n.kind {
             NodeKind::Text(t) => t.type_path_appearance(),
             _ => None,
@@ -246,7 +250,10 @@ impl SpotInks {
         let mut inks = self.content(ex, n, level);
         for look in std::iter::once(&*n.appearance).chain(type_path) {
             for i in &look.items {
-                inks |= self.item_at(ex, i, level);
+                inks |= self.item_at(ex, i, in_blend, level);
+            }
+            if look.has_crop_marks() {
+                inks |= self.every(ex.doc);
             }
             for e in look.effects.iter().filter(|e| e.visible) {
                 inks |= self.settings(ex.doc, &e.params);
