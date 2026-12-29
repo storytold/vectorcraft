@@ -1377,7 +1377,6 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::save_summary(app, p),
 
         "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
-        "file.exportAs" if unwritten_format(p).is_some() => Err(unwritten_format(p)?),
         "file.exportAs" if s("path").is_none() => {
             if p.get("useArtboards").is_some_and(|v| !v.is_boolean()) {
                 return Some(Err("`useArtboards` must be true or false".into()));
@@ -1385,8 +1384,7 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
             if p.get("range").is_some_and(|v| !v.is_string()) {
                 return Some(Err("`range` must be a string".into()));
             }
-            crate::dialogs::open_export_as(app, s("format").as_deref(), p);
-            Ok(Value::Null)
+            crate::dialogs::open_export_as(app, s("format").as_deref(), p).map(|()| Value::Null)
         }
         "file.exportAs" => io::export(app, s("format").as_deref(), s("path"), p),
         _ => return None,
@@ -1394,11 +1392,20 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
     Some(r)
 }
 
-/// Why the export dialogs refuse the `format` of `p`: other builds write it and this one can't
-/// (DWG in web and FreeBSD aarch64 builds). `None` for any other format, and without one.
-fn unwritten_format(p: &Value) -> Option<String> {
-    use vectorcraft_engine::cmd::fileio;
-    p.get("format").and_then(Value::as_str).and_then(fileio::format).and_then(fileio::unwritten_in_this_build)
+/// Opens the options dialog `open` of the export formats `ids` on the active document with the params `p`. A `format` in
+/// `p` (an id or extension) that is none of `ids`, or that this build can't write, is an error, and nothing opens.
+fn open_export_options(app: &mut VectorcraftApp, p: &Value, ids: &[&str], open: fn(&mut VectorcraftApp, &Value)) -> Result<Value, String> {
+    if app.session.active().is_none() {
+        return Err("no document".into());
+    }
+    if let Some(asked) = opt_text(p, "format")? {
+        let f = vectorcraft_engine::cmd::fileio::writable_format(Some(asked), None)?;
+        if !ids.contains(&f.id) {
+            return Err(format!("`format` must be {} here, not `{asked}`", ids.join(" or ")));
+        }
+    }
+    open(app, p);
+    Ok(Value::Null)
 }
 
 /// UI commands, part 11.
@@ -1414,12 +1421,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         // Save for Office Documents…: its dialog; with options, pick the file (or write `path`).
         "document.exportForOffice" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::office_export::open(app),
         "document.exportForOffice" => io::save_command_output(app, id, "png", p.clone(), |_, path| Ok(json!({ "path": path }))),
-        "ui.dxfOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
-        "ui.dxfOptionsDialog" if unwritten_format(p).is_some() => Err(unwritten_format(p)?),
-        "ui.dxfOptionsDialog" => {
-            crate::dialogs::dxf_options::open(app, p);
-            Ok(Value::Null)
-        }
+        "ui.dxfOptionsDialog" => open_export_options(app, p, &["dxf", "dwg"], crate::dialogs::dxf_options::open),
         "links.editOriginal" => crate::panels::links::open_file(app, p, false),
         "links.reveal" => crate::panels::links::open_file(app, p, true),
         "links.copyInfo" => crate::panels::links::copy_info(app, p),
@@ -1485,16 +1487,8 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         // Slice Options… and Divide Slices…: their dialogs, on the selected slices.
         "object.slice.options" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::slices::open_options(app),
         "object.slice.divide" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::slices::open_divide(app),
-        "ui.epsOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
-        "ui.epsOptionsDialog" => {
-            crate::dialogs::eps_options::open(app, p);
-            Ok(Value::Null)
-        }
-        "ui.hpglOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
-        "ui.hpglOptionsDialog" => {
-            crate::dialogs::hpgl_options::open(app, p);
-            Ok(Value::Null)
-        }
+        "ui.epsOptionsDialog" => open_export_options(app, p, &["eps"], crate::dialogs::eps_options::open),
+        "ui.hpglOptionsDialog" => open_export_options(app, p, &["hpgl"], crate::dialogs::hpgl_options::open),
         // Save for Web: its dialog; with settings, write the files.
         "file.saveForWeb" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::save_for_web::open(app),
         "file.saveForWeb" => crate::dialogs::save_for_web::save(app, p.clone()),

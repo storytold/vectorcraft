@@ -3822,7 +3822,8 @@ artboard options apply the same way as for the whole document.
 `file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
 that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or
 a failed write changes neither. A `format` or `range` that is not a string and a `useArtboards` that is not true or
-false are errors. With `path`, no remembered choice applies. Enable File Handling’s Show Raster Options in Export As
+false are errors. So is a `format` that Export As doesn't list: an unknown or read-only one, or `vectorcraft` and `ai`,
+which `file.saveAs` writes (with `path`, `file.exportAs` writes these two as well). With `path`, no remembered choice applies. Enable File Handling’s Show Raster Options in Export As
 (`exportAsRasterOptions`, off by default) to set raster format options before picking the destination.
 
 For TXT, `file.exportAs` with `selectionOnly: true` writes text from the selected objects. Set `selectionOnly: false` or

@@ -132,24 +132,41 @@ fn summary(fields: &DialogFields) -> String {
 }
 
 /// Open the dialog on `format` (an id or extension); `p` may preset `useArtboards` and `range`. A `format` or
-/// `useArtboards` left out starts as in the last Export As that wrote its file, else as PNG and off.
-pub fn open(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) {
+/// `useArtboards` left out starts as in the last Export As that wrote its file, else as PNG and off. A `format` the
+/// dialog doesn't list is an error, and nothing opens; any other failure shows in the status bar.
+pub fn open(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Result<(), String> {
+    // A name that isn't a built-in format's may be that of an exporter plug-in the launch is still loading.
+    let built_in = |id: &str| fileio::format(id).is_some_and(|f| fileio::FORMATS.iter().any(|b| b.id == f.id));
+    if format.is_some_and(|id| !built_in(id) && asked_format(id).is_err()) {
+        app.session.finish_plugin_loads();
+    }
+    let format = format.map(asked_format).transpose()?;
     if let Err(e) = open_dialog(app, format, p) {
         app.status(e);
     }
+    Ok(())
 }
 
-fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Result<(), String> {
+/// The format Export As lists under `id` (an id or extension).
+fn listed(id: &str) -> Option<&'static Format> {
+    let f = fileio::format(id)?;
+    formats().into_iter().find(|g| g.id == f.id)
+}
+
+/// [`listed`] for a format asked for by name: an error that says why when Export As doesn't list it.
+fn asked_format(id: &str) -> Result<&'static Format, String> {
+    let f = fileio::writable_format(Some(id), None)?;
+    listed(f.id).ok_or_else(|| format!("Export As doesn't list {}: save it with file.saveAs, or pass a `path` to file.exportAs", f.label))
+}
+
+fn open_dialog(app: &mut VectorcraftApp, format: Option<&'static Format>, p: &Value) -> Result<(), String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let source = app.session.active();
     let document = source.map(|source| (source.uid, source.reverts));
     let n = source.map_or(0, |source| source.doc.artboards.len());
     let previous = app.ui.export_as_last.as_ref();
-    let format = format
-        .or_else(|| previous.map(|last| last.format.as_str()))
-        .and_then(fileio::format)
-        .filter(|f| formats().iter().any(|g| g.id == f.id))
-        .map_or("png", |f| f.id);
+    // The format used last may belong to a plug-in that has been removed.
+    let format = format.or_else(|| previous.and_then(|last| listed(&last.format))).map_or("png", |f| f.id);
     let range = p.get("range").and_then(Value::as_str);
     let initial = json!({
         "format": format,

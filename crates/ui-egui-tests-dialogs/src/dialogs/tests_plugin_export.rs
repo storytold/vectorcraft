@@ -13,6 +13,34 @@ use crate::VectorcraftApp;
 
 include!("../../../ui-egui/src/tests/support/dialogs/tests_plugin_export.rs");
 
+/// Asked for the format of an exporter that is still loading in the background, Export As waits for it to install and
+/// opens on it. A built-in format opens while the exporter loads.
+#[test]
+fn export_as_waits_for_an_exporter_still_loading_only_when_its_format_is_asked_for() {
+    let id = "test.ui.exportloading";
+    let dir = std::env::temp_dir().join(format!("vectorcraft-ui-export-as-loading-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = tpl::echo_exporter(&tpl::exporter(id, r#"["tul"]"#, "{}"), Echo::Params);
+    std::fs::write(dir.join(format!("{id}.wasm")), wat::parse_str(module).unwrap()).unwrap();
+    // Whether the exporter loads before and after Export As opens on `format`, and the format shown.
+    let open = |format: &str| {
+        let (mut app, _) = app(1);
+        app.session.load_plugins_in_background(true);
+        app.session.attach_plugin_store(dir.clone());
+        let before = app.session.plugins_loading();
+        let opened = app.run("file.exportAs", json!({"format": format}));
+        let after = app.session.plugins_loading();
+        app.session.finish_plugin_loads();
+        vectorcraft_plugins::registry::remove(id);
+        opened.map(|_| (before, after, fields(&app)["format"].clone()))
+    };
+    let (exporter, built_in) = (open("tul"), open("svg"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(exporter.unwrap(), (true, false, json!(format!("plugin.{id}"))));
+    assert_eq!(built_in.unwrap(), (true, true, json!("svg")));
+}
+
 /// An exporter with parameters asks for them once the file is picked, and writes with them.
 #[test]
 fn an_exporter_with_parameters_asks_for_them_once_the_file_is_picked() {
