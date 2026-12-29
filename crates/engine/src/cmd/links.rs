@@ -6561,7 +6561,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     let mut written: Vec<String> = vec![];
     let mut reads = Vec::with_capacity(embedded.len());
     // Share written bytes among objects with the same buffer, MIME type, and profile setting.
-    let mut files: BTreeMap<(*const Vec<u8>, &str, bool), Arc<Vec<u8>>> = BTreeMap::new();
+    type FileKey<'a> = (*const Vec<u8>, &'a str, bool);
+    let mut files: BTreeMap<FileKey<'_>, Arc<Vec<u8>>> = BTreeMap::new();
     let wrote = embedded.iter().try_for_each(|(id, name, blob, inks, profile)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
