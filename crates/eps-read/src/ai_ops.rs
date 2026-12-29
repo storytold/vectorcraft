@@ -173,16 +173,37 @@ pub fn swatch_full_color(sw: &Swatch) -> Option<(Color, bool)> {
     Some((color, sw.spot))
 }
 
+/// The RGB color as written ([`as_written`]) that the tints of the CMYK spot swatch `name` are mixed
+/// from ([`Document::own_ink`]); `None` for any other swatch.
+pub fn rgb_ink(doc: &Document, name: &str) -> Option<Color> {
+    if doc.tint_sources.is_empty() || !matches!(full_color(doc, name)?, (Color::Cmyk { .. }, true)) {
+        return None;
+    }
+    doc.ink_color(name)?.tints.filter(|ink| matches!(ink, Color::Rgb { .. })).map(as_written)
+}
+
+/// Is `color`, a spot ink with an RGB color ([`rgb_ink`]) at `tint`, written with that RGB color: the
+/// full ink, or a tint of it that isn't in CMYK? The reader mixes a tint without the RGB color in CMYK.
+pub fn given_in_rgb(color: Color, tint: f32) -> bool {
+    tint >= 1.0 || !matches!(color, Color::Cmyk { .. })
+}
+
 /// `color` of an object of `doc`, linked to the swatch and tint `link`, in the document's color model
 /// ([`in_mode`]), as the reader reads it back from the editing data. In a CMYK document it reads a
-/// color linked to a global or spot swatch of an RGB color as a tint of that color's CMYK equivalent;
-/// a link to another such swatch keeps its color.
+/// color linked to a global or spot swatch of an RGB color as a tint of that color's CMYK equivalent,
+/// or a tint of a spot color, below 100%, as one of the RGB color. It reads an RGB tint of a CMYK spot
+/// swatch as a tint of the swatch's RGB color ([`rgb_ink`]), or of its CMYK color where it has none. A
+/// link to another such swatch keeps its color.
 pub fn linked_in_mode(doc: &Document, color: Color, link: Option<(&str, f32)>) -> Color {
     if doc.color_mode != ColorMode::Cmyk {
         return color;
     }
-    match link.and_then(|(name, tint)| Some((full_color(doc, name)?.0, tint))) {
-        Some((full @ Color::Rgb { .. }, tint)) => in_mode(full, doc.color_mode).tinted(tint),
+    match link.and_then(|(name, tint)| Some((full_color(doc, name)?, tint))) {
+        Some(((full @ Color::Rgb { .. }, true), tint)) if tint < 1.0 => as_written(full).tinted(tint),
+        Some(((full @ Color::Rgb { .. }, _), tint)) => in_mode(full, doc.color_mode).tinted(tint),
+        Some(((full @ Color::Cmyk { .. }, true), tint)) if tint < 1.0 && matches!(color, Color::Rgb { .. }) => {
+            link.and_then(|(name, _)| rgb_ink(doc, name)).unwrap_or(full).tinted(tint)
+        }
         Some(_) => color,
         None => in_mode(color, doc.color_mode),
     }

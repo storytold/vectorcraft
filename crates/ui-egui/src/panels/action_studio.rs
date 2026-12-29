@@ -58,8 +58,9 @@ pub struct ActionStudioUi {
     /// The number of entries played since the last announcement. The panel announces it in its own
     /// window after drawing. If the panel is hidden, `advance_playback` announces it.
     pub played: Option<usize>,
-    /// A command-type pause change to announce in the panel's window after drawing.
-    pause_notice: Option<String>,
+    /// A command-type pause change, or entries removed by unlocking, to announce in the panel's
+    /// window after drawing.
+    notice: Option<String>,
 }
 
 /// What screen readers hear when a playback of `count` entries ends.
@@ -575,41 +576,44 @@ fn pause_items(ui: &mut Ui, row: &Row, any_type_paused: bool, acts: &mut Vec<Act
 /// Changes the pause for entry `id`'s command type and queues a live region announcement.
 /// A type stays paused while any entry's pause field is set, so resuming clears them all.
 fn pause_type(app: &mut VectorcraftApp, id: u64, paused: bool) {
-    let (command, mut ids): (String, Vec<u64>) = {
+    let (command, before) = {
         let Some(live) = app.session.active().map(|st| &st.action_studio) else { return };
         let Some(entry) = live.find_entry(id) else { return };
-        let ids = if paused { vec![id] } else { all_entries(live).filter(|e| e.pause_type && e.command == entry.command).map(|e| e.id).collect() };
-        (entry.command.clone(), ids)
+        (entry.command.clone(), live.entry_count())
     };
-    // Clearing each flag applies the history limit, so make older entries removable first.
-    ids.sort_unstable();
-    for id in ids {
-        if let Err(e) = app.run("actionStudio.setPauseType", json!({ "id": id, "paused": paused })) {
-            app.status(e);
-            return;
-        }
+    if let Err(e) = app.run("actionStudio.setPauseType", json!({ "id": id, "paused": paused, "sameType": !paused })) {
+        app.status(e);
+        return;
     }
     let label = vectorcraft_engine::cmd::find_command(&command).map_or(command.as_str(), |spec| crate::i18n::t(spec.label));
     let said = if paused { tl!("Command type paused: {command}") } else { tl!("Command type no longer paused: {command}") };
-    app.ui.action_studio_ui.pause_notice = Some(crate::i18n::fmt(said, &[("command", label)]));
+    pause_notice(app, before, crate::i18n::fmt(said, &[("command", label)]));
 }
 
 /// Clears all command-type pauses and queues a live region announcement.
 fn resume_types(app: &mut VectorcraftApp) {
+    let before = entry_count(app);
     match app.run("actionStudio.clearPauseTypes", json!({})) {
-        Ok(_) => app.ui.action_studio_ui.pause_notice = Some(tl!("No command types are paused").to_string()),
+        Ok(_) => pause_notice(app, before, tl!("No command types are paused").to_string()),
         Err(e) => app.status(e),
     }
 }
 
-/// Draws the panel, handles its input, and announces playback and pause changes in its window.
+fn pause_notice(app: &mut VectorcraftApp, before: usize, notice: String) {
+    app.ui.action_studio_ui.notice = Some(match history_removal_notice(before, entry_count(app)) {
+        Some(removed) => format!("{notice}. {removed}"),
+        None => notice,
+    });
+}
+
+/// Draws the panel, handles input, and announces playback, pause changes and history removals.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     show_panel(app, ui);
     if !ui.is_sizing_pass() {
         if let Some(count) = app.ui.action_studio_ui.played.take() {
             announce(ui.ctx(), played_text(count), Politeness::Polite);
         }
-        if let Some(notice) = app.ui.action_studio_ui.pause_notice.take() {
+        if let Some(notice) = app.ui.action_studio_ui.notice.take() {
             announce(ui.ctx(), notice, Politeness::Polite);
         }
     }
@@ -997,9 +1001,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                     Lock::History => "history",
                     Lock::Full => "full",
                 };
-                if let Err(e) = app.run("actionStudio.setLock", json!({ "id": id, "lock": name })) {
-                    app.status(e);
-                }
+                set_lock(app, json!({ "id": id, "lock": name }));
             }
             Act::PauseType(id, paused) => pause_type(app, id, paused),
             Act::ResumeTypes => resume_types(app),
@@ -1347,12 +1349,32 @@ fn delete_selected(app: &mut VectorcraftApp, ids: &[u64]) {
 fn lock_selected(app: &mut VectorcraftApp, rows: &[Row], ids: &[u64]) {
     let any_unlocked = ids.iter().any(|id| rows.iter().find(|r| r.key == *id).is_some_and(|r| r.lock == Lock::None));
     let lock = if any_unlocked { "full" } else { "none" };
-    for id in ids {
-        if let Err(e) = app.run("actionStudio.setLock", json!({ "id": id, "lock": lock })) {
-            app.status(e);
-            return;
-        }
+    if ids.is_empty() {
+        return;
     }
+    set_lock(app, json!({ "items": ids, "lock": lock }));
+}
+
+/// Runs `actionStudio.setLock` and queues a live region announcement when unlocking made the
+/// history limit remove entries.
+fn set_lock(app: &mut VectorcraftApp, params: Value) {
+    let before = entry_count(app);
+    if let Err(e) = app.run("actionStudio.setLock", params) {
+        app.status(e);
+        return;
+    }
+    if let Some(notice) = history_removal_notice(before, entry_count(app)) {
+        app.ui.action_studio_ui.notice = Some(notice);
+    }
+}
+
+fn entry_count(app: &VectorcraftApp) -> usize {
+    app.session.active().map_or(0, |st| st.action_studio.entry_count())
+}
+
+fn history_removal_notice(before: usize, after: usize) -> Option<String> {
+    let removed = before.saturating_sub(after);
+    (removed > 0).then(|| crate::i18n::fmt(tl!("Entries removed by the history limit: {n}"), &[("n", &removed.to_string())]))
 }
 
 /// Group the selected entries, or ungroup the selected groups: whichever fits.
@@ -2743,6 +2765,83 @@ mod tests {
         assert_eq!(entry_ids(&app, "shape.rectangle"), [newer, older]);
         pause_type(&mut app, newer, false);
         assert_eq!(entry_ids(&app, "shape.rectangle"), [newer]);
+        assert_eq!(
+            app.ui.action_studio_ui.notice.as_deref(),
+            Some("Command type no longer paused: Rectangle. Entries removed by the history limit: 1")
+        );
+    }
+
+    /// A longer group name takes the list past its memory limit. The group ends with the second entry removed, which
+    /// makes enough room.
+    #[test]
+    fn resuming_a_command_type_keeps_a_newer_entry_of_another_command() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        let live = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().action_studio);
+        live.recording_paused = false;
+        let mut record = |command: &str| live.record(command.into(), command.into(), json!({ "data": "" })).unwrap();
+        let ids = [record("shape.rectangle"), record("shape.rectangle"), record("shape.rectangle"), record("shape.ellipse")];
+        let group = live.group_onto(ids[1], ids[0]).unwrap();
+        assert_eq!(live.group_onto(ids[2], ids[0]), Some(group));
+        let fill = ActionStudio::MAX_BYTES - live.bytes() - 1024;
+        assert!(live.set_params(ids[3], json!({ "data": "x".repeat(fill) })));
+        for &id in &ids[..3] {
+            assert!(live.set_pause_type(id, true));
+        }
+        assert!(live.rename(group, "n".repeat(8192)));
+        assert_eq!(live.entry_count(), 4);
+
+        pause_type(&mut app, ids[2], false);
+        let left: Vec<u64> = all_entries(&app.session.active().unwrap().action_studio).map(|e| e.id).collect();
+        assert_eq!(left, ids[2..]);
+        assert_eq!(
+            app.ui.action_studio_ui.notice.as_deref(),
+            Some("Command type no longer paused: Rectangle. Entries removed by the history limit: 2")
+        );
+    }
+
+    #[test]
+    fn unlocking_a_selection_keeps_the_newest_entry_at_the_history_limit() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        for x in [20, 90, 160] {
+            run(&mut app, "shape.rectangle", json!({ "x": x, "y": 20, "width": 60, "height": 60 }));
+        }
+        let ids = entry_ids(&app, "shape.rectangle");
+        let (oldest, middle, newest) = (ids[0], ids[1], ids[2]);
+        let group = run(&mut app, "actionStudio.group", json!({ "id": newest, "target": oldest }))["group"].as_u64().unwrap();
+        run(&mut app, "actionStudio.setLock", json!({ "items": [group, middle], "lock": "full" }));
+        run(&mut app, "actionStudio.setLimit", json!({ "limit": 1 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.app().ui.action_studio_ui.selection = Selection::new(vec![group, middle], Some(group), None);
+        panel.frame();
+        panel.click_role("Lock Selected Entries", Role::BUTTON);
+        panel.frame();
+        assert_eq!(entry_ids(&panel.app(), "shape.rectangle"), [newest], "the group with the oldest entry disbands around the newest");
+        let removals = |panel: &mut Panel| -> Vec<String> {
+            panel.take_said().into_iter().filter(|said| said.contains("removed by the history limit")).collect()
+        };
+        assert_eq!(removals(&mut panel), ["Entries removed by the history limit: 2"]);
+        run(&mut panel.app(), "actionStudio.setLock", json!({ "id": newest, "lock": "full" }));
+        set_lock(&mut panel.app(), json!({ "id": newest, "lock": "none" }));
+        panel.frame();
+        assert_eq!(removals(&mut panel), Vec::<String>::new(), "unlocking within the limit removes nothing");
+    }
+
+    #[test]
+    fn resuming_all_command_types_says_what_the_history_limit_removed() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let id = entry_ids(&app, "shape.rectangle")[0];
+        run(&mut app, "actionStudio.setPauseType", json!({ "id": id }));
+        run(&mut app, "actionStudio.setLimit", json!({ "limit": 0 }));
+        resume_types(&mut app);
+        assert!(entry_ids(&app, "shape.rectangle").is_empty());
+        assert_eq!(app.ui.action_studio_ui.notice.as_deref(), Some("No command types are paused. Entries removed by the history limit: 1"));
     }
 
     #[test]

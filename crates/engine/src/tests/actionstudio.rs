@@ -2,6 +2,7 @@
 //! renamed, locked, grouped, limited and played back.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::LiveNode;
 
 use crate::*;
 
@@ -152,6 +153,26 @@ fn an_entry_says_why_it_cannot_play_now() {
     s.execute("actionStudio.play", &json!({ "id": effect })).unwrap();
 }
 
+/// An entry recorded without `ids` for a command that is on in every document says that it needs a selection. A selected
+/// guide is enough for a transform.
+#[test]
+fn an_entry_recorded_without_ids_needs_a_selection() {
+    use crate::cmd::actionstudio::play_off_reason;
+
+    let mut s = session_with_doc();
+    let guide = s.execute("guide.add", &json!({ "vertical": true, "pos": 50 })).unwrap()["index"].clone();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("object.transform", &json!({ "matrix": [2, 0, 0, 2, 0, 0] })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 50 })).unwrap();
+    let entries = ["object.transform", "object.setProps"].map(|command| entry_id(&mut s, command));
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [None, None], "the rectangle is selected");
+    s.execute("select.none", &json!({})).unwrap();
+    let why = crate::cmd::has_selection(&s).unwrap_err();
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [Some(why.clone()), Some(why)]);
+    s.execute("guide.select", &json!({ "indexes": [guide] })).unwrap();
+    assert_eq!(play_off_reason(&s, entries[0]), None, "a transform moves a selected guide");
+}
+
 #[test]
 fn recording_pauses_stop_new_entries() {
     let mut s = session_with_doc();
@@ -175,6 +196,40 @@ fn recording_pauses_stop_new_entries() {
 }
 
 #[test]
+fn resuming_the_same_type_unticks_every_entry_of_it_and_no_other() {
+    let mut s = session_with_doc();
+    for x in [20, 90] {
+        s.execute("shape.rectangle", &json!({ "x": x, "y": 20, "width": 60, "height": 60 })).unwrap();
+    }
+    s.execute("paint.setFill", &json!({ "color": "#00ff00" })).unwrap();
+    let ticked = |s: &Session| -> Vec<(u64, bool)> {
+        let entry = |node: &LiveNode| match node {
+            LiveNode::Entry(e) => (e.id, e.pause_type),
+            LiveNode::Group(g) => panic!("no group was made: {g:?}"),
+        };
+        s.active().unwrap().action_studio.nodes.iter().map(entry).collect()
+    };
+    let ids: Vec<u64> = ticked(&s).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 3);
+    for id in &ids {
+        s.execute("actionStudio.setPauseType", &json!({ "id": id })).unwrap();
+    }
+    let all = [(ids[0], true), (ids[1], true), (ids[2], true)];
+    for refused in [
+        json!({ "id": ids[0], "sameType": true }),
+        json!({ "id": ids[0], "paused": true, "sameType": true }),
+        json!({ "id": ids[0], "paused": false, "sameType": "yes" }),
+        json!({ "id": 9999, "paused": false, "sameType": true }),
+    ] {
+        assert!(s.execute("actionStudio.setPauseType", &refused).is_err(), "{refused}");
+        assert_eq!(ticked(&s), all, "{refused}");
+    }
+    let reply = s.execute("actionStudio.setPauseType", &json!({ "id": ids[1], "paused": false, "sameType": true })).unwrap();
+    assert_eq!(reply, json!({ "id": ids[1], "paused": false }));
+    assert_eq!(ticked(&s), [(ids[0], false), (ids[1], false), (ids[2], true)]);
+}
+
+#[test]
 fn locks_limit_and_clear_hold_in_the_session() {
     let mut s = session_with_doc();
     for i in 0..4 {
@@ -193,6 +248,36 @@ fn locks_limit_and_clear_hold_in_the_session() {
     let live = list(&mut s);
     assert_eq!(live["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(live["nodes"][0]["name"], "Kept");
+}
+
+#[test]
+fn a_lock_is_set_on_several_items_at_once() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 30, "height": 30 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let ids = [entry_id(&mut s, "shape.rectangle"), entry_id(&mut s, "paint.setFill")];
+    for bad in [
+        json!({ "items": [] }),
+        json!({ "items": 1 }),
+        json!({ "items": [ids[0], "x"] }),
+        json!({ "items": [ids[0], 999] }),
+        json!({ "id": ids[0], "items": ids }),
+    ] {
+        let mut p = bad.clone();
+        p["lock"] = json!("full");
+        assert!(s.execute("actionStudio.setLock", &p).is_err(), "{bad}");
+    }
+    for params in [json!({ "items": ids }), json!({ "items": ids, "lock": "unknown" })] {
+        let err = s.execute("actionStudio.setLock", &params).unwrap_err();
+        let EngineError::BadParams { cmd, msg } = err else { panic!("unexpected error for {params}: {err}") };
+        assert_eq!(cmd, "actionStudio.setLock");
+        assert_eq!(msg, "`lock` must be none, history or full");
+    }
+    let locks = |s: &mut Session| list(s)["nodes"].as_array().unwrap().iter().map(|n| n["lock"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(locks(&mut s), ["none", "none"], "a refused call locks nothing");
+    let out = s.execute("actionStudio.setLock", &json!({ "items": ids, "lock": "full" })).unwrap();
+    assert_eq!(out, json!({ "items": ids, "lock": "full" }));
+    assert_eq!(locks(&mut s), ["full", "full"]);
 }
 
 #[test]

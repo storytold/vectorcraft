@@ -2558,7 +2558,7 @@ impl<'a> Scene<'a> {
     ) -> Option<vectorcraft_color::gradient::Padded> {
         let page = self.region;
         let (own, _) = g.runs_on_page(geom, area, page, g.has_ink_colors())?;
-        if g.links_two_inks()
+        if g.mixes_inks()
             && self.ink_stops(&own.gradient).is_none()
             && let Some(mut shown) =
                 vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|mix| g.runs_as(&mix, geom, area, page, mix.has_ink_colors()))

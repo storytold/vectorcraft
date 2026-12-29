@@ -585,6 +585,44 @@ fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     assert!(peek::edge_panels(&mirrored, peek::Edge::Right).is_empty());
 }
 
+/// A layout saved while a panel that no longer exists was closed together with Layers: Layers reopens without it, from
+/// the Window menu and with the panel shortcut, which reopens the tabs it hid.
+#[test]
+fn a_tab_closed_together_with_a_removed_panel_reopens_without_it() {
+    for removed in REMOVED_PANELS {
+        let mut h = Harness::new();
+        // Which column Layers is in.
+        let column = |h: &Harness| column_panels(&h.layout()).iter().position(|panels| panels.contains(&"layers".to_string()));
+        let before = column(&h);
+        hide_group(&mut h.app, "layers").unwrap();
+        let hidden = &h.app.ui.docking_hidden_groups;
+        assert!(hidden[0].contains(&"libraries".to_string()), "{hidden:?}");
+        // The removed panel stands where Libraries was.
+        let mut saved = serde_json::to_value(&h.app.ui).unwrap();
+        for key in ["dock", "docking_hidden_groups"] {
+            let text = saved[key].to_string().replace("\"libraries\"", &format!("\"{removed}\""));
+            assert!(text.contains(removed), "{key}");
+            saved[key] = serde_json::from_str(&text).unwrap();
+        }
+        let load = || serde_json::from_value::<UiState>(saved.clone()).unwrap().sanitized();
+        for with_shortcut in [false, true] {
+            h.app.ui = load();
+            let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
+            let hidden = hidden.as_array().unwrap();
+            assert!(hidden.contains(&json!("layers")) && !hidden.contains(&json!(removed)), "{hidden:?}");
+            if with_shortcut {
+                restore_hidden_group(&mut h.app, "layers").unwrap();
+            } else {
+                h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+            }
+            let layout = h.layout();
+            assert!(layout.contains(&"layers".to_string()), "{removed}, shortcut {with_shortcut}");
+            assert_eq!(column(&h), before, "{removed}, shortcut {with_shortcut}: back in its column");
+            assert!(!layout.contains(&removed.to_string()), "{removed}, shortcut {with_shortcut}");
+        }
+    }
+}
+
 #[test]
 fn a_library_panel_opens_renames_and_closes() {
     let mut h = Harness::new();

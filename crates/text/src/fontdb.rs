@@ -72,7 +72,7 @@ pub use face::{DecorationMetrics, FALLBACK_FAMILY, FontFace, IcfMargins, Outline
 #[cfg(test)]
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
-pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, LigatureText, Substitution, SubstitutionKind};
 pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,10 +82,11 @@ pub use names::THAI_FAMILIES;
 #[cfg(test)]
 use names::{family_names, norm, pick_native_label};
 pub use opened::OpenedFont;
+pub(crate) use scan::MAX_FACES;
+#[cfg(test)]
+use scan::enumerate_faces;
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) use scan::file_face_names_within;
-#[cfg(test)]
-use scan::{MAX_FACES, enumerate_faces};
 pub use scan::{is_font_file, is_suitcase};
 pub use stylistic_sets::StylisticSet;
 #[cfg(test)]

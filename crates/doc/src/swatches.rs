@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Paint, Swatch, tint_percent};
+use vectorcraft_color::gradient::TintSource;
+use vectorcraft_color::swatch::{InkColor, REGISTRATION};
+use vectorcraft_color::{Color, Gradient, GradientStop, Paint, Swatch, tint_percent};
 
 use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
@@ -91,6 +92,50 @@ impl Document {
             _ => None,
         }
     }
+    /// [`Document::own_ink`] of the swatch `name`; `None` where [`Document::global_color`] is.
+    pub fn ink_color(&self, name: &str) -> Option<InkColor> {
+        self.own_ink(self.swatch(name)?)
+    }
+    /// [`Document::own_color`] of `w`, a swatch of this document, with the RGB color its tints are mixed
+    /// from. Only an RGB source counts, for a spot swatch in a CMYK document that still has the
+    /// color the source was given with.
+    pub fn own_ink(&self, w: &Swatch) -> Option<InkColor> {
+        let color = self.own_color(w)?;
+        let source = self
+            .tint_sources
+            .get(&w.name)
+            .filter(|s| w.spot && self.color_mode == crate::ColorMode::Cmyk && s.shown == color && matches!(s.ink, Color::Rgb { .. }));
+        Some(InkColor { color, tints: source.map(|s| s.ink) })
+    }
+    /// Mix the tints of the spot swatch `name` from the RGB color `ink` for as long as the swatch keeps
+    /// the color it has now. Only a spot swatch with its own color and an RGB source qualifies: returns
+    /// false and changes nothing for any other.
+    pub fn set_tint_source(&mut self, name: &str, ink: Color) -> bool {
+        if !matches!(ink, Color::Rgb { .. }) {
+            return false;
+        }
+        let Some(shown) = self.swatch(name).filter(|w| w.spot).and_then(|w| self.own_color(w)) else { return false };
+        self.tint_sources.insert(name.to_string(), TintSource { shown, ink });
+        true
+    }
+    /// Give each stop of `g` the source of its swatch's tints ([`InkColor::stop_source`]), or none where
+    /// its color is not the swatch's at its tint. Returns whether a stop changed.
+    pub fn source_stops(&self, g: &mut Gradient) -> bool {
+        if self.tint_sources.is_empty() && g.stops.iter().all(|s| s.tints.is_none()) {
+            return false;
+        }
+        let mut changed = false;
+        for s in &mut g.stops {
+            let source = self.stop_source(s);
+            changed |= s.tints != source;
+            s.tints = source;
+        }
+        changed
+    }
+    /// The source of the tints of gradient stop `s` that [`Document::source_stops`] gives it.
+    pub fn stop_source(&self, s: &GradientStop) -> Option<TintSource> {
+        self.ink_color(s.swatch.as_deref()?)?.stop_source(s)
+    }
     /// The colour art linked to a swatch of `color` shows and prints from: a Lab spot colour is
     /// its working-CMYK equivalent when the Spot Colors options use CMYK values
     /// ([`Document::spot_use_lab`] off); any other colour is itself.
@@ -116,7 +161,7 @@ impl Document {
     /// Tint `tint` (0..1) of global swatch `name` as a solid paint linked to it.
     pub fn tint_paint(&self, name: &str, tint: f32) -> Option<Paint> {
         let tint = tint.clamp(0.0, 1.0);
-        Some(Paint::Solid { color: self.global_color(name)?.tinted(tint), swatch: Some(name.to_string()), tint })
+        Some(Paint::Solid { color: self.ink_color(name)?.tinted(tint), swatch: Some(name.to_string()), tint })
     }
     /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing). Several
     /// swatches can have one name in an opened file; the name stands for the first, as in
@@ -752,7 +797,75 @@ mod tests {
     use crate::Appearance;
 
     fn linked(color: Color, name: &str) -> Paint {
-        Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 }
+        linked_at(color, name, 1.0)
+    }
+
+    fn linked_at(color: Color, name: &str, tint: f32) -> Paint {
+        Paint::Solid { color, swatch: Some(name.into()), tint }
+    }
+
+    /// The tints of a spot swatch are mixed from its RGB color only in a CMYK document and while the
+    /// swatch is a spot color in the color the RGB one was given with.
+    #[test]
+    fn a_tint_source_counts_only_for_the_spot_color_it_was_given_with() {
+        let (cmyk, rgb) = (Color::cmyk(0.8, 0.3, 0.0, 0.1), Color::rgb(0.1, 0.4, 0.9));
+        let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
+        for (name, spot) in [("Harbor", true), ("House", false)] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(cmyk), global: true, spot });
+            assert_eq!(d.set_tint_source(name, rgb), spot, "{name}");
+        }
+        assert!(!d.set_tint_source("Missing", rgb));
+        assert!(!d.set_tint_source("Harbor", Color::lab(50.0, 20.0, 10.0)), "the RGB source stays");
+        assert_eq!(d.tint_sources.keys().collect::<Vec<_>>(), ["Harbor"], "a process color takes none");
+        assert_eq!(d.tint_paint("Harbor", 0.5).unwrap(), linked_at(rgb.tinted(0.5), "Harbor", 0.5));
+        assert_eq!(d.tint_paint("Harbor", 1.0).unwrap(), linked(cmyk, "Harbor"), "the full ink stays in CMYK");
+        assert_eq!(d.tint_paint("House", 0.5).unwrap(), linked_at(cmyk.tinted(0.5), "House", 0.5));
+
+        let scaled = Some(cmyk.tinted(0.5));
+        let half = |d: &Document| d.tint_paint("Harbor", 0.5).unwrap().color();
+        let mut in_rgb = d.clone();
+        in_rgb.color_mode = crate::ColorMode::Rgb;
+        assert_eq!(half(&in_rgb), scaled, "an RGB document");
+        let mut process = d.clone();
+        process.swatch_mut("Harbor").unwrap().spot = false;
+        assert_eq!(half(&process), scaled, "a process color");
+        let green = Color::cmyk(0.6, 0.0, 0.9, 0.0);
+        d.swatch_mut("Harbor").unwrap().paint = Paint::solid(green);
+        assert_eq!(half(&d), Some(green.tinted(0.5)), "another color");
+    }
+
+    #[test]
+    fn a_non_rgb_tint_source_is_ignored() {
+        let cmyk = Color::cmyk(0.8, 0.3, 0.0, 0.1);
+        let ink = Color::lab(50.0, 20.0, 10.0);
+        let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+        d.set_tint_source("Harbor", ink);
+        assert!(d.tint_sources.is_empty());
+        d.tint_sources.insert("Harbor".into(), TintSource { shown: cmyk, ink });
+        assert_eq!(d.tint_paint("Harbor", 0.5), Some(linked_at(cmyk.tinted(0.5), "Harbor", 0.5)));
+    }
+
+    /// Stops take the source of their swatch's tints where they show the swatch's color at their tint.
+    #[test]
+    fn stops_take_the_source_of_their_swatch() {
+        use vectorcraft_color::{GradientKind, GradientStop};
+
+        let (cmyk, rgb) = (Color::cmyk(0.8, 0.3, 0.0, 0.1), Color::rgb(0.1, 0.4, 0.9));
+        let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+        let stop = |at, color, tint| GradientStop { swatch: Some("Harbor".into()), tint, ..GradientStop::new(at, color) };
+        let mut g =
+            Gradient::new(GradientKind::Linear, vec![stop(0.0, cmyk, 1.0), stop(0.5, rgb.tinted(0.5), 0.5), stop(1.0, cmyk.tinted(0.2), 0.2)]);
+        assert!(!d.source_stops(&mut g), "without a source");
+        d.set_tint_source("Harbor", rgb);
+        assert!(d.source_stops(&mut g));
+        assert_eq!(g.stops.iter().map(GradientStop::tint_source).collect::<Vec<_>>(), [Some(rgb), Some(rgb), None], "a stop in another color");
+        assert!(!d.source_stops(&mut g), "nothing more to change");
+        d.tint_sources = Default::default();
+        assert!(d.source_stops(&mut g));
+        assert_eq!(g.stops.len(), 3);
+        assert!(g.stops.iter().all(|s| s.tints.is_none()), "the source is gone");
     }
 
     /// A name stands for its first swatch, which is an ungrouped one before one in a color group.

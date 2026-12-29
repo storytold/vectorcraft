@@ -242,8 +242,8 @@ pub(crate) struct Shaping {
     pub(crate) shaper: harfrust::ShaperData,
     /// [`FontFace::variations`] for the shaper (advances, kerning, feature variations).
     pub(crate) instance: Option<harfrust::ShaperInstance>,
-    /// The copy of the font file the face is shaped from when its `kern` table's pairs are out of
-    /// order. Everything else (outlines, embedding, packaging) reads the font's own bytes.
+    /// The copy of the font file the face is shaped from when its tables or its `kern` table's pairs
+    /// are out of order. Everything else (outlines, embedding, packaging) reads the font's own bytes.
     sorted_kern: Option<Arc<super::kern_order::SortedKern>>,
 }
 
@@ -426,7 +426,7 @@ impl FontFace {
     pub(crate) fn shaping(&self) -> Option<&Shaping> {
         self.shaping.get_or_init(|| Shaping::of(&self.bytes, self.index, &self.variations)).as_ref()
     }
-    /// The face as the shaper reads it: from the copy with sorted `kern` pairs when it has one, as
+    /// The face as the shaper reads it: from the sorted copy ([`Shaping`]) when it has one, as
     /// [`Self::shaping`] and the shaping plans were made.
     pub(crate) fn hb(&self) -> Option<harfrust::FontRef<'_>> {
         let sorted_kern = self.shaping()?.sorted_kern.as_ref();
