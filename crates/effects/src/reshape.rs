@@ -7323,6 +7323,14 @@ fn plain_piece(leaf: &Node, items: Vec<AppearanceItem>) -> Node {
     p
 }
 
+/// Does `frame`, the frame or path of type ([`Node::type_path_shape`]), draw anything: with a fill or
+/// stroke that does, an effect that paints without them, or Crop Marks? A blur on a frame without
+/// them draws nothing.
+pub fn type_path_draws(frame: &Node) -> bool {
+    let a = &frame.appearance;
+    a.items.iter().any(crate::draws) || crate::raster::paints_without_input(&a.effects) || crate::has_crop_marks(frame) || has_painted_effects(frame)
+}
+
 /// Is `n` drawn through art other than its own shape, so that no image of it is placed: with a 3D
 /// effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints what it
 /// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`])?
@@ -7334,14 +7342,7 @@ pub(crate) fn places_no_image(n: &Node) -> bool {
     let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
     let rasterizes = |fx: &[Effect]| fx.iter().any(|e| e.visible && e.id == crate::RASTERIZE);
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let apart = |frame: Node| {
-        let a = &frame.appearance;
-        (!a.is_basic() || a.items.iter().any(brushed))
-            && (a.items.iter().any(crate::draws)
-                || crate::raster::paints_without_input(&a.effects)
-                || crate::has_crop_marks(&frame)
-                || has_painted_effects(&frame))
-    };
+    let apart = |frame: Node| (!frame.appearance.is_basic() || frame.appearance.items.iter().any(brushed)) && type_path_draws(&frame);
     (instance && (active_fill(n).is_some_and(|f| rasterizes(&f.effects)) || active_stroke(n).is_some_and(|s| rasterizes(&s.effects))))
         || n.type_path_shape().is_some_and(apart)
         || crate::has_solid(n)

@@ -2087,8 +2087,9 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         strip_raster(&mut v, false);
         return staged_image(out, n, v, report);
     }
+    // A frame that draws nothing stays with its text, whose image keeps its place.
     if n.visible
-        && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
+        && n.type_path_shape().is_some_and(|shape| effects::type_path_draws(&shape) && needs(&shape, report.which))
         && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
@@ -3274,6 +3275,39 @@ mod tests {
             assert!(has_image, "character paint becomes an image; stroke={stroke}");
             assert!(keeps_glyph_clip, "clipped art stays inside the glyph outlines; stroke={stroke}");
         }
+    }
+
+    /// The Rasterize image of area type is turned with the type by the Transform effect after it when the
+    /// blurred frame has only a hidden fill.
+    #[test]
+    fn a_blurred_frame_that_draws_nothing_leaves_the_image_of_its_text_in_place() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Effect};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let area = json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"});
+        let id = vectorcraft_doc::NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let text = doc.node_mut(id).unwrap();
+        text.appearance.effects =
+            vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), fx("distort.transform", json!({"rotate": 30}))];
+        let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+        let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        frame.fill_mut().unwrap().visible = false;
+        frame.effects.push(fx("blur.gaussian", json!({"radius": 3})));
+        t.type_path_paint = Some(Box::new(frame));
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let staged = super::staged_document(&doc, &mut report).unwrap();
+        let (mut texts, mut turned) = (0, 0);
+        staged.walk(|n| match &n.kind {
+            NodeKind::Text(_) => texts += 1,
+            NodeKind::Image(im) => turned += usize::from(im.xf.as_coeffs()[1].abs() > 1e-3),
+            _ => {}
+        });
+        assert_eq!((texts, turned), (0, 1));
     }
 
     /// The groups that stand in for a symbol instance while its raster effects become images and

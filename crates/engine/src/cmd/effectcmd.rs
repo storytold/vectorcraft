@@ -3309,12 +3309,15 @@ pub(crate) fn has_seeded_frame(n: &Node) -> bool {
 
 /// `n` with an object in it that expands differently from the rest made into parts that expand as
 /// ordinary artwork do: type whose frame expands becomes a group of the frame and the characters,
-/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]) or one image holds both
-/// ([`rasterfx::image_needs_frame`], [`rasterfx::rows_over_budget`]). The clipping path of a clip group
+/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]), one image holds both
+/// ([`rasterfx::image_needs_frame`], [`rasterfx::rows_over_budget`]), or the frame draws nothing and
+/// Transform effects place the image of the characters. The clipping path of a clip group
 /// becomes its region and the art of what it paints ([`expanded_clipping`]), with the id of that
 /// clipping path.
 fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
-    if n.type_path_shape().is_some_and(|frame| expandable(&frame)) && !rasterfx::image_needs_frame(n) && !rasterfx::rows_over_budget(d, n) {
+    let places_image = || effects::rasterize_stage(n).is_some() || effects::placed_image_group(n).is_some();
+    let apart = |frame: Node| expandable(&frame) && (effects::type_path_draws(&frame) || !places_image());
+    if n.type_path_shape().is_some_and(apart) && !rasterfx::image_needs_frame(n) && !rasterfx::rows_over_budget(d, n) {
         return Some((effects::separate_type_path(d, n)?, None));
     }
     let clip = n.clipping_path()?.id;

@@ -5514,6 +5514,67 @@ fn discarded_blend_steps_leave_copy_room_for_the_keys() {
     assert!(copies.anchors > 0 && !copies.left_out, "{copies:?}");
 }
 
+/// Steps that could be made but hold more anchors than the limit give way to the Transform copy of a key,
+/// which fits without them. The blend is then counted as one without its steps. With room for the steps
+/// they stay, and without room for the copy the key has none.
+#[test]
+fn blend_steps_past_the_copy_limit_give_way_to_the_copies_of_the_keys() {
+    let copied = with_effects(blue_square(820, 10.0), &[("distort.transform", json!({"moveV": 60, "copies": 1}))]);
+    let own = vectorcraft_doc::live::own_anchors(&copied);
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+    let children = vec![Arc::new(copied), Arc::new(blue_square(830, 250.0))];
+    let d = doc_with(Node::new(NodeId(810), NodeKind::Blend { children, spec: Box::new(spec) }));
+    let baked = |limit: usize| {
+        let before = blend_steps_left_out();
+        let (out, copies) = with_copied_anchor_limit(limit, || bake(&d, None).unwrap());
+        let blend = out.node(NodeId(810)).unwrap();
+        let first = matches!(blend.kind, NodeKind::Blend { .. }).then(|| blend.children().unwrap()[0].geometric_bounds().unwrap().height());
+        (first.map(|h| h > 60.0), blend_steps_left_out() - before, copies.anchors, copies.left_out)
+    };
+    assert_eq!(baked(own), (Some(true), 1, own, false), "room for the copy of the key");
+    assert_eq!(baked(own - 1), (Some(false), 1, 0, true), "room for no copy");
+    let (first, lost, _, left_out) = baked(usize::MAX);
+    assert_eq!((first, lost, left_out), (None, 0, false), "room for everything");
+}
+
+/// Blends whose steps give way to the copies of their keys leave later objects the rest of the limit:
+/// each of five blends and the square after them has its copy.
+#[test]
+fn blend_steps_that_give_way_leave_room_for_the_copies_of_later_objects() {
+    let copied = |id, x| with_effects(blue_square(id, x), &[("distort.transform", json!({"moveV": 60, "copies": 1}))]);
+    let own = vectorcraft_doc::live::own_anchors(&copied(900, 0.0));
+    let mut d = doc_with(copied(900, 0.0));
+    let layer = d.layers[0].id;
+    for i in 0..5 {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(10), ..Default::default() };
+        let children = vec![Arc::new(copied(820 + i, 10.0)), Arc::new(blue_square(830 + i, 250.0))];
+        d.insert(Some(layer), 0, Node::new(NodeId(810 + i), NodeKind::Blend { children, spec: Box::new(spec) })).unwrap();
+    }
+    let (_, copies) = with_copied_anchor_limit(6 * own, || bake(&d, None).unwrap());
+    assert_eq!((copies.anchors, copies.left_out), (6 * own, false));
+}
+
+/// Type that a Transform effect on its group copies is one element of a knockout group around them, with
+/// the data of the type on it, so a writer that takes plain groups apart there still writes the data.
+#[test]
+fn copied_type_in_a_knockout_group_is_one_element_with_its_data() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let data = vec![("part".to_owned(), "label".to_owned())];
+    let mut text = type_node(50);
+    text.edit_attrs(|a| a.data = data.clone());
+    let mut inner = Node::group(NodeId(52), vec![Arc::new(text)]);
+    inner.appearance.effects.push(fx("distort.transform", json!({"moveH": 200, "copies": 1})));
+    let mut outer = Node::group(NodeId(53), vec![Arc::new(inner)]);
+    outer.knockout = Knockout::On;
+    let out = bake_document(&doc_with(outer)).unwrap();
+    assert_eq!(type_origins(&out).len(), 2, "the copies stay type");
+    let elements = Node::knockout_elements(out.node(NodeId(53)).unwrap().children().unwrap());
+    let written: Vec<_> = elements.iter().map(|n| n.extras().attrs.as_deref().map(|a| a.data.clone())).collect();
+    assert_eq!(written, [Some(data)]);
+}
+
 #[test]
 fn blend_steps_that_exceed_the_copy_limit_leave_baked_keys() {
     let children = vec![Arc::new(wide(blue_square(820, 10.0))), Arc::new(wide(blue_square(830, 250.0)))];
