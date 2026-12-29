@@ -9088,8 +9088,9 @@ impl StepCount {
 
     /// What each step between each pair of `keys` makes ([`Self::step`]), `want[i]` of them asked for
     /// between pair `i`. `keep` gets each pair prepared to weigh its turned strokes, with its place.
-    /// A pair is not prepared when it makes no steps, as it has none asked for or the budget, less
-    /// the `inside` steps the keys make, leaves it none, or when its turned strokes cost nothing.
+    /// A pair is not prepared when its turned strokes cost nothing. One that makes no steps, as it has
+    /// none asked for or the budget, less the `inside` steps the keys make, leaves it none, counts 1
+    /// without its strokes being read.
     fn steps(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, want: &[usize], inside: usize, mut keep: impl FnMut(usize, Lerp)) -> Vec<usize> {
         let stored = stored_matches(keys, spec);
         // Each step weighs at least 1, so a pair's share ([`fit_steps`]) is 0 when the room split by
@@ -9101,7 +9102,10 @@ impl StepCount {
             .map(|(i, w)| match w {
                 [a, b] => {
                     let drawn = want.get(i).is_some_and(|&n| n > 0 && n as u128 * room >= least);
-                    let turned = (drawn && turning_can_cost(a, b)).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+                    if !drawn {
+                        return 1;
+                    }
+                    let turned = turning_can_cost(a, b).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
                     let made = self.step(a, b, turned.as_ref().map_or(StepStrokes::Own, StepStrokes::Turned));
                     if let Some(pair) = turned {
                         keep(i, pair);

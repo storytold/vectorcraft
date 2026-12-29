@@ -614,7 +614,8 @@ fn laid_as_drawn(
     let mut layouts: Vec<(BlendSpec, Vec<Node>)> = Vec::with_capacity(2);
     // Every step holds the blends of the key it copies: their steps are counted, by what is in them,
     // for both layouts before any of them is laid out, as a turned step can hold another number of
-    // them. A blend without room for those of both takes nothing for them.
+    // them. A blend without room for those of both takes nothing for them but the pairs prepared to
+    // count them.
     let mut inner = 0;
     for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
         let spec = BlendSpec { orientation, ..spec.clone() };
@@ -622,6 +623,7 @@ fn laid_as_drawn(
         laid.iter_mut().for_each(measure_type_in);
         count_laid(laid.len());
         if nested {
+            pay_for_inner_pairs(&laid, inner, budget)?;
             inner += nested_cost(&laid, budget.saturating_sub(inner))?;
         }
         layouts.push((spec, laid));
@@ -1411,18 +1413,23 @@ pub fn holds_blend(n: &Node) -> bool {
 /// How many objects the steps of the blends in the steps `laid` of a blend count as, once, by what is
 /// in them ([`InnerSteps`], in units of [`OBJECT_WORK`]), without laying one out. `None` when it is
 /// more than `budget`. The objects of `laid` are counted already, but a blend that holds others goes
-/// through theirs too, so its objects count again for each level of blends in it. So do the pairs
-/// prepared to count the steps, twice for each blend they are in ([`InnerSteps::of`]). That is counted
+/// through theirs too, so its objects count again for each level of blends in it. That is counted
 /// first: past the budget, no step is.
 pub fn nested_cost(laid: &[Node], budget: usize) -> Option<usize> {
     let within = |work: usize| Some(work.div_ceil(OBJECT_WORK)).filter(|cost| *cost <= budget);
-    let before_steps = |n: &Node| {
-        let prepared = inner_pairs_work(n, 0, |levels| levels.saturating_mul(2));
-        object_work(n).saturating_mul(blend_levels(n).saturating_sub(1)).saturating_add(prepared)
-    };
-    let again = laid.iter().map(before_steps).fold(0, usize::saturating_add);
+    let again = laid.iter().map(|n| object_work(n).saturating_mul(blend_levels(n).saturating_sub(1))).fold(0, usize::saturating_add);
     within(again)?;
     within(laid.iter().map(|n| InnerSteps::of(n).work).fold(again, usize::saturating_add))
+}
+
+/// Take the pairs that [`nested_cost`] prepares to count the inner steps of `laid` from `budget`: each
+/// counts twice for each blend it is in ([`InnerSteps::of`]). `None`, taking nothing, when that leaves
+/// less than `kept`.
+fn pay_for_inner_pairs(laid: &[Node], kept: usize, budget: &mut usize) -> Option<()> {
+    let twice = |levels: usize| levels.saturating_mul(2);
+    let work = laid.iter().map(|n| inner_pairs_work(n, 0, twice)).fold(0, usize::saturating_add);
+    *budget = budget.checked_sub(work.div_ceil(OBJECT_WORK)).filter(|left| *left >= kept)?;
+    Some(())
 }
 
 /// How many blends deep `n` is: 0 without one.
@@ -4801,7 +4808,11 @@ mod tests {
             Arc::new(Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..BlendSpec::default() }) }))
         };
         let dense = blend(9, keys.clone(), BlendSpacing::Steps(3));
-        assert_eq!([326, 325].map(|room| nested_cost(std::slice::from_ref(&*dense), room)), [Some(326), None]);
+        let pay = |mut budget: usize, kept: usize| {
+            let paid = pay_for_inner_pairs(std::slice::from_ref(&*dense), kept, &mut budget).is_some();
+            (paid, budget)
+        };
+        assert_eq!([pay(131, 0), pay(130, 0), pay(200, 69), pay(200, 70)], [(true, 0), (false, 130), (true, 69), (false, 200)]);
         let far = |id: u64, inner: Arc<Node>| blend(id, vec![inner, zigzag(id * 10, 60.0, 4)], BlendSpacing::Distance(1e6));
         let deep = far(12, far(11, zigzag(7, 0.0, 4)));
         let beside = Node::group(NodeId(8), vec![dense, deep]);
