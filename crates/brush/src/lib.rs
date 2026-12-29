@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -2568,7 +2568,7 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
     if n.blend != BlendMode::Normal {
         return;
     }
-    if (n.isolate || n.knockout == Knockout::On || makes_pixels(&n.appearance.effects)) && !art_knocks_out(n, discards_white) {
+    if (n.isolate || n.knocks_out(false) || makes_pixels(&n.appearance.effects)) && !art_knocks_out(n, discards_white) {
         n.blend = BlendMode::Darken;
         return;
     }

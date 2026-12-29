@@ -319,6 +319,9 @@ pub struct Renderer {
     /// [`Self::placed_art`] did not keep, evaluations of live objects and effect art that their
     /// caches did not keep, and brush art that the brush cache did not keep.
     made_again: bool,
+    /// Whether the art being drawn is that of a brush on a stroke that shows overprinting: the inline graphics
+    /// and color glyphs of its type then darken what is below them ([`Self::draw_type_picture`]).
+    brush_overprints: bool,
     /// How many outlines of such art `strokes` has been given since they were last let go
     /// ([`Self::forget_made`]).
     made_strokes: usize,

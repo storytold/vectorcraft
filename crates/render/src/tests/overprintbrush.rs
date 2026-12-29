@@ -4,7 +4,8 @@
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Node, NodeId, StrokeLayer};
+use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -180,6 +181,48 @@ fn pixels_in_overprinting_brush_art_leave_the_inks_below_them() {
             assert_eq!([on_magenta, on_spot].map(|v| v.map(|ink| close(ink, 0.0))), [[true; 4]; 2], "{id}, on the group {on_group}: white");
         }
     }
+}
+
+/// An inline symbol in the type of a brush darkens what is below it, as a symbol instance in the brush does.
+#[test]
+fn an_inline_symbol_in_overprinting_brush_art_leaves_the_inks_below_it() {
+    let typed = |_: Node| {
+        let style = CharStyle { size: 60.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(0.0, 60.0), "", style.clone());
+        text.runs[0] = TextRun::inline(InlineArt::new("Dot"), style);
+        let art = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
+        BrushKind::Scatter(Scatter { art, spacing: (100.0, 100.0), ..Default::default() })
+    };
+    let mut d = under_brush(typed, cmyk(0.0, 0.0, 0.0, 0.0));
+    let dot = filled(906, Rect::new(0.0, 0.0, 60.0, 60.0), cmyk(0.0, 0.0, 1.0, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    // The least and most ink of a plate on the left and right half, away from the edge between them.
+    let range = |plate: &str| {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.to_string()]), ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+        let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        [0..48, 52..100].map(|columns| {
+            let ink = || columns.clone().flat_map(|x| (0..100).map(move |y| (x, y))).map(|(x, y)| 255 - shown.pixel(x, y)[0]);
+            (ink().min().unwrap(), ink().max().unwrap())
+        })
+    };
+    assert_eq!(range("Yellow").map(|(_, most)| most), [255; 2], "the symbol shows on both halves");
+    assert_eq!(range("Magenta")[0], (255, 255), "over the magenta");
+    assert_eq!(range("Red Ink")[1], (255, 255), "over the spot color");
+}
+
+/// The knockout setting has no effect on a path, whose paints overprint each other all the same.
+#[test]
+fn a_path_with_the_knockout_setting_in_overprinting_brush_art_overprints_paint_by_paint() {
+    let two_fills = |n: Node| {
+        let mut path = Node::clone(&n.children().unwrap()[0]);
+        path.appearance.items.push(AppearanceItem::Fill(FillLayer::new(cmyk(0.0, 0.0, 1.0, 0.0))));
+        path.knockout = Knockout::On;
+        art(path)
+    };
+    let d = under_brush(two_fills, cmyk(0.0, 0.0, 0.0, 0.0));
+    let on_magenta = [100.0, 100.0, 50.0, 0.0];
+    assert_eq!(inks(&mut Renderer::new(), &d), [on_magenta, on_magenta, [0.0, 100.0, 50.0, 100.0]]);
 }
 
 /// An isolated group starts from nothing, so its members can't darken the art below it. Its picture does.

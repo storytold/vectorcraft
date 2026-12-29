@@ -89,9 +89,20 @@ impl Renderer {
             };
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
-            self.draw_placed_art(ctx, &frame, &node, kept);
+            self.draw_type_picture(ctx, &frame, &mut |r, ctx, f| r.draw_placed_art(ctx, f, &node, kept));
         }
         self.inline_depth -= 1;
+    }
+
+    /// `draw` an inline graphic or a color glyph of type, which has paints of its own. In the art of a brush on an
+    /// overprinting stroke it darkens what is below it as one picture, as a symbol instance in that art does.
+    fn draw_type_picture(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut crate::group::Content) {
+        if self.brush_overprints && proof::overprints(f.opts) {
+            let darken = crate::group::Composite { blend: vectorcraft_color::BlendMode::Darken, ..Default::default() };
+            self.group(ctx, f, darken, draw);
+        } else {
+            draw(self, ctx, f);
+        }
     }
 
     /// Symbol art `art` as an instance or an inline graphic draws it ([`place`]), and whether it is
@@ -372,11 +383,11 @@ impl Renderer {
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
             for (image, to_text) in images.of(i) {
                 overprint(ctx, false);
-                self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
+                self.draw_type_picture(ctx, f, &mut |r, ctx, f| r.draw_glyph_image(ctx, f, image, t.xf * *to_text));
             }
             for art in colours.of(i) {
                 overprint(ctx, false);
-                self.draw_colour_glyph(ctx, f, art, t.xf);
+                self.draw_type_picture(ctx, f, &mut |r, ctx, f| r.draw_colour_glyph(ctx, f, art, t.xf));
             }
             let path = g.run(i);
             let path = path.as_ref();

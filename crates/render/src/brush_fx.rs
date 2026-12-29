@@ -661,7 +661,12 @@ impl Renderer {
             let blend = if shows_overprinting(f, st) { vectorcraft_color::BlendMode::Normal } else { st.blend };
             (pieces, kept, blend)
         };
-        let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
+        let shows_overprints = f.brush_plate.is_none() && shows_overprinting(f, st);
+        let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
+            let outer = std::mem::replace(&mut r.brush_overprints, shows_overprints);
+            r.draw_brush_pieces(c, fr, &pieces, kept);
+            r.brush_overprints = outer;
+        };
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
             self.render_queued(ctx);
             // On a drawn PostScript plate, brush art that overprints by itself shows the ink below too.

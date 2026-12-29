@@ -1859,11 +1859,14 @@ impl Renderer {
     /// copy of the art of a placed file (`kept`: kept between frames, see [`Self::draw_kept_node`]).
     pub(crate) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
         let outer = std::mem::replace(&mut self.made_again, !kept);
+        // The type in a symbol is part of that symbol's picture, not of a brush's art.
+        let brush = std::mem::take(&mut self.brush_overprints);
         if kept {
             self.draw_kept_node(ctx, f, art);
         } else {
             self.draw_forced_arc(ctx, f, art);
         }
+        self.brush_overprints = brush;
         self.made_again = outer;
     }
 
