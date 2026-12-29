@@ -10,8 +10,38 @@ fn copies(store: &MemoryStore) -> usize {
     store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count()
 }
 
-/// The end of a failed recovery round's status line: how to use another folder.
-const TO_DO: &str = "; to use another folder, set Preferences → File Handling → Data Recovery → Folder (recoveryFolder)";
+/// An app launched over `store` with a window to show dialogs in.
+fn launch(store: &Arc<MemoryStore>) -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store.clone()), ..Default::default() });
+    app.adopt_context(&crate::testing::ui_context());
+    app
+}
+
+/// One pass of the window's dialog layer, then the per-frame result pump.
+fn frame(app: &mut VectorcraftApp) {
+    let (Some(ctx), Some(host)) = (app.ui_ctx().clone(), app.dialogs()) else { panic!("an app with a window") };
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| host.with(|h| h.run(ui)));
+    out.textures_delta.clear();
+    dialogs::host::pump(app, &ctx);
+}
+
+/// Is a dialog of type `D` open?
+fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|d| d.with(|h| h.get::<D>().is_some()))
+}
+
+/// Sets the dialog's `choice` field when given, answers its accepting button, and pumps the answer.
+fn answer<D: StackDialog>(app: &mut VectorcraftApp, choice: Option<&str>) {
+    let (Some(ctx), Some(host)) = (app.ui_ctx().clone(), app.dialogs()) else { panic!("an app with a window") };
+    host.with(|h| {
+        let id = h.get::<D>().map(|d| d.id()).expect("the dialog is open");
+        if let Some(choice) = choice {
+            h.set_json_field(&ctx, id, "choice", json!(choice)).unwrap();
+        }
+        assert!(h.confirm_by_id(&ctx, id));
+    });
+    dialogs::host::pump(app, &ctx);
+}
 
 /// An app keeping its copies in `folder` (the folder the app sets) or the one the preference
 /// names, with a modified document, a recovery round every 2 minutes and the clock started.
@@ -31,34 +61,6 @@ fn scratch(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// A store the host installed whose document copies can't be written (other entries, such as
-/// locks, can).
-struct Refusing(MemoryStore);
-
-impl RecoveryStore for Refusing {
-    fn list(&self) -> Result<Vec<String>, String> {
-        self.0.list()
-    }
-    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
-        self.0.read(name)
-    }
-    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        if name.ends_with(".vectorcraft") { Err("the store is full".into()) } else { self.0.write(name, bytes) }
-    }
-    fn remove(&self, name: &str) -> Result<(), String> {
-        self.0.remove(name)
-    }
-    fn location(&self) -> String {
-        self.0.location()
-    }
-    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
-        self.0.lock(area)
-    }
-    fn now(&self) -> Option<i64> {
-        self.0.now()
-    }
 }
 
 /// Services that write recovery copies on the background worker.

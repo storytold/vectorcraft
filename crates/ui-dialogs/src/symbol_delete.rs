@@ -1,6 +1,7 @@
 //! The Symbols panel's Delete Symbol question ([`ask`]). A symbol no instance uses gets "Delete the
-//! selected symbol?" with Yes and No ([`KIND`]); a symbol with placed instances gets Expand
-//! Instances, Delete Instances and Cancel ([`USED`]).
+//! selected symbol?" with Yes and No ([`KIND`]); a symbol with placed instances, in the art or only in
+//! an opacity mask, another symbol, a graph design, a pattern or a brush, gets Expand Instances,
+//! Delete Instances and Cancel ([`USED`]).
 //!
 //! The question carries the opening document, its revert generation, and the symbol names. Yes or
 //! either Instances button deletes the symbol only while that document is active, has not been
@@ -44,14 +45,14 @@ crate::confirm::wrapped_dialog!(SymbolQuestion, StandardPrompt, KIND);
 /// button) and asked about otherwise.
 pub fn ask(app: &mut VectorcraftApp, name: &str, now: bool) {
     let Some((uid, reverts)) = app.session().active().map(|st| (st.uid, st.reverts)) else { return };
-    match instances(app, uid, name) {
+    match in_use(app, uid, name) {
         None => {}
-        Some(0) if now => {
+        Some(false) if now => {
             if let Err(e) = app.run("symbol.delete", json!({ "name": name })) {
                 app.status(e);
             }
         }
-        Some(n) => open(app, Ask { doc: uid, reverts, target: Target::One(name.to_string()), used: n > 0 }),
+        Some(used) => open(app, Ask { doc: uid, reverts, target: Target::One(name.to_string()), used }),
     }
 }
 
@@ -129,14 +130,11 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     }
 }
 
-/// How many instances symbol `name` has, while the document `uid` is the active one and has the
-/// symbol; `None` otherwise.
-fn instances(app: &mut VectorcraftApp, uid: u64, name: &str) -> Option<u64> {
-    if app.session().active().map(|st| st.uid) != Some(uid) {
-        return None;
-    }
-    let list = app.run("symbol.list", json!({})).ok()?;
-    list["symbols"].as_array()?.iter().find(|s| s["name"].as_str() == Some(name)).map(|s| s["instances"].as_u64().unwrap_or(0))
+/// Whether anything places symbol `name` ([`vectorcraft_engine::cmd::symbol_in_use`]), while the
+/// document `uid` is the active one and has the symbol; `None` otherwise.
+fn in_use(app: &VectorcraftApp, uid: u64, name: &str) -> Option<bool> {
+    let st = app.session().active().filter(|st| st.uid == uid)?;
+    vectorcraft_engine::cmd::symbol_in_use(&st.doc, name)
 }
 
 /// Yes: deletes the symbol, or asks the in-use question when it has gained instances.
@@ -144,10 +142,10 @@ fn confirm_unused(app: &mut VectorcraftApp, ask: Ask) -> Result<Value, String> {
     let Ask { doc, reverts, target, .. } = ask;
     match target {
         Target::Many(names) => delete_unused(app, doc, &names),
-        Target::One(name) => match instances(app, doc, &name) {
+        Target::One(name) => match in_use(app, doc, &name) {
             None => Ok(Value::Null),
-            Some(0) => app.run("symbol.delete", json!({ "name": name })),
-            Some(_) => {
+            Some(false) => app.run("symbol.delete", json!({ "name": name })),
+            Some(true) => {
                 open(app, Ask { doc, reverts, target: Target::One(name), used: true });
                 Ok(Value::Null)
             }
@@ -159,7 +157,7 @@ fn confirm_unused(app: &mut VectorcraftApp, ask: Ask) -> Result<Value, String> {
 /// deletes the symbol in one undo step.
 fn confirm_used(app: &mut VectorcraftApp, ask: Ask, expand: bool) -> Result<Value, String> {
     let Target::One(name) = ask.target else { return Ok(Value::Null) };
-    if instances(app, ask.doc, &name).is_none() {
+    if in_use(app, ask.doc, &name).is_none() {
         return Ok(Value::Null);
     }
     app.run("symbol.delete", json!({ "name": name, "expandInstances": expand }))

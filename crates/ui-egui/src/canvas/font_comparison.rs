@@ -182,6 +182,7 @@ impl FontComparison {
                 || self.doc.canvas != doc.canvas
                 || self.doc.swatches != doc.swatches
                 || self.doc.swatch_groups != doc.swatch_groups
+                || self.doc.tint_sources != doc.tint_sources
                 || self.doc.spot_use_lab != doc.spot_use_lab
                 || self.doc.patterns != doc.patterns
                 || self.doc.symbols != doc.symbols
@@ -704,7 +705,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
 
 /// The compared text's box on the screen.
 fn original_box(comparison: &FontComparison, space: &CanvasSpace) -> Rect {
-    let bounds = comparison.doc.node(comparison.comparison.id).and_then(|n| vectorcraft_render::painted_bounds(&comparison.doc, n));
+    let bounds = comparison.doc.node(comparison.comparison.id).and_then(|n| vectorcraft_render::painted_extent(&comparison.doc, n));
     bounds.map_or_else(|| Rect::from_center_size(space.view.rect.center(), Vec2::ZERO), |b| Rect::from_points(&space.view.quad(b)))
 }
 

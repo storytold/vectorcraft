@@ -23,9 +23,6 @@ use super::flow::{Callable, path_start, receiver, std_drop};
 use super::{File, command_specs, contains, dropped_frame, is_ident, literals_in, mask, matching, skip_ws};
 use crate::ui_commands::MIRROR;
 
-/// The desktop app's crate.
-const APP: &str = "crates/ui-egui/";
-
 /// The commands that the app runs and its list leaves out.
 const UNLISTED: &[&str] = &["window.panel.minimize"];
 
@@ -75,9 +72,9 @@ impl Ids {
     }
 }
 
-/// Whether the file is in the app's crate, where `app.run(…)` runs a command.
+/// Whether the file is in a desktop app crate where `app.run(…)` runs a command.
 pub(super) fn in_app(path: &str) -> bool {
-    path.starts_with(APP)
+    path.starts_with("crates/ui-egui/") || path.starts_with("crates/ui-dialogs/")
 }
 
 /// Whether the file can have an `app.run(…)`.
@@ -345,6 +342,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         ] {
             assert_eq!(app_notes(body), [""; 0], "{body}");
         }
+    }
+
+    #[test]
+    fn app_runs_in_ui_dialogs_are_checked() {
+        let path = "crates/ui-dialogs/src/variables.rs";
+        let body = in_test(r#"app.run("document.close", json!({})).unwrap();"#);
+        assert_eq!(hits_in(path, &body).into_iter().map(|hit| hit.note).collect::<Vec<_>>(), [UNKNOWN]);
+        let body = in_test(r#"app.run("document.close", json!({})).ok();"#);
+        assert_eq!(hits_in(path, &body).into_iter().map(|hit| hit.note).collect::<Vec<_>>(), [DROPPED]);
     }
 
     #[test]

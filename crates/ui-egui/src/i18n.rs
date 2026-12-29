@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
+use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
 
 pub use craft::i18n::Lang;
 
@@ -479,6 +480,37 @@ pub fn t(s: &str) -> &str {
     tr(current(), s)
 }
 
+/// The name of a tool in the UI. A plug-in's name is verbatim, with a localized marker when
+/// its catalog label has one or when it matches a localized built-in label.
+pub fn tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    tool_name_in(i18n(), lang, t)
+}
+
+fn tool_name_in<'a>(catalog: &'a I18n, lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'a, str> {
+    use vectorcraft_tools::plugin_tool::{SUFFIX, plugin_id};
+    if plugin_id(t.id).is_none() {
+        return Cow::Borrowed(catalog.t(lang, t.label));
+    }
+    if t.label == t.id {
+        return Cow::Borrowed(t.id);
+    }
+    let marked = |name| Cow::Owned(fmt(catalog.t(lang, tl_later!("{name} (Plug-in)")), &[("name", name)]));
+    if let Some(name) = t.label.strip_suffix(SUFFIX) {
+        return marked(name);
+    }
+    let name = t.label.to_lowercase();
+    let taken = vectorcraft_tools::catalog::all_tools().any(|b| catalog.t(lang, b.label).to_lowercase() == name);
+    if taken { marked(t.label) } else { Cow::Borrowed(t.label) }
+}
+
+/// The status bar shortens English built-in tool names.
+pub(crate) fn status_tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    if lang == Lang::EN && vectorcraft_tools::plugin_tool::plugin_id(t.id).is_none() {
+        return Cow::Borrowed(t.label.trim_end_matches(" Tool"));
+    }
+    tool_name(lang, t)
+}
+
 /// The words of the native Replace question that a Save panel asks over an existing file, in the
 /// current language.
 #[cfg(not(target_arch = "wasm32"))]
@@ -810,19 +842,6 @@ const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
 /// The catalog context of [`TEXT_ITEM_LOSSES`].
 const TEXT_ITEM_LOSS_CONTEXT: &str = "text-item-loss";
 
-/// The setting names in `LOSSES` in `crates/engine/src/cmd/library/text.rs`.
-const TEXT_ITEM_LOSSES: [&str; 9] = [
-    "effects",
-    "transparency",
-    "fills",
-    "strokes",
-    "perspective",
-    "flow around wrap objects",
-    "text wrap",
-    "slice options",
-    "attributes (such as a URL or note)",
-];
-
 /// Translates a list of text item settings with the engine's commas and final "and".
 fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     let translate =
@@ -943,6 +962,12 @@ pub(crate) fn msg_print_parts(parts: &[String]) -> String {
 /// Translate an export status and its file-manager error with one status-bar cache entry.
 pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
     remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
+}
+
+/// Translate a Create Font error for the status bar as the window does, on one line.
+pub(crate) fn msg_font_error(error: &str) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, &[error], |lang| crate::font_studio::error_text(lang, error).replace('\n', " "))
 }
 
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as

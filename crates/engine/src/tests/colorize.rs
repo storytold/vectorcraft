@@ -189,6 +189,31 @@ fn flattening_rasterizes_an_overprinting_colorized_image_in_a_knockout_group() {
     assert_eq!(colorized_images(&flattened(&s)), [], "rasterized inside one");
 }
 
+/// The Flattener Preview counts an overprinting colorized image that flattening makes opaque, also in an
+/// isolated layer apart from an object of it that blends. An opaque square that the image almost touches
+/// is not counted.
+#[test]
+fn a_preview_counts_an_overprinting_colorized_image_in_an_isolated_layer() {
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let mut square = |x: f64, y: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        id
+    };
+    let (_, _, above) = (square(3.0, 0.0), square(50.0, 60.0), square(70.0, 60.0));
+    s.execute("transparency.set", &json!({"ids": [above], "blend": "Multiply"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.isolate = true;
+    let layer = layer.id;
+    for highlight in ["transparentObjects", "allAffected"] {
+        let v = s.execute("flattener.preview", &json!({"highlight": highlight, "overprints": "preserve"})).unwrap();
+        let ids: Vec<_> = v["regions"].as_array().unwrap().iter().map(|r| r["id"].as_u64()).collect();
+        assert_eq!(ids, [Some(id.0), Some(layer.0)], "{highlight}");
+    }
+}
+
 /// An overprinting colorized image in a blend object whose translucent steps knock each other out
 /// stays transparency, as in a knockout group. Opaque steps, or steps that show through each other,
 /// leave it in its ink.

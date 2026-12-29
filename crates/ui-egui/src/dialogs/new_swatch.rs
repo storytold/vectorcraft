@@ -176,15 +176,6 @@ mod tests {
 
     include!("../tests/support/dialogs/new_swatch/tests.rs");
 
-    /// An app with a window for its dialogs and one open document.
-    fn setup() -> (egui::Context, VectorcraftApp) {
-        let ctx = crate::testing::ui_context();
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.ui_ctx = Some(ctx.clone());
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        (ctx, app)
-    }
-
     #[test]
     fn a_new_swatch_stays_with_its_opening_drawing() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
@@ -264,12 +255,6 @@ mod tests {
         assert_eq!(app.ui.new_swatch.as_ref().map(|o| o.id), Some(id), "the refused draft stays open");
     }
 
-    /// Answers OK in the open dialog and lets the host run it.
-    fn ok(app: &mut VectorcraftApp, ctx: &egui::Context) {
-        app.dialogs().unwrap().with(|h| h.confirm_by_id(ctx, dialog_id(KIND)));
-        crate::dialogs::host::pump(app, ctx);
-    }
-
     #[test]
     fn an_untouched_name_uses_the_opening_drawings_swatches() {
         use vectorcraft_color::Color;
@@ -341,17 +326,6 @@ mod tests {
         assert_eq!(app.session.active().unwrap().doc.swatch(&name).and_then(|s| s.paint.color()).map(|c| c.to_hex()), Some("#0000ff".into()));
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(count(&app), before, "one undo step");
-    }
-
-    #[test]
-    fn a_tint_opens_as_a_named_tint_swatch() {
-        let (ctx, mut app) = setup();
-        app.run("swatch.new", json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
-        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
-        open(&mut app, false, false, None).unwrap();
-        ok(&mut app, &ctx);
-        let w = app.session.doc().unwrap().doc.swatch("Ink 40%").cloned().unwrap();
-        assert_eq!(w.tint_of(), Some(("Ink", 0.4)));
     }
 
     /// Opens New Swatch for the active paint, names the swatch `name` and sets `fields`.

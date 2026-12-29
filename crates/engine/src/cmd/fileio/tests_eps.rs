@@ -203,7 +203,7 @@ fn postscript_printing_flattens_a_see_through_image_over_art() {
         let format = level.map_or(JobFormat::Pdf(Default::default()), JobFormat::PostScript);
         let prepared = prepare_noting("file.print", doc, &set, &[], false, format, &mut notes).unwrap().unwrap();
         let kept = prepared.any_node(|n| matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if im.key == placed.key));
-        assert_eq!((kept, notes.images_flattened), (!flattened, flattened), "{name}, {level:?}");
+        assert_eq!((kept, notes.transparency_flattened), (!flattened, flattened), "{name}, {level:?}");
     }
 }
 
@@ -231,7 +231,8 @@ fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
 }
 
 /// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through
-/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not.
+/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not, and
+/// neither is a fill in a layer at 0% opacity or off the printed artboard.
 #[test]
 fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded() {
     use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
@@ -241,7 +242,9 @@ fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded()
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs><rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
     );
-    for (symbol, reported) in [(false, true), (true, false)] {
+    for (symbol, opacity, away, reported) in
+        [(false, 1.0, false, true), (true, 1.0, false, false), (false, 0.0, false, false), (false, 1.0, true, false)]
+    {
         let mut s = Session::new();
         s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -258,10 +261,489 @@ fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded()
             let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
             doc.patterns[0].art.push(std::sync::Arc::new(instance));
         }
+        for layer in &mut doc.layers {
+            std::sync::Arc::make_mut(layer).opacity = opacity;
+        }
+        if away {
+            let at = doc.artboards[0].rect;
+            doc.artboards[0].rect = craft_geom::Rect::new(at.x0 + 1000.0, at.y0, at.x1 + 1000.0, at.y1);
+            // An opaque square on the artboard shares the layer.
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(at.x0 + 1020.0, at.y0 + 20.0, at.x0 + 1040.0, at.y0 + 40.0));
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            let look = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+            let square = Node::path(doc.alloc_id(), square, look);
+            std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(square));
+        }
         let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
         let mut notes = PreparedNotes::default();
         prepare_noting("file.print", doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
-        assert_eq!(notes.images_flattened, reported, "symbol {symbol}");
+        assert_eq!(notes.transparency_flattened, reported, "symbol {symbol}, layer opacity {opacity}, off the artboard {away}");
+    }
+}
+
+fn with_a_see_through_pattern_tile(shape: &str) -> vectorcraft_doc::Document {
+    let tile = vectorcraft_format::base64_encode(&red_png(32, 32, |_| 100));
+    let svg = format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200">"#,
+            r#"<defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32">"#,
+            r#"<image width="32" height="32" xlink:href="data:image/png;base64,{}"/></pattern></defs>"#,
+            "{}</svg>",
+        ),
+        tile, shape
+    );
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "pattern.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    (*s.doc().unwrap().doc).clone()
+}
+
+fn repeat_with_a_see_through_pattern_tile() -> vectorcraft_doc::Document {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeKind, RepeatKind, RepeatSpec};
+
+    let mut doc = with_a_see_through_pattern_tile(r##"<rect x="32" y="32" width="128" height="96" fill="url(#p)"/>"##);
+    let mut shape = None;
+    doc.walk(|n| {
+        if matches!(n.appearance.fill_paint(), vectorcraft_color::Paint::Pattern { .. }) {
+            shape = Some(n.id);
+        }
+    });
+    let id = shape.expect("the filled shape");
+    let mut source = doc.node(id).unwrap().clone();
+    source.id = doc.alloc_id();
+    let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 192.0, 0.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind {
+        (*rows, *cols) = (1, 2);
+    }
+    *doc.node_mut(id).unwrap() = Node::new(id, NodeKind::Repeat(repeat));
+    doc
+}
+
+#[test]
+fn postscript_pattern_fill_only_warns_where_the_triangle_prints() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = with_a_see_through_pattern_tile(r##"<path d="M32 32H160L32 128Z" fill="url(#p)"/>"##);
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    for (sheet, expected) in [(Rect::new(44.0, 44.0, 60.0, 60.0), true), (Rect::new(124.0, 96.0, 144.0, 116.0), false)] {
+        doc.artboards[0].rect = sheet;
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.transparency_flattened, expected, "{sheet:?}");
+    }
+}
+
+#[test]
+fn a_postscript_job_reports_a_pattern_tile_on_a_repeat_copy() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = repeat_with_a_see_through_pattern_tile();
+    doc.artboards[0].rect = craft_geom::Rect::new(320.0, 0.0, 520.0, 200.0);
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let mut notes = PreparedNotes::default();
+    prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+    assert!(notes.transparency_flattened);
+}
+
+#[test]
+fn a_postscript_job_reports_a_pattern_tile_where_the_group_effect_moves_it() {
+    use std::sync::Arc;
+
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, flatten_document_noting_undecoded};
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use craft_geom::Rect;
+    use vectorcraft_doc::{Effect, Node};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = with_a_see_through_pattern_tile(r##"<rect x="32" y="32" width="128" height="96" fill="url(#p)"/>"##);
+    let id = doc.alloc_id();
+    let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let mut group = Node::group(id, std::mem::take(children));
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 224}), visible: true });
+    children.push(Arc::new(group));
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+    for (sheet, expected) in [(Rect::new(16.0, 16.0, 176.0, 144.0), false), (Rect::new(240.0, 16.0, 400.0, 144.0), true)] {
+        doc.artboards[0].rect = sheet;
+        // Check the live effect before print preparation bakes it.
+        let (_, live_notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+        assert_eq!(live_notes.flattened_on_pages, expected, "{sheet:?}");
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.transparency_flattened, expected, "{sheet:?}");
+    }
+}
+
+#[test]
+fn postscript_flattened_art_can_be_checked_on_new_sheets() {
+    use crate::cmd::flatten::{FlattenOptions, FlattenedArt, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = repeat_with_a_see_through_pattern_tile();
+    let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+    let before = [Rect::new(600.0, 0.0, 800.0, 200.0)];
+    let after = [Rect::new(320.0, 0.0, 520.0, 200.0)];
+    let mut art = FlattenedArt::default();
+    let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&before), Some(&mut art)).unwrap();
+    assert!(notes.flattened);
+    assert!(!notes.flattened_on_pages);
+    assert!(!notes.undecoded_anywhere);
+    assert!(!art.shows_on(Some(&before)));
+    assert!(art.shows_on(Some(&after)));
+}
+
+/// 1,100 bars across a 551 × 551 pt artboard and 1,100 down it, the latter at 50% opacity, under a
+/// small image that fades out. They have more pairs of edges with overlapping bounds than an
+/// arrangement is built from, so the art becomes one image. With pixels written white, that image is
+/// clipped to outlines that cannot be intersected either. A second artboard is empty.
+fn fading_image_over_crossing_bars() -> Session {
+    use craft_geom::{PathData, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let mut s = session(551.0, 551.0, 2);
+    s.edit("Add Paths", |doc, _| {
+        let layer = doc.default_layer().unwrap();
+        for (i, (across, opacity)) in [(true, 1.0), (false, 0.5)].into_iter().enumerate() {
+            let bar = |k: u32| {
+                let at = f64::from(k) * 0.5;
+                let r = if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) };
+                shapes::rectangle(r).subpaths
+            };
+            let path = PathData::new((0..1100).flat_map(bar).collect());
+            let mut n = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.opacity = opacity;
+            doc.insert(Some(layer), i, n).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+    s
+}
+
+/// An image clipped to outlines too complex to intersect gives the flattening warning in an EPS of
+/// its artboard, and none in an EPS of the other one.
+#[test]
+fn a_flattened_image_with_a_complex_clip_gives_the_eps_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = fading_image_over_crossing_bars();
+    for (artboard, expected) in [(0, true), (1, false)] {
+        let options = json!({"level": 2, "artboards": [artboard], "flattener": {"lineArtPpi": 72, "gradientPpi": 72}});
+        let (_, _, w) = flat_eps_with(&mut s, "medium", options);
+        assert_eq!(image_notes(&w).0, expected, "artboard {artboard}: {w:?}");
+    }
+}
+
+/// The same image counts as flattened art on a printed PostScript sheet, and on a sheet laid out
+/// after the flattening.
+#[test]
+fn a_flattened_image_with_a_complex_clip_shows_on_postscript_sheets() {
+    use crate::cmd::flatten::{FlattenOptions, FlattenedArt, OverWhite, flatten_document_noting_undecoded};
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let s = fading_image_over_crossing_bars();
+    let doc = &s.doc().unwrap().doc;
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let mut notes = PreparedNotes::default();
+    prepare_noting("file.print", doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Two), &mut notes).unwrap();
+    assert!(notes.transparency_flattened);
+
+    let over_white = Some(OverWhite::of(doc, false).unwrap());
+    let options = FlattenOptions { over_white, line_art_ppi: 72.0, gradient_ppi: 72.0, ..FlattenOptions::default() };
+    let before = [Rect::new(2000.0, 0.0, 2200.0, 200.0)];
+    let mut art = FlattenedArt::default();
+    let (_, notes) = flatten_document_noting_undecoded(doc, &options, Some(&before), Some(&mut art)).unwrap();
+    assert!(notes.flattened);
+    assert!(!notes.flattened_on_pages);
+    assert!(!art.shows_on(Some(&before)));
+    assert!(art.shows_on(Some(&[doc.artboards[0].rect])));
+}
+
+/// An expanded see-through pattern warns on sheets that meet the visible bars or triangle.
+/// Sheets in the gap, in the triangle's blank corner, or hidden by the clip give no warning.
+#[test]
+fn an_expanded_pattern_in_a_complex_shape_shows_on_postscript_sheets() {
+    use std::sync::Arc;
+
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let bars = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        let end = at + 0.25;
+        format!("M0 {at}H550V{end}H0ZM{at} 0H{end}V550H{at}Z")
+    };
+    let shape = format!(r##"<path d="{}M900 0H1000L900 200Z" fill="url(#p)"/>"##, (0..1100).map(bars).collect::<String>());
+    for clipped in [false, true] {
+        let mut doc = with_a_see_through_pattern_tile(&shape);
+        if clipped {
+            let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(500.0, 0.0, 1000.0, 150.0)), Appearance::default());
+            let id = doc.alloc_id();
+            let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+            let mut members = vec![Arc::new(clip)];
+            members.append(children);
+            let mut group = Node::group(id, members);
+            group.set_clips(true);
+            children.push(Arc::new(group));
+        }
+        let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+        for (sheet, expected) in [
+            (Rect::new(510.0, 10.0, 540.0, 40.0), true),
+            (Rect::new(700.0, 10.0, 900.0, 210.0), false),
+            (Rect::new(970.0, 100.0, 990.0, 130.0), false),
+            (Rect::new(910.0, 10.0, 930.0, 50.0), true),
+            (Rect::new(901.0, 160.0, 908.0, 175.0), !clipped),
+        ] {
+            let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+            assert_eq!(notes.flattened_on_pages, expected, "clipped {clipped}, {sheet:?}");
+        }
+    }
+}
+
+/// Whether a PostScript job, an EPS and a PDF 1.3 of an artboard at `sheet` warn that transparency in
+/// `doc` is flattened.
+fn flattening_warnings(doc: &vectorcraft_doc::Document, sheet: craft_geom::Rect) -> [bool; 3] {
+    flattening_warnings_with(doc, sheet, None)
+}
+
+/// [`flattening_warnings`] with a raster/vector `balance` other than the preset's.
+fn flattening_warnings_with(doc: &vectorcraft_doc::Document, sheet: craft_geom::Rect, balance: Option<f64>) -> [bool; 3] {
+    use crate::cmd::flatten::{FlattenOptions, FlattenerPreset};
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+
+    let mut doc = doc.clone();
+    doc.artboards[0].rect = sheet;
+    let mut saved = vec![];
+    let (mut preset, mut flattener) = ("medium", json!({}));
+    if let Some(balance) = balance {
+        (preset, flattener) = ("Balanced", json!({"balance": balance}));
+        saved.push(FlattenerPreset { name: preset.into(), options: FlattenOptions { balance, ..FlattenOptions::default() } });
+    }
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": preset}})).unwrap();
+    let mut notes = PreparedNotes::default();
+    prepare_noting("file.print", &doc, &set, &saved, false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+    let mut s = session(100.0, 100.0, 1);
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(doc);
+    let (_, _, eps) = flat_eps_with(&mut s, "medium", json!({"flattener": flattener}));
+    let options = json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false, "thumbnails": false, "flattener": flattener});
+    let pdf = warnings(&s.execute("document.exportPdf", &options).unwrap());
+    [notes.transparency_flattened, image_notes(&eps).0, image_notes(&pdf).0]
+}
+
+/// The opaque background of see-through art keeps its look where nothing lies over it: a sheet that
+/// shows only that part gives no flattening warning.
+#[test]
+fn a_sheet_of_the_opaque_background_alone_gives_no_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    filled_rect(&mut s, [0.0, 0.0, 400.0, 200.0], "#ffdd00");
+    let above = s.execute("shape.rectangle", &json!({"x": 250, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [above], "color": "#ff0000"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [above], "opacity": 50})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    assert_eq!(flattening_warnings(&doc, Rect::new(10.0, 10.0, 110.0, 110.0)), [false; 3], "background");
+    assert_eq!(flattening_warnings(&doc, Rect::new(240.0, 40.0, 340.0, 140.0)), [true; 3], "see-through art");
+}
+
+/// Flattening cuts the hole that a clear object makes in a knockout group: a sheet on the hole gives
+/// the warning, and one on the opaque art beside it does not.
+#[test]
+fn a_sheet_on_the_hole_of_a_knockout_group_gives_the_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let mut rect = |x: u32, width: u32| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": width, "height": 160})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
+        id
+    };
+    let (below, clear) = (rect(20, 360), rect(200, 100));
+    s.execute("transparency.set", &json!({"ids": [clear], "opacity": 0})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [below, clear]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    let (hole, whole) = (Rect::new(210.0, 40.0, 290.0, 160.0), Rect::new(10.0, 10.0, 390.0, 190.0));
+    assert_eq!(flattening_warnings(&doc, hole), [true; 3], "on the hole");
+    assert_eq!(flattening_warnings(&doc, Rect::new(30.0, 40.0, 130.0, 160.0)), [false; 3], "beside it");
+    // At a balance of 0 the art becomes an image, which has no pixels in the hole.
+    assert_eq!(flattening_warnings_with(&doc, hole, Some(0.0)), [true; 3], "on the hole of an image");
+    assert_eq!(flattening_warnings_with(&doc, whole, Some(0.0)), [true; 3], "over the whole image");
+}
+
+/// The hole that a clear image makes in a knockout group gives the warning too, in a file whose image
+/// has no pixels there as well.
+#[test]
+fn a_sheet_on_the_hole_of_a_clear_image_gives_the_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let under = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [under], "color": "#ffdd00"})).unwrap();
+    let image = place_red(&mut s, &red_png(120, 60, |_| 255), [40.0, 40.0, 120.0, 60.0]);
+    s.execute("transparency.set", &json!({"ids": [image], "opacity": 0})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [under, image]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    let (hole, whole) = (Rect::new(60.0, 50.0, 140.0, 90.0), Rect::new(10.0, 10.0, 330.0, 150.0));
+    for balance in [None, Some(0.0)] {
+        assert_eq!(flattening_warnings_with(&doc, hole, balance), [true; 3], "on the hole, balance {balance:?}");
+        assert_eq!(flattening_warnings_with(&doc, whole, balance), [true; 3], "over the whole group, balance {balance:?}");
+    }
+    let beside = Rect::new(200.0, 30.0, 300.0, 130.0);
+    assert_eq!(flattening_warnings(&doc, beside), [false; 3], "beside the hole");
+    assert_eq!(flattening_warnings_with(&doc, beside, Some(0.0)), [true; 3], "opaque art that becomes pixels");
+}
+
+/// An object in a knockout group erases the art under it where its opacity mask hides the object
+/// itself: a sheet on that hole gives the warning, and one on the opaque art beside the object does not.
+#[test]
+fn a_sheet_on_the_hole_of_an_opacity_mask_gives_the_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let mut rect = |[x, y, width, height]: [u32; 4], color: &str| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": color})).unwrap();
+        id
+    };
+    let (under, object) = (rect([20, 20, 300, 140], "#ffdd00"), rect([180, 40, 120, 100], "#ff0000"));
+    // The mask art is black over the left part of the object, and the rest of it stays visible.
+    let mask = rect([170, 30, 80, 120], "#000000");
+    let masked = s.execute("transparency.makeOpacityMask", &json!({"ids": [object, mask], "clip": false, "invert": false})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [under, masked["id"]]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    let (hole, whole) = (Rect::new(190.0, 50.0, 240.0, 130.0), Rect::new(10.0, 10.0, 330.0, 170.0));
+    for balance in [None, Some(0.0)] {
+        assert_eq!(flattening_warnings_with(&doc, hole, balance), [true; 3], "on the hole, balance {balance:?}");
+        assert_eq!(flattening_warnings_with(&doc, whole, balance), [true; 3], "over the whole group, balance {balance:?}");
+    }
+    assert_eq!(flattening_warnings(&doc, Rect::new(30.0, 30.0, 150.0, 150.0)), [false; 3], "beside the object");
+}
+
+/// A sheet between the copies of a Repeat whose pattern fill is expanded shows none of them.
+#[test]
+fn a_sheet_in_the_gap_of_a_repeat_gives_no_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = repeat_with_a_see_through_pattern_tile();
+    assert_eq!(flattening_warnings(&doc, Rect::new(200.0, 20.0, 320.0, 140.0)), [false; 3], "between the copies");
+    assert_eq!(flattening_warnings(&doc, Rect::new(340.0, 20.0, 460.0, 140.0)), [true; 3], "on the second copy");
+}
+
+/// A sheet that lies in the bounds of a clipping path and outside its outline shows none of the
+/// clipped art.
+#[test]
+fn a_sheet_beside_the_outline_of_a_clipping_path_gives_no_flattening_warning() {
+    use std::sync::Arc;
+
+    use craft_geom::{BezPath, PathData, Rect};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = with_a_see_through_pattern_tile(r##"<rect x="32" y="32" width="320" height="128" fill="url(#p)"/>"##);
+    let triangle = PathData::from_bezpath(&BezPath::from_svg("M32 32H352L32 160Z").unwrap());
+    let clip = Node::path(doc.alloc_id(), triangle, Appearance::default());
+    let id = doc.alloc_id();
+    let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let mut members = vec![Arc::new(clip)];
+    members.append(children);
+    let mut group = Node::group(id, members);
+    group.set_clips(true);
+    children.push(Arc::new(group));
+    assert_eq!(flattening_warnings(&doc, Rect::new(280.0, 110.0, 340.0, 150.0)), [false; 3], "beside the outline");
+    assert_eq!(flattening_warnings(&doc, Rect::new(40.0, 40.0, 100.0, 80.0)), [true; 3], "inside the outline");
+}
+
+/// A sheet in the hole of a shape too complex to intersect gives no warning; one on its bands does.
+/// The shape is 2,000 nested diamonds around a hole, filled by the even-odd rule: the edges of each
+/// quarter have bounds that all overlap, more pairs of them than an arrangement is built from.
+#[test]
+fn a_sheet_in_the_hole_of_a_complex_shape_shows_no_flattened_art() {
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let diamond = |i: u32| {
+        let r = 60.0 + f64::from(i) * 0.05;
+        let (left, right, top, bottom) = (200.0 - r, 200.0 + r, 180.0 - r, 180.0 + r);
+        format!("M{left} 180L200 {top}L{right} 180L200 {bottom}Z")
+    };
+    let path: String = (0..2000).map(diamond).collect();
+    let doc = with_a_see_through_pattern_tile(&format!(r##"<path fill-rule="evenodd" d="{path}" fill="url(#p)"/>"##));
+    let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+    for (sheet, expected) in [(Rect::new(185.0, 165.0, 215.0, 195.0), false), (Rect::new(285.0, 175.0, 295.0, 185.0), true)] {
+        let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+        assert!(notes.flattened, "{sheet:?}");
+        assert_eq!(notes.flattened_on_pages, expected, "{sheet:?}");
+    }
+}
+
+/// An expanded see-through pattern in a ring-shaped clip group or clipping layer gives no warning on
+/// a sheet in the hole of the ring, also when the sheets are laid out after the flattening. It gives
+/// one on a sheet over the ring, and also when a second clip group shows only the lower half.
+#[test]
+fn an_expanded_pattern_counts_only_where_the_clips_around_it_show_it() {
+    use std::sync::Arc;
+
+    use crate::cmd::flatten::{FlattenOptions, FlattenedArt, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::{FillRule, Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node, NodeKind};
+
+    let square = r##"<rect x="0" y="0" width="200" height="200" fill="url(#p)"/>"##;
+    let hole = Rect::new(80.0, 80.0, 120.0, 120.0);
+    let (above, below) = (Rect::new(20.0, 10.0, 60.0, 30.0), Rect::new(20.0, 170.0, 60.0, 190.0));
+    // The ring meets this one at its top and the lower half at its bottom, in the hole.
+    let apart = Rect::new(80.0, 40.0, 120.0, 110.0);
+    for (in_layer, halved) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut doc = with_a_see_through_pattern_tile(square);
+        let mut ids = || doc.alloc_id();
+        let path = |id, r: Rect| Node::path(id, shapes::rectangle(r), Appearance::default());
+        let rings = [Rect::new(0.0, 0.0, 200.0, 200.0), Rect::new(50.0, 50.0, 150.0, 150.0)].map(|r| Arc::new(path(ids(), r)));
+        let ring = Node::new(ids(), NodeKind::Compound { children: rings.to_vec(), rule: FillRule::EvenOdd });
+        let half = path(ids(), Rect::new(0.0, 100.0, 200.0, 200.0));
+        let (inner, outer) = (ids(), ids());
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let mut art = std::mem::take(layer.children_mut().unwrap());
+        if halved {
+            art.insert(0, Arc::new(half));
+            let mut group = Node::group(inner, art);
+            group.set_clips(true);
+            art = vec![Arc::new(group)];
+        }
+        art.insert(0, Arc::new(ring));
+        if in_layer {
+            *layer.children_mut().unwrap() = art;
+            layer.set_clips(true);
+        } else {
+            let mut group = Node::group(outer, art);
+            group.set_clips(true);
+            *layer.children_mut().unwrap() = vec![Arc::new(group)];
+        }
+        let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+        for (sheet, expected) in [(hole, false), (above, !halved), (below, true), (apart, !halved)] {
+            let name = format!("layer {in_layer}, halved {halved}, {sheet:?}");
+            let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+            assert!(notes.flattened, "{name}");
+            assert_eq!(notes.flattened_on_pages, expected, "{name}");
+            let mut art = FlattenedArt::default();
+            flatten_document_noting_undecoded(&doc, &options, Some(&[]), Some(&mut art)).unwrap();
+            assert_eq!(art.shows_on(Some(&[sheet])), expected, "{name}, laid out later");
+        }
     }
 }
 

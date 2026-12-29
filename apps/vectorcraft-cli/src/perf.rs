@@ -451,9 +451,9 @@ fn deep(n: usize) -> Result<(), String> {
     let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
     let doc = synthetic(n)?;
     let svg = vectorcraft_svg::export(&doc, &vectorcraft_svg::ExportOptions::default());
-    let saved = vectorcraft_format::save_file(&doc);
+    let saved = native_bytes(&doc)?;
     let reopened = vectorcraft_format::load(&saved).map_err(|e| e.to_string())?;
-    outln!("  output hash: SVG export {:016x}, save→open→save {:016x}", fnv(svg.as_bytes()), fnv(&vectorcraft_format::save_file(&reopened)));
+    outln!("  output hash: SVG export {:016x}, save→open→save {:016x}", fnv(svg.as_bytes()), fnv(&native_bytes(&reopened)?));
     note("after the SVG export and save→open→save");
     outln!("  tracked (no budget yet)");
     for (name, ms) in &rows {
@@ -465,6 +465,11 @@ fn deep(n: usize) -> Result<(), String> {
         outln!("{}", memory_row(&format!("{memory} {what}"), *mb, *peak));
     }
     Ok(())
+}
+
+/// Serializes native document bytes using the disk save options.
+fn native_bytes(doc: &Document) -> Result<Vec<u8>, String> {
+    vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::for_doc(doc)).map_err(|e| format!("save .vectorcraft: {e}"))
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -556,8 +561,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }) / points.len() as f64;
     rows.push(("hit test (per click)", hits, 2.0));
 
-    let mut bytes = vec![];
-    rows.push(("save .vectorcraft", median_ms(3, || bytes = vectorcraft_format::save_file(&doc)), 300.0));
+    let mut saved = Ok(Vec::new());
+    rows.push((
+        "save .vectorcraft",
+        median_ms(3, || {
+            if saved.is_ok() {
+                saved = native_bytes(&doc);
+            }
+        }),
+        300.0,
+    ));
+    let bytes = saved?;
     let mut failed = None;
     let open = median_ms(3, || {
         if let Err(e) = vectorcraft_format::load(&bytes) {

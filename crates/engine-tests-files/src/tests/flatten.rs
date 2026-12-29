@@ -1102,7 +1102,7 @@ fn a_flattened_layer_keeps_its_hidden_objects_and_guides() {
         let kept = node(&s, inside[1]);
         assert_eq!((kept.is_layer(), kept.visible, kept.opacity, kept.clips()), (true, false, 0.5, clip), "clip {clip}");
         if clip {
-            let path = &kept.children().unwrap()[0];
+            let path = kept.clipping_path().unwrap();
             assert!(path.is_clipping_path());
             assert!(matches!(path.kind, NodeKind::Path { rule: craft_geom::FillRule::EvenOdd, .. }), "the fill rule of the clipping path");
         }
@@ -1339,8 +1339,8 @@ fn the_options_change_the_art_of_a_layer_that_paints_nothing() {
             let params = json!({"ids": [layer], "preserveOverprints": preserve, "highlight": "allAffected"});
             let regions = run(&mut s, "flattener.preview", params)["regions"].clone();
             let shown: Vec<u64> = regions.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
-            let affected = if paints { vec![layer] } else { [art].into_iter().filter(|_| !preserve).collect() };
-            assert_eq!(shown, affected, "preserve {preserve}: the preview reports what the command changes");
+            let affected = if paints { vec![layer] } else { vec![] };
+            assert_eq!(shown, affected, "preserve {preserve}: the preview reports the changes that show");
             let (ids, vector, _) = flatten(&mut s, json!({"ids": [layer], "preserveOverprints": preserve, "strokesToOutlines": true}));
             if paints {
                 assert!(vector > 0 && !exists(&s, art), "the stroke is flat art");
@@ -1766,7 +1766,8 @@ fn files_show_the_paint_of_a_clipping_path_under_see_through_art_above() {
 }
 
 /// Flatten Transparency of all the art keeps the opaque paint of a clipping path under the flat art of
-/// a layer above: a clipping layer then flattens with its clipping path.
+/// a layer above: a clipping layer then flattens with its clipping path. The clip group whose path
+/// paints becomes part of the image.
 #[test]
 fn flattening_keeps_the_paint_of_a_clipping_path_under_see_through_art_above() {
     let _settings = settings_lock();
@@ -1775,7 +1776,7 @@ fn flattening_keeps_the_paint_of_a_clipping_path_under_see_through_art_above() {
         let before = picture(&s);
         run(&mut s, "select.all", json!({}));
         let (_, vector, rasterized) = flatten(&mut s, json!({}));
-        assert!(vector > 0 && rasterized == 0, "{kind}: {vector} regions and {rasterized} images");
+        assert!(vector > 0 && rasterized == 1, "{kind}: {vector} regions and {rasterized} images");
         let d = &s.doc().unwrap().doc;
         assert!(!d.node(holder).is_some_and(Node::clips), "{kind}: the clipping path was flattened");
         assert!(!d.layers.iter().any(|l| l.shows_transparency()), "{kind}");
@@ -2045,8 +2046,10 @@ fn hidden_objects_of_a_flattened_layer_keep_the_place_of_random_transforms() {
                 Ok((layer.id, group_id, hidden_id))
             })
             .unwrap();
-        let (_, vector, _) = flatten(&mut s, json!({"ids": [layer.0]}));
-        assert!(vector > 0 && !exists(&s, group.0), "clips {clips}: the shown art was flattened");
+        let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [layer.0]}));
+        // A clipping layer whose path paints becomes an image, and the other layer a region.
+        let expected = if clips { vector == 0 && rasterized == 1 } else { vector > 0 && rasterized == 0 };
+        assert!(expected && !exists(&s, group.0), "clips {clips}: {vector} regions and {rasterized} images");
         let d = &s.doc().unwrap().doc;
         let around = d.ancestry(hidden).unwrap();
         let effects = around.iter().filter_map(|id| d.node(*id)).flat_map(|n| n.appearance.effects.iter());
@@ -2118,7 +2121,8 @@ fn flattening_the_inner_clipping_layer_keeps_the_outer_clipping_layer() {
     let before = picture(&s);
     run(&mut s, "select.all", json!({}));
     let (mut ids, vector, rasterized) = flatten(&mut s, json!({}));
-    assert!(vector > 0 && rasterized == 0);
+    // The inner clip group stays in the image, because its path paints.
+    assert!(vector > 0 && rasterized == 1, "{vector} regions and {rasterized} images");
     let outer_after = node(&s, outer.0);
     assert!(outer_after.clips());
     assert_eq!(outer_after.children(), outer_before.children());
@@ -3264,6 +3268,37 @@ fn flattened_clipping_paint_keeps_the_rendered_gradient_colors() {
                 }
             }
         }
+    }
+}
+
+/// Flatten Transparency gives an envelope of a half-transparent rectangle with a Transform effect, and
+/// a grid repeat of such a rectangle, the shapes that the canvas draws.
+#[test]
+fn live_objects_with_effects_in_them_flatten_to_the_shapes_on_the_canvas() {
+    let _settings = settings_lock();
+    type Make = fn(&mut Session, u64) -> u64;
+    let cases: [(&str, Make); 3] = [
+        ("envelope", |s, _| run(s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 50}))["id"].as_u64().unwrap()),
+        ("envelope without Distort Appearance", |s, _| {
+            let id = run(s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 50}))["id"].as_u64().unwrap();
+            run(s, "object.envelope.options", json!({"distortAppearance": false}));
+            id
+        }),
+        ("grid repeat", |s, a| {
+            run(s, "object.repeat.grid", json!({"ids": [a], "rows": 1, "cols": 2, "hSpacing": 30, "vSpacing": 0}))["id"].as_u64().unwrap()
+        }),
+    ];
+    for (what, make) in cases {
+        let mut s = session();
+        let a = rect(&mut s, 60.0, 80.0, 30.0, 40.0, "#ff0000");
+        run(&mut s, "effect.apply", json!({"ids": [a], "item": null, "effect": "distort.transform", "params": {"scaleH": 200, "moveH": 10}}));
+        run(&mut s, "transparency.set", json!({"ids": [a], "opacity": 50}));
+        run(&mut s, "select.set", json!({"ids": [a]}));
+        let id = make(&mut s, a);
+        let live = picture(&s);
+        run(&mut s, "object.flattenTransparency", json!({"ids": [id], "balance": 100}));
+        let off = changed(&live, &picture(&s));
+        assert!(off < 0.005, "{what}: {off} of the picture changed");
     }
 }
 

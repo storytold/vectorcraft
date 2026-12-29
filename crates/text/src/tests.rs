@@ -1,7 +1,7 @@
 use super::*;
 use craft_geom::PathData;
 use kurbo::{Affine, Shape};
-use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
+use vectorcraft_doc::{CharStyle, Justify, OpticalSpacing, TextKind, TextRun};
 
 mod aki;
 mod alternates;
@@ -12,6 +12,7 @@ mod by_run;
 mod char_list;
 mod colr;
 mod combos;
+mod composed_accents;
 mod composers;
 mod composite;
 mod devanagari;
@@ -20,6 +21,7 @@ mod fit;
 mod glyph_alternates;
 mod hang;
 mod harakat;
+mod hyphen_face;
 mod inline;
 mod joiners;
 mod justify;
@@ -27,6 +29,8 @@ mod kept_layouts;
 mod kern_order;
 mod kerning_before;
 mod ligature_carets;
+mod mac_fonts;
+mod packed;
 mod path_joins;
 mod recently_added;
 pub(crate) mod regular_style;
@@ -37,8 +41,9 @@ mod scripts;
 mod shape_plans;
 mod similar;
 mod snap;
-mod svg_glyphs;
+pub(crate) mod svg_glyphs;
 pub(crate) mod sysfonts;
+mod table_order;
 mod tsume;
 mod typo;
 mod variable;
@@ -46,6 +51,7 @@ mod versions;
 mod vertical;
 mod vietnamese;
 mod warichu;
+mod whole_widths;
 
 /// The bundled fonts only: what these tests measure doesn't change with the fonts installed.
 fn db() -> &'static FontDb {
@@ -844,6 +850,398 @@ fn area_alignment_and_justify() {
     assert!((l.lines[0].x1 - frame.x1).abs() < 1e-6);
 }
 
+/// Optical type takes the spaces its file gives after its characters, at any size and beside its
+/// tracking, until it is edited. In a font that isn't here it is measured as other type is.
+#[test]
+fn optical_type_keeps_its_files_spaces_until_it_is_edited() {
+    let optical = |size: f64| CharStyle { optical_kerning: true, ..style(size) };
+    let advances = |t: &TextObject| layout(db(), t).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    // The space each letter of `t` has after it beyond its own width, in thousandths of an em.
+    let spaces = |t: &TextObject, size: f64| -> Vec<f64> {
+        let own = advances(&point("AVA", CharStyle { kerning: Some(0.0), ..style(size) }));
+        let set = advances(t);
+        assert_eq!((set.len(), own.len()), (3, 3));
+        set.iter().zip(own).map(|(set, own)| ((set - own) / size * 1e6).round() / 1e3).collect()
+    };
+    let given = |spaces: &[(usize, f64)], unknown: &[usize]| Some(OpticalSpacing { spaces: spaces.to_vec(), unknown: unknown.to_vec() });
+    let mut t = point("AVA", optical(20.0));
+    let measured = spaces(&t, 20.0);
+    assert!(measured[0] != 0.0 && measured[0] != -30.0, "the test needs other spaces than the font's own: {measured:?}");
+    t.keep_source_spacing(given(&[(0, -30.0), (2, 7.0)], &[]), false);
+    assert_eq!(spaces(&t, 20.0), [-30.0, 0.0, 0.0], "the last letter has no pair");
+    // A file that gives no spaces has none, and a pair with manual kerning in the file is measured
+    // once that is taken off.
+    let mut unspaced = t.clone();
+    unspaced.keep_source_spacing(given(&[], &[]), false);
+    assert_eq!(spaces(&unspaced, 20.0), [0.0, 0.0, 0.0]);
+    let mut unkerned = t.clone();
+    for input in [given(&[(0, -30.0)], &[1]), given(&[(0, -30.0), (1, f64::MAX)], &[])] {
+        unkerned.keep_source_spacing(input, false);
+        assert_eq!(spaces(&unkerned, 20.0), [-30.0, measured[1], 0.0]);
+    }
+    let mut larger = t.clone();
+    larger.runs[0].style.size = 50.0;
+    larger.runs[0].style.tracking = 100.0;
+    assert_eq!(spaces(&larger, 50.0), [70.0, 100.0, 100.0]);
+    let mut scaled = t.clone();
+    scaled.xf = Affine::scale_non_uniform(4.0, 2.0);
+    assert!(scaled.scale_text_attributes());
+    assert!(scaled.source_spacing_in_use().is_some(), "its scale takes its spaces along");
+    // Another run of the same letters, and a font or a style of one that isn't here.
+    let mut edited = t.clone();
+    edited.runs[0].text = "VAV".into();
+    assert_eq!(advances(&edited), advances(&point("VAV", optical(20.0))));
+    for (family, face) in [("No Such Font", "Regular"), ("Source Sans 3", "Fraktur")] {
+        let mut substituted = point("AVA", CharStyle { font_family: family.into(), font_style: face.into(), ..optical(20.0) });
+        let plain = advances(&substituted);
+        substituted.keep_source_spacing(given(&[(0, -30.0)], &[]), false);
+        assert_eq!(advances(&substituted), plain, "{family} {face}");
+    }
+    // An exact family and style can still resolve to a different face than the file names.
+    let face = db().style_face(&optical(20.0)).unwrap();
+    let own_name = face.postscript_names().into_iter().next().unwrap().to_ascii_lowercase();
+    for (name, expected) in [("MissingTestFace-Regular", measured.as_slice()), (own_name.as_str(), [-30.0, 0.0, 0.0].as_slice())] {
+        let mut named = point("AVA", CharStyle { font_postscript: Some(name.into()), ..optical(20.0) });
+        named.keep_source_spacing(given(&[(0, -30.0)], &[]), false);
+        assert_eq!(spaces(&named, 20.0), expected, "{name}");
+    }
+    for (version, expected) in [("MissingTestFontVersion", measured.as_slice()), (face.version.as_str(), [-30.0, 0.0, 0.0].as_slice())] {
+        let mut versioned = point("AVA", CharStyle { font_version: Some(version.into()), ..optical(20.0) });
+        versioned.keep_source_spacing(given(&[(0, -30.0)], &[]), false);
+        assert_eq!(spaces(&versioned, 20.0), expected, "{version}");
+    }
+    // A ligature has the space after its last letter, and one within it is not used.
+    let mut ligature = point("fin", CharStyle { optical_kerning: true, ..serif(20.0) });
+    ligature.keep_source_spacing(given(&[], &[]), false);
+    let own = advances(&ligature);
+    ligature.keep_source_spacing(given(&[(0, 90.0), (1, 40.0)], &[]), false);
+    let set = advances(&ligature);
+    assert_eq!((own.len(), set.len()), (2, 2));
+    assert!((set[0] - own[0] - 0.8).abs() < 1e-6 && (set[1] - own[1]).abs() < 1e-6, "{own:?} {set:?}");
+}
+
+/// Type whose file draws a glyph for each letter forms no ligature, even one its style asks for.
+#[test]
+fn type_its_file_sets_letter_by_letter_forms_no_ligatures() {
+    for features in [vec![], vec!["liga".to_string(), "dlig".to_string()]] {
+        let mut t = point("fi", CharStyle { features, ..serif(20.0) });
+        assert_eq!(layout(db(), &t).glyphs.len(), 1);
+        let opts = LayoutOptions { features: OtFeatures { separate: true, ..OtFeatures::default() }, ..LayoutOptions::default() };
+        assert_eq!(layout_with(db(), &t, &opts).glyphs.len(), 2);
+        t.keep_source_spacing(None, true);
+        assert_eq!(layout(db(), &t).glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+        t.runs[0].text = "fit".into();
+        assert_eq!(layout(db(), &t).glyphs.len(), 2, "the ligature forms once the text is edited");
+    }
+}
+
+/// Area type in a frame `width` wide that keeps the lines `ends` and `hyphens` of its file.
+fn from_file(width: f64, ends: Vec<usize>, hyphens: Vec<usize>) -> TextObject {
+    let mut t = area(LOREM, style(12.0), Rect::new(0.0, 0.0, width, 400.0), Justify::Left);
+    t.keep_source_lines(ends, hyphens);
+    t
+}
+
+fn line_ends(t: &TextObject) -> Vec<usize> {
+    layout(db(), t).lines.iter().map(|l| l.end).collect()
+}
+
+/// Type breaks its lines where its file did until what decides them is edited. The breaks here are
+/// those of a frame a little narrower, which this frame's own aren't.
+#[test]
+fn area_type_keeps_its_files_lines_until_they_are_edited() {
+    let source = line_ends(&from_file(200.0, vec![], vec![]));
+    let own = line_ends(&from_file(212.0, vec![], vec![]));
+    assert_ne!(source, own, "the frames compose the text alike: the test needs other widths");
+    let t = from_file(212.0, source.clone(), vec![]);
+    assert_eq!(line_ends(&t), source);
+    // The document's copy of it does too.
+    let saved: TextObject = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    assert_eq!(line_ends(&saved), source);
+    // Its colour, its place and a deeper frame leave its lines alone, and its scale takes them along.
+    let mut painted = t.clone();
+    let tail = painted.runs[0].text.split_off(20);
+    let mut red = painted.runs[0].clone();
+    red.text = tail;
+    red.style.fill = vectorcraft_doc::color::Paint::None;
+    red.style.underline = true;
+    painted.runs.push(red);
+    painted.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(30.0, 40.0, 242.0, 700.0).to_path(0.1)) };
+    assert_eq!(line_ends(&painted), source);
+    let mut scaled = t.clone();
+    scaled.xf = Affine::scale(3.0);
+    assert!(scaled.scale_text_attributes());
+    assert_eq!(line_ends(&scaled), source);
+    // Its text, its tracking and its frame's width don't.
+    let mut typed = t.clone();
+    typed.runs[0].text.push('!');
+    assert!(typed.source_lines_in_use().is_none());
+    let mut tracked = t.clone();
+    tracked.runs[0].style.tracking = 5.0;
+    assert!(tracked.source_lines_in_use().is_none());
+    let mut wider = t.clone();
+    wider.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 216.0, 400.0).to_path(0.1)) };
+    assert_eq!(line_ends(&wider), line_ends(&from_file(216.0, vec![], vec![])));
+}
+
+/// A word the file splits is split there, with a hyphen, wherever our own hyphenation would.
+#[test]
+fn a_word_a_file_hyphenates_is_split_where_the_file_splits_it() {
+    let own = line_ends(&from_file(200.0, vec![], vec![]));
+    // Two letters of the second line's first word go up to the first line.
+    let word = LOREM[own[0]..].len() - LOREM[own[0]..].trim_start().len();
+    let split = own[0] + word + 2;
+    let mut ends = own;
+    ends[0] = split;
+    let first_line = |hyphens| {
+        let mut t = from_file(218.0, vec![], vec![]);
+        t.para.hyphenate = false;
+        t.keep_source_lines(ends.clone(), hyphens);
+        let line = &layout(db(), &t).lines[0];
+        (line.end, line.x1)
+    };
+    let ((end, with_hyphen), (plain_end, plain)) = (first_line(vec![split]), first_line(vec![]));
+    assert_eq!((end, plain_end), (split, split));
+    assert!(with_hyphen > plain, "a hyphen is drawn after it");
+}
+
+/// Lines that don't suit the room there is aren't kept: too wide for it (a wider font stands in), or
+/// so short that the next word fits (the object they wrapped round is gone), or not the text's.
+#[test]
+fn a_files_lines_that_do_not_suit_the_frame_are_composed_again() {
+    let own = |width| line_ends(&from_file(width, vec![], vec![]));
+    for (width, of) in [(120.0, 200.0), (300.0, 150.0)] {
+        assert_eq!(line_ends(&from_file(width, own(of), vec![])), own(width), "{width}");
+    }
+    for bad in [vec![0, 0, 5], vec![40, 20], vec![usize::MAX], vec![9999, 3]] {
+        assert_eq!(line_ends(&from_file(200.0, bad.clone(), bad)).last(), Some(&LOREM.len()));
+    }
+}
+
+/// Justified type keeps a line that fits only with its word spaces closed, inside the frame, and
+/// with it the paragraph's other lines.
+#[test]
+fn a_tight_justified_line_keeps_its_files_lines() {
+    let made = |width: f64, justify| {
+        let mut t = area(LOREM, style(12.0), Rect::new(0.0, 0.0, width, 400.0), justify);
+        t.para.composer = Composer::SingleLine;
+        t
+    };
+    let kept = |width: f64, justify, ends: &[usize]| {
+        let mut t = made(width, justify);
+        t.keep_source_lines(ends.to_vec(), vec![]);
+        t
+    };
+    // The lines of a frame a little wider, too long for this one unless their spaces close.
+    let (width, source) = (150..260)
+        .map(f64::from)
+        .map(|w| (w, line_ends(&made(w * 1.015, Justify::Left))))
+        .find(|(w, source)| line_ends(&kept(*w, Justify::Left, source)) != *source && line_ends(&kept(*w, Justify::JustifyLeft, source)) == *source)
+        .expect("a width whose lines fit only closed");
+    let t = kept(width, Justify::JustifyLeft, &source);
+    assert_ne!(line_ends(&made(width, Justify::JustifyLeft)), source, "the frame's own lines");
+    let inside = layout(db(), &t).lines.iter().filter(|l| l.x1 <= width + 0.01).count();
+    assert_eq!(inside, source.len(), "{width}: every line in the frame");
+}
+
+/// A line that ends at a soft hyphen draws the hyphen there.
+#[test]
+fn a_files_line_that_ends_at_a_soft_hyphen_draws_it() {
+    let text = "Small wooden har\u{ad}bor boats leave twice a day";
+    let end = text.find('\u{ad}').unwrap() + 2;
+    let first = |hyphens| {
+        let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, 100.0, 400.0), Justify::Left);
+        let whole = line_ends(&t);
+        let mut ends = vec![end];
+        ends.extend(whole.into_iter().filter(|&e| e > end));
+        t.keep_source_lines(ends, hyphens);
+        let line = &layout(db(), &t).lines[0];
+        (line.end, line.x1)
+    };
+    let ((with, wide), (without, narrow)) = (first(vec![end]), first(vec![]));
+    assert_eq!((with, without), (end, end));
+    assert!(wide > narrow, "{wide} {narrow}");
+}
+
+/// A new frame of the file's own keeps its lines in use; after an edit put them out of use, it
+/// doesn't bring them back.
+#[test]
+fn a_reframed_type_keeps_its_files_lines_in_use() {
+    let frame = |w: f64| PathData::from_bezpath(&Rect::new(0.0, 0.0, w, 400.0).to_path(0.1));
+    let source = line_ends(&from_file(200.0, vec![], vec![]));
+    let mut t = from_file(200.0, source.clone(), vec![]);
+    assert!(t.reframe(frame(200.5)).is_some());
+    assert_eq!(t.source_lines_in_use().map(|l| &l.ends), Some(&source));
+    t.runs[0].text.push('!');
+    t.reframe(frame(201.0));
+    assert!(t.source_lines_in_use().is_none());
+    assert!(point("one", style(12.0)).reframe(frame(10.0)).is_none());
+}
+
+/// `t` as a file that gives no composer has it.
+fn without_composer(mut t: TextObject) -> TextObject {
+    t.source_lines.iter_mut().for_each(|lines| lines.composer_unset = true);
+    t
+}
+
+/// Type whose file broke it line by line, and gives no composer, takes the Single-line Composer and
+/// keeps the file's lines; type the Every-line Composer breaks as the file did stays as it is, and so
+/// does type whose file gives its composer.
+#[test]
+fn type_from_a_file_without_a_composer_takes_the_one_that_finds_its_lines() {
+    let with = |width: f64, composer| {
+        let mut t = from_file(width, vec![], vec![]);
+        t.para.composer = composer;
+        line_ends(&t)
+    };
+    let (width, single) = (150..260)
+        .map(|w| (f64::from(w), with(f64::from(w), Composer::SingleLine)))
+        .find(|(w, single)| *single != with(*w, Composer::EveryLine))
+        .expect("a width the composers differ at");
+    let mut t = from_file(width, single.clone(), vec![]);
+    assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
+    let mut t = without_composer(t);
+    assert!(take_source_composer(db(), &mut t));
+    assert_eq!((t.para.composer, line_ends(&t)), (Composer::SingleLine, single));
+    let mut t = without_composer(from_file(width, with(width, Composer::EveryLine), vec![]));
+    assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
+}
+
+/// Lines that end at a forced break or with the text, after a space or not, are found by either
+/// composer: they don't help the Single-line Composer to half of the file's breaks.
+#[test]
+fn forced_line_ends_are_no_breaks_a_composer_finds() {
+    let text = format!("{}{LOREM} ", "A \n".repeat(6));
+    let with = |width: f64, composer| {
+        let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, width, 1000.0), Justify::Left);
+        t.para.composer = composer;
+        t
+    };
+    // A break that only the Single-line Composer finds, past the first word.
+    let first = text.len() - LOREM.len() - 1;
+    let (mut t, own) = (150..260)
+        .find_map(|w| {
+            let (t, single) = (with(f64::from(w), Composer::EveryLine), line_ends(&with(f64::from(w), Composer::SingleLine)));
+            let every = line_ends(&t);
+            let own = single.into_iter().find(|end| *end > first + 5 && *end < text.len() - 1 && !every.contains(end))?;
+            Some((t, own))
+        })
+        .expect("a width the composers differ at");
+    let forced = (1..=6).map(|k| k * 3);
+    // With two breaks neither composer finds, it is one of three.
+    for (wraps, taken) in [(vec![own], true), (vec![first + 1, first + 2, own], false)] {
+        t.keep_source_lines(forced.clone().chain(wraps).chain([text.len()]).collect(), vec![]);
+        assert_eq!(take_source_composer(db(), &mut without_composer(t.clone())), taken);
+    }
+}
+
+/// Vertical type and type with right-to-left text don't keep their file's lines, so they keep their
+/// composer too.
+#[test]
+fn vertical_and_right_to_left_type_from_a_file_keep_their_composer() {
+    use vectorcraft_doc::ParaDirection::RightToLeft;
+    let sets: [fn(&mut TextObject); 3] = [
+        |t| t.para.direction = Some(RightToLeft),
+        |t| t.runs[0].style.char_direction = Some(RightToLeft),
+        |t| t.runs[0].text.insert_str(0, "\u{5d0} "),
+    ];
+    for (k, set) in sets.into_iter().enumerate() {
+        let with = |width: f64, composer| {
+            let mut t = from_file(width, vec![], vec![]);
+            set(&mut t);
+            t.para.composer = composer;
+            t
+        };
+        let (mut t, single) = (150..260)
+            .map(|w| (with(f64::from(w), Composer::EveryLine), line_ends(&with(f64::from(w), Composer::SingleLine))))
+            .find(|(t, single)| *single != line_ends(t))
+            .expect("a width the composers differ at");
+        t.keep_source_lines(single, vec![]);
+        let mut t = without_composer(t);
+        assert!(t.source_lines_in_use().is_some());
+        assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine, "{k}");
+    }
+    let mut t = from_file(200.0, vec![], vec![]);
+    t.vertical = true;
+    t.keep_source_lines(line_ends(&from_file(180.0, vec![], vec![])), vec![]);
+    let mut t = without_composer(t);
+    assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
+}
+
+/// The lines a file laid out in a round frame are as wide as the frame is from nine tenths of their
+/// cap height above their baselines down to them: they stay where the file has them, the first one at
+/// the frame's top. The words are of one width, so a line holds as many as its chord of the circle.
+#[test]
+fn a_round_frame_keeps_the_files_lines_from_its_top() {
+    use vectorcraft_doc::FirstBaseline;
+    const RADIUS: f64 = 100.0;
+    let word = width(&point("nnn", style(12.0)));
+    let step = width(&point("nnn nnn", style(12.0))) - word;
+    // The cap height of the bundled font is no more than 0.73 em.
+    let up = 0.9 * 0.73 * 12.0;
+    let half = |y: f64| (RADIUS * RADIUS - (RADIUS - y).powi(2)).sqrt();
+    let baselines: Vec<f64> = (0..10).map(|k| 8.6 + 14.4 * f64::from(k)).collect();
+    let mut ends = vec![];
+    for b in &baselines {
+        let chord = 2.0 * half(b - up).min(half(*b)) - 0.3;
+        let words = ((chord - word) / step).floor() as usize + 1;
+        ends.push(ends.last().copied().unwrap_or(0) + 4 * words);
+    }
+    let text = "nnn ".repeat(ends.last().unwrap() / 4);
+    let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, 200.0, 200.0), Justify::Left);
+    // With an anchor at its top, which is exactly at 0.
+    t.kind = TextKind::Area { frame: craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 2.0 * RADIUS, 2.0 * RADIUS)) };
+    t.para.hyphenate = false;
+    (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, 8.6);
+    let composed = line_ends(&t);
+    t.keep_source_lines(ends.clone(), vec![]);
+    assert_ne!(composed, ends, "the frame's own lines are others");
+    let laid = layout(db(), &t);
+    assert_eq!(laid.lines.iter().map(|l| l.end).collect::<Vec<_>>(), ends);
+    for (line, want) in laid.lines.iter().zip(&baselines) {
+        assert!((line.baseline - want).abs() < 1e-6, "{} for {want}", line.baseline);
+    }
+    // A heading of one line stands at the top too, whatever follows it.
+    t.runs[0].text = "nnn\nnnn".into();
+    t.keep_source_lines(vec![4, 7], vec![]);
+    let heading = layout(db(), &t).lines.first().map(|l| (l.end, l.baseline));
+    assert!(heading.is_some_and(|(end, b)| end == 3 && (b - 8.6).abs() < 1e-6), "{heading:?}");
+}
+
+/// New type in a round frame is measured by its cap height, as lines kept from a file are: its first
+/// line stands at the frame's top. Without the setting, as in a document from before it, the first
+/// line goes down to where its ascent has room. The setting changes no line of a rectangle or of
+/// vertical type.
+#[test]
+fn new_type_in_a_round_frame_starts_at_its_top() {
+    use vectorcraft_doc::{Composer, FirstBaseline};
+    const FIRST: f64 = 8.6;
+    let made = |round: bool, vertical: bool, caps: bool| {
+        let mut t = area(&"nnn ".repeat(60), style(12.0), Rect::new(0.0, 0.0, 200.0, 200.0), Justify::Left);
+        if round {
+            t.kind = TextKind::Area { frame: craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)) };
+        }
+        (t.para.hyphenate, t.para.composer) = (false, Composer::SingleLine);
+        (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, FIRST);
+        (t.vertical, t.cap_height_lines) = (vertical, caps);
+        t
+    };
+    let lines = |t: &TextObject| layout(db(), t).lines.iter().map(|l| (l.end, l.baseline)).collect::<Vec<_>>();
+    let top = |t: &TextObject| lines(t).first().map_or(f64::NAN, |l| l.1);
+    let (new, mut old) = (made(true, false, true), made(true, false, false));
+    assert!((top(&new) - FIRST).abs() < 1e-6, "{}", top(&new));
+    assert!(top(&old) > FIRST + 1.0, "{}", top(&old));
+    // The same lines, kept from a file, are placed alike with the setting off.
+    old.keep_source_lines(line_ends(&new), vec![]);
+    assert_eq!(line_ends(&old), line_ends(&new));
+    assert!((top(&old) - FIRST).abs() < 1e-6, "{}", top(&old));
+    for (round, vertical) in [(false, false), (false, true), (true, true)] {
+        let same = lines(&made(round, vertical, false));
+        assert!(same.len() > 1, "round {round}, vertical {vertical}: {same:?}");
+        assert_eq!(lines(&made(round, vertical, true)), same, "round {round}, vertical {vertical}");
+    }
+}
+
 /// A source that sets a last line whose descent passes its frame's bottom: the frame grows from its
 /// bottom by its lines' deepest descent plus 0.05 pt, so that line shows, and only as many lines as
 /// the source has.
@@ -908,6 +1306,36 @@ fn fit_lines_grows_the_frame_until_the_source_s_lines_fit() {
     let mut v = area(text, style(12.0), frame, Justify::Left);
     v.vertical = true;
     assert!(!fit_lines(db(), &mut v, 9));
+}
+
+/// A frame that isn't a rectangle has other widths once it is taller: type made taller for its
+/// source's lines, by their descent or by the search, still keeps the lines its file has.
+#[test]
+fn fit_lines_keeps_the_files_lines_in_use_in_a_shaped_frame() {
+    let text = "one\ntwo\nthree";
+    let shaped = |height: f64| {
+        let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, height), Justify::Left);
+        let mut outline = kurbo::BezPath::new();
+        outline.move_to((0.0, 0.0));
+        outline.line_to((200.0, 0.0));
+        outline.line_to((199.0, height));
+        outline.line_to((0.0, height));
+        outline.close_path();
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&outline) };
+        t
+    };
+    let tall = layout(db(), &shaped(400.0));
+    assert_eq!(tall.lines.len(), 3);
+    let (second, third) = (&tall.lines[1], &tall.lines[2]);
+    for (height, by_descent) in [(third.baseline + third.descent / 2.0, true), (second.baseline + second.descent + 1.0, false)] {
+        let mut t = shaped(height);
+        t.keep_source_lines(tall.lines.iter().map(|l| l.end).collect(), vec![]);
+        assert_eq!(layout(db(), &t).lines.len(), 2, "{height}");
+        assert_eq!(fit_source_lines(db(), &mut t.clone(), 3), by_descent, "{height}");
+        assert!(fit_lines(db(), &mut t, 3), "{height}");
+        assert!(t.source_lines_in_use().is_some(), "{height}: the file's lines are still in use");
+        assert_eq!(line_ends(&t), line_ends(&shaped(400.0)), "{height}");
+    }
 }
 
 /// #2769: in a frame of two columns, four lines alike gain their second line in each column at

@@ -337,11 +337,11 @@ fn junk_search_params_never_fail_internally() {
 #[test]
 fn adding_fonts_needs_vectorcraft_s_fonts_folder() {
     let mut s = Session::new();
-    let r = s.execute("text.addFontFiles", &json!({"files": ["/fonts/a.ttf"]}));
-    assert!(matches!(&r, Err(EngineError::Other(m)) if m.contains("isn't set here")), "{r:?}");
+    let e = s.execute("text.addFontFiles", &json!({"files": ["/fonts/a.ttf"]})).unwrap_err();
+    assert!(matches!(&e, EngineError::Other(m) if m.contains("isn't set here")), "{e:?}");
     // As many files as a search keeps (one for each of 1000 fonts) can be added at once.
     let files = |n: usize| json!({"files": (0..n).map(|i| format!("/fonts/{i}.ttf")).collect::<Vec<_>>()});
-    let r = s.execute("text.addFontFiles", &files(1000));
-    assert!(matches!(&r, Err(EngineError::Other(m)) if m.contains("isn't set here")), "{r:?}");
-    assert!(matches!(s.execute("text.addFontFiles", &files(1001)), Err(EngineError::BadParams { .. })));
+    let e = s.execute("text.addFontFiles", &files(1000)).unwrap_err();
+    assert!(matches!(&e, EngineError::Other(m) if m.contains("isn't set here")), "{e:?}");
+    assert!(matches!(s.execute("text.addFontFiles", &files(1001)).unwrap_err(), EngineError::BadParams { .. }));
 }

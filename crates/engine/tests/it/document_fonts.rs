@@ -3,9 +3,11 @@
 //! is open, and released with the last one.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::documentfonts::{SearchClock, set_search_clock};
 use vectorcraft_engine::cmd::findfiles::real_path;
 use vectorcraft_testkit::TempDir;
 use vectorcraft_text::{FontDb, test_fonts::named_copy};
@@ -17,8 +19,10 @@ fn font(family: &str, version: &str) -> Vec<u8> {
 }
 
 /// A package: a folder with a document whose type is set in `family`, and a Fonts folder with
-/// `files`. The folder's real path, as replies give it, and the document's.
+/// `files`. The folder's real path, as replies give it, and the document's. The clock of the
+/// thread's font searches stands still, so a busy machine doesn't cut them short.
 fn package(dir: &Path, name: &str, family: &str, files: &[(&str, &[u8])]) -> (PathBuf, PathBuf) {
+    set_search_clock(SearchClock::Fixed(Duration::ZERO));
     std::fs::create_dir_all(dir.join(name).join("Fonts")).unwrap();
     let folder = real_path(dir.join(name)).unwrap();
     for (file, bytes) in files {
@@ -484,7 +488,7 @@ fn a_package_holding_earlier_artwork_keeps_its_fonts() {
     s.execute("edit.clear", &json!({})).unwrap();
     let now = s.prepare_package(&json!({"report": false})).unwrap();
     assert!(now.document_fonts().is_none(), "the document as it is now uses none");
-    let reply = now.holding(earlier).write(&mut |_, _| Ok(())).unwrap();
+    let reply = earlier.refresh(&mut s, &json!({"report": false})).unwrap().write(&mut |_, _| Ok(())).unwrap();
     assert_eq!((&reply["fonts"], &reply["skippedFonts"]), (&json!(1), &json!([])), "{reply}");
 }
 

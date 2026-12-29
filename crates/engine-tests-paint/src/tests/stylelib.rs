@@ -558,6 +558,37 @@ fn a_plain_library_reuses_the_pattern_named_by_an_existing_style() {
     assert!(doc(&target).graphic_style("Dotted").is_none());
 }
 
+/// A library whose pattern art has a part that can't be used warns: a loaded one in the reply of the
+/// load, and a User Defined one when a style of it is added.
+#[test]
+fn a_style_library_that_lost_settings_warns() {
+    let mut s = session();
+    add_pattern(&mut s, "Dots", 4.0);
+    let shape = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    run(&mut s, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+    let mut file: Value = serde_json::from_str(saved["data"].as_str().unwrap()).unwrap();
+    file["patterns"][0]["art"][0]["mockup"] = json!({});
+    let text = file.to_string();
+    let note = vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes().concat();
+
+    let mut target = session();
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": text, "name": "dots.vcstyles"}));
+    assert_eq!(loaded["warnings"], json!([note]));
+
+    let dir = std::env::temp_dir().join(format!("vc-stylelib-lost-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Lost.vcstyles"), &text).unwrap();
+    target.style_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    let add = json!({"library": "user/Lost.vcstyles", "name": "Dotted"});
+    let r = run(&mut target, "graphicStyle.addFromLibrary", add.clone());
+    assert_eq!((names(&r["added"]), r["warning"].as_str()), (vec!["Dotted"], Some(note.as_str())));
+    let r = run(&mut target, "graphicStyle.addFromLibrary", add);
+    assert_eq!((names(&r["existing"]), r["warning"].as_str()), (vec!["Dotted"], None));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn user_libraries_and_other_documents_styles() {
     let dir = std::env::temp_dir().join(format!("vc-stylelib-user-{}", std::process::id()));

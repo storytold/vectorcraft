@@ -1,3 +1,5 @@
+use craft_geom::Rect;
+
 use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::swatch_state::SwatchEdit;
@@ -11,7 +13,7 @@ pub(crate) struct IsolationChanges {
     choices: u64,
     /// The last explicit scope, including an exit.
     choice: Option<NodeId>,
-    /// The explicit choice in force when an edit most recently ended isolation.
+    /// The explicit choice in force when an edit most recently changed isolation.
     edit_choice: u64,
 }
 
@@ -30,6 +32,51 @@ pub struct LastSelectionCommand {
     /// The active Appearance row's index, the object whose stack it indexes, and that whole stack (a
     /// selected type path's own stack while type paths are selected).
     pub appearance_item: Option<(usize, NodeId, Vec<vectorcraft_doc::AppearanceItem>)>,
+}
+
+/// A file that was converted into a document ([`DocState::source_file`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceFile {
+    /// Where the file was read from.
+    pub path: String,
+    /// The id of the format it was read in.
+    pub format: String,
+    /// Its stamp from just before it was read; `None` when it wasn't known.
+    pub(crate) stamp: Option<SourceStamp>,
+}
+
+/// A file's size and modification time ([`SourceFile::stamp_of`]). Stamps are equal when both are.
+#[derive(Clone, Copy, Debug, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceStamp {
+    /// In bytes.
+    pub(crate) size: u64,
+    /// The modification time as the file system gives it: how far it is from the Unix epoch, and
+    /// whether it is before it. `None` when the file system keeps none.
+    pub(crate) modified: Option<(bool, std::time::Duration)>,
+    /// The modification time a link made from the bytes read next keeps ([`crate::cmd::links::settled`]
+    /// when the stamp was taken); `None` in a stamp read back from a saved record.
+    #[serde(skip)]
+    pub(crate) link_time: Option<u64>,
+}
+
+impl PartialEq for SourceStamp {
+    fn eq(&self, other: &Self) -> bool {
+        (self.size, self.modified) == (other.size, other.modified)
+    }
+}
+
+impl SourceFile {
+    /// The stamp of the file at `path` now; `None` when there is no such file, or automation may
+    /// not read it. Taken before the file's bytes are read, it tells a file replaced since.
+    pub fn stamp_of(path: &str) -> Option<SourceStamp> {
+        cmd::fileio::source_stamp(path)
+    }
+
+    /// Whether the file has changed on disk since it was read. A file that is gone, or whose stamp
+    /// wasn't known when it was read, has not.
+    pub(crate) fn changed(&self) -> bool {
+        self.stamp.is_some_and(|was| Self::stamp_of(&self.path).is_some_and(|now| now != was))
+    }
 }
 
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
@@ -65,6 +112,12 @@ impl WindowView {
     /// `zoom_range` returns this window's allowed displayed zoom ratios.
     pub fn zoom_range(&self) -> (f64, f64) {
         let (min, max) = self.camera_range();
+        (min / self.zoom_baseline, max / self.zoom_baseline)
+    }
+
+    /// Allowed displayed zoom ratios accounting for whether the document is in Large Canvas mode.
+    pub fn zoom_range_for(&self, large: bool) -> (f64, f64) {
+        let (min, max) = self.canvas.zoom_range_for(large);
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
@@ -116,9 +169,10 @@ pub struct DocState {
     /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
     pub variables_highlight: Option<String>,
     /// The character settings chosen with no type selected, which the Type tools give the type they
-    /// make next: the attributes that differed from what the Normal character and paragraph styles
-    /// give when they were chosen, in the form `charStyle.new` takes (`text.newTypeStyle`). Kept
-    /// while the document is open: not saved, not undoable.
+    /// make next: the attributes that differed from what new type has when they were chosen, and a
+    /// language or Character Alignment chosen that it has from the preferences or a Japanese
+    /// interface, in the form `charStyle.new` takes (`text.newTypeStyle`). Kept while the document is
+    /// open: not saved, not undoable.
     pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The order of the Variables panel's list: the column it is sorted by, and whether it is
     /// reversed. Panel state: not saved, not undoable (`variable.sort`).
@@ -131,7 +185,7 @@ pub struct DocState {
     pub selected_swatches: std::collections::BTreeSet<String>,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
-    /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
+    /// Edit-driven changes and explicit choices used to restore canceled isolation changes.
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// Select › Start Global Edit: the objects edited together until Stop Global Edit or Escape
     /// ([`cmd::globaledit`]). Editing state: not saved, not undoable.
@@ -218,6 +272,12 @@ pub struct DocState {
     /// Check Spelling's Ignore All: the words (as craft-proof keys them, lower case) a spelling
     /// check of this document skips. Kept while the document is open: not saved, not undoable.
     pub spelling_ignored: std::collections::BTreeSet<String>,
+    /// The document's Action Studio list: the commands recorded as they run, with the panel's
+    /// groups and locks. Stored in an `Arc` so cloning `DocState` for batch rollback is O(1).
+    /// Kept while the document is open: not saved, not undoable.
+    pub action_studio: Arc<vectorcraft_doc::ActionStudio>,
+    /// The latest recorded hand-drawn stroke with Keep Selected off.
+    pub(crate) pending_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
@@ -265,12 +325,23 @@ pub struct DocState {
     /// layers it could not read): writing the document over that file would lose those for good,
     /// so an export or save to it asks first ([`cmd::fileio::check_not_lossy_overwrite`]). Not saved.
     pub imported_from: Option<String>,
+    /// The other files it was read from, such as the further fonts of one import. An export asks before it replaces one
+    /// of them too ([`cmd::fileio::overwrite_losses`]).
+    pub also_imported_from: Vec<String>,
     pub import_losses: Vec<String>,
+    /// The same for the other files the document was read from: its own file after a Save As, read
+    /// by File › Revert while `imported_from` still holds something the document lacks. Not saved.
+    pub other_losses: cmd::fileio::OtherLosses,
     /// The file its links' stored relative paths name places from: the file the document was read
     /// from, also when that file is not its own (such as a `.ai` file another app wrote). A save
     /// writes the saved file's relative paths and leaves the open document's links as they are.
     /// `None`: the document's own file. Not saved ([`crate::cmd::links::LinkBase`]).
     pub links_from: Option<String>,
+    /// The file the document was converted from as a whole, which Save does not write back to:
+    /// opening that file again brings the document to the front while it has no file of its own
+    /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
+    /// ([`cmd::fileio::gives_import_options`]) and for a font drawing. Not saved.
+    pub source_file: Option<SourceFile>,
     /// The `textAs` the document's file was opened with (`document.open`): File › Revert reads the
     /// file again with it. Not saved.
     pub opened_text_as: vectorcraft_pdf::TextAs,
@@ -300,6 +371,8 @@ pub struct DocState {
     empty_artboards: std::cell::RefCell<EmptyArtboards>,
     /// What [`DocState::any_art_to_fit`] last measured. Not saved.
     art_to_fit: std::cell::RefCell<Option<ArtToFit>>,
+    /// What [`DocState::clicked_art_bounds`] last measured. Not saved.
+    clicked_art: std::cell::RefCell<Option<ClickedArt>>,
     /// The document as [`crate::Session::replace_document`] left it in a tab in the back, with its
     /// type measured in its own composite fonts, and the lowercased names of those fonts. When the
     /// same document comes to the front, its type set in them is not measured again. While this
@@ -374,6 +447,7 @@ pub(crate) struct SelectionRecord {
 /// slices, ruler guides, object of a symbol instance's art, object on a path, or type paths.
 pub(crate) fn objects_only(sel: &Selection) -> bool {
     sel.anchors.is_empty()
+        && !sel.direction_handles
         && sel.segments.is_empty()
         && sel.key.is_none()
         && sel.target.is_none()
@@ -431,6 +505,8 @@ struct EmptyArtboards {
     /// The document measured. While this reference lasts, its allocation holds no other document,
     /// and `Arc::make_mut` moves a document it changes to a new allocation.
     doc: std::sync::Weak<Document>,
+    outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -448,12 +524,91 @@ struct ArtToFit {
     any: bool,
 }
 
+/// The bounds [`DocState::clicked_art_bounds`] measured in one version of a document, with what it
+/// measured by, held as [`ArtToFit`] holds them.
+#[derive(Clone, Debug)]
+struct ClickedArt {
+    doc: std::sync::Weak<Document>,
+    outside: (u64, u64, u64),
+    trim: u64,
+    bounds: std::collections::HashMap<NodeId, Option<Rect>>,
+}
+
+impl ClickedArt {
+    /// These bounds, when they were measured in `doc` with these inputs.
+    fn of(&self, doc: &Arc<Document>, outside: (u64, u64, u64), trim: u64) -> Option<&Self> {
+        (std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(doc)) && self.outside == outside && self.trim == trim).then_some(self)
+    }
+}
+
+/// The generations of what measuring art reads outside the document: the plug-ins, the layout
+/// inputs ([`vectorcraft_text::layout_inputs`]) and the placed files' reads, with the access to them
+/// ([`vectorcraft_doc::placed_document::reads_state`]).
+fn outside_inputs() -> (u64, u64, u64) {
+    (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs(), vectorcraft_doc::placed_document::reads_state())
+}
+
+/// The bounds an artboard fits the objects `ids` of `doc` to: where the canvas shows them, each
+/// measured on its own as Fit to Artwork Bounds measures art, with its strokes, brush art and effects
+/// ([`vectorcraft_render::encode::output_bounds_of`]). What the groups and layers that hold an object
+/// apply to it doesn't count. A member of a compound path that [`paints_members_apart`] has the
+/// compound path's appearance. For any other member of a compound path or compound shape, the whole
+/// that draws it counts ([`Document::appearance_owner`]). Objects that an export draws nothing of,
+/// such as guides alone, have their visual bounds. `None` when they have no bounds.
+fn objects_art_bounds(doc: &Document, ids: Vec<NodeId>) -> Option<Rect> {
+    let mut measured = std::collections::HashSet::new();
+    let ids: Vec<NodeId> = cmd::outermost(doc, ids)
+        .into_iter()
+        .filter_map(|id| {
+            let whole = doc.appearance_owner(doc.node(id)?);
+            Some(if paints_members_apart(whole) { id } else { whole.id })
+        })
+        .filter(|id| measured.insert(*id))
+        .collect();
+    let shown = vectorcraft_doc::hit::drawn_document(doc, ids.iter().copied());
+    let mut objects: Vec<Arc<_>> = ids
+        .iter()
+        .filter_map(|id| {
+            let mut object = Arc::clone(shown.node_arc(*id)?);
+            let whole = shown.appearance_owner(&object);
+            if whole.id != *id {
+                let look = whole.appearance.clone();
+                Arc::make_mut(&mut object).appearance = look;
+            }
+            Some(object)
+        })
+        .collect();
+    Document::empty_template_sublayers(&mut objects);
+    let art = doc.without_template_sublayers();
+    vectorcraft_render::encode::output_bounds_of(&art.symbol_boxes(), &objects).or_else(|| shown.bounds_of(&ids, true))
+}
+
+/// Does `n` paint each of its members as it would alone? A compound path does without visible effects
+/// and without strokes that are aligned inside or outside or have a brush, arrowheads or a width
+/// profile: those go by its whole outline. Fills and strokes that paint nothing don't count.
+fn paints_members_apart(n: &vectorcraft_doc::Node) -> bool {
+    use vectorcraft_doc::{AppearanceItem, StrokeAlign};
+    let look = &n.appearance;
+    let apart = |item: &AppearanceItem| match item {
+        AppearanceItem::Stroke(s) => {
+            s.align == StrokeAlign::Center && s.brush.is_none() && s.start_arrow.is_none() && s.end_arrow.is_none() && s.profile.is_none()
+        }
+        AppearanceItem::Fill(_) => true,
+    };
+    let painted = |item: &&AppearanceItem| vectorcraft_render::effects::paints(item) && item.opacity() > 0.0;
+    matches!(n.kind, NodeKind::Compound { .. })
+        && !look.effects.iter().any(|e| e.visible)
+        && look.items.iter().filter(painted).all(|i| apart(i) && !i.effects().iter().any(|e| e.visible))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: how many times [`DocState::any_empty_artboards`] measured a document on this thread.
     pub(crate) static EMPTY_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many times [`DocState::any_art_to_fit`] measured a document on this thread.
     pub(crate) static ART_TO_FIT_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`DocState::clicked_art_bounds`] measured an object on this thread.
+    pub(crate) static CLICKED_ART_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many times [`DocState::live_paint_covered_kept`] read the objects' groups on this thread.
     pub(crate) static LIVE_PAINT_COVER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -686,9 +841,11 @@ impl DocState {
     }
 
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
+        doc.ensure_canvas_center();
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
+        let action_studio = Arc::new(vectorcraft_doc::ActionStudio::default());
         let transparency_grid = std::mem::take(&mut doc.transparency_grid);
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);
@@ -745,6 +902,8 @@ impl DocState {
             opened_as_tab: true,
             mask_view: None,
             spelling_ignored: Default::default(),
+            action_studio,
+            pending_stroke: None,
             transparency_grid,
             show_missing_links: false,
             missing_link_markers: None,
@@ -762,8 +921,11 @@ impl DocState {
             print_tiling: false,
             layers_open,
             imported_from: None,
+            also_imported_from: vec![],
             import_losses: vec![],
+            other_losses: Default::default(),
             links_from: None,
+            source_file: None,
             opened_text_as: Default::default(),
             opened_from_pdf_content: false,
             preview_only: false,
@@ -773,6 +935,7 @@ impl DocState {
             empty_artboards: Default::default(),
             plugin_effects: Default::default(),
             art_to_fit: Default::default(),
+            clicked_art: Default::default(),
             measured_in_own: None,
             inline_resolved: None,
             selection_record: None,
@@ -851,6 +1014,12 @@ impl DocState {
         });
     }
 
+    /// The file the document was converted from ([`Self::source_file`]), until a save gives the
+    /// document a file of its own.
+    pub fn converted_from(&self) -> Option<&SourceFile> {
+        self.source_file.as_ref().filter(|_| self.path.is_none())
+    }
+
     /// The document, its file and the file it was read from as the person last left them, for the
     /// commands scripts run ([`DocState::by_script`]): `None` for a document a script's command
     /// opened.
@@ -877,15 +1046,17 @@ impl DocState {
             self.by_script = Some(ByScript::Changed { doc: doc.clone(), path: path.clone(), links_from: links_from.clone() });
         }
     }
-    /// `measure`'s answer for the document now. `measure` runs once for each version of the document,
-    /// so a menu that asks on every frame measures it once, and a change of the selection or the view
-    /// keeps the answer.
+    /// `measure`'s answer for this document while its external measurement inputs stay the same.
+    /// The selection and the view leave this answer intact.
     pub(crate) fn any_empty_artboards(&self, measure: impl FnOnce(&Document) -> bool) -> bool {
-        let mut last = self.empty_artboards.borrow_mut();
-        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) {
+        let (outside, trim) = (outside_inputs(), vectorcraft_render::effects::stroke::trim_key());
+        let Ok(mut last) = self.empty_artboards.try_borrow_mut() else {
+            return measure(&self.doc);
+        };
+        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) || last.outside != outside || last.trim != trim {
             #[cfg(test)]
             EMPTY_ARTBOARD_MEASURES.with(|c| c.set(c.get() + 1));
-            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), any: measure(&self.doc) };
+            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), outside, trim, any: measure(&self.doc) };
         }
         last.any
     }
@@ -894,16 +1065,13 @@ impl DocState {
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
     /// document changes. Those inputs include the installed plug-ins, the fonts and hyphenation
-    /// exceptions, the placed files read or let go, and stroke trimming.
+    /// exceptions, the placed files read, let go or allowed to be read, and stroke trimming.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
-        self.any_art_to_fit_with(
-            indices,
-            (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs(), vectorcraft_doc::placed_document::reads_revision()),
-        )
+        self.any_art_to_fit_with(indices, outside_inputs())
     }
     /// [`Self::any_art_to_fit`], with `outside` the generations of the plug-ins, the layout inputs
     /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
-    /// ([`vectorcraft_doc::placed_document::reads_revision`]).
+    /// ([`vectorcraft_doc::placed_document::reads_state`]).
     pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
         let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
@@ -927,10 +1095,35 @@ impl DocState {
     }
     /// [`Self::any_art_to_fit`], measured now, without template sublayers as the fit measures it.
     fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
-        // One renderer measures every artboard: each object once.
-        let mut r = vectorcraft_render::Renderer::new();
         let art = self.doc.without_template_sublayers();
-        indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
+        let unlocked = indices.iter().filter_map(|i| art.artboards.get(*i)).filter(|a| !a.locked);
+        vectorcraft_render::encode::has_art_on_any(&art, unlocked.map(|a| a.rect))
+    }
+    /// The bounds Fit to Selected Art fits an artboard to: those of the selected objects
+    /// ([`objects_art_bounds`]). `None` when they have none.
+    pub fn selected_art_bounds(&self) -> Option<Rect> {
+        objects_art_bounds(&self.doc, self.selection.objects.clone())
+    }
+    /// The bounds the Artboard tool's click on object `id` of `doc` fits an artboard to
+    /// ([`objects_art_bounds`]). The tool asks for its cursor on every move over art, so the answers
+    /// are kept for a version of the document while what they read outside it stays as it is.
+    pub(crate) fn clicked_art_bounds(&self, doc: &Arc<Document>, id: NodeId) -> Option<Rect> {
+        let (outside, trim) = (outside_inputs(), vectorcraft_render::effects::stroke::trim_key());
+        let kept = self.clicked_art.borrow().as_ref().and_then(|k| k.of(doc, outside, trim).and_then(|k| k.bounds.get(&id).copied()));
+        if let Some(bounds) = kept {
+            return bounds;
+        }
+        #[cfg(test)]
+        CLICKED_ART_MEASURES.with(|c| c.set(c.get() + 1));
+        let bounds = objects_art_bounds(doc, vec![id]);
+        let mut last = self.clicked_art.borrow_mut();
+        if last.as_ref().is_none_or(|k| k.of(doc, outside, trim).is_none()) {
+            *last = Some(ClickedArt { doc: Arc::downgrade(doc), outside, trim, bounds: Default::default() });
+        }
+        if let Some(k) = last.as_mut() {
+            k.bounds.insert(id, bounds);
+        }
+        bounds
     }
     /// Whether the document has a size marked for resizes to snap to (`select.markSizeReference`).
     pub fn has_size_reference(&self) -> bool {
@@ -1016,6 +1209,25 @@ impl DocState {
     pub(crate) fn saved_from(&self, start: &Arc<Document>) -> Arc<Document> {
         if self.unsaved_changes.holds(&self.saved_doc, start) { self.saved_doc.clone() } else { start.clone() }
     }
+
+    /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
+    /// entry of the stroke it ran on. `stroke_art` is the art this command drew or changed, when it is
+    /// itself a hand-drawn stroke with Keep Selected off.
+    pub(crate) fn record_live_entry(
+        &mut self,
+        label: &str,
+        command: &str,
+        params: serde_json::Value,
+        ran_on_stroke: Option<u64>,
+        stroke_art: Option<NodeId>,
+    ) -> Option<crate::journal::LiveTakeBack> {
+        let recorded =
+            Arc::make_mut(&mut self.action_studio).record_tracked_on_stroke(label.to_owned(), command.to_owned(), params, ran_on_stroke)?;
+        let previous_stroke =
+            recorded.id.zip(stroke_art).and_then(|(entry, art)| self.pending_stroke.replace(cmd::actionstudio::PendingStroke { entry, art }));
+        Some(crate::journal::LiveTakeBack { doc_uid: self.uid, reverts: self.reverts, recorded, previous_stroke })
+    }
+
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
         it.kept_rollbacks.store(it.taken_back(self.rollbacks), std::sync::atomic::Ordering::Relaxed);
@@ -1259,7 +1471,7 @@ impl DocState {
         self.isolation = isolation;
     }
     /// End ordinary isolation as part of an edit, preserving a mask, pattern or symbol editing
-    /// layer. Replacing a preview must undo this state change even when the old root still exists.
+    /// layer.
     pub(crate) fn end_edit_isolation(&mut self) {
         let next = self
             .doc
@@ -1268,6 +1480,10 @@ impl DocState {
             .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
             .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer))
             .filter(|id| self.doc.node(*id).is_some());
+        self.set_edit_isolation(next);
+    }
+    /// Set isolation as part of an edit so rolling back a preview restores the earlier scope.
+    pub(crate) fn set_edit_isolation(&mut self, next: Option<NodeId>) {
         if self.isolation != next {
             self.isolation_changes.edit_choice = self.isolation_changes.choices;
             self.isolation_changes.edits = self.isolation_changes.edits.wrapping_add(1);
@@ -1285,10 +1501,8 @@ impl DocState {
             self.revision += 1;
         }
     }
-    /// After the document went back from `undone` to a state from when `before` was isolated (a
-    /// canceled undo group or undo scope, an interaction's next preview): `before` is isolated
-    /// again when the edits taken back had removed it or ended isolation, unless an explicit
-    /// choice has since superseded that scope.
+    /// Restore `before` when rollback reverses edits that remove the isolated object or change
+    /// isolation, unless a later explicit choice supersedes that scope.
     pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document, isolation_changes: crate::doc_state::IsolationChanges) {
         let valid = |id: NodeId| self.doc.node(id).is_some();
         let changed = self.isolation_changes;

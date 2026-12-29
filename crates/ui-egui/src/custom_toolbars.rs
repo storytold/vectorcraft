@@ -924,12 +924,13 @@ pub(crate) fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) ->
     let labels = bar.map(|b| b.labels.clone()).unwrap_or_default();
     let texts = crate::palette::button_texts(app, ui, &commands);
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
+    let one_list = app.session.prefs.window_panels_in_one_list;
     commands
         .into_iter()
         .zip(texts)
         .map(|(id, listed)| {
             let own = labels.get(&id).map(|l| shown_label(l));
-            let text = items::button_text(&id, listed);
+            let text = items::button_text(&id, listed, one_list);
             let icon = if own.is_none() && text.is_some() { items::icon(&id, tools) } else { None };
             let slot = icons::slot(&id).filter(|(family, _)| icon == Some(*family)).map(|(_, n)| n.to_owned());
             CommandLook { id, text, own, icon, slot }
@@ -1120,7 +1121,7 @@ fn menu_item_rows(ui: &mut egui::Ui, rows: &[items::Row], all: &items::MenuBarIt
     for row in rows {
         match row {
             items::Row::Menu(title, inner) => {
-                Menu::submenu_row(ui, crate::i18n::tr(lang, title).to_string(), |ui, _| menu_item_rows(ui, inner, all, held, bar));
+                Menu::submenu_row(ui, all.shown_title(title, inner, lang), |ui, _| menu_item_rows(ui, inner, all, held, bar));
             }
             items::Row::Item(at, label) => {
                 let Some(item) = all.items.get(*at) else { continue };
@@ -1181,11 +1182,12 @@ pub(crate) fn add_menu(
         let beside = egui::Rect::from_x_y_ranges(bar.x_range(), plus.rect.y_range());
         menu = menu.anchor(Anchor::Rect(beside)).side(Side::End);
     }
+    let lang = crate::i18n::current();
     menu.show(ui, |ui, _| {
         if !held.is_empty() {
             MenuItem::heading(crate::i18n::colon(tl!("Remove Tool"))).show(ui);
             for tool in held.iter().filter_map(|id| tool_info(id)) {
-                MenuItem::command(command("toolbar.removeTool", tool.id)).label(tool.label).show(ui);
+                MenuItem::command(command("toolbar.removeTool", tool.id)).label(crate::i18n::tool_name(lang, tool).into_owned()).show(ui);
             }
             Divider::horizontal().show(ui);
         }
@@ -1193,7 +1195,10 @@ pub(crate) fn add_menu(
             for (cat, tools) in crate::edit_toolbar::sections() {
                 MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
                 for tool in tools {
-                    MenuItem::command(command("toolbar.addTool", tool.id)).label(tool.label).enabled(!held.contains(&tool.id)).show(ui);
+                    MenuItem::command(command("toolbar.addTool", tool.id))
+                        .label(crate::i18n::tool_name(lang, tool).into_owned())
+                        .enabled(!held.contains(&tool.id))
+                        .show(ui);
                 }
             }
         };
@@ -1234,7 +1239,7 @@ pub(crate) fn add_menu(
             }
         });
         Menu::submenu_row(ui, tl!("Add Menu Item"), |ui, _| {
-            let all = items::menu_bar_items();
+            let all = items::menu_bar_items_with_panels(app.session.prefs.window_panels_in_one_list);
             let held = looks.iter().map(|l| l.id.as_str()).collect();
             menu_item_rows(ui, &all.rows, &all, &held, &name);
         });

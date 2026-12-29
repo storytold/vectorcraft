@@ -526,6 +526,38 @@ fn expanding_a_compound_ignores_hidden_or_unpainted_rows_in_paint_order() {
     }
 }
 
+/// Expand keeps a stroke of no weight that draws a white image as the editable base below the brush
+/// art, also while the stroke is hidden. One with a clear Rasterize draws nothing, so the brush art
+/// alone is left.
+#[test]
+fn expanding_a_compound_keeps_a_stroke_of_no_weight_that_draws() {
+    for (background, visible) in [("white", true), ("white", false), ("transparent", true)] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let ap = &mut d.node_mut(shape).unwrap().appearance;
+        ap.items.retain(|item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(_)));
+        let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+        row.visible = visible;
+        row.effects = vec![vectorcraft_doc::Effect { id: "rasterize".into(), params: json!({"background": background}), visible: true }];
+        let row = vectorcraft_doc::AppearanceItem::Stroke(row);
+        ap.items.insert(0, row.clone());
+        let result = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let doc = &s.doc().unwrap().doc;
+        let group = doc.node(NodeId(result["ids"][0].as_u64().unwrap())).unwrap();
+        let what = format!("a {background} image, shown {visible}");
+        let (art, base) = group.children().unwrap().split_last().unwrap();
+        assert!(!art.is_compound_shape() && art.path_data().is_some(), "{what}: the brush art is on top");
+        if background == "white" {
+            let [kept] = base else { panic!("{what}: one editable base") };
+            assert!(kept.is_compound_shape(), "{what}");
+            assert_eq!(kept.appearance.items, [row], "{what}");
+        } else {
+            assert!(base.is_empty(), "{what}: nothing else draws");
+        }
+    }
+}
+
 #[test]
 fn expanding_keeps_hidden_paint_editable_without_changing_paint_order() {
     for make in COMPOUNDS {
@@ -969,6 +1001,162 @@ fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_its_hidden_paint() {
     }
 }
 
+/// Expand Brush Strokes on such a shape whose fills have geometry effects of their own, one fill
+/// hidden, keeps both in each copy with those effects, on the copy's own geometry.
+#[test]
+fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_its_fills_geometry_effects() {
+    use vectorcraft_doc::AppearanceItem;
+    let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+    for (effect, params) in [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 90, "copies": 1}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+    }
+    let fills = s
+        .edit("Offset fills", |d, _| {
+            let ap = &mut d.node_mut(shape).unwrap().appearance;
+            let fill = |visible: bool, offset: i32| {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                fill.visible = visible;
+                fill.effects = vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": offset}), visible: true }];
+                AppearanceItem::Fill(fill)
+            };
+            let fills = [fill(true, 5), fill(false, 8)];
+            // Both fills, then the visible brushed stroke.
+            let at = ap.items.iter().position(|item| matches!(item, AppearanceItem::Stroke(_))).unwrap();
+            ap.items.splice(..at, fills.iter().cloned());
+            Ok(fills)
+        })
+        .unwrap();
+    let area = s.doc().unwrap().doc.node(shape).unwrap().geometric_bounds().unwrap();
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let copies = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap().children().unwrap();
+    assert_eq!(copies.len(), 2);
+    // The last copy is lowest and the original on top.
+    for (copy, moved) in copies.iter().zip([90.0, 0.0]) {
+        assert_eq!(copy.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+        let [painted, hidden, _] = copy.children().unwrap().as_slice() else {
+            panic!("both fills and the brush art: {:?}", copy.children().unwrap().len())
+        };
+        for (kept, row) in [painted, hidden].into_iter().zip(&fills) {
+            assert_eq!(kept.appearance.items, std::slice::from_ref(row), "the fill keeps its offset");
+            let bounds = kept.path_data().unwrap().bounds().unwrap();
+            assert!((bounds.x0 - area.x0 - moved).abs() < 0.01 && (bounds.x1 - area.x1 - moved).abs() < 0.01, "{bounds:?} for {area:?}");
+        }
+    }
+}
+
+/// Expand Brush Strokes on such a shape whose fills have a Transform effect with Random on, one fill
+/// hidden: each copy holds the art that the visible fill draws there, with no random effect left for
+/// the new objects' ids to change, and the document draws as before. The hidden fill keeps its
+/// effect. With an effect of a missing plug-in on the visible fill too, the command is refused.
+#[test]
+fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_where_random_put_its_fills() {
+    use vectorcraft_doc::AppearanceItem;
+    let (mut s, shape, _, loose) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "edit.clear", json!({"ids": [loose.0]}));
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+    let shadow = json!({"x": 5, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    for (effect, params) in [("stylize.dropShadow", shadow), ("distort.transform", json!({"moveH": 90, "copies": 1}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+    }
+    s.edit("Random fills", |d, _| {
+        let ap = &mut d.node_mut(shape).unwrap().appearance;
+        let fill = |visible: bool| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = visible;
+            let params = json!({"moveH": 40, "random": true});
+            fill.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            AppearanceItem::Fill(fill)
+        };
+        let at = ap.items.iter().position(|item| matches!(item, AppearanceItem::Stroke(_))).unwrap();
+        ap.items.splice(..at, [fill(true), fill(false)]);
+        Ok(())
+    })
+    .unwrap();
+    let render = |s: &Session| {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 100, craft_geom::Affine::IDENTITY, &opts)
+    };
+    let missing = vectorcraft_doc::Effect { id: "plugin.test.notinstalled".into(), params: json!({}), visible: true };
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(shape).unwrap().appearance.items[0].effects_mut().push(missing);
+    let kept = s.doc().unwrap().doc.clone();
+    let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+    assert!(e.contains("random Transform effect"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, kept);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(shape).unwrap().appearance.items[0].effects_mut().pop();
+
+    let before = render(&s);
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let copies = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap().children().unwrap();
+    assert_eq!(copies.len(), 2);
+    let random = |n: &vectorcraft_doc::Node| {
+        let mut count = 0;
+        n.walk(&mut |m| count += m.appearance.items.iter().flat_map(|item| item.effects()).filter(|e| e.id == "distort.transform").count());
+        count
+    };
+    for copy in copies {
+        let [painted, hidden, _] = copy.children().unwrap().as_slice() else {
+            panic!("both fills and the brush art: {:?}", copy.children().unwrap().len())
+        };
+        assert_eq!(random(painted), 0, "the visible fill is the art it draws");
+        assert_eq!(random(hidden), 1, "the hidden fill keeps its effect");
+        assert!(!hidden.appearance.items.iter().any(AppearanceItem::visible));
+    }
+    let after = render(&s);
+    let far = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 64).count();
+    assert_eq!(far, 0, "the expanded copies draw as the shape did");
+}
+
+/// Expand Brush Strokes on such a shape is refused, and leaves it as it was, when the copies stop at
+/// the effects budget: the groups that replace the shape would hold fewer copies than it asks for.
+/// A hidden fill makes no difference to that.
+#[test]
+fn copies_past_the_budget_refuse_expanding_a_compound_that_carries_a_shadow() {
+    let (mut s, shape, [a, _], _) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+    for (effect, params) in [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 1, "copies": 1000}))]
+    {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+    }
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // A star of 4,000 corners about 3 pt apart around the other member.
+    let points: Vec<craft_geom::Point> = (0..4000)
+        .map(|k| {
+            let radius = if k % 2 == 0 { 2000.0 } else { 1900.0 };
+            craft_geom::Point::new(20.0, 20.0) + craft_geom::Vec2::from_angle(f64::from(k) * std::f64::consts::TAU / 4000.0) * radius
+        })
+        .collect();
+    let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a rectangle") };
+    *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+    for hidden in [false, true] {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if hidden {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = false;
+            d.node_mut(shape).unwrap().appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+        }
+        let drawn = vectorcraft_render::effects::evaluate_container(Some(d), d.node(shape).unwrap()).unwrap();
+        assert!(drawn.children().unwrap().len() < 1001, "the budget stops the copies");
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+        assert!(e.contains("make fewer copies"), "hidden fill {hidden}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    }
+    // A brushed stroke that draws nothing leaves the shape editable, and its Transform effect still
+    // asks for every copy.
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(shape).unwrap();
+    n.appearance.stroke_mut().unwrap().paint = Paint::None;
+    let effects = n.appearance.effects.clone();
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+    let [kept] = group.children().unwrap().as_slice() else { panic!("the group holds the shape alone") };
+    assert!(kept.is_compound_shape());
+    assert_eq!(kept.appearance.effects, effects);
+}
+
 /// Expand Brush Strokes on such a shape with a hidden fill is refused, and leaves it as it was, when
 /// the copies stop at the effects budget: for its hidden fill when all the copies fit without it, and
 /// for its effects when they do not.
@@ -1168,7 +1356,7 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
     use vectorcraft_doc::Appearance;
 
-    for silent in ["width", "paint", "opacity", "no art", "unpainted art"] {
+    for silent in ["width", "paint", "opacity", "no art", "art at 0% opacity", "unpainted art"] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         for (effect, params) in
@@ -1195,6 +1383,13 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
                     }
                     "no art" => {
                         let art = vectorcraft_doc::Node::path(NodeId(0), craft_geom::PathData::new(vec![]), black);
+                        Some(BrushKind::Scatter(Scatter { art, ..Default::default() }))
+                    }
+                    "art at 0% opacity" => {
+                        let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
+                        let dot = vectorcraft_doc::Node::path(NodeId(0), tile, black);
+                        let mut art = vectorcraft_doc::Node::group(NodeId(0), vec![std::sync::Arc::new(dot)]);
+                        art.opacity = 0.0;
                         Some(BrushKind::Scatter(Scatter { art, ..Default::default() }))
                     }
                     _ => {
@@ -1543,6 +1738,526 @@ fn make_from_a_group_takes_the_groups_transparency() {
     // The group's 50% applied to the backmost path's 80%.
     assert_eq!(transparency(&s, compound), (0.4, BlendMode::Multiply, false, Knockout::Neutral, false));
     assert_eq!(mask(&s, compound), Some((art, true, true)));
+}
+
+/// A compound path of two rectangles with a red fill, a blue 5 pt stroke, transparency, an opacity
+/// mask, the even-odd rule and pixel alignment, and a loose rectangle → (compound, members, loose, the
+/// mask's art).
+fn looked_compound() -> (Session, NodeId, [NodeId; 2], NodeId, NodeId) {
+    let (mut s, compound, members, loose) = compound_with_unused_paint("object.compoundPath.make");
+    let set = json!({"ids": [compound.0], "opacity": 50, "blend": "multiply", "isolate": true, "knockout": "on", "knockoutShape": true});
+    run(&mut s, "object.setProps", set);
+    run(&mut s, "path.setFillRule", json!({"rule": "evenOdd", "ids": [compound.0]}));
+    run(&mut s, "object.setPixelAligned", json!({"on": true, "ids": [compound.0]}));
+    let art = give_mask(&mut s, compound);
+    run(&mut s, "select.none", json!({}));
+    (s, compound, members, loose, art)
+}
+
+fn fill_rule(s: &Session, id: NodeId) -> craft_geom::FillRule {
+    match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+        _ => panic!("{id:?} is not a path"),
+    }
+}
+
+/// Checks that path `path` has the look of [`looked_compound`]'s compound path, whose mask has the art
+/// `art`, and that the compound path `compound` still has it.
+fn check_look(s: &Session, compound: NodeId, path: NodeId, art: NodeId, by: &str) {
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(paint(s, path, true), solid("#ff0000"), "{by}: fill");
+    assert_eq!(paint(s, path, false), solid("#0000ff"), "{by}: stroke");
+    let (n, c) = (d.node(path).unwrap(), d.node(compound).unwrap());
+    assert_eq!(n.appearance, c.appearance, "{by}");
+    assert_eq!(transparency(s, path), (0.5, BlendMode::Multiply, true, Knockout::On, true), "{by}");
+    assert_eq!(fill_rule(s, path), craft_geom::FillRule::EvenOdd, "{by}");
+    assert!(n.extras().pixel_aligned, "{by}");
+    // Stored art is in the document once, so the path's mask has a copy of the art.
+    assert_eq!(mask(s, compound), Some((art, true, true)), "{by}: the compound path keeps its mask");
+    let (copy, clip, invert) = mask(s, path).unwrap();
+    assert_eq!((clip, invert), (true, true), "{by}");
+    assert_ne!(copy, art, "{by}");
+    let bounds = |id: NodeId| d.node(id).unwrap().extras().mask.as_deref().unwrap().art.geometric_bounds();
+    let expected = bounds(compound);
+    assert_eq!(bounds(path), expected, "{by}");
+}
+
+/// The commands that take a path out of a compound path into a layer.
+const TAKE_OUT: [&str; 4] = ["layer.move", "layer.collectInNew", "layer.merge", "node.move"];
+
+/// Runs `command`, one of [`TAKE_OUT`], for `path`, a path of a compound path on the first layer.
+fn take_out(s: &mut Session, command: &str, path: NodeId) {
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let params = match command {
+        "layer.move" => json!({"ids": [path.0], "target": layer.0, "place": "inside"}),
+        "layer.collectInNew" => json!({"ids": [path.0]}),
+        "layer.merge" => json!({"ids": [path.0, layer.0]}),
+        _ => json!({"id": path.0, "parent": layer.0}),
+    };
+    run(s, command, params);
+}
+
+/// A path that a command takes out of a compound path into a layer is painted on the canvas.
+#[test]
+fn a_path_taken_out_of_a_compound_path_is_painted() {
+    for command in TAKE_OUT {
+        let (mut s, compound, members, _) = compound();
+        take_out(&mut s, command, members[1]);
+        // The second path reaches from x 10 to 50, the first only to 40.
+        let hit = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(45.0, 20.0), Default::default());
+        assert!(hit.is_some(), "{command}");
+        assert_eq!(paint(&s, compound, true), solid("#000000"), "{command}");
+    }
+}
+
+/// A path that a command takes out of a compound path into a layer has the look the compound path drew
+/// it with. The compound path keeps its look and its other path, and one Undo puts everything back.
+#[test]
+fn a_path_taken_out_of_a_compound_path_keeps_its_look() {
+    for command in TAKE_OUT {
+        let (mut s, compound, members, _, art) = looked_compound();
+        let path = members[1];
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        take_out(&mut s, command, path);
+        let d = &s.doc().unwrap().doc;
+        assert!(d.parent_of(path).and_then(|p| d.node(p)).unwrap().is_layer(), "{command}");
+        check_look(&s, compound, path, art, command);
+        let left: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(left, members[..1], "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "{command}: undone");
+    }
+}
+
+/// A copy that Alt-dragging the row of a compound path's path makes in a layer has the compound path's
+/// look, with mask art of its own, and the path stays as it was.
+#[test]
+fn a_row_copied_out_of_a_compound_path_has_its_look() {
+    let (mut s, compound, members, loose, art) = looked_compound();
+    let before = s.doc().unwrap().doc.node(compound).unwrap().clone();
+    let out = run(&mut s, "layer.move", json!({"ids": [members[1].0], "target": loose.0, "place": "above", "copy": true}));
+    check_look(&s, compound, NodeId(out["ids"][0].as_u64().unwrap()), art, "copy");
+    assert_eq!(s.doc().unwrap().doc.node(compound), Some(&before));
+}
+
+/// Two paths taken out in one step each get mask art of their own, and the compound path stays, empty.
+#[test]
+fn all_paths_taken_out_of_a_compound_path_keep_its_look() {
+    let (mut s, compound, members, loose, art) = looked_compound();
+    run(&mut s, "layer.move", json!({"ids": [members[0].0, members[1].0], "target": loose.0, "place": "above"}));
+    for path in members {
+        check_look(&s, compound, path, art, "both");
+    }
+    assert_ne!(mask(&s, members[0]).unwrap().0, mask(&s, members[1]).unwrap().0);
+    assert_eq!(s.doc().unwrap().doc.node(compound).unwrap().children().map(Vec::len), Some(0));
+}
+
+/// A path keeps its own opacity mask when the compound path it leaves has none.
+#[test]
+fn a_path_taken_out_of_an_unmasked_compound_path_keeps_its_own_mask() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let (back, front, loose) = (rect(&mut s, 0.0), rect(&mut s, 10.0), rect(&mut s, 100.0));
+    let art = give_mask(&mut s, front);
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    let compound = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [compound.0]}));
+    run(&mut s, "layer.move", json!({"ids": [front.0], "target": loose.0, "place": "above"}));
+    assert_eq!(paint(&s, front, true), solid("#ff0000"));
+    assert_eq!(mask(&s, front), Some((art, true, true)));
+}
+
+/// The paths of a compound shape have paint of their own: one moved out of it keeps that.
+#[test]
+fn a_path_taken_out_of_a_compound_shape_keeps_its_own_paint() {
+    let (mut s, _, members, loose) = compound_with_unused_paint("object.compoundShape.make");
+    let own = s.doc().unwrap().doc.node(members[1]).unwrap().appearance.clone();
+    run(&mut s, "layer.move", json!({"ids": [members[1].0], "target": loose.0, "place": "above"}));
+    assert_eq!(paint(&s, members[1], true), solid("#ffff00"));
+    assert_eq!(s.doc().unwrap().doc.node(members[1]).unwrap().appearance, own);
+}
+
+/// The layers, and the art of the pattern "Tile" when there is one.
+fn layers_and_tile(s: &Session) -> (Vec<Arc<vectorcraft_doc::Node>>, Vec<Arc<vectorcraft_doc::Node>>) {
+    let d = &s.doc().unwrap().doc;
+    (d.layers.clone(), d.pattern("Tile").map(|p| p.art.clone()).unwrap_or_default())
+}
+
+/// Two paths of a compound path that a command gets by id with an object outside it stand for the
+/// compound path: the result is that of the same command on the selection, with the compound path's
+/// paint. It is one undo step.
+#[test]
+fn paths_of_a_compound_path_given_by_id_stand_for_it() {
+    for (command, params) in [
+        ("transparency.makeOpacityMask", json!({})),
+        ("object.blend.make", json!({"steps": 2})),
+        ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})),
+        ("object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2})),
+        ("object.envelope.makeWithTopObject", json!({})),
+        ("object.pattern.make", json!({"name": "Tile", "edit": false})),
+        ("object.repeat.grid", json!({})),
+        ("object.repeater.make", json!({})),
+        ("livePaint.make", json!({})),
+    ] {
+        let (mut selected, _, members, loose) = compound();
+        let ids = json!([members[0].0, members[1].0, loose.0]);
+        run(&mut selected, "select.set", json!({ "ids": ids }));
+        run(&mut selected, command, params.clone());
+        let expected = layers_and_tile(&selected);
+
+        let (mut s, ..) = compound();
+        run(&mut s, "select.none", json!({}));
+        let before = layers_and_tile(&s);
+        let steps = s.doc().unwrap().history.undo.len();
+        let mut given = params;
+        given["ids"] = ids;
+        run(&mut s, command, given);
+        assert_eq!(layers_and_tile(&s), expected, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(layers_and_tile(&s), before, "{command}: undone");
+    }
+}
+
+/// Make Opacity Mask given paths of a compound path and an object above it masks the compound path,
+/// which keeps its paths and its paint. Given those paths alone, it gives the compound path an empty
+/// mask and enters mask editing.
+#[test]
+fn an_opacity_mask_made_for_paths_of_a_compound_path_masks_it() {
+    for picked in [1..2, 0..2] {
+        let (mut s, compound, members, loose) = compound();
+        let mut ids: Vec<u64> = members[picked.clone()].iter().map(|m| m.0).collect();
+        ids.push(loose.0);
+        let made = run(&mut s, "transparency.makeOpacityMask", json!({ "ids": ids }));
+        assert_eq!(made, json!({"id": compound.0, "editing": false}), "{picked:?}");
+        assert_eq!(mask(&s, compound).map(|(art, ..)| art), Some(loose), "{picked:?}");
+        assert_eq!(paint(&s, compound, true), solid("#000000"), "{picked:?}");
+        let kept: Vec<NodeId> = s.doc().unwrap().doc.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(kept, members, "{picked:?}");
+    }
+    let (mut s, compound, members, _) = compound();
+    let made = run(&mut s, "transparency.makeOpacityMask", json!({"ids": [members[0].0, members[1].0]}));
+    assert_eq!(made, json!({"id": compound.0, "editing": true}));
+}
+
+/// Live Paint Merge given a path of a compound path by id takes the whole compound path into the
+/// Live Paint group.
+#[test]
+fn live_paint_merge_takes_the_compound_path_of_a_path_given_by_id() {
+    let (mut s, compound, members, loose) = compound();
+    let group = NodeId(run(&mut s, "livePaint.make", json!({"ids": [loose.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "livePaint.merge", json!({"ids": [group.0, members[1].0]}));
+    let d = &s.doc().unwrap().doc;
+    assert!(d.ancestry(compound).unwrap().contains(&group), "the compound path is in the Live Paint group");
+    let kept: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(kept, members);
+}
+
+/// Live Paint Fill given a path of a compound path by id, alone or with another object, makes the
+/// whole compound path live, as for the selected path: the edges have the compound path's stroke,
+/// and the clicked face takes the fill. It is one undo step.
+#[test]
+fn live_paint_fill_takes_the_compound_path_of_a_path_given_by_id() {
+    use vectorcraft_tools::builder::{edges, is_live_paint};
+
+    for with_loose in [false, true] {
+        let (mut selected, _, members, loose) = compound();
+        let mut ids = vec![members[0].0];
+        if with_loose {
+            ids.push(loose.0);
+        }
+        run(&mut selected, "select.set", json!({ "ids": ids }));
+        run(&mut selected, "livePaint.fill", json!({"point": [5, 20], "color": "#ff0000"}));
+        let expected = layers_and_tile(&selected);
+
+        let (mut s, compound, members, _) = compound();
+        run(&mut s, "select.none", json!({}));
+        let before = layers_and_tile(&s);
+        let steps = s.doc().unwrap().history.undo.len();
+        let filled = run(&mut s, "livePaint.fill", json!({"ids": ids, "point": [5, 20], "color": "#ff0000"}));
+        assert_eq!(layers_and_tile(&s), expected, "with the loose object: {with_loose}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        assert_eq!(paint(&s, NodeId(filled["face"].as_u64().unwrap()), true), solid("#ff0000"));
+
+        let d = &s.doc().unwrap().doc;
+        let group = d.node(NodeId(filled["group"].as_u64().unwrap())).unwrap();
+        assert!(is_live_paint(group));
+        assert!(d.ancestry(compound).unwrap().contains(&group.id), "the compound path is in the Live Paint group");
+        let kept: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(kept, members);
+        let edges: Vec<NodeId> = edges(group).iter().map(|e| e.id).collect();
+        assert!(!edges.is_empty());
+        for edge in edges {
+            assert_eq!(paint(&s, edge, false), solid("#000000"), "with the loose object: {with_loose}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(layers_and_tile(&s), before);
+    }
+}
+
+/// The Live Paint Bucket reads a selected path of a compound path as the compound path: a click on
+/// another path of it makes the compound path live, and a triple-click whose first click makes the
+/// group compares the fill of the compound path, so a far face with that fill is painted too.
+#[test]
+fn the_live_paint_bucket_takes_the_compound_path_of_a_selected_path() {
+    use vectorcraft_tools::builder::{live_paint_at, visible_face_at};
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    // x = 45 is in the second path only, and x = 5 in the first only.
+    for x in [45.0, 5.0] {
+        let (mut s, compound, members, loose) = compound();
+        run(&mut s, "select.set", json!({"ids": [members[0].0, loose.0]}));
+        assert_eq!(s.doc().unwrap().selection.objects, [members[0], loose]);
+        let v = ViewInfo::default();
+        s.select_tool("livePaintBucket", v).unwrap();
+        s.paint.fill = Paint::solid(Color::from_hex("#00ff00").unwrap());
+        for kind in [
+            PointerKind::Down,
+            PointerKind::Up,
+            PointerKind::Down,
+            PointerKind::Up,
+            PointerKind::DoubleClick,
+            PointerKind::Down,
+            PointerKind::Up,
+            PointerKind::TripleClick,
+        ] {
+            s.pointer(&PointerEvent::new(kind, x, 20.0), v).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        let group = live_paint_at(d, craft_geom::Point::new(x, 20.0)).expect("the click made a Live Paint group");
+        assert!(d.ancestry(compound).unwrap().contains(&group), "x = {x}: the compound path is in the Live Paint group");
+        let faces = [x, 120.0].map(|x| visible_face_at(d.node(group).unwrap(), craft_geom::Point::new(x, 20.0)).unwrap().id);
+        assert_eq!(faces.map(|f| paint(&s, f, true)), [solid("#00ff00"), solid("#00ff00")], "x = {x}");
+    }
+}
+
+/// The first Bucket click isolates the new Live Paint group and the second repaints the same face.
+#[test]
+fn the_live_paint_bucket_repaints_a_face_after_converting_an_isolated_compound_path() {
+    use vectorcraft_tools::builder::{live_paint_at, visible_face_at};
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let (mut s, compound, members, _) = compound();
+    run(&mut s, "object.isolate", json!({"id": compound.0}));
+    run(&mut s, "select.set", json!({"ids": [members[0].0]}));
+    assert_eq!(s.doc().unwrap().isolation, Some(compound));
+    assert_eq!(s.doc().unwrap().selection.objects, [members[0]]);
+    let v = ViewInfo::default();
+    s.select_tool("livePaintBucket", v).unwrap();
+    let point = craft_geom::Point::new(5.0, 20.0);
+
+    let click = |s: &mut Session, color: &str| {
+        s.paint.fill = Paint::solid(Color::from_hex(color).unwrap());
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, point.x, point.y), v).unwrap();
+        }
+        let st = s.doc().unwrap();
+        let group = live_paint_at(&st.doc, point).expect("the Bucket makes a Live Paint group");
+        assert_eq!(st.isolation, Some(group));
+        let face = visible_face_at(st.doc.node(group).unwrap(), point).unwrap().id;
+        assert_eq!(paint(s, face, true), solid(color));
+        (group, face)
+    };
+    let (group, face) = click(&mut s, "#ff0000");
+    assert_eq!(click(&mut s, "#00ff00"), (group, face));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(paint(&s, face, true), solid("#ff0000"));
+    assert_eq!(s.doc().unwrap().isolation, Some(group));
+    run(&mut s, "edit.undo", json!({}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(group).is_none());
+    assert_eq!(st.isolation, None);
+}
+
+/// Live Paint Fill preserves isolation on the group that contains the converted artwork.
+#[test]
+fn live_paint_fill_preserves_isolation_on_the_enclosing_group() {
+    let (mut s, compound, members, _) = compound();
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [compound.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "object.isolate", json!({"id": group.0}));
+    let filled = run(&mut s, "livePaint.fill", json!({"ids": [members[0].0], "point": [5, 20], "color": "#ff0000"}));
+    let made = NodeId(filled["group"].as_u64().unwrap());
+    let face = NodeId(filled["face"].as_u64().unwrap());
+    let st = s.doc().unwrap();
+    assert_eq!(st.isolation, Some(group));
+    assert_eq!(st.doc.parent_of(made), Some(group));
+    assert_eq!(st.doc.parent_of(face), Some(made));
+    assert_eq!(paint(&s, face, true), solid("#ff0000"));
+}
+
+#[test]
+fn live_paint_merge_returns_isolation_to_the_symbol_editing_layer() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let outside = rect(&mut s, 0.0);
+    let group = NodeId(run(&mut s, "livePaint.make", json!({"ids": [outside.0]}))["id"].as_u64().unwrap());
+    let art = rect(&mut s, 60.0);
+    run(&mut s, "symbol.new", json!({"name": "Box", "ids": [art.0]}));
+    let layer = NodeId(run(&mut s, "symbol.edit", json!({"name": "Box"}))["layer"].as_u64().unwrap());
+    let drawn = rect(&mut s, 100.0);
+    run(&mut s, "object.isolate", json!({"id": drawn.0}));
+    assert_eq!(s.doc().unwrap().isolation, Some(drawn));
+
+    run(&mut s, "livePaint.merge", json!({"ids": [group.0, drawn.0]}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.ancestry(drawn).unwrap().contains(&group));
+    assert_eq!(st.doc.symbol_edit.as_ref().unwrap().layer, layer);
+    assert_eq!(st.isolation, Some(layer));
+}
+
+/// Exiting isolation adds the converted path to the enclosing Live Paint group's sources.
+#[test]
+fn live_paint_isolation_adds_a_converted_drawn_path_on_exit() {
+    use vectorcraft_tools::builder::sources;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let original = rect(&mut s, 0.0);
+    let outer = NodeId(run(&mut s, "livePaint.make", json!({"ids": [original.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "object.isolate", json!({"id": outer.0}));
+    let drawn = rect(&mut s, 60.0);
+    assert_eq!(s.doc().unwrap().doc.parent_of(drawn), Some(outer));
+    run(&mut s, "object.isolate", json!({"id": drawn.0}));
+    let filled = run(&mut s, "livePaint.fill", json!({"ids": [drawn.0], "point": [80, 20], "color": "#ff0000"}));
+    let inner = NodeId(filled["group"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().isolation, Some(inner));
+
+    run(&mut s, "object.exitIsolation", json!({}));
+    let st = s.doc().unwrap();
+    assert_eq!(st.isolation, None);
+    let outer_sources = sources(st.doc.node(outer).unwrap()).unwrap();
+    assert_eq!(st.doc.parent_of(drawn), Some(outer_sources.id));
+}
+
+/// With a layer and a rectangle in it selected, a click of the Live Paint Bucket makes the
+/// rectangle live and fills it.
+#[test]
+fn the_live_paint_bucket_fills_a_rectangle_selected_with_its_layer() {
+    use vectorcraft_tools::builder::{live_paint_at, visible_face_at};
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let loose = rect(&mut s, 10.0);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    run(&mut s, "select.set", json!({"ids": [layer.0, loose.0]}));
+    assert_eq!(s.doc().unwrap().selection.objects, [layer, loose]);
+
+    let v = ViewInfo::default();
+    s.select_tool("livePaintBucket", v).unwrap();
+    s.paint.fill = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    let point = craft_geom::Point::new(30.0, 20.0);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, point.x, point.y), v).unwrap();
+    }
+
+    let d = &s.doc().unwrap().doc;
+    let group = live_paint_at(d, point).expect("the click made a Live Paint group");
+    let face = visible_face_at(d.node(group).unwrap(), point).unwrap().id;
+    assert_eq!(paint(&s, face, true), solid("#00ff00"));
+}
+
+/// A Repeater's `boundary` that names a path of a compound path is the compound path.
+#[test]
+fn a_repeater_boundary_given_as_a_path_of_a_compound_path_is_the_compound_path() {
+    let (mut s, compound, members, loose) = compound();
+    let params = json!({"ids": [members[1].0, loose.0], "boundary": members[1].0});
+    let repeater = NodeId(run(&mut s, "object.repeater.make", params)["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let held: Vec<NodeId> = d.node(repeater).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(held, [loose, compound]);
+}
+
+/// Make Repeater refuses a locked or hidden path of a compound path given by id, and changes nothing.
+#[test]
+fn a_repeater_refuses_a_path_of_a_compound_path_that_cannot_be_edited() {
+    for hidden in [false, true] {
+        let (mut s, compound, members, loose) = compound();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let member = d.node_mut(members[1]).unwrap();
+        member.locked = !hidden;
+        member.visible = !hidden;
+        let before = layers_and_tile(&s);
+        let err = s.execute("object.repeater.make", &json!({"ids": [members[1].0, loose.0]})).unwrap_err();
+        assert!(err.to_string().ends_with("each object must be editable"), "{err}");
+        assert_eq!(layers_and_tile(&s), before);
+        let params = json!({"ids": [compound.0, loose.0], "boundary": members[1].0});
+        let err = s.execute("object.repeater.make", &params).unwrap_err();
+        assert!(err.to_string().ends_with("each object must be editable"), "{err}");
+        assert_eq!(layers_and_tile(&s), before);
+    }
+}
+
+/// A hidden path of a compound path named with the group that holds it does not stop Make Repeater:
+/// the group is the object, and the path adds none.
+#[test]
+fn a_repeater_accepts_a_group_named_with_its_hidden_compound_path_member() {
+    let (mut s, compound, members, loose) = compound();
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [compound.0]}))["id"].as_u64().unwrap());
+    let member = members[1];
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(member).unwrap().visible = false;
+    let params = json!({"ids": [group.0, member.0, loose.0]});
+    let repeater = NodeId(run(&mut s, "object.repeater.make", params)["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let held: Vec<NodeId> = d.node(repeater).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    // The loose path is the boundary and goes last.
+    assert_eq!(held, [group, loose]);
+}
+
+/// Make Repeater given a compound path and a hidden path of it takes the compound path.
+#[test]
+fn a_repeater_accepts_a_compound_path_named_with_its_hidden_member() {
+    let (mut s, compound, members, loose) = compound();
+    let member = members[1];
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(member).unwrap().visible = false;
+    let params = json!({"ids": [compound.0, member.0, loose.0]});
+    let repeater = NodeId(run(&mut s, "object.repeater.make", params)["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let held: Vec<NodeId> = d.node(repeater).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(held, [loose, compound]);
+}
+
+/// A blend counts a compound path's anchors through all of its paths, so a start for one of its paths
+/// is refused and nothing changes.
+#[test]
+fn a_blend_start_for_a_path_of_a_compound_path_is_refused() {
+    let (mut s, compound, members, loose) = compound();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("object.blend.make", &json!({"ids": [members[1].0, loose.0], "starts": [1, null]})).unwrap_err();
+    assert!(err.to_string().ends_with(&format!("needs the id of its compound path, {}", compound.0)), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    run(&mut s, "object.blend.make", json!({"ids": [compound.0, loose.0], "starts": [5, null]}));
+}
+
+/// Paths of one compound path are one object, so Blend and Make with Top Object given only those
+/// refuse them and change nothing.
+#[test]
+fn commands_that_need_two_objects_refuse_the_paths_of_one_compound_path() {
+    for (command, reason) in
+        [("object.blend.make", "select at least two objects"), ("object.envelope.makeWithTopObject", "select the content and a path on top")]
+    {
+        let (mut s, _, members, _) = compound();
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let err = s.execute(command, &json!({"ids": [members[0].0, members[1].0]})).unwrap_err();
+        assert!(err.to_string().ends_with(reason), "{command}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
+    }
+}
+
+/// Release Compound Path gives each path the fill rule the compound path drew it with.
+#[test]
+fn release_gives_each_path_the_compound_paths_fill_rule() {
+    let (mut s, compound, members, _, _) = looked_compound();
+    let own = members.map(|id| fill_rule(&s, id));
+    assert_eq!(own, [craft_geom::FillRule::NonZero; 2]);
+    run(&mut s, "select.set", json!({"ids": [compound.0]}));
+    run(&mut s, "object.compoundPath.release", json!({}));
+    let released = members.map(|id| fill_rule(&s, id));
+    assert_eq!(released, [craft_geom::FillRule::EvenOdd; 2]);
 }
 
 #[test]
