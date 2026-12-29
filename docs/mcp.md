@@ -3588,6 +3588,7 @@ A color import can't read
 An attribute stays as it is written when changing it would change what a style sheet's attribute selector
 (`[fill="currentcolor"]`) matches.
 CSS custom properties (`--name`) and `var()` are worked out, and `warnings` names those without a usable value.
+What they add to the text is at most 16 MB for each 64 MB of SVG text, linked SVG files included.
 A `var()` that gives a color import can't read counts as one without a value: the inherited or initial color
 applies, and `warnings` names the color. Variables set in an at-rule (`@media`) or with a selector import doesn't read aren't seen. What a `<use>` shows doesn't take the ones set on or around the `<use>`; those that would change it
 are named too.
@@ -18692,7 +18693,7 @@ are named this way:
   (type.fitHeadline). `file.exportInBackground`, `file.openInBackground` and `file.saveInBackground` are File ›
   Continue in Background (file.exportInBackground), File › Continue in Background (file.openInBackground) and File ›
   Continue in Background (file.saveInBackground). On the desktop, `file.openInBackground` also applies to files
-  waiting in the same picker batch. PDF import options and color profile questions still ask for confirmation.
+  waiting in the same picker batch. PDF and DXF import options and color profile questions still ask for confirmation.
   The file read then continues in the background.
 
 `shortcuts.list` gives such a row's group in `group` and the command's own label in `label`, so the rows that show
@@ -23083,7 +23084,8 @@ An `AD10nn` code other than `AD1006` is read as `AC10nn`. The web build answers 
 DXF.
 When the user opens or places a DWG drawing, or a DXF drawing over 64 MB, in the desktop app, it is converted or read off the UI thread: the status bar and,
 after 0.4 s, the open progress window show it (`file.cancelOpen` drops it, `file.openInBackground` closes the window),
-and its DXF Import Options open once that is done. A drawing being placed goes in the document, on the layer and
+and its DXF Import Options open once that is done. When `file.openInBackground` closed the window, a file read that OK
+starts shows in the status bar only too. A drawing being placed goes in the document, on the layer and
 (with `replace`) in place of the object that were current when Place started; it is not placed when that document
 was closed or reverted meanwhile, or when the object to replace was changed or deleted.
 

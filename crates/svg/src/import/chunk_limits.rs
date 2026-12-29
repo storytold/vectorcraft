@@ -147,6 +147,61 @@ fn styles_may_have_more_parts_in_more_chunks() {
     assert_eq!(refused(2, 2 * most + 1), Some(2 * most));
 }
 
+/// What was left out before a linked file added its chunks is read again with them.
+#[test]
+fn an_import_short_of_room_runs_again_once_linked_files_make_some() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let linked = svg(r#"<g id="art"><rect width="1" height="1"/></g>"#);
+    for body in [r##"<use href="a.svg#art"/>"##, r#"<image href="a.svg" width="1" height="1"/>"#] {
+        let main = svg(body);
+        let reads = |chunk: usize| {
+            let count = AtomicUsize::new(0);
+            let read = |path: &str| {
+                if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    crate::chunks::note_short(1, 1);
+                }
+                Some((linked.clone().into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
+            };
+            let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+            let import = || crate::import::import(&main, &opts, MAX_NODES).map(|_| ());
+            let imported = with_free(Some(u64::MAX), None, || with_chunks_of(chunk as u64, u64::MAX, import));
+            assert!(imported.is_ok(), "{imported:?}");
+            count.into_inner()
+        };
+        assert_eq!([reads(main.len().max(linked.len())), reads(usize::MAX)], [2, 1], "{body}");
+    }
+}
+
+/// An image that links to the imported SVG adds nothing when only the folder of that SVG is known. Another file
+/// with the same text does.
+#[test]
+fn an_image_link_to_the_imported_svg_without_a_known_path_adds_no_chunks() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let image = |href: &str| format!(r#"<image href="{href}" width="1" height="1"/>"#);
+    let art = svg(r#"<g id="art"><rect width="1" height="1"/></g>"#);
+    let shows_art = format!(r##"<use href="art.svg#art"/>{}"##, image("own.svg"));
+    let cases = [(image("own.svg"), 0, 1), (shows_art, art.len(), 1), (image("own.svg") + &image("copy.svg"), 0, 2)];
+    for (body, more, expected) in cases {
+        let main = svg(&(body + &image("last.png")));
+        let most = AtomicU64::new(0);
+        let read = |path: &str| {
+            if path.ends_with("last.png") {
+                most.fetch_max(crate::chunks::most(1), Ordering::Relaxed);
+                return None;
+            }
+            let text = if path.ends_with("art.svg") { &art } else { &main };
+            Some((text.clone().into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
+        };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let import = || crate::import::import(&main, &opts, MAX_NODES).map(|_| ());
+        let imported = with_free(Some(u64::MAX), None, || with_chunks_of((main.len() + more) as u64, u64::MAX, import));
+        assert!(imported.is_ok(), "{imported:?}");
+        assert_eq!(most.into_inner(), expected, "{main}");
+    }
+}
+
 /// The rules past what the style sheet of one chunk keeps apply, in an SVG and in an SVG image it shows.
 #[test]
 fn a_longer_drawing_keeps_more_style_rules() {

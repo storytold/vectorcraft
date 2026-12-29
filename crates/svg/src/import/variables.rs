@@ -312,9 +312,23 @@ struct Scope {
     values: HashMap<String, Vec<Set>>,
     /// What is left of [`MAX_ADDED`].
     room: usize,
+    /// A value was left out as it was longer than that.
+    is_short: bool,
 }
 
 impl Scope {
+    /// Takes `len` bytes for a value that has `written` so far. False, and nothing is taken, when that is more
+    /// than a value may have or than is left for all of them.
+    fn takes(&mut self, len: usize, written: usize) -> bool {
+        if len > MAX_VALUE.saturating_sub(written) {
+            return false;
+        }
+        let left = self.room.checked_sub(len);
+        self.is_short |= left.is_none();
+        self.room = left.unwrap_or(self.room);
+        left.is_some()
+    }
+
     fn get(&self, name: &str) -> Value {
         self.values.get(name)?.last()?.0.clone()
     }
@@ -348,10 +362,9 @@ impl Scope {
                     open.push((0, needed));
                     apart = true;
                     if let Some(found) = found {
-                        if found.len() > self.room.min(MAX_VALUE.saturating_sub(out.len())) {
+                        if !self.takes(found.len(), out.len()) {
                             return Err(name);
                         }
-                        self.room -= found.len();
                         if out.ends_with(|c| is_name(c) || matches!(c, '#' | '.')) {
                             out.push(' ');
                         }
@@ -376,11 +389,8 @@ impl Scope {
                 Token::Text(_) => "",
             };
             // A fallback counts as a value does.
-            if in_var {
-                if text.len() > self.room.min(MAX_VALUE.saturating_sub(out.len())) {
-                    return Err(last);
-                }
-                self.room -= text.len();
+            if in_var && !self.takes(text.len(), out.len()) {
+                return Err(last);
             }
             if !text.is_empty() {
                 if std::mem::take(&mut apart) && text.starts_with(|c| is_name(c) || matches!(c, '.' | '%' | '(')) && out.ends_with(is_name) {
@@ -835,6 +845,9 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
             walk.write(into, to, &declared, &css.over_important(n), &mut edits);
         }
     }
+    if walk.scope.is_short {
+        chunks::note_short(MAX_ADDED as u64, most_added as u64);
+    }
     let (root, written) = (xml.root_element(), target.root_element());
     let is_unset = |v: &str| v.trim() == "inherit";
     if walk.inherits_color && css.declared(root).get("color").is_none_or(|v| is_unset(v)) && written.attribute("color").is_none_or(is_unset) {
@@ -984,6 +997,30 @@ mod tests {
         let out = with(0);
         assert_eq!(out.svg.matches(&long).count(), paths - 1);
         assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    }
+
+    /// Values left out before a linked file makes room for them are there once that file is counted.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn what_variables_may_add_grows_with_the_linked_files() {
+        use crate::SvgError;
+        use vectorcraft_doc::source::with_free;
+
+        let long = "x".repeat(MAX_VALUE);
+        let paths = MAX_ADDED / MAX_VALUE + 1;
+        let with = |linked: usize| {
+            let read = || {
+                let out = resolved(&format!("--v:{long}"), &r#"<path font-family="var(--v)"/>"#.repeat(paths));
+                if let Some(credit) = chunks::add_file("a.svg".into(), &vec![b' '; linked]) {
+                    credit.keep();
+                }
+                Ok::<_, SvgError>((out.svg.matches(&long).count(), out.warnings.len()))
+            };
+            let drawing = || chunks::reading("<svg/>", || chunks::with_room_of_files(read));
+            with_free(Some(u64::MAX), None, || chunks::with_chunks_of(10, u64::MAX, drawing)).unwrap()
+        };
+        assert_eq!(with(5), (paths, 0));
+        assert_eq!(with(4), (paths - 1, 1), "one chunk");
     }
 
     /// Long chains, long cycles and deeply nested fallbacks are followed without recursion.

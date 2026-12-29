@@ -262,14 +262,18 @@ pub(crate) fn import_finding(
 ) -> Result<Imported, SvgError> {
     let own = opts.file.map(files::identity);
     let with_art = chunks::reading_file(svg, own.clone(), || {
-        let (joined, before) = linked_uses::joined(svg, opts)?;
-        import_after(before, &joined, opts, max_nodes, wanted, sizing).ok()
+        chunks::with_room_of_files(|| {
+            let (joined, before) = linked_uses::joined(svg, opts).ok_or(())?;
+            import_after(before, &joined, opts, max_nodes, wanted, sizing).map_err(|_| ())
+        })
     });
-    if let Some(imported) = with_art {
+    if let Ok(imported) = with_art {
         return Ok(imported);
     }
     // The files whose art doesn't come in add no chunks.
-    chunks::reading_file(svg, own, || import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing))
+    chunks::reading_file(svg, own, || {
+        chunks::with_room_of_files(|| import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing))
+    })
 }
 
 /// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what

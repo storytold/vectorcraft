@@ -35,6 +35,18 @@ thread_local! {
     static FILES: RefCell<HashSet<Arc<str>>> = RefCell::default();
     /// The remaining bytes from the last free memory check.
     static ALLOWANCE: Cell<u64> = const { Cell::new(0) };
+    /// What the drawing was short of first ([`note_short`]).
+    static SHORT: Cell<Option<Short>> = const { Cell::new(None) };
+}
+
+/// A limit that left something out of the drawing being imported.
+#[derive(Clone, Copy)]
+struct Short {
+    /// The most that one chunk may take.
+    limit: u64,
+    /// The most that could be taken then, and the chunks of the drawing then.
+    room: u64,
+    chunks: u64,
 }
 
 #[cfg(test)]
@@ -223,17 +235,35 @@ pub(crate) fn reading<T>(svg: &str, f: impl FnOnce() -> T) -> T {
 /// [`reading`] of an SVG that comes from the file `id` ([`add_file`]), which adds nothing to it when it links
 /// to itself.
 pub(crate) fn reading_file<T>(svg: &str, id: Option<Arc<str>>, f: impl FnOnce() -> T) -> T {
-    struct Outer(Option<Drawing>, HashSet<Arc<str>>, u64);
+    struct Outer(Option<Drawing>, HashSet<Arc<str>>, u64, Option<Short>);
     impl Drop for Outer {
         fn drop(&mut self) {
             CURRENT.set(self.0);
             FILES.set(std::mem::take(&mut self.1));
             ALLOWANCE.set(self.2);
+            SHORT.set(self.3);
         }
     }
     let drawing = Drawing::of(Length::of(svg.as_bytes()), Length::default(), 0);
-    let _outer = Outer(CURRENT.replace(Some(drawing)), FILES.replace(id.into_iter().collect()), ALLOWANCE.replace(0));
+    let _outer = Outer(CURRENT.replace(Some(drawing)), FILES.replace(id.into_iter().collect()), ALLOWANCE.replace(0), SHORT.take());
     f()
+}
+
+/// Notes that something was left out of the drawing being imported, as it could take only `room` ([`writable`])
+/// where one chunk may take `limit`.
+pub(crate) fn note_short(limit: u64, room: u64) {
+    if CURRENT.get().is_some() && SHORT.get().is_none() {
+        SHORT.set(Some(Short { limit, room, chunks: current().most(1) }));
+    }
+}
+
+/// What `import` gives for the drawing being imported. It runs once more when something was left out
+/// ([`note_short`]) before linked files made room for it. Those files are counted by then and add nothing. The
+/// first result stands when the second is an error, as a linked file can be gone by then.
+pub(crate) fn with_room_of_files<T, E>(import: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    let first = import();
+    let has_more_room = SHORT.take().is_some_and(|short| most(1) > short.chunks && writable(short.limit) > short.room);
+    if has_more_room { import().or(first) } else { first }
 }
 
 /// The chunks of the drawing being imported.
@@ -463,6 +493,28 @@ mod tests {
             assert_eq!(most(1), 2);
         });
         assert!(!count_file("a.svg", &[0x1f, 0x8b]), "no drawing is imported");
+    }
+
+    /// The second run counts only when it gives something, and only linked files that make room bring it.
+    #[test]
+    fn a_failed_second_run_keeps_the_first_result() {
+        let run = |linked: usize, second: Result<u8, u8>| {
+            let runs = Cell::new(0);
+            let result = with_free(Some(u64::MAX), None, || {
+                with_chunks_of(10, 10, || {
+                    reading("<svg/>", || {
+                        with_room_of_files(|| {
+                            note_short(1, 1);
+                            count_file("a.svg", &vec![b' '; linked]);
+                            runs.set(runs.get() + 1);
+                            if runs.get() == 1 { Ok(1) } else { second }
+                        })
+                    })
+                })
+            });
+            (result, runs.get())
+        };
+        assert_eq!([run(10, Ok(2)), run(10, Err(0)), run(1, Ok(2))], [(Ok(2), 2), (Ok(1), 2), (Ok(1), 1)]);
     }
 
     #[test]

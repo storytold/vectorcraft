@@ -552,6 +552,23 @@ fn a_canceled_read_is_an_error() {
     assert!(matches!(read, Err(SourceError::Cancelled)));
 }
 
+/// Numbers that name one offset of an object stream share one read of it and one list of its references.
+#[test]
+fn objects_at_one_offset_are_read_once() {
+    let pack = Pack { count: 3, first: 12, coding: Coding { flate: false, row: None } };
+    let data = b"1 0 2 0 3 8 [4 0 R] [5 0 R]";
+    let of_file: Vec<Object> = pack.objects(data, &[(1, 0), (2, 1), (3, 2)]).unwrap().into_iter().map(|(_, object)| object).collect();
+    let mut decoded = DecodedPack { pack, data: data.to_vec(), index: pack.index(data).unwrap(), read: AtOffsets::new() };
+    let of_pages: Vec<Object> = [(1, 0), (2, 1), (3, 2)].into_iter().map(|(number, at)| decoded.object(number, at).unwrap()).collect();
+    for objects in [of_file, of_pages] {
+        let [first, same, other] = &objects[..] else { panic!("three objects are read") };
+        assert_eq!([&first.refs[..], &same.refs[..], &other.refs[..]], [[4], [4], [5]]);
+        assert!(Rc::ptr_eq(&first.refs, &same.refs) && !Rc::ptr_eq(&first.refs, &other.refs));
+        let all = Objects::from([(1, first.clone()), (2, same.clone()), (3, other.clone())]);
+        assert_eq!(reference_lists(&all).count(), 2);
+    }
+}
+
 /// Cancellation stops both reading a pack's index and looking up the wanted objects.
 #[test]
 fn a_canceled_pack_read_is_an_error() {

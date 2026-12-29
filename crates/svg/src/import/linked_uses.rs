@@ -118,6 +118,13 @@ pub(super) struct Before {
     pub(super) read: files::Spent,
 }
 
+impl Before {
+    /// What is known before anything is read for `svg`.
+    pub(super) fn of(svg: &str, opts: &ImportOptions) -> Self {
+        Self { read: files::Spent { own: files::OwnText::of(svg, opts), ..files::Spent::default() }, ..Self::default() }
+    }
+}
+
 /// `svg` with the art its `<use>`s link to in other files copied into it; `None` when there is none
 /// to copy, or the SVG can't be read.
 pub(super) fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)> {
@@ -128,7 +135,7 @@ pub(super) fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)
     let mut art = Art::new(svg, opts);
     let Source { svg, xml, warnings, unread, written, .. } = Source::read(svg, &mut texts).ok()?;
     let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
-    art.before = Before { warnings, unread, foreign, ..Before::default() };
+    art.before = Before { warnings, unread, foreign, ..Before::of(art.text, opts) };
     let flat = art.without_rules(svg, &xml)?;
     let edited = match &flat {
         Cow::Borrowed(_) => None,
@@ -824,8 +831,7 @@ impl<'o> Art<'o> {
             }
         };
         self.spent = self.spent.add(spent);
-        let root = xml.root_element().tag_name();
-        if root.name() != "svg" || !matches!(root.namespace(), None | Some(SVG_NS)) {
+        if !files::is_svg(&xml) {
             return None;
         }
         let flat = self.without_rules(svg, &xml)?;
@@ -844,12 +850,11 @@ impl<'o> Art<'o> {
         self.before.warnings.extend(new);
         self.before.unread.extend(&unread);
         // When the path of the imported SVG isn't known, only its folder and text are.
-        let is_alike = || {
-            let beside = target("-", self.opts.folder).1;
-            *text == *self.text && beside.is_some_and(|beside| Path::new(&beside).parent() == Path::new(path).parent())
-        };
+        let is_alike = || *text == *self.text && files::is_beside(path, self.opts.folder);
         if is_own || (self.own_path.is_none() && self.own.is_none() && is_alike()) {
             self.own = Some(self.files.len());
+            // The links of images need not look for it.
+            self.before.read.own = None;
             if let Some(credit) = credit {
                 credit.mark_counted();
             }

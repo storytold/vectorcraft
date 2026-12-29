@@ -314,6 +314,9 @@ pub struct Placing {
     /// file is not placed: the user's selection before a DWG drawing's Replace selected the object
     /// it swaps again.
     pub(crate) select_on_failure: Option<Reselect>,
+    /// The next read started ([`spawn_labeled`]) shows no progress window: Continue in Background was used
+    /// while the drawing was read for its import options.
+    pub(crate) hidden_next: bool,
     /// The file being placed through its import options ([`crate::place::run_from_dialog`]): the next
     /// place of its path places these bytes, the ones the dialog showed, instead of reading the file
     /// again.
@@ -678,6 +681,7 @@ fn spawn_labeled(
     let started = crate::export_progress::now(app);
     let keep = app.placing.keep_next.take();
     let select_on_failure = app.placing.select_on_failure.take();
+    let hidden = std::mem::take(&mut app.placing.hidden_next);
     app.placing.pending.push(Pending {
         name,
         label: label.clone(),
@@ -691,7 +695,7 @@ fn spawn_labeled(
         ready: None,
         scope,
         token,
-        hidden: false,
+        hidden,
         started,
         fonts,
         _keep: keep,
