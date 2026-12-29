@@ -425,6 +425,59 @@ fn a_copy_stays_inside_the_write_root() {
 }
 
 #[test]
+fn a_refused_copy_folder_gives_the_same_error_when_the_name_is_taken() {
+    let (_dir, root) = folder("refused-copy-folder");
+    let mut s = session_for(&root);
+    let original = root.join("orig/photo.png");
+    write(&original, &png(4, 4, RED));
+    let id = placed(&mut s, &original);
+    let doc = root.join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    s.execute("document.save", &json!({"path": doc.join("poster.vectorcraft")})).unwrap();
+    let found = root.join("found/photo.png");
+    let bytes = png(4, 4, BLUE);
+    write(&found, &bytes);
+    let roots = crate::file_access::AutomationRoots::new(&[&root.join("found")], &[&root.join("found")]).unwrap();
+    let params = json!({"ids": [id], "path": found, "copy": true});
+    let refused = |s: &mut Session| crate::file_access::confine(roots.as_ref(), || s.execute("links.relink", &params)).unwrap_err().to_string();
+    let free = refused(&mut s);
+    assert!(free.contains("outside the write root"), "{free}");
+    let copy = doc.join("photo.png");
+    write(&copy, &bytes);
+    assert_eq!(refused(&mut s), free);
+    // Where the folder may be read, the same file there is used: that writes nothing.
+    let readable = crate::file_access::AutomationRoots::new(&[&root], &[&root.join("found")]).unwrap();
+    let r = crate::file_access::confine(readable.as_ref(), || s.execute("links.relink", &params)).unwrap();
+    assert_eq!((&r["copied"], &r["kept"]), (&json!([]), &json!([{"from": found, "to": copy}])));
+}
+
+/// A link in a folder that may only be read, to a file outside the read root, is a taken name: the same
+/// file under the next name is used.
+#[cfg(unix)]
+#[test]
+fn a_copy_folder_that_may_only_be_read_is_searched_past_a_link_that_leads_out() {
+    let (_dir, root) = folder("readable-copy-folder");
+    let mut s = session_for(&root);
+    let original = root.join("orig/photo.png");
+    write(&original, &png(4, 4, RED));
+    let id = placed(&mut s, &original);
+    let doc = root.join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    s.execute("document.save", &json!({"path": doc.join("poster.vectorcraft")})).unwrap();
+    let (found, bytes) = (root.join("found/photo.png"), png(4, 4, BLUE));
+    write(&found, &bytes);
+    let secret = root.join("secret/photo.png");
+    write(&secret, &bytes);
+    std::os::unix::fs::symlink(&secret, doc.join("photo.png")).unwrap();
+    let numbered = doc.join("photo 2.png");
+    write(&numbered, &bytes);
+    let roots = crate::file_access::AutomationRoots::new(&[&doc, &root.join("found")], &[&root.join("found")]).unwrap();
+    let params = json!({"ids": [id], "path": found, "copy": true});
+    let r = crate::file_access::confine(roots.as_ref(), || s.execute("links.relink", &params)).unwrap();
+    assert_eq!((&r["copied"], &r["kept"]), (&json!([]), &json!([{"from": found, "to": numbered}])));
+}
+
+#[test]
 fn junk_search_params_never_fail_internally() {
     let (_dir, root) = folder("junk");
     let mut s = session_for(&root);

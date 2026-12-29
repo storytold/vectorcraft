@@ -194,9 +194,7 @@ impl Writer<'_> {
         // Track the node itself: combined documents can reuse a numeric id for a layer.
         let mut unpainted_clips = HashSet::new();
         self.doc.walk(|n| {
-            if n.clips()
-                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
-            {
+            if let Some(clip) = n.clipping_path().filter(|clip| clip.name.is_some()) {
                 let paint = clip.clip_paint();
                 if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
                     unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
@@ -229,6 +227,12 @@ impl Writer<'_> {
         }
     }
 
+    /// Whether the element of `n` goes without the object's identity: this is a copy of the object, or
+    /// another element has it.
+    pub(super) fn identity_hidden(&self, n: &Node) -> bool {
+        self.anonymous || self.suppress_identity || self.identified_elsewhere.contains(&n.id)
+    }
+
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
@@ -238,7 +242,7 @@ impl Writer<'_> {
     /// written without the object's identity still says that it blends with the art below
     /// ([`Self::mixes`]).
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous || self.suppress_identity {
+        if self.identity_hidden(n) {
             return self.mixes(n).to_string();
         }
         let mut element_id = self.names.get(&n.id).cloned();
@@ -422,13 +426,25 @@ impl Writer<'_> {
                 // CSS-only properties go in a style attribute (SVG Tiny has none: left out), with
                 // the CSS values of a hard-pixel request, which viewers ignore as attributes.
                 let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|p| {
-                    matches!(p.0, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
-                        || css::hard_pixels_in_style(props, p)
+                    matches!(
+                        p.0,
+                        "mix-blend-mode"
+                            | "isolation"
+                            | "font-feature-settings"
+                            | "font-variation-settings"
+                            | "font-kerning"
+                            | "font-optical-sizing"
+                            | "text-decoration-skip-ink"
+                            | "text-decoration-thickness"
+                            | "text-underline-offset"
+                    ) || css::hard_pixels_in_style(props, p)
                 });
                 let mut s: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v))).collect();
                 if !style.is_empty() {
                     if self.tiny() {
-                        self.warn("SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features and font variation settings are left out");
+                        self.warn(
+                            "SVG Tiny 1.2 has no style sheets: blend modes, isolation, font features, font variation settings, optical sizes and the thickness and place of underlines and strikethroughs are left out",
+                        );
                     } else {
                         s.push_str(&format!(" style=\"{}\"", xml_escape(&css::declarations(style))));
                     }
@@ -472,6 +488,7 @@ impl Writer<'_> {
         }
         let i = self.classes.len() + 1;
         self.class_ids.insert(decl.clone(), i);
+        self.class_text += decl.len();
         self.classes.push(decl);
         i
     }

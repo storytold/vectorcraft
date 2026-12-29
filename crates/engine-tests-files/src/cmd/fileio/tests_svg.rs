@@ -99,6 +99,25 @@ fn every_option_changes_the_output() {
     assert!(name.ends_with(".png") && r["text"].as_str().unwrap().contains(&format!("href=\"{name}\"")), "{r}");
 }
 
+/// The image that SVG export makes of a pixel effect in a CMYK document is a PNG with its own
+/// transparency: opaque in the middle of the art, clear beside it and fading at its edge.
+#[test]
+fn a_pixel_effect_of_a_cmyk_document_is_one_png() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 50, "height": 40})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+    let out = svg(&mut s, json!({}));
+    assert!(out.matches("data:image/png;base64,").count() == 1 && !out.contains("<mask"), "{out}");
+    let data = out.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap().0;
+    let png = vectorcraft_format::base64_decode(data).unwrap();
+    let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().to_rgba8();
+    let (width, height) = pixels.dimensions();
+    let alpha = |x: u32, y: u32| pixels.get_pixel(x, y).0[3];
+    assert_eq!((alpha(width / 2, height / 2), alpha(0, 0), alpha(width - 1, height - 1)), (255, 0, 0), "{width} × {height}");
+    assert!(pixels.pixels().any(|p| (64..=192).contains(&p.0[3])), "the edge fades");
+}
+
 #[test]
 fn junk_options_are_rejected() {
     let mut s = session(1);
@@ -209,6 +228,89 @@ fn linked_images_are_written_next_to_the_svg() {
     let name = std::path::Path::new(linked).file_name().unwrap().to_string_lossy().to_string();
     assert!(text.contains(&format!("href=\"{name}\"")), "{text}");
     assert!(s.execute("document.exportSelection", &json!({"format": "svg", "images": "link"})).is_err(), "nowhere to put the images");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Radial Blur is an image in an SVG, made for every artboard. One that lacks a damaged image gives
+/// the note raster exports give, once, only in a file that shows it. A blur that SVG draws itself
+/// keeps the damaged image as it is stored and gives no note.
+#[test]
+fn svg_notes_an_image_missing_from_an_effect_made_into_an_image() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let live = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 26, 13);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    super::tests_pdf::image_in_effect(&mut s, live, (boards[0].x0 + 100.0, boards[0].y0 + 20.0), &blur);
+    let made = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 30, 15);
+    let radial = json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    super::tests_pdf::image_in_effect(&mut s, made, (boards[1].x0 + 80.0, boards[1].y0 + 30.0), &radial);
+    let dir = tmp_dir("lost-in-effect");
+    let path = dir.join("pic.svg").to_string_lossy().to_string();
+    for (pick, count) in [
+        (json!({"artboard": 0}), 0),
+        (json!({"artboard": 1}), 1),
+        (json!({"artboard": 0, "images": "link"}), 0),
+        (json!({"artboard": 1, "images": "link"}), 1),
+        (json!({"useArtboards": false}), 1),
+    ] {
+        let mut p = pick;
+        p["path"] = json!(path);
+        let r = s.execute("document.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count(), count, "{p}: {}", r["warnings"]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Radial Blur over an image whose pixels the document doesn't hold gives the note once, only in a
+/// file that shows it.
+#[test]
+fn svg_notes_an_image_without_pixels_in_an_effect_made_into_an_image() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let board = s.doc().unwrap().doc.artboards[1].rect;
+    let missing = crate::tests_menucmds::place_png_sized(&mut s, 30, 15);
+    let radial = json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    super::tests_pdf::image_in_effect(&mut s, missing, (board.x0 + 80.0, board.y0 + 30.0), &radial);
+    let notes = |s: &mut Session, p: &Value| {
+        let r = s.execute("document.export", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count()
+    };
+    let files = [(json!({"format": "svg", "artboard": 0}), 0), (json!({"format": "svg", "artboard": 1}), 1)];
+    for (p, _) in &files {
+        assert_eq!(notes(&mut s, p), 0, "{p} with the pixels");
+    }
+    crate::tests_menucmds::drop_pixels(&mut s, missing);
+    for (p, count) in &files {
+        assert_eq!(notes(&mut s, p), *count, "{p} without the pixels");
+    }
+}
+
+/// The room around an effect's image holds only the background, whether the image in the effect
+/// decodes or not. A file that shows nothing but that room holds the effect's image and gives no
+/// note. Moved over the artboard, the same art gives one.
+#[test]
+fn an_effect_whose_padding_alone_reaches_the_artboard_gives_no_missing_image_note() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72, "background": "white", "clippingMask": false, "addAround": 20})).unwrap();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 30, 15);
+    let radial = json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    let group = super::tests_pdf::image_in_effect(&mut s, cut, (board.x1 + 12.0, board.y0 + 30.0), &radial);
+    let dir = tmp_dir("padding-only");
+    for (dx, count) in [(0.0, 0), (-30.0, 1)] {
+        s.execute("object.move", &json!({"ids": [group], "dx": dx, "dy": 0.0})).unwrap();
+        for format in ["svg", "emf"] {
+            let path = dir.join(format!("pic.{format}"));
+            let r = s.execute("document.export", &json!({"artboard": 0, "path": path.to_string_lossy()})).unwrap();
+            let notes = r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count();
+            assert_eq!(notes, count, "{format} moved by {dx}: {}", r["warnings"]);
+        }
+        assert!(std::fs::read_to_string(dir.join("pic.svg")).unwrap().contains("<image"), "the effect's image, moved by {dx}");
+        let emf = super::tests_metafile::emf_kinds(&std::fs::read(dir.join("pic.emf")).unwrap());
+        assert!(emf.iter().any(|k| matches!(k, 81 | 114)), "the effect's image in the EMF, moved by {dx}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

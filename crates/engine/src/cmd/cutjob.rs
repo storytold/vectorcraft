@@ -155,7 +155,7 @@ fn machines(_: &mut Session, _: &Value) -> Result<Value> {
 pub(crate) const MARKS_KEY: &str = "vectorcraft-registration-marks";
 
 /// The value of [`MARKS_KEY`] on `node`, when it is a layer that carries the key.
-fn marks_value(node: &Node) -> Option<&str> {
+pub(super) fn marks_value(node: &Node) -> Option<&str> {
     if !matches!(node.kind, NodeKind::Layer { .. }) {
         return None;
     }
@@ -169,20 +169,29 @@ fn marks_artboard(layer: &Node) -> Option<u32> {
     marks_value(layer)?.parse().ok()
 }
 
+/// The error for a document [`has_nested_marks`] finds.
+pub(super) const NESTED_MARKS: &str = "the Registration Marks layer is inside another layer: move it back to the top level";
+
+/// Whether a layer that carries [`MARKS_KEY`] lies inside another layer of `d`.
+pub(super) fn has_nested_marks(d: &Document) -> bool {
+    let mut nested = false;
+    d.walk(|n| nested |= marks_value(n).is_some() && !d.layers.iter().any(|l| l.id == n.id));
+    nested
+}
+
 /// The layer that `cut.marks` made: the layer that carries [`MARKS_KEY`], whatever its value. An
 /// error when such a layer lies inside another layer, or when more than one carries the key (a
 /// duplicated marks layer), since the cut could not tell which marks to follow and to leave uncut.
 fn marks_layer(d: &Document, cmd: &str) -> Result<Option<NodeId>> {
-    let (mut found, mut count, mut nested) = (None, 0usize, false);
+    let (mut found, mut count) = (None, 0usize);
     d.walk(|n| {
         if marks_value(n).is_some() {
             count += 1;
-            nested |= !d.layers.iter().any(|l| l.id == n.id);
             found = Some(n.id);
         }
     });
-    if nested {
-        return Err(bad(cmd, "the Registration Marks layer is inside another layer: move it back to the top level"));
+    if has_nested_marks(d) {
+        return Err(bad(cmd, NESTED_MARKS));
     }
     if count > 1 {
         return Err(bad(cmd, "the document has more than one Registration Marks layer made by Add Registration Marks: delete the extra ones"));
@@ -683,6 +692,21 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),
     }
     Ok(out)
+}
+
+/// The extension of the file that a `cut.export` of `doc` with the params `p` writes: its machine's
+/// own, else that of the language it writes, which the document's registration marks can pick
+/// ([`marked_language`]). Params the export refuses count as the default ones.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_extension(doc: &Document, p: &Value) -> &'static str {
+    const C: &str = "cut.export";
+    let options = options(p, C).unwrap_or_default();
+    if let Some(own) = options.machine.and_then(|m| m.file_extension) {
+        return own;
+    }
+    let page = marks_layer(doc, C).and_then(|marks| print_and_cut(doc, marks, C)).ok().flatten();
+    let marked = page.and_then(|page| marked_language(p, &options, page.marks.system(), C).ok());
+    marked.unwrap_or(options.language).extension()
 }
 
 /// The program `cut.export` writes for `p` (the keys of cut.preview), and its plan with the

@@ -1,3 +1,4 @@
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_doc::{NodeId, cancel};
 
 /// The text of [`EngineError::Busy`], which ends every error a frontend reports for it.
@@ -49,6 +50,15 @@ pub enum EngineError {
 impl From<cancel::Cancelled> for EngineError {
     fn from(_: cancel::Cancelled) -> Self {
         EngineError::Cancelled
+    }
+}
+
+impl From<SourceError> for EngineError {
+    fn from(e: SourceError) -> Self {
+        match e {
+            SourceError::Cancelled => EngineError::Cancelled,
+            e => EngineError::Other(e.to_string()),
+        }
     }
 }
 

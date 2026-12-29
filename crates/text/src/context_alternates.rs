@@ -158,6 +158,45 @@ fn glyph_at(db: &FontDb, text: &TextObject, byte: usize) -> Option<Drawn> {
     Some(Drawn { font: glyph.font_id, gid: glyph.gid, byte: glyph.byte, len: glyph.len, glyphs: glyphs.len() })
 }
 
+/// The word of `plain` around the bytes `at`, up to [`MAX_WORD`] characters on each side.
+fn word_around(plain: &str, at: Range<usize>) -> Range<usize> {
+    let breaks = |c: char| c.is_whitespace() || matches!(c, '\u{2028}' | '\u{2029}');
+    let (before, after) = (plain.get(..at.start).unwrap_or_default(), plain.get(at.end..).unwrap_or_default());
+    let start = before.char_indices().rev().take(MAX_WORD).take_while(|(_, c)| !breaks(*c)).last().map_or(at.start, |(i, _)| i);
+    let stop = after.char_indices().take(MAX_WORD).take_while(|(_, c)| !breaks(*c)).last().map_or(at.end, |(i, c)| at.end + i + c.len_utf8());
+    start..stop
+}
+
+/// The bytes `part` of `text`, whose plain text is `plain`, as point type of its own, in the
+/// paragraph style of the character at `byte`: its composer decides whether a complex script is
+/// shaped.
+fn alone(text: &TextObject, plain: &str, part: Range<usize>, byte: usize) -> TextObject {
+    let mut probe = TextObject::point(Point::ZERO, "", CharStyle::default());
+    probe.runs = edit::slice_runs(&text.runs, part.start, part.end);
+    probe.vertical = text.vertical;
+    probe.para = text.para_at(plain.get(..byte).unwrap_or_default().matches('\n').count()).clone();
+    probe
+}
+
+/// Returns the face, glyph ID, and byte range of the single glyph drawing the character at
+/// `byte` of `text`. For overflowing text, lays out the character's whole paragraph as separate
+/// point type. Returns `None` for an invalid character offset or when the character has zero or
+/// multiple glyphs.
+pub fn glyph_drawn_at(db: &FontDb, text: &TextObject, byte: usize) -> Option<(u32, u32, Range<usize>)> {
+    let plain = text.plain_text();
+    let after = plain.get(byte..).filter(|s| !s.is_empty())?;
+    let (drawn, from) = match glyph_at(db, text, byte) {
+        Some(drawn) => (drawn, 0),
+        None => {
+            let from = plain[..byte].rfind('\n').map_or(0, |i| i + 1);
+            let end = after.find('\n').map_or(plain.len(), |i| byte + i);
+            (glyph_at(db, &alone(text, &plain, from..end, byte), byte - from)?, from)
+        }
+    };
+    let start = from + drawn.byte;
+    (drawn.glyphs == 1).then(|| (drawn.font, drawn.gid, start..start + drawn.len))
+}
+
 /// The tags that draw the alternates `subs` lists: each value of each feature that a style can hold
 /// and that chooses an alternate, once, at most `most` of them. A single substitution gives its
 /// glyph at any value, so only the plain tag is listed for it.
@@ -169,7 +208,7 @@ fn candidate_tags(subs: &[Substitution], most: usize) -> Vec<String> {
             SubstitutionKind::Single => sub.glyphs.len().min(1),
             SubstitutionKind::Alternate => sub.glyphs.len(),
         };
-        for value in 1..=u16::try_from(values).unwrap_or(u16::MAX) {
+        for value in (0..values).filter_map(|index| sub.value_at(index)) {
             let tag = if value == 1 { name.clone() } else { format!("{name}={value}") };
             if tags.len() < most && is_alternate_feature(&tag) && OtFeatures::known_tag(&tag) && !tags.contains(&tag) {
                 tags.push(tag);
@@ -368,14 +407,8 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
     let plain = text.plain_text();
     let ch = plain.get(byte..)?.chars().next()?;
     let end = byte + ch.len_utf8();
-    let breaks = |c: char| c.is_whitespace() || matches!(c, '\u{2028}' | '\u{2029}');
-    let start = plain[..byte].char_indices().rev().take(MAX_WORD).take_while(|(_, c)| !breaks(*c)).last().map_or(byte, |(i, _)| i);
-    let stop = plain[end..].char_indices().take(MAX_WORD).take_while(|(_, c)| !breaks(*c)).last().map_or(end, |(i, c)| end + i + c.len_utf8());
-    let mut probe = TextObject::point(Point::ZERO, "", CharStyle::default());
-    probe.runs = edit::slice_runs(&text.runs, start, stop);
-    probe.vertical = text.vertical;
-    // The character's own paragraph: its composer decides whether a complex script is shaped.
-    probe.para = text.para_at(plain[..byte].matches('\n').count()).clone();
+    let Range { start, end: stop } = word_around(&plain, byte..end);
+    let probe = alone(text, &plain, start..stop, byte);
     let (a, b) = (byte - start, end - start);
     let now = glyph_at(db, &probe, a)?;
     // The part of the word near the character, which is taken with the marks on it.

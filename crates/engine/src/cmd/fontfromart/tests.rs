@@ -1,4 +1,5 @@
 use super::*;
+use craft_geom::PathData;
 
 /// A document of `width` by `height` points with one empty artboard.
 fn session(width: f64, height: f64) -> Session {
@@ -157,6 +158,80 @@ fn live_type_is_measured_by_its_letters() {
     let layout = node.geometric_bounds().unwrap();
     assert!(layout.y1 > letters.y1 + 1., "the layout box goes below the letter");
     assert!((letters.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letters:?} on {board:?}");
+}
+
+/// Turned type is measured by the outlines of its letters and not by its turned box.
+#[test]
+fn turned_type_stands_on_the_baseline_after_create_outlines() {
+    let mut s = session(600., 400.);
+    let turned = json!({"x": 100, "y": 200, "text": "O", "size": 100, "rotation": 45});
+    let id = s.execute("text.create", &turned).unwrap()["id"].as_u64().unwrap();
+    let reply = s.execute(ADD, &json!({"characters": "O", "ids": [id]})).unwrap();
+    let (_, board) = placed(&s, &reply, 'O');
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let letters = doc(&s).layers.iter().find_map(|layer| layer.geometric_bounds()).unwrap();
+    assert!((letters.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letters:?} on {board:?}");
+}
+
+/// Point type of two lines with an O each, the lower one without paint.
+fn half_painted_type(s: &mut Session) -> u64 {
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "O\nO", "size": 100})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Clear a letter", |d, _| {
+        if let Some(NodeKind::Text(text)) = d.node_mut(NodeId(id)).map(|node| &mut node.kind) {
+            let painted = text.first_style();
+            let unpainted = vectorcraft_doc::CharStyle { fill: vectorcraft_color::Paint::None, ..painted.clone() };
+            text.runs = vec![vectorcraft_doc::TextRun::new("O", painted), vectorcraft_doc::TextRun::new("\nO", unpainted)];
+        }
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+/// The boxes of the letters of the type `id`, from the first to the last.
+fn letters(s: &Session, id: u64) -> Vec<Rect> {
+    let NodeKind::Text(text) = &doc(s).node(NodeId(id)).unwrap().kind else { panic!("the art is still type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+    layout.glyphs.iter().filter_map(|glyph| PathData::from_bezpath(&glyph.outline).transformed(text.xf).bounds()).collect()
+}
+
+/// Letters without paint do not become art, so they do not move the painted ones off the baseline.
+#[test]
+fn unpainted_letters_do_not_place_the_type() {
+    let mut s = session(600., 400.);
+    let id = half_painted_type(&mut s);
+    let reply = s.execute(ADD, &json!({"characters": "O", "ids": [id]})).unwrap();
+    let (_, board) = placed(&s, &reply, 'O');
+    let letter = letters(&s, id)[0];
+    assert!((letter.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letter:?} on {board:?}");
+}
+
+/// The fill of a group or layer paints the letters in it that have no paint, so the lowest one stands on the baseline.
+#[test]
+fn letters_that_a_group_or_layer_paints_place_the_type() {
+    for (layer_paints, add_group) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut s = session(600., 400.);
+        let id = half_painted_type(&mut s);
+        select(&mut s, &[id]);
+        s.execute("object.group", &json!({})).unwrap();
+        let group = s.doc().unwrap().selection.objects[0];
+        let painter = if layer_paints { doc(&s).ancestry(group).unwrap()[0] } else { group };
+        s.edit("Fill around the letters", |d, _| {
+            d.node_mut(painter).unwrap().appearance = vectorcraft_doc::Appearance::default_art().into();
+            Ok(())
+        })
+        .unwrap();
+        let added = if add_group { group.0 } else { id };
+        let reply = s.execute(ADD, &json!({"characters": "O", "ids": [added]})).unwrap();
+        let (_, board) = placed(&s, &reply, 'O');
+        let letters = letters(&s, id);
+        assert_eq!(letters.len(), 2, "{letters:?}");
+        let lowest = letters[1];
+        assert!(
+            (lowest.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01,
+            "layer paints: {layer_paints}, group added: {add_group}, {lowest:?} on {board:?}"
+        );
+    }
 }
 
 #[test]

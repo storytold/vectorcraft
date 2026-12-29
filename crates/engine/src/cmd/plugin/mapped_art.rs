@@ -1,7 +1,8 @@
-//! The symbols that the 3D effects in a plug-in's output map onto their objects: whether the
-//! document has them, and how much work checking their art takes over the whole output. Checking
-//! such an effect reads its symbols' art and cuts it at the object's faces, and an output may hold
-//! many objects that map the same large symbol.
+//! The checks of the 3D effects in a plug-in's output that reach over the whole output: whether the
+//! document has the symbols they map onto their objects, and how much work checking those symbols'
+//! art and building the effects' surfaces takes. Checking a 3D effect builds its solids or surface,
+//! reads its symbols' art and cuts it at the object's faces, and an output may hold many objects
+//! with such an effect.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
@@ -20,8 +21,57 @@ use crate::cmd::plugin_call;
 /// that maps any is let through whatever it takes: on its own it has the limits of one 3D effect.
 const MAX_WORK: u64 = 64_000_000;
 
-/// The symbols the 3D effects of one output map. The checks are all for one document, whose
-/// symbols stay as they are while the output is applied.
+/// The most work the 3D effects of one output take together to build their solids and surfaces, in
+/// steps ([`effects::geometry_work`]). Most stages of a build count their steps before they run, the
+/// unions and cuts of clipping paths among them; a few count them when they end, so a build may pass
+/// this by one stage, which has a limit of its own. One beveled letter takes about 70,000 steps and
+/// an inflated one about 1,000,000, so this holds about ten thousand of the first or a thousand of
+/// the second. The first effect is let through whatever it takes: on its own it has the limits of
+/// one 3D effect.
+const MAX_GEOMETRY: u64 = 1_000_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The limit [`geometry_limit`] gives on this thread: [`MAX_GEOMETRY`] unless a test sets a lower
+    /// one ([`GeometryLimit`]), so that a test of the limit builds small solids.
+    static GEOMETRY_LIMIT: Cell<u64> = const { Cell::new(MAX_GEOMETRY) };
+}
+
+/// A lower limit on the geometry of one output, for the tests on this thread until it is dropped:
+/// the limit is [`MAX_GEOMETRY`] again then, also when the test fails.
+#[cfg(test)]
+pub(crate) struct GeometryLimit(());
+
+#[cfg(test)]
+impl GeometryLimit {
+    pub(crate) fn new(steps: u64) -> Self {
+        GEOMETRY_LIMIT.set(steps);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for GeometryLimit {
+    fn drop(&mut self) {
+        GEOMETRY_LIMIT.set(MAX_GEOMETRY);
+    }
+}
+
+/// The most steps the 3D effects of one output take together: [`MAX_GEOMETRY`].
+#[cfg(not(test))]
+fn geometry_limit() -> u64 {
+    MAX_GEOMETRY
+}
+
+/// The most steps the 3D effects of one output take together: [`MAX_GEOMETRY`], or the lower limit
+/// a test set with [`GeometryLimit`].
+#[cfg(test)]
+fn geometry_limit() -> u64 {
+    GEOMETRY_LIMIT.get()
+}
+
+/// The symbols the 3D effects of one output map, and the work of checking those effects. The checks
+/// are all for one document, whose symbols stay as they are while the output is applied.
 #[derive(Default)]
 pub(crate) struct MappedArt {
     /// The symbols named by the 3D effects of the art that the plug-in was given.
@@ -31,6 +81,8 @@ pub(crate) struct MappedArt {
     /// The names of the document's symbols, read when an effect first names one.
     symbols: OnceCell<HashSet<String>>,
     work: Cell<u64>,
+    /// The steps of 3D geometry the output's effects took so far.
+    geometry: Cell<u64>,
 }
 
 /// The symbols that the graphics and Map Art in 3D effect parameters `params` name.
@@ -110,7 +162,9 @@ impl GivenSymbols {
             if has.contains(&(name, art)) {
                 continue;
             }
-            let redefined = || now.symbols.get(place).filter(new).filter(|_| !names.contains(name));
+            // A call that drops a variant can add another in its place.
+            let variant = |s: &&Symbol| before.variant_base(name).is_some() || now.variant_base(&s.name).is_some();
+            let redefined = || now.symbols.get(place).filter(new).filter(|s| !names.contains(name) && !variant(s));
             let renamed = by_art.get(&art).copied().or_else(redefined);
             if renamed.is_some() || !names.contains(name) {
                 symbol.now = renamed.map(|s| s.name.clone());
@@ -190,6 +244,26 @@ impl MappedArt {
         Ok(())
     }
 
+    /// `check` of one 3D effect, with the steps of geometry the output has left
+    /// ([`effects::within_geometry_work`]): any number for its first effect. An error when the
+    /// output takes more than [`MAX_GEOMETRY`] with this effect, whose build then stopped as
+    /// [`effects::within_geometry_work`] stops it.
+    pub(super) fn within_geometry<T>(&self, check: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let taken = self.geometry.get();
+        let left = if taken == 0 { u64::MAX } else { geometry_limit().saturating_sub(taken) };
+        let before = effects::geometry_work();
+        let checked = effects::within_geometry_work(left, check);
+        let work = effects::geometry_work().saturating_sub(before);
+        self.geometry.set(taken.saturating_add(work));
+        if work > left {
+            return Err(format!(
+                "the 3D effects of the plug-in's output take more than {} steps to build together: give fewer objects a 3D effect, or use simpler shapes",
+                geometry_limit()
+            ));
+        }
+        checked
+    }
+
     /// The first of the symbols `named` that `doc` does not have and that may not be named without it
     /// ([`MappedArt::from_art`], [`MappedArt::drawn_again`]).
     pub(super) fn missing<'n>(&self, doc: &Document, named: &'n [String]) -> Option<&'n str> {
@@ -207,7 +281,7 @@ mod tests {
 
     use craft_geom::{PathData, Point, SubPath};
     use serde_json::json;
-    use vectorcraft_doc::Effect;
+    use vectorcraft_doc::{Effect, SymbolVariant};
 
     use super::*;
 
@@ -236,6 +310,37 @@ mod tests {
         // The count does not wrap around.
         assert!(art.charge(u64::MAX).is_err());
         assert!(art.charge(1).is_err());
+    }
+
+    /// The geometry of an output's 3D effects is counted together, up to the limit itself, and the
+    /// build of the effect past it is stopped. The first effect has only the limits of one effect.
+    #[test]
+    fn the_geometry_of_an_output_has_a_limit_after_its_first_effect() {
+        let limit = GeometryLimit::new(100);
+        let step = |steps: usize| move || Ok::<_, String>(vectorcraft_three_d::spend_geometry_work(steps));
+        let art = MappedArt::default();
+        assert_eq!(art.within_geometry(step(60)), Ok(true));
+        assert_eq!(art.within_geometry(step(40)), Ok(true), "at the limit");
+        assert_eq!(art.within_geometry(step(0)), Ok(true));
+        let e = art.within_geometry(step(1)).unwrap_err();
+        assert!(e.contains("more than 100 steps"), "{e}");
+        // What the check found is not reported in place of the limit it was stopped by.
+        let stopped = art.within_geometry(|| {
+            assert!(!vectorcraft_three_d::spend_geometry_work(1), "stopped before the step");
+            Err::<(), _>("too complex".to_string())
+        });
+        assert!(stopped.unwrap_err().contains("more than 100 steps"));
+        // Within the limit the check's own error is.
+        let art = MappedArt::default();
+        assert_eq!(art.within_geometry(|| Err::<(), _>("too complex".to_string())), Err("too complex".to_string()));
+        // A first effect past the limit is let through, and nothing after it.
+        assert_eq!(art.within_geometry(step(101)), Ok(true), "one effect has the limits of one effect");
+        assert!(art.within_geometry(step(1)).is_err());
+        // The limit ends with the check.
+        assert!(vectorcraft_three_d::spend_geometry_work(1_000));
+        // The lower limit of a test ends with it.
+        drop(limit);
+        assert_eq!(geometry_limit(), MAX_GEOMETRY);
     }
 
     /// The symbols of `art`, given to a filter in the first of `docs`, whose calls made each of the
@@ -328,6 +433,11 @@ mod tests {
         assert_eq!(now(&[&d, &redefined(&moved, 1)]).as_deref(), Some("Mark"), "moved and redefined");
         assert_eq!(now(&[&d, &moved, &renamed(&moved, 1, "Logo")]).as_deref(), Some("Logo"), "renamed after that");
         assert_eq!(now(&[&d, &moved, &deleted(&moved, 1)]), None, "deleted after that");
+        // Deleted, and a variant of another symbol takes its place.
+        let mut swapped = redefined(&renamed(&d, 2, "Card [0: Moon]"), 2);
+        assert_eq!(now(&[&d, &swapped]).as_deref(), Some("Card [0: Moon]"), "an ordinary symbol");
+        swapped.set_symbol_variant("Card [0: Moon]", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        assert_eq!(now(&[&d, &swapped]), None, "a variant took its place");
     }
 
     /// A symbol that a call deleted may be named again, whatever the calls did to other symbols. One

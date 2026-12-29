@@ -41,7 +41,7 @@ fn encrypt(plain: &[u8], mut r: u16) -> Vec<u8> {
 /// across, 400 high) 500 wide, and the triangle again under the name `g1`, which says nothing,
 /// at code 67 (C). Its encoding is `encoding` (a PostScript expression); its encrypted part
 /// written in hexadecimal when `hex`.
-fn font(encoding: &str, hex: bool) -> Vec<u8> {
+pub(super) fn font(encoding: &str, hex: bool) -> Vec<u8> {
     font_with(encoding, hex, &[], None)
 }
 
@@ -101,7 +101,7 @@ fn font_private(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>
 }
 
 /// The font's own encoding: A, B and `g1` at codes 65 to 67.
-const OWN: &str = "256 array 0 1 255 {1 index exch /.notdef put} for dup 65 /A put dup 66 /B put dup 67 /g1 put readonly";
+pub(super) const OWN: &str = "256 array 0 1 255 {1 index exch /.notdef put} for dup 65 /A put dup 66 /B put dup 67 /g1 put readonly";
 
 fn texts(r: &crate::Imported) -> Vec<TextObject> {
     all(&r.document)

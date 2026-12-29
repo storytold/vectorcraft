@@ -57,7 +57,7 @@ pub mod pcxread {
 
     /// The pixels of a PCX file.
     pub fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
-        crate::pcxread::decode(bytes, max_alloc)
+        crate::pcxread::decode(vectorcraft_doc::source::Source::Borrowed(bytes), max_alloc).map_err(|e| e.to_string())
     }
 }
 
@@ -67,7 +67,7 @@ pub mod pxrread {
 
     /// The pixels of a Pixar picture file.
     pub fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
-        crate::pxrread::decode(bytes, max_alloc)
+        crate::pxrread::decode(vectorcraft_doc::source::Source::Borrowed(bytes), max_alloc).map_err(|e| e.to_string())
     }
 }
 

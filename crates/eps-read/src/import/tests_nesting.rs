@@ -5,7 +5,7 @@ use vectorcraft_doc::NodeKind;
 
 use super::interp::{MAX_NESTED_OPS, STACK_ROOM};
 use super::tests::{all, eps};
-use super::{Affine, Dsc, Rect, import, run_within, tests_cid};
+use super::{Affine, Dsc, Program, Rect, import, run_within, tests_cid};
 
 /// The operator that runs the procedure, and a program whose `f` runs itself through it.
 const THROUGH: &[(&str, &str)] = &[
@@ -80,7 +80,7 @@ fn procedures_nested_through_any_operator_stop_at_the_limit() {
 fn procedures_nested_through_any_operator_stop_on_the_callers_stack() {
     all_stop_at_the_limit(|file| {
         let page = Rect::new(0.0, 0.0, 100.0, 100.0);
-        run_within(file, &Dsc::read(file), Affine::IDENTITY, page, STACK_ROOM).result.err()
+        run_within(Program::Held(file), &Dsc::read(file), Affine::IDENTITY, page, STACK_ROOM).result.err()
     });
 }
 
@@ -91,7 +91,7 @@ fn control_operators_nest_deeper_on_the_callers_stack() {
     let stop_in = |room: usize, left: u32, through: &str| {
         let file = eps(&format!("/left {left} def /f {{ left 0 gt {{ /left left 1 sub def {through} }} if }} def f 0 0 5 5 rectfill"));
         let page = Rect::new(0.0, 0.0, 100.0, 100.0);
-        run_within(&file, &Dsc::read(&file), Affine::IDENTITY, page, room).result.err()
+        run_within(Program::Held(&file), &Dsc::read(&file), Affine::IDENTITY, page, room).result.err()
     };
     let stop = |left, through| stop_in(STACK_ROOM, left, through);
     let outline = "newpath 0 0 moveto { pop pop f } { } { } { } pathforall";
