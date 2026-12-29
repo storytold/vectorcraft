@@ -3701,6 +3701,20 @@ impl Writer<'_> {
         self.shape_with_path_data(n, path_data, basic, &[path], paint);
     }
 
+    /// Writes the region that `clip` clips to, as every output does, and returns its id. With nothing to
+    /// clip by, an empty clip path hides the clipped art.
+    fn clip_region(&mut self, clip: &Node) -> String {
+        let cid = self.clip_path_id();
+        self.def(1, &format!("<clipPath id=\"{cid}\">"));
+        if let Some((bp, rule)) = vectorcraft_effects::clip_outline_for_output(clip) {
+            let d = self.path_d(&PathData::from_bezpath(&bp), self.xf);
+            let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
+            self.def(2, &format!("<path d=\"{d}\"{r}/>"));
+        }
+        self.def(1, "</clipPath>");
+        cid
+    }
+
     pub(super) fn node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
@@ -3737,16 +3751,7 @@ impl Writer<'_> {
                 let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
                 // The clipped members, bottom to top, wherever the clipping path sits among them.
                 let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
-                let cid = self.clip_path_id();
-                self.def(1, &format!("<clipPath id=\"{cid}\">"));
-                // The region every output clips to; with nothing to clip by, an empty clip path
-                // hides the clipped art.
-                if let Some((bp, rule)) = vectorcraft_effects::clip_outline_for_output(clip) {
-                    let d = self.path_d(&PathData::from_bezpath(&bp), self.xf);
-                    let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
-                    self.def(2, &format!("<path d=\"{d}\"{r}/>"));
-                }
-                self.def(1, "</clipPath>");
+                let cid = self.clip_region(clip);
                 let id = self.id_attr(n);
                 let a = self.attrs(&self.group_props(n));
                 self.warn_lost_blends(n, isolated);
