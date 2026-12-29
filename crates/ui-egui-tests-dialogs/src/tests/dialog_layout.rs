@@ -248,9 +248,9 @@ fn graph_data_keeps_number_fields_beside_their_captions() {
     for width in [420.0, 340.0, 280.0, 220.0] {
         let h = over_a_graph(width, "graph.setData");
         let shown = drawn(&h);
-        for label in ["Number of Decimals", "Column Width"] {
+        for (label, name) in [("Number of Decimals", "Number of Decimals"), ("Column Width", "Column Width:")] {
             let caption = one(&shown, label);
-            let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, label).rect();
+            let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, name).rect();
             assert!(beside(caption, field), "Graph Data at {width} points: `{label}` and its number field share a line: {caption:?}, {field:?}");
         }
         let (decimals, column_width) = (one(&shown, "Number of Decimals"), one(&shown, "Column Width"));
