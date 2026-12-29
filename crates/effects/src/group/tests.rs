@@ -3218,6 +3218,33 @@ fn a_probe_returns_work_and_leaves_effects_complete() {
     });
 }
 
+/// A shadow around a placed instance's rasterized art needs one more object than the art alone.
+#[test]
+fn a_placed_instance_needs_room_for_the_group_with_its_raster_effect() {
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let instance = with_effect(
+        with_effect(instance_of(6, "s"), effect("rasterize", serde_json::json!({}))),
+        effect("distort.transform", serde_json::json!({"rotate": 30})),
+    );
+    let shadowed = with_effect(instance.clone(), effect("stylize.dropShadow", serde_json::json!({"x": 3, "y": 1, "blur": 2})));
+    // Is the art of `member` made while images keep their places?
+    let draws = |member: &Node, room: u64| {
+        let made = Cell::new(None);
+        with_placed_room(room, || {
+            crate::member_images::placing_images(|| {
+                let mut drawn = Arc::new(member.clone());
+                draw_placed_member(Some(&doc), &mut drawn, true);
+                made.set(made.get().or(Some(matches!(drawn.kind, NodeKind::Group { .. }))));
+                Some((*drawn).clone())
+            })
+        });
+        made.get() == Some(true)
+    };
+    let least = |member: &Node| (0..100).find(|&room| draws(member, room));
+    let alone = least(&instance).unwrap();
+    assert_eq!(least(&shadowed), Some(alone + 1));
+}
+
 /// Measuring an instance requires room for its symbol's art, masks, and enclosing group.
 #[test]
 fn an_instance_probe_checks_room_without_spending_or_refusing_work() {

@@ -4886,6 +4886,8 @@ fn placed_member_has_room(doc: Option<&Document>, n: &Node) -> bool {
 /// effects around it only move that image, the art names a place for `c`
 /// ([`crate::member_images::name_own_images`]). When raster effects are listed after those Transform
 /// effects, that art is in a group that has them ([`crate::member_images::group_around_image`]).
+/// The group counts as one more object, under [`DrawnPlaced`] for images and under the same limit
+/// as the enclosed art for instances.
 fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
     use crate::member_images::{group_around_image, name_own_images, own_images};
 
@@ -4909,6 +4911,17 @@ fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
                 in_symbols(&symbols, || drawn_instance(doc?, source, masks))?
             };
             let Some((group, ..)) = &around else { return Some(art) };
+            let fits = if is_image {
+                let fits = DrawnPlaced::has_image_room(1);
+                DrawnPlaced::take(1);
+                fits
+            } else {
+                vectorcraft_doc::live::counts_work() || DrawnPlaced::reaches(DrawnPlaced::state().0.saturating_add(1))
+            };
+            if !fits {
+                crate::reshape::note_inline_art_left(|| true);
+                return None;
+            }
             let mut group = group.clone();
             *group.children_mut()? = vec![Arc::new(art)];
             let mut extras = group.extras_mut();
