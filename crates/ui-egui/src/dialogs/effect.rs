@@ -20,6 +20,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::memory::{Lifetime, SaveKey};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
+use vectorcraft_doc::appearance::ON_ART;
 
 use super::effect_params::{EffectCx, effect_params, heading, label};
 use super::form::{self, RecordedColors};
@@ -96,6 +97,8 @@ pub(crate) struct Open {
     action_studio_entry: Option<(u64, u64, u64)>,
     /// The Action Studio entry's colors, which the preview and OK keep until their rows are edited.
     recorded: RecordedColors,
+    /// Last Effect had `onArt` off and the dialog has no box for it: OK applies the effect with it off.
+    off_art: bool,
 }
 
 /// The interaction and preview last written by this opening.
@@ -111,6 +114,25 @@ fn active_drawing(app: &VectorcraftApp) -> Option<(u64, u64)> {
 impl Open {
     pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
         self.source.map(|(uid, _)| (self.id, uid))
+    }
+
+    /// Finds what the Apply to Fills and Strokes box opens at ([`EffectCx::on_art`]) and puts it in the values: in
+    /// `baseline`, and in `shown` unless Last Effect gives one. Without the box, both leave the option out. A
+    /// recorded step has no box, since the objects it plays on aren't known here, and keeps its values.
+    fn resolve_on_art(&mut self, app: &VectorcraftApp, baseline: &mut Map<String, Value>, shown: &mut Map<String, Value>) {
+        if self.action_studio_entry.is_some() || !vectorcraft_effects::takes_on_art(&self.cx.id) {
+            return;
+        }
+        let (_, params) = command_for(&self.cx.id, self.item.as_ref(), self.index, &self.edit_target, self.aligned, Map::new(), None);
+        self.cx.on_art = app.session.effect_on_art(&self.cx.id, &params, self.index);
+        let given = shown.remove(ON_ART).filter(Value::is_boolean);
+        if let Some(on) = self.cx.on_art {
+            baseline.insert(ON_ART.into(), on.into());
+            shown.insert(ON_ART.into(), given.unwrap_or_else(|| on.into()));
+        } else {
+            baseline.remove(ON_ART);
+            self.off_art = self.index.is_none() && given == Some(Value::Bool(false));
+        }
     }
 
     fn check_source(&self, app: &VectorcraftApp) -> Result<(), String> {
@@ -233,6 +255,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         asking: false,
         action_studio_entry: None,
         recorded: RecordedColors::default(),
+        off_art: false,
     };
     match p.get("index").and_then(Value::as_u64) {
         Some(k) => {
@@ -311,6 +334,7 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         asking: false,
         action_studio_entry: None,
         recorded: RecordedColors::default(),
+        off_art: false,
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -346,6 +370,7 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         asking: false,
         action_studio_entry: Some((doc_uid, reverts, entry_id)),
         recorded: RecordedColors::default(),
+        off_art: false,
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -515,7 +540,8 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         }
         return super::three_d::open(app, &record, open.read);
     }
-    let (baseline, shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
+    let (mut baseline, mut shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
+    open.resolve_on_art(app, &mut baseline, &mut shown);
     let rows = effect_params(&open.cx, &DialogFields::new());
     open.opened = params_of_rows(&id, &rows, &form::fields_of(&rows, &baseline));
     let fields = form::fields_of(&rows, &shown);
@@ -704,6 +730,9 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     let mut params = params_of_rows(&open.cx.id, &rows, fields);
     open.recorded.restore(&mut params);
     params.retain(|k, v| open.opened.get(k) != Some(v));
+    if open.off_art {
+        params.insert(ON_ART.into(), false.into());
+    }
     let style = take_warp_style(&open.cx.id, fields, &mut params);
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
     if super::effect_params::loads_texture(&open.cx.id) {

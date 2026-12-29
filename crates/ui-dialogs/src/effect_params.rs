@@ -8,6 +8,7 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value};
 use vectorcraft_color::Color;
+use vectorcraft_doc::appearance::ON_ART;
 
 use super::color_context::OwnerProfiles;
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
@@ -32,10 +33,13 @@ pub struct EffectCx {
     pub swatches: Vec<(String, Color, bool)>,
     /// The profiles the rows show the document's colors through.
     pub profiles: OwnerProfiles,
+    /// What the Apply to Fills and Strokes box opens at, for an effect that has one ([`on_art_row`]):
+    /// the effect's `onArt` where the dialog applies or edits it. None leaves the box out.
+    pub on_art: Option<bool>,
 }
 
 impl EffectCx {
-    /// The context of effect `id` in the active document.
+    /// The context of effect `id` in the active document, without the Apply to Fills and Strokes box.
     pub fn new(app: &VectorcraftApp, id: &str, editing: bool) -> EffectCx {
         let swatches = app
             .session()
@@ -50,6 +54,7 @@ impl EffectCx {
             aspect: f64::from(free_distort::aspect(app)),
             swatches,
             profiles: OwnerProfiles::of_active(app),
+            on_art: None,
         }
     }
 }
@@ -105,7 +110,14 @@ pub fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         // With no rows every key passes through: the values the manifest's visibility reads.
         return form::plugin_params(plugin.manifest(), &form::json_of(&[], fields));
     }
-    form::paired(own_params(cx, fields), pairs(id))
+    let mut rows = own_params(cx, fields);
+    rows.extend(cx.on_art.filter(|_| vectorcraft_effects::takes_on_art(id)).map(on_art_row));
+    form::paired(rows, pairs(id))
+}
+
+/// The Apply to Fills and Strokes box of an effect that takes `onArt`, which opens at `on`.
+pub fn on_art_row(on: bool) -> Param {
+    Param::new(ON_ART, tl!("Apply to Fills and Strokes"), ParamKind::bool(on))
 }
 
 /// The rows of the effects that share a line ([`form::paired`]).
@@ -159,6 +171,7 @@ impl RowNames {
             aspect: 1.0,
             swatches: Vec::new(),
             profiles: OwnerProfiles::default(),
+            on_art: Some(true),
         })
     }
 
