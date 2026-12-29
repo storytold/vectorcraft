@@ -59,6 +59,8 @@ struct Frame {
     isolates: Vec<NodeId>,
     /// Those whose look flat art composited over their art does not have.
     undrawn: Vec<NodeId>,
+    /// Whether the art in the innermost one, or on the page, knocks out the art below it.
+    knockout: bool,
     state: LayerState,
 }
 
@@ -190,7 +192,9 @@ impl Walk<'_, '_> {
         if n.isolate {
             inner.isolates.push(n.id);
         }
-        if !joins && changes_look(n) {
+        let around = inner.knockout;
+        inner.knockout = n.knocks_out(around);
+        if !joins && (changes_look(n) || inner.knockout != around) {
             inner.look = Some(n.id);
         }
         if !joins && redraws(n) {
@@ -258,7 +262,7 @@ impl<'a> Places<'a> {
             target_clip_layers: o.target_clip_layers.iter().copied().collect(),
             art: o.in_layers,
             objects: vec![Object { frame: 0, before: 0, state }; roots.len()],
-            frames: vec![Frame { clips: vec![], look: None, isolates: vec![], undrawn: vec![], state }],
+            frames: vec![Frame { clips: vec![], look: None, isolates: vec![], undrawn: vec![], knockout: src.page_knockout, state }],
             items: vec![],
             blends: vec![],
             isolated: HashMap::new(),

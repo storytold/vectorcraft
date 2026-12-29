@@ -6526,6 +6526,8 @@ pub fn apply_with_repeat_placement(
             pieces[usize::from(wraps)].nodes.push(Arc::new(raster_node(d, r)));
             rasterized += 1;
         }
+        // Such objects knock out the art below them only as far as their opacity goes.
+        let shaped = f.roots.iter().all(|r| d.node(*r).is_some_and(|n| n.knockout_shape));
         for (path, fill) in f.regions {
             let (line, wraps) = (fill.line, fill.wraps);
             let mut n = shape_node(d, path, None);
@@ -6535,6 +6537,7 @@ pub fn apply_with_repeat_placement(
             }
             .into();
             n.opacity = fill.alpha.min(1.0);
+            n.knockout_shape = shaped && n.opacity < 1.0;
             pieces[usize::from(wraps)].push_region(line, n);
             vector += 1;
         }
