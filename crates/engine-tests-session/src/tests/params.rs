@@ -1550,7 +1550,7 @@ fn a_number_outside_its_range_is_refused() {
         ("stroke.widthPoint.copy", json!({"id": id, "index": 0, "t": 2}), "`t` must be from 0 to 1, not 2"),
         ("object.repeat.grid", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
         ("object.repeat.grid", json!({"cols": 501}), "`cols` must be from 1 to 500, not 501"),
-        ("object.repeat.grid", json!({"cols": 3.5}), "`cols` must be a whole number of at least 0, not 3.5"),
+        ("object.repeat.grid", json!({"cols": 3.5}), "`cols` must be a whole number from 1 to 500, not 3.5"),
         ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": 1000}), "`rows` must be from 0 to 999, not 1000"),
         ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "columns": 1000}), "`columns` must be from 0 to 999, not 1000"),
         ("shape.polarGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "concentric": 1000}), "`concentric` must be from 0 to 999, not 1000"),
@@ -1701,7 +1701,8 @@ fn a_grid_repeat_option_or_symbol_spray_number_outside_its_range_is_refused() {
     for (cmd, p, want) in [
         ("object.repeat.options", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
         ("object.repeat.options", json!({"rows": 4, "cols": 501}), "`cols` must be from 1 to 500, not 501"),
-        ("object.repeat.options", json!({"rows": 2.5}), "`rows` must be a whole number of at least 0, not 2.5"),
+        ("object.repeat.options", json!({"rows": 2.5}), "`rows` must be a whole number from 1 to 500, not 2.5"),
+        ("object.repeat.options", json!({"cols": -1}), "`cols` must be from 1 to 500, not -1"),
         ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "radius": 0}), "`radius` must be from 1 to 2000, not 0"),
         ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "scale": 101}), "`scale` must be from 0.01 to 100, not 101"),
     ] {
