@@ -13121,6 +13121,7 @@ percentage of the symbol's size (1..10000; omitted, 100 or less so the graphic f
 Every object's 3D effect must be Extrude & Bevel (front only at a depth of 0; `front` and `back` need Cap on, and
 `side`, its walls and bevels, does not), Rotate (the Plane type, front only), Revolve (front only: its swept
 side) or Inflate (`front` or `back`, and `back` only with Both sides and Cap on), and `symbol` must name a document symbol; otherwise the command is refused and nothing changes. It returns `{ids, graphic}`.
+A graphic is also refused when its art or the painted 3D surfaces under it are past the limits in [three-d.md](three-d.md#graphics).
 On Revolve and on Extrude & Bevel's side, `x` and `y` are measured on the side unrolled flat from its middle (on
 Extrude & Bevel, `x` along the outline, clockwise from its top, and `y` from the front toward the back), and a
 graphic that does not fit starts scaled to fit the part of Extrude & Bevel's side unrolled about `x` = 0 that does

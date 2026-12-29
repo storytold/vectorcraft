@@ -577,9 +577,15 @@ fn check_membrane_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &
     // Art that can't be built with the graphics draws without them.
     let built = surfaces_with(symbols, n, &fx, shapes, false, true, &mut dropped);
     if dropped || built.is_none() {
-        return Err("The graphics are too complex: simplify the symbols' art".into());
+        return Err(graphics_refusal(built.is_some()));
     }
     Ok(())
+}
+
+/// Why graphics that the surfaces leave out are refused: the art of their symbols is past the
+/// limits, or with `built` false, the surfaces under them are, whatever the symbols hold.
+fn graphics_refusal(built: bool) -> String {
+    if built { "The graphics are too complex: simplify the symbols' art".into() } else { vectorcraft_three_d::TOO_COMPLEX_SOLID.into() }
 }
 
 /// Check mapped graphics using the same placements the renderer produces. The front and back
@@ -623,7 +629,7 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
     // A profile with no painted solid has no caps to validate. A side carrier, if there is one,
     // still has to build the pieces that carry its graphics.
     if dropped || side && built.is_none() {
-        return Err("The graphics are too complex: simplify the symbols' art".into());
+        return Err(graphics_refusal(built.is_some()));
     }
     Ok(())
 }
@@ -2647,7 +2653,9 @@ fn surfaces_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile
 
 /// [`surfaces_for`], with `membrane` building Inflate's solids with their front and puffed back
 /// carrying the graphics ([`built_solids_cast`]), and setting `dropped` when those graphics, or the
-/// graphics on Extrude & Bevel's side or a planar cap, are past their limits and are omitted.
+/// graphics on Extrude & Bevel's side or a planar cap, are past their limits and are omitted, or
+/// when the painted surfaces that carry them can't be built. `None` with `dropped` left as it was
+/// means that nothing is painted.
 fn surfaces_with(
     symbols: &mut SymbolArt<'_>,
     n: &Node,
@@ -2678,9 +2686,10 @@ fn surfaces_with(
                 let (area, rule) = region(&s.path, s.rule, item);
                 #[cfg(test)]
                 SOLIDS_BUILT.with(|n| n.set(n.get() + 1));
-                let (f, faces) = facets_and_faces(ROTATE, &area, rule, b, &p, cast).ok()?;
+                let (f, faces) = facets_and_faces(ROTATE, &area, rule, b, &p, cast).inspect_err(|_| *dropped = true).ok()?;
                 built.push(faces);
                 if !crate::revolve::paint_copies_add(&mut paint_bytes, facet_copies(&f, &paint, colored), &paint) {
+                    *dropped = true;
                     return None;
                 }
                 if graphics_on {
@@ -2724,6 +2733,7 @@ fn surfaces_with(
         });
         match f {
             Ok(Some((f, _))) if !crate::revolve::paint_copies_add(&mut paint_bytes, facet_copies(&f, paint_ref(item), colored), paint_ref(item)) => {
+                *dropped = true;
                 return None;
             }
             Ok(Some((f, faces))) => {
@@ -2741,11 +2751,15 @@ fn surfaces_with(
             // A loaded file or a shape edited past the limits (its own, or those of the object's
             // solids together) keeps drawing its source path instead of failing the frame;
             // commands validate the same evaluator and report its errors.
-            Err(_) => return None,
+            Err(_) => {
+                *dropped = true;
+                return None;
+            }
         }
     }
     // Every face becomes art of its own next.
     if solids.is_empty() || !spend_face_work(solids.iter().map(|(.., f, _)| f.len()).sum()) {
+        *dropped |= !parts.is_empty();
         return None;
     }
     let opaque = solids.iter().all(|(item, member, _, _, _)| {
@@ -2794,6 +2808,7 @@ fn surfaces_with(
         for ((item, _, _, f, _), before) in solids.iter().zip(counts) {
             let added = f.get(before..).unwrap_or_default();
             if !crate::revolve::paint_copies_add(&mut paint_bytes, facet_copies(added, paint_ref(item), colored), paint_ref(item)) {
+                *dropped = true;
                 return None;
             }
         }

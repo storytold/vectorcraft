@@ -1,0 +1,1 @@
+Extrude & Bevel and Rotate: commands check graphics on the front and back faces as they are drawn, so a graphic that a limit would leave out is refused. That includes a graphic on an object whose painted 3D surfaces are past a limit themselves. A file that holds such a graphic still opens.
