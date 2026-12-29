@@ -18940,7 +18940,8 @@ tool then has active becomes the active one.
 the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes, with the brush
 art of brushed strokes and with the effects on paths, compound paths and symbol instances. The Pathfinder effect of a
 layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
-When copying clips exceed the page sizing limit, all requested artboards are measured with those clips open.
+When copying clips exceed the page sizing limit, all requested artboards are measured with those clips open and the
+reply is `{warning}`, which says that the bounds are approximate.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
 art is on the artboard. A group counts whole, and so does a clipping layer without a Pathfinder effect. Each piece that
 a layer's Pathfinder effect makes counts on its own, and each contour of a path it makes counts alone, unless the path

@@ -492,7 +492,10 @@ fn fit_to_art_opens_copying_clips_for_all_requested_artboards() {
         s.execute("artboard.new", &json!({"x": 75, "y": 10, "width": 50, "height": 50})).unwrap();
         with_max_generated(limit, || {
             assert_eq!(s.doc().unwrap().any_art_to_fit(&[1]), limit == 2);
-            s.execute("artboard.fitToArt", &json!({"indices": [0, 1]})).unwrap();
+            for again in [false, true] {
+                let reply = s.execute("artboard.fitToArt", &json!({"indices": [0, 1]})).unwrap();
+                assert_eq!(reply["warning"].is_string(), limit == 2, "limit {limit}, again: {again}");
+            }
         });
         let artboards = &s.doc().unwrap().doc.artboards;
         assert_eq!([artboards[0].rect, artboards[1].rect], expected, "limit {limit}");

@@ -228,6 +228,7 @@ pub(super) fn repeats_pass_limit(d: &Document, masks: bool, enter_layer: &dyn Fn
     copies.written(enter_layer) > super::made::limit()
 }
 
+/// The names of the symbols and patterns that the art of placed files draws. The document can have others.
 pub(super) struct FileClipResources {
     symbols: HashSet<String>,
     patterns: HashSet<String>,
