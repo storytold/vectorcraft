@@ -1242,6 +1242,21 @@ class NightlyDispatchRerunsAFailedAnalysis(unittest.TestCase):
         self.assertEqual(len(self.posts(github)), 2)
         self.assertGreater(github.asked_at, 20 * 60)
 
+    def test_an_outage_does_not_count_as_time_without_a_check(self):
+        # The run ends at minute 0, and reads fail from minute 5 to 34. The check completes in the
+        # 10 minutes before a rerun, or, for a run that gets none, in the 20 minutes before the stop.
+        for fields, check_minute in (({}, 37), ({"run_attempt": 2}, 47)):
+            with self.subTest(fields):
+                github = RerunGitHub(**fields)
+                github.broken_from, github.broken_reads = 5 * 60, 30
+                github.late_check_minute = check_minute
+                run_dispatch(github)
+                self.assertEqual([url.rsplit("/", 1)[1] for url in self.posts(github)], ["dispatches"])
+        github = RerunGitHub(run_attempt=2)
+        github.broken_from, github.broken_reads = 5 * 60, 30
+        self.assert_stops(github, [])
+        self.assertEqual(github.now, (30 + 20) * 60)
+
     def test_only_the_first_failed_attempt_of_the_commits_own_analysis_is_rerun(self):
         others = [{"run_attempt": 2}, {"run_attempt": True}, {"id": 0}, {"id": "9"},
                   {"conclusion": "success"}, {"head_sha": "d" * 40},

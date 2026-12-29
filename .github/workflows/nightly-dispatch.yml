@@ -118,6 +118,7 @@ jobs:
           ended = ended_run = None
           rerun_path = None
           rerun_asked = False
+          polled = time.monotonic()
           while True:
               try:
                   checks = read(checks_path).get('check_runs', [])
@@ -142,6 +143,10 @@ jobs:
                           'the SonarCloud run for the producer commit ended without an analysis check')
               except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
                   print('Read failed, polling again:', error)
+                  # The time up to a failed read does not count as time without a check.
+                  if ended is not None:
+                      ended += time.monotonic() - polled
+              polled = time.monotonic()
               require(time.monotonic() < deadline, 'no SonarCloud analysis of the producer commit in time')
               time.sleep(60)
           print('SonarCloud analysis check of', source, 'is complete.')
