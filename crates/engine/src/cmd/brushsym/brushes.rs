@@ -1384,14 +1384,22 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Replace the target brush strokes with their brush art.
 fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
+    let mut checked = roots(s, p)?;
+    let ids = brush_targets(&s.doc()?.doc, &checked);
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(brush::has_brush)).collect();
     if ids.is_empty() {
         return Err(EngineError::Other("Expand: no brush strokes selected".into()));
     }
+    let d = &s.doc()?.doc;
+    if crate::cmd::named_ids(p)?.is_some() {
+        // A named object of a compound that expands is checked itself, along with the compound.
+        let expanding: BTreeSet<NodeId> = ids.iter().copied().collect();
+        checked.retain(|id| d.node(*id).is_some_and(|n| expanding.contains(&appearance_owner(d, n).id)));
+        checked.extend(&ids);
+        crate::cmd::edit::check_editable(d, &checked, "object.expandBrush")?;
+    }
     // A compound keeps one editable base, and its brush pieces do not evaluate stroke-row effects.
     // Check every target before editing, even when a preceding target could expand successfully.
-    let d = &s.doc()?.doc;
     let lib = brush::library(d);
     for n in ids.iter().filter_map(|id| d.node(*id)) {
         for item in &n.appearance.items {

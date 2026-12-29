@@ -101,7 +101,8 @@ impl VectorcraftApp {
     }
 
     /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
-    /// or the Fonts panel scanned them after an install or a removal,
+    /// or the Fonts panel scanned them after an install or a removal, or a font was added to the browser session
+    /// ([`crate::session_fonts::changes`]),
     /// runs `text.rescanFonts`, so documents and lists take up the fonts it found. It reads no input, so a second pass
     /// of a frame changes nothing. While a script or a plug-in holds the documents, the fonts wait, so the layout stays as it is.
     /// The command is not added to an action being recorded, since nobody chose it.
@@ -119,7 +120,10 @@ impl VectorcraftApp {
         if self.session.script_running() || self.session.plugin_calls_open() {
             return;
         }
-        if self.fonts_changed.swap(false, Ordering::AcqRel) {
+        // Fonts added in the browser: picked, kept from an earlier visit, or given by the page.
+        let supplied = crate::session_fonts::changes();
+        let supplied_changed = std::mem::replace(&mut self.session_fonts_seen, supplied) != supplied;
+        if self.fonts_changed.swap(false, Ordering::AcqRel) || supplied_changed {
             // A failure shows in the status bar, as the menu item's does.
             let _ = self.run_for_download("text.rescanFonts", json!({}));
         }
