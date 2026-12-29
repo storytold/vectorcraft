@@ -2956,11 +2956,14 @@ fn keep_clip_paint(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -
 }
 
 /// Give what is in `n` with a random Transform effect the values it draws with under its own id, so
-/// that a copy under another id draws the same.
+/// that a copy under another id draws the same. The keys of a blend, the sources of a repeat and the
+/// members of an Intertwine group stay: objects without an id of their own take their effects too.
 fn settle_random(d: &mut Document, n: &mut Node) -> Result<(), effects::IncompleteEffect> {
     fn settle(n: &mut Node) {
         vectorcraft_doc::random_transform::settle_own(n);
-        n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
+        if !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }) {
+            n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
+        }
     }
     bake_seeded_masks(d, n)?;
     settle(n);
@@ -4001,6 +4004,29 @@ mod tests {
             n.opacity = opacity;
             drop_hidden_art(&mut n, ClearShape { knockout: false, painted, effects });
             assert_eq!(n.children().unwrap().len(), kept, "{opacity} {painted} {effects}");
+        }
+    }
+
+    /// The steps of a blend copy the effects of its keys under id 0, so the keys keep Random on.
+    #[test]
+    fn random_values_are_set_only_on_objects_drawn_with_their_own_id() {
+        let square = |id| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            let params = serde_json::json!({"moveH": 30, "random": true});
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+            Arc::new(n)
+        };
+        let children = vec![square(4), square(5)];
+        for (kind, stays) in [
+            (NodeKind::Group { children: children.clone(), clip: false }, false),
+            (NodeKind::Blend { children: children.clone(), spec: Default::default() }, true),
+            (NodeKind::Intertwine { children }, true),
+        ] {
+            let mut n = Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(3), kind))]);
+            settle_random(&mut Document::new(40.0, 40.0), &mut n).unwrap();
+            let holder = &n.children().unwrap()[0];
+            let random: Vec<_> = holder.children().unwrap().iter().map(|c| c.appearance.effects[0].params["random"].clone()).collect();
+            assert_eq!(random, [stays, stays].map(serde_json::Value::from), "{:?}", holder.kind);
         }
     }
 
