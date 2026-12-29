@@ -1305,11 +1305,13 @@ mod tests {
     }
 
     /// Art made into a pattern, a symbol or a brush gets a mask for each object, so it has the same limit.
+    /// Replace Pattern Art takes the unpainted rectangle at the back as the tile and leaves it out of the art,
+    /// so one more object than the limit needs shares the mask.
     #[test]
     fn definitions_of_objects_that_share_a_large_opacity_mask_are_refused() {
         let (mut s, ..) = masked_compound(1, 1000);
         add_definitions_with_the_first_mask(&mut s, 1);
-        let ids = add_paths_with_the_first_mask(&mut s, 252);
+        let ids = add_paths_with_the_first_mask(&mut s, 253);
         s.execute("select.set", &json!({"ids": ids})).unwrap();
         let commands = [
             ("object.pattern.make", json!({})),
