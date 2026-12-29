@@ -329,7 +329,8 @@ mod tests {
         let (doc, _) = placing("engine-file-lost-image-shared-art", 65, file, art);
         assert!(doc.peek_next_id() < ids[0].0);
 
-        let (_, lost) = super::super::flatten_raster_effects_noting(&doc, None);
+        let (flat, lost) = super::super::flatten_raster_effects_noting(&doc, None);
+        assert!(flat.unwrap().peek_next_id() > ids[2].0, "pieces get ids that no object of the file has");
         let areas = [Rect::new(0.0, 0.0, 45.0, 45.0), Rect::new(55.0, 55.0, 100.0, 100.0), Rect::new(0.0, 55.0, 45.0, 100.0)];
         let mut found = std::collections::BTreeMap::new();
         for loss in lost.by_object {

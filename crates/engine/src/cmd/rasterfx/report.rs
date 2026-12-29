@@ -205,6 +205,14 @@ impl SourceIds {
         }
     }
 
+    /// A copy of `doc` after [`Self::reserve_in`]. `None` when `doc` gives out none of the noted ids.
+    pub fn reserved(&self, doc: &Document) -> Option<Document> {
+        self.last.filter(|last| last.0 >= doc.peek_next_id())?;
+        let mut out = doc.clone();
+        self.reserve_in(&mut out);
+        Some(out)
+    }
+
     /// Look at the ids of `art`. → Those looked at until now.
     fn enter(&mut self, art: Option<&SharedArt>) -> Option<Arc<HashSet<NodeId>>> {
         let ids = art.and_then(|art| self.later.get(art)).cloned();
@@ -753,9 +761,10 @@ mod tests {
         doc.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
         let mut report = FlattenReport::new(Which::All, &doc);
         report.source_ids.note(&doc);
-        report.source_ids.reserve_in(&mut doc);
+        doc = report.source_ids.reserved(&doc).expect("the document can give out the id of the object");
         let piece = Node::group(doc.alloc_id(), vec![]);
         assert_eq!(piece.id, NodeId(1001));
+        assert!(report.source_ids.reserved(&doc).is_none(), "its ids are past that of the object");
         report.in_definition(false, "Badge", |report| {
             report.record(&doc, &piece, &image(36.0));
             report.attribute_since((0, 0), &object);

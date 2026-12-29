@@ -2280,6 +2280,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     }
     let mut out = Document::clone(&mounted);
     out.keep_inline_sizes_of(&mounted);
+    report.source_ids.reserve_in(&mut out);
     inks_for(&mut out, report.which);
     let mut changed = false;
     report.knocked_out = doc.page_knockout;
@@ -2312,7 +2313,6 @@ fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: imp
     // SVG Tiny has no masks.
     let drawn = drawn_files(out, !matches!(report.which, Which::Pixel { filters: false, .. }));
     keys.retain(|key| drawn.contains(key));
-    report.source_ids.reserve_in(out);
     for key in keys {
         let Some(art) = out.placed_file_art(&key) else { continue };
         if let Some(art) = report.in_placed_file(&key, |report| prepare(&mut *out, &art, report)) {
@@ -2397,7 +2397,6 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         }
     }
 
-    report.source_ids.reserve_in(out);
     let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
     let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
     let symbols: Vec<Option<Arc<Node>>> =
@@ -2579,6 +2578,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     report.staging = false;
     report.placed_rasters.clear();
     report.clear_prepared_masks();
+    // The pieces that baking makes get ids after those of the placed files too.
+    let pre = pre.or_else(|| report.source_ids.reserved(doc));
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document(doc);
