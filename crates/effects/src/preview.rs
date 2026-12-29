@@ -71,13 +71,13 @@ use crate::raster::drawn_rasterize;
 use crate::reshape::{art_cost, geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    container_outer_effects, copies_carry_raster, crop_marks_art, cuts_to_stroke, drawn_container, draws, evaluate_container, expanded_live_group,
-    expanded_live_group_charged, finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
-    has_instance_row_raster, has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster,
-    is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, places_art_images,
-    raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster, stage_maps, staged,
-    without_carried_marks, without_clipped_raster, without_outer_crop_marks,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, addons::halftone::with_dot_reach, apply_geometry_carrying, apply_geometry_with,
+    art_stage_maps, container_outer_effects, copies_carry_raster, crop_marks_art, cuts_to_stroke, drawn_container, draws, evaluate_container,
+    expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks,
+    has_geometry, has_instance_row_raster, has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art,
+    has_type_row_raster, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group,
+    places_art_images, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
+    stage_maps, staged, without_carried_marks, without_clipped_raster, without_outer_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -2402,15 +2402,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 .filter(|c| c.visible || self.in_symbol_art.get())
                 .fold(None, |acc, c| union_opt(acc, self.member_extent(c))),
             // The frame or path of clipping type and the clipping path's strokes paint outside the
-            // clip with their own effects. In symbol art and in a live object, the renderer's image also has
-            // the room of a clipping path that geometry effects reshape, with the path's own raster effects.
+            // clip with their own effects, and the image holds the region that a clipping path reshaped by
+            // geometry effects clips to. In symbol art and in a live object, the renderer's image also has
+            // the room of that path's strokes and own raster effects.
             NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => self.bending(false, || {
                 let mut b = self.visual_bounds(n);
                 let whole = self.in_symbol_art.get() || self.in_live_object.get();
-                if let Some(clip) = art.clipping_path().filter(|c| whole && needs_bake(c)) {
-                    let outset = clip.appearance.outset();
+                if let Some(clip) = art.clipping_path().filter(|c| needs_bake(c)) {
+                    let outset = if whole { clip.appearance.outset() } else { 0.0 };
                     let region = clip_region_box(clip).map(|r| r.inflate(outset, outset));
-                    let painted = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| self.member_extent(clip)).flatten();
+                    let leaf = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+                    let painted = (whole && leaf).then(|| self.member_extent(clip)).flatten();
                     b = union_opt(union_opt(b, region), painted);
                 }
                 crate::clip_paint_effects(art).iter().fold(b, |b, part| union_opt(b, self.member_extent(part)))
@@ -2498,10 +2500,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if self.in_symbol_art.get()
             && let Some(b) = self.leaf_reach(n)
         {
-            return Some(b);
+            return Some(with_dot_reach(n, b));
         }
         if let Some((solids, around)) = self.solids_of(n) {
-            return Some(self.grown_extent(self.raster_extent(&solids)?, &around));
+            return Some(with_dot_reach(n, self.grown_extent(self.raster_extent(&solids)?, &around)));
         }
         // The copies of a live object that carry its raster effects are measured with them in its art.
         if vectorcraft_doc::live::is_live(n)
@@ -2516,7 +2518,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => container_outer_effects(Some(self.symbols.document()), n),
             _ => Cow::Borrowed(ran.as_deref().unwrap_or(n).appearance.effects.as_slice()),
         };
-        Some(self.grown_extent(self.image_extent(n)?, &raster_effects_of(&own, n.id.0)))
+        Some(with_dot_reach(n, self.grown_extent(self.image_extent(n)?, &raster_effects_of(&own, n.id.0))))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box

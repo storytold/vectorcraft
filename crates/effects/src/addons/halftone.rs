@@ -1838,6 +1838,14 @@ pub fn reach(n: &Node) -> f64 {
     Halftone::of(n).map_or(0.0, |h| h.dot_reach())
 }
 
+/// `b`, the box of the art that `n`'s halftone samples, with the room its dots can take past it
+/// ([`Halftone::dot_reach`]). `b` as it is for an object without a halftone, and when the halftone
+/// makes no dots over it ([`Halftone::plan`]).
+pub fn with_dot_reach(n: &Node, b: Rect) -> Rect {
+    let reach = Halftone::of(n).filter(|h| !h.clip && h.plan(b).is_some()).map_or(0.0, |h| h.dot_reach());
+    b.inflate(reach, reach)
+}
+
 /// Makes the art of an object with a visible Vector Halftone effect ([`halftone_art`]).
 pub type ArtHook = fn(&Document, &Node) -> Option<Node>;
 
