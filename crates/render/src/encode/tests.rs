@@ -1746,10 +1746,17 @@ fn artboard_bounds_measure_each_contour_of_a_randomly_brushed_piece() {
     }
 }
 
-/// A clipping layer's mask that its Pathfinder result keeps is one object with its brush art, also
-/// on an artboard that only the art to the side of the mask overlaps.
+/// The mask of a clipping layer with a Pathfinder effect, kept past the budget of Add or clipping under
+/// Trap, is one object with its brush art, also on an artboard that only the art to the side of the
+/// mask overlaps.
 #[test]
 fn artboard_bounds_hold_a_kept_mask_with_its_brush_art() {
+    for trap in [false, true] {
+        kept_mask_with_brush_art(trap);
+    }
+}
+
+fn kept_mask_with_brush_art(trap: bool) {
     let mut d = with_brush_kind(nib_doc(), |kind| {
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
@@ -1766,8 +1773,12 @@ fn artboard_bounds_hold_a_kept_mask_with_its_brush_art() {
     if let NodeKind::Layer { clip, .. } = &mut layer.kind {
         *clip = true;
     }
-    let params = serde_json::json!({});
-    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params, visible: true });
+    if trap {
+        let params = serde_json::json!({});
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params, visible: true });
+    } else {
+        crate::tests::add_past_its_budget(layer);
+    }
     let on = |x0: f64, x1: f64| art_bounds_on(&d, Rect::new(x0, 0.0, x1, 100.0));
     let whole = on(0.0, 100.0).unwrap();
     assert!(whole.width() > 40.0, "the line and the copies beside it: {whole:?}");

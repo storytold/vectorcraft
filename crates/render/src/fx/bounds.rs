@@ -1121,7 +1121,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
                 union(n, false)
             }
         }
-        // A clipping layer with a Pathfinder effect: the region its clip shows, and the result's
+        // A clipping layer whose Pathfinder effect replaces its members: the region its clip shows, and the result's
         // objects that paint past it (see [`cull_bounds_in`]).
         NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
             let shown = plain_shape_bounds(symbols, n, piece);
@@ -2291,7 +2291,7 @@ fn measured_cull_bounds_in(
                 members
             }
         }
-        // A clipping layer with a Pathfinder effect draws the effect's result without its clip: the
+        // A clipping layer whose Pathfinder effect replaces its members draws the effect's result without its clip: the
         // region the clip shows, measured as for a clipping layer without one, and the result's
         // visible objects, including unpainted paths in Outline view and path guides.
         NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {

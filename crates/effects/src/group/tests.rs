@@ -124,6 +124,35 @@ fn a_clipping_layer_stops_clipping_when_pathfinder_replaces_its_members() {
     }
 }
 
+/// A clipping layer that Trap leaves clipping is drawn from its evaluated art, which clips, also when
+/// Trap is its only effect. The paint its clipping path adds past the clip counts for it too.
+#[test]
+fn a_clipping_layer_with_only_a_trap_effect_clips_its_evaluated_art() {
+    let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 0}));
+    let mut mask =
+        Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    for item in &mut mask.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.effects.push(shadow.clone());
+        }
+    }
+    for (id, clips) in [(crate::trap::TRAP, true), ("pathfinder.add", false)] {
+        let mut layer = Node::layer(NodeId(10), "Clipping Layer", vectorcraft_doc::LayerColor::Preset(1));
+        layer.set_clips(true);
+        layer.children_mut().unwrap().extend([Arc::new(mask.clone()), sq(2, 5.0, Color::BLACK)]);
+        layer.appearance.effects = vec![effect(id, serde_json::json!({}))];
+        assert_eq!(clips_result(&layer), clips, "{id}");
+        assert_eq!(has_container_appearance(&layer), clips, "{id}");
+        assert_eq!(crate::clip_paint_effects(&layer).len(), usize::from(clips), "{id}: the clipping path's stroke with its shadow");
+        if clips {
+            assert!(crate::drawn_container(None, &layer).unwrap().clips(), "{id}: the evaluated layer clips");
+        }
+        layer.set_clips(false);
+        assert!(!clips_result(&layer), "{id}: a layer that does not clip");
+        assert!(!has_container_appearance(&layer), "{id}: a layer that does not clip");
+    }
+}
+
 #[test]
 fn subtract_and_minus_back_after_the_paint_leave_traps_trailing() {
     let trap = effect(crate::trap::TRAP, serde_json::json!({}));

@@ -3485,9 +3485,17 @@ pub(crate) fn has_own_paint(n: &Node) -> bool {
 }
 
 /// Does `n`, a group or layer, have an appearance of its own to evaluate: a fill or stroke that
-/// draws, or a visible effect other than Pathfinder (evaluated by [`pathfinder_children`])?
+/// draws, or a visible effect other than Pathfinder (evaluated by [`pathfinder_children`])? A clipping
+/// layer that goes on clipping under its Pathfinder effect has one too ([`clips_result`]).
 pub fn has_container_appearance(n: &Node) -> bool {
-    is_container(n) && (has_own_paint(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
+    is_container(n) && (has_own_paint(n) || clips_result(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
+}
+
+/// Is `n` a clipping layer whose Pathfinder effects leave its members as they are, as Trap does? Its
+/// clipping path clips the members and the traps over them ([`evaluate_container`]). An operation that
+/// replaces the members ([`cuts_members`]) takes in the clipping path, and nothing clips its result.
+pub fn clips_result(n: &Node) -> bool {
+    n.clips() && has_pathfinder(n) && !cuts_members(n)
 }
 
 /// Does `n`, a group, have fills or strokes of its own that draw ([`draws`]), and no geometry or
