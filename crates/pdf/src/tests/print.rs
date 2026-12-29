@@ -1253,9 +1253,9 @@ fn an_overprinting_object_hides_the_members_below_it_in_a_knockout_group_on_ever
     let mut d = page(tiled, &|_| {});
     let tile = rect(911, 20.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
     d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
-    let shapes_on = |ink: &str, postscript: bool| {
+    let shapes_on = |d: &Document, ink: &str, postscript: bool| {
         let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), postscript, ..Default::default() };
-        let plan = plan(&d, &opts).unwrap();
+        let plan = plan(d, &opts).unwrap();
         let sheet = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|i| i.name == ink)).unwrap();
         let mut found = 0;
         for layer in &plan.plates[sheet.plate.unwrap()].layers {
@@ -1263,7 +1263,14 @@ fn an_overprinting_object_hides_the_members_below_it_in_a_knockout_group_on_ever
         }
         found
     };
-    assert_eq!([shapes_on("Black", true), shapes_on("Yellow", true), shapes_on("Black", false)], [1, 0, 0]);
+    assert_eq!([shapes_on(&d, "Black", true), shapes_on(&d, "Yellow", true), shapes_on(&d, "Black", false)], [1, 0, 0]);
+    // The symbol drawn inside the isolated subgroup keeps its paint only on the PDF plate.
+    let mut isolated = Node::group(NodeId(903), vec![Arc::new(instance())]);
+    isolated.isolate = true;
+    let mut element = Node::group(NodeId(904), vec![Arc::new(isolated)]);
+    element.knockout = Knockout::Off;
+    let d = page(element, &|_| {});
+    assert_eq!([false, true].map(|postscript| shapes_on(&d, "Black", postscript)), [0, 1]);
     // On a page that is a knockout group, only the paper is below: an element there hides the page's black too.
     let on_page = |blend: BlendMode| {
         let mut d = page(yellow(901, 200.0), &|g| (g.knockout, g.blend) = (Knockout::Neutral, blend));
@@ -1304,11 +1311,10 @@ fn an_overprinting_clipping_path_gets_no_knockout_shape() {
     assert!(vectorcraft_doc::overprint::only_knocks_out(&member.children().unwrap()[0]));
 }
 
-/// The plate stops looking for lost paint past its definition depth limit.
+/// The last inline graphic drawn can lose paint on the plate.
 #[test]
 fn a_plate_stops_looking_for_lost_paint_in_deep_inline_symbols() {
-    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
-    use vectorcraft_doc::{CharStyle, InlineArt, Knockout, NodeId, Symbol, TextObject};
+    use vectorcraft_doc::{CharStyle, InlineArt, Knockout, MAX_INLINE_DEPTH, NodeId, Symbol, TextObject};
 
     let inline = |id, symbol| {
         let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{FFFC}", CharStyle::default());
@@ -1317,34 +1323,58 @@ fn a_plate_stops_looking_for_lost_paint_in_deep_inline_symbols() {
     };
     let mut d = doc(100.0, 100.0, &[]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-    let mut group = Node::group(NodeId(900), vec![Arc::new(inline(901, "S0".to_owned())), Arc::new(inline(902, "Shared".to_owned()))]);
+    let instance = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Default::default() });
+    let mut group = Node::group(NodeId(900), vec![Arc::new(inline(901, "S0".to_owned())), Arc::new(instance)]);
+    group.knockout = Knockout::On;
+    d.insert(d.default_layer(), 0, group).unwrap();
+    for i in 0..MAX_INLINE_DEPTH {
+        let art = inline(1000 + u64::from(i), format!("S{}", i + 1));
+        d.symbols.push(Symbol { name: format!("S{i}"), art: Arc::new(art), dynamic: false });
+    }
+    let mut art = blending_square(1010, 0.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), BlendMode::Normal);
+    art.appearance.fill_mut().unwrap().overprint = true;
+    d.symbols.push(Symbol { name: format!("S{MAX_INLINE_DEPTH}"), art: Arc::new(art), dynamic: false });
+    // Both elements reach S0 at the same definition depth. Only the instance has room for all its inline graphics.
+    assert_eq!(knockout_shapes_on_black(&d), [false, true]);
+}
+
+/// The plate stops looking for lost paint past its definition depth limit.
+#[test]
+fn a_plate_stops_looking_for_lost_paint_in_deep_symbol_instances() {
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+    use vectorcraft_doc::{Knockout, NodeId, Symbol};
+
+    let instance = |id, symbol| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol, xf: Default::default() });
+    let mut d = doc(100.0, 100.0, &[]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut group = Node::group(NodeId(900), vec![Arc::new(instance(901, "S0".into())), Arc::new(instance(902, "Shared".into()))]);
     group.knockout = Knockout::On;
     d.insert(d.default_layer(), 0, group).unwrap();
     for i in 0_u64..200 {
         let art = if i == 199 {
-            let mut art = Node::path(
-                NodeId(1000 + i),
-                shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
-                Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0),
-            );
+            let mut art = blending_square(1000 + i, 0.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), BlendMode::Normal);
             art.appearance.fill_mut().unwrap().overprint = true;
             art
         } else if i as usize == MAX_DRAWN_DEPTH - 2 {
-            let deep = Arc::new(inline(6000, format!("S{}", i + 1)));
-            let shared = Arc::new(inline(6001, "Shared".to_owned()));
+            let deep = Arc::new(instance(6000, format!("S{}", i + 1)));
+            let shared = Arc::new(instance(6001, "Shared".into()));
             Node::group(NodeId(1000 + i), vec![deep, shared])
         } else {
-            inline(1000 + i, format!("S{}", i + 1))
+            instance(1000 + i, format!("S{}", i + 1))
         };
         d.symbols.push(Symbol { name: format!("S{i}"), art: Arc::new(art), dynamic: false });
     }
     // The first element reaches Shared too deep to see the yellow. The second can still see it.
-    d.symbols.push(Symbol { name: "Shared".into(), art: Arc::new(inline(6002, "S199".to_owned())), dynamic: false });
+    d.symbols.push(Symbol { name: "Shared".into(), art: Arc::new(instance(6002, "S199".into())), dynamic: false });
+    assert_eq!(knockout_shapes_on_black(&d), [false, true]);
+}
+
+/// Whether each member of the test's two-element group gets a shape on the black plate.
+fn knockout_shapes_on_black(d: &Document) -> [bool; 2] {
     let set = settings(json!({"output":{"mode":"separations"}}));
-    let black = crate::print::separate_prepared_art(&d, &set, "Black");
-    let members = black.node(NodeId(900)).unwrap().children().unwrap();
-    let has_shape = |i: usize| members[i].children().is_some_and(|children| vectorcraft_doc::overprint::only_knocks_out(&children[0]));
-    assert_eq!([has_shape(0), has_shape(1)], [false, true]);
+    let black = crate::print::separate_prepared_art(d, &set, "Black");
+    let members = black.node(vectorcraft_doc::NodeId(900)).unwrap().children().unwrap();
+    [0_usize, 1].map(|i| members[i].children().is_some_and(|children| vectorcraft_doc::overprint::only_knocks_out(&children[0])))
 }
 
 /// A hidden symbol root contributes to the plate's knockout shape. A hidden child does not.

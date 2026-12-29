@@ -88,9 +88,9 @@ fn check(s: &mut Session, points: &[((u32, u32), Inks<'_>)]) {
     }
 }
 
-/// A flattened black plate shows the backdrop where an inkless overprint knocks out a group member.
+/// A written black plate shows the backdrop where an inkless overprint knocks out a group member.
 #[test]
-fn an_inkless_overprint_knocks_out_on_the_written_postscript_plate() {
+fn an_inkless_overprint_knocks_out_on_the_written_plates() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Knockout};
 
@@ -114,9 +114,12 @@ fn an_inkless_overprint_knocks_out_on_the_written_postscript_plate() {
     doc.insert(layer, 0, backdrop).unwrap();
     doc.insert(layer, 1, group).unwrap();
 
-    let printed = plate(&mut s, "postscript", "Black", "medium").0;
-    for (x, want) in [(40, 50), (100, 80)] {
-        assert!((ink_at(&printed, (x, 50)) - want).abs() <= 3);
+    for format in ["postscript", "pdf"] {
+        let printed = plate(&mut s, format, "Black", "medium").0;
+        for (x, want) in [(40, 50), (100, 80)] {
+            let got = ink_at(&printed, (x, 50));
+            assert!((got - want).abs() <= 3, "{format} at {x}: got {got}%, expected {want}%");
+        }
     }
 }
 

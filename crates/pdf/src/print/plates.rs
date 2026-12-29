@@ -25,8 +25,8 @@ use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument,
-    SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
+    Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, MeshCorner, Node, NodeKind, PatternDef,
+    PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
 use super::depth::{drawn_inline_symbols, drawn_nodes};
@@ -508,10 +508,10 @@ struct KnockoutShapes<'s, 'a> {
     symbols: HashMap<String, Arc<Node>>,
     patterns: HashMap<String, Vec<Arc<Node>>>,
     placed: HashMap<String, Arc<Node>>,
-    /// Whether a definition loses paint at a given depth, for completed walks.
-    known: RefCell<HashMap<((Definition, String), usize), bool>>,
-    /// The shallowest visit to each definition while looking for a single element's lost paint.
-    seen: RefCell<HashMap<(Definition, String), usize>>,
+    /// Whether a definition loses paint at given definition and inline depths, for completed walks.
+    known: RefCell<HashMap<((Definition, String, u32), usize), bool>>,
+    /// The shallowest definition depth visited at each inline depth while walking one element.
+    seen: RefCell<HashMap<(Definition, String, u32), usize>>,
     /// How many definition walks stopped at a prior visit or the depth limit.
     stopped: Cell<usize>,
 }
@@ -587,7 +587,7 @@ impl KnockoutShapes<'_, '_> {
             if knockout
                 && clip != Some(i)
                 && knocks_out_as_painted(&whole)
-                && let Some(drawn) = self.without_lost_paint(&whole, isolated, 0, false)
+                && let Some(drawn) = self.without_lost_paint(&whole, isolated, 0, 0, false)
             {
                 let mut made = [Arc::new(knockout_shape_of(&whole, &drawn)), Arc::new(Node::group(whole.id, vec![]))];
                 // The flattening of PostScript plates looks objects up by ID. On a PDF plate the shape keeps
@@ -606,8 +606,9 @@ impl KnockoutShapes<'_, '_> {
 
     /// `n` without the paint it loses on the plate. Paint without ink keeps its place when
     /// `isolated`. Symbol roots draw even when hidden. `depth` counts the definitions above `n`.
+    /// `inline` counts the inline graphics above it.
     /// Returns `None` when neither `n` nor the art it draws by name loses any paint.
-    fn without_lost_paint(&self, n: &Node, isolated: bool, depth: usize, forced: bool) -> Option<Node> {
+    fn without_lost_paint(&self, n: &Node, isolated: bool, depth: usize, inline: u32, forced: bool) -> Option<Node> {
         if !forced && !n.visible {
             return None;
         }
@@ -619,29 +620,30 @@ impl KnockoutShapes<'_, '_> {
         plate.visible = true;
         let own = any_overprints(n)
             && self.separator.clear_inkless_overprints(self.plate, &mut plate, self.discard_white, &self.defer_stroke, false, isolated);
-        let loses = own || (!isolated && !keeps_inkless_paint(n, self.separator.postscript) && self.draws_art_that_does(n, depth, forced));
+        let loses = own || (!isolated && self.draws_art_that_does(n, depth, inline, forced));
         loses.then_some(plate)
     }
 
     /// Whether `n` draws a symbol, a pattern or a placed file whose art loses paint on the plate.
-    fn draws_art_that_does(&self, n: &Node, depth: usize, forced: bool) -> bool {
+    /// Skip subtrees that keep their inkless paint.
+    fn draws_art_that_does(&self, n: &Node, depth: usize, inline: u32, forced: bool) -> bool {
         let mut names = vec![];
         let mut nodes = vec![(n, forced)];
         while let Some((c, forced)) = nodes.pop() {
-            if !forced && !c.visible {
+            if (!forced && !c.visible) || keeps_inkless_paint(c, self.separator.postscript) {
                 continue;
             }
             match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => names.push((Definition::Symbol, symbol.clone())),
-                NodeKind::PlacedDocument(p) => names.push((Definition::Placed, p.key.clone())),
-                NodeKind::Text(t) => {
-                    names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| (Definition::Symbol, i.symbol.clone())));
+                NodeKind::SymbolInstance { symbol, .. } => names.push((Definition::Symbol, symbol.clone(), inline)),
+                NodeKind::PlacedDocument(p) => names.push((Definition::Placed, p.key.clone(), inline)),
+                NodeKind::Text(t) if inline < MAX_INLINE_DEPTH => {
+                    names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| (Definition::Symbol, i.symbol.clone(), inline + 1)));
                 }
                 _ => {}
             }
             for paint in node_paints(c).chain(override_paints(c)) {
                 if let Paint::Pattern { pattern, .. } = paint {
-                    names.push((Definition::Pattern, pattern.clone()));
+                    names.push((Definition::Pattern, pattern.clone(), inline));
                 }
             }
             nodes.extend(c.children().into_iter().flatten().rev().map(|child| (child.as_ref(), false)));
@@ -649,8 +651,8 @@ impl KnockoutShapes<'_, '_> {
         names.into_iter().any(|name| self.definition_loses_paint(name, depth + 1))
     }
 
-    /// Whether the definition at `depth` draws paint the plate leaves out.
-    fn definition_loses_paint(&self, name: (Definition, String), depth: usize) -> bool {
+    /// Whether the definition draws paint the plate leaves out at `depth` and the inline depth in `name`.
+    fn definition_loses_paint(&self, name: (Definition, String, u32), depth: usize) -> bool {
         let key = (name, depth);
         if let Some(&known) = self.known.borrow().get(&key) {
             return known;
@@ -672,7 +674,7 @@ impl KnockoutShapes<'_, '_> {
         let tiles = name.0 == Definition::Pattern && self.separator.overprinting_tiles.contains(&name.1);
         let forced = name.0 == Definition::Symbol;
         let marked = |n: &Node| self.separator.mark_inkless_tile_art(self.plate, &mut n.clone(), self.discard_white, &self.defer_stroke);
-        let loses = art.iter().any(|n| self.without_lost_paint(n, false, depth, forced).is_some() || (tiles && marked(n)));
+        let loses = art.iter().any(|n| self.without_lost_paint(n, false, depth, name.2, forced).is_some() || (tiles && marked(n)));
         // An incomplete walk cannot answer for another element.
         if self.stopped.get() == stopped {
             self.known.borrow_mut().insert(key, loses);

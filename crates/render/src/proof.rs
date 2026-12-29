@@ -1634,7 +1634,7 @@ impl How<'_> {
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             let Some(def) = self.doc.symbol(symbol).filter(|_| depth < MAX_DRAWN_DEPTH) else { return n.clone() };
             let mut size = 0;
-            def.art.walk(&mut |_| size += 1);
+            vectorcraft_doc::swatches::walk_with_masks(&def.art, &mut |_| size += 1);
             let refused = || {
                 self.refused_shape.set(true);
                 Arc::new(Node { visible: false, ..Node::clone(n) })

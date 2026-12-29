@@ -328,6 +328,31 @@ fn the_preview_shares_one_symbol_copy_limit_across_knockout_shapes() {
     assert!(shown.node(NodeId(904)) == fresh.node(NodeId(904)), "the remaining group matches a fresh preparation");
 }
 
+/// The preview hides the shape's instance when the art fits but its slices exceed the frame allowance.
+#[test]
+fn the_preview_leaves_no_partial_shape_when_symbol_slices_exceed_the_limit() {
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 1.0, 0.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.5, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let part = Arc::new(Node { id: NodeId(911), ..square(gradient, true) });
+    let art = Node::group(NodeId(910), vec![part; 4_000]);
+    let xf = Affine::scale(2.0);
+    let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+    let mut group = over_a_member(blended(instance, BlendMode::Multiply));
+    group.knockout = Knockout::On;
+    let mut d = over_inks(group);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let shape_root = |shown: &Document| {
+        let group = shown.layers[0].children().unwrap().last().unwrap();
+        extra_shape(&group.children().unwrap()[1]).unwrap().children().unwrap()[0].clone()
+    };
+    let whole = shape_root(&prepared_black(&d));
+    assert!(whole.visible && matches!(whole.kind, NodeKind::Group { .. }));
+    d.set_symbol_nine_slice("Art", vectorcraft_doc::SymbolNineSlice::new(0.2, 0.2, 0.2, 0.2));
+    assert!(d.symbol_slice_map("Art", xf).is_some());
+    let sliced = shape_root(&prepared_black(&d));
+    assert!(!sliced.visible && matches!(sliced.kind, NodeKind::SymbolInstance { .. }));
+}
+
 /// The extra shape keeps only the lost stroke, including when 9-slice guides place it.
 #[test]
 fn a_symbol_fill_that_stays_on_the_plate_is_outside_the_extra_shape() {
