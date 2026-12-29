@@ -3739,6 +3739,41 @@ fn editable_dxf_reports_lobes_on_a_turn_covered_by_an_arrowhead() {
     assert!(out.warnings.iter().any(|w| w.contains("paint the inner lobes")), "{:?}", out.warnings);
 }
 
+/// An envelope around a stretched instance of a symbol whose gradient crosses its 9-slice guides is
+/// written with as many hatches as one around the gradient's shape itself: DXF has no clipped cells.
+#[test]
+fn an_envelope_writes_9_sliced_art_once() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::EnvelopeKind;
+    let gradient = || {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+    };
+    let hatches = |sliced: bool| {
+        let mut d = doc_with(|d| {
+            // The red rectangle gives the envelope its size.
+            let all = shapes::rectangle(Rect::new(20.0, 40.0, 140.0, 80.0));
+            let sized = path(d, all.clone(), Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+            let art = if sliced {
+                let xf = Affine::new([3.0, 0.0, 0.0, 1.0, 20.0, 40.0]);
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf })
+            } else {
+                path(d, all, gradient(), Paint::None, 0.0)
+            };
+            let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 });
+            let content = vec![Arc::new(sized), Arc::new(art)];
+            let frame = Box::new(Affine::IDENTITY);
+            let envelope = NodeKind::Envelope { content, kind, frame, options: Default::default(), fidelity: 50.0, editing: false };
+            vec![Node::new(d.alloc_id(), envelope)]
+        });
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), gradient(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        kinds(&export(&d, &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!([hatches(false), hatches(true)], [2, 2]);
+}
+
 /// The file of a CMYK image has the colors a fill of its inks has. An object that shows through
 /// the image's own profile has a file of its own, and so has a drawing with another profile, whose
 /// file would replace this one's in the same folder.

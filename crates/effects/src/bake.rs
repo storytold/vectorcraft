@@ -1556,10 +1556,30 @@ struct Placing {
     in_tiles: std::cell::Cell<bool>,
 }
 
+thread_local! {
+    /// Whether [`without_slice_clips`] runs.
+    static UNCLIPPED_SLICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Are the 9-slice cells of symbol instances placed clipped? They are, except while
-/// [`bake_document_placing_symbols`] bakes for a writer that does not clip.
+/// [`bake_document_placing_symbols`] bakes for a writer that does not clip, and while such a writer
+/// expands live art itself ([`without_slice_clips`]).
 pub(crate) fn clips_slices() -> bool {
-    PLACING.with(|p| p.borrow().as_ref().is_none_or(|p| p.clip_slices))
+    PLACING.with(|p| p.borrow().as_ref().map_or_else(|| !UNCLIPPED_SLICES.get(), |p| p.clip_slices))
+}
+
+/// `f` run for a writer that does not clip: the symbol instances that live art such as an envelope
+/// takes in are placed through their 9-slice guides without clipped cells
+/// ([`Document::place_symbol_art_unclipped`]), as the writer places other instances.
+pub fn without_slice_clips<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNCLIPPED_SLICES.set(self.0);
+        }
+    }
+    let _restore = Restore(UNCLIPPED_SLICES.replace(true));
+    f()
 }
 
 /// The art of an opacity mask, and what baking it depends on.
@@ -3282,8 +3302,7 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
     let _live = refused.then(NoRepeaters::enter);
     let placed = || {
         let (NodeKind::SymbolInstance { symbol: name, xf }, Some(art)) = (&n.kind, &symbol) else { return None };
-        let clip = PLACING.with(|p| p.borrow().as_ref().is_none_or(|p| p.clip_slices));
-        let art = if clip { d.place_symbol_art(name, art, *xf) } else { d.place_symbol_art_unclipped(name, art, *xf) };
+        let art = if clips_slices() { d.place_symbol_art(name, art, *xf) } else { d.place_symbol_art_unclipped(name, art, *xf) };
         Some(group_of_placed(n, art?))
     };
     let Some(mut m) = reshaped.unwrap_or_else(|_| placed()) else {

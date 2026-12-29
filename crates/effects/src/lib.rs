@@ -102,7 +102,8 @@ pub use bake::{
     fresh_ids_with, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
     is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake, needs_reshaping,
     preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, separate_type_path, settle_object_pieces,
-    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, without_slice_clips,
+    written_anchors,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{

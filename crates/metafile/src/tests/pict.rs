@@ -472,6 +472,19 @@ fn lines_text_and_clipped_images_take_their_blending_mode() {
     assert_eq!(found, [&want[..], &[("path", invert), ("path", normal), ("text", invert), ("image", invert)]].concat());
 }
 
+/// TextFace with the underline bit, then LongText of spaces at (10, 20): the line under them is drawn.
+#[test]
+fn underlined_spaces_draw_their_line() {
+    let text = [be(&[20, 10]), vec![3], b"   ".to_vec()].concat();
+    let [plain, lined] = [0, 4].map(|face| {
+        let p = import_pict(&v2([0, 0, 50, 50], &[(0x04, vec![face]), (0x28, text.clone())])).unwrap();
+        paths(&p.document).iter().filter_map(Node::geometric_bounds).collect::<Vec<_>>()
+    });
+    assert_eq!((plain.len(), lined.len()), (0, 1));
+    let b = lined[0];
+    assert!((b.x0 - 10.0).abs() < 0.01 && b.width() > b.height() && b.y0 > 20.0 && b.y1 < 30.0, "{b:?}");
+}
+
 #[test]
 fn spaces_in_a_copy_mode_fill_their_cells() {
     let objects = |mode: i16| {

@@ -568,10 +568,12 @@ impl<'a> Scene<'a> {
     }
 
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
-    /// paths ([`vectorcraft_effects::expand_painted`]).
+    /// paths ([`vectorcraft_effects::expand_painted`]). In a format that does not clip, the art of
+    /// 9-sliced symbols in it has no clipped cells.
     fn live_art(&mut self, n: &Node) -> Node {
         let expand = || vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
-        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
+        let expand = || vectorcraft_effects::expand_painted(self.doc, expand);
+        let (art, painted) = if self.clips { expand() } else { vectorcraft_effects::without_slice_clips(expand) };
         if !painted {
             self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
         }
