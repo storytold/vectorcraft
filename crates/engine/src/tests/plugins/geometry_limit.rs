@@ -242,6 +242,55 @@ fn the_3d_effects_of_groups_count_when_an_output_takes_members_from_them() {
     assert_eq!(group.children().unwrap().iter().filter(|c| c.is_guide()).count(), 1);
 }
 
+/// Replacing generated art with guides counts the surrounding groups' 3D effects.
+/// Replacing guides with other guides adds no work for those effects.
+#[test]
+fn redrawing_generated_art_as_guides_counts_the_surrounding_groups_3d_effect() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let id = "test.engine.generatedguides";
+    let manifest = tpl::generator(id, r#"{"size":{"type":"int","min":1,"max":100,"default":10}}"#);
+    let fill = Paint::solid(Color::from_hex("#ff0000").unwrap());
+    let art = json!({"objects": [{"path": triangle(), "fills": [fill]}]});
+    let guides = json!({"objects": [{"path": triangle(), "guide": true}]});
+    install_wat(&mut s, &tpl::when_given_else(&manifest, tpl::Given::Params, r#""size":10"#, &art.to_string(), &guides.to_string()));
+    let generated = NodeId(run(&mut s, "plugin.generate", json!({"id": id}))["id"].as_u64().unwrap());
+    let others = [rect(&mut s, 50.0, "#ff0000"), rect(&mut s, 90.0, "#ff0000")];
+    let inner = extruded_group(&mut s, &[generated, others[0]]);
+    let outer = extruded_group(&mut s, &[NodeId(inner), others[1]]);
+    let edit = json!({"id": generated.0, "params": {"size": 20}});
+    let before = s.doc().unwrap().doc.clone();
+    let limit = GeometryLimit::new(1);
+    let e = s.execute("plugin.editGenerated", &edit).unwrap_err().to_string();
+    assert!(e.contains(&format!("object {outer}:")) && e.contains("steps to build together"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    drop(limit);
+    run(&mut s, "plugin.editGenerated", edit);
+    assert_eq!(node(&s, generated).children().unwrap().iter().map(|c| c.is_guide()).collect::<Vec<_>>(), [true]);
+    let _limit = GeometryLimit::new(1);
+    let edited = run(&mut s, "plugin.editGenerated", json!({"id": generated.0, "params": {"size": 30}}));
+    assert_eq!(edited["changed"], true);
+    assert_eq!(node(&s, generated).children().unwrap().iter().map(|c| c.is_guide()).collect::<Vec<_>>(), [true]);
+}
+
+/// The 3D effects of groups count when an output changes the opacity of members to 0, which casts no
+/// shadow, and not when it changes it to another value.
+#[test]
+fn a_members_opacity_crossing_zero_counts_the_groups_3d_effect() {
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..4).map(|i| rect(&mut s, 10.0 + 40.0 * f64::from(i), "#ff0000")).collect();
+    extruded_group(&mut s, &ids[..2]);
+    let second = extruded_group(&mut s, &ids[2..]);
+    let _limit = GeometryLimit::new(1);
+    let members = [ids[0], ids[2]];
+    set_key(&mut s, "test.engine.fade", &members, "opacity", &json!(0.5)).unwrap();
+    assert_eq!(node(&s, ids[2]).opacity, 0.5);
+    let e = set_key(&mut s, "test.engine.fadeout", &members, "opacity", &json!(0.0)).unwrap_err().to_string();
+    assert!(e.contains(&format!("object {second}:")) && e.contains("steps to build together"), "{e}");
+    assert_eq!(node(&s, ids[2]).opacity, 0.5);
+}
+
 /// The 3D effect of a group counts once for an output that changes members of it.
 #[test]
 fn a_filters_new_paths_count_the_3d_effects_of_the_groups_around_them() {
@@ -260,8 +309,8 @@ fn a_filters_new_paths_count_the_3d_effects_of_the_groups_around_them() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
-/// New objects that a plug-in's tool gives no look take the current one, and its 3D effect counts for
-/// each of them.
+/// New objects from a plug-in tool take the current look when the tool supplies no look.
+/// The 3D effect counts for drawn objects. Guides add no work for that effect.
 #[test]
 fn a_tools_objects_with_the_3d_effect_of_the_current_look_count() {
     let mut s = session();
@@ -287,5 +336,16 @@ fn a_tools_objects_with_the_3d_effect_of_the_current_look_count() {
     let made = run(&mut s, "plugin.toolEdit", edit);
     let look = node(&s, ids[0]).appearance.effects.clone();
     let made: Vec<NodeId> = made["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
-    assert_eq!(made.iter().map(|id| node(&s, *id).appearance.effects.clone()).collect::<Vec<_>>(), [look.clone(), look]);
+    assert_eq!(made.iter().map(|id| node(&s, *id).appearance.effects.clone()).collect::<Vec<_>>(), [look.clone(), look.clone()]);
+
+    let _limit = GeometryLimit::new(1);
+    let guide = json!({"path": triangle(), "guide": true});
+    let made = run(&mut s, "plugin.toolEdit", json!({"id": id, "objects": [guide, guide]}));
+    let made = made["ids"].as_array().unwrap();
+    assert_eq!(made.len(), 2);
+    for id in made {
+        let guide = node(&s, NodeId(id.as_u64().unwrap()));
+        assert!(guide.is_guide());
+        assert_eq!(guide.appearance.effects, look);
+    }
 }

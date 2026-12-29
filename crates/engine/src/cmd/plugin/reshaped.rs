@@ -58,15 +58,20 @@ fn kept(was: &Node, n: &Node, reshaped: bool) -> Vec<Place> {
     own.chain(on_items(n).filter(|_| again)).collect()
 }
 
-/// Gives `paint` the value of `was` when both are of one kind, so that a comparison leaves out a
-/// change of color: the solids of a 3D effect keep their shape then.
+/// Gives `paint` the value of `was` when both are solids, both are patterns, or both use the same
+/// kind of gradient. For example, Transform copies of a freeform gradient can build separately.
 fn uncolor(paint: &mut Paint, was: &Paint) {
-    if std::mem::discriminant(paint) == std::mem::discriminant(was) {
+    let same_kind = match (&*paint, was) {
+        (Paint::Solid { .. }, Paint::Solid { .. }) | (Paint::Pattern { .. }, Paint::Pattern { .. }) => true,
+        (Paint::Gradient(a), Paint::Gradient(b)) => a.gradient.kind == b.gradient.kind,
+        _ => false,
+    };
+    if same_kind {
         paint.clone_from(was);
     }
 }
 
-/// Do `a` and `b` have the same outlines, whatever the colors of their characters?
+/// Do `a` and `b` have the same outlines after ignoring same-kind paint changes?
 fn same_type(a: &TextObject, b: &TextObject) -> bool {
     let mut b = b.clone();
     for (run, was) in b.runs.iter_mut().zip(&a.runs) {
@@ -76,7 +81,7 @@ fn same_type(a: &TextObject, b: &TextObject) -> bool {
     *a == b
 }
 
-/// Do the fills or strokes `a` and `b` paint the same outline, whatever their colors?
+/// Do the fills or strokes `a` and `b` paint the same outline after ignoring same-kind paint changes?
 fn same_outline(a: &AppearanceItem, b: &AppearanceItem) -> bool {
     let mut b = b.clone();
     uncolor(b.paint_mut(), a.paint());
@@ -84,22 +89,28 @@ fn same_outline(a: &AppearanceItem, b: &AppearanceItem) -> bool {
 }
 
 /// Do `was` and `n`, an object before and after an output, have the same shape for a 3D effect: the
-/// same geometry, and fills and strokes that paint the same outlines?
+/// same geometry, fills and strokes, and whether the object has any opacity? Live-effect plug-ins
+/// receive the actual paints, so same-kind paint changes count when one is visible on the object.
 fn same_shape(was: &Node, n: &Node) -> bool {
+    if (was.opacity > 0.0) != (n.opacity > 0.0) {
+        return false;
+    }
+    let ignore_color = !effects::has_plugin_effect(was) && !effects::has_plugin_effect(n);
     let geometry = match (&was.kind, &n.kind) {
         (NodeKind::Path { path: a, rule: r, .. }, NodeKind::Path { path: b, rule: s, .. }) => a == b && r == s,
-        (NodeKind::Text(a), NodeKind::Text(b)) => a == b || same_type(a, b),
+        (NodeKind::Text(a), NodeKind::Text(b)) => a == b || (ignore_color && same_type(a, b)),
         (a, b) => a == b,
     };
     let (a, b) = (&was.appearance.items, &n.appearance.items);
-    geometry && a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a == b || same_outline(a, b))
+    geometry && (a == b || (ignore_color && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || same_outline(a, b))))
 }
 
 /// The 3D effects in `doc` of the groups and layers that object `id` is in in `place`, the same
-/// document or the one before: from its parent up to the first one that `seen` holds, which gets the
-/// others.
-fn above<'d>(place: &Document, doc: &'d Document, id: NodeId, seen: &mut HashSet<NodeId>) -> Vec<(&'d Node, Place)> {
+/// document or the one before. A recoloring starts counting at the first visible live-effect
+/// plug-in. Counting stops at the first ancestor already in `seen`.
+fn above<'d>(place: &Document, doc: &'d Document, id: NodeId, seen: &mut HashSet<NodeId>, recolored: bool) -> Vec<(&'d Node, Place)> {
     let up = place.ancestry(id).unwrap_or_default().into_iter().rev().skip(1);
+    let up = up.skip_while(|up| recolored && !doc.node(*up).is_some_and(effects::has_plugin_effect));
     let groups = up.take_while(|up| seen.insert(*up)).filter_map(|up| doc.node(up));
     groups.flat_map(|g| on_node(g).into_iter().map(move |at| (g, at))).collect()
 }
@@ -123,24 +134,32 @@ impl MappedArt {
             let Some(n) = doc.node(id) else { continue };
             // Only an input was in the document before: looking up a new object there would walk it all.
             let was = if deleted.remove(&id) { old.and_then(|(d, _)| d.node(id)) } else { None };
+            let mut recolored = false;
             if let Some(was) = was {
                 let reshaped = !same_shape(was, n);
                 if !admitted.contains(&id) {
                     again.extend(kept(was, n, reshaped).into_iter().map(|at| (n, at)));
                 }
                 if !reshaped && was.is_guide() == n.is_guide() && same_effects(&was.appearance.effects, &n.appearance.effects) {
-                    continue;
+                    recolored = was.appearance.items != n.appearance.items
+                        || matches!((&was.kind, &n.kind), (NodeKind::Text(a), NodeKind::Text(b)) if a != b);
+                    if !recolored {
+                        continue;
+                    }
                 }
             }
             // The groups around an object build nothing from it while it is a guide.
             if n.is_guide() && was.is_none_or(Node::is_guide) {
                 continue;
             }
-            again.extend(above(doc, doc, id, &mut around));
+            again.extend(above(doc, doc, id, &mut around, recolored));
         }
         if let Some((old, inputs)) = old {
             for &id in inputs.iter().filter(|id| deleted.contains(*id)) {
-                again.extend(above(old, doc, id, &mut around));
+                if old.node(id).is_some_and(Node::is_guide) {
+                    continue;
+                }
+                again.extend(above(old, doc, id, &mut around, false));
             }
         }
         self.build_again(doc, &again)
@@ -149,7 +168,7 @@ impl MappedArt {
     /// Counts the 3D effects of `ids`, new objects of the output that took them from the current
     /// look, as [`MappedArt::check_reshaped`] counts the ones objects keep.
     pub(crate) fn check_looks(&self, doc: &Document, ids: &[NodeId]) -> Result<()> {
-        let nodes = ids.iter().filter_map(|id| doc.node(*id));
+        let nodes = ids.iter().filter_map(|id| doc.node(*id)).filter(|n| !n.is_guide());
         let again: Vec<(&Node, Place)> = nodes.flat_map(|n| on_node(n).into_iter().map(move |at| (n, at))).collect();
         self.build_again(doc, &again)
     }
@@ -184,7 +203,7 @@ impl MappedArt {
 #[cfg(test)]
 mod tests {
     use craft_geom::{PathData, Point, SubPath};
-    use vectorcraft_color::Color;
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
     use vectorcraft_doc::{Appearance, CharStyle};
 
     use super::*;
@@ -209,6 +228,74 @@ mod tests {
         assert!(!same_shape(&was, &drawn(11.0, Appearance::basic(paint("#ff0000"), paint("#0000ff"), 1.0))), "another path");
         assert!(!same_shape(&was, &drawn(10.0, Appearance::basic(paint("#ff0000"), paint("#0000ff"), 2.0))), "a heavier stroke");
         assert!(!same_shape(&was, &drawn(10.0, Appearance::basic(Paint::None, paint("#0000ff"), 1.0))), "no fill");
+    }
+
+    #[test]
+    fn repainting_counts_for_a_kept_solid_with_a_visible_plugin() {
+        let mut d = Document::new(100.0, 100.0);
+        let id = d.alloc_id();
+        let drawn = |fill| Node::path(id, triangle(10.0), Appearance::basic(fill, Paint::None, 0.0));
+        let mut was = drawn(paint("#ff0000"));
+        let mut n = drawn(paint("#00ff00"));
+        let plugin = Effect { id: vectorcraft_plugins::effect::effect_id("test.repaint"), params: serde_json::Value::Null, visible: true };
+        let solid = effects::new_effect("threeD.extrude", &serde_json::json!({"depth": 20})).unwrap();
+        was.appearance.effects.extend([plugin.clone(), solid.clone()]);
+        n.appearance.effects.extend([plugin, solid]);
+        assert_eq!(kept(&was, &n, !same_shape(&was, &n)), [(None, 1)]);
+        was.appearance.effects[0].visible = false;
+        n.appearance.effects[0].visible = false;
+        assert!(kept(&was, &n, !same_shape(&was, &n)).is_empty());
+
+        let gradient = |kind, hex| {
+            let stops = vec![GradientStop::new(0.0, Color::from_hex(hex).unwrap()), GradientStop::new(1.0, Color::WHITE)];
+            drawn(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops)))))
+        };
+        let linear = gradient(GradientKind::Linear, "#ff0000");
+        let recolored = gradient(GradientKind::Linear, "#00ff00");
+        let freeform = gradient(GradientKind::Freeform, "#00ff00");
+        assert!(same_shape(&linear, &recolored));
+        assert!(!same_shape(&linear, &freeform));
+    }
+
+    #[test]
+    fn recoloring_counts_from_the_first_ancestor_with_a_visible_plugin() {
+        use std::sync::Arc;
+
+        let mut d = Document::new(100.0, 100.0);
+        let (id, inner_id, outer_id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let layer = d.layers[0].id;
+        let solid = effects::new_effect("threeD.extrude", &serde_json::json!({"depth": 20})).unwrap();
+        let path = Node::path(id, triangle(10.0), Appearance::basic(paint("#ff0000"), Paint::None, 0.0));
+        let mut inner = Node::group(inner_id, vec![Arc::new(path)]);
+        inner.appearance.effects.push(solid.clone());
+        let mut outer = Node::group(outer_id, vec![Arc::new(inner)]);
+        outer.appearance.effects.push(Effect {
+            id: vectorcraft_plugins::effect::effect_id("test.repaint"),
+            params: serde_json::Value::Null,
+            visible: true,
+        });
+        outer.appearance.effects.push(solid.clone());
+        d.node_mut(layer).unwrap().appearance.effects.push(solid);
+        d.insert(Some(layer), usize::MAX, outer).unwrap();
+
+        let mut seen = HashSet::new();
+        let counted = above(&d, &d, id, &mut seen, true);
+        assert_eq!(counted.iter().map(|(n, at)| (n.id, *at)).collect::<Vec<_>>(), [(outer_id, (None, 1)), (layer, (None, 0))]);
+        let counted = above(&d, &d, id, &mut seen, false);
+        assert_eq!(counted.iter().map(|(n, at)| (n.id, *at)).collect::<Vec<_>>(), [(inner_id, (None, 0))]);
+    }
+
+    #[test]
+    fn only_opacity_changes_across_zero_count_for_a_kept_solid() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut was = Node::path(d.alloc_id(), triangle(10.0), Appearance::basic(paint("#ff0000"), Paint::None, 0.0));
+        was.appearance.effects.push(effects::new_effect("threeD.extrude", &serde_json::json!({"depth": 20})).unwrap());
+        let mut n = was.clone();
+        n.opacity = 0.5;
+        assert!(kept(&was, &n, !same_shape(&was, &n)).is_empty());
+        n.opacity = 0.0;
+        assert_eq!(kept(&was, &n, !same_shape(&was, &n)), [(None, 0)]);
+        assert_eq!(kept(&n, &was, !same_shape(&n, &was)), [(None, 0)]);
     }
 
     /// Type keeps its shape in other colors, and does not with other text.
