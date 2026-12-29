@@ -5427,6 +5427,10 @@ type PlacedCount = (u64, (bool, bool));
 /// they are read.
 type SymbolPlaces = (usize, Option<Rc<HashMap<String, usize>>>);
 
+/// The value of `SHOW_THEMSELVES`: by the address of a symbol's art and its name, the art and whether the
+/// symbol shows itself.
+type ShownSymbols = HashMap<(usize, String), (Arc<Node>, bool)>;
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`SymbolNames::places`] read the list of a document.
@@ -5447,7 +5451,7 @@ thread_local! {
 
     /// Whether each symbol that those calls looked at shows itself, by the address of its art, which the
     /// entry keeps, and its name ([`symbol_shows_itself`]).
-    static SHOW_THEMSELVES: RefCell<HashMap<(usize, String), (Arc<Node>, bool)>> = RefCell::new(HashMap::new());
+    static SHOW_THEMSELVES: RefCell<ShownSymbols> = RefCell::new(HashMap::new());
 
     /// How often members stayed as they are on this thread because as many [`members_as_drawn`] calls as
     /// may run were running ([`DrawnFrame::enter`]).
