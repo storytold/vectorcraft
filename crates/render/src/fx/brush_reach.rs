@@ -133,11 +133,11 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     measured(symbols, |m| m.strokes(n, &bare, &path))
 }
 
-/// The limit on objects, anchors and bytes of type for a row of a scatter or art brush in
-/// [`each_brushed_stroke`], and the starting limit shared by all brushes in [`each_brushed_stroke_in_art`].
-/// Without a shared limit, pattern brushes make all their pieces, as do scatter and art brushes
-/// on unchanged paths other than type while their row has room. With a shared limit, every brush
-/// uses that room.
+/// The limit on objects, anchors and bytes of type for a brushed row in [`each_brushed_stroke`], and
+/// the starting limit shared by all brushes in [`each_brushed_stroke_in_art`]. Without a shared limit,
+/// pattern brushes make all their pieces along each path until the pieces along the copies of the
+/// object use up the limit of the row. Scatter and art brushes make all theirs on unchanged paths
+/// other than type while their row has room. With a shared limit, every brush uses that room.
 const COPIED_PIECES: usize = 200_000;
 
 /// Calls `f` with each stroke that `n` of `doc` paints with a brush that has art of its own, and the
@@ -151,7 +151,9 @@ const COPIED_PIECES: usize = 200_000;
 /// `layout` is that of type `n` when the caller has it. `f` also gets where the output draws the stroke
 /// against its pieces: [`BrushPlace::Anywhere`] when an effect of `n` other than a geometry effect draws
 /// it, the brush places its copies at random along a path that effects change, or a scatter or art brush,
-/// whose every copy shows the same art, has more copies than the limit on them. A transparent piece gives
+/// whose every copy shows the same art, has more copies than the limit on them. Once a pattern brush has
+/// used up that limit, `f` gets the art of each tile that it uses along each further copy of the object
+/// once, as drawn [`BrushPlace::Anywhere`]. A transparent piece gives
 /// its brush art in a group with zero opacity. Strokes without a width give none. `n` counts as visible,
 /// as the output draws the art of a symbol. `brushes` keeps the brushes of `doc` it looks up.
 pub fn each_brushed_stroke(
@@ -609,12 +611,6 @@ impl BrushedStrokes<'_> {
             let row = self.row(n, (index, item), source, piece_paints && stroke.opacity > 0.0);
             // Effects that reshape a stroke of type make other art of the type.
             let own_effects: &[Effect] = if is_type { &[] } else { &stroke.effects };
-            if !same_art && self.room.is_some_and(|room| room.0.get() == 0) {
-                path = path.or_else(|| node_bezpath(n).map(|path| effected_path(self.doc, n, &path)));
-                let Some(path) = &path else { return };
-                self.give_tiles(stroke, &reshaped(own_effects, path, &ctx.item(item)), row.paints);
-                continue;
-            }
             let changed = row.has_effects || source.is_some_and(|source| !source.appearance.items.contains(item));
             let place = if changed {
                 // A piece of `source` need not carry the effects that draw it.
@@ -637,12 +633,16 @@ impl BrushedStrokes<'_> {
                 path = node_bezpath(n).map(|path| effected_path(self.doc, n, &path));
             }
             let Some(path) = &path else { return };
-            // Pattern brushes make all their pieces without a shared limit. Scatter and art
+            let path = reshaped(own_effects, path, &ctx.item(item));
+            if !same_art && copies.left == 0 && (budgeted || self.room.is_some()) {
+                self.give_tiles(stroke, &path, row.paints);
+                continue;
+            }
+            // Pattern brushes make all their pieces along a path without a shared limit. Scatter and art
             // brushes make all their pieces on unchanged paths other than type while the row has room.
             let whole = !same_art && self.room.is_none() || same_art && !is_type && place == Place::Kept && copies.left > 0;
             let most = if whole { usize::MAX } else { copies.left.max(1) };
             let mut room = most;
-            let path = reshaped(own_effects, path, &ctx.item(item));
             let Some(pieces) = self.brushes.pieces_along(self.doc, &path, stroke, &mut room) else { continue };
             copies.left = copies.left.saturating_sub(most - room);
             if let Some(shared) = self.room {
@@ -666,7 +666,7 @@ impl BrushedStrokes<'_> {
     }
 
     /// Gives each tile that the pattern brush of `stroke` uses along `path` once, for a brush whose pieces
-    /// do not fit in the shared limit.
+    /// do not fit in the limit.
     fn give_tiles(&mut self, stroke: &StrokeLayer, path: &BezPath, paints: bool) {
         if let Some(tiles) = self.brushes.tiles_along(self.doc, path, stroke) {
             self.give_art(stroke, BrushPlace::Anywhere, tiles, paints);

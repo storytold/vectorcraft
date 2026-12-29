@@ -1611,14 +1611,12 @@ fn the_brush_art_of_live_objects_stays_within_its_limit() {
     }
 }
 
-/// A pattern brush that uses up the shared room gives each used tile once. A short stroke with
-/// fresh room gives the pieces where they lie along its path.
-#[test]
-fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
+/// A document with a pattern brush whose side tile has about 4,096 anchors and that has an end tile, and
+/// the look of a stroke with it.
+fn dense_pattern_brush() -> (Document, vectorcraft_doc::Appearance) {
     use craft_geom::{PathData, Point, Rect, SubPath, shapes};
-    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, PatternBrush};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_render::{BrushPlace, BrushRoom, each_brushed_stroke_in_art};
 
     let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
     let mut points: Vec<_> = (0..4094).map(|i| Point::new(f64::from(i) * 10.0 / 4093.0, f64::from(i % 2))).collect();
@@ -1631,6 +1629,44 @@ fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
 
     let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     stroke.stroke_mut().unwrap().brush = Some("Pattern".into());
+    (doc, stroke)
+}
+
+/// The copies that a Transform effect makes of an object share the limit of its pattern brush. The brush
+/// gives its pieces along the first copy, and each used tile once along the copies past the limit.
+#[test]
+fn pattern_brush_copies_of_one_object_share_a_limit() {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_doc::{Effect, Node};
+    use vectorcraft_render::BrushPlace;
+
+    let (doc, mut stroke) = dense_pattern_brush();
+    // Scale Strokes & Effects makes each copy an object of its own.
+    let params = json!({"moveV": 5, "copies": 2, "strokes": true});
+    stroke.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+    let draw = |length| {
+        let line = Node::path(NodeId(3), shapes::line(Point::ZERO, Point::new(length, 0.0)), stroke.clone());
+        let mut drawn = vec![];
+        vectorcraft_render::each_brushed_stroke(&Default::default(), &doc, &line, None, &mut |_, place, pieces| drawn.push((place, pieces.len())));
+        drawn
+    };
+    assert_eq!(draw(30.0), [(BrushPlace::OnPieces, 3); 3], "within the limit: an end and two sides along each");
+    let long = draw(1010.0);
+    let [(BrushPlace::OnPieces, pieces), past @ ..] = &long[..] else { panic!("no pieces along the first copy: {long:?}") };
+    assert!(*pieces > 50, "{pieces} pieces along the first copy");
+    assert_eq!(past, [(BrushPlace::Anywhere, 2); 2], "past the limit: each tile once");
+}
+
+/// A pattern brush that uses up the shared room gives each used tile once. A short stroke with
+/// fresh room gives the pieces where they lie along its path.
+#[test]
+fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_brush::BrushLookup;
+    use vectorcraft_doc::Node;
+    use vectorcraft_render::{BrushPlace, BrushRoom, each_brushed_stroke_in_art};
+
+    let (doc, stroke) = dense_pattern_brush();
     let brushes = BrushLookup::default();
     let draw = |length, room: &BrushRoom| {
         let line = Node::path(NodeId(3), shapes::line(Point::ZERO, Point::new(length, 0.0)), stroke.clone());

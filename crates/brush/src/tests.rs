@@ -7241,5 +7241,14 @@ fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
         assert_eq!(shades(&lookup.tiles_along(&doc, &path, &stroke).unwrap()), want, "{what}: the tiles");
         let drawn = lookup.pieces_along(&doc, &path, &stroke, &mut 10_000).unwrap();
         assert_eq!(shades(&drawn), want, "{what}: the art that is drawn");
+        // The opacity and the blend of the stroke are on the tiles as on the pieces.
+        (stroke.opacity, stroke.blend) = (0.5, BlendMode::Multiply);
+        let tiles = lookup.tiles_along(&doc, &path, &stroke).unwrap();
+        let drawn = lookup.pieces_along(&doc, &path, &stroke, &mut 10_000).unwrap();
+        for (art, name) in [(&tiles, "the tiles"), (&drawn, "the drawn art")] {
+            let looks: Vec<_> = art.iter().map(|n| (n.opacity, n.blend, n.isolate)).collect();
+            assert_eq!(looks, [(0.5, BlendMode::Multiply, true)], "{what}: {name}");
+            assert_eq!(shades(art), want, "{what}: the paints of {name}");
+        }
     }
 }

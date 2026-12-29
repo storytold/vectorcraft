@@ -1335,7 +1335,8 @@ impl BrushLookup {
     /// that is bent along a path. Closed paths use no start or end tiles, and paths without corners use
     /// no corner tiles. A pattern brush does not draw the dashes of its stroke, so they change nothing
     /// here. As in the pieces of a brush, the symbols and patterns that draw a brushed stroke are left
-    /// out. `None` for another kind of brush and without a brush.
+    /// out, and the tiles have the opacity and blend of the stroke. `None` for another kind of brush and
+    /// without a brush.
     pub fn tiles_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         let brush = with_stroke_settings(&brush, &stroke);
@@ -1347,7 +1348,7 @@ impl BrushLookup {
         for tile in &mut tiles {
             tile.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         }
-        Some(tiles)
+        Some(composited(tiles, &stroke))
     }
 
     /// Whether the stroke's scatter brush takes the size, spacing, scatter or rotation of its copies
