@@ -156,13 +156,14 @@ pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type
 pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
-pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many};
+pub use ai::{MAX_PAGE_COMPARISONS, compared_pages, page_comparisons};
+pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many, without_raster_effects};
 pub use ate::mojikumi as mojikumi_file;
 pub use ate::{
     MAX_AREA_LENGTH, MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS,
-    MAX_SPACING_NUMBER, MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE,
-    NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, justification_percent, length_fraction,
-    linked_own_scales, record_version, spacing_share, turn_under,
+    MAX_SPACING_NUMBER, MAX_STORY, MAX_STORY_TABS, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES,
+    NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, justification_percent,
+    length_fraction, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{

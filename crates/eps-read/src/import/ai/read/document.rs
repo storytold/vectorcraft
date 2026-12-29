@@ -10,6 +10,7 @@ use super::{
     Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
     Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
+use crate::import::ai::envelope::compared_pages;
 use crate::import::ai::obj::ReadAs;
 use crate::import::ai::type_paint::NewNames;
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
@@ -151,14 +152,7 @@ impl AiArtboard {
 fn pages_of(to_doc: Option<Affine>, artboards: &[AiArtboard], first: Option<Rect>, art_box: Option<Rect>) -> Vec<Rect> {
     let Some(to_doc) = to_doc else { return vec![] };
     let boards: Vec<Rect> = if artboards.is_empty() { first.into_iter().collect() } else { artboards.iter().map(|b| b.rect).collect() };
-    let mut pages: Vec<Rect> = vec![];
-    for page in boards.into_iter().chain(art_box).map(|r| to_doc.transform_rect_bbox(r)) {
-        let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
-        if !pages.iter().any(same) {
-            pages.push(page);
-        }
-    }
-    pages
+    compared_pages(boards.into_iter().chain(art_box).map(|r| to_doc.transform_rect_bbox(r)))
 }
 
 /// The number of entry `key` in `o` when it is written as one finite number of the type `ty`
