@@ -1393,7 +1393,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
         let mut queued: HashSet<NodeId> = texts.iter().copied().collect();
         let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
         let mut live_clips = super::flatten::LiveClipWork::default();
-        while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
+        while let Some((tid, seed, mut preserved_runs)) = queue.pop_front() {
             queued.remove(&tid);
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
@@ -1479,7 +1479,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             }
             if clipping
                 && !reshaped
-                && let Some(gid) = outline_runs_in_place(d, &n, &pieces, preserved_runs)?
+                && let Some(gid) = outline_runs_in_place(d, &n, &pieces, preserved_runs.take())?
             {
                 out.push(gid);
                 new_sel.extend(selected.contains(&tid).then_some(gid));
