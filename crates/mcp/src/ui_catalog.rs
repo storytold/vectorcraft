@@ -2655,7 +2655,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "css.copy",
         "Copy Selected Style",
         "",
-        "{scope?: selection|all (default selection), …css.selection options} copy the CSS of the selection (css.selection; all: css.generate) to the clipboard (CSS Properties panel) → {css, rules: n}",
+        "{scope?: selection|all (default selection), …css.selection options} copy the CSS of the selection (css.selection; all: css.generate) to the clipboard (CSS Properties panel) → {css, rules: n, skipped: n, warnings (the last two as that command gives them, with one more warning when a rule refers to a picture of rasterized art, since copying does not write the picture; the status bar shows the first warning and how many there are)}",
     ),
     (
         "css.exportFile",

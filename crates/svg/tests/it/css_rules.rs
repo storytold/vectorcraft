@@ -451,6 +451,35 @@ fn css_warns_when_translucent_stops_need_more_stops_than_a_gradient_gets() {
     assert!(!warns(&contour.warnings), "{:?}", contour.warnings);
 }
 
+/// A conic gradient is written with its runs repeated around the turn, and CSS warns when they
+/// need more stops than a gradient gets. A star's picture shows them all, so it gives no warning.
+#[test]
+fn css_warns_when_the_runs_of_a_conic_gradient_lose_stops() {
+    let losses = |sheet: &vectorcraft_svg::CssSheet| sheet.warnings.iter().filter(|w| w.contains("conic gradient that repeats")).count();
+    for (count, warned) in [(20_u16, false), (200, true)] {
+        let stops = (0..count).map(|i| {
+            let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+            GradientStop::new(f32::from(i) / f32::from(count - 1), color)
+        });
+        let g = Gradient { spread: vectorcraft_color::GradientSpread::Repeat, repeats: 100, ..Gradient::new(GradientKind::Conic, stops.collect()) };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        let mut d = doc();
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let id = add(&mut d, n);
+        let sheet = css_rules(&d, &[id], &CssOptions::default());
+        assert_eq!(losses(&sheet), usize::from(warned), "{:?}", sheet.warnings);
+        let star = Node::path(d.alloc_id(), shapes::polygon(Point::new(50.0, 50.0), 30.0, 5, 0.0), Appearance::basic(paint, Paint::None, 0.0));
+        let star = add(&mut d, star);
+        let opts = CssOptions { rasterize: true, ..CssOptions::default() };
+        let sheet = css_rules(&d, &[star], &opts);
+        assert_eq!((losses(&sheet), sheet.rules[0].image.as_deref()), (0, Some("path.png")), "{:?}", sheet.warnings);
+        let sheet = css_rules_with(&d, &[star], &opts, &|_| None);
+        assert_eq!(sheet.warnings, [vectorcraft_svg::WITHOUT_PICTURE]);
+        let sheet = css_rules(&d, &[id, star], &opts);
+        assert_eq!(losses(&sheet), usize::from(warned), "{:?}", sheet.warnings);
+    }
+}
+
 /// Two spot inks print over each other between their stops, which CSS follows with stops of its own.
 #[test]
 fn a_gradient_between_two_spot_inks_gives_stops_for_the_overprint() {

@@ -4761,7 +4761,8 @@ Browsers mix the colors of a CSS gradient premultiplied by their opacity
 (https://www.w3.org/TR/css-images-3/#coloring-gradient-line), and the canvas mixes color and opacity each on its own, so
 CSS also adds stops between two that differ in both. They keep what shows within half a color level of the canvas, or
 are spaced wider where the written gradient would hold more than 16,384 stops, and are left out where it already does.
-The CSS of objects warns in those two cases, and a swatch library saved as CSS does not. When
+The CSS of objects warns in those two cases, and when a conic gradient's repeats leave out stops. When a swatch library
+saved as CSS leaves out any of these stops, `warnings` names the first 20 affected swatches and counts the rest. When
 the repeats hold more than 256 Smooth midpoints, the stops along their curves are added first and count too; PDF and
 EPS export warn when they leave some of those out. In PDF and EPS, a midpoint between a swatch and another color, whose
 inks one stop can't hold, gets no such stops: it is written Straight, and the export warns. PDF
@@ -13821,8 +13822,11 @@ Perceptual and hue gradients keep their own mix. `.gpl` and CSS hold the colors
 the document shows and write a Lab spot color as its CMYK equivalent when `swatch.spotOptions` has
 `useLab: false`. Without `path`
 it returns `{data}`, or `{dataBase64}` for `.ase`, and `user: true` saves into the user library
-folder of the desktop app (listed as category `user`, User Defined). The reply's `count` is the number of swatches
-written: `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform gradients out. `swatch.library.load {path? | data? |
+folder of the desktop app. VectorCraft lists `.vcswatches`, `.gpl` and `.ase` files there under User Defined (category
+`user`). CSS files are written to the folder and do not appear under User Defined. The reply's `count` is the number
+of swatches written. `.gpl` and `.ase` hold solid colors only, and CSS leaves freeform and contour gradients out. When CSS leaves
+out stops from gradients that need more than 16,384, the warning names the first 20 affected swatches and counts
+the rest. The app shows the warning in the status bar. `swatch.library.load {path? | data? |
 dataBase64?, name?}` loads a `.vcswatches`, `.gpl`, swatch exchange (`.ase`) or color book (`.acb`) file, or another
 document's swatches, as a library to add from. From an `.ase` file it reads RGB, CMYK, Lab and Gray colors as global,
 spot or process swatches and keeps their color groups. A color book (such as a Pantone book you own) gives its RGB,
@@ -25652,7 +25656,9 @@ rule. A left-out
 `scope` exports the selection; a `path` or `scope` given as anything but a string, `null` included, is an error, and
 nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
 an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
-type written in the fallback font…). In the app, `css.copy` copies the CSS and `css.exportFile` writes it through a save panel (the web
+type written in the fallback font…). In the app, `css.copy` copies the CSS and returns
+`{css, rules, skipped, warnings}`, with the first warning and their number in the status bar. One warning says that a rule refers to a picture of
+rasterized art, which a copy does not write. `css.exportFile` writes it through a save panel (the web
 downloads it; it asks before replacing existing output files except the stylesheet confirmed by the save panel, with the reply
 `{"pending": "replaceFiles"}`; it also asks about that stylesheet when it is the file the document was read from and reading
 it left things out, unless `acknowledgeLoss: true` is given) and shows the first note in the status bar, with how many there are; resting the pointer on the
