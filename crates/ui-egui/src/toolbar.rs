@@ -30,7 +30,7 @@ use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, Tool
 use craft::ui::runtime::commands::{self, CommandRef};
 use craft::ui::runtime::env::{Env, with_env, with_values};
 use craft::ui::style::{StyleCx, Variant};
-use craft::ui::text::NumberField;
+use craft::ui::text::{NumberField, RangeAlert};
 use craft_geom::Point;
 use egui::{Pos2, Ui, Vec2};
 use serde_json::{Value, json};
@@ -1402,12 +1402,58 @@ fn select_by_path_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Crop Image's cropping options: the cropped image's resolution (PPI: a list, with the
-/// resolutions above what the image allows disabled, or a typed value), the reference point, the
+/// Crop Image's resolution: the `chosen` one, or `own`, the image's, for an image that can be cropped to at most `max`.
+/// The list's choices above that are disabled. A typed value outside the range is held to it, and the status bar shows
+/// the range; it shows the error of a value the tool refuses too.
+fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, own: f64, max: f64) {
+    let ppi = chosen.unwrap_or(own);
+    let label = |v: f64| crate::i18n::fmt(tl!("{n} ppi"), &[("n", &format!("{}", (v * 100.0).round() / 100.0))]);
+    let choices: Vec<Entry<f64>> =
+        vectorcraft_tools::cropimage::PPI_CHOICES.iter().map(|&v| Entry::new(v, label(v)).enabled(v <= max + 1e-6)).collect();
+    let limit = max.max(1.0);
+    // The `ppi` option when the field's edit began, which Escape puts back: none stays apart from the image's own.
+    let began = ui.scope_id().with("crop-resolution-began");
+    let (mut set, mut put_back, mut range) = (None, None, None);
+    Field::new(tl!("PPI")).show(ui, |ui, _| {
+        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).events.committed().copied() {
+            set = Some(json!(v));
+        }
+        // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
+        // shows as it is; an edit there sets at most the limit.
+        let field = NumberField::new(tl!("Resolution"), Bind::given(Some(ppi))).range(1.0..=limit.max(ppi)).fixed_decimals(2);
+        let out = field.show(ui);
+        if out.events.began() {
+            ui.data_mut(|data| data.insert_temp(began, chosen));
+        }
+        if let Some(EditEvent::Cancel { .. }) = out.events.last() {
+            put_back = ui.data_mut(|data| data.remove_temp::<Option<f64>>(began));
+        } else if let Some(v) = out.value().copied().flatten() {
+            set = Some(json!(v.min(limit)));
+        }
+        let typed = out.out_of_range.as_ref().map(|alert| alert.typed).or_else(|| out.events.committed().copied().flatten());
+        // The field shows two decimals, so the limit typed as it is shown can be a little past it.
+        let shown = (limit * 100.0).round() / 100.0;
+        if let Some(v) = typed.filter(|v| *v < 1.0 || (*v > limit + 1e-6 && (*v - shown).abs() > 1e-9)) {
+            let mut alert = RangeAlert::new(v, v.clamp(1.0, limit), 1.0..=(limit * 100.0 + 1e-6).floor() / 100.0);
+            alert.decimals = 0..=2;
+            range = Some(crate::panels::properties::range_message(&alert, &Env::of(ui)));
+        }
+    });
+    // Straight to the tool: a resolution chosen for an image that allows more is put back too.
+    if let Some(ppi) = put_back {
+        app.session.set_tool_option("ppi", &json!(ppi));
+    }
+    let refused = set.and_then(|value| app.run("tool.setOption", json!({ "key": "ppi", "value": value })).err());
+    if let Some(message) = refused.or(range) {
+        app.status(message);
+    }
+}
+
+/// Crop Image's cropping options: the cropped image's resolution ([`crop_resolution`]), the reference point, the
 /// box's X and Y (that point) and size (W, H) in the general unit with the link that keeps their
 /// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape).
 fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
-    use vectorcraft_tools::cropimage::{self as crop, PPI_CHOICES};
+    use vectorcraft_tools::cropimage as crop;
     let opts = app.session.tool_options();
     let set = opts["rect"].as_array().and_then(|v| match v.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..] {
         [x, y, w, h] => Some(craft_geom::Rect::new(x, y, x + w, y + h)),
@@ -1424,21 +1470,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let reference = opts["reference"].as_u64().filter(|v| *v <= 8).map_or(crop::CENTER, |v| v as usize);
     let linked = opts["linked"].as_bool().unwrap_or(false);
     let mut edits = Vec::new();
-    // Resolution: the list's choices above the image's limit are disabled; a typed value is held to it.
-    let ppi = opts["ppi"].as_f64().unwrap_or(own);
-    let label = |v: f64| crate::i18n::fmt(tl!("{n} ppi"), &[("n", &format!("{}", (v * 100.0).round() / 100.0))]);
-    let choices: Vec<Entry<f64>> = PPI_CHOICES.iter().map(|&v| Entry::new(v, label(v)).enabled(v <= max + 1e-6)).collect();
-    Field::new(tl!("PPI")).show(ui, |ui, _| {
-        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).events.committed().copied() {
-            edits.push(("ppi", json!(v)));
-        }
-        // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
-        // shows as it is; an edit there sets at most the limit.
-        let field = NumberField::new(tl!("Resolution"), Bind::given(Some(ppi))).range(1.0..=max.max(ppi).max(1.0)).fixed_decimals(2);
-        if let Some(v) = field.show(ui).value().copied().flatten() {
-            edits.push(("ppi", json!(v.min(max.max(1.0)))));
-        }
-    });
+    crop_resolution(app, ui, opts["ppi"].as_f64(), own, max);
     Divider::vertical().show(ui);
     let rulers = crate::canvas::rulers::general_rulers(app);
     let pivot = craft_geom::reference_point(r, reference);
@@ -1482,7 +1514,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     for (key, value) in edits {
-        app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
+        crate::panels::run_or_report(app, "tool.setOption", json!({ "key": key, "value": value }));
     }
     Divider::vertical().show(ui);
     for (label, key) in [(tl!("Apply"), ToolKey::Enter), (tl!("Cancel"), ToolKey::Escape)] {

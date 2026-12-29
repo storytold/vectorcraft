@@ -5529,7 +5529,9 @@ of the pixels being resampled. A null `ppi` is read as a missing one, and `ppi` 
 `reference` (0 to 8, left to right and top to bottom: the point of the box that the Control bar's X and Y name and
 that its W and H resize about; 4, the center, by default) and `linked` (W and H keep the box's proportions; false by
 default). It refuses another value of those three, such as a `ppi` of `"high"`, a `ppi` above what the selected
-image allows or a `reference` of 9, and changes nothing; a null `ppi` goes back to the image's own. `tool.options` reads them back with `rect`.
+image allows or a `reference` of 9, and changes nothing; a null `ppi` goes back to the image's own. `tool.setOption` with no option reads them back with `rect`.
+A `rect` belongs to the image selected when it is set: the options leave it out while that image is not selected, and another
+image starts with its own box. The tool keeps only the last `rect`; the options have none before one is set or after a null. A `rect` set with no image selected belongs to the first one selected after it.
 Apply holds a `ppi` set before the image was selected to that image's limit. With `linked` on, a new W or H that would
 not fit the image is reduced with the other side in proportion, and the box slides back within the image.
 
