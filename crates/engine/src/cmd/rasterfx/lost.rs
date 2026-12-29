@@ -54,16 +54,14 @@ impl LostImages {
     pub fn resolution_warnings(&self, doc: &Document, objects: &PrintedObjects, draws: impl Fn(bool, &(bool, String)) -> bool) -> Vec<String> {
         let first_new_id = doc.peek_next_id();
         let written = |r: &&Reduction| {
-            if self.omit_pattern_tiles
-                && let Some(made) = r.definition.as_ref().filter(|made| made.key.0)
-            {
-                return made.staged && draws(true, &made.key);
+            if let Some(made) = r.definition.as_ref().filter(|_| r.file.is_none()) {
+                return draws(made.staged, &made.key);
             }
             let id = r.instance.unwrap_or(r.id);
             let listed = objects.ids.contains(&id) || id.0 >= first_new_id;
             match &r.file {
                 Some(file) => listed && !objects.unshown_files.contains(file),
-                None => listed || r.definition.as_ref().is_some_and(|made| draws(made.staged, &made.key)),
+                None => listed,
             }
         };
         reduction_warnings(self.reductions.iter().filter(written).cloned())
@@ -92,6 +90,7 @@ impl LostImages {
         // Flattening mounts the files that brushes place, too.
         let scoped = vectorcraft_brush::with_placed_brushes(doc);
         let mounted = scoped.with_placed_art();
+        let mounted = mounted.without_template_layers();
         let written = exported_art(&mounted, regions, hidden, omit_masks, self.omit_pattern_tiles, &|n| imaged(n, which));
         let mut objects = written.objects;
         let art = |doc: &Document| {
@@ -101,7 +100,7 @@ impl LostImages {
             }
             art
         };
-        let after = art(prepared);
+        let after = art(&prepared.without_template_layers());
         objects.ids.extend(drawn_ids(&after));
         let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
         let draws = |staged: bool, key: &(bool, String)| {

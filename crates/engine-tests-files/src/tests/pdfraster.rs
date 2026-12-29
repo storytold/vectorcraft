@@ -363,6 +363,49 @@ fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
     }
 }
 
+#[test]
+fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
+    for (rasterized, template) in [(false, false), (true, false), (false, true)] {
+        let mut d = two_wide_artboards();
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+        let warning = format!("raster effects on object {}:", strip.id.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+        if rasterized {
+            instance.appearance.effects.push(hard_blur());
+        }
+        let beside = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+        if template {
+            let mut layer = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+            if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                *template = true;
+                children.push(Arc::new(instance));
+            }
+            let art = Node::group(d.alloc_id(), vec![Arc::new(layer), Arc::new(beside)]);
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Sheet".into(), art: Arc::new(art), dynamic: false });
+            let sheet = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY });
+            add(&mut d, sheet);
+        } else {
+            add(&mut d, beside);
+            add(&mut d, instance);
+        }
+        let names_strip = |warnings: &[String]| warnings.iter().any(|w| w.starts_with(&warning));
+        let expected = !rasterized && !template;
+        let params = json!({"artboard": 0, "profile": "tiny12", "hiddenLayers": true});
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &params).unwrap();
+        assert_eq!(names_strip(&warnings), expected, "SVG, rasterized {rasterized}, template {template}: {warnings:?}");
+
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+        s.doc_mut().unwrap().doc = Arc::new(d);
+        for format in ["pdf", "postscript"] {
+            let reply = s.execute("file.print", &json!({"settings": {}, "format": format})).unwrap();
+            let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
+            assert_eq!(names_strip(&warnings), expected, "print to {format}, rasterized {rasterized}, template {template}: {warnings:?}");
+        }
+    }
+}
+
 /// How the art of a page uses the symbol or pattern `Strip` ([`strip_is_named`]).
 #[derive(Clone, Copy, Debug)]
 enum Use {

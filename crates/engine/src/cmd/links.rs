@@ -3613,41 +3613,57 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     gather(&bare, used.nodes, true)
 }
 
-/// The names of the symbols that baking expands in place: those of the instances in `nodes`, or in the
-/// symbols, patterns and graph designs of `d`, whose own effects, or those of an object around them, make
-/// baking evaluate all of them. `hidden`: the file keeps hidden layers and objects.
+/// The symbols expanded in place by effects in the written art and the definitions it uses.
+/// SVG Tiny only uses opacity masks inside images and halftones.
 fn symbols_in_baked_art(d: &Document, nodes: &[Node], hidden: bool) -> BTreeSet<String> {
-    fn look<'a>(n: &'a Node, hidden: bool, baked: bool, found: &mut Vec<&'a str>) {
-        if !(n.visible || hidden) {
-            return;
-        }
-        let baked = baked || super::rasterfx::bakes_whole(n);
-        match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } if baked => found.push(symbol),
-            // Preparation looks for images in the members of a live object only once it is baked.
-            NodeKind::Layer { .. } | NodeKind::Group { .. } => {}
-            _ if !baked => return,
-            _ => {}
-        }
-        for c in n.children().into_iter().flatten() {
-            look(c, hidden, baked, found);
-        }
-    }
+    use super::rasterfx::{bakes_whole, tiny_svg_image};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+    use vectorcraft_render::effects::addons::halftone::has_halftone;
 
-    let mut found = vec![];
-    let resources = d.symbols.iter().map(|s| &s.art).chain(d.graph_designs.iter().map(|g| &g.art)).chain(d.patterns.iter().flat_map(|p| &p.art));
-    for n in nodes.iter().chain(resources.map(|n| &**n)) {
-        look(n, hidden, false, &mut found);
-    }
-    let mut baked = BTreeSet::new();
-    while let Some(name) = found.pop() {
-        if baked.insert(name.to_owned())
-            && let Some(symbol) = d.symbols.iter().find(|s| s.name == name)
-        {
-            look(&symbol.art, hidden, true, &mut found);
+    let mut pending: Vec<_> = nodes.iter().map(|n| (n, Some(false), false, false)).collect();
+    let mut seen = BTreeSet::new();
+    let mut symbols = BTreeSet::new();
+    while let Some((n, baked, in_image, root)) = pending.pop() {
+        if !(n.visible || hidden || root) || n.is_template() || !seen.insert((std::ptr::from_ref(n), baked, in_image, root)) {
+            continue;
         }
+        let prepared = baked.is_some();
+        let baked = in_image || baked.is_some_and(|baked| baked || bakes_whole(n));
+        let in_image = in_image || (prepared && (tiny_svg_image(d, n, baked) || has_halftone(n)));
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && let Some(definition) = d.symbol(symbol)
+        {
+            if baked || in_image {
+                symbols.insert(symbol.to_owned());
+            }
+            pending.push((&definition.art, Some(baked), in_image, true));
+        }
+        let written = n.appearance.items.iter().map(vectorcraft_render::effects::paints).chain(std::iter::repeat(true));
+        let paints = node_paints(n).zip(written).filter_map(|(paint, written)| written.then_some(paint));
+        for paint in paints.chain(override_paints(n)) {
+            if let Paint::Pattern { pattern, .. } = paint
+                && let Some(tile) = d.pattern(pattern)
+            {
+                pending.extend(tile.art.iter().map(|part| (&**part, Some(in_image), in_image, false)));
+            }
+        }
+        if let Some(graph) = &n.extras().graph {
+            let designs = graph.design_names().filter_map(|name| d.graph_designs.iter().find(|g| g.name == name));
+            pending.extend(designs.map(|g| (&*g.art, Some(baked), in_image, false)));
+        }
+        if in_image && let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+            pending.push((&mask.art, Some(true), true, true));
+        }
+        // Unbaked construction members supply resource references, but their effects make no images.
+        let prepares_children = baked || in_image || (prepared && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }));
+        let children = match &n.kind {
+            NodeKind::Repeat(repeat) => repeat.repeated(),
+            _ => n.children().map_or(&[][..], Vec::as_slice),
+        };
+        pending.extend(children.iter().map(|c| (&**c, prepares_children.then_some(baked), in_image, false)));
     }
-    baked
+    symbols
 }
 
 /// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
@@ -7070,8 +7086,16 @@ mod tests {
 
         let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
         let moved = || effect("distort.transform", json!({"moveH": 10}));
-        // Whether the instance, the group around it and the outer symbol around both have the effect.
-        for effected in [[false; 3], [true, false, false], [false, true, false], [false, false, true]] {
+        // Effects on the instance, its group or the outer instance. An effected instance can also
+        // be in the mask of a vector object or of an object drawn into an image.
+        for (effected, mask_image) in [
+            ([false; 3], None),
+            ([true, false, false], None),
+            ([false, true, false], None),
+            ([false, false, true], None),
+            ([false; 3], Some(false)),
+            ([false; 3], Some(true)),
+        ] {
             let mut d = Document::new(200.0, 200.0);
             let mut square = |side: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
             let (mut member, mask) = (square(40.0), square(20.0));
@@ -7093,13 +7117,27 @@ mod tests {
             }
             d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(group), dynamic: false });
             d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+            if let Some(image) = mask_image {
+                let mut art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+                art.appearance.effects.push(moved());
+                d.symbols.push(Symbol { name: "Mask".into(), art: Arc::new(art), dynamic: false });
+                let mask = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: Affine::IDENTITY });
+                let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+                let mut masked = Node::path(d.alloc_id(), path, Appearance::default_art());
+                if image {
+                    masked.appearance.effects.push(effect("blur.radial", json!({"amount": 4, "quality": "draft"})));
+                }
+                let masked = masked.with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+                d.insert(Some(d.layers[0].id), 1, masked).unwrap();
+            }
 
             let written = svg_tiny_source_art(&d, false);
 
             let symbol = written.symbols.iter().find(|s| s.name == "Inner").unwrap();
             let mut masks = 0;
             symbol.art.walk(&mut |n| masks += usize::from(n.extras().mask.is_some()));
-            assert_eq!(masks, usize::from(effected.contains(&true)), "{effected:?}");
+            let keeps_mask = mask_image.unwrap_or(effected.contains(&true));
+            assert_eq!(masks, usize::from(keeps_mask), "{effected:?}, mask on image: {mask_image:?}");
         }
     }
 

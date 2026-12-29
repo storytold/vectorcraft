@@ -1163,7 +1163,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
-        warnings.extend(printed_resolution_warnings(&lost, warning_art, &objects, &printed_areas, bitmap));
+        warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1256,7 +1256,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
-    warnings.extend(printed_resolution_warnings(&lost, warning_art, &objects, &areas, bitmap));
+    warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &areas, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -1322,18 +1322,28 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
 }
 
 /// The warnings of a print job about the images of raster effects that a size limit made coarser than
-/// they were asked for ([`LostImages::resolution_warnings`]). The effects of all of `art` are rendered,
-/// and those of the printed `objects` count.
-fn printed_resolution_warnings(lost: &LostImages, art: &Document, objects: &PrintedObjects, areas: &[Rect], bitmap: bool) -> Vec<String> {
+/// they were asked for ([`LostImages::resolution_warnings`]). Staged images can be drawn into other
+/// images, so they count where the source uses them. The others count where the prepared art uses them.
+fn printed_resolution_warnings(
+    lost: &LostImages,
+    source: &Document,
+    prepared: &Document,
+    objects: &PrintedObjects,
+    areas: &[Rect],
+    bitmap: bool,
+) -> Vec<String> {
     // No area means that no artwork was printed.
     if areas.is_empty() {
         return vec![];
     }
-    let used = std::cell::OnceCell::new();
-    lost.resolution_warnings(art, objects, |_, key| {
+    let (before, after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    lost.resolution_warnings(source, objects, |staged, key| {
+        let (art, used) = if staged { (source, &before) } else { (prepared, &after) };
         let used = used.get_or_init(|| {
             let scoped = vectorcraft_brush::with_placed_brushes(art);
-            let shown = super::fileio::shown_art(&scoped.with_placed_art(), &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
+            let mounted = scoped.with_placed_art();
+            let art = mounted.without_template_layers();
+            let shown = super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
             super::fileio::drawn_definitions(&shown).0
         });
         used.contains(key)
