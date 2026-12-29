@@ -22045,19 +22045,23 @@ as it is. Where the places of an image would need more than 2,000,000 anchors, a
 reference point from the boxes of the places. PDF and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
 when any other raster effect follows. They also keep the placed images of the objects in a blend, a repeat or an
 Intertwine group, and write it as a group of the objects it draws. One export makes at most 4,004 such images with
-4,004 places and 64,000,000 pixels in all, from blends, repeats, Intertwine groups and recolored symbol instances that
-draw at most 4,000,000 objects in all. A blend, repeat or Intertwine group past those limits is not written this
+4,004 places and 64,000,000 pixels in all, from blends, repeats, Intertwine groups and symbol instances written as
+groups that draw at most 4,000,000 objects in all. A blend, repeat or Intertwine group past those limits is not written this
 way, and neither is one that draws more than 8,009 objects or has a clipping path with raster effects: the Transform
-effects move the art of its members, and only its own raster effects make an image. PDF export returns a warning with
-the number of objects past the limits. An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects:
-they are made of the art of its members and not of placed images. An object that holds an instance of a symbol whose
-art becomes an image still loses a 3D effect or Vector Bevel in exports. Crop Marks on an object that holds placed
-images stay where the canvas draws them, except those on a group in the art of a symbol, which can go around the images.
-A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine group recolors the art before these
+effects move the art of its members, and only its own raster effects make an image. PDF, SVG, EMF and WMF export and
+Print return a warning with the number of objects past the limits in the art they write. An object with a 3D effect,
+Vector Bevel or Vector Halftone keeps these effects: they are made of the art of its members, the art of the symbols
+whose instances it holds included, and not of placed images. Crop Marks on an object that holds placed images stay
+where the canvas draws them. When a group in the art of a symbol has placed images and crop marks, a 3D effect, Vector
+Bevel or Vector Halftone, or other effects, fills or strokes of its own that do more than move them, PDF and SVG export write each instance of the symbol as a group in
+which those effects reshape the art before the images are made. Type in that group is written as outlines. An instance past the limits
+shows the images made for the art of the symbol. A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine group recolors the art before these
 images are made, so the white background of Rasterize stays white. The images in a symbol instance past the limits of
 images, places and pixels are made of its moved and recolored art. When the art of the instance exceeds the object
-limit, the images are made of the art of the symbol before it is recolored. In the art of a symbol whose instances change parts of it, a color adjustment recolors the images instead, and a blend, repeat or
-Intertwine group is written as one past the limits is. Expand Appearance and `object.rasterize` make one image of the
+limit, the images are made of the art of the symbol before it is recolored. An instance of a symbol whose instances
+change parts of it is also written as a group when its art has a color adjustment, a blend, a repeat or an Intertwine
+group that holds placed images. Past the limits, the adjustment in the symbol recolors the images instead, and the
+blend, repeat or Intertwine group in it is written as one past the limits is. Expand Appearance and `object.rasterize` make one image of the
 object. When a geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the
 reshaped art. With a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before

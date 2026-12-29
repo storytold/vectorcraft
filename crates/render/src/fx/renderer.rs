@@ -1356,7 +1356,7 @@ impl Renderer {
                 }
                 _ => source.clone(),
             };
-            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
+            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _, _| None, &|key| {
                 doc.images.contains_key(key)
             })
         });
@@ -2057,7 +2057,7 @@ impl Renderer {
             &art,
             outer,
             &swatches,
-            &mut |key, map| {
+            &mut |key, map, _| {
                 let mut h = std::hash::DefaultHasher::new();
                 std::hash::Hash::hash(&format!("{map:?}"), &mut h);
                 let hash = std::hash::Hasher::finish(&h);

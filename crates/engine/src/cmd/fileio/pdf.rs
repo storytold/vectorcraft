@@ -961,6 +961,7 @@ fn write_pages(
     let (mut r, lost) = super::super::rasterfx::export_pdf_noting(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
     // The PDF writer finds only the finished pixels of raster effects.
     lost.note_over(&artwork, Some(regions), hidden, false, &mut r.warnings);
+    lost.note_unturned(&artwork, Some(regions), hidden, false, &mut r.warnings);
     Ok((r, flattened, flat_notes, fallback))
 }
 
