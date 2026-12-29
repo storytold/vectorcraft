@@ -189,17 +189,20 @@ fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
             if let Some(frame) = t.type_path_paint.as_deref_mut() {
                 overprint_items(&mut frame.items, b, under, false);
             }
+            // The paints of the runs, without those that the run before has too.
             let mut own: Vec<(Paint, bool)> = vec![];
+            let (mut last_fill, mut last_stroke) = (None, None);
             for style in t.runs.iter_mut().map(|r| &mut r.style) {
                 let (fills, strokes) = (!style.fill.is_none(), style.has_stroke());
                 style.overprint_fill |= fills && overprints_over(&style.fill, b, under);
                 style.overprint_stroke |= strokes && overprints_over(&style.stroke, b, under) && (!fills || hides(&style.stroke, &style.fill));
-                for (paint, stroke) in [(fills.then_some(&style.fill), false), (strokes.then_some(&style.stroke), true)] {
-                    if let Some(paint) = paint
-                        && !own.iter().any(|(p, s)| p == paint && *s == stroke)
-                    {
-                        own.push((paint.clone(), stroke));
-                    }
+                if fills && last_fill.as_ref() != Some(&style.fill) {
+                    own.push((style.fill.clone(), false));
+                    last_fill = Some(style.fill.clone());
+                }
+                if strokes && last_stroke.as_ref() != Some(&style.stroke) {
+                    own.push((style.stroke.clone(), true));
+                    last_stroke = Some(style.stroke.clone());
                 }
             }
             under.extend(own.into_iter().map(|(paint, stroke)| ComparedPaint { bounds: b, color: flat_color(&paint), stroke }));
