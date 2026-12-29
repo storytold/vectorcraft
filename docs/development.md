@@ -804,6 +804,10 @@ The rule follows the locals of one function, also into the text of `format!("{no
 
 `path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.
 
+### Links read without their namespace
+
+`foreign-href` reads the code that ships. It reports `attribute("href")` and `attribute_node("href")`, which give the first `href` of an XML element in any namespace: `old` on `<a xlink:href="old" href="new">`. A plain `href` wins over an `xlink:href` in either order (<https://www.w3.org/TR/SVG2/linking.html#XLinkRefAttrs>). In the SVG import, take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`. The rule does not follow a name from a constant or a local. When the code has to read the link as a library does, write `// test-lint: allow foreign-href <reason>` on the line above.
+
 ### Settings of a file that cannot be used
 
 A document opens without a value that this version cannot read, and a warning says what is missing. `vectorcraft_doc::lost` counts such values, and `vectorcraft_format::load_file` gives the warnings in `depth_notes`.
@@ -884,12 +888,20 @@ The rule checks methods named `edit` or `edit_…` except those in `NO_EDIT` in 
 Five rules read the source for faults that the compiler, Clippy or a test finds only in a build of the whole workspace. The lint fails on a hit of any of them.
 
 - `complex-type` reports a type that Clippy's `type_complexity` refuses, with its score. The highest score that Clippy accepts is 250. A named type, a tuple, a slice and an array count 10 times their depth, a function pointer 50 times and a `dyn` 20 times. A `dyn` whose trait takes a reference without a lifetime also counts 50 times. Give a part of the type a name with a `type` alias or a struct.
-- `fixed-chunks` reports `chunks_exact(4)` and `chunks_exact_mut(4)`, also with a constant of the file, which Clippy's `chunks_exact_to_as_chunks` refuses. Use `as_chunks::<4>().0` or `as_chunks_mut::<4>().0`, and `.1` for the bytes that are left over.
-- `test-only-fn` reports a `pub(crate)`, `pub(super)` or `pub(in …)` function that only the tests of its crate use, when the change adds the function or removes its last use outside them. The build without the tests fails on it as dead code. It reads names, so a function with the name of another one that is in use is not reported.
+- `fixed-chunks` reports `chunks_exact(4)` and `chunks_exact_mut(4)`, also with a constant of the file in the block that declares it, which Clippy's `chunks_exact_to_as_chunks` refuses. Use `as_chunks::<4>().0` or `as_chunks_mut::<4>().0`, and `.1` for the bytes that are left over.
+- `test-only-fn` reports a `pub(crate)`, `pub(super)` or `pub(in …)` function that only the tests of its crate use, when the change adds the function, narrows its visibility or removes its last use outside them. The build without the tests fails on it as dead code. It reads names, so a function with the name of another one that is in use is not reported.
 - `missing-param` reports a run of a command in a test that leaves out a parameter the command needs, such as `s.execute("graph.create", &json!({"type": "pie"})).unwrap()` without `x` and `y`. A command needs the keys that its function reads with a `…_req` function and a `?` before anything that can end it without an error. The rule reads the runs that `unlisted-param` reads, when the `json!` is written out.
 - `missing-field` reports a struct or a variant written without a field that the change adds to it, in any file of the workspace. Outside GitHub Actions it also compares the lines that the change adds with `upstream/main`, or with `origin/main` when there is no `upstream`: fetch that branch first, and merge it when the rule names a field that only it has. `--all` leaves this rule out.
 
-To keep such code, write `// test-lint: allow <rule> <reason>` on the line above it. For `complex-type`, an `#[allow(clippy::type_complexity)]` on the item is enough.
+To keep such code, write `// test-lint: allow <rule> <reason>` on the line above it. For `complex-type`, an `#[allow(clippy::type_complexity)]` on the item is enough, and for `test-only-fn` an `#[allow(dead_code)]`. Both also count on the `mod` that loads the file, and at the top of a file above it. An `allow` of a group that has the lint counts too, such as `clippy::all`, `unused` or `warnings`. When a change removes such an `allow` from a file above, neither rule reports the types and functions that the change leaves as they are.
+
+### Source files that no module loads
+
+The compiler does not read a `.rs` file that no `mod` loads, so its tests do not run and no build fails. `unloaded-file` reports each such file of a package under `apps`, `crates` and `xtask`, at every run and whatever the change is. Load the file with a `mod`, or delete it.
+
+A file counts as loaded when a target of the package leads to it. The targets are `src/lib.rs`, `src/main.rs`, the build script, the files of `src/bin`, `tests`, `examples` and `benches`, and the paths in `Cargo.toml`. From there the rule follows `mod name;`, `#[path = "…"]`, `cfg_attr` with a path, and `include!` of a path in the source tree. A module that a `cfg` leaves out counts as loaded.
+
+The rule does not follow a `mod $name;` in a macro. For a file that is loaded in such a way, write `// test-lint: allow unloaded-file <reason>` on its first line.
 
 ## Tests
 
