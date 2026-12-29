@@ -3005,6 +3005,7 @@ pub(super) fn legacy_ai_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<
     walk.hidden = HiddenArtwork::Included;
     walk.count_clip_fonts = true;
     walk.omit_masks = true;
+    walk.images = Some(BTreeMap::new());
     walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
     walk.fonts
 }
@@ -3025,6 +3026,9 @@ pub(super) fn svg_font_warnings(
     let mut walk = Printed::new(d);
     walk.hidden = hidden;
     walk.omit_masks = tiny;
+    if tiny {
+        walk.images = Some(BTreeMap::new());
+    }
     walk.children(layers, None);
     let mut fonts = std::mem::take(&mut walk.fonts);
     if let Some(written) = written {
@@ -3041,6 +3045,7 @@ pub(super) fn svg_font_warnings(
 /// and of `art`, what its layer records draw ([`vectorcraft_render::encode::psd::LayerReport::art`]),
 /// those of hidden layers and objects included.
 pub(super) fn psd_fonts(d: &Document, area: Rect, art: &[Arc<Node>]) -> BTreeSet<UsedFont> {
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
     let mut walk = Printed::new(d);
     let area = [area];
     let areas = PrintAreas::Sheet(&area);

@@ -66,6 +66,11 @@ fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
         // A document exported while another is in front uses its own composite fonts.
         let doc = s.doc().unwrap().doc.clone();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        if outlined == "composite" && !live {
+            let (_, warnings) = super::encode::encode_with_warnings(&doc, "psd", &json!({})).unwrap();
+            assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), 1, "PSD: {warnings:?}");
+            assert!(!warnings.iter().any(|w| w.contains(MIX)), "PSD: {warnings:?}");
+        }
         let (svg, warnings) = super::encode::encode_with_warnings(&doc, "svg", &params).unwrap();
         if outlined == "raster effect" {
             assert!(String::from_utf8(svg).unwrap().contains("<image"));
@@ -75,6 +80,7 @@ fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
         warnings.iter().filter(|w| w.contains(FONT)).count()
     };
     assert_eq!(warned("none", true, json!({})), 0, "live type names its font");
+    assert_eq!(warned("none", true, json!({"embedFonts": true})), 1, "SVG 1.1 names the missing live font when embedding fonts");
     assert_eq!(warned("none", true, json!({"profile": "tiny12", "embedFonts": true})), 0, "SVG Tiny keeps type live without embedding fonts");
     for outlined in ["vertical", "symbol", "effect", "raster effect", "effect in a symbol", "inside stroke", "clip", "mask", "composite"] {
         for live in [false, true] {

@@ -839,6 +839,24 @@ fn saves_and_exports_of_outlined_type_name_a_missing_font_once() {
     assert_eq!(warnings(&r).iter().filter(|w| w.contains(FONT)).count(), 1, "hidden clipping type: {r}");
 }
 
+/// A legacy .ai names the missing font of mask type drawn into a blurred group's image.
+#[test]
+fn legacy_ai_names_the_missing_font_in_a_rasterized_groups_opacity_mask() {
+    const FONT: &str = "No Such Blurred Mask Family";
+    let mut s = session(400.0, 300.0, 1);
+    let group = s.execute("object.newGroup", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let rect = json!({"parent": group, "x": 20, "y": 80, "width": 200, "height": 120});
+    let rect = s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap();
+    let text = json!({"parent": group, "x": 60, "y": 150, "text": "Ab", "size": 40, "font": FONT, "color": "#ffffff"});
+    let text = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [rect, text]})).unwrap();
+    s.execute("effect.apply", &json!({"id": group, "effect": "blur.gaussian", "params": {"radius": 4}, "item": null})).unwrap();
+
+    let r = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "outlineText": true})).unwrap();
+    let notes = warnings(&r);
+    assert_eq!(notes.iter().filter(|w| w.contains(FONT)).count(), 1, "{notes:?}");
+}
+
 /// Hidden type in a symbol counts only in a legacy .ai that writes hidden objects.
 #[test]
 fn legacy_ai_names_the_font_of_hidden_symbol_type_only_when_written() {

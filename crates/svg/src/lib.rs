@@ -442,7 +442,8 @@ pub struct Output {
 
 /// Which type an export keeps as text and which it writes as outlines. A font is a family and a
 /// style: a composite font counts as those of its parts that the type uses, and a font that only the
-/// document carries doesn't count.
+/// document carries doesn't count. Type used as a clipping path is excluded from this report. Its
+/// outlines are written into the `<clipPath>`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WrittenType {
     /// The type objects whose characters are live text. Fills and strokes beside them can be outlines.
