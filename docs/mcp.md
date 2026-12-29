@@ -23089,7 +23089,7 @@ SVG can't hold, such as conic gradients, and the PNG's say when an image couldn'
 shows the first note of the formats it offers in the status bar and how many there are, and hovering the message
 lists them all, unless another message has replaced the Copy or Cut's while the formats were made. A note also says when
 Copy or Cut leaves out `application/x-vectorcraft-clip-v1`, or the objects for the other Craft apps: the art is too
-large, or the format those apps share can't show one of the objects. In the Windows app
+large, the format those apps share can't show one of the objects, or the format could not be written. In the Windows app
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
 notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportSvg`,
 `clipboard.exportPdf` and `clipboard.exportPng` replies still list every note of their own format.
@@ -31924,7 +31924,8 @@ Color panel, Swatches or the Eyedropper) recolours just the picked points, and w
 (`transparency.info` then shows their opacity, `null` when it differs). Both are one undo step, and neither goes to the
 points while the Appearance panel's active row takes the fill or the opacity. `meshPoints: [{id, index | points:
 [index…]}…]` of `paint.setFill`, `paint.lastColor`, `paint.sampleColor` and `transparency.set` names the points in
-place of the picked ones, and `meshPoints: []` names none, so the meshes change whole. When a gradient mesh is among the
+place of the picked ones. `meshPoints: []` names none: a color then becomes the fill of the mesh object and an opacity
+goes to the object, and the mesh points keep their own colors and opacity. When a gradient mesh is among the
 targets, the journal and a recorded action keep that list, so playing the step changes the same points whatever is
 picked. A played step leaves out the listed objects that are not gradient meshes among its targets or lack a listed
 point, and uses the picked points when that leaves none. Outside a played step, both are errors, as is a list with

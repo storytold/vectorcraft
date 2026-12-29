@@ -345,7 +345,7 @@ fn an_agent_outside_the_arrowheads_files_folder_sees_its_file_name_alone_and_can
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A script whose files are elsewhere makes neither the arrowheads file nor its missing folder.
+/// A script that may read the arrowheads file's folder and not write there makes neither the file nor its missing folder.
 #[test]
 fn a_script_that_may_not_write_the_arrowheads_file_makes_no_folder() {
     use vectorcraft_engine_base::file_access::{ScriptGate, ScriptScope, with_script_gate};
@@ -355,7 +355,7 @@ fn a_script_that_may_not_write_the_arrowheads_file_makes_no_folder() {
     let (mut s, _) = session_with_line();
     s.attach_arrowheads_file(prefs.join(arrowheads::FILE_NAME).to_string_lossy().to_string());
     let gate = ScriptGate {
-        read: ScriptScope::default(),
+        read: ScriptScope::of_folder(&dir),
         write: ScriptScope::default(),
         documents: vec![],
         held: vec![],

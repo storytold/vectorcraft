@@ -3449,6 +3449,21 @@ fn offer_budget_counts_identical_stored_images_once() {
     assert_eq!(clip.objects_bundle_or_note(bundle.len() - 1).err().as_deref(), Some(super::TOO_MUCH_FOR_OBJECTS));
 }
 
+/// Copy says that the art is too large only when the encoder refuses it for its size.
+#[test]
+fn a_payload_the_encoder_refuses_is_noted_with_its_reason() {
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))]);
+    let mut payload = to_objects(&Clipboard { nodes: vec![square], ..Clipboard::default() });
+    let mut no_nodes = Limits::DEFAULT;
+    no_nodes.nodes = 0;
+    let over = bundle::encode(&payload, &no_nodes).unwrap_err();
+    assert_eq!(super::encode_note(&over), super::TOO_MUCH_FOR_OBJECTS);
+    let twice = payload.nodes[0].clone();
+    payload.nodes.push(twice);
+    let broken = bundle::encode(&payload, &Limits::DEFAULT).unwrap_err();
+    assert_eq!(super::encode_note(&broken), super::NOT_MADE_FOR_OBJECTS);
+}
+
 /// A clipboard with an instance of symbol "S`last`". "S0" is a filled square, and each symbol after it is
 /// a group of two instances of the one before.
 fn doubling_symbols(last: usize) -> Clipboard {

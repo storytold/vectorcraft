@@ -194,6 +194,17 @@ pub(super) const TOO_MUCH_FOR_OBJECTS: &str = "The art is too large to copy as o
 /// What Copy says when an object that the format can't carry has no fallback either.
 pub(super) const NO_FALLBACK_FOR_OBJECTS: &str =
     "The format that the Craft apps share can't show one of the objects: the other Craft apps paste a different format of the art";
+/// What Copy says when the encoder refuses the objects for a reason other than their size.
+const NOT_MADE_FOR_OBJECTS: &str = "The art could not be copied as objects for the other Craft apps: they paste a different format of it";
+
+/// What Copy says when the encoder refuses the objects with `e`. A bundle that can't be written is over one of the
+/// bundle's own limits.
+pub(super) fn encode_note(e: &craft_objects::Error) -> &'static str {
+    match e {
+        craft_objects::Error::Limit { .. } | craft_objects::Error::Bundle(_) => TOO_MUCH_FOR_OBJECTS,
+        _ => NOT_MADE_FOR_OBJECTS,
+    }
+}
 
 /// The copy as a craft-objects payload. The note a Copy gives instead when its stored images are over
 /// `offer_limit` bytes, its fallbacks draw too much symbol art, an object that needs a fallback has

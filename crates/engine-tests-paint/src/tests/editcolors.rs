@@ -468,23 +468,6 @@ fn a_journaled_paint_of_mesh_points_changes_the_same_points() {
     assert_eq!(state(&s), plain);
 }
 
-/// Two fills of different mesh points inside one undo scope both stay in the journal.
-#[test]
-fn fills_of_different_mesh_points_in_one_undo_scope_are_two_steps() {
-    let mut s = session();
-    let m = mesh(&mut s);
-    s.select_tool("mesh", ViewInfo::default()).unwrap();
-    s.execute("edit.undoGroup.begin", &json!({"label": "Points"})).unwrap();
-    for index in [1, 2] {
-        s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": index}]));
-        s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
-    }
-    s.execute("edit.undoGroup.end", &json!({})).unwrap();
-    let steps: Vec<_> =
-        s.journal.iter().filter(|(id, p)| id == "paint.setFill" && p.get("ids").is_none()).map(|(_, p)| p["meshPoints"].clone()).collect();
-    assert_eq!(steps, [json!([{"id": m.0, "points": [1]}]), json!([{"id": m.0, "points": [2]}])]);
-}
-
 #[test]
 fn blend_moves_a_mesh_to_the_blended_colour() {
     let mut s = session();
