@@ -182,14 +182,25 @@ impl Importer {
         matches!(self.knockout_mark(g), Some(KnockoutMark::Group { .. }))
     }
 
+    /// Whether our export marked `g` as a neutral group whose members are elements of the knockout
+    /// group around it.
+    fn passes_knockout_through(&self, g: &usvg::Group) -> bool {
+        self.knockout_mark(g) == Some(KnockoutMark::Neutral)
+    }
+
+    /// Whether the members of `g` are elements of a knockout group: `g` itself, or the one around it.
+    fn holds_elements(&self, g: &usvg::Group) -> bool {
+        self.knocks_out(g) || self.passes_knockout_through(g)
+    }
+
     /// Whether `g`, which has no name, stays a group around its one object: with `data-*` or event
-    /// attributes of its own, as a knockout group, or when it is hidden and so is the object
-    /// (`holds_hidden`), each by itself. An `<a>` is no group: export hides it with the object it is
-    /// around, which takes its link.
+    /// attributes of its own, as a knockout group or one that its members knock out through, or when it
+    /// is hidden and so is the object (`holds_hidden`), each by itself. An `<a>` is no group: export
+    /// hides it with the object it is around, which takes its link.
     fn stays_a_group(&self, g: &usvg::Group, holds_hidden: bool) -> bool {
         let id = g.id();
         let both_hidden = holds_hidden && self.hidden.contains(id) && !self.links.contains_key(id);
-        self.data.contains_key(id) || self.events.contains_key(id) || self.knocks_out(g) || both_hidden
+        self.data.contains_key(id) || self.events.contains_key(id) || self.holds_elements(g) || both_hidden
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
@@ -197,7 +208,7 @@ impl Importer {
     fn marked_isolation(&self, g: &usvg::Group) -> Option<bool> {
         match self.knockout_mark(g)? {
             KnockoutMark::Group { isolate } => Some(isolate),
-            KnockoutMark::Clip => Some(false),
+            KnockoutMark::Clip | KnockoutMark::Neutral => Some(false),
             KnockoutMark::Element => None,
         }
     }
@@ -225,11 +236,11 @@ impl Importer {
         self.knockout_mark(g) == Some(KnockoutMark::Element) || self.mask(g).and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
     }
 
-    /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
+    /// The children of `g`, in order. In a knockout group ([`Self::holds_elements`]), those of the
     /// groups around its elements ([`Self::wraps_elements`]) take their place, each with the blend
     /// mode that its group has instead of it (Normal for none): such a group holds one element.
     fn members<'g>(&self, g: &'g usvg::Group) -> Vec<(&'g usvg::Node, BlendMode)> {
-        if !self.knocks_out(g) {
+        if !self.holds_elements(g) {
             return g.children().iter().map(|c| (c, BlendMode::Normal)).collect();
         }
         let mut out = vec![];
@@ -254,12 +265,13 @@ impl Importer {
         if self.error.is_some() {
             return vec![];
         }
-        let knockout = self.knocks_out(g);
+        let holds_elements = self.holds_elements(g);
         let mut out = Vec::new();
         for (c, mode) in self.members(g) {
             if self.error.is_some() {
                 break;
             }
+            let is_element = holds_elements && !matches!(c, usvg::Node::Group(c) if self.passes_knockout_through(c));
             if let Some(mut node) = self.node(c, acc) {
                 if mode != BlendMode::Normal {
                     // A group with one member came as that member, which keeps a blend mode of its own.
@@ -270,8 +282,9 @@ impl Importer {
                     node.blend = mode;
                 }
                 // A neutral group would knock out too, and a plain one pass its members through as
-                // elements: each child of `g` is one element, its members drawn as the file does.
-                if knockout && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
+                // elements: each child of `g` is one element, its members drawn as the file does, but for
+                // one marked to pass them through.
+                if is_element && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
                     node.knockout = Knockout::Off;
                 }
                 out.push(Arc::new(node));
