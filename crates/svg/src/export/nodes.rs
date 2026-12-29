@@ -1013,7 +1013,7 @@ pub(super) struct ClipRegions(std::cell::RefCell<HashMap<usize, (Arc<Node>, bool
 
 impl ClipRegions {
     /// Keep that `clip` has a region, or that it has none.
-    fn note(&self, clip: &Arc<Node>, has_region: bool) {
+    pub(super) fn note(&self, clip: &Arc<Node>, has_region: bool) {
         self.0.borrow_mut().insert(Arc::as_ptr(clip) as usize, (clip.clone(), has_region));
     }
 

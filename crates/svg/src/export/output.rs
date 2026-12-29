@@ -126,7 +126,7 @@ impl Writer<'_> {
     /// Writes the `<clipPath>` of the clipping path `clip`: its id, and whether it has a region to clip to.
     /// The region is the one every output clips to. With nothing to clip by, an empty clip path hides the
     /// clipped art.
-    pub(super) fn clip_path_def(&mut self, clip: &Node) -> (String, bool) {
+    pub(super) fn clip_path_def(&mut self, clip: &Arc<Node>) -> (String, bool) {
         let cid = self.clip_path_id();
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         let region = vectorcraft_effects::clip_outline_for_output(clip);
