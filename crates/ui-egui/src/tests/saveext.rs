@@ -875,8 +875,26 @@ fn a_shortcut_text_export_asks_about_a_file_that_only_its_writer_finds() {
     }
 }
 
+/// Presses OK on dialog `id` with a `ui.dialog.confirm` from the control channel, and draws frames until the app answers it.
+fn request_ok(app: &mut VectorcraftApp, id: craft::ui::dialog::DialogId) {
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    let (requests, rx) = std::sync::mpsc::channel();
+    app.channel = Some(craft::automation::ControlChannel::new(rx));
+    let (request, reply) = craft::automation::ControlRequest::new("ui.dialog.confirm", json!({"dialog": id.value().to_string()}));
+    requests.send(request).unwrap();
+    for _ in 0..8 {
+        app.run_control(&ctx);
+        picks::draw_dialogs(app, &ctx);
+        if let Ok(r) = reply.try_recv() {
+            assert_eq!(r["ok"], true, "{r}");
+            return;
+        }
+    }
+    panic!("the request was not answered");
+}
+
 /// While an export's options dialog holds a name that was free in the save panel, a control request or a script exports to
-/// the same path. The dialog's OK asks about that file: Cancel keeps it, and OK replaces it.
+/// the same path. The dialog's OK asks about that file, also when a request presses it: Cancel keeps it, and OK replaces it.
 #[test]
 fn an_options_dialog_asks_about_a_file_that_a_request_wrote_at_its_name() {
     type Write = fn(&mut VectorcraftApp, &str);
@@ -901,7 +919,7 @@ fn an_options_dialog_asks_about_a_file_that_a_request_wrote_at_its_name() {
         }
         panic!("the script did not end");
     };
-    for (by, write) in [("request", request), ("script", script)] {
+    for (by, write, requested_ok) in [("request", request, false), ("script", script, false), ("request that presses OK", request, true)] {
         for proceed in [false, true] {
             let (mut app, picker, dir) = on_disk("written-under-a-dialog");
             let path = in_dir(&dir, "card.svg");
@@ -913,12 +931,18 @@ fn an_options_dialog_asks_about_a_file_that_a_request_wrote_at_its_name() {
             // So that a replacement shows.
             std::fs::write(&path, b"the first export").unwrap();
 
-            answer_dialog(&mut app, options, &[], true);
+            if requested_ok {
+                request_ok(&mut app, options);
+            } else {
+                answer_dialog(&mut app, options, &[], true);
+            }
             let ctx = app.ui_ctx.clone().expect("a window context");
             // The question can wait until the options dialog is gone.
             picks::draw_dialogs(&mut app, &ctx);
             let asked = crate::dialogs::confirm::open_replace_files(&app);
             assert_eq!(asked, Some(vec![path.clone()]), "{by}: {}", app.ui.status);
+            let automated = crate::dialogs::confirm::open_replace_files_access(&app).map(|(_, automated)| automated);
+            assert_eq!(automated, Some(requested_ok), "{by}: the export goes on as the one who pressed OK");
             assert_eq!(std::fs::read(&path).unwrap(), b"the first export", "{by}: nothing replaces it while it asks");
             answer_replace(&mut app, proceed);
             assert_eq!(std::fs::read(&path).unwrap() == b"the first export", !proceed, "{by}");
