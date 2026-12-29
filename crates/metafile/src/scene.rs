@@ -238,6 +238,7 @@ fn gradient_pixels(mode: ColorMode, g: &Gradient, shown: &Gradient, geom: Gradie
     let gray_black = |color| matches!(color, Color::Gray { k } if k >= 1.0);
     let has_gray_black = mode == ColorMode::Cmyk && g.stops.iter().any(|stop| gray_black(stop.color));
     let original = has_gray_black.then(|| g.sampler_keep_model());
+    let last = g.stops.last();
     let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
     (0..usize::from(rows) * usize::from(cols))
         .flat_map(|i| {
@@ -246,7 +247,11 @@ fn gradient_pixels(mode: ColorMode, g: &Gradient, shown: &Gradient, geom: Gradie
             let t = spread(geom.param_at(g.kind, enlarged(p)));
             let t = if t.is_finite() { t.clamp(0.0, 1.0) as f32 } else { 0.0 };
             let (color, opacity) = sample(t);
-            if original.as_ref().is_some_and(|sample| gray_black(sample(t).0)) {
+            if original.as_ref().is_some_and(|sample| {
+                // Mixing two models can lose the last stop's Gray even at its exact offset.
+                let color = last.filter(|stop| t >= stop.offset).map_or_else(|| sample(t).0, |stop| stop.color);
+                gray_black(color)
+            }) {
                 return [0, 0, 0, q(opacity)];
             }
             color.to_rgba8(opacity)
@@ -821,28 +826,30 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The paint that stands in for pattern `name` where its tiles aren't written. Its color is as
-    /// the document shows it ([`shown_solid`]), using gray for a missing pattern or art without a
-    /// color to take. `None` for art that paints nothing.
-    fn stand_in(&self, name: &str) -> Option<vectorcraft_doc::StandIn> {
+    /// The paint and display RGB that stand in for pattern `name` where its tiles aren't written.
+    /// A missing pattern or art without a color uses neutral gray. `None` for art that paints nothing.
+    fn stand_in(&self, name: &str) -> Option<(vectorcraft_doc::StandIn, [u8; 3])> {
         let doc = self.doc;
         let found = doc.pattern(name).and_then(|def| def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some()));
-        let mut found = found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
-        if let Paint::Solid { color, .. } = &mut found.paint {
-            *color = shown_solid(doc, color);
-        }
-        Some(found).filter(|found| !found.paint.is_none())
+        let Some(mut found) = found else {
+            return Some((vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))), [128; 3]));
+        };
+        let Paint::Solid { color, .. } = &mut found.paint else { return None };
+        *color = shown_solid(doc, color);
+        let [r, g, b, _] = color.to_rgba8(1.0);
+        Some((found, [r, g, b]))
     }
 
     /// Fill `bp` with the paint that stands in for pattern `name` ([`Self::stand_in`]), and give
     /// `warning`; nothing for art that paints nothing.
     fn stand_in_fill(&mut self, bp: &BezPath, rule: FillRule, name: &str, opacity: f32, warning: &str) {
-        let Some(found) = self.stand_in(name) else { return };
+        let Some((found, rgb)) = self.stand_in(name) else { return };
         self.warn(warning);
         if found.blend != BlendMode::Normal {
             self.warn(BLENDING);
         }
-        self.flat_fill(bp, rule, &found.paint, opacity * found.opacity);
+        self.check_opacity(opacity * found.opacity);
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: Some(found.paint) });
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
@@ -948,7 +955,14 @@ impl<'a> Scene<'a> {
         if let Some(index) = self.gradient_ramps.iter().rposition(|(original, _)| original == g) {
             return self.gradient_ramps.get(index).and_then(|(_, shown)| shown.as_ref());
         }
-        let shown = ink_ramp(self.doc, g).or_else(|| shown_gradient(self.doc, g));
+        let shown = ink_ramp(self.doc, g)
+            .map(|mut ramp| {
+                for stop in &mut ramp.stops {
+                    stop.color = Color::from_display_rgb(stop.color.to_rgb());
+                }
+                ramp
+            })
+            .or_else(|| shown_gradient(self.doc, g));
         #[cfg(test)]
         {
             self.gradient_ramps_built += usize::from(shown.is_some());
@@ -1038,29 +1052,23 @@ impl<'a> Scene<'a> {
             }
             self.warn(STROKE_PEN);
         }
-        let found = match &st.paint {
+        let (paint, rgb, opacity) = match &st.paint {
             Paint::Pattern { pattern, .. } => {
-                let Some(found) = self.stand_in(pattern) else { return };
+                let Some((found, rgb)) = self.stand_in(pattern) else { return };
                 self.warn(FLAT_PATTERNS);
                 if found.blend != BlendMode::Normal {
                     self.warn(BLENDING);
                 }
-                Some(found)
+                (Some(found.paint), rgb, found.opacity)
             }
-            _ => None,
+            p => {
+                let Some(rgb) = self.flat(p) else { return };
+                (solid(p), rgb, 1.0)
+            }
         };
-        let (paint, opacity) = found.as_ref().map_or((&st.paint, 1.0), |found| (&found.paint, found.opacity));
-        let Some(rgb) = self.flat(paint) else { return };
         self.check_opacity(st.opacity * opacity);
-        let pen = Pen {
-            rgb,
-            paint: solid(paint),
-            width: st.width,
-            cap: st.cap,
-            join: st.join,
-            miter: st.miter_limit,
-            dash: st.dash.clone().filter(|d| d.is_drawn()),
-        };
+        let pen =
+            Pen { rgb, paint, width: st.width, cap: st.cap, join: st.join, miter: st.miter_limit, dash: st.dash.clone().filter(|d| d.is_drawn()) };
         self.paint(Op::Stroke { path: bp.clone(), pen });
     }
 

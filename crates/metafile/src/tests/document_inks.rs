@@ -1,7 +1,7 @@
 //! The colors of a CMYK document: the canvas draws Gray, RGB and Lab colors in the inks they separate
 //! into, and the files hold the colors those show.
 
-use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+use vectorcraft_color::{Freeform, FreeformPoint, GradientGeom, GradientKind};
 use vectorcraft_doc::ColorMode;
 
 use super::*;
@@ -74,32 +74,50 @@ fn gradient_images_have_the_colors_the_canvas_shows() {
         let stops = colors.into_iter().zip([0.0, 1.0]).map(|(c, at)| GradientStop::new(at, c)).collect();
         GradientPaint::new(Gradient { stops, ..Gradient::default() })
     };
-    let freeform = |colors: [Color; 2]| {
+    let freeform = |colors: [Color; 2], side: f64| {
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
-        let points = colors.into_iter().zip([10.0, 90.0]).map(|(c, x)| FreeformPoint::new(Point::new(x, 50.0), c)).collect();
+        let points = colors.into_iter().zip([0.1, 0.9]).map(|(c, x)| FreeformPoint::new(Point::new(x * side, 0.5 * side), c)).collect();
         g.set_freeform(Freeform { points, ..Default::default() });
         g
     };
     let red = Color::rgb(1.0, 0.0, 0.0);
     let labs = [Color::lab(50.0, 60.0, 40.0), Color::lab(60.0, -40.0, 30.0)];
-    let points = [(12, 50), (50, 50), (88, 50)];
-    for (what, g) in [
-        ("linear", linear([red, BLUE])),
-        ("linear, of two models", linear([Color::gray(0.5), BLUE])),
-        ("linear, of black ink alone", linear([Color::gray(1.0), Color::gray(1.0)])),
-        ("freeform", freeform([red, BLUE])),
-        ("freeform, of two models", freeform([Color::gray(0.5), BLUE])),
-        ("freeform, in Lab", freeform(labs)),
+    for (what, g, side) in [
+        ("linear", linear([red, BLUE]), 100),
+        ("linear, of two models", linear([Color::gray(0.5), BLUE]), 100),
+        ("linear, of black ink alone", linear([Color::gray(1.0), Color::gray(1.0)]), 100),
+        ("freeform", freeform([red, BLUE], 100.0), 100),
+        ("freeform, of two models", freeform([Color::gray(0.5), BLUE], 100.0), 100),
+        ("freeform, in Lab", freeform(labs, 100.0), 100),
+        ("freeform, in Lab without resampling", freeform(labs, 60.0), 60),
     ] {
         let mut d = page(ColorMode::Cmyk);
-        add(&mut d, path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+        let rect = Rect::new(0.0, 0.0, side as f64, side as f64);
+        add(&mut d, path(shapes::rectangle(rect), Paint::Gradient(Box::new(g)), Paint::None, 0.0));
         let images = image_pixels(&d, Kind::Emf);
-        assert_eq!((images.len(), images[0].len()), (1, 100 * 100), "{what}");
-        let written = points.map(|(x, y)| [0, 1, 2].map(|i| images[0][y * 100 + x][i]));
+        assert_eq!((images.len(), images[0].len()), (1, side * side), "{what}");
+        let points = [12, 50, 88].map(|x| (x * side / 100, side / 2));
+        let written = points.map(|(x, y)| [0, 1, 2].map(|i| images[0][y * side + x][i]));
         for (got, want) in written.into_iter().zip(on_canvas(&d, &points)) {
             assert!(near(got, want, 12), "{what}: {got:?}, not {want:?}");
         }
     }
+}
+
+/// Past the end of a mixed-model gradient, a Gray 100% stop pads with plain black.
+#[test]
+fn mixed_gradient_pads_with_plain_black() {
+    let mut d = page(ColorMode::Cmyk);
+    let stops = vec![GradientStop::new(0.0, BLUE), GradientStop::new(1.0, Color::gray(1.0))];
+    let mut g = GradientPaint::new(Gradient { stops, ..Gradient::default() });
+    g.geom = Some(GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(50.0, 50.0), focal: None, aspect: 1.0 });
+    add(&mut d, path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+
+    let (x, y) = (75, 50);
+    let images = image_pixels(&d, Kind::Emf);
+    let written = [0, 1, 2].map(|i| images[0][y * 100 + x][i]);
+    assert_eq!(written, [0; 3]);
+    assert_eq!(written, on_canvas(&d, &[(x, y)])[0]);
 }
 
 /// Gray just below 100% follows the ink ramp even next to a plain-black stop.
@@ -167,6 +185,15 @@ fn painted_layers_show_pattern_inks_and_keep_plain_rgb_paint() {
         })
         .collect();
     assert_eq!(fills, [Some(BLUE.separated()), Some(BLUE)]);
+}
+
+#[test]
+fn a_missing_pattern_is_written_as_neutral_gray() {
+    let mut d = page(ColorMode::Cmyk);
+    let rect = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    add(&mut d, path(rect, pattern("Missing"), pattern("Missing"), 1.0));
+    let (ops, _) = scene_for(&d, d.artboards[0].rect, Kind::Wmf).run();
+    assert!(matches!(&ops[..], [Op::Fill { rgb, .. }, Op::Stroke { pen, .. }] if *rgb == [128; 3] && pen.rgb == [128; 3]));
 }
 
 /// The swatches of [`painted_layers`] have the colors the document shows.
