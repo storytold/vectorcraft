@@ -129,6 +129,46 @@ mod tests {
     }
 
     #[test]
+    fn served_urls_follow_the_faces_written_by_the_provider() {
+        let (list_path, dir, site, sha) = fixture("served-urls", None);
+        let file = "fonts/a/A-Regular.ttf";
+        let font = dir.join(file);
+        let table = site.join("interface.rs");
+        let embed = |required| craft_fonts_build::Embed::new().dir(&dir).required(required).serve(site.join("interface"), "fonts/ui/");
+        let rewrite = |path: &Path, entries: &[craft_fonts_build::ManifestEntry]| {
+            list::rewrite_served_urls(path, entries.iter().map(|entry| (entry.file.as_str(), entry.sha256.as_str()))).unwrap();
+        };
+
+        copy(&list_path, &dir, &site).unwrap();
+        let entries = embed(false).write_collecting(&table, &mut Vec::new()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file, file);
+        rewrite(&table, &entries);
+        let url = list::url(&sha, file);
+        assert_eq!(std::fs::read(site.join(&url)).unwrap(), b"font bytes");
+        let projection = std::fs::read_to_string(&table).unwrap();
+        assert!(projection.contains(&format!("url: {url:?},")), "{projection}");
+        assert!(!projection.contains("\"fonts/ui/"), "{projection}");
+
+        for bad_bytes in [Some(b"changed font bytes".as_slice()), None] {
+            if let Some(bytes) = bad_bytes {
+                std::fs::write(&font, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&font).unwrap();
+            }
+            let mut cargo = Vec::new();
+            let entries = embed(false).write_collecting(&table, &mut cargo).unwrap();
+            assert!(entries.is_empty());
+            assert!(cargo.iter().any(|line| line.starts_with("cargo::warning=") && line.contains("A-Regular.ttf")), "{cargo:?}");
+            let empty = std::fs::read_to_string(&table).unwrap();
+            assert_eq!(empty.trim(), "&[]");
+            rewrite(&table, &entries);
+            assert_eq!(std::fs::read_to_string(&table).unwrap(), empty);
+            assert!(embed(true).write_collecting(&table, &mut Vec::new()).is_err());
+        }
+    }
+
+    #[test]
     fn a_licence_path_that_leaves_the_checkout_is_refused() {
         let (list, dir, site, _) = fixture("escape", None);
         std::fs::write(dir.parent().unwrap().join("secret.txt"), b"secret").unwrap();

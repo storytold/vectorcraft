@@ -2,6 +2,8 @@
 //! `WEB_FONTS` fields built from it. Shared by `build.rs` and the crate's tests (`#[path]`-included
 //! by both, so it has no dependencies), and by `xtask/src/web_fonts.rs`, which copies the files to [`url`].
 
+use std::path::Path;
+
 /// One line of `web-fonts.txt`: `when | family | style`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Listed<'a> {
@@ -94,6 +96,20 @@ pub fn interface_url(file: &str) -> String {
     format!("fonts/ui/{}", file.strip_prefix("fonts/").unwrap_or(file))
 }
 
+/// Rebind only the faces the provider wrote. An optional checkout can yield an empty table.
+pub fn rewrite_served_urls<'a>(path: &Path, entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
+    let rewrites: Vec<_> = entries.into_iter().map(|(file, sha)| (interface_url(file), url(sha, file))).collect();
+    if rewrites.is_empty() {
+        return Ok(());
+    }
+    let old = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let src = shared_served_urls(&old, &rewrites)?;
+    if old != src {
+        std::fs::write(path, src).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Rebind the provider-generated interface table's URL fields to the same content-addressed URLs
 /// emitted in `WEB_FONTS`.
 pub fn shared_served_urls(src: &str, rewrites: &[(String, String)]) -> Result<String, String> {
@@ -115,6 +131,11 @@ pub fn shared_served_urls(src: &str, rewrites: &[(String, String)]) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_served_projection_does_not_open_a_table() {
+        rewrite_served_urls(Path::new(""), []).unwrap();
+    }
 
     #[test]
     fn base64_matches_rfc_4648_vectors() {

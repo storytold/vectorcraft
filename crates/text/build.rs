@@ -149,7 +149,6 @@ fn main() {
         }
     }
     let mut web = String::new();
-    let mut served_url_rewrites = Vec::new();
     if let Some(dir) = &dir {
         // Separately: a bad web list must not cost the desktop build its craft fonts. A listed face
         // the checkout lacks (an older craft-fonts pin) is left out with a warning, never an error,
@@ -158,7 +157,6 @@ fn main() {
         match web_font_entries(dir) {
             Ok(entries) => {
                 web = entries.generated;
-                served_url_rewrites = entries.served_url_rewrites;
                 if !entries.missing.is_empty() {
                     let msg = format!("{} not in CRAFT_FONTS_DIR={} (an older craft-fonts?)", entries.missing.join(", "), dir.display());
                     println!("cargo::warning=web build won't fetch: {msg}");
@@ -177,7 +175,10 @@ fn main() {
                 .write("craft_fonts_served.rs")
                 .map_err(|e| e.to_string())
                 .and_then(|entries| {
-                    rewrite_served_urls(&out.join("craft_fonts_served.rs"), &served_url_rewrites)?;
+                    web_fonts::rewrite_served_urls(
+                        &out.join("craft_fonts_served.rs"),
+                        entries.iter().map(|entry| (entry.file.as_str(), entry.sha256.as_str())),
+                    )?;
                     Ok(entries)
                 }),
             Err(e) => Err(e),
@@ -193,16 +194,6 @@ fn main() {
         None
     });
     write_if_changed(&out.join("language_name_faces.rs"), &format!("&[{}]\n", names.unwrap_or_default()));
-}
-
-/// Rebind the provider-generated interface metadata to the packaged font URLs.
-fn rewrite_served_urls(path: &Path, rewrites: &[(String, String)]) -> Result<(), String> {
-    let old = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let src = web_fonts::shared_served_urls(&old, rewrites)?;
-    if old != src {
-        std::fs::write(path, src).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
 }
 
 /// Cut the face of the language names ([`language_names`]) from its source in the checkout `dir`,
@@ -317,7 +308,6 @@ fn read_list() -> Result<String, String> {
 struct WebFontEntries {
     generated: String,
     missing: Vec<String>,
-    served_url_rewrites: Vec<(String, String)>,
 }
 
 /// One `WebFont { .. }` initialiser per `web-fonts.txt` line, from its craft-fonts manifest row, and
@@ -330,7 +320,7 @@ fn web_font_entries(dir: &Path) -> Result<WebFontEntries, String> {
     let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let rows: Vec<Vec<&str>> =
         manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.split(" | ").map(str::trim).collect()).collect();
-    let (mut out, mut missing, mut served_url_rewrites) = (String::new(), Vec::new(), Vec::new());
+    let (mut out, mut missing) = (String::new(), Vec::new());
     for e in web_fonts::parse_list(&list)? {
         let Some(row) = rows.iter().find(|r| r.first() == Some(&e.family) && r.get(1) == Some(&e.style)) else {
             missing.push(format!("{} {}", e.family, e.style));
@@ -341,9 +331,6 @@ fn web_font_entries(dir: &Path) -> Result<WebFontEntries, String> {
         };
         let integrity = web_fonts::sri(sha).ok_or_else(|| format!("bad sha256 for {} {}", e.family, e.style))?;
         let scripts: Vec<String> = scripts.split(',').map(|s| format!("{:?}", s.trim())).collect();
-        if e.interface {
-            served_url_rewrites.push((web_fonts::interface_url(file), web_fonts::url(sha, file)));
-        }
         let _ = writeln!(
             out,
             "    WebFont {{ family: {:?}, style: {:?}, startup: {}, demand: {}, interface: {}, scripts: &[{}], url: {:?}, integrity: {:?} }},",
@@ -357,5 +344,5 @@ fn web_font_entries(dir: &Path) -> Result<WebFontEntries, String> {
             integrity,
         );
     }
-    Ok(WebFontEntries { generated: out, missing, served_url_rewrites })
+    Ok(WebFontEntries { generated: out, missing })
 }
