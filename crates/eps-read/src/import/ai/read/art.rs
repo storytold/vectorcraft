@@ -11,11 +11,10 @@ use super::types::{
     PlacedTail, UNSET_BLACK,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, HashSet, ImageBlob,
-    ImageObject, Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect,
-    StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
+    Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
-use crate::import::ai::mesh::{name_bytes, show_tints};
+use crate::import::ai::mesh::{name_bytes, settle_links, show_tints};
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
@@ -771,14 +770,8 @@ impl<'a> Reader<'a> {
             Err(_) => m.patches.as_mut_slice(),
         };
         // The patches join using CMYK colors before spot tints take on their RGB colors.
+        settle_links(meshes.iter_mut(), &mut m.named);
         show_tints(meshes.iter_mut(), &m.named, &self.names);
-        let zero_tints: HashSet<&str> =
-            meshes.iter().flat_map(|mesh| &mesh.points).filter(|p| p.tint == 0.0).filter_map(|p| p.swatch.as_deref()).collect();
-        for n in &mut m.named {
-            if zero_tints.contains(n.name.as_str()) {
-                n.tint = 0.0;
-            }
-        }
         // The mesh's color spaces define whether its named swatches are spot or global process.
         self.mesh_spots.extend(m.named);
         let gs = self.gs.clone();

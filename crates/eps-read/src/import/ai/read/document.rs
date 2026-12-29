@@ -5,7 +5,9 @@ use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::{appearance_from_art_style, same_fitted_place};
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
-use super::types::{APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
+use super::types::{
+    APPEARANCE_LEFT_OUT, FLIP, FirstColors, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black,
+};
 use super::{
     Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
     Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
@@ -2643,16 +2645,12 @@ impl<'a> Reader<'a> {
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         let mut names: Vec<(NodeId, String)> = self.brush_art.iter().filter(|(_, a)| used.contains(&a.id)).map(|(n, a)| (a.id, n.clone())).collect();
         names.sort();
-        let mut brought = std::collections::HashSet::new();
+        let mut first = FirstColors::new(brush::MAX_BRUSH_ART_COLORS);
         let mut meshes = vec![];
         let mut stops = vec![];
         for (_, name) in names {
             let Some(colors) = self.brush_art_colors.remove(&name) else { continue };
-            for n in colors.spots {
-                if brought.len() < brush::MAX_BRUSH_ART_COLORS && brought.insert((n.name.clone(), n.spot)) {
-                    self.spots.push(n);
-                }
-            }
+            self.spots.extend(colors.spots.into_iter().filter(|n| first.keep(n)));
             meshes.push(colors.mesh_spots);
             stops.push(colors.stop_spots);
             self.cmyk_colors += colors.cmyk;
@@ -2660,11 +2658,7 @@ impl<'a> Reader<'a> {
             self.mixed_inks |= colors.mixed_inks;
         }
         for (colors, swatches) in [(meshes, &mut self.mesh_spots), (stops, &mut self.stop_spots)] {
-            for n in colors.into_iter().flatten() {
-                if brought.len() < brush::MAX_BRUSH_ART_COLORS && brought.insert((n.name.clone(), n.spot)) {
-                    swatches.push(n);
-                }
-            }
+            swatches.extend(colors.into_iter().flatten().filter(|n| first.keep(n)));
         }
     }
 

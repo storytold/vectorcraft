@@ -15871,10 +15871,10 @@ at its own tint. `paint.proxies` shows the paint as `{type: "solid", color, swat
 "Name 40%": `swatch.list` reports it with `tintOf` and `tint`, applying it links to its base at that tint, and it
 follows edits of its base. A spot tint prints that percentage of its plate (Separations Preview, PDF Separation
 value). `edit.colors.adjustBalance {tint: -100..100}` (Global mode) shifts the tints of the selection's linked
-colours and leaves the rest alone. Every command that takes a paint refuses a `tint` without a `swatch`, also in the
-`cutStroke` of `object.stepAndRepeat`, the paint of `appearance.setItem`, and the `fill` and `stroke` of
-`shapeBuilder.merge`, `shapeBuilder.copyRegion` and `symbol.instance.setAppearance`. A saved step paints without that
-`tint`.
+colours and leaves the rest alone. `paint.setFill`, `paint.setStroke`, `livePaint.fill`, `livePaint.strokeEdge`,
+`appearance.setItem`, the `cutStroke` of `object.stepAndRepeat`, the `fill` of `shapeBuilder.merge`, and the `fill` and
+`stroke` of `shapeBuilder.copyRegion` and `symbol.instance.setAppearance` refuse a `tint` without a `swatch`. A saved
+step paints without that `tint`.
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.setFill","params":{"swatch":"Ink","tint":40}}}

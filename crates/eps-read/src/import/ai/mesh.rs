@@ -49,6 +49,8 @@ const MAX_LINES: usize = MAX_SIDE;
 /// How far apart the colors, a channel, or the opacities two patches give a point they share may
 /// be: half an 8-bit step, which covers rounding in the file.
 const SHARED_TOLERANCE: f32 = 0.5 / 255.0;
+/// The most that mixing the corners of a patch in one ink rounds a channel by: some steps of an `f32`.
+const MIX_ROUNDING: f32 = 1e-5;
 
 /// A patch as read: its place in the grid (`/P`), its corners and the anchors on its edges.
 #[derive(Debug, Clone)]
@@ -303,13 +305,16 @@ pub(super) struct MeshReader {
     named_inks: u32,
     /// The inks of the current `/CS` queued by corners of the current patch, one bit per ink.
     pending_named_inks: u32,
-    /// The names, full colors, and spot flags queued across the current patch's color spaces.
-    pending_named: Vec<(Arc<str>, Color, bool)>,
+    /// The inks of the current `/CS` that a corner links to at a 0% tint, one bit per ink.
+    zero_inks: u32,
+    /// The names, full colors, spot flags, and whether a corner has them at a 0% tint, queued across the
+    /// current patch's color spaces.
+    pending_named: Vec<(Arc<str>, Color, bool, bool)>,
     /// The colors linked to by corners of kept patches, each name once as a spot ink and once as a
-    /// global process color.
+    /// global process color, at a tint of 0 when a corner has it at a 0% tint and 1 otherwise.
     pub named: Vec<Named>,
-    /// The names in [`Self::named`], each with whether it is the spot ink.
-    linked: HashSet<(Arc<str>, bool)>,
+    /// The place of each name in [`Self::named`], by the name and whether it is the spot ink.
+    linked: HashMap<(Arc<str>, bool), usize>,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
@@ -336,6 +341,7 @@ impl MeshReader {
                 self.space_ink_ids.fill(None);
                 self.named_inks = 0;
                 self.pending_named_inks = 0;
+                self.zero_inks = 0;
             }
             "Type" => self.kind = value.and_then(V::text),
             "Size" => self.size = pair(value),
@@ -352,9 +358,12 @@ impl MeshReader {
                             self.patch_linked_spot |= ink.spot;
                             let name = ink.link.clone()?;
                             let bit = 1 << at;
-                            if !self.links_dropped && (self.named_inks | self.pending_named_inks) & bit == 0 {
+                            let zero = tint <= 0.0;
+                            let queued = if zero { self.zero_inks } else { self.named_inks | self.pending_named_inks };
+                            if !self.links_dropped && queued & bit == 0 {
                                 self.pending_named_inks |= bit;
-                                self.pending_named.push((name.clone(), ink.color, ink.spot));
+                                self.zero_inks |= bit * u32::from(zero);
+                                self.pending_named.push((name.clone(), ink.color, ink.spot, zero));
                             }
                             Some((name, tint))
                         });
@@ -415,11 +424,7 @@ impl MeshReader {
                         self.mixed_inks |= self.links_dropped && linked_spot;
                         self.patches.push(m);
                         self.named_inks |= self.pending_named_inks;
-                        for (name, color, spot) in self.pending_named.drain(..) {
-                            if self.linked.insert((name.clone(), spot)) {
-                                self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
-                            }
-                        }
+                        self.keep_pending_names();
                         // A patch past the caps leaves no cell: its anchors would take memory for a
                         // mesh that isn't read.
                         if let Some(mut corners) = self.read_corners(&corners, to_doc) {
@@ -441,6 +446,19 @@ impl MeshReader {
                 self.pending_named.clear();
             }
             _ => {}
+        }
+    }
+
+    /// Moves the colors queued by the current patch's corners to [`Self::named`].
+    fn keep_pending_names(&mut self) {
+        for (name, color, spot, zero) in self.pending_named.drain(..) {
+            let at = *self.linked.entry((name.clone(), spot)).or_insert_with(|| {
+                self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
+                self.named.len() - 1
+            });
+            if let Some(named) = self.named.get_mut(at).filter(|_| zero) {
+                named.tint = 0.0;
+            }
         }
     }
 
@@ -606,12 +624,53 @@ fn union(a: &[f64], b: &[f64]) -> Vec<f64> {
 /// [`SHARED_TOLERANCE`]. A patch mixes its colors by their models, so a color that looks the same in
 /// another model is another color.
 fn same_color(a: &Color, b: &Color) -> bool {
-    let near = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| (x - y).abs() <= SHARED_TOLERANCE);
+    channel_gap(a, b) <= SHARED_TOLERANCE
+}
+
+/// The largest difference between two colors in one channel, infinite for colors of two models.
+fn channel_gap(a: &Color, b: &Color) -> f32 {
+    let largest = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
     match (a, b) {
-        (Color::Gray { k }, Color::Gray { k: k2 }) => near(&[*k], &[*k2]),
-        (Color::Rgb { r, g, b }, Color::Rgb { r: r2, g: g2, b: b2 }) => near(&[*r, *g, *b], &[*r2, *g2, *b2]),
-        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => near(&[*c, *m, *y, *k], &[*c2, *m2, *y2, *k2]),
-        _ => a == b,
+        (Color::Gray { k }, Color::Gray { k: k2 }) => largest(&[*k], &[*k2]),
+        (Color::Rgb { r, g, b }, Color::Rgb { r: r2, g: g2, b: b2 }) => largest(&[*r, *g, *b], &[*r2, *g2, *b2]),
+        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => largest(&[*c, *m, *y, *k], &[*c2, *m2, *y2, *k2]),
+        _ if a == b => 0.0,
+        _ => f32::INFINITY,
+    }
+}
+
+/// Gives each linked point of `meshes` the exact color of its ink at its tint: a point added between
+/// corners has a mix of theirs, which rounds. `named` has the colors that the corners link to. When a
+/// name is both a spot ink's and a process color's, the nearer one is the point's, and a point that
+/// mixes the two has no link. A color of `named` at a tint of 0 goes to 1 when no point has a 0% tint of
+/// its name, as when the patches joined at a point that another one has at a tint.
+pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &mut [Named]) {
+    let mut inks: HashMap<&str, Vec<Color>> = HashMap::new();
+    for n in named.iter() {
+        inks.entry(n.name.as_str()).or_default().push(n.color);
+    }
+    let mut zero_tints: HashSet<&str> = HashSet::new();
+    for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points) {
+        let Some(kinds) = p.swatch.as_deref().and_then(|name| inks.get(name)) else { continue };
+        let (color, tint) = (p.color, p.tint);
+        let nearest = kinds
+            .iter()
+            .map(|ink| ink.tinted(tint))
+            .filter(|ink| channel_gap(&color, ink) <= MIX_ROUNDING)
+            .min_by(|a, b| channel_gap(&color, a).total_cmp(&channel_gap(&color, b)));
+        if let Some(ink) = nearest {
+            p.color = ink;
+        } else if kinds.len() > 1 {
+            unlink(p);
+        }
+        let p: &'m MeshPoint = p;
+        zero_tints.extend(p.swatch.as_deref().filter(|_| p.tint <= 0.0));
+    }
+    drop(inks);
+    for n in named {
+        if !zero_tints.contains(n.name.as_str()) {
+            n.tint = 1.0;
+        }
     }
 }
 

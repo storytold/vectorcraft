@@ -105,8 +105,15 @@ fn commands_that_take_a_paint_refuse_a_tint_without_a_swatch() {
             assert!((doc(&s).clone(), undo_len(&s)) == before, "{cmd} {p} changed something");
         }
     }
+    let half_ink = |s: &Session| {
+        let mut painted = 0;
+        doc(s).visit_paints(&mut |p| painted += usize::from(*p == linked(MAGENTA.tinted(0.5), "Ink", 0.5)));
+        painted
+    };
     for (cmd, target, part) in &commands {
+        assert_eq!(half_ink(&s), 0, "before {cmd}");
         run(&mut s, cmd, given(target, *part, json!({"swatch": "Ink", "tint": 50})));
+        assert!(half_ink(&s) > 0, "{cmd} {part:?} paints with half the ink");
         s.execute("edit.undo", &json!({})).unwrap();
     }
     for (color, tint) in [("#ff0000", json!(50)), ("#00ff00", json!("50"))] {
