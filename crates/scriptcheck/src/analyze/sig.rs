@@ -115,6 +115,12 @@ pub(super) fn for_in(t: &Sig, h0: Option<Sig>, h1: Option<Sig>) -> bool {
     t.word("in") && h0.is_some_and(|s| s.kind == T::Ident) && (word(h1, "var") || is(h1, ","))
 }
 
+/// `s` is the word `var` that starts a statement, not the name of a property (`o.var`) after the token
+/// `before`.
+pub(super) fn var_statement(s: Option<Sig>, before: Option<Sig>) -> bool {
+    word(s, "var") && !member_mark(before) && !is(before, "@")
+}
+
 /// `t` ends a declaration of the name `h0` without a value: `var local;`, `var a, local, b`, or
 /// `var local` before a line break that ends the statement or a `}`, where `var` is the keyword, not
 /// a property or attribute name after `h2` (`o.var` or `@var`). `in_var` is whether `h0` is at
@@ -123,7 +129,7 @@ pub(super) fn for_in(t: &Sig, h0: Option<Sig>, h1: Option<Sig>) -> bool {
 /// of `for (var local in o)` gives it another value.
 pub(super) fn ends_bare_declaration(t: &Sig, h0: Option<Sig>, h1: Option<Sig>, h2: Option<Sig>, in_var: bool) -> bool {
     h0.is_some_and(|s| s.kind == T::Ident)
-        && ((word(h1, "var") && !member_mark(h2) && !is(h2, "@")) || (is(h1, ",") && in_var))
+        && (var_statement(h1, h2) || (is(h1, ",") && in_var))
         && (t.is(";") || t.is(",") || t.is("}") || (t.nl && !goes_on_with(t)))
 }
 

@@ -6073,10 +6073,12 @@ environment variable, and it reads each file once. An include's `status` is `che
 `cycle` (the file it names includes the file the line is in, directly or through other files), `notRead` (includes
 weren't read: no `includes`, no path, or the web app), `limit` (one of the limits below was reached) or `unreadable`
 (a compiled file, or not text), and its `path` is the file found, relative to the script's folder. The check reads
-at most 8 MiB of a file and 32 MiB in all, follows 64 included files to a depth of 16 and looks up at most 1,024
-paths for them, keeps 1,000 entries in each list, follows at most 1,000 variables that hold member chains and 1,000
-that hold File objects (`truncated` is true when an entry or a variable was left out), and cuts the text it echoes
-from the script to 120 characters.
+at most 8 MiB of a file and 32 MiB in all, follows 64 included files to a depth of 16, looks up at most 1,024
+paths for them, and looks in the first 64 folders an `#includepath` line names, not counting
+empty names and names longer than 4,096 bytes. If the line names more than 64 such folders and the check finds the file in none of the folders it searches, the status is `limit`. A name the check
+does not follow stays `notFollowed`. A run also looks in the later folders. The check keeps 1,000 entries in each
+list, follows at most 1,000 variables that hold member chains and 1,000 that hold File objects (`truncated` is true
+when an entry or a variable was left out), and cuts the text it echoes from the script to 120 characters.
 
 File › Scripts › Check Script… picks a `.js`, `.mjs`, `.jsx`, `.jsxinc` or `.jsxbin` file and shows its report. File › Open and
 drag-and-drop show the report for those files too; the web app checks the script without its included files. Over
