@@ -458,6 +458,21 @@ const ROWS: &[Row] = &[
                 why: "it compares the setting with the one that the copy gets",
             },
             Keep {
+                file: "crates/flatten/src/art.rs",
+                function: "with_knockout_around",
+                why: "it compares the setting with the one that the copy gets",
+            },
+            Keep {
+                file: "crates/flatten/src/art.rs",
+                function: "shared_knockout",
+                why: "it gives a copy the setting of the page when nothing around the objects changes it",
+            },
+            Keep {
+                file: "crates/flatten/src/art.rs",
+                function: "knockout_changes",
+                why: "it compares the setting with what the shared method says for the object",
+            },
+            Keep {
                 file: "crates/flatten/src/place.rs",
                 function: "Places::new",
                 why: "it makes the frame of the page, and one beside it for the layers that the shared method leaves out",
