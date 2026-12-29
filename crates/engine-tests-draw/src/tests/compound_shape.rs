@@ -809,7 +809,7 @@ fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
             assert_eq!(out.len(), 1, "{what}");
             let mut strokes = 0;
             node(&s, out[0]).walk(&mut |n| {
-                strokes += n.appearance.items.iter().filter(|i| i.is_stroke() && i.visible() && !i.paint().is_none()).count();
+                strokes += n.appearance.items.iter().filter(|i| !i.is_fill() && i.visible() && !i.paint().is_none()).count();
             });
             assert_eq!(strokes, 0, "{what}: a stroke is left");
         }
