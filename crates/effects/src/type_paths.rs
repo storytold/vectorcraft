@@ -255,11 +255,21 @@ fn crosses_itself(path: &BezPath, checks: &mut usize) -> Option<bool> {
     Some(false)
 }
 
+/// How a stroke of a group or layer goes along the outlines of type.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GroupStroke {
+    None,
+    /// On paths that fills paint too, which keep the area of the fills.
+    Shared,
+    /// On paths that only the stroke paints.
+    StrokeOnly,
+}
+
 thread_local! {
     /// Do the fills and strokes of type that is outlined share a path ([`TypeOnOnePath`])?
     static ON_ONE_PATH: Cell<bool> = const { Cell::new(false) };
     /// Does a stroke of a group or layer go along the outlines of type ([`TypeOnOnePath::is_stroked`])?
-    static STROKED: Cell<bool> = const { Cell::new(false) };
+    static STROKED: Cell<GroupStroke> = const { Cell::new(GroupStroke::None) };
 }
 
 /// Until it is dropped, type outlined on this thread keeps its fills and strokes on one path when what
@@ -267,13 +277,13 @@ thread_local! {
 #[must_use = "it counts only while it is held"]
 pub struct TypeOnOnePath {
     was: bool,
-    was_stroked: bool,
+    was_stroked: GroupStroke,
     // Drop restores the settings on the thread that creates the guard.
     _thread: PhantomData<*const ()>,
 }
 
 impl TypeOnOnePath {
-    fn new(one: bool, stroked: bool) -> Self {
+    fn new(one: bool, stroked: GroupStroke) -> Self {
         Self { was: ON_ONE_PATH.replace(one), was_stroked: STROKED.replace(stroked), _thread: PhantomData }
     }
 
@@ -284,51 +294,70 @@ impl TypeOnOnePath {
 
     /// Leave type as it is without another of these around it, for art of its own such as a mask.
     pub fn separate() -> Self {
-        Self::new(false, false)
+        Self::new(false, GroupStroke::None)
     }
 
-    /// Keep the type in `n` on one path when `n` takes the paths of its members as shapes, the outside
-    /// of its letters when `n` has an own stroke that shows. Geometry effects that only place the
-    /// members let the own stroke take its outline separately.
+    /// Keep the type in `n` on one path when `n` takes its members as shapes. A stroke of `n` shares
+    /// their paths when its effects allow it.
     pub fn in_members_of(n: &Node) -> Self {
-        let stroked = crate::group::has_own_stroke(n) && (!crate::has_geometry(&n.appearance.effects) || effects_take_paths(n));
-        Self::with(takes_member_paths(n), stroked)
+        Self::sharing(takes_member_paths(n), shares_stroke(n))
     }
 
     /// Keep the type `id` of `doc` on one path when something it is in takes the paths of its members
-    /// as shapes, as [`Self::in_members_of`] says.
+    /// as shapes. The outlines replace the type, so an own stroke that shows on any of those objects
+    /// shares their paths, whatever its effects.
     pub fn under_ancestors_of(doc: &Document, id: NodeId) -> Self {
         let around = doc.ancestry(id).unwrap_or_default();
         let around: Vec<&Node> = around.iter().filter(|a| **a != id).filter_map(|a| doc.node(*a)).collect();
-        Self::with(around.iter().any(|n| takes_member_paths(n)), around.iter().any(|n| crate::group::has_own_stroke(n)))
+        Self::sharing(around.iter().any(|n| takes_member_paths(n)), around.iter().any(|n| crate::group::has_own_stroke(n)))
     }
 
     /// Keep all type on one path that a stroke of a group or layer goes along.
     pub(crate) fn stroked() -> Self {
-        Self::with(true, true)
+        Self::with(true, GroupStroke::StrokeOnly)
     }
 
     /// Keep the type that the effects of `owner` take, in it or `owner` itself, on one path when they
     /// reshape it ([`effects_take_paths`]). A stroke of `owner` itself then goes along what they make.
     pub(crate) fn under_effects_of(owner: &Node) -> Self {
         let takes_paths = effects_take_paths(owner);
-        Self::with(takes_paths, takes_paths && crate::group::has_own_stroke(owner))
+        Self::sharing(takes_paths, takes_paths && crate::group::has_own_stroke(owner))
     }
 
     /// Keep all type on one path when `one`, or while another of these does.
     pub(crate) fn when(one: bool) -> Self {
-        Self::with(one, false)
+        Self::with(one, GroupStroke::None)
     }
 
-    fn with(one: bool, stroked: bool) -> Self {
-        Self::new(one || ON_ONE_PATH.get(), stroked || STROKED.get())
+    fn sharing(one: bool, stroked: bool) -> Self {
+        Self::with(one, if stroked { GroupStroke::Shared } else { GroupStroke::None })
     }
 
-    /// Does a stroke of a group or layer go along the type outlined now? Its path is then the outside of
-    /// the letters ([`type_outline`]), as under a stroke of its own.
+    fn with(one: bool, stroked: GroupStroke) -> Self {
+        Self::new(one || ON_ONE_PATH.get(), stroked.max(STROKED.get()))
+    }
+
+    /// Does a stroke of a group or layer go along the type outlined now?
     pub fn is_stroked() -> bool {
-        STROKED.get()
+        STROKED.get() != GroupStroke::None
     }
+
+    /// Are these outlines for the stroke of a group or layer alone?
+    pub(crate) fn is_stroke_only() -> bool {
+        STROKED.get() == GroupStroke::StrokeOnly
+    }
+
+    /// Keep the font contours where the shared outline would change the fill region and the type
+    /// has no stroke of its own along the path.
+    pub(crate) fn shared_paths(paths: TypePaths, own_stroke: bool) -> TypePaths {
+        if STROKED.get() == GroupStroke::Shared && !own_stroke { paths.into_region() } else { paths }
+    }
+}
+
+/// Does a group stroke share the member paths? Geometry effects that only place the members let
+/// the stroke take a separate outline.
+fn shares_stroke(n: &Node) -> bool {
+    crate::group::has_own_stroke(n) && (!crate::has_geometry(&n.appearance.effects) || effects_take_paths(n))
 }
 
 impl Drop for TypeOnOnePath {

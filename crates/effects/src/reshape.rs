@@ -1879,12 +1879,13 @@ pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath 
     whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, t), &[]).into_fill()
 }
 
-/// [`glyph_outlines`] for the fills and strokes of a group or layer around the type: the outside of the
-/// letters when `stroked` or while a stroke goes along them ([`TypeOnOnePath::is_stroked`]).
+/// [`glyph_outlines`] for group paint. An own stroke of the type follows the outside when `stroked`.
+/// A shared group stroke uses that outside when it preserves the fill region.
 pub(crate) fn group_glyph_outlines(t: &vectorcraft_doc::TextObject, stroked: bool) -> kurbo::BezPath {
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
-    outline_of_all(&layout, &vectorcraft_text::decorations(&layout, db, t), stroked || TypeOnOnePath::is_stroked()).into_stroke()
+    let paths = outline_of_all(&layout, &vectorcraft_text::decorations(&layout, db, t), stroked || TypeOnOnePath::is_stroked());
+    TypeOnOnePath::shared_paths(paths, stroked).into_stroke()
 }
 
 /// [`group_glyph_outlines`] as one path for each run, as [`LetterOutlines`] has them: a stroke of the run
@@ -1893,9 +1894,10 @@ pub(crate) fn glyph_outlines_by_run(t: &vectorcraft_doc::TextObject, hidden: boo
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
     let around = TypeOnOnePath::is_stroked();
-    let stroked = (|style: &vectorcraft_doc::CharStyle| around || style.has_stroke() || (hidden && style.stroke_width > 0.0), false);
+    let own_stroke = |style: &vectorcraft_doc::CharStyle| style.has_stroke() || (hidden && style.stroke_width > 0.0);
+    let stroked = (|style: &vectorcraft_doc::CharStyle| around || own_stroke(style), false);
     let (runs, _) = collect_glyph_outlines(t, db, &layout, stroked, true, &|_| Ok::<_, Infallible>(())).unwrap_or_else(|never| match never {});
-    runs.into_iter().map(TypePaths::into_stroke).collect()
+    runs.into_iter().zip(&t.runs).map(|(paths, run)| TypeOnOnePath::shared_paths(paths, own_stroke(&run.style)).into_stroke()).collect()
 }
 
 /// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated
@@ -2003,8 +2005,9 @@ pub fn whole_type_outline_of(
     appearance: &Appearance,
 ) -> TypePaths {
     let outlines = outlines_stroke(&appearance.effects) || OutlinedMembers::on();
-    let stroked = TypeOnOnePath::is_stroked() || follows_a_stroke(if outlines { &appearance.items } else { items }, outlines);
-    outline_of_all(layout, bars, stroked)
+    let own_stroke = follows_a_stroke(if outlines { &appearance.items } else { items }, outlines);
+    let paths = outline_of_all(layout, bars, own_stroke || TypeOnOnePath::is_stroked());
+    TypeOnOnePath::shared_paths(paths, own_stroke)
 }
 
 /// The glyphs, ruby glyphs and `bars` of `layout`, with a stroke on them when `stroked`.
@@ -3109,18 +3112,20 @@ impl LetterOutlines {
         }
         // Hidden strokes keep the weights that an Outline Stroke effect takes ([`try_paint_run_piece`]).
         let hidden = n.extras().hidden_text_strokes;
-        // Type clips by the contours of its fonts. An Outline Stroke effect takes the outside of its
-        // letters, and so does a stroke of a group around it where the region stays the same.
+        // The type's own strokes follow the outside of the letters when they paint or an Outline
+        // Stroke effect reads them.
         let outside = drawn || outlines;
-        let stroked = |style: &vectorcraft_doc::CharStyle| around || (outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0)));
+        let own_run_stroke = |style: &vectorcraft_doc::CharStyle| outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0));
         let (below, above) = n.appearance.split_contents();
-        let own_stroked =
+        let own_stroke =
             if outlines { follows_a_stroke(&n.appearance.items, true) } else { follows_a_stroke(below, false) || follows_a_stroke(above, false) };
-        let (mut runs, mut all) = collect_glyph_outlines(t, db, layout, (stroked, around || (outside && own_stroked)), drawn, reserve)?;
-        if around && !outside {
-            runs = runs.into_iter().map(TypePaths::into_region).collect();
-            all = all.into_region();
+        let own_stroke = outside && own_stroke;
+        let stroked = (|style: &vectorcraft_doc::CharStyle| around || own_run_stroke(style), around || own_stroke);
+        let (mut runs, all) = collect_glyph_outlines(t, db, layout, stroked, drawn, reserve)?;
+        if around && !TypeOnOnePath::is_stroke_only() {
+            runs = runs.into_iter().zip(&t.runs).map(|(paths, run)| TypeOnOnePath::shared_paths(paths, own_run_stroke(&run.style))).collect();
         }
+        let all = TypeOnOnePath::shared_paths(all, own_stroke);
         Ok(Self { runs, all, followed, combined })
     }
 

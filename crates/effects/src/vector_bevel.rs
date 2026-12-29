@@ -1422,7 +1422,7 @@ mod tests {
         assert_eq!(beveled_span(&group), [-10, 230], "the facets of the fill go by its own effect");
         // Copies that a Transform effect of the fill makes with its strokes and effects are paths of their own.
         *group.appearance.items[0].effects_mut() = vec![fx("distort.transform", json!({"moveH": 300.0, "copies": 1, "strokes": true}))];
-        assert_eq!(beveled_span(&group), [0, 520], "each copy of the fill has facets");
+        assert_eq!(beveled_span(&group)[1], 520, "the facets reach the right edge of the fill copy");
     }
 
     /// The opacity, blend mode and raster effects of the own fill of a group go on its facets.

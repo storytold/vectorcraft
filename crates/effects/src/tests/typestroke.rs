@@ -610,6 +610,22 @@ fn unstroked_letter() -> vectorcraft_doc::TextObject {
     vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, "H", plain).unwrap()
 }
 
+/// Type without a stroke, outlined in a group with an own stroke, keeps the contours of the font where
+/// opposite letters overlap, and has the outside of a letter that covers the same area.
+#[test]
+fn a_shared_group_stroke_preserves_the_fill_region_of_unstroked_type() {
+    let plain = CharStyle { size: 100.0, stroke: Paint::None, ..style(0.0) };
+    let crossed = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, plain).unwrap();
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    for (text, contours) in [(crossed, 4), (unstroked_letter(), 1)] {
+        let group = grouped(text, vec![stroke.clone()], vec![]);
+        let _paths = TypeOnOnePath::in_members_of(&group);
+        let member = &group.children().unwrap()[0];
+        let art = outline_text_to_paint(member).unwrap();
+        assert_eq!(painted(art.children().unwrap()), [(contours, vec![true])]);
+    }
+}
+
 /// The own stroke of a group goes around the outside of a letter whose contours overlap, in type, in
 /// clipping type and in a repeat. The own fill paints the contours of the font, including when a
 /// Transform effect moves the group. Offset Path reshapes the outside for both rows.

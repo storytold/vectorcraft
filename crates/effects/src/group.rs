@@ -3615,9 +3615,8 @@ fn shapes_of_rows(
     if !paints(true) {
         return OwnPaintShapes { shapes: strokes(), strokes: None };
     }
-    let (start, charges) = (Charged::now(), RepeaterCharges::now());
+    let start = Charged::now();
     let shapes = fills();
-    charges.take_back();
     OwnPaintShapes { shapes, strokes: Some(start.again(strokes)) }
 }
 
@@ -3695,7 +3694,7 @@ fn shapes_in(doc: Option<&Document>, n: &Node, paint: Option<&SymbolNodes>) -> V
                 clip.into_iter().for_each(|c| push(doc, c, paint, out, live));
                 return;
             }
-            let outline = if crate::TypeOnOnePath::is_stroked() { crate::clip::clip_stroke_outline } else { crate::clip::clip_outline };
+            let outline = if crate::TypeOnOnePath::is_stroke_only() { crate::clip::clip_stroke_outline } else { crate::clip::clip_outline };
             out.extend(clip.and_then(|c| outline(c)).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)));
             return;
         }
@@ -4227,26 +4226,21 @@ fn draw_container_paint_members(
     pathfinder: bool,
     keep: fn(&AppearanceItem) -> bool,
 ) -> Option<Shapes> {
-    let separate = !crate::TypeOnOnePath::is_stroked()
+    let separate = !crate::TypeOnOnePath::is_stroke_only()
         && !crate::type_paths::effects_take_paths(owner)
         && owner.appearance.items.iter().any(|i| keep(i) && shows_stroke(i))
         && (crate::bake::holds_type(m) || vectorcraft_doc::live::subtree_has_live(m));
-    let stroke = separate.then(|| (m.clone(), Charged::now(), RepeaterCharges::now()));
+    let stroke = separate.then(|| (m.clone(), Charged::now()));
     draw_container_members(doc, owner, m, pathfinder);
-    let (mut stroke, before, uncharged) = stroke?;
-    let charged = RepeaterCharges::now();
-    uncharged.take_back();
-    let shapes = before.again(|| {
+    let (mut stroke, before) = stroke?;
+    Some(before.again(|| {
         {
             let _stroked = crate::TypeOnOnePath::stroked();
             draw_container_members(doc, owner, &mut stroke, pathfinder);
         }
         crate::reshape::reshape_leaves_as(&mut stroke, m.clone(), fx, &owner.appearance.effects, doc);
         member_stroke_shapes(doc, &stroke)
-    });
-    // The room that the drawn members left.
-    charged.take_back();
-    Some(shapes)
+    }))
 }
 
 /// Evaluate the container's members and retain its carried appearance for rendering and for

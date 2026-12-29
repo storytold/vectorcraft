@@ -270,22 +270,25 @@ fn crossed_type_in_a_moved_group_fills_as_on_the_canvas() {
 #[test]
 fn the_stroke_of_a_group_goes_around_the_outside_of_its_letters() {
     let _adding = adding_fonts();
-    let stroked = || {
+    let stroked = |effects: Vec<Effect>| {
         let bare = CharStyle { stroke: Paint::None, ..style(StrokeOf::Characters) };
         let mut s = placed(vectorcraft_text::test_fonts::overlap_type(ORIGIN, "H", bare).unwrap(), StrokeOf::Characters, 1.0);
         let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 3.0);
-        group_type(&mut s, vec![AppearanceItem::Fill(FillLayer::new(fill())), AppearanceItem::Stroke(stroke)], vec![]);
+        group_type(&mut s, vec![AppearanceItem::Fill(FillLayer::new(fill())), AppearanceItem::Stroke(stroke)], effects);
         s
     };
-    let live = stroked().doc().unwrap().doc.clone();
-    assert_shows(&live, [60, 65], 49, "the canvas");
-    for (format, read) in files(&live) {
-        assert_shows(&read, [60, 65], 49, format);
-    }
-    for command in ["effect.expandAppearance", "type.createOutlines"] {
-        let mut s = stroked();
-        s.execute(command, &json!({})).unwrap();
-        assert_shows(&s.doc().unwrap().doc, [60, 65], 49, command);
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true };
+    for (effects, inside, edge) in [(vec![], [60, 65], 49), (vec![moved], [80, 85], 69)] {
+        let live = stroked(effects.clone()).doc().unwrap().doc.clone();
+        assert_shows(&live, inside, edge, &format!("the canvas, {edge}"));
+        for (format, read) in files(&live) {
+            assert_shows(&read, inside, edge, &format!("{format}, {edge}"));
+        }
+        for command in ["effect.expandAppearance", "type.createOutlines"] {
+            let mut s = stroked(effects.clone());
+            s.execute(command, &json!({})).unwrap();
+            assert_shows(&s.doc().unwrap().doc, inside, edge, &format!("{command}, {edge}"));
+        }
     }
 }
 
