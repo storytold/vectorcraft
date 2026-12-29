@@ -5482,6 +5482,27 @@ fn the_art_of_an_instance_in_perspective_is_drawn_on_its_plane_with_its_effects(
     }
 }
 
+/// The Offset Path of a group's own fill runs before the plane too: the fill paints the offset square,
+/// projected, beside the square itself.
+#[test]
+fn the_effect_of_a_groups_own_fill_in_a_symbol_runs_before_the_plane() {
+    let mut painted = Node::group(NodeId(13), vec![Arc::new(square_at_100())]);
+    painted.appearance = black().into();
+    painted.appearance.items[0].effects_mut().push(offset_10());
+    let symbol = Node::group(NodeId(21), vec![Arc::new(painted)]);
+    let doc = doc_with_symbols(vec![("s", symbol.clone())]);
+    let art = crate::reshape::as_art(Some(&doc), &on_plane(instance_of(6, "s")), Some(&symbol)).unwrap();
+    let mut boxes = vec![];
+    art.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            boxes.extend(n.geometric_bounds());
+        }
+    });
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let want = [(90.0, 210.0), (100.0, 200.0)].map(|(low, high)| on_plane_box(Rect::new(low, low, high, high)));
+    assert!(matches!(boxes[..], [fill, square] if near(fill, want[0]) && near(square, want[1])), "{boxes:?}, not {want:?}");
+}
+
 /// The effects of a group and of an object in a symbol also run before the plane when an instance in
 /// perspective takes part in a Pathfinder operation, and when the instance in perspective is in another
 /// symbol or places another instance.

@@ -1,7 +1,3 @@
 # Live art in symbol instances in perspective
 
 A symbol instance on a perspective plane draws the live objects of its symbol on that plane: blends, envelopes, Repeats, placed documents and Intertwine groups. This includes the live objects inside a compound shape or inside a group with a Pathfinder, geometry or 3D effect. Exports write the same art.
-
-The geometry and Pathfinder effects of the groups, compound shapes and objects in the symbol run on the flat art, before the plane. A group with Offset Path, for example, grows by the same distance on every side, and the plane then draws the larger shape. This also applies when the instance is part of a Pathfinder operation, when an envelope bends it, when a 3D effect builds from it, and when print outlines its overprinting type. There are two exceptions. In print, when the active fill or stroke of the instance has a geometry effect, the groups that hold an object taking that effect run their own effects after the plane. Under a 3D effect, a group runs its own effects after the plane when it holds an object whose fill or stroke has a geometry effect, or a group with a fill or stroke of its own.
-
-A 3D effect on an object or group in the symbol builds its solid on the page, from the shapes that the plane draws. The effects of the objects inside that group, and of the groups around it, run before the plane. The effects in the same list as the 3D effect run on the page with it, in their order.

@@ -8631,12 +8631,14 @@ pub fn draw_print_members(art: &mut Node, n: &Node, doc: Option<&Document>, left
     if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return true;
     }
-    if shown_copies(art) > *left as u64 {
+    // The members that keep their effects make no copies here, so they are not counted.
+    let keeps = has_item_geometry(n);
+    if !keeps && shown_copies(art) > *left as u64 {
         return false;
     }
     let draw = || {
         let before = art.count_with_masks();
-        crate::group::in_symbol_of(n, || crate::group::members_before_plane(doc, art, false, has_item_geometry(n)));
+        crate::group::in_symbol_of(n, || crate::group::members_before_plane(doc, art, false, keeps));
         ((), art.count_with_masks().saturating_sub(before))
     };
     vectorcraft_doc::live::with_inner_placement_work(left, draw).is_some()

@@ -5357,9 +5357,29 @@ pub(crate) fn members_before_plane(doc: Option<&Document>, art: &mut Node, masks
             draw_solid_members(doc, art, masks);
         } else {
             draw_members(doc, art, masks);
+            if paints_apart(art) {
+                // The paths made for the fills and strokes of groups carry the effects of those.
+                draw_reshaped_paint(doc, art);
+                draw_members(doc, art, masks);
+            }
         }
     };
     without_places(|| three_d::keeping_three_d_members(draw));
+}
+
+/// Replace each visible group and layer in `n` that has a geometry effect on a fill or stroke of its own by
+/// art in which that fill or stroke is on paths, with its effects ([`evaluate_container`]), and then those
+/// in it. One with a 3D effect stays, with everything in it.
+fn draw_reshaped_paint(doc: Option<&Document>, n: &mut Node) {
+    let clip = n.clipping_path_index();
+    let stays = |c: &Node| !c.visible || !is_container(c) || crate::has_solid(c) || crate::has_revolve(c);
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && !stays(c)) {
+        let reshaped = c.appearance.items.iter().any(|i| draws(i) && crate::has_geometry(i.effects()));
+        if reshaped && let Some(art) = replaced(c, || evaluate_container(doc, c)) {
+            *c = Arc::new(art);
+        }
+        draw_reshaped_paint(doc, Arc::make_mut(c));
+    }
 }
 
 /// [`draw_solid_members`] of each visible group and layer in `n` that has a 3D effect, at any depth, the
