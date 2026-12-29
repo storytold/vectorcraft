@@ -7,6 +7,7 @@ use vectorcraft_engine_base::params::is_reading_saved_step;
 
 use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
+use super::clear_art::draws_nothing;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::{
     BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value, effects, json,
@@ -595,8 +596,7 @@ impl<'a> Painters<'a> {
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
-        // A layer at 0% opacity prints nothing, but on a knockout page it removes the art below it.
-        for layer in d.layers.iter().filter(|l| l.opacity > 0.0 || d.page_knockout) {
+        for layer in d.layers.iter().filter(|l| !draws_nothing(l, d.page_knockout)) {
             out.add(layer, transparent, None);
         }
         out.columns = tiers(&out.art, |r| (r.x0, r.x1 - r.x0));

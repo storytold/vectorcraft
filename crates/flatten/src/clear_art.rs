@@ -10,7 +10,7 @@ use super::{Arc, Document, Node, NodeId, NodeKind};
 /// Whether `n` is at 0% opacity and removes no art below it. In a knockout group, or on a page that is one
 /// (`in_knockout`), it removes that art at any opacity, unless its opacity and mask define its knockout
 /// shape ([`Node::knockout_shape`]).
-pub(super) fn draws_nothing(n: &Node, in_knockout: bool) -> bool {
+pub fn draws_nothing(n: &Node, in_knockout: bool) -> bool {
     n.opacity <= 0.0 && (!in_knockout || n.knockout_shape)
 }
 

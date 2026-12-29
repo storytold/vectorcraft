@@ -16054,7 +16054,8 @@ with one in front, the object has the bounds it has without the effects around i
 than an export writes is measured without its effects. A clipping mask around an object does not cut the bounds of
 that object. The art of a top layer at 0% opacity is not counted, because
 EPS export and print output do not flatten it. Exports to PDF 1.3, PDF/X-1a and PDF/X-3 leave it out, unless Knockout
-Group is on for the page. An object, group or sublayer at 0% opacity is not counted either, and does not make the art
+Group is on for the page and Opacity & Mask Define Knockout Shape is off for the layer.
+An object, group or sublayer at 0% opacity is not counted either, and does not make the art
 below it count, unless `object.flattenTransparency` counts it as transparency. The report on the whole document measures
 the group around it without it, and exports that flatten transparency leave it out. Paths made into guides are not counted.
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. The report takes a layer in

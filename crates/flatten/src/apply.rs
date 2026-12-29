@@ -26,7 +26,7 @@ use super::analysis::{
     outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece, painted_clips, reach,
     region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
-use super::clear_art::{drawn_root, without_clear_art};
+use super::clear_art::{drawn_root, draws_nothing, without_clear_art};
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, clipped,
     grown_clip, painted_outline, smooth_region,
@@ -4064,9 +4064,9 @@ pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<
     let keys = o.see_through_keys().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     let mut d = drawn.into_owned();
-    // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency flattens its
-    // art, on a knockout page (`draws_unseen`).
-    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || (o.no_transparency.is_some() && d.page_knockout));
+    // A file without transparency flattens a layer at 0% opacity when it knocks out art below it.
+    let knockout = o.no_transparency.is_some() && d.page_knockout;
+    let draws = |l: &Node| l.visible && !draws_nothing(l, knockout);
     let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
     let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
     let (mut changed, mut tiles) = (0, HashSet::new());
@@ -5410,10 +5410,9 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     changed
 }
 
-/// Whether `l`, a layer at the top of the document, is visible at 0% opacity and its art changes nothing:
-/// on a knockout page (`page_knockout`) that art still removes what is below it.
+/// Whether `l` is a visible top layer at 0% opacity that knocks out no art below it.
 fn draws_unseen(l: &Node, page_knockout: bool) -> bool {
-    l.visible && !l.is_template() && l.opacity <= 0.0 && !page_knockout
+    l.visible && !l.is_template() && draws_nothing(l, page_knockout)
 }
 
 /// Take the art of `l`, a layer that [`draws_unseen`] or a sublayer at 0% opacity, out of it, with its

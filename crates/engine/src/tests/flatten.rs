@@ -881,9 +881,9 @@ fn a_layer_at_no_opacity_leaves_the_type_below_it_in_a_file_without_transparency
     }
 }
 
-/// When Knockout Group is on for the page, the art of a top layer at 0% opacity removes the art below it. A
-/// flattening for a file without transparency draws that hole as the canvas does. When it is off, the art
-/// below stays whole.
+/// When Knockout Group is on for the page and the layer's knockout shape ignores its opacity, a top
+/// layer at 0% opacity removes the art below it. A file without transparency draws the same hole as
+/// the canvas. With Knockout Group off, the art below stays whole.
 #[test]
 fn a_layer_at_no_opacity_leaves_a_hole_in_the_art_below_it_on_a_knockout_page() {
     let _settings = settings_lock();
@@ -911,6 +911,28 @@ fn a_layer_at_no_opacity_leaves_a_hole_in_the_art_below_it_on_a_knockout_page() 
             assert_eq!(colors, [inside, [0, 0, 255]], "knockout {knockout}, {what}: under the layer, beside it");
         }
     }
+}
+
+/// A layer whose opacity defines its knockout shape leaves the type below it intact at 0% opacity.
+#[test]
+fn a_layer_at_no_opacity_with_an_empty_knockout_shape_leaves_type_intact() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 80, "text": "Hi", "size": 48}))["id"].as_u64().unwrap();
+    let red = rect(&mut s, 10.0, 30.0, 100.0, 80.0, "#ff0000");
+    let layer = move_to_layer_above(&mut s, &[red]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.page_knockout = true;
+    let above = doc.node_mut(layer).unwrap();
+    above.opacity = 0.0;
+    above.knockout_shape = true;
+
+    let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+    let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
+    assert!(flat.node(NodeId(text)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))));
+    assert!(flat.node(layer).is_some_and(|n| n.children().is_some_and(Vec::is_empty)));
+    let file = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    assert!(file.pixels == picture(&s).pixels, "the flattened page draws as the canvas does");
 }
 
 /// The kinds of art that [`unseen_art_over_type`] puts over type.
