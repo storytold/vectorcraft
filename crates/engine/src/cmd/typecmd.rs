@@ -1287,6 +1287,7 @@ fn art_without_type(d: &Document, mut art: Vec<NodeId>) -> Vec<NodeId> {
 
 /// Type `n`, whose paint is now art of its own, goes on clipping unpainted as object `clip`. With
 /// geometry effects of its own (`reshaped`), off a plane, it keeps them for its run paths to carry live.
+/// Its visible Crop Marks are part of that paint ([`Node::clip_paint`]), so it does not keep those.
 fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_plane: bool) -> Result<()> {
     let unpainted = if !reshaped {
         without_paint(n)
@@ -1297,6 +1298,7 @@ fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_p
         items.retain(|i| !i.is_fill());
         let mut unpainted = without_paint(&unstroked);
         (unpainted.appearance.items, unpainted.appearance.effects) = (items, n.appearance.effects.clone());
+        unpainted.appearance.effects.retain(|e| !e.visible || e.id != vectorcraft_render::effects::CROP_MARKS);
         unpainted
     } else {
         return Ok(());
