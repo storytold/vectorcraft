@@ -714,7 +714,7 @@ fn bends_tiles(n: &Node) -> bool {
 }
 
 /// The symbols that object `n` draws the art of: an instance's, and those of type's inline graphics.
-fn symbols_shown(n: &Node) -> impl Iterator<Item = &str> {
+pub(super) fn symbols_shown(n: &Node) -> impl Iterator<Item = &str> {
     let (instance, text) = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => (Some(symbol.as_str()), None),
         NodeKind::Text(t) => (None, Some(t)),
