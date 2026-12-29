@@ -1419,3 +1419,37 @@ fn transform_stack_order_rejects_unknown_values() {
     assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "above"}})).is_ok());
     assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "below"}})).is_ok());
 }
+
+#[test]
+fn transform_apply_without_stack_order_leaves_brushed_strokes_unsplit() {
+    let setup = || {
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let nid = NodeId(id);
+        let stroke_idx = s
+            .edit("Brushed stroke only", |d, _| {
+                let n = d.node_mut(nid).unwrap();
+                n.appearance.items.retain(|i| !i.is_fill());
+                n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+                Ok(n.appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(_))).unwrap())
+            })
+            .unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        (s, nid, stroke_idx)
+    };
+
+    // Object-level effect.apply without stackOrder.
+    let (mut s, nid, _) = setup();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 10}})).unwrap();
+    let n = s.doc().unwrap().doc.node(nid).unwrap();
+    assert!(n.appearance.effects[0].params.get("stackOrder").is_none(), "object effect should omit stackOrder");
+    assert!(!effects::has_transform_art(n), "brushed object without stackOrder stays unsplit");
+
+    // Stroke row effect.apply without stackOrder.
+    let (mut s, nid, stroke_idx) = setup();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": stroke_idx, "params": {"copies": 2, "moveH": 10}})).unwrap();
+    let n = s.doc().unwrap().doc.node(nid).unwrap();
+    assert!(n.appearance.items[stroke_idx].effects()[0].params.get("stackOrder").is_none(), "stroke row effect should omit stackOrder");
+    assert!(!effects::has_transform_art(n), "brushed stroke row without stackOrder stays unsplit");
+}

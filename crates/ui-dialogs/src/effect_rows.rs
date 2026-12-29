@@ -95,7 +95,7 @@ pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         Param::new("patterns", lbl!("Transform Patterns"), ParamKind::bool(false)),
         Param::new("strokes", lbl!("Scale Strokes & Effects"), ParamKind::bool(false)),
         Param::new("copies", lbl!("Copies:"), ParamKind::int(Some(0), Some(1000), 0)),
-        Param::new("stackOrder", lbl!("Stacking Order:"), ParamKind::radio(stack_order, None)).options_in_row(),
+        Param::new("stackOrder", lbl!("Stacking Order:"), ParamKind::radio(stack_order, Some("below".into()))).options_in_row(),
         Param::new("reflectX", lbl!("Reflect X"), ParamKind::bool(false)),
         Param::new("reflectY", lbl!("Reflect Y"), ParamKind::bool(false)),
         Param::new("random", lbl!("Random"), ParamKind::bool(false)),
