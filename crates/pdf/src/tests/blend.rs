@@ -1563,11 +1563,18 @@ fn blending_warp_pieces_knock_out_the_pieces_below() {
 }
 
 /// Pieces that all have one blend mode blend with the art below the warped image and not with each other,
-/// on the canvas and in the PDF opened again. The file has them in one group with that blend mode and no
-/// PDF knockout group.
+/// on the canvas and in the PDF opened again. When the warped image is isolated, they do not blend with that
+/// art either, nor when it is over a green square in a knockout group that is isolated. The file has them in
+/// one group with that blend mode, and no PDF knockout group for a warped image that is alone.
 #[test]
 fn warp_pieces_with_one_blend_mode_are_one_blending_group() {
-    for (alpha, upper_want, lower_want) in [(255, [200, 0, 0], [0, 200, 0]), (128, [227, 127, 0], [127, 227, 0])] {
+    for (isolated, over_square, alpha, upper_want, lower_want) in [
+        (false, false, 255, [200, 0, 0], [0, 200, 0]),
+        (false, false, 128, [227, 127, 0], [127, 227, 0]),
+        (true, false, 255, [200, 0, 200], [0, 200, 200]),
+        (true, false, 128, [227, 127, 100], [127, 227, 100]),
+        (true, true, 255, [200, 0, 200], [0, 200, 200]),
+    ] {
         for masked in [false, true] {
             let mut d = Document::new(100.0, 100.0);
             add(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 100.0), (1.0, 1.0, 0.0)));
@@ -1576,9 +1583,16 @@ fn warp_pieces_with_one_blend_mode_are_one_blending_group() {
             (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
             let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
+            if over_square {
+                let mut square = rect(Rect::new(0.0, 0.0, 100.0, 100.0), (0.0, 0.6, 0.0));
+                (square.id, group.id) = (d.alloc_id(), d.alloc_id());
+                group = Node::group(NodeId(0), vec![square.into(), group.into()]);
+                group.knockout = vectorcraft_doc::Knockout::On;
+            }
+            group.isolate = isolated;
             add(&mut d, group);
-            let case = format!("alpha {alpha}, masked {masked}");
-            assert!(!text(&d).contains("/Ktrue"), "{case}");
+            let case = format!("isolated {isolated}, over a square {over_square}, alpha {alpha}, masked {masked}");
+            assert!(over_square || !text(&d).contains("/Ktrue"), "{case}");
             let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
             for (what, drawn) in [("canvas", &d), ("file", &back)] {
                 let image = vectorcraft_testkit::raster::render_artboard(drawn);
@@ -1607,6 +1621,28 @@ fn opaque_warp_pieces_beside_another_object_take_no_soft_masks() {
         group.knockout = vectorcraft_doc::Knockout::On;
         add(&mut d, group);
         assert_eq!(text(&d).contains("/Luminosity"), alpha < 255, "alpha {alpha}");
+    }
+}
+
+/// With downsampling on, a piece of an image with a half-transparent pixel away from the overlap stays in the
+/// soft mask of the piece below it: resampling can move that transparency.
+#[test]
+fn downsampling_keeps_soft_masks_for_warp_pieces_of_a_partly_transparent_image() {
+    let mut d = Document::new(20.0, 20.0);
+    let pixels = image::RgbaImage::from_fn(20, 20, |x, y| image::Rgba([0, 0, 200, if (x, y) == (19, 0) { 128 } else { 255 }]));
+    let mut members = warped_pieces(&mut d, &pixels, false);
+    let mut square = rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0));
+    square.id = d.alloc_id();
+    members.push(square);
+    let mut group = Node::group(NodeId(0), members.into_iter().map(std::sync::Arc::new).collect());
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    for (method, masked) in [(Downsample::None, false), (Downsample::Bicubic, true)] {
+        let mut options = PdfOptions::uncompressed();
+        let c = &mut options.settings.compression;
+        (c.color.downsample, c.gray.downsample, c.mono.downsample) = (method, method, method);
+        let file = String::from_utf8_lossy(&export(&d, &options).unwrap()).replace(' ', "");
+        assert_eq!(file.contains("/Luminosity"), masked, "resampled {masked}");
     }
 }
 
