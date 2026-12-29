@@ -2215,14 +2215,14 @@ file-filter	Templates	Шаблоны
 	Join the lines of each paragraph	Соединять строки каждого абзаца
 	Join Tool	Инструмент «Соединение»
 	Justification…	Выключка…
-	Justify all lines	Выключить все строки
+	Justify all lines	Выровнять все строки по ширине
 	Align Top	Выровнять по верху
 	Align Center	Выровнять по середине
 	Align Bottom	Выровнять по низу
 	Justify Vertically	Выключка по вертикали
-	Justify with last line aligned center	Выключить с последней строкой по центру
-	Justify with last line aligned left	Выключить с последней строкой по левому краю
-	Justify with last line aligned right	Выключить с последней строкой по правому краю
+	Justify with last line aligned center	Выровнять по ширине, последнюю строку по центру
+	Justify with last line aligned left	Выровнять по ширине, последнюю строку по левому краю
+	Justify with last line aligned right	Выровнять по ширине, последнюю строку по правому краю
 	Keep a link to an image file instead of only embedding it	Сохранять связь с файлом изображения вместо простого внедрения
 	Keep both sides the same width	Сохранять одинаковую ширину обеих сторон
 	Keep Formatting	Сохранять форматирование
