@@ -1896,6 +1896,9 @@ mod tests {
         let fps = panel.rect("\u{2013} fps").center();
         right_click(&mut panel, fps);
         assert_eq!(panel.count_named(SETTING), 0, "a right-click on a timing opens no menu");
+        // The pointer position moves to where the timings were. A readout under the mouse pointer runs in every frame, so
+        // the mouse leaves the bar first.
+        panel.frame_with(vec![egui::Event::PointerGone]);
 
         panel.app().run("prefs.set", json!({"key": KEY, "value": false})).unwrap();
         panel.frame();
