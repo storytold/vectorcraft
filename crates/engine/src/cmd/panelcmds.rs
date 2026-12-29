@@ -1297,8 +1297,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     let mut result = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
-    if let Some(kerning) = p.get("kerning") {
-        result["kerning"] = kerning.clone();
+    if let Some(kerning) = super::typecmd::kerning_result(p) {
+        result["kerning"] = kerning;
     }
     Ok(result)
 }

@@ -1903,8 +1903,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(w) = super::fonts::set_font_warning(set) {
         out["warning"] = json!(w);
     }
-    if let Some(kerning) = p.get("kerning") {
-        out["kerning"] = kerning.clone();
+    if let Some(kerning) = super::typecmd::kerning_result(p) {
+        out["kerning"] = kerning;
     }
     Ok(out)
 }

@@ -208,7 +208,8 @@ fn a_number_past_its_limit_is_refused_and_a_saved_step_uses_the_limit() {
         (
             ids.square,
             "object.repeater.make",
-            json!({"ids": [ids.square, ids.text]}),
+            // A live call without `resizeChangesCount` takes it from the preferences and records it in the step.
+            json!({"ids": [ids.square, ids.text], "resizeChangesCount": false}),
             vec![
                 ("scaleMin", json!(-1), json!(0), "from 0 to 1000, not -1"),
                 ("scaleMax", json!(1001), json!(1000), "from 0 to 1000, not 1001"),
@@ -316,6 +317,8 @@ fn transform_again_repeats_a_saved_scale_past_the_limit_at_the_limit() {
 fn a_flare_stored_with_an_opacity_past_the_limit_stays_editable() {
     let (mut s, ids) = artwork();
     let id = NodeId(ids.flare);
+    // A flare with a stored opacity past the limit is drawn at the limit.
+    s.execute("shape.editFlare", &json!({"ids": [ids.flare], "opacity": 100})).unwrap();
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     doc.node_mut(id).unwrap().extras_mut().flare.as_deref_mut().unwrap().params["opacity"] = json!(150);
     s.execute("shape.editFlare", &json!({"ids": [ids.flare], "rings": 3})).unwrap();

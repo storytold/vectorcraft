@@ -1588,6 +1588,18 @@ pub(crate) const LEADINGS: (f64, f64) = (0.1, 5000.0);
 /// The tracking and kerning a command takes, in 1/1000 em.
 pub(crate) const CHAR_SPACINGS: (f64, f64) = (*vectorcraft_doc::text::CHAR_SPACING.start(), *vectorcraft_doc::text::CHAR_SPACING.end());
 
+/// The `kerning` in a command's result: the one `p` gives, or the nearest limit for a number past it, which is
+/// what a saved step sets.
+pub(super) fn kerning_result(p: &Value) -> Option<Value> {
+    let given = p.get("kerning")?;
+    let (lo, hi) = CHAR_SPACINGS;
+    Some(match given.as_f64() {
+        // The limits are whole numbers, and the result has them as such.
+        Some(v) if !(lo..=hi).contains(&v) => json!(v.clamp(lo, hi) as i64),
+        _ => given.clone(),
+    })
+}
+
 /// The horizontal and vertical scales a command takes, in percent.
 pub(crate) const CHAR_SCALES: (f64, f64) = (*vectorcraft_doc::text::CHAR_SCALE.start(), *vectorcraft_doc::text::CHAR_SCALE.end());
 

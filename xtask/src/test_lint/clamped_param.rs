@@ -9,13 +9,15 @@
 //! literal key. It follows the methods of [`KEEPS_VALUE`], a `?`, arithmetic inside parentheses
 //! (`(number_or(…)? / 100.0).clamp(0.0, 1.0)`), and a closure that limits its own parameter
 //! (`.map(|v| v.max(0.0))`), unless the closure gave the parameter another number or checked it with a
-//! function of [`CHECKS`] before. It does not follow a value into a local or another function.
+//! function of [`CHECKS`] before. It does not follow a value into a local or another function, nor past a
+//! closure that makes another value from its parameter (`.map(|list| list.len())`). A limited number that
+//! is only compared is not reported.
 
 use super::flow::{Span, arguments, receiver, unborrowed};
 use super::loops::shipped;
 use super::{
-    File, Hit, Rule, calls_at, closure_params_end, contains, enclosing_open, is_assignment, is_ident, matching, skip_turbofish, skip_ws, split_args,
-    statement_end, words,
+    File, Hit, Rule, calls_at, closure_params_end, contains, enclosing_open, inner_binding, is_assignment, is_ident, let_binding, matching,
+    skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
 /// Where the engine's commands read their params.
@@ -124,14 +126,7 @@ fn clamped(m: &[u8], (mut start, mut end): Span) -> Option<usize> {
                     if let Some(clamp) = arguments.iter().find_map(|&argument| clamped_in_closure(m, argument)) {
                         return Some(clamp);
                     }
-                    // `.map(|v| in_range(v, …))`: the methods after it get a checked number. `.map(|_| …)` can read
-                    // the param again, and the other value of `map_or` can be unchecked. The closure of
-                    // `unwrap_or_else` gets an error, not the number.
-                    if matches!(method, "and_then" | "map")
-                        && let Some((name, body)) = arguments.last().and_then(|&argument| closure(m, argument))
-                        && words(m, name, body.0, body.1).into_iter().any(|at| !is_field(m, at))
-                        && !unchecked(m, name, body)
-                    {
+                    if arguments.last().is_some_and(|&argument| ends_number(m, method, argument)) {
                         return None;
                     }
                 }
@@ -154,6 +149,33 @@ fn clamped(m: &[u8], (mut start, mut end): Span) -> Option<usize> {
     }
 }
 
+/// Whether the methods after `method` no longer get the param's unchecked number, because the last
+/// argument of `method` checks the number or makes another value from it.
+fn ends_number(m: &[u8], method: &str, argument: Span) -> bool {
+    // The closure of `unwrap_or_else` gets an error, not the number.
+    if !matches!(method, "and_then" | "map" | "map_or" | "map_or_else") {
+        return false;
+    }
+    let Some(v) = closure(m, argument) else {
+        // `.map(Vec::len)`
+        let (from, to) = unborrowed(m, argument);
+        let path = &m[from..to];
+        let last = path.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+        return !path.starts_with(b"|") && !path.starts_with(b"move ") && !keeps_number(&path[last..]);
+    };
+    // `.map(|v| in_range(v, …))` gives a checked number. `.map(|_| …)` can read the param again, and the
+    // other value of `map_or` can be unchecked.
+    let checked = matches!(method, "and_then" | "map") && !v.uses.is_empty() && !v.unchecked(m, v.body);
+    // `|v| if v.is_finite() { v } else { 0.0 }` can still give the number.
+    let another = |&used: &usize| makes_another(m, used + v.name.len(), v.body.1) || computed_from(m, v.body.0, used);
+    checked || !v.uses.is_empty() && v.uses.iter().all(another)
+}
+
+/// Whether the function or method `called` gives the number it gets, or one made from it.
+fn keeps_number(called: &[u8]) -> bool {
+    matches!(called, b"from" | b"Some" | b"Ok") || KEEPS_VALUE.iter().any(|name| name.as_bytes() == called)
+}
+
 /// Whether the word before the parenthesis at `open` is a keyword, so that no function is called.
 fn after_keyword(m: &[u8], open: usize) -> bool {
     let before = m[..open].trim_ascii_end();
@@ -161,21 +183,72 @@ fn after_keyword(m: &[u8], open: usize) -> bool {
     matches!(&before[from..], b"return" | b"in" | b"if" | b"match" | b"else")
 }
 
-/// The name of the one parameter of a closure, and its body. `None` for any other argument.
-fn closure(m: &[u8], argument: Span) -> Option<(&[u8], Span)> {
+/// The one parameter of a closure.
+struct Parameter<'a> {
+    name: &'a [u8],
+    /// The body of the closure.
+    body: Span,
+    /// Where the body names the parameter. A field and another binding with the same name are left out.
+    uses: Vec<usize>,
+}
+
+impl Parameter<'_> {
+    /// Where the code in `from..to` names the parameter.
+    fn uses_in(&self, (from, to): Span) -> impl Iterator<Item = usize> + '_ {
+        self.uses.iter().copied().filter(move |at| (from..to).contains(at))
+    }
+
+    /// Whether the code reads the parameter anywhere but in the arguments of a function of [`CHECKS`].
+    /// A block in the arguments can leave before the check, so what it reads counts as unchecked.
+    fn unchecked(&self, m: &[u8], (from, to): Span) -> bool {
+        let checks = |open: usize| {
+            let ends_at_open =
+                |check: &&str| words(m, check.as_bytes(), from, open).last().is_some_and(|&call| skip_ws(m, call + check.len()) == open);
+            m[open] == b'(' && CHECKS.iter().any(ends_at_open)
+        };
+        let checked = |at: usize| {
+            std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open))
+                .take_while(|&open| open >= from && m[open] != b'{')
+                .any(checks)
+        };
+        self.uses_in((from, to)).any(|at| !checked(at))
+    }
+}
+
+/// Whether the `name` at `at` in a closure's body is another binding than the closure's parameter: the
+/// parameter of an inner closure, or a name in the pattern of a `for`, a match arm or a `let`. A plain
+/// `let v = …` is left to [`replaced`], which reads the number it gives.
+fn shadowed(body: &[u8], name: &[u8], at: usize) -> bool {
+    let in_pattern = |at: usize| {
+        let start = skip_ws(body, at + "let".len());
+        let start = if body[start..].starts_with(b"mut ") { skip_ws(body, start + "mut ".len()) } else { start };
+        words(body, name, start, start + name.len()).is_empty()
+    };
+    inner_binding(body, &String::from_utf8_lossy(name), at).is_some() || let_binding(body, name, at).is_some_and(in_pattern)
+}
+
+/// The one parameter of a closure. `None` for any other argument.
+fn closure(m: &[u8], argument: Span) -> Option<Parameter<'_>> {
     let (from, to) = unborrowed(m, argument);
     let bar = if m[from..to].starts_with(b"move ") { skip_ws(m, from + "move ".len()) } else { from };
     let end = (m.get(bar) == Some(&b'|')).then(|| closure_params_end(m, bar, to))??;
     let name = m[bar + 1..end].split(|&c| c == b':').next()?.trim_ascii();
     let name = name.strip_prefix(b"mut ").map_or(name, <[u8]>::trim_ascii_start);
-    (!name.is_empty() && name.iter().all(|&c| is_ident(c))).then_some((name, (end + 1, to)))
+    if name.is_empty() || !name.iter().all(|&c| is_ident(c)) {
+        return None;
+    }
+    let from = end + 1;
+    let mut uses = words(m, name, from, to);
+    uses.retain(|&at| !is_field(m, at) && !shadowed(&m[from..to], name, at - from));
+    Some(Parameter { name, body: (from, to), uses })
 }
 
 /// The end of the call with which a closure limits its own parameter: `|v| v.clamp(1.0, 500.0)`. A
 /// limited number that is only compared (`|v| v == v.clamp(0.0, 1.0)`) does not count, nor does one that
 /// another method makes from the parameter (`|list| list.len().min(9)`).
 fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
-    let (name, (from, to)) = closure(m, argument)?;
+    let v = closure(m, argument)?;
+    let (from, to) = v.body;
     let limits = calls_at(m, from, to).into_iter().filter(|(_, called, method)| *method && LIMITS.contains(&called.as_str()));
     limits.into_iter().find_map(|(at, called, _)| {
         let open = skip_ws(m, at + called.len());
@@ -184,10 +257,8 @@ fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
             return None;
         }
         let number = receiver(m, at);
-        let same = words(m, name, number.0, number.1)
-            .into_iter()
-            .any(|used| !is_field(m, used) && !makes_another(m, used + name.len(), number.1) && !computed_from(m, number.0, used));
-        (same && unchecked(m, name, number) && !replaced(m, name, (from, at)) && !compared(m, (number.0, close + 1))).then_some(close)
+        let same = v.uses_in(number).any(|used| !makes_another(m, used + v.name.len(), number.1) && !computed_from(m, number.0, used));
+        (same && v.unchecked(m, number) && !replaced(m, &v, (from, at)) && !compared(m, (number.0, close + 1))).then_some(close)
     })
 }
 
@@ -202,14 +273,14 @@ fn makes_another(m: &[u8], end: usize, to: usize) -> bool {
 }
 
 /// Whether the parameter at `at` is an argument of a call after `from` that computes another value from
-/// it, such as `area(points)`. A conversion (`f64::from(v)`) gives the same number.
+/// it, such as `area(points)`. A conversion (`f64::from(v)`) and `Some(v)` give the same number.
 fn computed_from(m: &[u8], from: usize, at: usize) -> bool {
     let opens = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= from);
     opens.filter(|&open| m[open] == b'(' && !after_keyword(m, open)).any(|open| {
         let before = m[..open].trim_ascii_end();
         let start = before.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
         let called = std::str::from_utf8(&before[start..]).unwrap_or_default();
-        !called.is_empty() && called != "from" && ![&KEEPS_VALUE[..], &LIMITS, &CHECKS].iter().any(|names| names.contains(&called))
+        !called.is_empty() && !keeps_number(called.as_bytes()) && !LIMITS.contains(&called) && !CHECKS.contains(&called)
     })
 }
 
@@ -219,28 +290,15 @@ fn is_field(m: &[u8], at: usize) -> bool {
     before.ends_with(b".") && !before.ends_with(b"..")
 }
 
-/// Whether the code reads the local `name` anywhere but in the arguments of a function of [`CHECKS`].
-/// A block in the arguments can leave before the check, so what it reads counts as unchecked.
-fn unchecked(m: &[u8], name: &[u8], (from, to): Span) -> bool {
-    let checks = |open: usize| {
-        let ends_at_open = |check: &&str| words(m, check.as_bytes(), from, open).last().is_some_and(|&call| skip_ws(m, call + check.len()) == open);
-        m[open] == b'(' && CHECKS.iter().any(ends_at_open)
-    };
-    let checked = |at: usize| {
-        std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= from && m[open] != b'{').any(checks)
-    };
-    words(m, name, from, to).into_iter().any(|at| !is_field(m, at) && !checked(at))
-}
-
-/// Whether a statement of the closure body `from..at` gives the local `name` a number that is not made
+/// Whether a statement of the closure body `from..at` gives the parameter `v` a number that is not made
 /// from its own unchecked one, on every way to `at`: `v = defaults.width;` or `let v = in_range(v, …)?;`.
 /// A statement in a block that ends before `at` may not run, so it does not count.
-fn replaced(m: &[u8], name: &[u8], (from, at): Span) -> bool {
-    words(m, name, from, at).into_iter().any(|used| {
+fn replaced(m: &[u8], v: &Parameter<'_>, (from, at): Span) -> bool {
+    v.uses_in((from, at)).any(|used| {
         let before = m[..used].trim_ascii_end();
         let before = before.strip_suffix(b" mut").map_or(before, <[u8]>::trim_ascii_end);
         let declares = before.strip_suffix(b"let").filter(|start| !start.last().is_some_and(|&c| is_ident(c)));
-        let after = skip_ws(m, used + name.len());
+        let after = skip_ws(m, used + v.name.len());
         // `let v: f64 = …`
         let typed = declares.is_some() && m.get(after) == Some(&b':');
         let eq = if typed { after + m[after..at].iter().take_while(|&&c| c != b'=').count() } else { after };
@@ -251,13 +309,30 @@ fn replaced(m: &[u8], name: &[u8], (from, at): Span) -> bool {
         }
         let end = statement_end(m, eq);
         let block = enclosing_open(m, used).filter(|&open| open >= from).and_then(|open| matching(m, open));
-        end <= at && block.is_some_and(|close| close > at) && !unchecked(m, name, (eq + 1, end))
+        end <= at && block.is_some_and(|close| close > at) && !v.unchecked(m, (eq + 1, end))
     })
 }
 
-/// Whether `==`, `!=` or an order comparison has the expression as an operand.
+/// The end of the methods and the `as` conversions after `end`: of `.min(1.0) as f32` after `v.max(0.0)`.
+fn chain_end(m: &[u8], mut end: usize) -> usize {
+    loop {
+        let at = skip_ws(m, end);
+        let word = |from: usize| from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
+        if m[at..].starts_with(b"as ") {
+            end = word(skip_ws(m, at + "as ".len()));
+        } else if m.get(at) == Some(&b'.') {
+            let open = skip_turbofish(m, skip_ws(m, word(skip_ws(m, at + 1))));
+            let Some(close) = matching(m, open).filter(|_| m[open] == b'(') else { return end };
+            end = close + 1;
+        } else {
+            return end;
+        }
+    }
+}
+
+/// Whether `==`, `!=` or an order comparison has the expression, with the methods after it, as an operand.
 fn compared(m: &[u8], (from, to): Span) -> bool {
-    let (mut from, mut to) = (from, to);
+    let (mut from, mut to) = (from, chain_end(m, to));
     while let Some(open) = m[..from].trim_ascii_end().len().checked_sub(1)
         && m[open] == b'('
         && m.get(skip_ws(m, to)) == Some(&b')')
@@ -269,7 +344,7 @@ fn compared(m: &[u8], (from, to): Span) -> bool {
         {
             break;
         }
-        (from, to) = (open, skip_ws(m, to) + 1);
+        (from, to) = (open, chain_end(m, skip_ws(m, to) + 1));
     }
     let before = String::from_utf8_lossy(&m[..from]);
     let after = String::from_utf8_lossy(&m[to..]);
@@ -335,6 +410,13 @@ mod tests {
             "    let k = number_given(p, \"k\", C)?.map(|v| (v / bounds.width()).clamp(0.0, 1.0));",
             "    let k = p.get(\"k\").map(|v| v.as_number().and_then(Number::as_f64).unwrap_or(0.0).clamp(0.0, 1.0));",
             "    let k = number_given(p, \"k\", C)?.map(|v| f64::from(v).max(0.0));",
+            "    let r = number_or(p, \"radius\", 0.0, C)?.max(0.0).min(1.0);",
+            "    let r = number_or(p, \"radius\", 0.0, C)?.max(0.0).min(1.0) as f32;",
+            "    let k = p.get(\"k\").and_then(|v| v.as_f64()).map(f64::abs).and_then(|v| Some(v / 100.0)).map(|v| v.clamp(0.0, 1.0));",
+            "    let k = p.get(\"k\").map(|v| v.as_f64().ok_or_else(|| bad(C, \"k\"))).transpose()?.unwrap_or(0.0).clamp(0.0, 1.0);",
+            "    let k = number_given(p, \"k\", C)?.map(|v| if v.is_finite() { v } else { 0.0 }).unwrap_or(0.0).clamp(0.0, 1.0);",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { let _f = |v: f64| v.abs(); v.clamp(0.0, 1.0) });",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { for v in 0..3 { draw(v); } v.clamp(0.0, 1.0) });",
         ] {
             assert_eq!(in_command(body), 1, "{body}");
         }
@@ -371,6 +453,18 @@ mod tests {
             "    let k = number_given(p, \"k\", C)?.map(|v| in_range(v, \"k\", UNIT, C)).transpose()?.unwrap_or(0.5).clamp(0.05, 0.95);",
             "    let c = scaled(number_or(p, \"c\", 0.0, C)? / 2.0).clamp(0.0, 1.0);",
             "    let t = stop.get(\"offset\").and_then(Value::as_f64).map(|t| t.clamp(0.0, 1.0));",
+            "    if number_or(p, \"radius\", 0.0, C)?.max(0.0).min(1.0) != radius { return Ok(()); }",
+            "    if number_or(p, \"radius\", 0.0, C)?.max(0.0).min(1.0) as f32 != radius { return Ok(()); }",
+            "    if (number_or(p, \"radius\", 0.0, C)?.max(0.0)).min(1.0) != radius { return Ok(()); }",
+            "    let inside = number_given(p, \"k\", C)?.map(|k| k.max(0.0).min(1.0) == k);",
+            "    let n = p.get(\"ids\").and_then(Value::as_array).map(|a| a.len()).map(|n| n.min(9));",
+            "    let n = p.get(\"ids\").and_then(|v| v.as_array()).map(Vec::len).map(|n| n.min(9));",
+            "    let n = p.get(\"ids\").map_or(0, |a| count(a)).min(9);",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { let _f = |v: f64| v.clamp(0.0, 1.0); in_range(v, \"k\", UNIT, C) });",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { let _f = |v: f64| v.abs(); in_range(v, \"k\", UNIT, C) }).transpose()?.map(|v| v.min(0.9));",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { for v in sizes { draw(v.max(1.0)); } in_range(v, \"k\", UNIT, C) });",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { match size { Some(v) => draw(v.max(1.0)), None => {} } in_range(v, \"k\", UNIT, C) });",
+            "    let k = number_given(p, \"k\", C)?.map(|v| { if let Some(v) = size { draw(v.max(1.0)); } in_range(v, \"k\", UNIT, C) });",
         ] {
             assert_eq!(in_command(body), 0, "{body}");
         }
