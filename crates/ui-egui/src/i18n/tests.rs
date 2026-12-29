@@ -1062,8 +1062,7 @@ fn language_command_sets_the_preference() {
 }
 
 /// Every `tl!("…")` and `tl_later!("…")` literal and every literal given to `tr` ([`tr_literals_in`]) in the sources of
-/// this crate and of the dialogs' crate, each file read up to its first inline test module, and the browser app's
-/// ([`web_templates`]).
+/// this crate and of the dialogs' crate, inline test modules aside, and the browser app's ([`web_templates`]).
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
     let mut literals = std::collections::BTreeSet::new();
     for code in interface_sources() {
@@ -1097,8 +1096,8 @@ fn interface_sources() -> Vec<String> {
     files.into_iter().filter(|(path, _)| !path.ends_with("lib.rs")).map(|(_, code)| code).collect()
 }
 
-/// The path and the text of each Rust file in `dirs` and the folders in them, each read up to its first inline test
-/// module. Test files and `tests` folders are left out.
+/// The path and the text of each Rust file in `dirs` and the folders in them, without inline test modules. Test files and
+/// `tests` folders are left out.
 fn rust_sources(dirs: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, String)> {
     let mut files = vec![];
     let mut stack = dirs;
@@ -1112,7 +1111,7 @@ fn rust_sources(dirs: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, Strin
                 }
             } else if name.ends_with(".rs") && !name.starts_with("tests") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                files.push((path, without_test_module(&text).to_string()));
+                files.push((path, without_test_modules(&text)));
             }
         }
     }
@@ -1427,7 +1426,7 @@ fn undo_sources(dir: &std::path::Path) -> Vec<String> {
                 }
             } else if name.ends_with(".rs") && !name.starts_with("tests") && !name.ends_with("_tests.rs") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                out.push(without_comments(without_test_module(&text)));
+                out.push(without_comments(&without_test_modules(&text)));
             }
         }
     }
@@ -2455,7 +2454,7 @@ fn untranslated_report_includes_mesh_conversion_refusals() {
 fn banner_and_recovery_messages_are_translated_in_every_complete_catalog() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/cmd/addons/cutting/banner.rs");
     let code = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut messages = source_messages(without_test_module(&code), &[("bad(", 1)], &std::collections::BTreeMap::new());
+    let mut messages = source_messages(&without_test_modules(&code), &[("bad(", 1)], &std::collections::BTreeMap::new());
     assert!(messages.len() >= 11, "scan found only {} banner messages: {messages:?}", messages.len());
     let recovery = "{saving} failed: {e}";
     assert!(message_literals_in(&["ui-egui"]).contains(recovery), "the scan skips {recovery:?}");
@@ -3131,17 +3130,28 @@ fn quoted(app: &mut App, quote: char) {
     }
 }
 
-/// The scan stops at a test module whose `cfg` is `test` or `all(test, …)`, and reads on past a
-/// declaration of a test file and a module that is not only for tests.
+/// The scan leaves out each test module whose `cfg` is `test` or `all(test, …)`, also when more attributes or a `pub`
+/// stand before its `mod`, and reads the code after it. It reads a declaration of a test file and a module that is not
+/// only for tests.
 #[test]
 fn message_scan_skips_test_modules_with_any_test_cfg() {
-    let code = "fn a() {}\n#[cfg(test)]\nmod tests_x;\n#[cfg(any(test, feature = \"x\"))]\nmod extra {}\nfn b() {}\n";
-    for module in ["#[cfg(test)]\nmod tests {", "#[cfg(all(test, not(target_arch = \"wasm32\")))]\nmod tests {", "#[cfg(all( test , unix))] mod t {"]
-    {
-        let text = format!("{code}{module} fn c() {{}} }}\n");
-        assert_eq!(without_test_module(&text), code, "{module}");
+    let code = concat!(
+        "fn a() {}\n#[cfg(test)]\nmod tests_x;\n#[cfg(test)]\n#[cfg(unix)]\npub(crate) mod tests_y;\n",
+        "#[cfg(any(test, feature = \"x\"))]\nmod extra {}\nfn b() {}\n",
+    );
+    for module in [
+        "#[cfg(test)]\nmod tests {",
+        "#[cfg(all(test, not(target_arch = \"wasm32\")))]\nmod tests {",
+        "#[cfg(all( test , unix))] mod t {",
+        "#[cfg(test)]\n#[cfg(not(target_arch = \"wasm32\"))]\n#[allow(dead_code, reason = \"a ] here\")]\nmod tests {",
+        "#[cfg(test)]\npub mod tests {",
+        "#[cfg(test)]\n#[cfg(unix)]\npub(crate) mod tests {",
+    ] {
+        let test = format!("{module} fn c() {{ '}}'; \"}}\"; r#\"}}\"\"#; }} // }} isn't \"the end\n/* }} \" */ }}\n");
+        assert_eq!(without_test_modules(&format!("{code}{test}")), format!("{code}\n"), "{module}");
+        assert_eq!(without_test_modules(&format!("{code}{test}fn d() {{}}\n{test}")), format!("{code}\nfn d() {{}}\n\n"), "{module}");
     }
-    assert_eq!(without_test_module(code), code);
+    assert_eq!(without_test_modules(code), code);
 }
 
 /// The scan reads the refusals `script.run`'s `param(msg)` gives, and not the arguments of a type's
@@ -3460,12 +3470,12 @@ fn marked_literals_in(names: &[&str], markers: &[&'static str]) -> std::collecti
                 // Control replies are English protocol data, never status-bar messages
                 // (see i18n's module contract). Engine messages are scanned in their own crates.
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                files.push((path, text));
+                files.push((path, without_test_modules(&text)));
             }
         }
     }
     let crate_of = |path: &std::path::Path| names.iter().copied().find(|c| path.starts_with(crates.join(c))).unwrap_or("");
-    let declared: Vec<_> = files.iter().map(|(path, text)| (crate_of(path), str_consts(without_test_module(text)))).collect();
+    let declared: Vec<_> = files.iter().map(|(path, text)| (crate_of(path), str_consts(text))).collect();
     let mut by_crate: std::collections::BTreeMap<&str, std::collections::BTreeMap<String, Vec<String>>> = std::collections::BTreeMap::new();
     let mut everywhere: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for (krate, consts) in &declared {
@@ -3482,7 +3492,7 @@ fn marked_literals_in(names: &[&str], markers: &[&'static str]) -> std::collecti
         let helpers: Vec<_> =
             ERROR_HELPERS.iter().filter(|(c, _, _)| path.starts_with(crates.join(c))).map(|&(_, call, before)| (call, before)).collect();
         let consts = scoped_consts(own, crate_consts.get(krate).unwrap_or(&none), &none);
-        out.extend(marked_source_messages(without_test_module(text), markers, &helpers, &consts));
+        out.extend(marked_source_messages(text, markers, &helpers, &consts));
     }
     out
 }
@@ -3879,9 +3889,20 @@ fn without_strings(code: &str) -> String {
     out
 }
 
-/// Source up to its inline test module (`#[cfg(test)] mod tests {`, or a `cfg(all(test, …))` one);
-/// declarations of test files (`#[cfg(test)] mod tests_x;`) don't end it.
-fn without_test_module(text: &str) -> &str {
+/// Source without its inline test modules (`#[cfg(test)] mod tests {`, or a `cfg(all(test, …))` one), wherever they
+/// stand in the file; declarations of test files (`#[cfg(test)] mod tests_x;`) stay.
+fn without_test_modules(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((at, open)) = inline_test_module(rest) {
+        out.push_str(&rest[..at]);
+        rest = &rest[block_end(rest, open)..];
+    }
+    out + rest
+}
+
+/// Where the first inline test module in `text` starts, and where its `{` is.
+fn inline_test_module(text: &str) -> Option<(usize, usize)> {
     for (at, m) in text.match_indices("#[cfg(") {
         let rest = &text[at + m.len()..];
         let Some(end) = rest.find(")]") else { continue };
@@ -3889,14 +3910,52 @@ fn without_test_module(text: &str) -> &str {
         if cond != "test" && !cond.starts_with("all(test,") {
             continue;
         }
-        let after = rest[end + 2..].trim_start();
-        if let Some(rest) = after.strip_prefix("mod ")
-            && rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start().starts_with('{')
-        {
-            return &text[..at];
+        let Some(named) = after_attributes(&rest[end + 2..]).strip_prefix("mod ") else { continue };
+        let body = named.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
+        if body.starts_with('{') {
+            return Some((at, text.len() - body.len()));
         }
     }
-    text
+    None
+}
+
+/// `item` from its keyword on, past its attributes (`#[cfg(unix)]`) and its visibility (`pub`, `pub(crate)`).
+fn after_attributes(item: &str) -> &str {
+    let mut rest = item.trim_start();
+    while let Some(attribute) = rest.strip_prefix("#[") {
+        rest = attribute[top_level(attribute).1..].trim_start_matches(']').trim_start();
+    }
+    let Some(shown) = rest.strip_prefix("pub") else { return rest };
+    let shown = shown.strip_prefix('(').and_then(|within| within.split_once(')')).map_or(shown, |(_, after)| after);
+    shown.trim_start()
+}
+
+/// Where the block whose `{` is at `text[open]` ends, past the braces in its literals and comments; the end of `text`
+/// when the block is not closed.
+fn block_end(text: &str, open: usize) -> usize {
+    let (mut depth, mut i) = (0usize, open);
+    while let Some(c) = text[i..].chars().next() {
+        if let Some(end) = (c == '"' || c == '\'').then(|| quoted_end(text, i)).flatten() {
+            i = end;
+            continue;
+        }
+        if text[i..].starts_with("//") {
+            i = text[i..].find('\n').map_or(text.len(), |n| i + n);
+            continue;
+        }
+        if text[i..].starts_with("/*") {
+            i = block_comment_end(text, i);
+            continue;
+        }
+        i += c.len_utf8();
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 1 => return i,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 /// The text of a string literal whose opening quote was just read, escapes resolved as Rust resolves
