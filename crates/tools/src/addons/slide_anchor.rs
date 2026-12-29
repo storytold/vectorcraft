@@ -20,25 +20,36 @@ const SIZE: f32 = 7.0;
 
 /// An anchor that can slide.
 #[derive(Clone, Debug, PartialEq)]
-struct Grip {
+struct AnchorHit {
     id: NodeId,
     subpath: usize,
     anchor: usize,
     p: Point,
+}
+
+/// The pressed anchor and its original path, kept for the entire drag.
+struct Grip {
+    hit: AnchorHit,
     /// The subpath as it was.
     sp: SubPath,
+    tangent_stops: Option<TangentStops>,
+}
+
+struct TangentStops {
+    angle_bits: u64,
+    stops: Vec<f64>,
 }
 
 #[derive(Default)]
 pub struct SlideAnchorTool {
-    hover: Option<Grip>,
+    hover: Option<Point>,
     /// The anchor being dragged and how far along.
     drag: Option<(Grip, f64)>,
 }
 
 /// The anchor of an editable path (in isolation mode, one in the isolated object) nearest `p` within
 /// the point tolerance that can slide.
-fn grip_at(cx: &ToolContext, p: Point) -> Option<Grip> {
+fn hit_at<'a>(cx: &'a ToolContext, p: Point) -> Option<(AnchorHit, &'a SubPath)> {
     let (tol, editable) = (cx.point_tol(), cx.editable_in_isolation());
     let mut best: Option<(f64, NodeId, usize, usize, Point)> = None;
     cx.doc.walk(|n| {
@@ -52,16 +63,24 @@ fn grip_at(cx: &ToolContext, p: Point) -> Option<Grip> {
         }
     });
     let (_, id, subpath, anchor, at) = best?;
-    let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?.clone();
-    Some(Grip { id, subpath, anchor, p: at, sp })
+    let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?;
+    Some((AnchorHit { id, subpath, anchor, p: at }, sp))
 }
 
 /// How far along a drag to `p` takes `g`: with Shift, to the nearest place where the tangent is at
 /// a multiple of 45° from the constrain angle.
-fn slide_to(cx: &ToolContext, g: &Grip, p: Point, mods: Mods) -> f64 {
-    let t = slide_t_at(&g.sp, g.anchor, p).unwrap_or(0.0);
-    let stops = if mods.shift { slide_stops(&g.sp, g.anchor, cx.constrain_angle) } else { vec![] };
-    stops.into_iter().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
+fn slide_to(cx: &ToolContext, g: &mut Grip, p: Point, mods: Mods) -> f64 {
+    let t = slide_t_at(&g.sp, g.hit.anchor, p).unwrap_or(0.0);
+    if !mods.shift {
+        return t;
+    }
+    let angle_bits = cx.constrain_angle.to_bits();
+    let measure = || TangentStops { angle_bits, stops: slide_stops(&g.sp, g.hit.anchor, cx.constrain_angle) };
+    let stops = g.tangent_stops.get_or_insert_with(measure);
+    if stops.angle_bits != angle_bits {
+        *stops = measure();
+    }
+    stops.stops.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
 }
 
 impl Tool for SlideAnchorTool {
@@ -76,19 +95,19 @@ impl Tool for SlideAnchorTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Move => {
-                self.hover = grip_at(cx, ev.pos);
+                self.hover = hit_at(cx, ev.pos).map(|(hit, _)| hit.p);
                 vec![]
             }
             PointerKind::Down => {
-                let Some(g) = grip_at(cx, ev.pos) else { return vec![] };
+                let Some((hit, sp)) = hit_at(cx, ev.pos) else { return vec![] };
                 self.hover = None;
-                self.drag = Some((g, 0.0));
+                self.drag = Some((Grip { hit, sp: sp.clone(), tangent_stops: None }, 0.0));
                 vec![Action::Begin(LABEL.into())]
             }
             PointerKind::Drag | PointerKind::Up => {
-                let Some((g, _)) = self.drag.take() else { return vec![] };
-                let t = slide_to(cx, &g, ev.pos, ev.mods);
-                let params = json!({ "id": g.id.0, "subpath": g.subpath, "anchor": g.anchor, "t": t });
+                let Some((mut g, _)) = self.drag.take() else { return vec![] };
+                let t = slide_to(cx, &mut g, ev.pos, ev.mods);
+                let params = json!({ "id": g.hit.id.0, "subpath": g.hit.subpath, "anchor": g.hit.anchor, "t": t });
                 let preview = Action::Preview("addon.pathtools.slideAnchor".into(), params);
                 if ev.kind == PointerKind::Drag {
                     self.drag = Some((g, t));
@@ -116,8 +135,8 @@ impl Tool for SlideAnchorTool {
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         let anchor = |p, filled| Overlay::Anchor { p, color: BLUE, filled, size: SIZE };
         match (&self.drag, &self.hover) {
-            (Some((g, _)), _) => vec![anchor(g.p, false)],
-            (None, Some(g)) => vec![anchor(g.p, true)],
+            (Some((g, _)), _) => vec![anchor(g.hit.p, false)],
+            (None, Some(p)) => vec![anchor(*p, true)],
             (None, None) => vec![],
         }
     }
@@ -219,7 +238,7 @@ mod tests {
         );
         d.insert(Some(l), 0, Node::path(id, PathData::single(sp.clone()), Appearance::default_art())).unwrap();
         let (sel, p) = (Selection::default(), paint());
-        let cx = cx(&d, &sel, &p);
+        let mut cx = cx(&d, &sel, &p);
         let mut t = SlideAnchorTool::default();
         t.pointer(&cx, &ev(PointerKind::Down, 100.0, 100.0));
         let mut shifted = ev(PointerKind::Drag, 140.0, 105.0);
@@ -228,5 +247,14 @@ mod tests {
         let Some(Action::Preview(_, params)) = drag.first() else { panic!("{drag:?}") };
         let at = params["t"].as_f64().unwrap();
         assert!((at - 0.5).abs() < 1e-6, "half way round a symmetric quarter turn: {at}");
+        assert_eq!(t.pointer(&cx, &shifted), drag, "repeated Shift drag uses the same stops");
+        cx.constrain_angle = 22.5;
+        let raw = slide_t_at(&sp, 1, shifted.pos).unwrap();
+        let expected = slide_stops(&sp, 1, cx.constrain_angle).into_iter().min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs())).unwrap_or(raw);
+        let changed = t.pointer(&cx, &shifted);
+        assert!(matches!(changed.as_slice(), [Action::Preview(_, p)] if p["t"].as_f64() == Some(expected)));
+        shifted.mods.shift = false;
+        let plain = t.pointer(&cx, &shifted);
+        assert!(matches!(plain.as_slice(), [Action::Preview(_, p)] if p["t"].as_f64() == Some(raw)));
     }
 }

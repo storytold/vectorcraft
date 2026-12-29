@@ -7,25 +7,32 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_dxf::model::EntityRecord;
 use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::node::SAVE_LIMITS;
+use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
-    Symbol, TextObject,
+    Symbol, TextObject, cancel,
 };
 
 use super::ImportOptions;
 use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Shade, Span, TextItem};
 use super::hatch::{Grad, Second};
-use super::reader::{Drawing, LayoutDef, block_name};
-use crate::{CAP_HEIGHT, MAX_NEST};
+use super::parts::{CANCELED, CHUNK_MEMORY, Parts};
+use super::reader::{self, Drawing, LayoutDef, block_name};
+use super::xref::not_drawn;
+use crate::dwg::NO_MEMORY;
+use crate::{CAP_HEIGHT, MAX_NEST, cap_height};
 
 /// Points per millimetre.
 const PT_PER_MM: f64 = 72.0 / 25.4;
 /// The stroke weight of lineweight 0 (CAD apps draw it one device pixel wide), in points.
 const THINNEST: f64 = 0.25;
-/// The most objects an import makes.
+/// The most objects an import makes. This limit and the ones below of what an import makes or looks at
+/// hold for one chunk of the drawing ([`Most`]).
 const MAX_NODES: usize = if cfg!(test) { 100_000 } else { 2_000_000 };
 /// The most block work an import does, whatever it produces: one per insert copy drawn, and one
 /// per item of the block looked at for it (art on hidden layers too), and the same for each block
@@ -48,6 +55,17 @@ const MAX_DASH_VALUES: usize = if cfg!(test) { 1_000 } else { 4_000_000 };
 /// The most bytes of text, font names and symbol names an import copies into objects (a block's
 /// text and name are copied for every placement).
 const MAX_TEXT_BYTES: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+/// The most bytes of multiline text an import measures to tell whether its lines fit their column.
+const MAX_COLUMN_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
+/// Past the limits of one chunk, how many times the import checks the free memory while it makes as much
+/// again.
+const MEMORY_CHECKS: usize = 8;
+/// How many times the limits of an import the items of a drawing read in batches may take before they
+/// are drawn. It is more than once because an item that draws nothing, such as an image without a file,
+/// leaves its share to the ones after it.
+const KEPT_ITEMS: usize = 2;
+/// How many records are converted between checks for free memory.
+pub(super) const HELD_BATCH: usize = 4096;
 /// The longest font family a text style may name; a longer one is not a font, and is set in the
 /// default.
 const MAX_FAMILY_BYTES: usize = 256;
@@ -58,12 +76,19 @@ pub(crate) const MAX_EXTENT: f64 = 4.0e6;
 const MAX_SYMBOL_EXTENT: f64 = MAX_EXTENT * 1e12;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
-const TOO_MANY: &str = "the drawing has more than 2,000,000 objects: the rest are left out";
-const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: the rest are left out";
+pub(super) const TOO_MANY: &str = "the drawing has more than 2,000,000 objects for each 64 MB of it: the rest are left out";
+const UNGROUPED: &str = "the drawing has 2,000,000 objects for each 64 MB of it: the parts of some leaders and multilines are not grouped";
+const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points for each 64 MB of it: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
 const TOO_SMALL: &str = "block copies drawn too small to place are left out";
-const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
+const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names for each 64 MB of it: the rest are left out";
+const TOO_LARGE_TO_SAVE: &str =
+    "the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format, or import less of it";
+const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
+const UNCHECKED_COLUMNS: &str =
+    "some multiline text is not compared with the width its drawing wraps it to: only 1 MB in all for each 64 MB of the drawing is";
+const PLOT_LOST: &str = "art on layers that do not print is merged with art on layers that do, and loses that setting";
 const NO_IMAGE_FILE: &str = "images that name no image file are left out";
 const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are left out";
 const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
@@ -73,6 +98,10 @@ const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
 /// the file is read.
 const IMAGE_KEY: &str = "dxf-image-";
 
+/// An object, with the number of the entity it is a part of ([`Item::entity`]). Every object of a
+/// drawing goes through a list of these, so they hold it by reference.
+type Part = (Option<u32>, Arc<Node>);
+
 /// How a path paints.
 #[derive(Clone, Copy)]
 enum Look<'g> {
@@ -80,6 +109,8 @@ enum Look<'g> {
     Line,
     /// Filled with its color.
     Fill,
+    /// Filled with its color by the non-zero rule.
+    Solid,
     /// Filled with a gradient hatch's gradient.
     Gradient(&'g Grad),
     /// Pattern hatch lines: stroked without the linetype; `dots` take round caps.
@@ -140,7 +171,7 @@ enum TrailKey {
 
 /// Objects, path elements, dash lengths and text bytes taken from the import's limits.
 #[derive(Clone, Copy, Debug, Default)]
-struct Cost {
+pub(super) struct Cost {
     nodes: usize,
     elements: usize,
     dash_values: usize,
@@ -167,13 +198,135 @@ impl Cost {
     }
 }
 
+/// The least that `it` takes from the limits if it is drawn.
+fn item_cost(it: &Item) -> Cost {
+    let own = Cost { nodes: 1, ..Cost::default() };
+    match &it.geom {
+        Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => Cost { elements: bp.elements().len(), ..own },
+        Geom::Text(t) => Cost { text_bytes: t.text.len(), ..own },
+        Geom::Insert(insert) => insert.attribs.iter().fold(own, |cost, it| cost.plus(item_cost(it))),
+        Geom::Image(_) => own,
+    }
+}
+
+/// The art of a layout in drawing units.
+#[derive(Default)]
+struct Art {
+    items: Vec<Item>,
+    /// How many of the items are in `bounds`.
+    measured: usize,
+    /// The copies of blocks that were left out past the limits and are not in `bounds` yet.
+    left_out: Vec<LeftOut>,
+    /// Where each block with one linear part is in `left_out`.
+    places: HashMap<(String, [u64; 4]), usize>,
+    /// Of the items, and of those left out past the limits.
+    bounds: Option<Rect>,
+    /// The cost of the layout items retained by [`Build::add_art`].
+    cost: Cost,
+}
+
+/// How many differently turned or scaled copies of blocks that are left out of a drawing read in batches
+/// are kept before the art up to them is measured.
+const MAX_LEFT_OUT: usize = if cfg!(test) { 100 } else { 100_000 };
+
+/// Copies of one block, turned and scaled alike, that a drawing read in batches has no room for. They
+/// still place the drawing.
+struct LeftOut {
+    /// How many items were kept before the first of them.
+    before: usize,
+    block: String,
+    /// The first four numbers of their transforms.
+    linear: [f64; 4],
+    /// The box of the points that they are moved to.
+    offsets: Rect,
+}
+
+impl Art {
+    /// Notes where the copies that `insert` makes of its block are, without looking at the block: the
+    /// blocks are converted once all the entities are, in the order they are in, as for a drawing in
+    /// memory. The limit on the copies of array inserts then leaves out the same ones.
+    fn leave_out(&mut self, insert: InsertItem) {
+        let InsertItem { block, cells, .. } = insert;
+        let parts = |cell: &Affine| {
+            let [a, b, c, d, x, y] = cell.as_coeffs();
+            ([a, b, c, d], Point::new(x, y))
+        };
+        for alike in cells.chunk_by(|a, b| parts(a).0 == parts(b).0) {
+            let Some(first) = alike.first() else { continue };
+            let (linear, at) = parts(first);
+            let offsets = alike.iter().fold(Rect::from_points(at, at), |all, cell| all.union_pt(parts(cell).1));
+            let next = self.left_out.len();
+            let place = *self.places.entry((block.clone(), linear.map(f64::to_bits))).or_insert(next);
+            match self.left_out.get_mut(place) {
+                Some(kept) => kept.offsets = kept.offsets.union(offsets),
+                None => self.left_out.push(LeftOut { before: self.items.len(), block: block.clone(), linear, offsets }),
+            }
+        }
+    }
+}
+
+/// A drawing as a document.
+pub(super) struct Built {
+    pub document: Document,
+    /// What was approximated or left out.
+    pub warnings: Vec<String>,
+    /// Why the drawing was fitted, when it couldn't come in at the scale asked for.
+    pub refused: Option<String>,
+}
+
+/// The most of each thing that all the chunks of a drawing may make or look at.
+struct Most {
+    nodes: usize,
+    visits: usize,
+    shape_work: usize,
+    reach_kept: usize,
+    elements: usize,
+    dash_values: usize,
+    text_bytes: usize,
+    column_bytes: usize,
+}
+
+impl Most {
+    fn of(chunks: Chunks) -> Self {
+        Self {
+            nodes: chunks.count(MAX_NODES),
+            visits: chunks.count(MAX_VISITS),
+            shape_work: chunks.count(MAX_SHAPE_WORK),
+            reach_kept: chunks.count(MAX_REACH_KEPT),
+            elements: chunks.count(MAX_ELEMENTS),
+            dash_values: chunks.count(MAX_DASH_VALUES),
+            text_bytes: chunks.count(MAX_TEXT_BYTES),
+            column_bytes: chunks.count(MAX_COLUMN_BYTES),
+        }
+    }
+}
+
+/// The warning about items that take `cost`, when that is more than [`KEPT_ITEMS`] times `most`.
+fn past_kept(cost: Cost, most: &Most) -> Option<&'static str> {
+    let limits = [
+        (cost.nodes > most.nodes.saturating_mul(KEPT_ITEMS), TOO_MANY),
+        (cost.elements > most.elements.saturating_mul(KEPT_ITEMS), TOO_MANY_POINTS),
+        (cost.text_bytes > most.text_bytes.saturating_mul(KEPT_ITEMS), TOO_MUCH_TEXT),
+    ];
+    limits.into_iter().find_map(|(past, warning)| past.then_some(warning))
+}
+
 pub(crate) struct Build<'d, 'a> {
     d: &'d Drawing<'a>,
     o: &'d ImportOptions,
+    most: Most,
+    /// How often the free memory was checked ([`Build::keep_within_memory`]).
+    memory_checks: usize,
+    /// Why the art of a referenced drawing couldn't be read. Nothing more is made then ([`Build::check`]).
+    failed: Option<String>,
     conv: Converter,
     doc: Document,
     /// Block items by upper-case name.
     blocks: HashMap<String, Rc<Vec<Item>>>,
+    /// What the items of the layout and of `blocks` take ([`item_cost`]).
+    held_cost: Cost,
+    /// What the items of `blocks` kept since memory was short take ([`Build::keeps_batch`]).
+    short_cost: Cost,
     bounds: HashMap<String, Option<Rect>>,
     sensitive: HashMap<String, bool>,
     /// Symbol names by block, what it inherits, the scale its art is drawn at (the bits of
@@ -240,6 +393,8 @@ pub(crate) struct Build<'d, 'a> {
     /// Dash lengths and text bytes kept so far.
     dash_values: usize,
     text_bytes: usize,
+    /// Bytes of text measured so far to compare its lines with their column.
+    column_bytes: usize,
     warnings: Vec<String>,
 }
 
@@ -282,9 +437,14 @@ impl<'d, 'a> Build<'d, 'a> {
         Self {
             d,
             o,
-            conv: Converter::new(d.regions.clone()),
+            most: Most::of(Chunks::default()),
+            memory_checks: 0,
+            failed: None,
+            conv: Converter::new(d.refs.clone(), d.hidden_layers(), d.referenced_blocks()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
+            held_cost: Cost::default(),
+            short_cost: Cost::default(),
             bounds: HashMap::new(),
             sensitive: HashMap::new(),
             symbols: HashMap::new(),
@@ -318,8 +478,16 @@ impl<'d, 'a> Build<'d, 'a> {
             elements: 0,
             dash_values: 0,
             text_bytes: 0,
+            column_bytes: 0,
             warnings: vec![],
         }
+    }
+
+    /// Allows the drawing the limits of one chunk for each of its `chunks`.
+    pub fn in_chunks(mut self, chunks: Chunks) -> Self {
+        self.most = Most::of(chunks);
+        self.conv.set_chunks(chunks);
+        self
     }
 
     fn warn(&mut self, w: &str) {
@@ -328,18 +496,113 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
-    /// Take `bytes` of text from [`MAX_TEXT_BYTES`]; false (with a warning) when they don't fit.
-    fn charge_text(&mut self, bytes: usize) -> bool {
-        match self.text_bytes.checked_add(bytes).filter(|t| *t <= MAX_TEXT_BYTES) {
-            Some(t) => {
-                self.text_bytes = t;
-                true
-            }
-            None => {
-                self.warn(TOO_MUCH_TEXT);
-                false
+    /// Keeps to the limits of one chunk from here on when more was made and the memory runs out: what is
+    /// past them is left out with a warning, as in a drawing of one chunk. `more` objects are about to be made.
+    /// The memory is checked past those limits only ([`MEMORY_CHECKS`]).
+    fn keep_within_memory(&mut self, more: usize) {
+        let nodes = self.nodes.saturating_add(more);
+        let past = nodes > MAX_NODES || self.elements > MAX_ELEMENTS || self.text_bytes > MAX_TEXT_BYTES || self.dash_values > MAX_DASH_VALUES;
+        if !past || self.conv.chunks == Chunks::default() {
+            return;
+        }
+        let made = (nodes / (MAX_NODES / MEMORY_CHECKS))
+            .saturating_add(self.elements / (MAX_ELEMENTS / MEMORY_CHECKS))
+            .saturating_add(self.text_bytes / (MAX_TEXT_BYTES / MEMORY_CHECKS))
+            .saturating_add(self.dash_values / (MAX_DASH_VALUES / MEMORY_CHECKS));
+        if made > self.memory_checks {
+            self.memory_checks = made;
+            if need_memory(0).is_err() {
+                self.conv.keep_to_one_chunk();
+                self.follow_chunks();
             }
         }
+    }
+
+    /// Takes over the limits of one chunk once the converter keeps to it.
+    fn follow_chunks(&mut self) {
+        if self.conv.chunks == Chunks::default() {
+            self.most = Most::of(self.conv.chunks);
+        }
+    }
+
+    /// Fails once a referenced drawing couldn't be read.
+    fn check(&self) -> Result<(), String> {
+        self.failed.clone().map_or(Ok(()), Err)
+    }
+
+    /// Charge `bytes` against the text budget; false (with a warning) when they don't fit.
+    fn charge_text(&mut self, bytes: usize) -> bool {
+        let before = self.text_bytes;
+        if let Some(t) = before.checked_add(bytes).filter(|t| *t <= self.most.text_bytes) {
+            self.text_bytes = t;
+            self.keep_within_memory(0);
+            if t <= self.most.text_bytes {
+                return true;
+            }
+            self.text_bytes = before;
+        }
+        self.warn(TOO_MUCH_TEXT);
+        false
+    }
+
+    /// Whether an object made of `nodes` others and `elements` path elements fits; false (with a warning) when
+    /// it doesn't. Nothing is charged.
+    fn has_room(&mut self, nodes: usize, elements: usize) -> bool {
+        if self.nodes.saturating_add(nodes) >= self.most.nodes {
+            self.warn(TOO_MANY);
+            return false;
+        }
+        if self.elements.saturating_add(elements) > self.most.elements {
+            self.warn(TOO_MANY_POINTS);
+            return false;
+        }
+        true
+    }
+
+    /// Charge an instance of the symbol `name` and its copy of the name; false (with a warning) when they
+    /// don't fit.
+    fn charge_instance(&mut self, name: &str) -> bool {
+        let before = self.text_bytes;
+        // The name can find the memory short, which leaves the limits of one chunk.
+        let named = self.nodes < self.most.nodes && self.charge_text(name.len());
+        if self.nodes < self.most.nodes {
+            self.nodes += usize::from(named);
+            return named;
+        }
+        self.text_bytes = before;
+        self.warn(TOO_MANY);
+        false
+    }
+
+    /// Charge `elements` against the path point budget; false (with a warning) when they don't fit.
+    fn charge_elements(&mut self, elements: usize) -> bool {
+        let before = self.elements;
+        if let Some(n) = before.checked_add(elements).filter(|n| *n <= self.most.elements) {
+            self.elements = n;
+            self.keep_within_memory(0);
+            if n <= self.most.elements {
+                return true;
+            }
+            self.elements = before;
+        }
+        self.warn(TOO_MANY_POINTS);
+        false
+    }
+
+    /// Charge `copies` of a dash pattern of `values` against the dash budget; false (with a warning) when
+    /// they don't fit.
+    fn charge_dashes(&mut self, values: usize, copies: usize) -> bool {
+        let before = self.dash_values;
+        if let Some(n) = values.checked_mul(copies).and_then(|v| before.checked_add(v)).filter(|n| *n <= self.most.dash_values) {
+            self.dash_values = n;
+            self.keep_within_memory(0);
+            if n <= self.most.dash_values {
+                return true;
+            }
+            self.dash_values = before;
+        }
+        self.warn(TOO_MANY_DASHES);
+        false
     }
 
     /// What the import has taken from its limits so far.
@@ -392,7 +655,8 @@ impl<'d, 'a> Build<'d, 'a> {
         let t = self.cost().plus(self.symbol_cost.get(name).copied().unwrap_or_default());
         let inner = placed_symbols(&art);
         // Its instances of symbols that are empty now need those drawn again.
-        let fits = t.nodes < MAX_NODES && t.elements <= MAX_ELEMENTS && t.dash_values <= MAX_DASH_VALUES && t.text_bytes <= MAX_TEXT_BYTES;
+        let most = &self.most;
+        let fits = t.nodes < most.nodes && t.elements <= most.elements && t.dash_values <= most.dash_values && t.text_bytes <= most.text_bytes;
         if !fits || inner.iter().any(|s| self.empty.contains(s)) {
             return false;
         }
@@ -408,16 +672,156 @@ impl<'d, 'a> Build<'d, 'a> {
         true
     }
 
-    /// Import `layout`; `natural` and `ratio` are points per drawing unit in the drawing's own
-    /// unit and at the scale asked for (fitting computes its own).
-    pub fn run(mut self, layout: &LayoutDef, natural: f64, ratio: f64) -> Result<(Document, Vec<String>), String> {
-        let items = self.conv.items(&self.d.layout_records(layout));
-        let bounds = items.iter().fold(None, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
-        let (k, size, offset) = self.placement(bounds, natural, ratio)?;
+    /// The art of `layout` and its bounds. The entities of a drawing that `parts` does not hold in memory
+    /// are converted a batch at a time.
+    fn layout_art(&mut self, layout: &LayoutDef, parts: &Parts<'_>) -> Result<Art, String> {
+        let mut art = Art::default();
+        let several_chunks = self.conv.chunks != Chunks::default();
+        match parts.not_held() {
+            // The items of a drawing of several chunks have a limit, which is that of one once memory is short.
+            None if several_chunks => {
+                for records in self.d.layout_records(layout).chunks(HELD_BATCH) {
+                    self.add_art(&mut art, records)?;
+                    self.keep_items_within_memory();
+                }
+            }
+            None => {
+                for records in self.d.layout_records(layout).chunks(HELD_BATCH) {
+                    let items = self.conv.items(records);
+                    self.held_cost = items.iter().fold(self.held_cost, |cost, it| cost.plus(item_cost(it)));
+                    art.items.extend(items);
+                }
+            }
+            Some(parts) => {
+                let (paper, block) = self.d.layout_art(layout);
+                if let Some(paper) = paper {
+                    parts.each_batch(|entities| {
+                        self.add_art(&mut art, &reader::records_in(entities, paper))?;
+                        self.keep_items_within_memory();
+                        Ok(())
+                    })?;
+                }
+                for records in block.chunks(HELD_BATCH) {
+                    self.add_art(&mut art, records)?;
+                    self.keep_items_within_memory();
+                }
+            }
+        }
+        self.measure(&mut art);
+        Ok(art)
+    }
+
+    /// Keeps to the limits of one chunk from here on when the items held are past them and there isn't the
+    /// memory for another batch.
+    fn keep_items_within_memory(&mut self) {
+        Self::check_items(&mut self.conv, self.held_cost);
+        self.follow_chunks();
+    }
+
+    /// Has `conv` keep to one chunk when its items, which take `cost`, are past the limits of one and there
+    /// isn't the memory for another batch. The memory is asked for again once the items take as much more as
+    /// a batch can, not for each of many small blocks.
+    fn check_items(conv: &mut Converter, cost: Cost) {
+        let past = cost.nodes > MAX_NODES || cost.elements > MAX_ELEMENTS || cost.text_bytes > MAX_TEXT_BYTES || conv.past_one_chunk();
+        if !past || conv.chunks == Chunks::default() {
+            return;
+        }
+        let has_room = conv.checked_at.is_some_and(|at| {
+            let more = cost.minus(at);
+            more.nodes < HELD_BATCH && more.elements < MAX_ELEMENTS / MEMORY_CHECKS && more.text_bytes < MAX_TEXT_BYTES / MEMORY_CHECKS
+        });
+        if has_room {
+            return;
+        }
+        if need_memory(CHUNK_MEMORY).is_err() {
+            conv.keep_to_one_chunk();
+        } else {
+            conv.checked_at = Some(cost);
+        }
+    }
+
+    /// Whether a block may keep a batch that takes `cost`. Once memory was short, the blocks together keep
+    /// batches until those take more than a layout of one chunk keeps ([`KEPT_ITEMS`]), counted in `short`,
+    /// and `conv` warns that the rest is left out.
+    fn keeps_batch(conv: &mut Converter, cost: Cost, short: &mut Cost) -> bool {
+        if !conv.is_short {
+            return true;
+        }
+        if let Some(warning) = past_kept(*short, &Most::of(Chunks::default())) {
+            conv.warn(warning);
+            return false;
+        }
+        *short = short.plus(cost);
+        true
+    }
+
+    /// Converts `records` and adds them to the items of `art`. Past [`KEPT_ITEMS`] times the limits of an
+    /// import they only add to its bounds, which place the drawing. Fails when a referenced drawing that
+    /// those bounds need can't be read.
+    fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) -> Result<(), String> {
+        for it in self.conv.items(records) {
+            let own = item_cost(&it);
+            let cost = art.cost.plus(own);
+            if let Some(warning) = past_kept(cost, &self.most) {
+                // The attributes alone may have too much text.
+                if matches!(it.geom, Geom::Insert(_)) {
+                    self.warn(warning);
+                    self.add_bare_insert(art, it, warning == TOO_MUCH_TEXT);
+                    continue;
+                }
+                self.warn(warning);
+                art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&it, 0));
+                continue;
+            }
+            art.cost = cost;
+            self.held_cost = self.held_cost.plus(own);
+            art.items.push(it);
+        }
+        self.check()
+    }
+
+    /// Import `layout`, whose entities `parts` gives; `natural` and `ratio` are points per drawing unit in
+    /// the drawing's own unit and at the scale asked for (fitting computes its own). With
+    /// `fit_on_refusal`, a drawing that can't come in at that scale is fitted instead, and the reason
+    /// is returned with it.
+    pub fn run(self, layout: &LayoutDef, parts: &Parts<'_>, scale: (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
+        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, SAVE_LIMITS)
+    }
+
+    /// Builds the layout and warns when the finished document has more objects or anchors than
+    /// `save_budget`.
+    fn run_with_save_budget(
+        mut self,
+        layout: &LayoutDef,
+        parts: &Parts<'_>,
+        (natural, ratio): (f64, f64),
+        fit_on_refusal: bool,
+        save_budget: Option<(usize, usize)>,
+    ) -> Result<Built, String> {
+        if layout.block.is_some() {
+            self.conv.points.leave_model_view();
+        }
+        let several_chunks = self.conv.chunks != Chunks::default();
+        let Art { items, bounds, .. } = self.layout_art(layout, parts)?;
+        self.check()?;
+        let mut refused = None;
+        let (k, size, offset) = match self.placement(bounds, natural, ratio, self.o.fit) {
+            Err(why) if fit_on_refusal && !self.o.fit => {
+                refused = Some(why);
+                self.placement(bounds, natural, ratio, true)?
+            }
+            placed => placed?,
+        };
         self.map = Affine::new([k, 0.0, 0.0, -k, offset.x, offset.y]);
         self.symbol_map = Affine::new([k, 0.0, 0.0, -k, 0.0, 0.0]);
         self.lw_scale = if self.o.scale_lineweights { k / natural } else { 1.0 };
         let layers = self.layers(&items);
+        if cancel::is_cancelled() {
+            return Err(CANCELED.into());
+        }
+        self.check()?;
+        let save_budget =
+            save_budget.filter(|(max_nodes, max_anchors)| several_chunks || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2);
         let Self { mut doc, conv, warnings: notes, .. } = self;
         if !layers.is_empty() {
             doc.layers = layers;
@@ -426,9 +830,16 @@ impl<'d, 'a> Build<'d, 'a> {
         if let Some(a) = doc.artboards.first_mut() {
             a.rect = Rect::from_origin_size(Point::ZERO, size);
         }
+        doc.recenter_canvas();
         doc.fix_next_id();
         let mut warnings = conv.warnings;
         warnings.extend(notes);
+        if let Some((max_nodes, max_anchors)) = save_budget {
+            let (nodes, anchors) = doc.native_read_size();
+            if nodes > max_nodes || anchors > max_anchors {
+                warnings.push(TOO_LARGE_TO_SAVE.into());
+            }
+        }
         if !conv.skipped.is_empty() {
             let list: Vec<String> = conv.skipped.iter().map(|(k, n)| format!("{n} {k}")).collect();
             warnings.push(format!("entities of these types are left out: {}", list.join(", ")));
@@ -436,15 +847,16 @@ impl<'d, 'a> Build<'d, 'a> {
         if bounds.is_none() {
             warnings.push(format!("the {} layout has no art", layout.name));
         }
-        Ok((doc, warnings))
+        Ok(Built { document: doc, warnings, refused })
     }
 
-    /// Points per drawing unit, the artboard's size, and where the drawing's origin goes.
-    fn placement(&self, bounds: Option<Rect>, natural: f64, ratio: f64) -> Result<(f64, craft_geom::Size, Point), String> {
+    /// Points per drawing unit, the artboard's size, and where the drawing's origin goes; `fit`: scaled
+    /// to the artboard instead of by `ratio`.
+    fn placement(&self, bounds: Option<Rect>, natural: f64, ratio: f64, fit: bool) -> Result<(f64, craft_geom::Size, Point), String> {
         let b = bounds.unwrap_or(Rect::ZERO);
-        let k = if self.o.fit {
+        let k = if fit {
             let (w, h) = self.fit_box(b);
-            let ratio = |a: f64, b: f64| (b > 1e-12).then(|| a / b);
+            let ratio = |a: f64, b: f64| (b > 1e-12).then_some(a / b);
             [ratio(w, b.width()), ratio(h, b.height())].into_iter().flatten().reduce(f64::min).unwrap_or(natural)
         } else {
             ratio
@@ -452,7 +864,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !(k.is_finite() && k > 0.0) {
             return Err("the scale is not a usable number".into());
         }
-        let size = if self.o.fit {
+        let size = if fit {
             let (w, h) = self.fit_box(b);
             craft_geom::Size::new(w, h)
         } else {
@@ -462,7 +874,7 @@ impl<'d, 'a> Build<'d, 'a> {
         // bottom-left corner) on the artboard's bottom-left corner.
         let offset = if self.o.center {
             Point::new(size.width / 2.0 - b.center().x * k, size.height / 2.0 + b.center().y * k)
-        } else if self.o.fit {
+        } else if fit {
             Point::new(-b.x0 * k, size.height + b.y0 * k)
         } else {
             Point::new(0.0, size.height)
@@ -488,6 +900,9 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// A block's items (read once).
     fn block(&mut self, name: &str) -> Option<Rc<Vec<Item>>> {
+        if self.failed.is_some() {
+            return None;
+        }
         if let Some(b) = self.blocks.get(name) {
             return Some(b.clone());
         }
@@ -496,7 +911,23 @@ impl<'d, 'a> Build<'d, 'a> {
         if def.xref {
             return None;
         }
-        let mut items = self.conv.block_items(&def.records, def.regions.clone());
+        let (mut cost, mut short) = (self.held_cost, self.short_cost);
+        let items = self.conv.block_items(name, def, |conv, batch| {
+            let own = batch.iter().fold(Cost::default(), |cost, it| cost.plus(item_cost(it)));
+            cost = cost.plus(own);
+            Self::check_items(conv, cost);
+            Self::keeps_batch(conv, own, &mut short)
+        });
+        self.short_cost = short;
+        let mut items = match items {
+            Ok(items) => items,
+            Err(why) => {
+                self.failed = Some(if why == NO_MEMORY { why } else { not_drawn(&def.name, &why) });
+                return None;
+            }
+        };
+        self.held_cost = cost;
+        self.follow_chunks();
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);
         }
@@ -579,7 +1010,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// spent, when the checks give their cautious answers.
     fn shape_step(&mut self) -> bool {
         self.shape_work = self.shape_work.saturating_add(1);
-        self.shape_work <= MAX_SHAPE_WORK
+        self.shape_work <= self.most.shape_work
     }
 
     /// The blocks block `name` places within `levels` levels below itself, not looking below an
@@ -600,7 +1031,7 @@ impl<'d, 'a> Build<'d, 'a> {
             return r.clone();
         }
         // Past the shape checks' budget the block is taken to place every ancestor. The kept
-        // entries hold at most `MAX_REACH_KEPT` bytes in all (names, with a word or so of overhead
+        // entries hold at most [`Most::reach_kept`] bytes in all (names, with a word or so of overhead
         // each, and each key's ancestors); past it a result is used without being kept.
         let mut seen = HashSet::new();
         let mut size = 64usize.saturating_add(key.2.len().saturating_mul(16));
@@ -638,7 +1069,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !complete {
             size = 64usize.saturating_add(key.2.len().saturating_mul(16));
         }
-        if self.reach_kept.saturating_add(size) <= MAX_REACH_KEPT {
+        if self.reach_kept.saturating_add(size) <= self.most.reach_kept {
             self.reach_kept += size;
             self.reaches.insert(if stopped_at_ancestor || !complete { key } else { open }, r.clone());
         }
@@ -658,7 +1089,7 @@ impl<'d, 'a> Build<'d, 'a> {
             return *r;
         }
         let r = self.height_under(name, limit, &mut ancestors.iter().map(|a| a.to_string()).collect()).0.is_none();
-        if self.shape_work <= MAX_SHAPE_WORK {
+        if self.shape_work <= self.most.shape_work {
             self.limit_reached.insert(key, r);
         }
         r
@@ -711,11 +1142,59 @@ impl<'d, 'a> Build<'d, 'a> {
         // child, so only a complete count with neither is kept.
         if let Some(h) = h
             && hit == usize::MAX
-            && self.shape_work <= MAX_SHAPE_WORK
+            && self.shape_work <= self.most.shape_work
         {
             self.block_height.insert(name.to_string(), h);
         }
         (h, hit)
+    }
+
+    /// Adds the items of `art` and the copies of blocks left out of it that are not measured yet to its
+    /// bounds, in the order they are in the drawing.
+    fn measure(&mut self, art: &mut Art) {
+        art.places.clear();
+        let mut left_out = std::mem::take(&mut art.left_out).into_iter().peekable();
+        let measured = std::mem::replace(&mut art.measured, art.items.len());
+        for (i, it) in art.items.iter().enumerate().skip(measured) {
+            while let Some(left) = left_out.next_if(|left| left.before <= i) {
+                art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+            }
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(it, 0));
+        }
+        for left in left_out {
+            art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+        }
+    }
+
+    /// The bounds of the copies `left`, in world coordinates.
+    fn left_out_bounds(&mut self, left: &LeftOut) -> Option<Rect> {
+        let block = self.block_bounds(&left.block, 0)?;
+        let [a, b, c, d] = left.linear;
+        let at = |x, y| Affine::new([a, b, c, d, x, y]).transform_rect_bbox(block);
+        let all = at(left.offsets.x0, left.offsets.y0).union(at(left.offsets.x1, left.offsets.y1));
+        [all.x0, all.y0, all.x1, all.y1].iter().all(|v| v.is_finite()).then_some(all)
+    }
+
+    /// Adds `it`, an insert that is past the limits of a drawing read in batches with the text of its
+    /// attributes, to `art` without them, as an insert is drawn whose attributes there is no room for.
+    /// Without `room` for the insert itself, only its copies' places are kept. At [`MAX_LEFT_OUT`] of
+    /// those, the art so far is measured to make room for more.
+    fn add_bare_insert(&mut self, art: &mut Art, mut it: Item, room: bool) {
+        let Geom::Insert(insert) = &mut it.geom else { return };
+        for attrib in std::mem::take(&mut insert.attribs) {
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&attrib, 0));
+        }
+        if room {
+            let own = item_cost(&it);
+            art.cost = art.cost.plus(own);
+            self.held_cost = self.held_cost.plus(own);
+            art.items.push(it);
+        } else if let Geom::Insert(insert) = it.geom {
+            if art.left_out.len() >= MAX_LEFT_OUT {
+                self.measure(art);
+            }
+            art.leave_out(insert);
+        }
     }
 
     /// A block's bounds in its coordinates less its base point.
@@ -789,7 +1268,7 @@ impl<'d, 'a> Build<'d, 'a> {
             let p = &it.props;
             let on_zero = p.layer == "0";
             // Fills draw no stroke, and pattern lines carry their own dashes.
-            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_), .. });
+            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_) | Shade::Solid, .. });
             let stroked = !filled;
             let in_linetype = !filled && !matches!(&it.geom, Geom::Shaded { shade: Shade::Pattern { .. }, .. });
             s |= p.color == Col::ByBlock || p.alpha == Alpha::ByBlock;
@@ -915,22 +1394,41 @@ impl<'d, 'a> Build<'d, 'a> {
 
     // ---------- art ----------
 
-    /// One doc layer per DXF layer holding art (in the order art first uses them), or one for all.
+    /// One doc layer per DXF layer holding art (in the order art first uses them), or one for all:
+    /// its objects are hidden and locked as their DXF layers are, and it prints when any of those
+    /// layers plots.
     fn layers(&mut self, items: &[Item]) -> Vec<Arc<Node>> {
-        let mut layers: Vec<(String, Vec<Arc<Node>>)> = vec![];
+        let mut layers: Vec<(String, Vec<Part>)> = vec![];
         let mut index: HashMap<String, usize> = HashMap::new();
         let top = Inherit::default();
         let map = self.map;
+        let (d, merge) = (self.d, self.o.merge_layers);
+        // Whether merged art lies on a layer that plots, and shown art on one that does not.
+        let (mut plots, mut unplotted) = (false, false);
         for it in items {
-            let Some(node) = self.item(it, map, &top, 0) else { continue };
-            let name = if self.o.merge_layers { "" } else { it.props.layer.as_str() };
+            if cancel::is_cancelled() {
+                break;
+            }
+            let Some(mut node) = self.item(it, map, &top, 0) else { continue };
+            if merge {
+                let def = d.layer(&it.props.layer);
+                node.visible = def.is_none_or(|l| !l.hidden);
+                node.locked = def.is_some_and(|l| l.locked);
+                let plot = def.is_none_or(|l| l.plot);
+                plots |= plot;
+                unplotted |= !plot && node.visible;
+            }
+            let name = if merge { "" } else { it.props.layer.as_str() };
             let i = *index.entry(name.to_uppercase()).or_insert_with(|| {
                 layers.push((name.to_string(), vec![]));
                 layers.len() - 1
             });
             if let Some((_, children)) = layers.get_mut(i) {
-                children.push(Arc::new(node));
+                children.push((it.entity, Arc::new(node)));
             }
+        }
+        if plots && unplotted {
+            self.warn(PLOT_LOST);
         }
         layers
             .into_iter()
@@ -940,7 +1438,11 @@ impl<'d, 'a> Build<'d, 'a> {
                 let color = LayerColor::Preset((i % LAYER_COLORS.len()) as u8);
                 let label = if name.is_empty() { "Layer 1" } else { &name };
                 let mut l = Node::layer(id, label, color);
-                if let Some(def) = self.d.layer(&name) {
+                if merge {
+                    if let NodeKind::Layer { printable, .. } = &mut l.kind {
+                        *printable = plots;
+                    }
+                } else if let Some(def) = d.layer(&name) {
                     l.visible = !def.hidden;
                     l.locked = def.locked;
                     if let NodeKind::Layer { printable, .. } = &mut l.kind {
@@ -948,27 +1450,75 @@ impl<'d, 'a> Build<'d, 'a> {
                     }
                 }
                 if let Some(c) = l.children_mut() {
-                    *c = children;
+                    *c = self.gathered(children);
                 }
                 Arc::new(l)
             })
             .collect()
     }
 
+    /// `nodes` with the parts of each entity in a group. At the object limit the parts stay as they
+    /// are, with a warning. Parts that merged layers hide or lock make a hidden or locked group, apart
+    /// from the entity's other parts.
+    fn gathered(&mut self, nodes: Vec<Part>) -> Vec<Arc<Node>> {
+        let mut out = Vec::with_capacity(nodes.len());
+        let mut rest = nodes.into_iter().peekable();
+        while let Some((entity, node)) = rest.next() {
+            let state = (node.visible, node.locked);
+            let mut parts = vec![];
+            while entity.is_some()
+                && let Some((_, n)) = rest.next_if(|(e, n)| *e == entity && (n.visible, n.locked) == state)
+            {
+                parts.push(n);
+            }
+            if parts.is_empty() || self.nodes >= self.most.nodes {
+                if !parts.is_empty() {
+                    self.warn(UNGROUPED);
+                }
+                out.push(node);
+                out.append(&mut parts);
+                continue;
+            }
+            self.nodes += 1;
+            let mut children: Vec<Arc<Node>> = std::iter::once(node).chain(parts).collect();
+            if state != (true, false) {
+                for part in children.iter_mut().map(Arc::make_mut) {
+                    (part.visible, part.locked) = (true, false);
+                }
+            }
+            let mut group = Node::group(self.doc.alloc_id(), children);
+            (group.visible, group.locked) = state;
+            out.push(Arc::new(group));
+        }
+        out
+    }
+
     /// One item as an object, drawn by `map` (world coordinates to its parent's space).
     fn item(&mut self, it: &Item, map: Affine, inh: &Inherit, depth: u32) -> Option<Node> {
-        if self.nodes >= MAX_NODES {
+        if self.failed.is_some() {
+            return None;
+        }
+        self.keep_within_memory(1);
+        if self.nodes >= self.most.nodes {
             self.warn(TOO_MANY);
             return None;
         }
+        let before = self.cost();
         let mut node = match &it.geom {
             Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Solid } => self.path(bp, Look::Solid, 0.0, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.pattern(bp, *dots, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
             Geom::Image(im) => self.image(im, map)?,
         };
+        // Its text, points or dashes can have found the memory short, which leaves the limits of one chunk.
+        if self.nodes >= self.most.nodes {
+            self.set_cost(before);
+            self.warn(TOO_MANY);
+            return None;
+        }
         node.opacity = self.opacity(&it.props, inh);
         self.nodes += 1;
         Some(node)
@@ -1007,11 +1557,11 @@ impl<'d, 'a> Build<'d, 'a> {
         // Every object the split makes: the group (`item` counts it), the two paths, and each
         // piece of a path with more than one (`path` counts those).
         let loops = |count: usize| if count > 1 { count } else { 0 };
-        if loops(dash_count).saturating_add(loops(dot_count)).saturating_add(3) > MAX_NODES.saturating_sub(self.nodes) {
+        if loops(dash_count).saturating_add(loops(dot_count)).saturating_add(3) > self.most.nodes.saturating_sub(self.nodes) {
             self.warn(TOO_MANY);
             return None;
         }
-        if dashes.elements().len().saturating_add(points.elements().len()) > MAX_ELEMENTS.saturating_sub(self.elements) {
+        if dashes.elements().len().saturating_add(points.elements().len()) > self.most.elements.saturating_sub(self.elements) {
             self.warn(TOO_MANY_POINTS);
             return None;
         }
@@ -1030,13 +1580,10 @@ impl<'d, 'a> Build<'d, 'a> {
     /// A path painted as `look` says; `width`: a line's width in drawing units (0: the
     /// lineweight).
     fn path(&mut self, bp: &BezPath, look: Look<'_>, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
-        let fill = matches!(look, Look::Fill | Look::Gradient(_));
-        let n = bp.elements().len();
-        if self.elements.saturating_add(n) > MAX_ELEMENTS {
-            self.warn(TOO_MANY_POINTS);
+        let fill = matches!(look, Look::Fill | Look::Solid | Look::Gradient(_));
+        if !self.charge_elements(bp.elements().len()) {
             return None;
         }
-        self.elements += n;
         let mut bp = bp.clone();
         bp.apply_affine(map);
         super::curve::bounds(&bp)?;
@@ -1073,27 +1620,24 @@ impl<'d, 'a> Build<'d, 'a> {
                 }
             } else if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
                 && let Some((dash, dots)) = self.dash(&self.linetype(p, inh), p, scale)
+                && self.charge_dashes(dash.pattern.len(), copies)
             {
-                match dash.pattern.len().checked_mul(copies).and_then(|v| self.dash_values.checked_add(v)).filter(|n| *n <= MAX_DASH_VALUES) {
-                    Some(n) => {
-                        self.dash_values = n;
-                        s.dash = Some(dash);
-                        if dots {
-                            s.cap = LineCap::Round;
-                        }
-                    }
-                    None => self.warn(TOO_MANY_DASHES),
+                s.dash = Some(dash);
+                if dots {
+                    s.cap = LineCap::Round;
                 }
             }
+            ap.keep_strokes_in_range();
             ap
         };
-        let rule = if fill { FillRule::EvenOdd } else { FillRule::NonZero };
+        let rule = if fill && !matches!(look, Look::Solid) { FillRule::EvenOdd } else { FillRule::NonZero };
         let kind = |path: PathData| NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
         let mut n = if path.subpaths.len() > 1 {
             // Several loops (a hatch with islands) paint as one compound path. Each loop is an
             // object of its own, so it counts against the node limit like any other (`item`
             // counts the compound path itself).
-            if self.nodes.saturating_add(path.subpaths.len()) >= MAX_NODES {
+            self.keep_within_memory(path.subpaths.len());
+            if self.nodes.saturating_add(path.subpaths.len()) >= self.most.nodes {
                 self.warn(TOO_MANY);
                 return None;
             }
@@ -1125,27 +1669,35 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let d = self.d;
-        let family = t.family.as_deref().or_else(|| d.styles.get(&t.style).map(String::as_str).filter(|f| !f.is_empty()));
-        let family = family.filter(|f| f.len() <= MAX_FAMILY_BYTES);
+        let family = family_of(t, &d.styles);
         if !self.charge_text(t.text.len().saturating_add(family.map_or(0, str::len))) {
             return None;
         }
-        let default = CharStyle::default();
-        let style = CharStyle {
-            font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
-            size: t.height / CAP_HEIGHT * s,
-            h_scale: t.width * 100.0,
-            leading: t.leading.map(|l| l * s),
-            fill: Paint::solid(rgb_color(self.rgb(p, inh))),
-            ..default
-        };
+        let style = CharStyle { fill: Paint::solid(rgb_color(self.rgb(p, inh))), ..char_style(t, family, s) };
         let mut obj = TextObject::point(Point::ZERO, &t.text, style);
         obj.xf = m * Affine::scale(1.0 / s);
         obj.para.justify = t.justify;
+        self.check_column(t, &obj, s);
         if let Some(span) = t.span {
             fill_span(&mut obj, span, s);
         }
         Some(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj))))
+    }
+
+    /// Warn when an imported line of `t`, laid out as `obj`, is wider than the column the
+    /// drawing wraps it to. One warning stands for every text, so nothing is measured after the first.
+    fn check_column(&mut self, t: &TextItem, obj: &TextObject, s: f64) {
+        let Some(column) = t.column.filter(|_| !self.warnings.iter().any(|w| w == UNWRAPPED)) else { return };
+        let bytes = self.column_bytes.saturating_add(t.text.len());
+        if bytes > self.most.column_bytes {
+            self.warn(UNCHECKED_COLUMNS);
+            return;
+        }
+        self.column_bytes = bytes;
+        // A line that just fits can measure a little more than the width stored.
+        if longest_line(obj) / s > column * 1.001 {
+            self.warn(UNWRAPPED);
+        }
     }
 
     /// The non-empty, trimmed file path that image `im`'s IMAGEDEF names.
@@ -1191,13 +1743,8 @@ impl<'d, 'a> Build<'d, 'a> {
         // their own (`item` counts the group), and its points and the close are path elements: both
         // are checked against the limits before the points are read.
         let clip = im.clip.as_ref().filter(|c| !covers(c, w, h));
-        let elements = clip.map_or(0, |c| c.len().saturating_add(1));
-        if clip.is_some() && self.nodes.saturating_add(2) >= MAX_NODES {
-            self.warn(TOO_MANY);
-            return None;
-        }
-        if self.elements.saturating_add(elements) > MAX_ELEMENTS {
-            self.warn(TOO_MANY_POINTS);
+        let (nodes, elements) = clip.map_or((0, 0), |c| (2, c.len().saturating_add(1)));
+        if !self.has_room(nodes, elements) {
             return None;
         }
         // In document space, or in a symbol's own space, where each instance places it.
@@ -1210,7 +1757,14 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         // Each image keeps its own copy of the path.
+        let before = self.text_bytes;
         if !self.charge_text(path.len()) {
+            return None;
+        }
+        // It can have found the memory short, which leaves the limits of one chunk. Nothing of the image is
+        // kept yet.
+        if !self.has_room(nodes, elements) {
+            self.text_bytes = before;
             return None;
         }
         let key = format!("{IMAGE_KEY}{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()));
@@ -1293,7 +1847,7 @@ impl<'d, 'a> Build<'d, 'a> {
                     // An empty symbol is drawn again (or its taken art put back) unless this placement
                     // draws the art anyway; the art drawn again may reach further.
                     if self.empty.contains(name) && (self.in_symbol > 0 || !leaves(reach)) {
-                        if self.nodes >= MAX_NODES {
+                        if self.nodes >= self.most.nodes {
                             self.warn(TOO_MANY);
                             break;
                         }
@@ -1314,7 +1868,7 @@ impl<'d, 'a> Build<'d, 'a> {
                         {
                             taken.insert(name.clone(), art);
                         }
-                        if self.nodes >= MAX_NODES {
+                        if self.nodes >= self.most.nodes {
                             self.warn(TOO_MANY);
                             break;
                         }
@@ -1323,18 +1877,13 @@ impl<'d, 'a> Build<'d, 'a> {
                     }
                     // Checked here, after the art drawn in its place: that art gets back the
                     // share of an unused symbol.
-                    if self.nodes >= MAX_NODES {
-                        self.warn(TOO_MANY);
-                        break;
-                    }
-                    if !self.charge_text(name.len()) {
+                    if !self.charge_instance(name) {
                         break;
                     }
                     if let Some(b) = inside {
                         self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
                     }
                     *self.uses.entry(name.clone()).or_default() += 1;
-                    self.nodes += 1;
                     Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
                 }
                 None => None,
@@ -1355,7 +1904,7 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// The art of block `name` drawn by `map`, as one object.
     fn art(&mut self, name: &str, map: Affine, inh: &Inherit, depth: u32) -> Option<Node> {
-        if self.visits >= MAX_VISITS {
+        if self.visits >= self.most.visits {
             self.warn(TOO_MUCH_BLOCK_WORK);
             return None;
         }
@@ -1363,7 +1912,7 @@ impl<'d, 'a> Build<'d, 'a> {
         // Each placement looks at every item of the block, drawn or not (art on a hidden layer
         // makes nothing, so the node budget doesn't bound it).
         self.visits = self.visits.saturating_add(1 + items.as_ref().map_or(0, |i| i.len()));
-        if self.visits > MAX_VISITS {
+        if self.visits > self.most.visits {
             self.warn(TOO_MUCH_BLOCK_WORK);
             return None;
         }
@@ -1378,13 +1927,14 @@ impl<'d, 'a> Build<'d, 'a> {
             if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
                 continue;
             }
-            nodes.extend(self.item(it, map, inh, inner));
+            nodes.extend(self.item(it, map, inh, inner).map(|n| (it.entity, Arc::new(n))));
         }
         self.stack.pop();
+        let mut nodes = self.gathered(nodes);
         match nodes.len() {
             0 => None,
-            1 => nodes.pop(),
-            _ => Some(Node::group(self.doc.alloc_id(), nodes.into_iter().map(Arc::new).collect())),
+            1 => nodes.pop().map(Arc::unwrap_or_clone),
+            _ => Some(Node::group(self.doc.alloc_id(), nodes)),
         }
     }
 
@@ -1449,7 +1999,7 @@ impl<'d, 'a> Build<'d, 'a> {
         // Looking at a block's items counts against the block work as placing it does, so the
         // scan stops at the same limit as `art`.
         self.visits = self.visits.saturating_add(1 + items.as_ref().map_or(0, |i| i.len()));
-        if self.visits > MAX_VISITS {
+        if self.visits > self.most.visits {
             self.warn(TOO_MUCH_BLOCK_WORK);
             return (false, (u32::MAX, 0), false, Rc::default());
         }
@@ -1487,7 +2037,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 Geom::Path { width, .. } => {
                     *width > 0.0 || self.d.linetypes.get(&self.linetype(&it.props, inh)).is_some_and(|p| p.iter().take(64).any(|v| *v < 0.0))
                 }
-                // Gradients fill, and pattern lines carry their own dashes at the lineweight.
+                // Gradients and solid areas fill, and pattern lines carry their own dashes at the lineweight.
                 Geom::Shaded { .. } | Geom::Text(_) | Geom::Image(_) => false,
                 Geom::Insert(ins) => {
                     let child = self.inherit(&it.props, inh);
@@ -1596,7 +2146,7 @@ impl<'d, 'a> Build<'d, 'a> {
             }
             if let Trail::Reused(a) = &step {
                 self.visits = self.visits.saturating_add(a.reached.len() + a.left_out.len());
-                if self.visits > MAX_VISITS {
+                if self.visits > self.most.visits {
                     self.warn(TOO_MUCH_BLOCK_WORK);
                     return false;
                 }
@@ -1646,7 +2196,7 @@ impl<'d, 'a> Build<'d, 'a> {
                     found.dedup();
                     // Charged to the same budget as the kept sets.
                     let size = 64usize.saturating_add(context.2.len().saturating_add(found.len()).saturating_mul(16));
-                    if self.reach_kept.saturating_add(size) <= MAX_REACH_KEPT {
+                    if self.reach_kept.saturating_add(size) <= self.most.reach_kept {
                         self.reach_kept += size;
                         self.ancestors_placed.insert(context, found.clone());
                     }
@@ -1783,12 +2333,49 @@ fn symbol_scale(placed: Affine, symbol_map: Affine) -> f64 {
     if r.is_finite() && r > 0.0 { r } else { 1.0 }
 }
 
+/// The font family `t` is set in: the one it names itself, else the one of its style in `styles`
+/// (families by upper-case style name). `None`: the default font.
+pub(super) fn family_of<'t>(t: &'t TextItem, styles: &'t HashMap<String, String>) -> Option<&'t str> {
+    let family = t.family.as_deref().or_else(|| styles.get(&t.style).map(String::as_str).filter(|f| !f.is_empty()));
+    family.filter(|f| f.len() <= MAX_FAMILY_BYTES)
+}
+
+/// The type `t` is set in, in the font `family`, at `s` points per drawing unit; its fill is the
+/// default. Its size is the one at which the capitals of the font the drawing names are as high as
+/// the drawing asks ([`cap_height`]); when that font is missing, the size the height is 0.7 of.
+fn char_style(t: &TextItem, family: Option<&str>, s: f64) -> CharStyle {
+    let default = CharStyle::default();
+    let mut style = CharStyle {
+        font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
+        h_scale: t.width * 100.0,
+        leading: t.leading.map(|l| l * s),
+        ..default
+    };
+    style.size = t.height / cap_height(&style) * s;
+    style
+}
+
+/// The length of `obj`'s longest line in its own space, laid out in its font.
+fn longest_line(obj: &TextObject) -> f64 {
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), obj);
+    layout.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f64::max)
+}
+
+/// The width in drawing units that `t`, set in the font `family`, comes in at; 0 for a height that
+/// is out of range.
+pub(super) fn text_width(t: &TextItem, family: Option<&str>) -> f64 {
+    // Measured at about 10 pt, whatever the size of the drawing's units.
+    let s = 10.0 * CAP_HEIGHT / t.height;
+    if !(s > 0.0 && s.is_finite()) {
+        return 0.0;
+    }
+    longest_line(&TextObject::point(Point::ZERO, &t.text, char_style(t, family, s))) / s
+}
+
 /// Fit text stretched or squeezed across, aligned text scaled as a whole, to run its span
 /// (`s`: points per drawing unit), measured in the font it is set in.
 fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), obj);
-    let natural = layout.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f64::max);
-    let Some(k) = span.scale(natural / s) else { return };
+    let Some(k) = span.scale(longest_line(obj) / s) else { return };
     for r in &mut obj.runs {
         match span {
             Span::Fit(_) => r.style.h_scale *= k,
@@ -1911,6 +2498,9 @@ fn unique(base: &str, next: &mut HashMap<String, usize>, taken: &HashSet<String>
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::path::MAX_READ_ANCHORS;
+    use vectorcraft_doc::node::MAX_READ_NODES;
+
     use super::*;
 
     const EMPTY: &[u8] = b"  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n";
@@ -1926,6 +2516,207 @@ mod tests {
         }
     }
 
+    /// Text, dashes, path points and objects past one chunk's limit are left out with its warning when the
+    /// memory runs out. The import goes on.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn what_is_past_one_chunk_without_memory_is_left_out_with_a_warning() {
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let mut d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        d.linetypes.insert("DASHED".into(), vec![1.0, -1.0]);
+        let o = ImportOptions::default();
+        let chunks = Chunks::of(2, 1);
+        let mut text = Build::new(&d, &o).in_chunks(chunks);
+        let mut dashes = Build::new(&d, &o).in_chunks(chunks);
+        let mut p = props();
+        p.linetype = "DASHED".into();
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((1.0, 0.0));
+        dashes.dash_values = MAX_DASH_VALUES - 2;
+        let mut points = Build::new(&d, &o).in_chunks(chunks);
+        points.elements = MAX_ELEMENTS - 2;
+
+        vectorcraft_doc::source::with_free(Some(0), None, || {
+            let mut undashed = || points.path(&line, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_some();
+            assert_eq!([undashed(), undashed()], [true, false]);
+            assert_eq!((points.elements, points.warnings), (MAX_ELEMENTS, vec![TOO_MANY_POINTS.to_string()]));
+            assert!(text.charge_text(MAX_TEXT_BYTES));
+            assert!(!text.charge_text(1));
+            assert_eq!((text.text_bytes, text.warnings), (MAX_TEXT_BYTES, vec![TOO_MUCH_TEXT.to_string()]));
+            let mut dashed = || {
+                dashes.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &Inherit::default()).map(|n| n.appearance.stroke().unwrap().dash.is_some())
+            };
+            assert_eq!([dashed(), dashed()], [Some(true), Some(false)], "the second line is solid");
+            assert_eq!((dashes.dash_values, dashes.warnings), (MAX_DASH_VALUES, vec![TOO_MANY_DASHES.to_string()]));
+
+            let mut objects = Build::new(&d, &o).in_chunks(chunks);
+            objects.nodes = MAX_NODES - 1;
+            let item = Item::new(&props(), Geom::Path { bp: line.clone(), fill: false, width: 0.0 });
+            let mut drawn = || objects.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+            assert_eq!([drawn(), drawn()], [true, false]);
+            assert_eq!(objects.warnings, [TOO_MANY]);
+
+            // The loops of one path are counted before they are made.
+            let mut loops = Build::new(&d, &o).in_chunks(chunks);
+            loops.nodes = MAX_NODES - 1;
+            let mut two = line.clone();
+            two.extend(line.iter());
+            assert!(loops.path(&two, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_none());
+            assert_eq!((loops.nodes, loops.warnings), (MAX_NODES - 1, vec![TOO_MANY.to_string()]));
+        });
+    }
+
+    /// Text that finds the memory short isn't drawn, nor is an instance whose name does, when the drawing is
+    /// past the objects of one chunk by then. Neither takes anything from the limits.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn an_object_whose_text_finds_the_memory_short_is_past_the_objects_of_one_chunk() {
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        // As much text as asks for the memory again.
+        let text = "x".repeat(MAX_TEXT_BYTES / MEMORY_CHECKS);
+        let set = TextItem {
+            text: text.clone(),
+            height: 1.0,
+            xf: Affine::IDENTITY,
+            width: 1.0,
+            justify: vectorcraft_doc::Justify::Left,
+            style: "STANDARD".into(),
+            family: None,
+            leading: None,
+            span: None,
+            column: None,
+        };
+        let item = Item::new(&props(), Geom::Text(set));
+        // The memory is asked for only past the limits of one chunk, so the drawing has one object more. It was
+        // asked for with that object, and the next time is with the text.
+        let full = || {
+            let mut b = Build::new(&d, &o).in_chunks(Chunks::of(2, 1));
+            b.nodes = MAX_NODES + 1;
+            b.memory_checks = b.nodes / (MAX_NODES / MEMORY_CHECKS);
+            b
+        };
+        let made = |free: u64| {
+            vectorcraft_doc::source::with_free(Some(free), None, || {
+                let (mut texts, mut instances) = (full(), full());
+                let drawn = texts.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+                let placed = instances.charge_instance(&text);
+                [(drawn, texts), (placed, instances)].map(|(made, b)| (made, b.nodes, b.text_bytes / text.len(), b.warnings))
+            })
+        };
+        let refused = (false, MAX_NODES + 1, 0, vec![TOO_MANY.to_string()]);
+        assert_eq!(made(0), [refused.clone(), refused]);
+        let kept = (true, MAX_NODES + 2, 1, Vec::<String>::new());
+        assert_eq!(made(u64::MAX), [kept.clone(), kept]);
+
+        // A clipped image is a group of two objects. One that isn't drawn doesn't widen its symbol's clips.
+        let image = ImageItem {
+            def: None,
+            insert: Point::ORIGIN,
+            u: craft_geom::Vec2::new(1.0, 0.0),
+            v: craft_geom::Vec2::new(0.0, 1.0),
+            size: [4.0; 2],
+            clip: Some(vec![Point::ORIGIN, Point::new(4.0, 0.0), Point::new(0.0, 4.0)]),
+            file: Some(Rc::new(reader::ImageFile { path: text.clone(), size: [4.0; 2] })),
+        };
+        let item = Item::new(&props(), Geom::Image(image));
+        let clipped = |free: u64| {
+            let mut b = Build::new(&d, &o).in_chunks(Chunks::of(2, 1));
+            (b.nodes, b.dash_values, b.in_symbol) = (MAX_NODES - 2, MAX_DASH_VALUES + 1, 1);
+            b.memory_checks = (MAX_NODES - 1) / (MAX_NODES / MEMORY_CHECKS) + b.dash_values / (MAX_DASH_VALUES / MEMORY_CHECKS);
+            let draw = || b.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+            let drawn = vectorcraft_doc::source::with_free(Some(free), None, draw);
+            (drawn, b.nodes, b.text_bytes / text.len(), b.clip_reach.is_some(), b.warnings)
+        };
+        assert_eq!(clipped(0), (false, MAX_NODES - 2, 0, false, vec![TOO_MANY.to_string()]));
+        assert_eq!(clipped(u64::MAX), (true, MAX_NODES + 1, 1, true, vec![]));
+    }
+
+    /// A block stops keeping items once memory is short and it has more than the limits of one chunk leave
+    /// room for, and the blocks after it keep none. With memory, and in a drawing of one chunk, all of them
+    /// are kept.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_block_keeps_no_more_batches_once_memory_is_short() {
+        let text = format!("  0\nTEXT\n  8\n0\n 10\n0\n 20\n0\n 40\n1\n  1\n{}\n", "x".repeat(20));
+        // The 80 KB of text of one batch is past the limit of one chunk, 64 KB in tests, and that of two
+        // batches past the 128 KB that is kept.
+        let bytes = drawing(&[("B", &text.repeat(4 * HELD_BATCH)), ("After", &text)], "");
+        let tags = craft_dxf::parse(bytes.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let kept = |chunks, free| {
+            vectorcraft_doc::source::with_free(Some(free), None, || {
+                let mut b = Build::new(&d, &o).in_chunks(chunks);
+                let items = ["B", "AFTER"].map(|name| b.block(name).unwrap().len());
+                (items, b.conv.warnings)
+            })
+        };
+        assert_eq!(kept(Chunks::of(2, 1), 0), ([2 * HELD_BATCH, 0], vec![TOO_MUCH_TEXT.to_string()]));
+        assert_eq!(kept(Chunks::of(2, 1), u64::MAX), ([4 * HELD_BATCH, 1], vec![]));
+        assert_eq!(kept(Chunks::default(), 0), ([4 * HELD_BATCH, 1], vec![]));
+    }
+
+    /// Past the limits of one chunk, the memory is asked for once for each batch, not for each small block.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn the_memory_for_items_is_asked_for_once_for_each_batch() {
+        use vectorcraft_doc::source::with_free;
+
+        let past = Cost { nodes: MAX_NODES + 1, ..Cost::default() };
+        let more = |nodes| past.plus(Cost { nodes, ..Cost::default() });
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let mut conv = Build::new(&d, &o).in_chunks(Chunks::of(2, 1)).conv;
+        with_free(Some(u64::MAX), None, || Build::check_items(&mut conv, past));
+        with_free(Some(0), None, || {
+            Build::check_items(&mut conv, more(HELD_BATCH - 1));
+            assert!(conv.chunks != Chunks::default(), "a small block doesn't ask again");
+            Build::check_items(&mut conv, more(HELD_BATCH));
+            assert!(conv.chunks == Chunks::default());
+        });
+    }
+
+    /// Build counters above the save limit do not trigger a warning for a small finished document.
+    #[test]
+    fn save_warning_uses_the_finished_document_size() {
+        use super::super::parts::{Room, Want};
+        use vectorcraft_doc::source::Source;
+
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let parts = Parts::read(Source::Borrowed(EMPTY), Room::default(), Want::Art).unwrap();
+        let mut build = Build::new(&d, &o);
+        build.elements = MAX_READ_ANCHORS + 1;
+        let budget = Some((MAX_READ_NODES, MAX_READ_ANCHORS));
+        let built = build.run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, budget).unwrap();
+        assert!(built.document.native_read_size().1 <= MAX_READ_ANCHORS);
+        assert!(!built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()), "{:?}", built.warnings);
+    }
+
+    /// An import that exceeds the save budget still returns its artwork with a warning.
+    #[test]
+    fn an_oversized_finished_document_warns() {
+        use super::super::parts::{Room, Want};
+        use vectorcraft_doc::source::Source;
+
+        let bytes = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n10\n0\nENDSEC\n0\nEOF\n";
+        let parts = Parts::read(Source::Borrowed(bytes), Room::default(), Want::Art).unwrap();
+        let d = Drawing::read(parts.document());
+        let o = ImportOptions::default();
+        let run = |budget| Build::new(&d, &o).run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, budget).unwrap();
+        let built = run(Some((MAX_READ_NODES, 1)));
+        assert!(built.document.native_read_size().1 > 1);
+        assert!(built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
+        // Desktop saves use the file's per-chunk limits.
+        assert_eq!(SAVE_LIMITS.is_none(), !cfg!(target_family = "wasm"));
+        assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
+    }
+
     /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.
     fn mixed() -> BezPath {
         let mut bp = BezPath::new();
@@ -1936,9 +2727,20 @@ mod tests {
         bp
     }
 
+    /// A drawing 12,000 units wide, one point a unit, opens with its artboard on the drawing area.
+    #[test]
+    fn an_imported_drawing_centers_the_drawing_area_on_its_artboard() {
+        let dxf = b"  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\n0\n 10\n0\n 20\n0\n 11\n12000\n 21\n5000\n  0\nENDSEC\n  0\nEOF\n";
+        let o = ImportOptions { unit: Some(vectorcraft_doc::Unit::Points), ..ImportOptions::default() };
+        let doc = crate::import(dxf, &o).unwrap().document;
+        assert_eq!(doc.artboards.len(), 1);
+        assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+        assert!(doc.artboard_fits_drawing_area(doc.artboards[0].rect), "{:?}", doc.artboards[0].rect);
+    }
+
     #[test]
     fn mixed_patterns_fit_every_object_and_point_or_charge_nothing() {
-        let (tags, _) = super::super::tags(EMPTY).unwrap();
+        let tags = craft_dxf::parse(EMPTY).unwrap();
         let d = Drawing::read(craft_dxf::model::Document::read(&tags));
         let o = ImportOptions::default();
         let (p, inh) = (props(), Inherit::default());
@@ -1962,5 +2764,84 @@ mod tests {
         line.line_to((1.0, 1.0));
         line.line_to((0.0, 1.0));
         assert!(b.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &inh).is_some());
+    }
+
+    /// A drawing of blocks, each its name and its entities, and of the entities `art`. The block `C` holds
+    /// a line.
+    fn drawing(blocks: &[(&str, &str)], art: &str) -> String {
+        let line = [("C", "  0\nLINE\n  8\n0\n 10\n0\n 20\n0\n 11\n1\n 21\n1\n")];
+        let block = |(name, art): &(&str, &str)| format!("  0\nBLOCK\n  8\n0\n  2\n{name}\n 70\n0\n 10\n0\n 20\n0\n{art}  0\nENDBLK\n");
+        let blocks: String = line.iter().chain(blocks).map(block).collect();
+        format!("  0\nSECTION\n  2\nBLOCKS\n{blocks}  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n{art}  0\nENDSEC\n  0\nEOF\n")
+    }
+
+    /// Checks two boxes within what adding numbers in another order changes.
+    fn assert_same_box(a: Option<Rect>, b: Option<Rect>) {
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!([a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6), "{a:?} {b:?}");
+    }
+
+    /// An array of 10,000 copies of the block `C`.
+    const ARRAY: &str = "  0\nINSERT\n  8\n0\n  2\nC\n 70\n100\n 71\n100\n 44\n2\n 45\n2\n";
+
+    /// How many copies the array of block `A` makes.
+    fn copies_in_a(b: &mut Build<'_, '_>) -> usize {
+        let items = b.block("A").unwrap();
+        let Geom::Insert(insert) = &items[0].geom else { panic!("an insert") };
+        insert.cells.len()
+    }
+
+    /// Past the number of copies that are noted, the ones left out still place the drawing, and their
+    /// blocks are looked at in the order of the drawing.
+    #[test]
+    fn the_notes_of_the_inserts_left_out_are_limited() {
+        let turned = |i: usize| format!("  0\nINSERT\n  8\n0\n  2\nC\n 10\n{}\n 50\n{}\n", i * 10, i as f64 / 4.0);
+        let turned: String = (0..MAX_LEFT_OUT + 4).map(turned).collect();
+        let inserts = format!("  0\nINSERT\n  8\n0\n  2\nA\n{turned}  0\nINSERT\n  8\n0\n  2\nB\n 10\n500\n");
+        let dxf = drawing(&[("A", ARRAY), ("B", &ARRAY.repeat(200))], &inserts);
+        let tags = craft_dxf::parse(dxf.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let records = d.layout_records(d.layout(reader::MODEL).unwrap());
+        let mut whole = Build::new(&d, &o);
+        let mut all = Art { items: whole.conv.items(&records), ..Art::default() };
+        whole.measure(&mut all);
+
+        let mut b = Build::new(&d, &o);
+        let mut art = Art::default();
+        art.cost.nodes = KEPT_ITEMS * MAX_NODES;
+        b.add_art(&mut art, &records).unwrap();
+        assert_eq!((art.items.len(), art.left_out.len(), art.places.len()), (0, 6, 6));
+        b.measure(&mut art);
+        assert_eq!((copies_in_a(&mut whole), copies_in_a(&mut b)), (10_000, 10_000));
+        assert_same_box(art.bounds, all.bounds);
+    }
+
+    /// The copies that the array inserts of a drawing may make go to the blocks in the order they are
+    /// placed in, also when the insert of a later block is left out past the limits.
+    #[test]
+    fn an_insert_left_out_takes_no_array_copies_from_the_ones_before_it() {
+        let inserts = "  0\nINSERT\n  8\n0\n  2\nA\n  0\nINSERT\n  8\n0\n  2\nB\n 10\n500\n 50\n90\n";
+        // The block B has as many copies as all array inserts may make together.
+        let dxf = drawing(&[("A", ARRAY), ("B", &ARRAY.repeat(200))], inserts);
+        let tags = craft_dxf::parse(dxf.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let records = d.layout_records(d.layout(reader::MODEL).unwrap());
+        assert_eq!(records.len(), 2);
+
+        let mut whole = Build::new(&d, &o);
+        let mut all = Art { items: whole.conv.items(&records), ..Art::default() };
+        whole.measure(&mut all);
+
+        let mut b = Build::new(&d, &o);
+        let mut art = Art::default();
+        b.add_art(&mut art, &records[..1]).unwrap();
+        art.cost.nodes = KEPT_ITEMS * MAX_NODES;
+        b.add_art(&mut art, &records[1..]).unwrap();
+        assert_eq!((art.items.len(), art.left_out.len(), art.bounds), (1, 1, None));
+        b.measure(&mut art);
+        assert_eq!((copies_in_a(&mut whole), copies_in_a(&mut b)), (10_000, 10_000));
+        assert_same_box(art.bounds, all.bounds);
     }
 }

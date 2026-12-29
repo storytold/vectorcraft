@@ -2,16 +2,11 @@ use craft_geom::Point;
 
 use super::entry::RgbInCmyk;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, Node, NormalizedF32, Path,
-    PathBuilder, PathEl, Rect, Shape, Standard, Surface, cmyk, krilla, luma, rgb,
+    Affine, Arc, BTreeSet, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, NameLimit, Node,
+    NormalizedF32, Path, PathBuilder, PathEl, Rect, Shape, ShortenedNames, Standard, Surface, SymbolBoxes, cmyk, krilla, luma, rgb,
 };
 
 pub(super) use crate::surface::xf;
-
-pub(super) use vectorcraft_doc::MAX_INLINE_DEPTH;
-
-/// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
-pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
 
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
@@ -20,6 +15,15 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// The warning for an image left out because its colors can't be converted as the Output
 /// settings ask, although it could be written in its own colors.
 pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Output destination and is missing from the picture";
+
+/// [`UNCONVERTED`] for a CMYK image whose inks there isn't enough memory for
+/// ([`crate::images::Recoded::no_memory`]).
+pub(super) const UNCONVERTED_NO_MEMORY: &str =
+    "there isn't enough memory to convert the inks of a CMYK image to the Output destination: it is missing from the picture";
+
+/// The warning for an image that a print job in sRGB ([`Exporter::plain_rgb`]) can't convert, and
+/// prints as it is.
+pub(super) const OWN_COLORS: &str = "an image couldn't be converted to sRGB: it prints in its own colors";
 
 /// The warning for an image of `w` × `h` pixels left out because decoding and resampling it
 /// would hold more than the memory budget of one image allows
@@ -43,36 +47,75 @@ pub(super) fn too_large((w, h): (u32, u32)) -> String {
 /// The warning for an image whose placement cannot be written.
 pub(super) const UNWRITABLE_IMAGE: &str = "an image couldn't be written and is missing from the picture";
 
+/// The warning for opacity mask art past [`MAX_COORD`]: the masked object is left out, as the mask
+/// without that art would hide other parts of it.
+pub(super) const UNWRITABLE_MASK_ART: &str =
+    "art in an opacity mask is too large or too far away to write, and the object with that mask is missing from the picture";
+
+/// The art boxes of the symbols of `doc`, with the room that the brush art in them takes.
+pub(super) fn art_boxes(doc: &Document) -> SymbolBoxes<'_> {
+    doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach).with_brush_check(vectorcraft_brush::is_brush)
+}
+
 impl<'a> Exporter<'a> {
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.
     pub(crate) fn new(doc: &'a Document, set: &'a crate::PdfSettings) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(),
+            symbols: art_boxes(doc),
+            links_from: None,
             warnings: vec![],
+            has_spot_plate: Default::default(),
             images: HashMap::new(),
             image_left_out: None,
+            unseen_art: false,
+            lacks_inks: false,
+            shared_masks: HashMap::new(),
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
+            tile_placement: craft_geom::Affine::IDENTITY,
+            cell_space: craft_geom::Affine::IDENTITY,
+            drawn_space: craft_geom::Affine::IDENTITY,
+            art_parts: vec![],
+            art_clips: vec![],
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
+            brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
+            page_xf: Affine::IDENTITY,
             knockout: doc.page_knockout,
             lab_spots: vec![],
+            rgb_spots: vec![],
+            shortened_inks: ShortenedNames::new(doc, NameLimit::PDF),
+            long_inks: BTreeSet::new(),
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
+            flattened: false,
+            masked: false,
             translucent_contour: false,
-            sweeps: set.standard != Standard::PdfA2b,
+            calculators: set.standard != Standard::PdfA2b,
+            shown_colors: false,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
+            // A DeviceN space holds at most 8 inks in PDF 1.4 (PDF Reference, third edition, table C.1)
+            // and 32 from PDF 1.5 on.
+            most_colorants: match set.compatibility {
+                Compatibility::Pdf13 | Compatibility::Pdf14 => 8,
+                _ => krilla::color::device_n::DeviceNSpace::MAX_COLORANTS,
+            },
             compression: &set.compression,
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,
-            transparent: None,
+            see_through: HashMap::new(),
+            opaque_images: HashMap::new(),
+            repeats_left: None,
             out: Arc::default(),
             convert: true,
+            plain_rgb: false,
+            rich_black: false,
+            ink_colors: false,
             rgb_in_cmyk: RgbInCmyk::default(),
             outline_text: set.advanced.outline_text,
             fonts: HashMap::new(),
@@ -80,26 +123,51 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            symbols_placing: Default::default(),
+            type_boxes: Default::default(),
+            shown: None,
+            page_unit: 1.0,
+            page_height: 0.0,
+            open_symbols: Vec::new(),
             symbol_nodes: 0,
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,
             in_knockout_mask: false,
+            mask_objects: 0,
             mask_art_left_out: false,
             overprint: false,
+            tiles_overprint: false,
+            overprint_blends: false,
+            inkless_covers: false,
+            split_resources: false,
+            gradients_in_group: false,
+            gradients_cover: false,
+            slice_inks: [false; 4],
+            drawn_mesh: None,
+            tiles_knock_out: false,
+            tile_inks: HashMap::new(),
+            blending_stand_ins: HashMap::new(),
+            blending_tiles: HashMap::new(),
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
             invisible: false,
+            tagging: crate::tags::Tagging::Off,
+            tags: vec![],
+            linked: crate::tags::PageLinks::default(),
             inline_depth: 0,
             pattern_depth: 0,
+            tile_work: Default::default(),
+            mask_tile_work: Default::default(),
+            nested_mask_tiles: 0,
             left_out: HashSet::new(),
         }
     }
 
-    /// Whether a layer shows transparency, which CMYK pages put in a group of its own.
-    pub(super) fn shows_transparency(&mut self) -> bool {
-        let doc = self.doc;
-        *self.transparent.get_or_insert_with(|| doc.layers.iter().any(|l| l.shows_transparency()))
+    /// The current drawing space of `s` → points on the page, without the page's y flip: through the
+    /// cell of the tiling pattern being drawn and the page's unit. Images of gradients are sized by it.
+    pub(super) fn on_page(&self, s: &Surface) -> Affine {
+        Affine::scale(self.page_unit) * self.cell_space * ctm(s)
     }
 }
 
@@ -148,7 +216,11 @@ pub(super) fn in_range(values: &[f64]) -> bool {
 /// Can art spanning `b`, in the space `space` maps into the one `s` draws in, be written: `b`, the
 /// transform of `s` followed by `space`, and `b` through that transform all within [`MAX_COORD`]?
 pub(super) fn writable(s: &Surface, space: Affine, b: Rect) -> bool {
-    let t = ctm(s) * space;
+    writable_through(ctm(s) * space, b)
+}
+
+/// [`writable`] for art drawn under the transform `t`.
+pub(super) fn writable_through(t: Affine, b: Rect) -> bool {
     let to = t.transform_rect_bbox(b);
     in_range(&t.as_coeffs()) && in_range(&[b.x0, b.y0, b.x1, b.y1, to.x0, to.y0, to.x1, to.y1])
 }
@@ -223,26 +295,48 @@ pub(super) fn color(c: &Color) -> krilla::color::Color {
 }
 
 /// Fill the page (with a margin) with a grey level (0 = black, 255 = white) at `opacity`: mask
-/// backdrops.
+/// backdrops. The fill stops at [`MAX_COORD`], past which no art is written, and has no margin
+/// when the transform of `s` takes the margin past it.
+#[inline(never)]
 pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
-    let Some(p) = to_path(s, &page.inflate(1.0, 1.0).to_path(0.1)) else { return };
+    let limits = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
+    let filled = |margin: f64| to_path(s, &page.inflate(margin, margin).intersect(limits).to_path(0.1));
+    let Some(p) = filled(1.0).or_else(|| filled(0.0)) else { return };
     s.set_stroke(None);
     s.set_fill(Some(Fill { paint: rgb::Color::new(level, level, level).into(), opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
     s.draw_path(&p);
+}
+
+/// Whether [`cover`] fills `page` on `s`: a sheared space can take its corners past [`MAX_COORD`].
+pub(super) fn covers(s: &Surface, page: Rect) -> bool {
+    writable(s, Affine::IDENTITY, page.intersect(Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD)))
 }
 
 /// An alpha mask of constant `alpha` over the page. A group drawn through it is a transparency
 /// group of that opacity that, unlike the writer's opacity groups, is not isolated.
 /// The cover is white, so a reader that takes every soft mask as a luminosity mask shows the same.
 pub(super) fn constant_mask(s: &mut Surface, page: Rect, alpha: f32) -> krilla::mask::Mask {
+    alpha_mask(s, |ms| cover(ms, page, 255, alpha))
+}
+
+/// A mask that shows art drawn through it on `s` where `draw` paints, as opaque as `draw` paints there.
+/// `draw` paints in the current drawing space of `s`, in white: a reader that takes every soft mask as
+/// a luminosity mask then shows the same.
+pub(super) fn alpha_mask(s: &mut Surface, draw: impl FnOnce(&mut Surface)) -> krilla::mask::Mask {
     let transform = s.group_transform();
+    let split = s.splits_resources();
     let mut sb = s.stream_builder();
-    let mut ms = Surface::stream(sb.surface());
+    let mut ms = Surface::separate_stream(sb.surface(), split);
     ms.push_transform(&transform);
-    cover(&mut ms, page, 255, alpha);
+    draw(&mut ms);
     ms.pop();
     ms.finish();
     krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Alpha)
+}
+
+/// The white that the masks of [`alpha_mask`] are painted in.
+pub(super) fn white() -> krilla::paint::Paint {
+    rgb::Color::new(255, 255, 255).into()
 }
 
 /// A node's address, to tell the very node apart from equal ones.
@@ -252,4 +346,11 @@ pub(super) fn address(n: &Node) -> usize {
 
 pub(super) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Whether `a` and `b` have some area in common. Boxes that only touch have none, and neither has a
+/// box without an area.
+pub(super) fn rects_share_area(a: Rect, b: Rect) -> bool {
+    let shared = a.intersect(b);
+    shared.x0 < shared.x1 && shared.y0 < shared.y1
 }

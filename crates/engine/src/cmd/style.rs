@@ -20,9 +20,12 @@ use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared};
+use vectorcraft_render::effects;
 
 use super::paint::expands;
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, index_opt, object_param, ok, str_param, unique_name};
+use super::{
+    CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, recorded_switch_or, str_param, switch_or, unique_name,
+};
 use crate::EngineError;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -32,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Graphic Style",
             ["Window", "Graphic Styles"],
             None,
-            "{name, add?: bool, ids?|id? (layers too), target?: \"object\"|\"contents\"} give the objects (default: the selection; a group or layer itself, its fills and strokes painting its members and its effects applying to them as one piece; target contents: the objects inside instead) the style's appearance, opacity, blend mode, isolate and knockout, and link them to it (placed gradients land at the same place relative to each object's bounds); add: true (Alt-click) adds its fills, strokes and effects on top of the existing appearance instead and unlinks. In the contents of a Live Paint group, each face takes only the style's fills and each edge only its strokes, and neither is linked. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (with `add`: of the kinds of row the style shows) and, without `add`, the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows (with `add`: of the kinds of row the style shows) and, without `add`, its object opacity and blend mode for every label or line of its kind. With nothing selected (and no ids) the next object drawn takes the style instead (see appearance.newArt) → {newArt: true}",
+            "{name, add?: bool, ids?|id? (layers too), target?: \"object\"|\"contents\"} give the objects (default: the selection; a group or layer itself, its fills and strokes painting its members and its effects applying to them as one piece; target contents: the objects inside instead) the style's appearance, opacity, blend mode, isolate and knockout, and link them to it (placed gradients land at the same place relative to each object's bounds); add: true (Alt-click) adds its fills, strokes and effects on top of the existing appearance instead and unlinks. In the contents of a Live Paint group, each face takes only the style's fills and each edge only its strokes, and neither is linked. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (with `add`: of the kinds of row the style shows) and, without `add`, the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows (with `add`: of the kinds of row the style shows) and, without `add`, its object opacity and blend mode for every label or line of its kind. With nothing selected (and no ids) the next object drawn takes the style instead (see appearance.newArt) → {newArt: true}",
             has_doc,
             style_apply
         ),
@@ -77,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Redefine Graphic Style",
             ["Window", "Appearance"],
             None,
-            "{name?, id?} | {name, from} replace the style (default: the one the object was last linked to) with the look of object `id` or the selection's style source (see graphicStyle.new) (a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own: the topmost path directly in it; a graph's Axes or Legend group: its topmost line or label); the objects still linked to it update, and that object becomes linked. With `from`, the style takes the look of the style named `from` (its fills, strokes, effects, opacity, blend mode, isolate and knockout) and keeps its own name and place; `from` and the objects linked to it stay as they are, `from` naming the style itself or a style with the same look changes nothing, and `from` with `id` is an error. The art of a graph design in a series keeps its look and is unlinked, as the source or as a linked object. A linked graph series group passes the style to the paths directly in it, a linked Axes group to its lines and labels and a linked Legend group to its labels, other than the source, paths linked to the style whose look was edited and members linked to another style, and is left cleared (as appearance.clear) and unlinked. On a linked path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {name}",
+            "{name?, id?} | {name, from} replace the style (default: the one the object was last linked to) with the look of object `id` or the selection's style source (see graphicStyle.new) (a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own: the topmost path directly in it; a graph's Axes or Legend group: its topmost line or label); the objects still linked to it update, and that object becomes linked. With `from`, the style takes the look of the style named `from` (its fills, strokes, effects, opacity, blend mode, isolate and knockout) and keeps its own name and place; `from` and the objects linked to it stay as they are, `from` naming the style itself or a style with the same look changes nothing, and `from` with `id` is an error. The art of a graph design in a series keeps its look and is unlinked, as the source or as a linked object. A linked graph series group passes the style to the paths directly in it, a linked Axes group to its lines and labels and a linked Legend group to its labels, other than the source, paths linked to the style whose look was edited and members linked to another style, and is left cleared (as appearance.clear) and unlinked. On a linked path directly in a graph series, the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {name}",
             has_doc,
             style_redefine
         ),
@@ -95,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Graphic Style",
             ["Window", "Graphic Styles"],
             None,
-            "{name, to} (Graphic Style Options; names are unique and linked objects stay linked) → {name}",
+            "{name, to} (Graphic Style Options; names are unique and linked objects stay linked; the name the style has changes nothing) → {name}",
             has_doc,
             style_rename
         ),
@@ -104,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             ["Window", "Graphic Styles"],
             None,
-            "{} → {names: [the styles no object is linked to]} (the panel selects them)",
+            "{} → {names: [the styles no object is linked to]} (the panel selects them); objects in opacity masks, symbols, graph designs, pattern tiles and brush art count",
             has_doc,
             style_unused
         ),
@@ -161,17 +164,49 @@ fn painted<'a>(n: &'a Node, top: bool, out: &mut Vec<&'a Node>) {
 
 /// Does `n` still have style `g`'s look (its transparency, and the style's appearance as its own;
 /// a group or layer with no appearance of its own: on every painted object inside it, the look a
-/// style made from it captures)? Linked objects that don't are no longer linked.
+/// style made from it captures)? What a placement gave the object's Transform effects, which
+/// [`captured`] leaves out of a style, makes no difference. Linked objects that don't are no longer linked.
 pub(crate) fn in_sync(n: &Node, g: &GraphicStyle) -> bool {
     if !g.transparency_matches(n) {
         return false;
     }
-    if g.appearance_on(n).approx_eq(&n.appearance) {
+    if has_style_look(n, g) {
         return true;
     }
     let mut leaves = vec![];
     painted(n, true, &mut leaves);
-    n.appearance == Appearance::default() && leaves.iter().all(|l| l.id != n.id && g.appearance_on(l).approx_eq(&l.appearance))
+    n.appearance == Appearance::default() && leaves.iter().all(|l| l.id != n.id && has_style_look(l, g))
+}
+
+/// Is `n`'s own appearance the one style `g` gives it, the maps that a placement gave Transform
+/// effects aside?
+fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
+    let style = g.appearance_on(n);
+    if style.is_style_of(&n.appearance) {
+        return true;
+    }
+    if !effects::has_reference_maps(&n.appearance) {
+        return false;
+    }
+    let (mut style, mut look) = (style.into_owned(), (*n.appearance).clone());
+    effects::forget_reference_maps(&mut style);
+    effects::forget_reference_maps(&mut look);
+    style.is_style_of(&look)
+}
+
+/// The appearance that holds the maps a placement gave the Transform effects of `n`: its own, or,
+/// for a group or layer without one, that of the painted objects in it, which were placed with it.
+/// `None` when these have different maps, or some have none: they were not placed as one.
+fn placed_look(n: &Node) -> Option<&Appearance> {
+    let mut looks = vec![];
+    if n.appearance == Appearance::default() {
+        painted(n, true, &mut looks);
+    } else {
+        looks.push(n);
+    }
+    let mut looks = looks.into_iter().map(|n| &*n.appearance);
+    let first = looks.next().filter(|look| effects::has_reference_maps(look))?;
+    looks.all(|look| effects::same_reference_maps(first, look)).then_some(first)
 }
 
 /// The style `n` is linked to (and still looks like).
@@ -213,12 +248,24 @@ fn unitized(mut ap: Appearance, from: Option<Rect>) -> Appearance {
     ap
 }
 
+/// The object supplying the fill and stroke rows that [`captured`] takes from `n`.
+pub(super) fn capture_source(n: &Node) -> &Node {
+    if !n.appearance.items.is_empty() || matches!(n.kind, NodeKind::Text(_)) {
+        return n;
+    }
+    let mut leaves = vec![];
+    painted(n, true, &mut leaves);
+    leaves.last().copied().unwrap_or(n)
+}
+
 /// The appearance a new or redefined style takes from `n`: its own. A group without fills or
 /// strokes of its own lends those of its topmost painted object, and type its characters' fill
 /// and stroke. Placed gradients come relative to the unit box (from the bounds of the object
-/// they're on). The pen pressure of strokes stays with their own path.
+/// they're on). The pen pressure of strokes stays with their own path, and what a placement gave the
+/// reference points of Transform effects with their own object.
 pub(crate) fn captured(n: &Node) -> Appearance {
     let mut ap = (*n.appearance).clone().without_pressure();
+    effects::forget_reference_maps(&mut ap);
     if !ap.items.is_empty() {
         return unitized(ap, n.geometric_bounds());
     }
@@ -231,9 +278,8 @@ pub(crate) fn captured(n: &Node) -> Appearance {
             }
         }
         _ => {
-            let mut leaves = vec![];
-            painted(n, true, &mut leaves);
-            if let Some(top) = leaves.last().filter(|l| l.id != n.id) {
+            let top = capture_source(n);
+            if top.id != n.id {
                 // The topmost object's own effects apply before the group's.
                 let top = captured(top);
                 ap.items = top.items;
@@ -354,7 +400,7 @@ pub fn styled_node(n: &Node, g: &GraphicStyle, override_char_color: bool) -> Nod
 fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").ok_or_else(|| bad("graphicStyle.apply", "missing name"))?;
     let i = style_index(&s.doc()?.doc, name)?;
-    let add = bool_or(p, "add", false);
+    let add = switch_or(p, "add", false, "graphicStyle.apply")?;
     let chars = s.prefs.override_char_color;
     let own = super::appearance::edit_targets(s, p, "graphicStyle.apply")?;
     let ids = super::appearance::rowless_series_marks(&s.doc()?.doc, &own);
@@ -424,12 +470,13 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
+    let given = super::trimmed_param(p, "name", "graphicStyle.new")?;
     let n = source(s, p, "graphicStyle.new")?;
     let d = &s.doc()?.doc;
     // A series group that holds nothing of its own shows the look of its paths: the style is made from the topmost.
     let n = super::appearance::look_holder(d, n);
     let src = n.id;
-    let name = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+    let name = match given {
         Some(n) => unique_name(n, |x| d.graphic_style(x).is_some()),
         None => d.new_graphic_style_name(),
     };
@@ -445,10 +492,11 @@ fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_delete(s: &mut Session, p: &Value) -> Result<Value> {
-    let names: Vec<String> = match (p.get("names").and_then(Value::as_array), str_param(p, "name")) {
-        (Some(a), _) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+    const C: &str = "graphicStyle.delete";
+    let names: Vec<String> = match (super::recorded_texts(p, "names", C)?, super::recorded_text(p, "name", C)?) {
+        (Some(names), _) => names.into_iter().map(str::to_string).collect(),
         (None, Some(n)) => vec![n.to_string()],
-        (None, None) => return Err(bad("graphicStyle.delete", "missing name")),
+        (None, None) => return Err(bad(C, "missing name")),
     };
     s.edit(if names.len() > 1 { "Delete Graphic Styles" } else { "Delete Graphic Style" }, |d, _| {
         for name in &names {
@@ -537,7 +585,7 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
             let d = &s.doc()?.doc;
             // A series group that holds nothing of its own is redefined from the topmost of its paths, which a style links.
             let n = super::appearance::look_holder(d, n);
-            let i = match str_param(p, "name") {
+            let i = match super::recorded_text(p, "name", cmd)? {
                 Some(name) => style_index(d, name)?,
                 None => n
                     .extras()
@@ -583,11 +631,27 @@ pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: G
     let edited: HashSet<NodeId> = edited.into_iter().collect();
     let takes_style = |nid: NodeId| d.node(nid).is_some_and(|n| n.extras().graphic_style.is_none_or(|g| g == id));
     follow_marks.retain(|nid| Some(*nid) != src && !edited.contains(nid) && takes_style(*nid));
-    super::appearance::clear_stood_for(d, &super::appearance::stood_for(&follow, &follow_marks));
+    let groups = super::appearance::stood_for(&follow, &follow_marks);
+    super::appearance::clear_stood_for(d, &groups);
+    // The Transform effects that a group passes on were placed with the group. A member with its own link to the
+    // style has effects of its own.
+    let group_looks: HashMap<NodeId, &Appearance> =
+        groups.iter().filter_map(|nid| Some((*nid, &*before.node(*nid)?.appearance))).filter(|(_, look)| effects::has_reference_maps(look)).collect();
+    let group_look = |nid: NodeId| {
+        if group_looks.is_empty() || before.node(nid)?.extras().graphic_style.is_some() {
+            return None;
+        }
+        group_looks.get(&before.parent_of(nid)?).copied()
+    };
     let g = d.graphic_styles[i].clone();
     let mut shared = None;
     for nid in &follow_marks {
+        let was = group_look(*nid).or_else(|| d.node(*nid).and_then(placed_look)).cloned();
         apply_style(d, *nid, &g, &mut shared, chars);
+        // The object is still placed as it was.
+        if let Some((was, n)) = was.zip(d.node_mut(*nid)) {
+            effects::keep_reference_maps(&was, &mut n.appearance);
+        }
     }
     super::appearance::capture_series_writes(before, d, &follow_marks, (true, true), (true, true), false, true);
     super::graph::capture_label_rows(d, &follow_marks);
@@ -609,10 +673,16 @@ fn style_break_link(s: &mut Session, p: &Value) -> Result<Value> {
 fn style_rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "graphicStyle.rename";
     let name = str_param(p, "name").ok_or_else(|| bad(cmd, "missing name"))?.to_string();
-    let to = str_param(p, "to").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad(cmd, "missing `to`"))?.to_string();
+    let given = str_param(p, "to").filter(|t| !t.trim().is_empty()).ok_or_else(|| bad(cmd, "missing `to`"))?;
+    let to = given.trim().to_string();
+    // A style from a library can have spaces around its name; its own name given back keeps them.
+    if given == name || to == name {
+        style_index(&s.doc()?.doc, &name)?;
+        return Ok(json!({ "name": name }));
+    }
     s.edit("Graphic Style Options", |d, _| {
         let i = style_index(d, &name)?;
-        if to != name && d.graphic_style(&to).is_some() {
+        if d.graphic_style(&to).is_some() {
             return Err(EngineError::Other(format!("a graphic style named `{to}` already exists")));
         }
         d.graphic_styles[i].name = to.clone();
@@ -623,9 +693,47 @@ fn style_rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn style_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let links = links(d);
-    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !links.contains_key(&g.id)).map(|g| g.name.as_str()).collect();
+    let used = used_styles(d);
+    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !used.contains(&g.id)).map(|g| g.name.as_str()).collect();
     Ok(json!({ "names": names }))
+}
+
+/// The ids of the styles objects are linked to: an object in the layers while it still has the
+/// style's look, and any object that names the style in an opacity mask, a symbol, a graph design, a
+/// pattern tile (those that pattern editing's Cancel puts back included) or the art of a brush.
+fn used_styles(d: &Document) -> HashSet<u32> {
+    fn named(n: &Node, out: &mut HashSet<u32>) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| out.extend(m.extras().graphic_style));
+    }
+    let mut used: HashSet<u32> = links(d).into_keys().collect();
+    for l in &d.layers {
+        l.walk(&mut |n| {
+            if let Some(mask) = &n.extras().mask {
+                named(&mask.art, &mut used);
+            }
+        });
+    }
+    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
+    let trees = d.symbols.iter().map(|s| &s.art).chain(d.graph_designs.iter().map(|g| &g.art)).chain(patterns.flat_map(|p| &p.art));
+    trees.for_each(|n| named(n, &mut used));
+    vectorcraft_brush::library(d).iter().flat_map(|b| b.art()).for_each(|n| named(n, &mut used));
+    used
+}
+
+/// Delete the styles no object is linked to ([`style_unused`]) except the Default Graphic Style,
+/// which the panel never deletes → how many went. An object whose look was edited away from a
+/// deleted style forgets it.
+pub(super) fn delete_unused_styles(d: &mut Document) -> usize {
+    let used = used_styles(d);
+    let unused = |g: &GraphicStyle| g.name != DEFAULT_GRAPHIC_STYLE && !used.contains(&g.id);
+    let gone: Vec<u32> = d.graphic_styles.iter().filter(|g| unused(g)).map(|g| g.id).collect();
+    if !gone.is_empty() {
+        d.graphic_styles.retain(|g| !unused(g));
+        let ids: HashSet<u32> = gone.iter().copied().filter(|id| *id != 0).collect();
+        let edited = objects_where(d, |n| n.extras().graphic_style.is_some_and(|id| ids.contains(&id)));
+        set_link(d, &edited, None);
+    }
+    gone.len()
 }
 
 fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {
@@ -638,13 +746,13 @@ fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn style_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "graphicStyle.merge";
-    let names: Vec<&str> = p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let names = super::recorded_texts(p, "names", cmd)?.unwrap_or_default();
     if names.len() < 2 {
         return Err(bad(cmd, "give two or more style `names`"));
     }
     let d = &s.doc()?.doc;
     let styles = names.iter().map(|n| style_index(d, n).map(|i| &d.graphic_styles[i])).collect::<Result<Vec<_>>>()?;
-    let name = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+    let name = match super::trimmed_param(p, "name", cmd)? {
         Some(n) => unique_name(n, |x| d.graphic_style(x).is_some()),
         None => d.new_graphic_style_name(),
     };
@@ -683,8 +791,6 @@ fn style_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_set_options(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(on) = p.get("overrideCharColor").and_then(Value::as_bool) {
-        s.prefs.override_char_color = on;
-    }
+    s.prefs.override_char_color = recorded_switch_or(p, "overrideCharColor", s.prefs.override_char_color, "graphicStyle.setOptions")?;
     Ok(json!({ "overrideCharColor": s.prefs.override_char_color }))
 }

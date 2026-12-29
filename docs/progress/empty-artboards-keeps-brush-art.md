@@ -1,0 +1,1 @@
+Delete Empty Artboards keeps a board when a painted brush stroke on an ordinary path, a compound path, the frame or path of type, or a clipping mask reaches it. The hidden pieces of a clipping path that effects split into pieces count too.

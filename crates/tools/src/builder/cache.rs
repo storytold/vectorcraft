@@ -1,42 +1,51 @@
-use super::lookup::{drawn_outlines, faces_of, shape_builder_shapes, shapes_for};
-use super::map::{BuilderMap, sorted_roots};
-use super::{Arc, Document, NodeId, PathData, Point, Receiver, ToolContext, TryRecvError, po};
+use super::lookup::faces_of;
+use super::map::BuilderMap;
+#[cfg(not(target_arch = "wasm32"))]
+use super::source::ReadSettings;
+use super::source::{ArtSource, BACKGROUND_SEGMENTS, Inputs};
+use super::{Arc, Document, NodeId, Point, ReadArt, Receiver, ToolContext, TryRecvError, po};
 
 /// What a [`RegionCache`] map was built for: the document's address and revision, the selected ids
 /// and whether filled open paths count as closed.
 pub(super) type CacheKey = (usize, (u64, u64), Vec<NodeId>, bool);
 
-/// Hovering builds the map of inputs with more segments than this on another thread
-/// ([`RegionCache::ready`]); smaller maps are built on the calling thread.
-pub(super) const BACKGROUND_SEGMENTS: usize = 128;
-
-/// A map being built on another thread: the key it is for, its inputs and their drawn outlines,
-/// and the channel it arrives on.
+/// A map being built on another thread: the key it is for, the art it is built from, and the channel
+/// it arrives on.
 pub(super) struct Pending {
     pub(super) key: CacheKey,
-    pub(super) shapes: Vec<po::Shape>,
-    outlines: Vec<PathData>,
-    done: Receiver<BuilderMap>,
+    pub(super) source: Arc<ArtSource>,
+    pub(super) done: Receiver<Built>,
+}
+
+/// A map and what it was built from.
+#[derive(Clone, Default)]
+pub(super) struct Built {
+    /// The map, which the Shape Builder's merge command takes too ([`Tool::shape_builder_map`]).
+    pub(super) map: Arc<BuilderMap>,
+    pub(super) inputs: Arc<Inputs>,
+}
+
+/// The art for a key without a map, and its inputs when they were read already.
+struct Found {
+    source: Arc<ArtSource>,
+    inputs: Option<Inputs>,
 }
 
 /// The planar map of the current selection, cached by document identity, revision, selection and
 /// whether filled open paths count as closed. When only the document's identity or revision
-/// changed and the selection's inputs did not (a view setting, a preference, a copy of the
+/// changed and the selected art did not (a view setting, a preference, a copy of the
 /// document), the map is kept under the new key ([`RegionCache::rekey`]).
 #[derive(Default)]
 pub(super) struct RegionCache {
     pub(super) key: Option<CacheKey>,
-    /// The map, which the Shape Builder's merge command takes too ([`Tool::shape_builder_map`]).
-    pub(super) map: Arc<BuilderMap>,
+    pub(super) built: Built,
+    /// The art the map was built from.
+    source: Option<Arc<ArtSource>>,
     /// Live Paint faces (every path an edge, filled or not) rather than Shape Builder regions.
     live: bool,
     /// Gap Detection distance; changing tool options invalidates the cache.
     pub(super) gap: f64,
-    /// The outlines of the Shape Builder's inputs as they are drawn (see [`BuilderMap::stroke_at`]).
-    pub(super) outlines: Vec<PathData>,
-    /// The inputs the map was built from.
-    pub(super) shapes: Vec<po::Shape>,
-    /// The last key whose inputs [`Self::rekey`] compared with the map's.
+    /// The last key whose art [`Self::rekey`] compared with the map's.
     compared: Option<CacheKey>,
     /// The map being built on another thread, if any.
     pub(super) pending: Option<Pending>,
@@ -50,36 +59,62 @@ pub(super) struct RegionCache {
     pub(super) background: usize,
 }
 
-/// The map of `shapes`: Live Paint faces with `live`, else the Shape Builder map with its edges,
-/// closing gaps up to `gap`.
-fn build_map(shapes: Vec<po::Shape>, live: bool, gap: f64) -> BuilderMap {
-    if live {
-        let regions = if shapes.is_empty() { vec![] } else { faces_of(po::live_paint(&shapes).0) };
-        BuilderMap { regions, ..Default::default() }
-    } else {
-        BuilderMap::of_shapes(shapes, true, gap)
+/// What a map is built from, on this thread or another.
+struct Job {
+    found: Found,
+    /// The last map, which stays when the inputs are the ones it was built from.
+    last: Option<Built>,
+    live: bool,
+    gap: f64,
+}
+
+impl Job {
+    /// Reads the inputs unless they were read already, and builds the map of them: Live Paint faces
+    /// with `live`, else the Shape Builder map with its edges, closing gaps up to `gap`.
+    fn build(self) -> Built {
+        let inputs = self.found.inputs.unwrap_or_else(|| self.found.source.read());
+        if let Some(last) = self.last.filter(|last| *last.inputs == inputs) {
+            return last;
+        }
+        let shapes = inputs.shapes.clone();
+        let map = if self.live {
+            let regions = if shapes.is_empty() { vec![] } else { faces_of(po::live_paint(&shapes).0) };
+            BuilderMap { regions, ..Default::default() }
+        } else {
+            BuilderMap::of_shapes(shapes, true, self.gap).without_clip_edges(inputs.clip_inputs.clone())
+        };
+        Built { map: Arc::new(map), inputs: Arc::new(inputs) }
     }
 }
 
-/// Builds the map of `shapes` ([`build_map`]) on a new thread; None when no thread starts.
+/// Runs `job` on a new thread; None when no thread starts.
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64) -> Option<Receiver<BuilderMap>> {
+fn spawn_build(job: Job) -> Option<Receiver<Built>> {
     let (tx, done) = std::sync::mpsc::channel();
+    let settings = ReadSettings::here();
+    #[cfg(feature = "testing")]
+    let gate = super::testing::take(super::testing::Work::Map);
     #[cfg(test)]
     let tell = super::background_finished().tell();
     let spawned = std::thread::Builder::new().name("vectorcraft-region-map".into()).spawn(move || {
         // The sender goes first, so the count comes after the result or the build's failure.
         #[cfg(test)]
         let (_tell, tx) = (tell, tx);
+        #[cfg(feature = "testing")]
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+        let source = Arc::clone(&job.found.source);
+        let built = settings.run(&source.doc, || job.build());
         // The tool may have dropped the receiver meanwhile (another tool, another selection).
-        let _ = tx.send(build_map(shapes, live, gap));
+        let _ = tx.send(built);
     });
     spawned.is_ok().then_some(done)
 }
 
 /// The web build has no threads.
 #[cfg(target_arch = "wasm32")]
-fn spawn_build(_shapes: Vec<po::Shape>, _live: bool, _gap: f64) -> Option<Receiver<BuilderMap>> {
+fn spawn_build(_job: Job) -> Option<Receiver<Built>> {
     None
 }
 
@@ -92,40 +127,55 @@ impl RegionCache {
         (cx.doc as *const Document as usize, cx.revision, cx.selection.objects.clone(), open_filled_as_closed)
     }
 
-    /// The inputs of the selection's map, back → front, and their drawn outlines (Shape Builder
-    /// only).
-    pub(super) fn inputs(&self, cx: &ToolContext, open_filled_as_closed: bool) -> (Vec<po::Shape>, Vec<PathData>) {
-        let roots = sorted_roots(cx.doc, &cx.selection.objects);
-        if self.live {
-            (shapes_for(cx.doc, &roots).0, vec![])
-        } else {
-            let (shapes, leaves) = shape_builder_shapes(cx.doc, &roots, open_filled_as_closed);
-            let outlines = drawn_outlines(cx.doc, &leaves);
-            (shapes, outlines)
-        }
+    /// Is the map the one for the document's revision and the selection of `cx`? Also in a copy of
+    /// the document at that revision (a save stamps its dates on a copy).
+    pub(super) fn is_current(&self, cx: &ToolContext, open_filled_as_closed: bool) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|(_, revision, ids, closed)| (*revision, *closed) == (cx.revision, open_filled_as_closed) && *ids == cx.selection.objects)
     }
 
-    fn install(&mut self, key: CacheKey, map: BuilderMap, shapes: Vec<po::Shape>, outlines: Vec<PathData>) {
-        self.map = Arc::new(map);
-        self.shapes = shapes;
-        self.outlines = outlines;
-        self.key = Some(key);
+    /// The art of the selection of `cx`, not read yet.
+    fn found(&self, cx: &ToolContext, open_filled_as_closed: bool) -> Found {
+        Found { source: Arc::new(ArtSource::new(cx, self.live, open_filled_as_closed)), inputs: None }
+    }
+
+    fn job(&self, found: Found) -> Job {
+        // Without a key, an option put the map away: it is for other settings.
+        Job { found, last: self.key.is_some().then(|| self.built.clone()), live: self.live, gap: self.gap }
+    }
+
+    fn install(&mut self, key: CacheKey, source: Arc<ArtSource>, built: Built) {
         #[cfg(test)]
-        {
+        if !Arc::ptr_eq(&self.built.map, &built.map) {
             self.builds += 1;
         }
+        self.built = built;
+        self.source = Some(source);
+        self.key = Some(key);
     }
 
-    /// Forgets the map and any map being built (the tool options changed).
+    /// Forgets the map and any map being built (the tool options changed). The old map stays for the
+    /// highlight until the next one is there. It lets go of its sweep now, unless a merge (the last
+    /// one done too) or a build on another thread still has the map.
     pub(super) fn clear(&mut self) {
         self.key = None;
         self.pending = None;
         self.failed = None;
+        if let Some(map) = Arc::get_mut(&mut self.built.map) {
+            map.release_sweep();
+        }
     }
 
     /// Is a map being built on another thread?
     pub(super) fn waiting(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// The inputs of the map, with the art they were read from.
+    pub(super) fn read_art(&self) -> Option<ReadArt> {
+        let source = self.source.clone().filter(|_| self.key.is_some())?;
+        Some(ReadArt { source, inputs: Arc::clone(&self.built.inputs) })
     }
 
     /// The map, built again only when the key changes, with filled open paths closed when
@@ -135,12 +185,12 @@ impl RegionCache {
     pub(super) fn get(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> &BuilderMap {
         let key = Self::key_for(cx, open_filled_as_closed);
         if self.key.as_ref() != Some(&key) {
-            let inputs = self.rekey(cx, open_filled_as_closed);
+            let found = self.rekey(cx, open_filled_as_closed);
             if self.key.as_ref() == Some(&key) {
-                return &self.map;
+                return &self.built.map;
             }
-            let built = self.pending.take().filter(|p| p.key == key).and_then(|p| Some((p.done.recv().ok()?, p.shapes, p.outlines)));
-            let (map, shapes, outlines) = match built {
+            let built = self.pending.take().filter(|p| p.key == key).and_then(|p| Some((p.source, p.done.recv().ok()?)));
+            let (source, built) = match built {
                 Some(b) => {
                     #[cfg(test)]
                     {
@@ -149,21 +199,21 @@ impl RegionCache {
                     b
                 }
                 None => {
-                    let (shapes, outlines) = inputs.unwrap_or_else(|| self.inputs(cx, open_filled_as_closed));
-                    (build_map(shapes.clone(), self.live, self.gap), shapes, outlines)
+                    let found = found.unwrap_or_else(|| self.found(cx, open_filled_as_closed));
+                    (Arc::clone(&found.source), self.job(found).build())
                 }
             };
-            self.install(key, map, shapes, outlines);
+            self.install(key, source, built);
         }
-        &self.map
+        &self.built.map
     }
 
     /// When the map, or the map being built, is for the selection of `cx` but for another revision
-    /// or address of the document, and the selection's inputs and their outlines are those it is
-    /// made from, files it under the key of `cx`: nothing it is made from changed. Returns the
-    /// inputs it computed when that did not file a map (they changed), for the caller to build
-    /// from.
-    pub(super) fn rekey(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Option<(Vec<po::Shape>, Vec<PathData>)> {
+    /// or address of the document, and the selected art is what it is made from
+    /// ([`ArtSource::same_art`]), files it under the key of `cx`: nothing it is made from changed.
+    /// Art that is not heavy is read too, so its map also stays when a change of the art leaves its
+    /// inputs as they were. Returns the art when that did not file a map, for the caller to build from.
+    fn rekey(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Option<Found> {
         let key = Self::key_for(cx, open_filled_as_closed);
         let other = |k: &CacheKey| *k != key && (&k.2, k.3) == (&key.2, key.3);
         if self.pending.as_ref().is_some_and(|p| p.key == key) {
@@ -171,21 +221,39 @@ impl RegionCache {
         }
         let installed = self.key.as_ref().is_some_and(other);
         let building = self.pending.as_ref().is_some_and(|p| other(&p.key));
-        // The inputs are compared once for each key.
+        // The art is compared once for each key.
         if (!installed && !building) || self.compared.as_ref() == Some(&key) {
             return None;
         }
         self.compared = Some(key.clone());
-        let (shapes, outlines) = self.inputs(cx, open_filled_as_closed);
-        if installed && self.shapes == shapes && self.outlines == outlines {
-            self.key = Some(key);
-            return None;
+        let mut found = self.found(cx, open_filled_as_closed);
+        if installed {
+            let mut same = self.source.as_ref().is_some_and(|s| s.same_art(&found.source));
+            if !same && !found.source.heavy {
+                same = *self.built.inputs == *found.inputs.insert(found.source.read());
+            }
+            if same {
+                self.key = Some(key);
+                self.source = Some(found.source);
+                return None;
+            }
         }
-        if let Some(p) = self.pending.as_mut().filter(|p| other(&p.key) && p.shapes == shapes && p.outlines == outlines) {
+        if let Some(p) = self.pending.as_mut().filter(|p| other(&p.key) && p.source.same_art(&found.source)) {
             p.key = key;
+            p.source = found.source;
             return None;
         }
-        Some((shapes, outlines))
+        Some(found)
+    }
+
+    /// The art of the selection of `cx`, not read here: that of the map or of the map being built when
+    /// it is for that selection.
+    pub(super) fn source_for(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Arc<ArtSource> {
+        let found = self.rekey(cx, open_filled_as_closed);
+        let key = Self::key_for(cx, open_filled_as_closed);
+        let installed = self.source.as_ref().filter(|_| self.key.as_ref() == Some(&key));
+        let building = || self.pending.as_ref().filter(|p| p.key == key).map(|p| &p.source);
+        installed.or_else(building).cloned().unwrap_or_else(|| found.unwrap_or_else(|| self.found(cx, open_filled_as_closed)).source)
     }
 
     /// Takes the map being built on another thread once it has arrived, or with `wait` once it
@@ -194,12 +262,12 @@ impl RegionCache {
         let Some(p) = self.pending.take() else { return };
         let got = if wait { p.done.recv().map_err(|_| TryRecvError::Disconnected) } else { p.done.try_recv() };
         match got {
-            Ok(map) => {
+            Ok(built) => {
                 #[cfg(test)]
                 {
                     self.background += 1;
                 }
-                self.install(p.key, map, p.shapes, p.outlines);
+                self.install(p.key, p.source, built);
             }
             // The build failed (a bug in the planar map): hovering does not build it again, and a
             // gesture builds it on the calling thread, which reports the failure.
@@ -208,36 +276,37 @@ impl RegionCache {
         }
     }
 
-    /// The map as [`Self::get`] gives it, without waiting: when the key changes and the inputs have
-    /// more than [`BACKGROUND_SEGMENTS`] segments, the map is built on another thread, and this is
-    /// None until it arrives ([`Self::waiting`] holds meanwhile). A map being built for an earlier
-    /// key is let finish before the next one starts.
+    /// The map as [`Self::get`] gives it, without waiting: when the key changes and the art or its
+    /// inputs have more than [`BACKGROUND_SEGMENTS`] segments, the art is read and the map is built on
+    /// another thread, and this is None until it arrives ([`Self::waiting`] holds meanwhile). A map
+    /// being built for an earlier key is let finish before the next one starts.
     pub(super) fn ready(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Option<&BuilderMap> {
         self.settle(false);
         let key = Self::key_for(cx, open_filled_as_closed);
         if self.key.as_ref() == Some(&key) {
-            return Some(&self.map);
+            return Some(&self.built.map);
         }
-        let inputs = self.rekey(cx, open_filled_as_closed);
+        let found = self.rekey(cx, open_filled_as_closed);
         if self.key.as_ref() == Some(&key) {
-            return Some(&self.map);
+            return Some(&self.built.map);
         }
         if self.pending.is_some() || self.failed.as_ref() == Some(&key) {
             return None;
         }
-        let (shapes, outlines) = inputs.unwrap_or_else(|| self.inputs(cx, open_filled_as_closed));
-        let segments: usize = shapes.iter().map(|s| s.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>()).sum();
-        if segments > BACKGROUND_SEGMENTS && cfg!(not(target_arch = "wasm32")) {
-            if let Some(done) = spawn_build(shapes.clone(), self.live, self.gap) {
-                self.pending = Some(Pending { key, shapes, outlines, done });
+        let mut found = found.unwrap_or_else(|| self.found(cx, open_filled_as_closed));
+        let source = Arc::clone(&found.source);
+        let background = source.heavy || found.inputs.get_or_insert_with(|| source.read()).segments() > BACKGROUND_SEGMENTS;
+        if background && cfg!(not(target_arch = "wasm32")) {
+            if let Some(done) = spawn_build(self.job(found)) {
+                self.pending = Some(Pending { key, source, done });
                 return None;
             }
             // No thread started: build here.
             return Some(self.get(cx, open_filled_as_closed));
         }
-        let map = build_map(shapes.clone(), self.live, self.gap);
-        self.install(key, map, shapes, outlines);
-        Some(&self.map)
+        let built = self.job(found).build();
+        self.install(key, source, built);
+        Some(&self.built.map)
     }
 
     pub(super) fn at(&mut self, cx: &ToolContext, p: Point) -> Option<usize> {

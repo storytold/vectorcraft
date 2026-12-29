@@ -20,6 +20,7 @@
 //!
 //! - `aci`: the 256-colour index palette and the nearest index of a colour.
 //! - The ASCII file around those entities is written by `craft_dxf::drawing`.
+//! - `binary`: that file as a binary DXF ([`DxfOptions::binary`]).
 //! - `scene`: the document walk that turns objects into entities.
 //! - `import`: the reader, entities to art, blocks to symbols.
 //! - `dwg`: DWG drawings converted to DXF by craft-dwg, in a child process on desktop builds.
@@ -27,11 +28,13 @@
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod aci;
+mod binary;
 pub mod dwg;
 #[cfg(test)]
 mod expansion_test;
 pub mod hpgl;
 pub mod import;
+mod rendition;
 mod scene;
 
 use craft_geom::Rect;
@@ -40,12 +43,32 @@ use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallback
 
 pub use aci::{aci_rgb, nearest_aci};
 pub use dwg::is_dwg;
-pub use import::{DxfInfo, ImportOptions, Imported, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs, import, import_with, info, is_dxf};
+pub use import::{
+    DxfInfo, ImportOptions, Imported, MAX_XREF_BYTES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, import, import_from,
+    import_or_fitted, import_with, info, info_of, is_dxf, xref_lookups,
+};
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
-/// Cap height as a fraction of the type size: the height of CAD text is that of its capitals.
+/// Cap height as a fraction of the type size, for a font that gives none and for a family that is
+/// missing ([`cap_height`]).
 const CAP_HEIGHT: f64 = 0.7;
+
+/// The cap height of the font of type of style `st`, as a fraction of its em: the height of CAD
+/// text is that of its capitals. The font is the one a document carries for the run, when the
+/// style is bound to it ([`vectorcraft_text::in_file_fonts`]), else the installed face of its
+/// family and style, or the closest style of that family. [`CAP_HEIGHT`] when that font gives no
+/// cap height or one that a font size can't measure ([`vectorcraft_text::FontFace::font_height`]),
+/// and when the family is missing: the font that stands in for it is not measured, so a size
+/// does not depend on which font that is.
+fn cap_height(st: &vectorcraft_doc::CharStyle) -> f64 {
+    use vectorcraft_text::FontMatch;
+    let db = vectorcraft_text::FontDb::global();
+    let face = db.style_face(st).filter(|f| {
+        st.file_font_id == Some(f.id()) || db.resolve(&st.font_family, &st.font_style).is_some_and(|(_, found)| found != FontMatch::Missing)
+    });
+    face.and_then(|f| f.font_height(vectorcraft_doc::FontHeightReference::CapHeight, false)).unwrap_or(CAP_HEIGHT)
+}
 
 /// The `$INSUNITS` codes of the units documents use (feet and inches write feet).
 const INSUNITS: [(u8, Unit); 7] =
@@ -322,6 +345,8 @@ pub struct DxfOptions {
     /// contents, placed by an INSERT entity on the group's layer (groups inside it are blocks
     /// placed inside that block). Off: a group's contents are written as plain entities.
     pub group_blocks: bool,
+    /// The file is a binary DXF (else ASCII).
+    pub binary: bool,
     /// The drawing's origin is this region's bottom-left corner (document space).
     pub region: Rect,
     /// Leave out objects entirely outside `region` (one drawing per artboard).
@@ -343,6 +368,7 @@ impl Default for DxfOptions {
             alter_paths: false,
             outline_text: false,
             group_blocks: false,
+            binary: false,
             region: Rect::ZERO,
             crop: false,
         }
@@ -465,9 +491,10 @@ pub fn export_drawings(doc: &Document, opts: &DxfOptions, drawings: &[(Rect, boo
 /// `doc` with its live geometry effects applied and its symbols' art placed, or `None` when
 /// nothing changes.
 fn bake_for_drawings(doc: &Document) -> Option<Document> {
-    // Symbols' art is placed without clipping, as the scene places it.
-    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
-    vectorcraft_effects::bake_document_placing_symbols(doc, false, layers)
+    // Symbols' art is placed without clipping, as the scene places it. The file holds no opacity
+    // masks, and a pattern as one color.
+    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, ..Default::default() };
+    vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), false, layers)
 }
 
 /// Write the drawings with the given shared baking and per-drawing writing steps.
@@ -487,18 +514,26 @@ fn export_drawings_with(
     if drawings.is_empty() {
         return Ok(vec![]);
     }
-    let baked = with_baked_lobe_fallbacks(|| bake(doc));
-    let doc = baked.as_ref().unwrap_or(doc);
-    Ok(drawings
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
+    let drawn = doc.with_open_fills_hidden();
+    // Where every stroke is a line, the two strokes a blend step can draw for one would be the same
+    // line twice, which a machine would cut twice.
+    let _single = vectorcraft_doc::blend::SingleStrokes::set(opts.preserve == Preserve::Editability && !opts.alter_paths);
+    let baked = with_baked_lobe_fallbacks(|| bake(&drawn));
+    let doc = baked.as_ref().unwrap_or(&drawn);
+    drawings
         .iter()
         .map(|&(region, crop)| {
             let (mut out, fallback) = with_lobe_fallback(|| write(doc, &DxfOptions { region, crop, ..opts.clone() }));
             if fallback {
                 out.warnings.push(STROKE_OUTLINE_LOBES.into());
             }
-            out
+            if opts.binary {
+                out.bytes = binary::from_ascii(&out.bytes, opts.version)?;
+            }
+            Ok(out)
         })
-        .collect())
+        .collect()
 }
 
 /// Write one drawing after baking.

@@ -1,6 +1,10 @@
 //! Helpers over the framework's [`ActionList`]: addressing by set order, the app's own action
 //! options, the built-in set, and the limits an action set file keeps.
 
+use std::collections::{HashMap, HashSet};
+use vectorcraft_ui_dialogs::panels::actions::model::{AUTOMATIC_ALIGN_TO, KEY, member_indices};
+pub use vectorcraft_ui_dialogs::panels::actions::model::{automatic_align_to, flat, function_key, function_key_from, members, set_name};
+
 use craft::automation::actions::{Action, ActionList, ActionStep, ActionsFile};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -13,30 +17,9 @@ use super::keys::FunctionKey;
 use super::recording::{put_recorded, recording_start, recording_target};
 use crate::VectorcraftApp;
 
-/// The option holding an action's function key.
-const KEY: &str = "key";
-
-/// The option holding an action's Automatic Align To choice.
-const AUTOMATIC_ALIGN_TO: &str = "automaticAlignTo";
-
-/// The name of the set at position `set` of [`ActionList::sets`].
-pub fn set_name(list: &ActionList, set: usize) -> Option<&str> {
-    list.sets().get(set).copied()
-}
-
-/// The list indexes of the actions of `set`, in list order.
-pub fn members(list: &ActionList, set: &str) -> Vec<usize> {
-    list.actions().iter().enumerate().filter(|(_, a)| a.set.as_deref() == Some(set)).map(|(i, _)| i).collect()
-}
-
 /// The actions of `set`, in list order.
 pub fn stored_actions(list: &ActionList, set: &str) -> Vec<Action> {
-    members(list, set).into_iter().filter_map(|i| list.action(i)).cloned().collect()
-}
-
-/// The list index of the `action`-th action of the `set`-th set.
-pub fn flat(list: &ActionList, set: usize, action: usize) -> Option<usize> {
-    members(list, set_name(list, set)?).get(action).copied()
+    member_indices(list, set).filter_map(|i| list.action(i)).cloned().collect()
 }
 
 /// The (set, action) position of the action at list index `index`: the inverse of [`flat`]. None
@@ -44,7 +27,7 @@ pub fn flat(list: &ActionList, set: usize, action: usize) -> Option<usize> {
 pub fn place(list: &ActionList, index: usize) -> Option<(usize, usize)> {
     let name = list.set_of(index)?;
     let set = list.sets().iter().position(|s| *s == name)?;
-    let action = members(list, name).iter().position(|&i| i == index)?;
+    let action = member_indices(list, name).position(|i| i == index)?;
     Some((set, action))
 }
 
@@ -58,14 +41,30 @@ pub fn free_set_name(list: &ActionList, name: &str) -> String {
     (2..).map(|n| format!("{name} {n}")).find(|n| !taken(n)).unwrap_or_else(|| name.to_string())
 }
 
-/// The function key a saved value holds; a value that is not a function key is none.
-pub fn function_key_from(value: &Value) -> Option<FunctionKey> {
-    serde_json::from_value::<FunctionKey>(value.clone()).ok().filter(|k| k.chord().is_some())
+/// Whether an action of `list` other than the one at list index `flat` has `name`. The app finds an action by its
+/// name (the one a recording goes into, the one Play Action plays), so action names are unique in the whole list. The
+/// list itself takes a repeated name.
+pub fn action_name_taken(list: &ActionList, flat: usize, name: &str) -> bool {
+    list.actions().iter().enumerate().any(|(i, action)| i != flat && action.name == name)
 }
 
-/// The function key that plays the action.
-pub fn function_key(action: &Action) -> Option<FunctionKey> {
-    action.options.get(KEY).and_then(function_key_from)
+/// Gives each of `actions`, which go into `list`, a name no other action has: a free name stays, and a repeated one
+/// gets the next free number (`Nudge 2`). Every free name is kept before any number is given.
+pub fn give_free_action_names(list: &ActionList, actions: &mut [Action]) {
+    let mut taken: HashSet<String> = list.actions().iter().map(|action| action.name.clone()).collect();
+    let repeated: Vec<&mut Action> = actions.iter_mut().filter(|action| !taken.insert(action.name.clone())).collect();
+    let mut next: HashMap<String, u32> = HashMap::new();
+    for action in repeated {
+        let number = next.entry(action.name.clone()).or_insert(2);
+        loop {
+            let name = format!("{} {number}", action.name);
+            *number += 1;
+            if taken.insert(name.clone()) {
+                action.name = name;
+                break;
+            }
+        }
+    }
 }
 
 /// Gives the action a function key, or takes it away.
@@ -78,11 +77,6 @@ pub fn set_function_key(action: &mut Action, key: Option<FunctionKey>) {
             action.options.remove(KEY);
         }
     }
-}
-
-/// Whether Align takes its reference from the live selection when the action plays.
-pub fn automatic_align_to(action: &Action) -> bool {
-    action.options.get(AUTOMATIC_ALIGN_TO).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Turns Automatic Align To on or off; off leaves no option, as an action saved without it.
@@ -121,7 +115,8 @@ pub fn default_sets() -> ActionsFile {
             action("Center on Artboard", vec![("object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}))]),
             action("Outline Text", vec![("type.createOutlines", json!({}))]),
             action("Rotate 90° CW", vec![("object.rotate", json!({"angle": -90}))]),
-            action("Reflect Horizontal", vec![("object.reflect", json!({"axis": "vertical", "basis": "box"}))]),
+            action("Reflect Horizontal", vec![("object.reflect", json!({"axis": "vertical", "basis": "page", "pivot": "page"}))]),
+            action("Delete Unused Panel Items", vec![("document.deleteUnused", json!({}))]),
         ],
         vec![],
     )
@@ -225,20 +220,39 @@ fn recording_target_steps(app: &VectorcraftApp) -> usize {
     recording_target(app).and_then(|(_, at)| app.ui.actions.action(at?)).map_or(0, |a| a.steps.len())
 }
 
-/// The bytes that the journal entries from `start` on add to an action set file after a step
-/// ([`files::step_bytes`]), at least as many as the steps recorded from them add. Only the entries
-/// journaled since the last count are counted, unless the journal rewrote entries since
+/// The number of steps the journal entries from `start` on record
+/// ([`vectorcraft_engine::Session::action_records`]), and the bytes they add to an action set file
+/// after a step ([`files::step_bytes`]), at least as many as the steps recorded from them add. Only
+/// the entries journaled since the last count are counted, unless the journal rewrote entries since
 /// ([`crate::UiState::recording_tail`]).
-fn recorded_bytes(app: &mut VectorcraftApp, start: usize) -> usize {
+fn recorded_tally(app: &mut VectorcraftApp, start: usize) -> (usize, usize) {
     let journal = &app.session.journal;
     let (rewrites, len) = (journal.rewrites(), journal.len());
-    let (from, counted) = match app.ui.recording_tail {
-        Some((r, s, counted_len, bytes)) if r == rewrites && s == start && counted_len <= len => (counted_len, bytes),
-        _ => (start, 0),
+    let (from, steps, bytes) = match app.ui.recording_tail {
+        Some((r, s, counted_len, steps, bytes)) if r == rewrites && s == start && counted_len <= len => (counted_len, steps, bytes),
+        _ => (start, 0, 0),
     };
-    let bytes = counted + journal.since(from).iter().map(|(c, p)| files::step_bytes(c, p)).sum::<usize>();
-    app.ui.recording_tail = Some((rewrites, start, len, bytes));
-    bytes
+    let recorded = journal.since(from).iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params));
+    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + most_step_bytes(c, p)));
+    app.ui.recording_tail = Some((rewrites, start, len, steps, bytes));
+    (steps, bytes)
+}
+
+/// The most bytes that recording the step `(command, params)` adds to an action set file after a step:
+/// [`files::step_bytes`] and what a step that names art of earlier steps adds to itself and to them
+/// ([`vectorcraft_engine::Session::action_reference_bytes`]).
+fn most_step_bytes(command: &str, params: &Value) -> usize {
+    files::step_bytes(command, params) + vectorcraft_engine::Session::action_reference_bytes(command, params)
+}
+
+/// The number of steps the journal entries from `start` on record ([`recorded_tally`]).
+fn recorded_count(app: &mut VectorcraftApp, start: usize) -> usize {
+    recorded_tally(app, start).0
+}
+
+/// The bytes that the journal entries from `start` on add to an action set file ([`recorded_tally`]).
+fn recorded_bytes(app: &mut VectorcraftApp, start: usize) -> usize {
+    recorded_tally(app, start).1
 }
 
 /// The length of the action set file that Stop Playing/Recording would leave without the steps
@@ -262,22 +276,34 @@ fn recording_base(app: &mut VectorcraftApp) -> usize {
 /// that Stop Playing/Recording keeps more than [`files::MAX_ACTION_STEPS`] steps, or its set a file
 /// larger than [`files::MAX_SET_FILE`], the most Load Actions… reads. The file without the steps
 /// recorded so far is measured once ([`recording_base`]), and the recorded steps add
-/// [`recorded_bytes`] to it. Only when that sum is past the limit is the whole file written out to
+/// [`recorded_bytes`] and at most [`files::VERSION_GROWTH_BYTES`] to it. Only when that sum is past the limit is the whole file written out to
 /// measure it.
 pub(super) fn recording_room(app: &mut VectorcraftApp, command: &str, params: &Value) -> Result<(), String> {
+    recording_room_for(app, &[(command, params)])
+}
+
+/// Checks all proposed steps together before any of their file writes can commit.
+pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &Value)]) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Err("no such action".into()) };
+    // Only the steps the action records count.
+    let proposed: Vec<_> =
+        proposed.iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params)).copied().collect();
+    // Steps the action leaves out add nothing to it, however full it is.
+    if proposed.is_empty() {
+        return Ok(());
+    }
     let Some((holder, _)) = recording_target(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    if stored + app.session.journal.since(start).len() >= files::MAX_ACTION_STEPS {
+    if stored + recorded_count(app, start) + proposed.len() > files::MAX_ACTION_STEPS {
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
-    let added = recorded_bytes(app, start) + files::step_bytes(command, params) + first;
-    if recording_base(app) + added <= files::MAX_SET_FILE {
+    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| most_step_bytes(command, params)).sum::<usize>() + first;
+    if recording_base(app) + added + files::VERSION_GROWTH_BYTES <= files::MAX_SET_FILE {
         return Ok(());
     }
     let mut steps = recorded_steps(app, start);
-    steps.push(ActionStep::new(command, params.clone()));
+    steps.extend(proposed.iter().map(|(command, params)| ActionStep::new(*command, (*params).clone())));
     let stored = stored_actions(&app.ui.actions, &holder);
     if set_with_recorded(app, &holder, &stored, steps).is_some_and(|(with, _)| files::write_set(&holder, &with).len() > files::MAX_SET_FILE) {
         return Err("the action set would be larger than 8 MiB".into());
@@ -287,14 +313,15 @@ pub(super) fn recording_room(app: &mut VectorcraftApp, command: &str, params: &V
 
 /// Err when the steps recorded so far no longer fit in the action that Stop Playing/Recording gives
 /// them ([`steps_that_fit`]): a command added values to its step after [`recording_room`] measured
-/// it. The steps are written out to measure them only when [`recorded_bytes`] puts them past the
-/// limit.
+/// it. The steps are written out to measure them only when [`recorded_bytes`] and
+/// [`files::VERSION_GROWTH_BYTES`] put them past the limit.
 pub(super) fn recorded_steps_fit(app: &mut VectorcraftApp) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    let recorded = app.session.journal.since(start).len();
+    let recorded = recorded_count(app, start);
     let first = if stored == 0 && recorded > 0 { files::FIRST_STEP_BYTES } else { 0 };
-    if stored + recorded <= files::MAX_ACTION_STEPS && recording_base(app) + recorded_bytes(app, start) + first <= files::MAX_SET_FILE {
+    let most = recording_base(app) + recorded_bytes(app, start) + first + files::VERSION_GROWTH_BYTES;
+    if stored + recorded <= files::MAX_ACTION_STEPS && most <= files::MAX_SET_FILE {
         return Ok(());
     }
     let steps = app.session.journal_for_action(start);
@@ -307,12 +334,14 @@ pub(super) fn recorded_steps_fit(app: &mut VectorcraftApp) -> Result<(), String>
 /// The saved shapes of the action list and of Button Mode: the shapes earlier versions wrote, so old
 /// and new builds read each other's preferences.
 pub mod prefs {
+    use std::collections::HashMap;
+
     use craft::automation::actions::{Action, ActionColor, ActionList, ActionStep};
     use craft::automation::ui::actions::ActionsPanelState;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::{Map, Value, json};
 
-    use super::{automatic_align_to, free_set_name, function_key, function_key_from, members, set_automatic_align_to, set_function_key};
+    use super::{automatic_align_to, free_set_name, function_key, function_key_from, set_automatic_align_to, set_function_key};
 
     fn action_value(action: &Action) -> Value {
         let mut out = Map::new();
@@ -325,6 +354,9 @@ pub mod prefs {
         if !action.disabled.is_empty() {
             out.insert("excluded_steps".into(), json!(action.disabled));
         }
+        if !action.dialogs.is_empty() {
+            out.insert("dialog_steps".into(), json!(action.dialogs));
+        }
         if let Some(key) = function_key(action).and_then(|k| serde_json::to_value(k).ok()) {
             out.insert("key".into(), key);
         }
@@ -336,11 +368,17 @@ pub mod prefs {
 
     /// Writes the list as `[{name, actions: [..]}]` in [`ActionList::sets`] order, empty sets included.
     pub fn serialize<S: Serializer>(list: &ActionList, s: S) -> Result<S::Ok, S::Error> {
+        let mut by_set: HashMap<&str, Vec<&Action>> = HashMap::new();
+        for action in list.actions() {
+            if let Some(set) = action.set.as_deref() {
+                by_set.entry(set).or_default().push(action);
+            }
+        }
         let sets: Vec<Value> = list
             .sets()
             .into_iter()
             .map(|set| {
-                let actions: Vec<Value> = members(list, set).into_iter().filter_map(|i| list.action(i)).map(action_value).collect();
+                let actions: Vec<Value> = by_set.get(set).into_iter().flatten().copied().map(action_value).collect();
                 json!({"name": set, "actions": actions})
             })
             .collect();
@@ -379,6 +417,8 @@ pub mod prefs {
         action.set = Some(set.to_string());
         action.disabled =
             value.get("excluded_steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|n| n as usize).collect();
+        let dialogs = value.get("dialog_steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64);
+        action.dialogs = dialogs.filter_map(|n| usize::try_from(n).ok()).filter(|&n| n < action.steps.len()).collect();
         action.color = value.get("color").and_then(Value::as_str).map_or(ActionColor::None, ActionColor::from_name);
         set_function_key(&mut action, value.get("key").and_then(function_key_from));
         set_automatic_align_to(&mut action, value.get("automaticAlignTo").and_then(Value::as_bool).unwrap_or(false));
@@ -435,14 +475,18 @@ pub(super) fn steps_that_fit(app: &VectorcraftApp, steps: &[(String, Value)]) ->
     let Some((with, _)) = set_with_recorded(app, &holder, &stored_set, vec![]) else { return (steps.len(), None) };
     let stored = recording_target_steps(app);
     let keep = steps.len().min(files::MAX_ACTION_STEPS.saturating_sub(stored));
-    // Each step adds `step_bytes` to the file, and the action's first step a little more.
+    // Each step adds `step_bytes` to the file, and the action's first step a little more. The first step that needs a
+    // version of two digits adds a digit.
     let mut size = files::write_set(&holder, &with).len() + if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
+    let version = files::set_version(&with);
+    let mut growth = 0;
     let fitting = steps
         .iter()
         .take(keep)
         .take_while(|(c, p)| {
             size += files::step_bytes(c, p);
-            size <= files::MAX_SET_FILE
+            growth = growth.max(files::version_growth(version, c, p));
+            size + growth <= files::MAX_SET_FILE
         })
         .count();
     if fitting < keep {

@@ -10,16 +10,13 @@ use super::edit::selected_roots;
 use super::object::group_nodes;
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_selection, switch_or};
 use crate::EngineError;
+use vectorcraft_addons::cutting::{bridges, contour};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer};
 use vectorcraft_render::effects;
 use vectorcraft_tools::builder::is_live_paint;
 
-mod bridges;
-mod contour;
-
 const CMD: &str = "object.stepAndRepeat";
-const DEFAULT_CUT_STROKE_WIDTH: f64 = 1.0;
 const MAX_CELLS: usize = 10_000;
 /// The most objects the copies may hold in all, counting every object inside each copy.
 const MAX_COPIED_OBJECTS: usize = 250_000;
@@ -43,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Step and Repeat…",
         ["Object", "Transform"],
         None,
-        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), cutLayer?: string (with cutId: move the original editable path or compound path and its copies to a unique, visible, unlocked top-level layer, creating it if needed; clipped or masked containers, live artwork containers and active container effects that change geometry are refused; extraction also refuses to remove an emptied group with an export asset, variable binding, saved selection membership, object slice, or custom metadata), cutStroke?: {color: hex or color object, or swatch: name, tint?: percent} (with cutLayer: recolor the top visible stroke that paints, or add a 1 pt stroke), spacing?: bounds|contour (bounds by default; contour measures nonnegative gaps between the actual sides of one closed cutId or one selected path, to 0.001 pt on curves; a contour that needs more than 2,000 edges is refused; artwork and bleed do not affect pitch, and a cut contour inside an envelope must be expanded first), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides and subdivides the intervals)} (leave real uncut spans in one closed cutId, or in the sole selected path; the cut must start outside clipped, masked or live containers and containers with active geometry-changing effects; each gap must separate its endpoints, and each cut between bridges must span, more than one HP-GL step (0.025 mm) on at least one axis at document size; the opened cuts may hold at most 1,000,000 anchors across all cells; the opened cuts lose their fills; without cutStroke, a fallback stroke is added if no local or inherited stroke supplies paint for export; with cutStroke, a 1 pt stroke is added when SVG writes the opacity or width of the stroke it would recolor as zero; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke, and retained strokes must leave each gap center clear; painted patterns, freeform gradients and rasterized gradients whose alpha may round to zero alone trigger a fallback stroke; vector gradients with transparent stops must be checked on each cut when they supply the only candidate paint; strokes and gradient stops that SVG writes at zero opacity supply no cut paint, and a gap center counts as clear only when it is also clear with the numbers SVG writes; the cut and its final containers must be visible and not fully transparent; Global Edit must be off), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; when a cell has several artwork roots they are grouped before copying; a cut contour stays with its artwork in each copy unless cutLayer is given; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (including any separate cut, the art of opacity masks, and a group wrapping multiple remaining artwork roots), is refused; one undo step; a single cell that neither moves, groups nor bridges the artwork and has no cut layer output and leaves the selection unchanged adds no undo step; the artwork and cut copies are selected → {ids: [id…] (one per cell, the artwork when there is any, otherwise the cuts), cutIds?: [id…] (on cutLayer), rows, columns, count}",
+        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), cutLayer?: string (with cutId: move the original editable path or compound path and its copies to a unique, visible, unlocked top-level layer, creating it if needed; clipped or masked containers, live artwork containers and active container effects that change geometry are refused; extraction also refuses to remove an emptied group with an export asset, variable binding, saved selection membership, object slice, or custom metadata), cutStroke?: {color: hex or color object, or swatch: name, tint?: percent} (with cutLayer: recolor the top visible stroke that paints, or add a 1 pt stroke), spacing?: bounds|contour (bounds by default; contour measures nonnegative gaps between the actual sides of one closed cutId or one selected path, to 0.001 pt on curves; a contour that needs more than 2,000 edges is refused; artwork and bleed do not affect pitch, and a cut contour inside an envelope must be expanded first), bridges?: {width: pt, count: 1–512 or spacing: maximum pt, placement?: even|extremes (default even; extremes starts at the top, bottom and sides and subdivides the intervals)} (leave real uncut spans in one closed cutId, or in the sole selected path; the cut must start outside clipped, masked or live containers and containers with active geometry-changing effects; each gap must separate its endpoints, and each cut between bridges must span, more than one HP-GL step (0.025 mm) on at least one axis at document size; the cut span counts turn-back points for curves within about 0.00125 mm of the reference line and uses points flattened at 1 mm for other curves. The check counts each turn-back point 0.0025 mm short of where it lies on each axis. The opened cuts may hold at most 1,000,000 anchors across all cells; the opened cuts lose their fills; without cutStroke, a fallback stroke is added if no local or inherited stroke supplies paint for export; with cutStroke, a 1 pt stroke is added when SVG writes the opacity or width of the stroke it would recolor as zero; drawn strokes must be centered, undashed and of constant width, with gradients that keep their placement; caps must stay clear of each other and the neighboring stroke, and retained strokes must leave each gap center clear; painted patterns, freeform gradients and rasterized gradients whose alpha may round to zero alone trigger a fallback stroke; vector gradients with transparent stops must be checked on each cut when they supply the only candidate paint; strokes and gradient stops that SVG writes at zero opacity supply no cut paint, and a gap center counts as clear only when it is also clear with the numbers SVG writes; the cut and its final containers must be visible and not fully transparent; Global Edit must be off), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; when a cell has several artwork roots they are grouped before copying; a cut contour stays with its artwork in each copy unless cutLayer is given; a grid of more than 10,000 cells, or one whose new copies (every cell but the first) would hold more than 250,000 objects in all (including any separate cut, the art of opacity masks, and a group wrapping multiple remaining artwork roots), is refused; one undo step; a single cell that neither moves, groups nor bridges the artwork and has no cut layer output and leaves the selection unchanged adds no undo step; the artwork and cut copies are selected → {ids: [id…] (one per cell, the artwork when there is any, otherwise the cuts), cutIds?: [id…] (on cutLayer), rows, columns, count}",
         has_selection,
         step_and_repeat
     )]
@@ -250,10 +247,13 @@ fn check_bridge_parent(parent: &Node) -> Result<()> {
 }
 
 fn reshapes_cut_members(node: &Node) -> bool {
+    // A Rasterize on white draws on a fill or stroke at 0% opacity too.
+    let shows = |item: &AppearanceItem| effects::draws(item) && (item.opacity() > 0.0 || effects::item_paints_without_input(item));
     effects::has_pathfinder(node)
         || effects::addons::halftone::has_halftone(node)
+        || effects::has_vector_bevel(node)
         || node.appearance.effects.iter().any(|effect| effect.visible && (effects::is_geometry(&effect.id) || effects::is_three_d(&effect.id)))
-        || node.appearance.items.iter().any(|item| item.opacity() > 0.0 && effects::paints(item) && effects::has_geometry(item.effects()))
+        || node.appearance.items.iter().any(|item| shows(item) && effects::has_geometry(item.effects()))
 }
 
 fn cut_destination(doc: &Document, name: &str) -> Result<Option<NodeId>> {
@@ -353,7 +353,7 @@ impl<'a> CutOutput<'a> {
         if let Some(existing) = row.and_then(|i| cut.appearance.stroke_at_mut(Some(i))) {
             existing.paint = stroke.clone();
         } else {
-            cut.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(stroke.clone(), DEFAULT_CUT_STROKE_WIDTH)));
+            cut.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(stroke.clone(), bridges::DEFAULT_CUT_STROKE_WIDTH)));
             // An added centered stroke would snap an unstroked path onto half points and move it off the art.
             if cut.extras().pixel_aligned {
                 cut.extras_mut().pixel_aligned = false;
@@ -405,6 +405,7 @@ fn apply_bridged_cut(
     }
     // Check inherited paint where the cut will be repeated, inside the rollbackable edit.
     if output.is_none() && roots.len() > 1 {
+        super::intertwine::check_joining(doc, roots, CMD)?;
         *roots = vec![group_nodes(doc, roots)?];
     }
     // Measure bridges against the stroke the cut will actually use.
@@ -617,7 +618,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.saturating_mul(cols) > MAX_CELLS {
         return Err(bad(CMD, format!("more than {MAX_CELLS} copies")));
     }
-    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &roots)?, ..Scaling::default() };
+    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &roots)?, ..Scaling::default() }.for_edit();
     if bridges.is_none() && cut_output.is_none() && rows == 1 && cols == 1 && origin == Vec2::ZERO && roots.len() == 1 {
         let selection = &s.doc()?.selection;
         let mut next_selection = selection.clone();
@@ -653,21 +654,27 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("the copies would hold more than {MAX_COPIED_OBJECTS} objects")));
         }
         if roots.len() > 1 {
+            super::intertwine::check_joining(d, &roots, CMD)?;
             roots = vec![group_nodes(d, &roots)?];
         }
         // Every copy is made first, and all of them go in with one insertion.
+        let on_area_before = super::object::on_drawing_area(d, &roots);
         let originals: Vec<(NodeId, Node)> = roots.iter().filter_map(|id| d.node(*id).map(|n| (*id, n.clone()))).collect();
         let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|(id, _)| (*id, Vec::with_capacity(cells.len()))).collect();
         let mut copied: Vec<NodeId> = vec![];
+        let mut copied_on_area: Vec<NodeId> = vec![];
         for c in &cells {
             if c.row == 0 && c.col == 0 {
                 continue;
             }
             let m = place(c);
-            for ((_, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
+            for ((orig_id, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
                 let mut n = d.reid(original);
                 n.transform(m, sc);
                 super::object::keep_pixel_aligned(&mut n, sc);
+                if on_area_before.contains(orig_id) {
+                    copied_on_area.push(n.id);
+                }
                 copied.push(n.id);
                 list.push(n);
             }
@@ -679,6 +686,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             }
             d.insert_beside(lists, false)?;
             super::typecmd::refresh_bounds_of(d, &copied);
+            super::object::ensure_stayed_on_drawing_area(d, &copied_on_area)?;
         }
         if first != Affine::IDENTITY {
             for id in &roots {
@@ -687,6 +695,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
                     super::object::keep_pixel_aligned(n, sc);
                 }
             }
+            super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
         }
         let mut out: Vec<NodeId> = roots.clone();
         out.extend(copied);

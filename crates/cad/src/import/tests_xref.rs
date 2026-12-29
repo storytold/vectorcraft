@@ -8,8 +8,14 @@ use std::collections::HashMap;
 use craft_geom::Point;
 use kurbo::ParamCurve;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel::{CancelToken, scope};
+use vectorcraft_doc::source::SourceError;
+#[cfg(not(target_family = "wasm"))]
+use vectorcraft_doc::source::with_free;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
 
+#[cfg(not(target_family = "wasm"))]
+use super::xref::TOO_MANY_REPEATS;
 use super::*;
 
 /// A DXF file: `header` variables, `tables`, `blocks` and `entities`, each `(code, value)` pairs.
@@ -75,7 +81,7 @@ impl Disk {
         };
         match self.files.get(path.as_str()) {
             Some(b) if b.len() as u64 > max => XrefFile::TooLarge { path: format!("/x/{path}") },
-            Some(b) => XrefFile::Read { path: format!("/x/{path}"), bytes: b.clone() },
+            Some(b) => XrefFile::in_memory(format!("/x/{path}"), b.clone()),
             None => XrefFile::NotFound,
         }
     }
@@ -148,6 +154,48 @@ fn an_external_reference_draws_the_drawing_it_names_with_its_own_layers() {
     assert_eq!(stroke(symbol(doc, "Plan")), [0, 255, 0, 255]);
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_later_alias_draws_the_rewritten_file() {
+    use std::sync::Arc;
+    use vectorcraft_doc::source::OpenFile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.dxf");
+    std::fs::write(&path, plan()).unwrap();
+    let mut longer = WALL.to_vec();
+    longer[4].1 = "100";
+    let revised = drawing(&[], &layer("Walls", "3"), &[], &longer);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        if stored == "./plan.dxf" {
+            std::fs::write(&path, &revised).unwrap();
+        }
+        let file = OpenFile::open(&path).unwrap();
+        XrefFile::Read { path: stored.into(), file: XrefData::Disk(Arc::new(file)) }
+    };
+    let identity = |path: &str| path.trim_start_matches("./").to_owned();
+    let xrefs = Xrefs { read: &read, identity: &identity, ..Xrefs::none() };
+    let blocks = [xref_block("A", "plan.dxf", "4"), xref_block("B", "./plan.dxf", "4")].concat();
+    let host = drawing(&[], &[], &blocks, &[insert("A", "0", "0"), insert("B", "0", "20")].concat());
+    let r = import_with(&host, &points(), &xrefs).unwrap();
+    let (a, b) = ends(symbol(&r.document, "A"));
+    let (c, d) = ends(symbol(&r.document, "B"));
+    assert!(c.distance(d) > a.distance(b));
+}
+
+#[test]
+fn fitting_after_a_scale_refusal_reads_the_reference_once() {
+    let disk = Disk::new(&[("plan.dxf", plan())]);
+    let read = |stored: &str, from: Option<&str>, max: u64| disk.read(stored, from, max);
+    let xrefs = Xrefs { path: Some("/x/host.dxf"), read: &read, ..Xrefs::none() };
+    let o = ImportOptions { scale: Some(1e-6), ..points() };
+    let (imported, refused) = import_or_fitted(Source::Borrowed(&host("4")), &o, &xrefs).unwrap();
+
+    assert!(refused.is_some());
+    assert_eq!(names(&imported.document), ["Plan"]);
+    assert_eq!(disk.asked.borrow().len(), 1);
+}
+
 #[test]
 fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
     const REGION: &[(i32, &str)] = &[(0, "REGION"), (5, "2A"), (8, "0"), (100, "AcDbModelerGeometry"), (290, "0")];
@@ -209,6 +257,132 @@ fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
             assert!((child_width - 10.0).abs() < 1e-9, "{name}: {child_width}");
             assert!((host_width - 40.0).abs() < 1e-9, "host: {host_width}");
         }
+    }
+}
+
+#[test]
+fn referenced_leaders_use_their_drawings_blocks_and_points_the_hosts_style() {
+    // Block record A1 is `Dot` in the reference and `HostDot` in the host.
+    let record = |name: &'static str| vec![(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A1"), (2, name), (0, "ENDTAB")];
+    let block = |name: &'static str| {
+        let mut b = vec![(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")];
+        b.extend([(0, "LINE"), (8, "0"), (10, "-1"), (20, "0"), (11, "0"), (21, "0"), (0, "ENDBLK")]);
+        b
+    };
+    let style = |mode: &'static str| vec![(9, "$PDMODE"), (70, mode), (9, "$PDSIZE"), (40, "4")];
+    let mut art = vec![(0, "LEADER"), (8, "0"), (10, "0"), (20, "0"), (10, "100"), (20, "0")];
+    art.extend([(1001, "ACAD"), (1000, "DSTYLE"), (1002, "{"), (1070, "41"), (1040, "10"), (1070, "341"), (1005, "A1"), (1002, "}")]);
+    // The reference hides its points; the host shows a plus reaching 4 each way.
+    art.extend([(0, "POINT"), (8, "0"), (10, "50"), (20, "50")]);
+    let child = drawing(&style("1"), &record("Dot"), &block("Dot"), &art);
+    let mut blocks = xref_block("Plan", "plan.dxf", "4");
+    blocks.extend(block("HostDot"));
+    let host = drawing(&style("2"), &record("HostDot"), &blocks, &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let mut names = names(&r.document);
+    names.sort_unstable();
+    assert_eq!(names, ["Plan", "Plan|Dot"]);
+    let plan = symbol(&r.document, "Plan").children().unwrap();
+    let [_, plus] = &plan[..] else { panic!("{} objects", plan.len()) };
+    let b = plus.geometric_bounds().unwrap();
+    assert!((b.width() - 8.0).abs() < 1e-9 && (b.height() - 8.0).abs() < 1e-9, "{b:?}");
+}
+
+/// The texts in `n`.
+fn words(n: &Node) -> Vec<String> {
+    match &n.kind {
+        NodeKind::Text(t) => vec![t.plain_text()],
+        _ => n.children().into_iter().flatten().flat_map(|c| words(c)).collect(),
+    }
+}
+
+#[test]
+fn a_references_attributes_show_as_the_host_says() {
+    let mode = |mode: &'static str| vec![(9, "$ATTMODE"), (70, mode)];
+    // A block of a line and two constant attributes, the second one invisible. Its insert has an
+    // attribute on layer 0 and one on the reference's own layer `Notes`, which is off.
+    let mut block = vec![(0, "BLOCK"), (8, "0"), (2, "Tag"), (70, "2"), (10, "0"), (20, "0")];
+    block.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "0")]);
+    for (text, tag, flags) in [("fixed", "A", "2"), ("fixed too", "B", "3")] {
+        block.extend([(0, "ATTDEF"), (8, "0"), (10, "3"), (20, "1"), (40, "2"), (1, text), (2, tag), (70, flags)]);
+    }
+    block.push((0, "ENDBLK"));
+    let mut art = vec![(0, "INSERT"), (8, "0"), (66, "1"), (2, "Tag"), (10, "0"), (20, "0")];
+    for (text, tag, layer) in [("own", "C", "0"), ("off", "D", "Notes")] {
+        art.extend([(0, "ATTRIB"), (8, layer), (10, "3"), (20, "5"), (40, "2"), (1, text), (2, tag), (70, "1")]);
+    }
+    art.push((0, "SEQEND"));
+    let cases: [(&'static str, &'static str, &[&str]); 3] = [("2", "0", &["fixed", "fixed too", "own"]), ("1", "2", &["fixed"]), ("0", "2", &[])];
+    for (host, reference, want) in cases {
+        let child = drawing(&mode(reference), &layer("Notes", "-1"), &block, &art);
+        let host = drawing(&mode(host), &[], &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+        let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+        let mut texts: Vec<String> = ["Plan", "Plan|Tag"].iter().flat_map(|name| words(symbol(&r.document, name))).collect();
+        texts.sort_unstable();
+        assert_eq!(texts, want, "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn attributes_repeat_the_constants_of_the_drawing_read_not_of_a_saved_copy() {
+    // A block of a line and constant attributes of the tag `A`, each a text and its layer.
+    let block = |name: &'static str, flags: &'static str, path: &[(i32, &'static str)], constants: &[(&'static str, &'static str)]| {
+        let mut b = vec![(0, "BLOCK"), (8, "0"), (2, name), (70, flags), (10, "0"), (20, "0")];
+        b.extend_from_slice(path);
+        b.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "0")]);
+        for (text, layer) in constants {
+            b.extend([(0, "ATTDEF"), (8, *layer), (10, "3"), (20, "1"), (40, "2"), (1, *text), (2, "A"), (70, "2")]);
+        }
+        b.push((0, "ENDBLK"));
+        b
+    };
+    let child = drawing(&[], &layer("Off", "-1"), &block("Tag", "2", &[], &[("new", "0"), ("off", "Off")]), WALL);
+    // The host saved both blocks with a constant that the drawing read no longer has.
+    let mut blocks = block("Plan", "4", &[(3, "Plan"), (1, "plan.dxf")], &[("old", "0")]);
+    blocks.extend(block("Plan|Tag", "18", &[], &[("old", "0")]));
+    // Whether the drawing is found, and whether the insert's attribute comes in.
+    let cases = [
+        ("Plan", "old", true, true),
+        ("Plan|Tag", "old", true, true),
+        ("Plan|Tag", "new", true, false),
+        ("Plan|Tag", "off", true, true),
+        // Without the drawing, the reference shows nothing and the saved copy of its block shows.
+        ("Plan", "old", false, true),
+        ("Plan|Tag", "old", false, false),
+    ];
+    for (name, text, found, kept) in cases {
+        let mut insert = vec![(0, "INSERT"), (8, "0"), (66, "1"), (2, name), (10, "0"), (20, "0")];
+        insert.extend([(0, "ATTRIB"), (8, "0"), (10, "3"), (20, "5"), (40, "2"), (1, text), (2, "A"), (70, "0"), (0, "SEQEND")]);
+        let host = drawing(&[], &[], &blocks, &insert);
+        let files = [("plan.dxf", child.clone())];
+        let r = Disk::new(if found { &files } else { &[] }).import(&host, &points());
+        let own: Vec<String> = r.document.layers.iter().flat_map(|l| words(l)).collect();
+        let want: &[&str] = if kept { &[text] } else { &[] };
+        assert_eq!(own, want, "{text} of an insert of {name}, drawing found: {found}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn the_names_a_references_multilines_copy_count_its_own_name() {
+    // 40 multilines of two lines in a reference with a name of 500 bytes, which goes before the
+    // layer (but layer 0) and the linetype (but the keywords) of every part: up to 5 a multiline,
+    // so about 100 KB of names against the 64 KB that tests allow.
+    let long: &'static str = "P".repeat(500).leak();
+    for (layer, linetype, over) in [("Walls", "BYLAYER", true), ("0", "Dashed", true), ("0", "BYLAYER", false)] {
+        let mut one = vec![(0, "MLINE"), (8, layer), (6, linetype), (2, "Wall"), (70, "1"), (71, "1")];
+        for x in ["0", "100"] {
+            one.extend([(11, x), (21, "0"), (12, "1"), (22, "0"), (13, "0"), (23, "1")]);
+            one.extend([(74, "2"), (41, "5"), (41, "0"), (75, "0"), (74, "2"), (41, "-5"), (41, "0"), (75, "0")]);
+        }
+        let child = drawing(&[], &[], &[], &one.repeat(40));
+        let host = drawing(&[], &[], &xref_block(long, "plan.dxf", "4"), &insert(long, "0", "0"));
+        let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+        let warned = r.warnings.iter().any(|w| w.contains("layer and linetype names"));
+        assert_eq!(warned, over, "{layer} {linetype}: {:?}", r.warnings);
+        let drawn = symbol(&r.document, long).children().unwrap().len();
+        assert_eq!(drawn < 40, over, "{drawn} on {layer} in {linetype}");
+        assert!(drawn > 1, "the first ones come in");
     }
 }
 
@@ -424,6 +598,7 @@ fn cyclic_reads_use_the_drawing_and_byte_allowances() {
     let none = Xrefs::none();
     let r = import_with(&host, &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
     assert_eq!(disk.asked.borrow().len(), MAX_XREF_FILES, "{:?}", disk.asked.borrow());
+    assert_eq!(r.checked_xrefs.len(), MAX_XREF_FILES, "the rest are not looked for");
     assert!(allowances.borrow().len() > 1);
     assert!(allowances.borrow().windows(2).all(|pair| pair[1] < pair[0]), "cyclic reads consume bytes");
     assert!(r.warnings.iter().any(|w| w.contains("past 64 drawings")), "{:?}", r.warnings);
@@ -541,21 +716,153 @@ fn references_past_the_lookup_limit_are_not_looked_for() {
     assert_eq!(disk.asked.borrow().len(), MAX_XREF_LOOKUPS + 1);
     // Those past the limit are listed too, so that a path can be given for them.
     assert_eq!(r.missing_xrefs.len(), gone.len());
+    assert_eq!(r.checked_xrefs.split_last(), Some((&"Zed".to_string(), &gone[..MAX_XREF_LOOKUPS])), "only the others were looked for");
     assert!(names(&r.document).contains(&"Zed"), "{:?}", names(&r.document));
     assert!(r.warnings.iter().any(|w| w.contains("past the first 256 looked for")), "{:?}", r.warnings);
 }
 
+/// Where the free memory is known, a drawing has no limit on the references it names, found or not.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_drawing_may_name_any_number_of_references_while_there_is_memory() {
+    let named: Vec<String> = (0..MAX_XREF_LOOKUPS + 10).map(|i| format!("Ref{i:03}")).collect();
+    let blocks: Vec<_> = named.iter().flat_map(|name| xref_block(name, name, "4")).collect();
+    let bytes = plan();
+    // Every other one is there.
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        if stored.ends_with(['0', '2', '4', '6', '8']) { XrefFile::in_memory(stored, bytes.clone()) } else { XrefFile::NotFound }
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    assert_eq!((r.read_xrefs.len(), r.missing_xrefs.len()), (named.len() / 2, named.len() / 2));
+    let not_found = r.warnings.iter().filter(|w| w.contains("wasn't found")).count();
+    assert_eq!(not_found, named.len() / 2, "{:?}", r.warnings);
+    assert!(r.warnings.iter().all(|w| !w.contains("past")), "{:?}", r.warnings);
+}
+
+/// A few small drawings that name each other many times are not read without end.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn references_that_multiply_stop_in_proportion_to_the_drawings_read() {
+    // Each of eight drawings names the next one five times: 5^8 references in all.
+    let names = ["A", "B", "C", "D", "E"];
+    let asked = std::cell::Cell::new(0usize);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        asked.set(asked.get() + 1);
+        let next = (stored.parse::<u32>().unwrap() + 1).to_string();
+        let blocks: Vec<_> = names.iter().flat_map(|name| xref_block(name, &next, "4")).collect();
+        XrefFile::in_memory(stored, drawing(&[], &[], &blocks, WALL))
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let blocks: Vec<_> = names.iter().flat_map(|name| xref_block(name, "1", "4")).collect();
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    // The drawings are the host and eight others. Those five that each first names come on top.
+    let most = MAX_XREF_FILES * 9 + names.len() * 8;
+    assert!((names.len() * 8..=most).contains(&asked.get()), "{}", asked.get());
+    assert!(r.warnings.iter().any(|w| w == TOO_MANY_REPEATS), "{:?}", r.warnings);
+}
+
+/// The references without a path of a drawing that is referenced many times are listed only up to the limit.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn references_without_a_path_are_not_listed_again_without_end() {
+    let nameless: Vec<String> = (0..20).map(|i| format!("None{i}")).collect();
+    let inner: Vec<_> = nameless.iter().flat_map(|name| xref_block(name, "", "4")).collect();
+    let bytes = drawing(&[], &[], &inner, WALL);
+    let read = |stored: &str, _: Option<&str>, _: u64| XrefFile::in_memory(stored, bytes.clone());
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let aliases: Vec<String> = (0..100).map(|i| format!("Ref{i}")).collect();
+    let blocks: Vec<_> = aliases.iter().flat_map(|name| xref_block(name, "plan.dxf", "4")).collect();
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    // Two drawings were read: the host and the one that all the names stand for.
+    assert_eq!(r.missing_xrefs.len(), nameless.len() + MAX_XREF_LOOKUPS * 2);
+    assert!(r.warnings.iter().any(|w| w == TOO_MANY_REPEATS), "{:?}", r.warnings);
+}
+
 #[test]
 fn a_reference_too_large_or_unreadable_is_listed_to_be_located() {
-    let blocks: Vec<_> = [xref_block("Big", "big.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
+    let blocks = [xref_block("Big", "big.dxf", "4"), xref_block("Changed", "changed.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
+    let changed = SourceError::Changed.to_string();
     let read = |stored: &str, _: Option<&str>, _: u64| match stored {
         "big.dxf" => XrefFile::TooLarge { path: "/x/big.dxf".into() },
-        _ => XrefFile::Read { path: format!("/x/{stored}"), bytes: b"not a drawing".to_vec() },
+        "changed.dxf" => XrefFile::Unreadable { path: "/x/changed.dxf".into(), why: changed.clone() },
+        _ => XrefFile::in_memory(format!("/x/{stored}"), b"not a drawing".to_vec()),
     };
     let none = Xrefs::none();
     let r = import_with(&drawing(&[], &[], &blocks, &[]), &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
     let listed: Vec<(&str, &str)> = r.missing_xrefs.iter().map(|x| (x.name.as_str(), x.path.as_str())).collect();
-    assert_eq!(listed, [("Big", "big.dxf"), ("Junk", "junk.dxf")]);
+    assert_eq!(listed, [("Big", "big.dxf"), ("Changed", "changed.dxf"), ("Junk", "junk.dxf")]);
+    assert!(r.warnings.iter().any(|w| w.contains("`Changed`") && w.contains(&changed)), "{:?}", r.warnings);
+}
+
+#[test]
+fn canceling_a_reference_lookup_skips_the_next_reference() {
+    let blocks = [xref_block("A", "a.dxf", "4"), xref_block("B", "b.dxf", "4")].concat();
+    let token = CancelToken::new();
+    let asked = RefCell::new(vec![]);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        asked.borrow_mut().push(stored.to_owned());
+        token.cancel();
+        XrefFile::NotFound
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let result = scope(&token, None, || import_with(&drawing(&[], &[], &blocks, WALL), &points(), &xrefs));
+    assert_eq!(result.err().as_deref(), Some(parts::CANCELED));
+    assert_eq!(asked.into_inner(), ["a.dxf"]);
+}
+
+/// The text of a reference past what one chunk may have needs free memory. Without it the drawing opens, with
+/// that text left out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn art_from_a_reference_read_in_batches_needs_free_memory() {
+    let long = "x".repeat(50 << 10);
+    let note = |y| [(0, "TEXT"), (8, "0"), (10, "0"), (20, y), (40, "5"), (1, long.as_str())];
+    let bytes = drawing(&[], &[], &[], &["0", "100"].map(note).concat());
+    let read = |stored: &str, _: Option<&str>, _: u64| XrefFile::in_memory(stored, bytes.clone());
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let host = host("4");
+    let room = Room { chunk_bytes: 50 << 10, ..super::tests_parts::NO_ROOM };
+    let options = ImportOptions::default();
+    let import = |free| with_free(Some(free), None, || import_impl(Source::Borrowed(&host), &options, &xrefs, false, room));
+    let texts = |free| {
+        let read = import(free).unwrap().0;
+        let mut texts = 0;
+        symbol(&read.document, "Plan").walk(&mut |n: &Node| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        (texts, read.warnings.iter().any(|w| w.contains("64 MB of text")))
+    };
+    assert_eq!(texts(parts::CHUNK_MEMORY + vectorcraft_doc::source::SPARE_MEMORY), (2, false));
+    assert_eq!(texts(0), (1, true));
+}
+
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_nested_dwg_reference_read_in_batches_matches_the_whole_read() {
+    crate::dwg::allow_in_process();
+    let host = host("4");
+    let plan = drawing(&[], &[], &xref_block("Detail", "detail.dwg", "4"), &insert("Detail", "0", "0"));
+    let detail = drawing(&[(9, "$ACADVER"), (1, "AC1018")], &layer("Walls", "3"), &[], &WALL.repeat(3));
+    let detail = craft_dwg::dxf_to_dwg_as(&detail, "AC1018").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("detail.dwg");
+    std::fs::write(&path, detail).unwrap();
+    let read = |stored: &str, _: Option<&str>, _: u64| match stored {
+        "plan.dxf" => XrefFile::in_memory(stored, plan.clone()),
+        "detail.dwg" => XrefFile::Read {
+            path: path.to_string_lossy().into_owned(),
+            file: XrefData::Disk(std::sync::Arc::new(vectorcraft_doc::source::OpenFile::open(&path).unwrap())),
+        },
+        _ => XrefFile::NotFound,
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let import = |room| import_impl(Source::Borrowed(&host), &points(), &xrefs, false, room).unwrap().0;
+    let whole = import(Room::default());
+    let batched = import(super::tests_parts::NO_ROOM);
+    assert!(names(&whole.document).contains(&"Plan|Detail"));
+    assert_eq!(serde_json::to_value(&batched.document).unwrap(), serde_json::to_value(&whole.document).unwrap());
 }
 
 #[test]

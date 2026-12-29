@@ -414,6 +414,51 @@ fn overcut_order_keeps_a_direction_that_fits_the_device_width() {
 }
 
 #[test]
+fn overcut_order_keeps_a_direction_that_fits_the_device_feed() {
+    let corner = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0), (pt(10.0), pt(10.0))], false);
+    let mut options = Options {
+        language: Language::Hpgl,
+        overcut_mm: 1.0,
+        layout: Layout { position_mm: (0.0, 1.005), ..Layout::default() },
+        limits: Limits { media_length_mm: Some(100.0), ..Limits::default() },
+        ..Options::default()
+    };
+    let fitted = plan(&[&corner], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (10.0, 11.005)));
+    assert!(program(&fitted).is_ok());
+
+    // The nearer end overcuts up to y=0.005 mm, which rounds above the top of the longer sheet.
+    options.limits.media_length_mm = Some(100.02);
+    let fitted = plan(&[&corner], &options).unwrap();
+    let written = String::from_utf8(encode(&fitted).unwrap().0).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (0.0, 1.005)));
+    assert!(written.contains("PU0,3961;"), "{written}");
+
+    options.limits.media_width_mm = Some(10.0);
+    assert!(matches!(plan(&[&corner], &options).and_then(|p| program(&p)), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_feed_order_accounts_for_other_paths_at_a_half_step() {
+    let top = poly(1, &[(pt(30.0), 0.0), (pt(40.0), 0.0)], false);
+    let corner = poly(2, &[(0.0, pt(21.01)), (0.0, pt(31.01)), (pt(10.0), pt(31.01))], false);
+    let options = Options {
+        language: Language::Hpgl,
+        overcut_mm: 1.0,
+        layout: Layout { position_mm: (2.0, 0.0075), ..Layout::default() },
+        limits: Limits { media_length_mm: Some(100.02), ..Limits::default() },
+        ..Options::default()
+    };
+    // Reversing the nearer cut takes the job's bottom 1 mm farther down. That changes how the
+    // encoder rounds the separate top line at a half-device-step boundary.
+    let fitted = plan(&[&top, &corner], &options).unwrap();
+    let written = String::from_utf8(encode(&fitted).unwrap().0).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (2.0, 21.0175)));
+    assert!((fitted.bounds_mm[3] - 32.0175).abs() < 1e-9);
+    assert!(written.contains(",4000;"), "{written}");
+}
+
+#[test]
 fn overcut_order_checks_mark_boundaries_in_page_coordinates() {
     let options = Options { overcut_mm: 1.0, ..page_at(100.0, 200.0, MarkSystem::Silhouette) };
     let marks = options.print_and_cut.unwrap().marks;
@@ -1301,6 +1346,38 @@ fn a_graphtec_job_is_limited_to_its_cutting_width_not_its_media_width() {
     assert!(matches!(plan(&[&across(400.0)], &loaded), Err(Error::PastLimits(m)) if m.contains("375 mm the machine cuts across")));
     let wider = Options { limits: Limits { media_width_mm: Some(500.0), ..Limits::default() }, ..options };
     assert!(matches!(plan(&[&across(100.0)], &wider), Err(Error::PastLimits(m)) if m.contains("(484 mm)")));
+}
+
+#[test]
+fn ce_lite_50_keeps_cutting_limits_separate_from_media_width_and_uses_graphtec_gpgl_conditions() {
+    let ce = machine("graphtec-ce-lite-50").unwrap();
+    assert_eq!(ce.languages, [Language::Hpgl, Language::Gpgl]);
+    assert_eq!(ce.media_length_mm, None);
+    assert_eq!(ce.usb, None);
+    assert!(!ce.verified);
+
+    let tooling = Tooling { speed: Some(50), force: Some(26), acceleration: Some(2), condition: Some(8), ..Tooling::default() };
+    let limits = Limits { media_width_mm: Some(508.0), ..Limits::default() };
+    let options = Options { language: Language::Gpgl, tooling, limits, machine: Some(ce), ..Options::default() };
+    let across = |mm: f64| poly(1, &[(0.0, 0.0), (mm / MM_PER_PT, 0.0)], false);
+    let fits = plan(&[&across(490.0)], &options).unwrap();
+    assert_eq!(fits.media_width_mm, Some(508.0));
+    assert_eq!(program(&fits).unwrap().0.transcript()[..4], ["J8", "!150,8", "*2,26,8", "M0,0"]);
+    assert!(matches!(plan(&[&across(499.0)], &options), Err(Error::PastLimits(m)) if m.contains("498 mm")));
+    let wider = Options { limits: Limits { media_width_mm: Some(509.0), ..Limits::default() }, ..options.clone() };
+    assert!(matches!(plan(&[&across(100.0)], &wider), Err(Error::PastLimits(m)) if m.contains("508 mm")));
+
+    for tooling in [
+        Tooling { speed: Some(12), ..tooling },
+        Tooling { speed: Some(55), ..tooling },
+        Tooling { force: Some(27), ..tooling },
+        Tooling { acceleration: Some(3), ..tooling },
+        Tooling { condition: Some(9), ..tooling },
+    ] {
+        assert!(matches!(plan(&[&across(100.0)], &Options { tooling, ..options.clone() }), Err(Error::Invalid(_))));
+    }
+    let hpgl = Options { language: Language::Hpgl, tooling: Tooling::default(), ..options };
+    assert!(encode(&plan(&[&across(100.0)], &hpgl).unwrap()).is_ok());
 }
 
 #[test]

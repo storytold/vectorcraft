@@ -16,6 +16,10 @@ use super::BodyKind;
 use crate::VectorcraftApp;
 use crate::doc_windows::Win;
 
+/// A selected angled guide: pure blue in both modes, whatever colour the guides have, as the selected
+/// straight guide craft-libs draws.
+const SELECTED_GUIDE: Rgba = Rgba::rgb(0x00, 0x00, 0xff);
+
 /// The guides of one document as shown: the guides, the selected keys and the key guide (Align to
 /// Key Object). `None` while guides are hidden (Hide Guides, Trim View) or presenting.
 pub(super) type Shown = (Vec<Guide>, Vec<GuideKey>, Option<GuideKey>);
@@ -41,7 +45,7 @@ pub(super) fn shown(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, t: 
         .filter_map(|g| {
             let id = g.id?;
             let mut guide = Guide::new(GuideKey::new(id.0), if g.vertical { Axis::Y } else { Axis::X }, g.pos);
-            guide.span = doc.guide_span(g);
+            guide.span = doc.guide_effective_span(g);
             guide.color = Some(g.artboard.and_then(|a| labels.get(&a)).map_or(color, |&c| rgb(c)));
             guide.line = line;
             guide.locked = !doc.guide_editable(g);
@@ -110,12 +114,13 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, w
     }
 }
 
-/// An angled ruler guide as the canvas draws it: a straight line at its angle, edge to edge across
-/// the view (an artboard guide across its artboard), in its colour (the selection's when
-/// selected), thicker as the key guide, and dotted in the Dots guide style.
+/// An angled ruler guide as the canvas draws it: a straight line at its angle, across the drawing
+/// area on a standard canvas (an artboard guide across its artboard, edge to edge on an infinite
+/// canvas), in its colour (the selection's when selected), thicker as the key guide, and dotted in
+/// the Dots guide style.
 pub(super) struct Angled {
     pub(super) guide: vectorcraft_doc::Guide,
-    /// Where it runs along its line ([`vectorcraft_doc::Document::guide_span`]); None: edge to edge.
+    /// Where it runs along its line ([`vectorcraft_doc::Document::guide_effective_span`]); None: edge to edge.
     pub(super) span: Option<(f64, f64)>,
     pub(super) color: Color32,
     pub(super) width: f32,
@@ -153,9 +158,8 @@ pub(super) fn angled(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, t:
         .map(|g| {
             let key = g.id.is_some() && g.id == st.selection.key_guide;
             let selected = key || g.id.is_some_and(|id| st.selection.guides.contains(&id));
-            let color =
-                if selected { rgb(t.color.overlay.guide_selected) } else { g.artboard.and_then(|a| labels.get(&a).copied()).unwrap_or(color) };
-            let span = doc.guide_span(&g);
+            let color = if selected { rgb(SELECTED_GUIDE) } else { g.artboard.and_then(|a| labels.get(&a).copied()).unwrap_or(color) };
+            let span = doc.guide_effective_span(&g);
             Angled {
                 guide: g,
                 span,

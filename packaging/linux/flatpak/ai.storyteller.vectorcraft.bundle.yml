@@ -19,7 +19,8 @@ command: vectorcraft
 finish-args:
   # Install language packs in the same font store as FontCraft.
   - --filesystem=xdg-data/craft-fonts:create
-  # The shared updater inspects and updates this installation via flatpak-spawn --host.
+  # The shared updater inspects and updates this installation via flatpak-spawn --host, and
+  # `vectorcraft-cli mcp` opens the closed app through it.
   - --talk-name=org.freedesktop.Flatpak
   - --filesystem=xdg-data/ArtCraft/versions:ro
   # X11 shared memory (MIT-SHM). Without it the X11 fallback is slow or fails.

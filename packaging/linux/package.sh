@@ -8,6 +8,8 @@
 #   $DIST/vectorcraft-<version>-linux-<arch>.tar.gz    plain FHS-style tree (bin/, share/)
 #
 # Usage: packaging/linux/package.sh [--skip-build] [--formats "appimage deb rpm tar"] [--arch-tar-dir DIRECTORY]
+#                                   [--stage all|libraries|link|package|link-package]
+# --stage builds or packages a part of it (../build-stage.sh); the default does all of it.
 #
 # Cross-compiling (release.yml's linux-riscv64 job): set CROSS_ARCH (riscv64), CROSS_TARGET (the Rust
 # target), CROSS_COMPILE (the binutils prefix, for strip) and EMULATOR (e.g. qemu-riscv64, to
@@ -20,6 +22,8 @@
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
+# shellcheck source=../build-stage.sh
+. "$ROOT/packaging/build-stage.sh"
 HERE="$ROOT/packaging/linux"
 APP_ID=ai.storyteller.vectorcraft
 
@@ -35,10 +39,12 @@ while [[ $# -gt 0 ]]; do
       ARCH_TAR_DIR="$2"
       shift 2
       ;;
-    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
+    --stage) stage_select "${2:-}"; shift 2 ;;
+    -h | --help) sed -n '2,21p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+[[ "$SKIP_BUILD" = 0 || "$BUILD_STAGE" == all ]] || stage_die '--skip-build and --stage cannot be used together'
 
 ARCH="${CROSS_ARCH:-$(uname -m)}"
 case "$ARCH" in
@@ -74,14 +80,13 @@ if [[ "$IS_NIGHTLY" = 1 ]]; then
   # Nightly programs compile their fonts in and have no font folder.
   export VECTORCRAFT_EMBED_FONTS=1
 fi
-if [[ "$SKIP_BUILD" = 0 ]]; then
-  if [[ -n "${CROSS_TARGET:-}" ]]; then
-    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli --target "$CROSS_TARGET")
-  else
-    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli)
-  fi
-fi
 BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}$CARGO_PROFILE"
+if [[ "$SKIP_BUILD" = 0 ]]; then
+  STAGE_PROGRAMS=("$BIN/vectorcraft" "$BIN/vectorcraft-cli")
+  stage_build "linux-$ARCH-$CARGO_PROFILE" --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli \
+    ${CROSS_TARGET:+--target "$CROSS_TARGET"}
+fi
+if stage_ends_before_packaging; then exit 0; fi
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
@@ -211,6 +216,19 @@ CLI_WRAPPER
   [[ -d "$NFPM_STAGE/usr/lib" ]] || DROP_LIB_TREE='\|^  - src: \${STAGE}/usr/lib/|,+2d;'
   # shellcheck disable=SC2016
   sed "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  # RPM gives a scriptlet a count, not a package name. Stamp only the staged install
+  # hook. The removal hook and direct, unstamped RPM builds refresh desktop caches only.
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" =~ (^|\.)0[0-9] ]]; then
+    echo "error: stable package version components must not have leading zeros: $VERSION" >&2
+    exit 2
+  fi
+  package_id=skip
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$NFPM_NAME" != *-nightly ]]; then
+    package_id="${NFPM_NAME}-$VERSION-1.$ARCH"
+    [[ "$package_id" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 1
+  fi
+  sed "s|@ARTCRAFT_PACKAGE@|$package_id|" "$HERE/postinst.sh" >"$WORK/postinstall.sh"
+  sed -i "s|^  postinstall: packaging/linux/postinst.sh$|  postinstall: $WORK/postinstall.sh|" "$WORK/nfpm.yaml"
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done
@@ -237,11 +255,12 @@ if has appimage; then
   fi
   APPDIR="$WORK/VectorCraft.AppDir"
   cp -R "$STAGE" "$APPDIR"
+  # AppRun starts usr/bin/vectorcraft-cli for a leading --cli or a vectorcraft-cli symlink, and
+  # usr/bin/vectorcraft otherwise: the GUI, or in a Nightly the launcher every other format uses,
+  # which finds the GUI at usr/bin/vectorcraft-bin.
+  install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     APPIMAGE_ID="$APP_ID.nightly-v1"
-    # A script, not a symlink: the same launcher every other format uses, which finds the GUI at
-    # usr/bin/vectorcraft-bin inside this AppDir.
-    install -Dm755 "$HERE/nightly-launch.sh" "$APPDIR/AppRun"
     sed -e "s|^Icon=$APP_ID$|Icon=$APPIMAGE_ID|" \
         -e "s|^Name=VectorCraft$|Name=VectorCraft Nightly|" \
         -e '/^MimeType=/d' \
@@ -256,7 +275,6 @@ if has appimage; then
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/vectorcraft "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
@@ -326,6 +344,15 @@ fi
 
 if [[ -z "${CROSS_TARGET:-}" ]]; then
   "$STAGE/usr/bin/vectorcraft-cli" --version
+  if has appimage; then
+    if ! appimage_cli_version="$("$APPDIR/AppRun" --cli --version)" ||
+      [[ "$appimage_cli_version" != "vectorcraft-cli "* ]]; then
+      printf '%s\n' "$appimage_cli_version" >&2
+      echo 'AppRun --cli --version failed to produce the vectorcraft-cli version line.' >&2
+      exit 2
+    fi
+    printf '%s\n' "$appimage_cli_version"
+  fi
 elif [[ -n "${EMULATOR:-}" ]]; then
   "$EMULATOR" "$STAGE/usr/bin/vectorcraft-cli" --version
 fi

@@ -8,48 +8,10 @@ use vectorcraft_engine::cmd::findfiles::Rules;
 use super::*;
 use crate::tests_folder::Folder;
 
-fn host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost) -> R) -> R {
-    app.dialogs().expect("a window host").with(f)
-}
+include!("../../tests/support/dialogs/missing_fonts/tests.rs");
 
-/// One frame's pump of the dialogs.
-fn pump(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    crate::dialogs::host::pump(app, &ctx);
-}
-
-fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
+pub(super) fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
     host(app, |h| h.is_open::<D>())
-}
-
-/// The Missing Fonts dialog's fields, while it is open.
-fn fields(app: &VectorcraftApp) -> Option<Value> {
-    host(app, |h| h.open_dialogs().into_iter().find(|d| d.id == dialog_id(KIND)).and_then(|d| d.fields))
-}
-
-/// The family of the first missing font the open dialog lists.
-fn family(app: &VectorcraftApp) -> Option<String> {
-    fields(app).and_then(|f| f["fonts"][0]["family"].as_str().map(str::to_string))
-}
-
-fn set_field(app: &VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    host(app, |h| h.set_json_field(&ctx, dialog_id(KIND), field, value))
-}
-
-/// OK on the dialog (Add Fonts, or what its fields ask), then the frame's pump.
-fn answer_ok(app: &mut VectorcraftApp) -> bool {
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    let done = host(app, |h| h.confirm_by_id(&ctx, dialog_id(KIND)));
-    pump(app);
-    done
-}
-
-/// Close on the dialog, then the frame's pump.
-fn answer_cancel(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    host(app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
-    pump(app);
 }
 
 /// Cancel the questions other than Missing Fonts (the linked files' question comes first).
@@ -60,84 +22,6 @@ fn cancel_others(app: &mut VectorcraftApp) {
             h.cancel_by_id(&ctx, d.id);
         }
     });
-}
-
-/// A fresh temporary folder (canonical, as a search reports it), removed when dropped.
-fn folder(tag: &str) -> Folder {
-    let dir = vectorcraft_testkit::temp_dir(&format!("missing-fonts-{tag}"));
-    Folder::adopt(vectorcraft_engine::cmd::findfiles::plain(std::fs::canonicalize(&dir).unwrap()))
-}
-
-/// An app that reads files and whose searches may go anywhere in `root`, on two threads.
-fn app_for(root: &Path) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.adopt_context(&crate::testing::ui_context());
-    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.session.search_rules = Some(Rules { user_content: vec![root.to_path_buf()], ..Rules::default() });
-    app.session.search_threads = Some(2);
-    app
-}
-
-fn png() -> Vec<u8> {
-    let mut out = vec![];
-    {
-        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 0, 0, 255]))).into();
-        let (__w, __h) = (__dyn.width(), __dyn.height());
-        let (__layout, __sample, __raw) = match __dyn {
-            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLuma16(b) => (
-                craft_image_codecs::ChannelLayout::Gray,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageLumaA16(b) => (
-                craft_image_codecs::ChannelLayout::GrayA,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgb16(b) => (
-                craft_image_codecs::ChannelLayout::Rgb,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgba16(b) => (
-                craft_image_codecs::ChannelLayout::Rgba,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
-        };
-        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
-        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map(|__b| out.extend_from_slice(&__b))
-    }
-    .unwrap();
-    out
-}
-
-/// Save a new document with type in `font` at `path`, with a linked image that is then deleted
-/// when `link`.
-fn save_doc(app: &mut VectorcraftApp, path: &Path, font: &str, link: bool) {
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let pic = path.with_extension("png");
-    if link {
-        std::fs::write(&pic, png()).unwrap();
-        app.run("file.place", json!({"path": pic.to_string_lossy()})).unwrap();
-    }
-    app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": font})).unwrap();
-    app.run("document.save", json!({"path": path.to_string_lossy()})).unwrap();
-    if link {
-        std::fs::remove_file(&pic).unwrap();
-    }
-    // Opened afresh by `open`: an open file would only come to the front (#3455).
-    app.run("file.close", json!({})).unwrap();
-}
-
-fn open(app: &mut VectorcraftApp, path: &Path) {
-    crate::io::open_path(app, &path.to_string_lossy()).unwrap();
 }
 
 /// How long a test waits for the dialog's search to end. The wait only ends a test whose search
@@ -161,31 +45,6 @@ fn missing_fonts_are_asked_about_after_the_missing_links() {
     assert!(is_open::<MissingFontsDialog>(&app), "nothing to add: the dialog stays open");
     answer_cancel(&mut app);
     assert!(!is_open::<MissingFontsDialog>(&app));
-}
-
-/// A PDF whose text opened as type says that it can open with its text as outlines, and where the
-/// Import PDF Text As preference is (`pdfOutlines`); a VectorCraft document does not.
-#[test]
-fn a_pdf_with_editable_text_points_to_the_pdf_text_preference() {
-    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
-    let root = folder("pdf-outlines");
-    let mut app = app_for(&root);
-    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
-    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
-    let pdf = root.join("text.pdf");
-    std::fs::write(&pdf, pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /NoSuchFontFamily >>"], None)).unwrap();
-    open(&mut app, &pdf);
-    pump(&mut app);
-    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"));
-    assert_eq!(fields(&app).unwrap()["pdfOutlines"], true, "a PDF read with its text as type");
-    assert!(set_field(&app, "pdfOutlines", json!(false)).is_err(), "read only");
-    answer_cancel(&mut app);
-    let doc = root.join("doc.vectorcraft");
-    save_doc(&mut app, &doc, "No Such Font Family", false);
-    open(&mut app, &doc);
-    pump(&mut app);
-    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"));
-    assert_eq!(fields(&app).unwrap()["pdfOutlines"], false, "a VectorCraft document");
 }
 
 #[test]
@@ -387,6 +246,23 @@ fn one_dialog_at_a_time_document_by_document() {
     assert_eq!(family(&app).as_deref(), Some("Beta Missing Family"));
 }
 
+/// A question that comes while a drag or typing is under way waits for its end.
+#[test]
+fn the_question_does_not_cut_into_an_edit() {
+    let root = folder("edit");
+    let mut app = app_for(&root);
+    let a = root.join("a.vectorcraft");
+    save_doc(&mut app, &a, "Alpha Missing Family", false);
+    open(&mut app, &a);
+    app.session.begin_interaction("Typing").unwrap();
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app) && app.ui.pending_fonts.len() == 1);
+    assert!(!waiting(&mut app), "requests go on meanwhile");
+    app.session.cancel_interaction().unwrap();
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("Alpha Missing Family"));
+}
+
 /// Another dialog opened over the Missing Fonts dialog (Import PDF for a PDF opened after the
 /// document) leaves the question on the stack under it, and it is the open one again once that
 /// closes.
@@ -435,22 +311,6 @@ fn generic_families_are_not_asked_about() {
     assert!(!app.any_dialog_open() && !is_open::<MissingFontsDialog>(&app) && app.ui.pending_fonts.is_empty());
 }
 
-/// A `searchFolder` whose search doesn't start is dropped from the dialog: OK doesn't try it
-/// again.
-#[test]
-fn a_search_folder_that_fails_is_not_tried_again() {
-    let root = folder("retry");
-    let mut app = app_for(&root);
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("text.create", json!({"x": 10, "y": 40, "text": "Gone", "font": "No Such Font Family"})).unwrap();
-    app.run("ui.missingFontsDialog", json!({})).unwrap();
-    set_field(&app, "searchFolder", json!("relative/folder")).unwrap();
-    assert!(answer_ok(&mut app));
-    assert!(app.ui.status.contains("absolute"), "{}", app.ui.status);
-    assert!(fields(&app).expect("the dialog is open again").get("searchFolder").is_none());
-    assert!(!answer_ok(&mut app), "nothing chosen: OK refuses");
-}
-
 /// Opening a file that is already open only brings its tab to the front: Missing Fonts, closed
 /// once, is not asked again (#5369).
 #[test]
@@ -475,11 +335,14 @@ fn reopening_an_open_document_does_not_ask_about_its_fonts_again() {
 /// once for both.
 #[test]
 fn the_frame_after_an_open_works_out_the_missing_fonts_once() {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let root = folder("once");
     let mut app = app_for(&root);
     let doc = root.join("doc.vectorcraft");
     save_doc(&mut app, &doc, "No Such Font Family", false);
     open(&mut app, &doc);
+    // The rows are kept for one font generation: a font that another test adds would have them worked out again.
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     ROW_SCANS.set(0);
     assert!(!crate::opening::may_switch(&mut app), "the dialog waits for the pump");
     pump(&mut app);
@@ -504,22 +367,6 @@ fn a_document_changed_while_its_dialog_waits_lists_its_new_fonts() {
     assert_eq!(families, ["Alpha Missing Family", "Beta Missing Family"]);
 }
 
-/// A placed document that Links › Edit Original opens asks about its fonts, as File › Open does.
-#[test]
-fn edit_original_asks_about_the_placed_documents_fonts() {
-    let root = folder("edit-original");
-    let mut app = app_for(&root);
-    let badge = root.join("badge.vectorcraft");
-    save_doc(&mut app, &badge, "Badge Missing Family", false);
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("file.place", json!({"path": badge.to_string_lossy(), "link": true})).unwrap();
-    let tabs = app.session.documents().len();
-    app.run("links.editOriginal", json!({})).unwrap();
-    assert_eq!(app.session.documents().len(), tabs + 1);
-    pump(&mut app);
-    assert_eq!(family(&app).as_deref(), Some("Badge Missing Family"), "Missing Fonts for the document opened");
-}
-
 /// A search leaves out the fonts that became available: the files it found go with their fonts
 /// by name, and a file the user unchecked stays unchecked as the search goes on.
 #[test]
@@ -527,12 +374,51 @@ fn files_go_with_their_fonts_by_name() {
     let (a, b) = (json!({"family": "A Sans", "style": "Regular"}), json!({"family": "B Sans", "style": "Bold"}));
     let mut state = State::new(1, vec![a.clone(), b.clone()], String::new(), false);
     update(&mut state, &json!({"state": "searching", "fonts": [{"family": "B Sans", "style": "Bold", "files": ["/f/b.otf"]}]}));
-    assert!(files_for(&state.found, &a).is_empty());
-    assert_eq!(files_for(&state.found, &b), [json!("/f/b.otf")]);
+    assert!(FoundFiles::new(&state.found).of(&a).is_empty());
+    assert_eq!(FoundFiles::new(&state.found).of(&b), [json!("/f/b.otf")]);
     assert_eq!(state.chosen, [json!("/f/b.otf")]);
     state.chosen.clear();
     update(&mut state, &json!({"state": "done", "fonts": [{"family": "B Sans", "style": "Bold", "files": ["/f/b.otf", "/g/b.otf"]}]}));
     assert_eq!((state.name(), state.chosen.len()), ("done", 0), "an unchecked file stays unchecked");
+}
+
+/// A search's answer and a pass that draws the dialog each index the results once, however many
+/// fonts are missing. A file found for two fonts is chosen once, and the dialog draws a checkbox for
+/// it under each: two checkboxes with one id would fail the pass.
+#[test]
+fn the_results_are_indexed_once_for_all_fonts() {
+    let font = |i: usize| json!({"family": format!("Family {i}"), "style": "Regular"});
+    let answer = |i: usize| json!({"family": format!("Family {i}"), "style": "Regular", "files": [format!("/f/{}.ttc", i / 2)]});
+    let mut state = State::new(1, (0..20).map(font).collect(), String::new(), false);
+    let r = json!({"state": "done", "fonts": (0..20).map(answer).collect::<Vec<_>>()});
+    update(&mut state, &r);
+    let files: Vec<Value> = (0..10).map(|i| json!(format!("/f/{i}.ttc"))).collect();
+    assert_eq!(state.chosen, files);
+    FOUND_ROWS_READ.set(0);
+    update(&mut state, &r);
+    assert_eq!((FOUND_ROWS_READ.get(), state.chosen.len()), (20, 10));
+
+    let root = folder("read-once");
+    let mut app = app_for(&root);
+    host(&app, |h| h.open(MissingFontsDialog::new(state)));
+    FOUND_ROWS_READ.set(0);
+    crate::dialogs::missing_links::drive::frame(&mut app);
+    // A frame may draw the dialog in more than one pass.
+    let read = FOUND_ROWS_READ.get();
+    assert!((20..20 * 20).contains(&read), "{read} rows read");
+}
+
+/// Checking a file adds it once to the files to add, and unchecking it takes it out.
+#[test]
+fn checked_files_are_the_files_to_add() {
+    let (a, b, c) = (json!("/f/a.otf"), json!("/f/b.otf"), json!("/f/c.ttc"));
+    let mut chosen = vec![a.clone(), b.clone()];
+    let mut checked = HashSet::from([&a, &b]);
+    for (file, on) in [(&a, false), (&c, true), (&c, true)] {
+        choose(&mut chosen, &mut checked, file, on);
+    }
+    assert_eq!(checked, HashSet::from([&b, &c]));
+    assert_eq!(chosen, [b.clone(), c.clone()]);
 }
 
 #[test]
