@@ -2842,9 +2842,9 @@ fn reads_other_paint(doc: &Document, n: &Node) -> bool {
 }
 
 /// Has `n`, an object it shows or the art of a symbol placed in it fills and strokes that `picked` takes?
-/// Type in its characters' own paint and placed documents count as having them. `in_blend` is as for
-/// [`shows_hidden_members`]. `seen` records the shallowest visit to each symbol, keyed also by
-/// instance when that instance changes the symbol's art.
+/// Guides are skipped. Type in its characters' own paint and placed documents count as having them.
+/// `in_blend` is as for [`shows_hidden_members`]. `seen` records the shallowest visit to each symbol,
+/// keyed also by instance when that instance changes the symbol's art.
 fn draws_with(
     doc: &Document,
     n: &Node,
@@ -2853,7 +2853,7 @@ fn draws_with(
     symbol_depth: usize,
     seen: &mut HashMap<(String, Option<NodeId>), usize>,
 ) -> bool {
-    if symbol_depth >= MAX_DEPTH && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+    if n.is_guide() || (symbol_depth >= MAX_DEPTH && matches!(n.kind, NodeKind::SymbolInstance { .. })) {
         return false;
     }
     if picked(&n.appearance) {

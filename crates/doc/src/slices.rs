@@ -142,13 +142,23 @@ impl Node {
         while n.extras().slice.is_none() {
             let NodeKind::Group { children, clip: false } = &n.kind else { return None };
             let [object, marks] = children.as_slice() else { return None };
-            if !matches!(marks.kind, NodeKind::Group { .. }) || marks.name.as_deref() != Some(TrimMarks::GROUP_NAME) {
+            if !is_trim_marks_group(marks) {
                 return None;
             }
             n = object;
         }
         Some(n)
     }
+}
+
+/// Is `n` a group of crop marks as [`TrimMarks::group`] makes it: unfilled paths under its name?
+fn is_trim_marks_group(n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    n.name.as_deref() == Some(TrimMarks::GROUP_NAME)
+        && !children.is_empty()
+        && children.iter().all(|child| {
+            matches!(child.kind, NodeKind::Path { .. }) && !child.appearance.items.iter().any(|item| item.is_fill() && !item.paint().is_none())
+        })
 }
 
 /// A user slice: a rectangle drawn with the Slice tool or made by an Object → Slice command.

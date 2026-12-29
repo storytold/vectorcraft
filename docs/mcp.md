@@ -23342,8 +23342,8 @@ selects, and the selected objects that are object slices. `slice.list` reports b
 stays on the object in the group, which has a new id, so it covers the object without its marks. The group stands for
 that slice: selecting the group selects the slice, and `slices` takes the id of either one. `object.slice.make` adds no
 second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group. This
-holds while the group has just the object and its marks, and the marks keep the name `Trim Marks` (VectorCraft's own
-rule).
+holds while the group has just the object and its marks, and the marks are unfilled lines in a group with the name
+`Trim Marks` (VectorCraft's own rule).
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),
 `object.slice.fromGuides` (the grid the ruler guides cut the artboards into), `object.slice.fromSelection`,
 `object.slice.duplicate {dx?, dy?}`, `object.slice.combine`, `object.slice.divide {rows? | rowHeight?, columns? |

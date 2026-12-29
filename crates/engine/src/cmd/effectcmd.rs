@@ -4097,23 +4097,23 @@ fn expansion_targets(s: &Session, targets: Vec<NodeId>) -> Result<Vec<NodeId>> {
 /// would change the faces of a surrounding 3D effect ([`effects::list_face_readers`]).
 fn held_by_faces(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
     let mut held = HashSet::new();
-    // Cache whether each parent is in 3D faces once a reader needs the result.
-    let mut solid: HashMap<Option<NodeId>, bool> = HashMap::new();
+    // Cache whether each 3D ancestor builds faces once a reader needs the result.
+    let mut solid = HashMap::new();
     for id in roots {
-        let has_three_d = d.ancestry(*id).is_some_and(|around| {
-            around
-                .iter()
-                .rev()
-                .skip(1)
-                .filter_map(|id| d.node(*id))
-                .any(|n| n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id)))
-        });
-        if !has_three_d || super::flatten::in_clipping_path(d, *id) {
+        let Some(around) = d.ancestry(*id) else { continue };
+        let mut ancestors = around
+            .iter()
+            .rev()
+            .skip(1)
+            .filter_map(|id| d.node(*id))
+            .filter(|n| n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id)))
+            .peekable();
+        if ancestors.peek().is_none() || super::flatten::in_clipping_path(d, *id) {
             continue;
         }
         let mut readers = HashSet::new();
         let reads = d.node(*id).is_some_and(|n| effects::list_face_readers(d, n, &mut readers));
-        if reads && *solid.entry(d.parent_of(*id)).or_insert_with(|| effects::in_faces(d, *id)) {
+        if reads && ancestors.any(|n| *solid.entry(n.id).or_insert_with(|| effects::builds_faces(d, n))) {
             held.extend(readers);
         }
     }

@@ -1901,6 +1901,22 @@ fn placing_symbols_reaches_the_art_of_nested_instances() {
 }
 
 #[test]
+fn face_readers_ignore_guide_paint() {
+    let mut guide = moved_square(800);
+    let mut d = doc_with(guide.clone());
+    let reads = |d: &Document, n: &Node| draws_with(d, n, false, &|ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    assert!(reads(&d, &guide));
+
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("the square is a path") };
+    *is_guide = true;
+    assert!(!reads(&d, &guide));
+    add_symbol(&mut d, "Guide", guide.clone());
+    let group = Node::group(NodeId(801), vec![Arc::new(guide)]);
+    assert!(!reads(&d, &group));
+    assert!(!reads(&d, &instance(802, "Guide", craft_geom::Affine::IDENTITY)));
+}
+
+#[test]
 fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
     let deep = instance(900, &format!("s{MAX_DEPTH}"), Affine::IDENTITY);
     let mut d = doc_with(deep.clone());
