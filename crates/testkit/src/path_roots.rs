@@ -88,7 +88,17 @@ pub const NOT_REFUSED: &[(&str, &str, &str)] = &[
     ("text.addFontFiles", "files", "is compared with the files the last search found, which checked them"),
 ];
 
-/// Command params that name a write destination.
+/// The engine commands and param keys that name write destinations, files and folders alike.
+pub fn write_destinations() -> impl Iterator<Item = (&'static str, &'static str)> {
+    WRITTEN.iter().copied().filter(|&(id, _)| is_engine_command(id))
+}
+
+fn is_engine_command(id: &str) -> bool {
+    vectorcraft_engine::find_command(id).is_some()
+}
+
+/// Command params that name a write destination. The sweep reports a param of an engine command that
+/// is refused outside the write root and is not here.
 const WRITTEN: &[(&str, &str)] = &[
     ("action.batch", "destinationFolder"),
     ("action.batch", "errorLogPath"),
@@ -534,6 +544,9 @@ impl<T> Sweep<'_, T> {
                     problems.push(format!("expected a refusal saying `outside the write root`: {}", short(reply)));
                 }
             }
+        } else if is_engine_command(param.id) {
+            let written = taken.iter().map(|&i| &replies[i]).filter(|reply| reply.contains("outside the write root"));
+            problems.extend(written.map(|reply| format!("names a write destination and is not in `WRITTEN`: {}", short(reply))));
         }
         if taken.is_empty() || every && taken.len() < replies.len() {
             problems.extend(replies.iter().filter(|reply| !refuses(reply)).map(|reply| format!("does not refuse a path: {}", short(reply))));
