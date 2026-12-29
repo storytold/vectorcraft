@@ -139,7 +139,14 @@ fn an_isolated_group_still_blends_as_one_picture() {
         inks(&d)
     };
     assert_eq!(of(&one, &other), [100.0, 0.0, 0.0]);
-    // A hidden one does nothing, alone or in a hidden group.
+    // One that the view leaves out does nothing.
+    let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(one.clone()), Arc::new(other.clone())]));
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), hidden: [one.id].into(), ..Default::default() };
+    let left_out = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 50)[0];
+    assert!((126..=129).contains(&left_out), "left out: 50% black, {left_out}");
+    // Nor does a hidden one, alone or in a hidden group.
     one.visible = false;
     assert_eq!(of(&one, &other), [100.0, 50.0, 60.0], "hidden");
     one.visible = true;
@@ -186,7 +193,7 @@ fn overprinting_type_and_gradients_leave_the_inks_they_lack() {
         let (dark, light) = range("Black");
         assert!(dark == light && (126..=129).contains(&dark), "{what}: 50% black everywhere, {dark} to {light}");
         let (dark, light) = range("Red Ink");
-        assert_eq!(dark, light, "{what}: the spot ink");
+        assert!(dark == light && (100..=104).contains(&dark), "{what}: 60% of the spot ink everywhere, {dark} to {light}");
         let (dark, light) = range("Yellow");
         assert!(dark < light, "{what} shows, {dark} to {light}");
     }
