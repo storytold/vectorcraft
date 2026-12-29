@@ -18,7 +18,7 @@ use super::double_borrow::has_left;
 use super::flow::{arguments, path_start, plain_let, receiver};
 use super::{
     block_statement_close, closure_body_end, closure_body_start, closure_params_end, contains, enclosing_block, enclosing_open, is_assignment,
-    is_ident, let_pattern_end, matching, name_at, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
+    is_ident, let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
     stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
@@ -179,9 +179,12 @@ fn keeps_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usi
 }
 
 /// Whether the expression uses the local `control`. Fields, methods, functions and modules are excluded, along
-/// with locals bound at `since` or later, such as closure parameters.
+/// with locals bound at `since` or later, such as closure parameters, and the names that a `let` declares.
 fn holds_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usize) -> bool {
     words(m, control.as_bytes(), from, to).into_iter().any(|at| {
+        if name_scopes::binders(m).let_declares(control.as_bytes(), at) {
+            return false;
+        }
         let after = m[at + control.len()..to].trim_ascii_start();
         let before = m[..at].trim_ascii_end();
         let is_field = before.ends_with(b".") && !before.ends_with(b"..");
