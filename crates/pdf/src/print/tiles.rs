@@ -113,14 +113,11 @@ fn tiles_within(doc: &Document, limit: usize) -> Option<(Document, OverprintingT
         shown.walk(root, &mut |n| brushed_strokes(n).for_each(|st| copies.brush(st, st.overprint)));
     }
     let mut d = doc.clone();
-    // The instances in the art of a symbol are drawn with the overrides of the instance around them, so
-    // only the ones that the page and the placed files show are drawn as their art.
+    // Keep instances in symbol definitions so enclosing instances can override their art.
     copies.keeps_instances = true;
-    let symbols = d.symbols.iter_mut().map(|s| (&mut s.art, Shown::Root));
-    let patterns = d.patterns.iter_mut().flat_map(|p| &mut p.art).map(|n| (n, Shown::Normally));
-    for (n, shown) in symbols.chain(patterns) {
-        if uses_overprinting_pattern(n) {
-            copies.node(n, Place::Own, 0, shown);
+    for s in &mut d.symbols {
+        if uses_overprinting_pattern(&s.art) {
+            copies.node(&mut s.art, Place::Own, 0, Shown::Root);
         }
     }
     copies.keeps_instances = false;
@@ -137,19 +134,14 @@ fn tiles_within(doc: &Document, limit: usize) -> Option<(Document, OverprintingT
             }
         });
     }
-    loop {
-        if let Some(mut tile) = copies.pending.pop() {
-            for n in &mut tile.art {
-                copies.node(n, Place::Tile, 0, Shown::Normally);
-            }
-            d.patterns.push(tile);
-        } else if let Some(mut file) = copies.pending_files.pop() {
-            copies.node(&mut file.art, file.place, 0, Shown::Normally);
-            d.copy_placed_art(&file.key, &file.copy, file.art);
-        } else {
-            break;
+    copies.finish_pending(&mut d);
+    // Give printed art and its copies first use of the budget.
+    for n in d.patterns.iter_mut().take(doc.patterns.len()).flat_map(|p| &mut p.art) {
+        if uses_overprinting_pattern(n) {
+            copies.node(n, Place::Own, 0, Shown::Normally);
         }
     }
+    copies.finish_pending(&mut d);
     let mut made = OverprintingTiles { patterns: copies.names, limited: copies.limited, undistorted: copies.undistorted, ..Default::default() };
     for ((place, key), copy) in copies.files {
         if place == Place::Stamp {
@@ -268,8 +260,7 @@ struct Copies<'a> {
     limited: bool,
     /// An expanded Repeater lost its distortion.
     undistorted: bool,
-    /// The instances in the art looked at stay: the art is that of a symbol or pattern, or is in a blend or
-    /// repeat, which draws its own copies of them.
+    /// Keep instances in symbol definitions and in blends or repeats that draw their own copies.
     keeps_instances: bool,
     /// Symbols already checked for patterns, keyed by whether the whole stamp overprints.
     stamp_symbols: BTreeSet<(&'a str, bool)>,
@@ -291,6 +282,22 @@ struct FileCopy {
 }
 
 impl Copies<'_> {
+    fn finish_pending(&mut self, d: &mut Document) {
+        loop {
+            if let Some(mut tile) = self.pending.pop() {
+                for n in &mut tile.art {
+                    self.node(n, Place::Tile, 0, Shown::Normally);
+                }
+                d.patterns.push(tile);
+            } else if let Some(mut file) = self.pending_files.pop() {
+                self.node(&mut file.art, file.place, 0, Shown::Normally);
+                d.copy_placed_art(&file.key, &file.copy, file.art);
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Give the overprinting patterns of `n`'s subtree, which is in `place`, their copies, and mark what
     /// overprints in the copy of a stamped file.
     fn node(&mut self, n: &mut Arc<Node>, place: Place, depth: usize, shown: Shown) {
@@ -426,9 +433,9 @@ impl Copies<'_> {
 
     /// [`Self::brush`] for the art `n` of a brush.
     fn stamp(&mut self, n: &Node, all: bool) {
-        let mut pending = vec![(n, Shown::Root)];
-        while let Some((n, shown)) = pending.pop() {
-            if !shown.includes(n) {
+        let mut pending = vec![(n, Shown::Root, Shown::includes as fn(Shown, &Node) -> bool)];
+        while let Some((n, shown, includes)) = pending.pop() {
+            if !includes(shown, n) {
                 continue;
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -441,7 +448,7 @@ impl Copies<'_> {
                     && let Some((&name, &(art, _))) = self.symbols.get_key_value(symbol.as_str())
                     && self.stamp_symbols.insert((name, all))
                 {
-                    pending.push((art, Shown::Root));
+                    pending.push((art, Shown::Root, Shown::includes_definition));
                 }
                 if all {
                     continue;
@@ -456,7 +463,7 @@ impl Copies<'_> {
                 }
             }
             let shown = shown.members(n);
-            pending.extend(art_members(n).iter().rev().map(|c| (c.as_ref(), shown)));
+            pending.extend(art_members(n).iter().rev().map(|c| (c.as_ref(), shown, includes)));
         }
     }
 
@@ -465,7 +472,9 @@ impl Copies<'_> {
     fn symbol(&mut self, n: &Node, depth: usize) -> Option<Node> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         let (art, count) = *self.symbols.get(symbol.as_str())?;
-        if !Shown::Root.includes(art) {
+        if !Shown::Root.includes(art)
+            && (!Shown::Root.includes_definition(art) || !n.extras().symbol_overrides.iter().any(|o| o.path.is_empty() && o.opacity.is_some()))
+        {
             return None;
         }
         // The count comes off before the art is copied, so that nothing is copied past the limit.
@@ -473,12 +482,15 @@ impl Copies<'_> {
         self.limited |= left.is_none();
         self.left = left?;
         let art = vectorcraft_doc::symbol_overrides::instance_art(art, n);
+        if !Shown::Root.includes(&art) {
+            return None;
+        }
         let mut room = Some(self.left);
         let placed = self.doc.place_symbol_art_reserving(symbol, &art, *xf, |pieces| {
             room = usize::try_from(pieces).ok().and_then(|pieces| self.left.checked_sub(pieces));
             room.is_some()
         });
-        self.limited |= room.is_none();
+        self.limited |= placed.is_none();
         self.left = room?;
         placed
     }
@@ -487,6 +499,7 @@ impl Copies<'_> {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, scope_placed_brushes, store};
     use vectorcraft_color::Color;
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::placed_document::{PageBox, RESOURCE_PREFIX, prime};
@@ -547,6 +560,65 @@ mod tests {
         let (left, tiles) = tiles_within(&doc, 0).unwrap();
         assert!(tiles.limited);
         assert!(matches!(left.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    }
+
+    #[test]
+    fn an_opacity_override_can_show_an_overprinting_pattern_override() {
+        let mut art = square(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::solid(Color::BLACK), true);
+        art.opacity = 0.0;
+        let mut doc = pattern_instance_doc(art);
+        let instance = &mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0];
+        Arc::make_mut(instance).extras_mut().symbol_overrides[0].opacity = Some(1.0);
+
+        let (drawn, tiles) = overprinting_tiles(&doc).unwrap();
+        let group = &drawn.layers[0].children().unwrap()[0];
+        let painted = &group.children().unwrap()[0];
+        assert!(painted.opacity > 0.0);
+        assert_eq!(patterns(painted).next(), Some((tiles.patterns["Art"].as_str(), true)));
+    }
+
+    #[test]
+    fn an_instance_in_an_ordinary_tile_uses_the_overprinting_copy_of_its_fill() {
+        let mut doc = pattern_instance_doc(square(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::solid(Color::BLACK), true));
+        let instance = doc.layers[0].children().unwrap()[0].id;
+        let instance = doc.remove(instance).unwrap();
+        doc.patterns.push(PatternDef::new("Outer", vec![instance]));
+        let mut fill = square(doc.artboards[0].rect, pattern_paint("Outer"), false);
+        fill.id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, fill).unwrap();
+
+        let (drawn, tiles) = overprinting_tiles(&doc).unwrap();
+        let group = &drawn.pattern("Outer").unwrap().art[0];
+        let painted = &group.children().unwrap()[0];
+        let copy = &tiles.patterns["Art"];
+        assert_eq!(patterns(painted).next(), Some((copy.as_str(), true)));
+        assert!(drawn.pattern(copy).is_some());
+    }
+
+    #[test]
+    fn an_overprinting_brush_copies_only_the_placed_art_that_was_read() {
+        let mut doc = Document::new(40.0, 40.0);
+        let file = Document::new(40.0, 40.0);
+        let bounds = file.artboards[0].rect;
+        let art = square(bounds, Paint::solid(Color::BLACK), false);
+        let placed = place(&mut doc, "read-stamp", file, art);
+        let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("expected a placed document") };
+        let missing = PlacedDocument { key: "unread-stamp".into(), ..(**p).clone() };
+        let missing = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(missing)));
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(missing)]);
+        store(&mut doc, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Stamp".into()), true);
+        let line = Node::path(doc.alloc_id(), shapes::line((0.0, 20.0).into(), (40.0, 20.0).into()), look);
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        scope_placed_brushes(&mut doc);
+        let doc = doc.with_placed_art();
+
+        assert!(doc.placed_art_of("unread-stamp").is_none());
+        let (drawn, tiles) = overprinting_tiles(&doc).unwrap();
+        assert!(drawn.placed_art_of(&tiles.stamps["read-stamp"]).is_some());
+        assert!(!tiles.stamps.contains_key("unread-stamp"));
     }
 
     #[test]

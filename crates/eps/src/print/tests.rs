@@ -2703,17 +2703,21 @@ fn a_placed_file_that_an_overprinting_brush_stamps_keeps_the_ink_below() {
     use vectorcraft_doc::placed_document::{RESOURCE_PREFIX, prime};
 
     let area = Rect::new(0.0, 0.0, 40.0, 40.0);
-    let linked = || {
+    let linked = |brush_only: bool| {
         let mut linked = Document::new(40.0, 40.0);
         linked.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-        linked.patterns.push(magenta_pattern("Art"));
-        let square = (*magenta_pattern("Art").art[0]).clone();
-        linked.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+        if !brush_only {
+            let pattern = magenta_pattern("Art");
+            linked.symbols.push(Symbol { name: "Square".into(), art: pattern.art[0].clone(), dynamic: false });
+            linked.patterns.push(pattern);
+        }
         linked
     };
     let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let solid = (*magenta_pattern("Art").art[0]).clone();
     let cases = [
-        ("solid", (*magenta_pattern("Art").art[0]).clone(), false),
+        ("brush-only-solid", solid.clone(), false),
+        ("solid", solid, false),
         ("pattern", patterned_square(area, "Art", false), false),
         ("symbol", instance, false),
         ("nested", patterned_square(area, "Art", false), true),
@@ -2722,9 +2726,10 @@ fn a_placed_file_that_an_overprinting_brush_stamps_keeps_the_ink_below() {
         for overprint in [true, false] {
             let mut d = over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[brushed_line(50.0, overprint)]);
             let key = format!("stamped-file-{case}-{overprint}");
-            let (mut file, mut art) = (linked(), art.clone());
+            let brush_only = case == "brush-only-solid";
+            let (mut file, mut art) = (linked(brush_only), art.clone());
             if nested {
-                let (inner, mut outer) = (format!("{key}-inner"), linked());
+                let (inner, mut outer) = (format!("{key}-inner"), linked(false));
                 let source = Node::group(NodeId(0), vec![Arc::new(art)]);
                 art = place(&mut outer, &inner, file.clone(), source.clone());
                 // The key that the inner file has once the outer one is placed.
@@ -2734,14 +2739,18 @@ fn a_placed_file_that_an_overprinting_brush_stamps_keeps_the_ink_below() {
             }
             let placed = place(&mut d, &key, file, Node::group(NodeId(0), vec![Arc::new(art)]));
             vectorcraft_brush::store(&mut d, &[scatter(placed.clone())]);
-            let mut page = placed;
-            page.transform(Affine::translate((80.0, 75.0)), false);
-            d.insert(d.default_layer(), usize::MAX, page).unwrap();
+            if !brush_only {
+                let mut page = placed;
+                page.transform(Affine::translate((80.0, 75.0)), false);
+                d.insert(d.default_layer(), usize::MAX, page).unwrap();
+            }
             for level in [Level::Three, Level::Two] {
                 let (_, cyan) = plate_of(&d, "Cyan", level);
                 let below = (60..140).filter(|&x| cyan.over_white(x, 50)[0] < 32).count();
                 assert!(if overprint { below > 72 } else { below < 8 }, "{case}, overprint {overprint}, {level:?}: {below} of 80 in cyan");
-                assert!(cyan.over_white(100, 87)[0] > 240, "{case}, {level:?}: the page's placement knocks out cyan");
+                if !brush_only {
+                    assert!(cyan.over_white(100, 87)[0] > 240, "{case}, {level:?}: the page's placement knocks out cyan");
+                }
                 let own = inked(&d, "Magenta", level, 50);
                 assert!(own > 0.9, "{case}, overprint {overprint}, {level:?}: {own} of the magenta");
             }

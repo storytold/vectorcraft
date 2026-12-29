@@ -620,7 +620,12 @@ pub enum ShownArt {
 impl ShownArt {
     /// Whether this node can draw in the current context.
     pub fn includes(self, n: &Node) -> bool {
-        (n.visible || !matches!(self, Self::Normally)) && (n.opacity > 0.0 || matches!(self, Self::BlendStep)) && !n.is_template()
+        self.includes_definition(n) && (n.opacity > 0.0 || matches!(self, Self::BlendStep))
+    }
+
+    /// Whether a node can draw, ignoring opacity that an instance may override.
+    pub fn includes_definition(self, n: &Node) -> bool {
+        (n.visible || !matches!(self, Self::Normally)) && !n.is_template()
     }
 
     /// The visibility and opacity rules for the node's children.
@@ -634,11 +639,15 @@ impl ShownArt {
 
     /// Visit the source art that can draw, in paint order.
     pub fn walk<'a>(self, n: &'a Node, visit: &mut impl FnMut(&'a Node)) {
-        if self.includes(n) {
+        self.walk_where(n, Self::includes, visit);
+    }
+
+    fn walk_where<'a>(self, n: &'a Node, includes: impl Fn(Self, &Node) -> bool + Copy, visit: &mut impl FnMut(&'a Node)) {
+        if includes(self, n) {
             visit(n);
             let shown = self.members(n);
             for c in shown_art_members(n) {
-                shown.walk(c, visit);
+                shown.walk_where(c, includes, visit);
             }
         }
     }
@@ -658,7 +667,7 @@ pub fn symbols_repainted_with_patterns<'a>(symbols: impl IntoIterator<Item = (&'
     let mut placed_in = HashMap::<&str, Vec<&str>>::new();
     let mut pending = vec![];
     for (name, art) in symbols {
-        ShownArt::Root.walk(art, &mut |n| {
+        ShownArt::Root.walk_where(art, ShownArt::includes_definition, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                 placed_in.entry(symbol).or_default().push(name);
                 if overrides_with_pattern(n) {
@@ -905,7 +914,10 @@ mod tests {
         let blend = Node::new(NodeId(6), NodeKind::Blend { children: vec![Arc::new(clear_key), Arc::new(other_key)], spec: Box::default() });
         let symbols =
             [("Nested hidden", &nested_hidden), ("Hidden root", &hidden), ("Clear root", &clear_root), ("NaN group", &nan_group), ("Blend", &blend)];
-        assert_eq!(symbols_repainted_with_patterns(symbols), BTreeSet::from(["Blend".into(), "Hidden root".into()]));
+        assert_eq!(
+            symbols_repainted_with_patterns(symbols),
+            BTreeSet::from(["Blend".into(), "Clear root".into(), "Hidden root".into(), "NaN group".into()])
+        );
     }
 
     fn linked(color: Color, name: &str) -> Paint {

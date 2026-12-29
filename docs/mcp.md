@@ -12613,12 +12613,15 @@ A mesh inside an envelope is written as such pieces too, also when it is opaque.
 with other objects, the pieces of a mesh of process colors name every process ink, with a warning if that knocks out an ink.
 A fill or stroke with a blend mode other than Normal blends and does not overprint. Gradients
 with colors that are written in RGB or Lab, gradients in grays alone in an RGB document (unless its colors are converted
-to a CMYK destination and written without profiles), contour gradients, ones mixed around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that
-ink, Perceptual ones along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as
+to a CMYK destination and written as DeviceCMYK), contour gradients, ones mixed around the hue wheel, ones that print
+a spot ink (more than a 0% tint of it) and are exported as images or without that ink, Perceptual ones along or across
+a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as
 images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of
 an overprinting brush stroke, or in pattern tiles too large for a PDF pattern, when the stroke or fill is below 100%
 opacity. When one of them covers other art of the same stroke or tiles, every one there that is not set to overprint
 itself knocks out.
+After conversion to a CMYK destination, PDF export uses DeviceCMYK when colors are written without profile tags or
+when PDF/X carries the destination's CMYK profile as its output intent.
 A gradient with a spot color along a stroke is written in process colors where the stroke has no
 spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
 warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
