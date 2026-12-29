@@ -551,12 +551,51 @@ impl<'a> Reader<'a> {
             self.mask_type_parts(&mut kids, Some(clips))?;
         }
         let is_stack = is_clip && clips.len() > 1 && self.in_compound() && clips.len() + self.count_clip_fills(&kids) == kids.len();
+        let masks = if is_clip { self.stack_masks(&mut kids, is_stack) } else { vec![] };
         let (children, clip) = self.clip_first(kids, clips, false, self.nesting() + 1)?;
-        let n = self.new_node(NodeKind::Group { children, clip }, gs);
+        let mut n = self.new_node(NodeKind::Group { children, clip }, gs);
+        for mask in &masks {
+            if !self.add_mask_to_whole(&mut n, mask, true)? {
+                self.paths_lose_mask();
+            }
+        }
+        if let Some(mask) = n.extras().mask.as_deref().filter(|_| !masks.is_empty()) {
+            self.whole_masks.insert(n.id, mask.clone());
+        }
         if is_stack && clip {
             self.clip_stacks.insert(n.id);
         }
         Ok(n)
+    }
+
+    /// The opacity masks of the groups in a clipping group that ends which held all of `kids`, its objects, from the innermost
+    /// out: the clipping group can have them. The last path of each such group has its own mask again. Only for several
+    /// clipping paths alone in a compound path (`is_stack`). Otherwise, and in a symbol where the mask holds type, the path
+    /// keeps the group's. A warning where a group of some of the paths that paint loses its mask.
+    fn stack_masks(&mut self, kids: &mut [Node], is_stack: bool) -> Vec<OpacityMask> {
+        let (mut whole, mut lost) = (vec![], false);
+        if self.paths_masks.is_empty() {
+            return whole;
+        }
+        let all = kids.len();
+        for k in kids.iter_mut() {
+            let Some(noted) = self.paths_masks.remove(&k.id) else { continue };
+            if !is_stack || (self.symbol.is_some() && mask_has_look_slot(k)) {
+                continue;
+            }
+            k.extras_mut().mask = noted.own;
+            for (count, mask) in noted.masks {
+                if count == all {
+                    whole.push(mask);
+                } else {
+                    lost = true;
+                }
+            }
+        }
+        if lost && kids.iter().any(paints) {
+            self.paths_lose_mask();
+        }
+        whole
     }
 
     /// Give each clipping group of [`Reader::clip_stacks`] in `n`, a member of a compound path that ends, itself or in plain
@@ -1348,7 +1387,7 @@ impl<'a> Reader<'a> {
         if !self.after_object {
             return false;
         }
-        let in_compound = self.in_compound();
+        let in_compound = self.in_compound() || self.in_compounds_clip_group();
         let Some((parts, added)) = self.last_parts() else { return false };
         if added.only_paths {
             if in_compound {
@@ -1683,6 +1722,9 @@ impl<'a> Reader<'a> {
             if has_beside {
                 (kids, beside) = self.beside_paths(kids, hidden)?;
             }
+        } else if kids.iter().any(|k| !self.clip_fills.contains(&k.id) && self.loses_mask(k)) {
+            // The paths are one compound path where type clips with them.
+            self.paths_lose_mask();
         }
         let BesidePaths { mut under, mut over, mut own_fills, rule: painted_rule } = beside;
         let has_type = !under.is_empty() || !over.is_empty();
@@ -2433,6 +2475,13 @@ impl<'a> Reader<'a> {
             }
         }
         false
+    }
+
+    /// Is the innermost open frame a clipping group (`q`) in a compound path (`*u`), or a group in such a clipping group,
+    /// looking past groups and the frames of text that was never updated?
+    fn in_compounds_clip_group(&self) -> bool {
+        let mut frames = self.frames.iter().rev().filter(|f| !is_legacy_text(f) && !matches!(f.kind, Kind::Group));
+        frames.next().is_some_and(|f| matches!(f.kind, Kind::Clip)) && frames.next().is_some_and(|f| matches!(f.kind, Kind::Compound))
     }
 
     /// Is the innermost open frame a compound path (`*u`), or a group (`u`) in one, with nothing else between?
