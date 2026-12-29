@@ -17402,14 +17402,18 @@ standard canvas or 1,000,000,000 pt on an infinite canvas), when `t` is not from
 when the path, subpath or segment does not exist.
 
 `view.curvatureComb` (View › Show Curvature Comb, or Hide Curvature Comb while it is on) turns on the curvature comb
-of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets 16 evenly
-spaced teeth along the normal, on the outer side of the bend, each as long as the curvature at that point, and a line
-joins the teeth's tips, in the path's layer color. The line starts again where the path turns back on itself at a
-cusp, a straight segment included. A straight segment has teeth of no length, and a point of a curve
-where it has no direction (a handle on its anchor) has no tooth. The length is VectorCraft's own value: a bend with a
-radius of 100 screen points draws 20-point teeth at any zoom. The comb draws about 20,000 teeth at most, shared among
-the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
-segment. The setting belongs to the view: it is not saved in the document and makes no undo step.
+of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets up to 16
+teeth, evenly spaced in the curve's parameter, along the normal, on the outer side of the bend, each longer where the
+curvature is greater, and a line joins the teeth's tips, in the path's layer color. The line starts again where the
+path turns back on itself at a cusp, a straight segment included. A straight segment has teeth of no length, and a
+point of a curve where it has no direction (a handle on its anchor) has no tooth. The length is VectorCraft's own value: on a large path
+a bend with a radius of 100 screen points draws 20-point teeth, and a bend with half that radius asks for teeth twice as
+long. No tooth is longer than 60 screen points or 15% of the longer side of the box round its subpath's anchors and
+handles at the current zoom, whichever is less: teeth up to a third of that limit keep their length, and longer ones
+approach the limit. The comb draws about 20,000 teeth at most, shared among the subpaths of the selected paths by their
+number of segments: a subpath with too small a share gets 2 teeth per segment, then teeth on every k-th segment, and
+with more than 10,000 subpaths that have segments only every k-th of them has a comb. The setting belongs to the view: it is not saved in
+the document and makes no undo step.
 
 The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with this command. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
