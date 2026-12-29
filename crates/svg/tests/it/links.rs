@@ -7,7 +7,7 @@ use craft_geom::{Affine, Rect, shapes};
 use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageObject, Knockout, LayerColor, Node, NodeKind, RepeatSpec, Symbol};
 use vectorcraft_svg::{ExportOptions, Output, export, export_full, import, import_with_report};
 
@@ -425,6 +425,7 @@ fn links_in_art_that_a_use_shows_are_kept() {
     let mask = r##"mask="url(#m)""##;
     // Rules that win over what is added to a `style`, or match it.
     let rules = "a{clip-path:none!important;mask:none!important}[style]{display:none}";
+    let blending = "rect{mix-blend-mode:multiply}";
     for (sheet, art, found, looks) in [
         ("", link(OUTER, "") + &link(INNER, ""), vec![OUTER, INNER], (0, 0)),
         ("", link(OUTER, clip) + &link(INNER, clip), vec![OUTER, INNER], (4, 0)),
@@ -433,12 +434,21 @@ fn links_in_art_that_a_use_shows_are_kept() {
         (rules, link(OUTER, ""), vec![OUTER], (0, 0)),
         ("a:not(.cut){clip-path:none;mask:none}", link(OUTER, ""), vec![OUTER], (0, 0)),
         ("", link(OUTER, &format!(r#"id="named" {clip}"#)), vec![OUTER], (2, 0)),
+        (blending, link(OUTER, r#"clip-path="inherit""#), vec![OUTER], (0, 0)),
     ] {
         let svg = shown_twice(sheet, &art);
         let (d, warnings) = import_with_report(&svg).unwrap();
         assert_eq!(urls(&d), found.repeat(2), "{svg}");
         assert_eq!(clips_and_masks(&d), looks, "{svg}");
         assert!(warnings.is_empty(), "{svg}: {warnings:?}");
+        if sheet == blending {
+            let mut multiplied = 0;
+            d.walk(|n| {
+                assert!(!n.isolate, "{svg}");
+                multiplied += usize::from(n.blend == BlendMode::Multiply);
+            });
+            assert_eq!(multiplied, 2, "{svg}");
+        }
     }
 }
 
@@ -446,10 +456,20 @@ fn links_in_art_that_a_use_shows_are_kept() {
 #[test]
 fn a_link_that_cannot_be_marked_is_left_out_with_a_warning() {
     let both = r##"<a href="https://example.com/a" clip-path="url(#c)" mask="url(#m)"><rect width="9" height="9"/></a>"##;
-    let (d, warnings) = import_with_report(&shown_twice("", both)).unwrap();
+    let nested = format!(r##"<defs><g id="nested">{both}</g></defs><use href="#nested"/>"##);
+    let (d, warnings) = import_with_report(&shown_twice("", &nested)).unwrap();
     assert_eq!(urls(&d), Vec::<String>::new());
     assert_eq!(warnings.iter().filter(|w| w.starts_with("links were left out")).count(), 1, "{warnings:?}");
     assert_eq!(clips_and_masks(&d), (2, 2));
+}
+
+#[test]
+fn a_use_in_unused_defs_gives_no_link_warning() {
+    let art = r##"<defs><a id="unused" href="https://example.com/a" clip-path="url(#c)" mask="url(#m)">
+        <rect width="9" height="9"/></a><use href="#unused"/></defs><rect width="9" height="9"/>"##;
+    let (d, warnings) = import_with_report(&shown_twice("", art)).unwrap();
+    assert!(urls(&d).is_empty());
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 /// The link of an object in a symbol comes back from an exported SVG.

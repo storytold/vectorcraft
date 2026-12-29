@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, LinkInfo, NodeKind};
-use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_READS, import_with};
+use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_READS, import_with, import_within};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
 const ONE_LEFT_OUT: &str = "1 use element was left out: the art it links to in another file wasn't read";
@@ -291,6 +291,31 @@ fn widths(doc: &Document) -> Vec<i64> {
         }
     });
     out
+}
+
+/// Empty groups take no objects from the cap, so the icon can fit even when the drawing does not.
+#[test]
+fn linked_art_fits_by_imported_objects() {
+    let cap = 8;
+    let empty = "<g/>".repeat(cap + 1);
+    let text = svg(&format!(r##"{empty}<use href="large.svg#art"/><use href="icon.svg#r"/>"##));
+    let drawing = svg(&format!(r#"<g id="art">{}</g>"#, r#"<rect width="20" height="8"/>"#.repeat(cap + 1)));
+    let icon = svg(&rect(6));
+    let read = |path: &str| {
+        let path = Path::new(path);
+        let art = if path.ends_with("large.svg") {
+            &drawing
+        } else if path.ends_with("icon.svg") {
+            &icon
+        } else {
+            return None;
+        };
+        Some((art.as_bytes().to_vec(), LinkInfo::new(path.to_string_lossy().into_owned())))
+    };
+    let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+    let (doc, warnings) = import_within(&text, &opts, cap).unwrap();
+    assert_eq!(widths(&doc), [6]);
+    assert_eq!(left_out(&warnings), [ONE_LEFT_OUT]);
 }
 
 /// A rectangle `width` wide with id `r`.

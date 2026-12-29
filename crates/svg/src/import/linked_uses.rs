@@ -125,9 +125,9 @@ pub(super) struct Before {
 }
 
 /// What `import` makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
-/// nothing of all that art, it gets the elements linked to that fit with the SVG and the others within the
-/// import limits, `max_nodes` objects included ([`most_that_fit`]). `None` when there is no art to copy, none of
-/// it fits, or the SVG can't be read.
+/// nothing of all that art, it looks for a subset within the import safety limits ([`most_that_fit`]).
+/// With a smaller object limit than [`super::MAX_NODES`], each candidate subset must also import successfully.
+/// `None` when there is no art to copy, none of it fits, or the SVG can't be read.
 pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, import: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
     if opts.read.is_none() || !may_link_out(svg) {
         return None;
@@ -154,21 +154,35 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
         return Some(imported);
     }
     // With one element linked to, leaving that out leaves none.
-    if linked.len() == 1 || !fits(&flat, max_nodes) {
+    if linked.len() == 1 || !fits(&flat) {
         return None;
     }
     let mut joined_with = |kept: &[Place]| {
         art.keep_only(kept);
         let mut own = Own::of(xml);
         art.gather(&mut own);
-        art.joined(&flat, own)
+        art.joined(&flat, own).map(|joined| (art.before.clone(), joined))
     };
-    let kept = most_that_fit(linked, |kept| joined_with(kept).is_some_and(|joined| fits(&joined, max_nodes)));
+    let mut fitting = None;
+    let kept = most_that_fit(linked, |kept| {
+        let Some((before, joined)) = joined_with(kept).filter(|(_, joined)| fits(joined)) else { return false };
+        if max_nodes >= super::MAX_NODES {
+            return true;
+        }
+        if let Some(imported) = import(before, &joined) {
+            fitting = Some(imported);
+            return true;
+        }
+        false
+    });
+    if fitting.is_some() {
+        return fitting;
+    }
     if kept.is_empty() {
         return None;
     }
-    let joined = joined_with(&kept)?;
-    import(art.before, &joined)
+    let (before, joined) = joined_with(&kept)?;
+    import(before, &joined)
 }
 
 /// `svg` with the art its `<use>`s link to in other files copied into it.
@@ -180,7 +194,7 @@ fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)> {
 /// The most times art is measured to find what fits: VectorCraft's own limit.
 const MAX_FITTINGS: usize = 16;
 
-/// Those of `all`, which don't fit together, that do by `fits`: halves are added to those kept while they fit,
+/// Those of `all`, which don't fit together, that pass the given check: halves are added to those kept while they fit,
 /// and halved again when they don't. Past [`MAX_FITTINGS`] the rest is left out.
 fn most_that_fit(all: Vec<Place>, mut fits: impl FnMut(&[Place]) -> bool) -> Vec<Place> {
     let mut kept: Vec<Place> = vec![];
@@ -209,12 +223,11 @@ fn most_that_fit(all: Vec<Place>, mut fits: impl FnMut(&[Place]) -> bool) -> Vec
     kept
 }
 
-/// Is `svg` within the limits that an import checks before usvg reads it, and does it make at most `max_nodes`
-/// objects?
-fn fits(svg: &str, max_nodes: usize) -> bool {
+/// Is `svg` within the safety limits that an import checks before usvg reads it?
+fn fits(svg: &str) -> bool {
     let mut texts = Texts::default();
     let Ok(Source { svg, xml, spent, .. }) = Source::read(svg, &mut texts) else { return false };
-    if spent.elements > max_nodes as u64 || depth::height(&xml, MAX_ELEMENT_DEPTH).is_none() || super::convolve_matrices_ok(&xml).is_err() {
+    if depth::height(&xml, MAX_ELEMENT_DEPTH).is_none() || super::convolve_matrices_ok(&xml).is_err() {
         return false;
     }
     // The import opens some circles of resources.
@@ -390,7 +403,7 @@ fn without_rules<'t>(svg: &'t str, xml: &roxmltree::Document, room: &mut usize) 
 
 /// Where the ids in the `url(#id)`s of `value` are, one after the other. One in quotes goes up to the closing
 /// quote, a `)` in it included, as [`super::depth::urls`] reads it.
-fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
+pub(super) fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
     let mut end = 0;
     value.match_indices('#').filter_map(move |(at, _)| {
         // A `#` in the id before it starts no other.
