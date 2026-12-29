@@ -3877,11 +3877,101 @@ mod tests {
             assert!(with(json!({"commands": step})), "{id} keeps its path without a destination folder");
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
         }
-        for id in ["css.export", "file.print"] {
+        for id in ["css.export", "document.exportForWeb.saveColorTable", "links.unembed", "file.print"] {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
         }
-        assert!(!with(json!({"commands": [{"command": "css.export", "params": {}}]})), "CSS without a path: the data comes back");
+        for id in ["css.export", "document.exportForWeb.saveColorTable", "links.unembed"] {
+            assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
+        }
+        let compare = |params: Value| json!({"commands": [{"command": "document.compare", "params": params}]});
+        assert!(with(compare(json!({"path": "/x/a.png", "diffPath": "/x/diff.png"}))), "each comparison replaces the picture of the last");
+        assert!(!with(compare(json!({"path": "/x/a.png"}))), "the image at `path` is only read");
+        let package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "file.package", "params": params}]});
+        assert!(with(package(json!({"folder": "/x"}))), "each package replaces the last in its own folder");
+        assert!(with(package(json!({"folder": ""}))), "an empty folder still writes the package");
+        assert!(!with(package(json!({}))), "without a folder the package data comes back");
+        let save_then_package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "document.save"}, {"command": "file.package", "params": params}]});
+        assert!(!with(save_then_package(json!({"folder": "/x"}))), "the redirected save gives each package its own name");
+        assert!(with(save_then_package(json!({"folder": "/x", "name": "Fixed"}))), "an explicit name keeps the package folder fixed");
+        let package = json!({"command": "file.package", "params": {"folder": "/x"}});
+        let (save, save_as) = (json!({"command": "document.save"}), json!({"command": "file.saveAs"}));
+        let template = json!({"command": "document.save", "params": {"format": "template"}});
+        for (steps, warned) in [
+            // A save after the package leaves the last data set's name for the next one.
+            (json!([package, save]), true),
+            (json!([package, save, package]), true),
+            (json!([template, package, save_as]), true),
+            (json!([save_as, package]), false),
+            (json!([save, package, package, save]), false),
+        ] {
+            assert_eq!(with(json!({"destinationFolder": "/out", "commands": steps})), warned, "{steps}");
+        }
+        let close = json!({"destination": "saveAndClose", "destinationFolder": "/out", "commands": [{"command": "object.unlockAll"}, save]});
+        assert!(!with(close), "Save and Close comes after every step");
+        // The save may be of the document that a step before it made or activated.
+        for (id, warned) in [("document.activate", true), ("file.new", true), ("file.recovery.restore", true), ("document.open", false)] {
+            let steps = json!([{"command": id}, {"command": "document.save"}, {"command": "document.activate", "params": {"index": 0}}, package]);
+            assert!(with(json!({"destinationFolder": "/out", "commands": steps})), "{id}, then back to the data sets' document");
+            let steps = json!([{"command": id}, {"command": "document.save"}, package]);
+            assert_eq!(with(json!({"destinationFolder": "/out", "commands": steps})), warned, "{id}, then a package");
+            let steps = json!([{"command": id}, {"command": "document.save"}]);
+            let close = json!({"destination": "saveAndClose", "destinationFolder": "/out", "commands": steps});
+            assert_eq!(with(close), warned, "{id}, then Save and Close");
+        }
+    }
+
+    /// For every engine command and param that name a write destination, the batch warns when the
+    /// step keeps that destination, or the pair is exempt for one of the reasons below.
+    #[test]
+    fn every_command_that_writes_files_is_covered_or_is_exempt() {
+        const EXEMPT: &[(&str, &str)] = &[
+            // A batch does not run in a batch.
+            ("action.batch", "destinationFolder"),
+            ("action.batch", "errorLogPath"),
+            // A number is added when the name is taken.
+            ("addon.document.exportAllOpen", "folder"),
+            ("addon.document.saveTimestampedCopy", "folder"),
+            ("links.unembed", "folder"),
+            // Paired PDFs refuse existing files.
+            ("cut.exportPdfs", "folder"),
+            // Batch Trace traces the files in a folder.
+            ("addon.document.batchTraceFolder", "destinationFolder"),
+            // These only set a preference.
+            ("prefs.set", "recoveryFolder"),
+            ("prefs.set", "templatesFolder"),
+            // Libraries, presets, preferences and settings.
+            ("brush.saveLibrary", "path"),
+            ("document.exportPresets.export", "path"),
+            ("file.info.saveTemplate", "path"),
+            ("flattener.presets.export", "path"),
+            ("graphicStyle.saveLibrary", "path"),
+            ("imageTrace.presets.export", "path"),
+            ("library.export", "path"),
+            ("material.export", "path"),
+            ("pdf.preset.export", "path"),
+            ("perspective.presets.export", "path"),
+            ("prefs.export", "path"),
+            ("print.presets.export", "path"),
+            ("swatch.library.save", "path"),
+            ("symbol.saveLibrary", "path"),
+            ("type.compositeFonts.export", "path"),
+            ("type.mojikumiSets.export", "path"),
+            ("view.proofSetup.save", "path"),
+            // Every data set in one file.
+            ("dataset.export", "path"),
+            ("variable.saveLibrary", "path"),
+        ];
+        let session = with_data_sets(&["A", "B"]);
+        let warns = |id: &str, key: &str| {
+            let step = json!({"command": id, "params": {key: "/x/a.out"}});
+            batch_overwrites_one_file(&session, &json!({"source": "datasets", "commands": [step]}))
+        };
+        let mut not_covered: Vec<_> = vectorcraft_testkit::path_roots::write_destinations().filter(|(id, key)| !warns(id, key)).collect();
+        let mut exempt = EXEMPT.to_vec();
+        not_covered.sort_unstable();
+        exempt.sort_unstable();
+        assert_eq!(not_covered, exempt);
     }
 
     /// An asset export that names a folder writes every data set there unless Override Export gives
