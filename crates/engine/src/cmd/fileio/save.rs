@@ -323,7 +323,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     if let Some(v) = given.get_mut(if format.id == "eps" { "selectedOnly" } else { "separateArtboards" })
         && !v.is_null()
         && !v.is_boolean()
-        && crate::cmd::is_reading_saved_step()
+        && s.replaying()
     {
         *v = json!(false);
     }
