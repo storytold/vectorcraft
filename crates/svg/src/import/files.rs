@@ -499,6 +499,7 @@ pub(in crate::import) struct Spent {
 
 /// The text of the imported SVG when only the folder of its file is known. The first file there with this text
 /// is taken as that file, whose length the drawing has already.
+#[derive(Clone, Copy)]
 pub(in crate::import) struct OwnText {
     len: usize,
     hash: u64,
@@ -534,6 +535,13 @@ fn svg_has_size(xml: &roxmltree::Document) -> bool {
     let root = xml.root_element();
     let is_side = |name: &str| root.attribute(name).and_then(|v| v.parse::<svgtypes::Length>().ok()).is_none_or(|side| side.number > 0.0);
     is_side("width") && is_side("height")
+}
+
+impl Clone for Spent {
+    fn clone(&self) -> Self {
+        let unpacked = AtomicU64::new(self.unpacked.load(Ordering::Relaxed));
+        Spent { files: self.files, text: self.text, unpacked, images: self.images.clone(), own: self.own }
+    }
 }
 
 /// The state of [`Files::read`] across the SVG files it reads the links of.

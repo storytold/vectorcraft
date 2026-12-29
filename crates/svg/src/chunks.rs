@@ -11,7 +11,8 @@
 //! that shows a long file gets the chunks of that file. The images embedded in a drawing are part of its text.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use craft_svg::guard::{MAX_ENTITY_EXPANSION, entities_expand_past};
@@ -32,8 +33,8 @@ const STEP: u64 = 4 << 20;
 thread_local! {
     /// The drawing that this thread imports; `None` while it imports none.
     static CURRENT: Cell<Option<Drawing>> = const { Cell::new(None) };
-    /// The files counted in it ([`add_file`]), its own with them.
-    static FILES: RefCell<HashSet<Arc<str>>> = RefCell::default();
+    /// The files counted in it ([`add_file`]), its own with them, and what each adds that can be taken back.
+    static FILES: RefCell<HashMap<Arc<str>, Option<Added>>> = RefCell::default();
     /// The remaining bytes from the last free memory check.
     static ALLOWANCE: Cell<u64> = const { Cell::new(0) };
     /// What the drawing was short of, each limit once ([`note_short`]).
@@ -151,9 +152,33 @@ impl Drawing {
         Self { plain, unpacked, packed, chunks: plain.and(unpacked).chunks(), unpacking }
     }
 
-    /// What it has more than `before`: plain text, text that SVGZ files unpacked to, and bytes of those files.
-    fn less(self, before: Self) -> (Length, Length, u64) {
+    /// What it has more than `before`.
+    fn less(self, before: Self) -> Added {
         (self.plain.less(before.plain), self.unpacked.less(before.unpacked), self.packed.saturating_sub(before.packed))
+    }
+}
+
+/// What a linked file adds: its plain text, the text it unpacked to and the bytes of an SVGZ file.
+type Added = (Length, Length, u64);
+
+/// What is counted in the drawing being imported, and what that was short of, at one time.
+pub(crate) struct Counted {
+    drawing: Option<Drawing>,
+    files: HashMap<Arc<str>, Option<Added>>,
+    short: Vec<Short>,
+}
+
+/// What is counted in the drawing being imported now.
+pub(crate) fn counted() -> Counted {
+    Counted { drawing: CURRENT.get(), files: FILES.with_borrow(HashMap::clone), short: SHORT.with_borrow(Vec::clone) }
+}
+
+impl Counted {
+    /// Goes back to it, in the same drawing.
+    pub(crate) fn restore(&self) {
+        CURRENT.set(self.drawing);
+        FILES.set(self.files.clone());
+        SHORT.set(self.short.clone());
     }
 }
 
@@ -163,7 +188,7 @@ impl Drawing {
 pub(crate) fn add_file(id: Arc<str>, bytes: &[u8]) -> Option<FileCredit> {
     let before = CURRENT.get()?;
     let Drawing { plain, unpacked, packed, .. } = before;
-    if !FILES.with_borrow_mut(|files| files.insert(id.clone())) {
+    if !insert_file(id.clone(), None) {
         return None;
     }
     let is_packed = crate::is_svgz(bytes);
@@ -175,6 +200,23 @@ pub(crate) fn add_file(id: Arc<str>, bytes: &[u8]) -> Option<FileCredit> {
         Drawing::of(plain.and(Length { bytes: bytes.len() as u64, tags }), unpacked, packed)
     }));
     Some(FileCredit { before: Some(before), id, is_packed })
+}
+
+/// Notes that file `id` is counted, with what it adds. `false` when it is counted already.
+fn insert_file(id: Arc<str>, added: Option<Added>) -> bool {
+    FILES.with_borrow_mut(|files| match files.entry(id) {
+        Entry::Vacant(entry) => {
+            entry.insert(added);
+            true
+        }
+        Entry::Occupied(_) => false,
+    })
+}
+
+/// The length of file `id`, which is counted and can be taken back ([`FileCredit::keep_for_now`]).
+pub(crate) fn length_of(id: &Arc<str>) -> Option<FileLength> {
+    let added = FILES.with_borrow(|files| files.get(id).copied()).flatten()?;
+    Some(FileLength { id: id.clone(), added })
 }
 
 /// The length that a linked file adds to the drawing being imported ([`add_file`]). Dropping the credit
@@ -203,6 +245,7 @@ impl FileCredit {
         let added = self.before.zip(CURRENT.get()).map(|(before, with)| with.less(before)).unwrap_or_default();
         let id = self.id.clone();
         self.keep();
+        FILES.with_borrow_mut(|files| files.insert(id.clone(), Some(added)));
         FileLength { id, added }
     }
 }
@@ -210,16 +253,15 @@ impl FileCredit {
 /// The length of a linked file in the drawing being imported, which can be taken back and counted again.
 pub(crate) struct FileLength {
     id: Arc<str>,
-    /// Its plain text, the text it unpacked to and the bytes of an SVGZ file.
-    added: (Length, Length, u64),
+    added: Added,
 }
 
 impl FileLength {
     /// Counts the file, unless it is counted already.
-    pub(crate) fn count(self) {
+    pub(crate) fn count(&self) {
         let (plain, unpacked, packed) = self.added;
         if let Some(drawing) = CURRENT.get()
-            && FILES.with_borrow_mut(|files| files.insert(self.id))
+            && insert_file(self.id.clone(), Some(self.added))
         {
             CURRENT.set(Some(Drawing::of(drawing.plain.and(plain), drawing.unpacked.and(unpacked), drawing.packed.saturating_add(packed))));
         }
@@ -229,7 +271,7 @@ impl FileLength {
     pub(crate) fn take_back(&self) {
         let (plain, unpacked, packed) = self.added;
         if let Some(drawing) = CURRENT.get()
-            && FILES.with_borrow_mut(|files| files.remove(&self.id))
+            && FILES.with_borrow_mut(|files| files.remove(&self.id)).is_some()
         {
             CURRENT.set(Some(Drawing::of(drawing.plain.less(plain), drawing.unpacked.less(unpacked), drawing.packed.saturating_sub(packed))));
         }
@@ -404,17 +446,17 @@ pub(crate) fn reading<T>(svg: &str, f: impl FnOnce() -> T) -> T {
 /// [`reading`] of an SVG that comes from the file `id` ([`add_file`]), which adds nothing to it when it links
 /// to itself.
 pub(crate) fn reading_file<T>(svg: &str, id: Option<Arc<str>>, f: impl FnOnce() -> T) -> T {
-    struct Outer(Option<Drawing>, HashSet<Arc<str>>, u64, Vec<Short>);
+    struct Outer(Counted, u64);
     impl Drop for Outer {
         fn drop(&mut self) {
-            CURRENT.set(self.0);
-            FILES.set(std::mem::take(&mut self.1));
-            ALLOWANCE.set(self.2);
-            SHORT.set(std::mem::take(&mut self.3));
+            self.0.restore();
+            ALLOWANCE.set(self.1);
         }
     }
     let drawing = Drawing::of(Length::of(svg.as_bytes()), Length::default(), 0);
-    let _outer = Outer(CURRENT.replace(Some(drawing)), FILES.replace(id.into_iter().collect()), ALLOWANCE.replace(0), SHORT.take());
+    let files = id.into_iter().map(|id| (id, None)).collect();
+    let outer = Counted { drawing: CURRENT.replace(Some(drawing)), files: FILES.replace(files), short: SHORT.take() };
+    let _outer = Outer(outer, ALLOWANCE.replace(0));
     f()
 }
 
@@ -710,8 +752,31 @@ mod tests {
                 length.count();
                 assert_eq!((most(1), most_unpacked()), (with_both, with.1));
                 assert!(add_file("a.svg".into(), bytes).is_none(), "it is counted");
+                // Its length can still be found and taken back, unlike that of a file kept for good.
+                assert!(length_of(&"b.svg".into()).is_none() && length_of(&"own.svg".into()).is_none());
+                length_of(&"a.svg".into()).unwrap().take_back();
+                assert_eq!((most(1), most_unpacked()), (1, crate::MAX_SVGZ));
             });
         }
+    }
+
+    /// What was counted, and noted as short of room, after a time is gone once the drawing goes back to it.
+    #[test]
+    fn a_drawing_goes_back_to_what_was_counted_before() {
+        in_small_chunks(|| {
+            assert!(!count_file("a.svg", &[b' '; 10]));
+            note_short(5, 1);
+            let before = counted();
+            assert!(!count_file("b.svg", &[b' '; 10]));
+            note_short(6, 1);
+            assert_eq!((most(1), SHORT.with_borrow(Vec::len)), (3, 2));
+            before.restore();
+            assert_eq!((most(1), SHORT.with_borrow(Vec::len)), (2, 1));
+            assert!(!count_file("a.svg", &[b' '; 10]));
+            assert_eq!(most(1), 2, "it is still counted");
+            assert!(!count_file("b.svg", &[b' '; 10]));
+            assert_eq!(most(1), 3, "it can be counted again");
+        });
     }
 
     /// Each limit that something was short of can bring the second run: here the memory has room for one alone.

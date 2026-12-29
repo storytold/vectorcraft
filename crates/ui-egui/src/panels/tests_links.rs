@@ -900,6 +900,21 @@ fn unembed_names_files_in_the_panels_row_order() {
     }
 }
 
+/// Before a sort is chosen the panel lists the images as `links.list` does without one, in document order.
+#[test]
+fn the_panel_lists_the_images_before_a_sort_is_chosen() {
+    let dir = Folder::new("list-unsorted");
+    let (mut app, linked, embedded) = app(&dir);
+    let ids = |list: serde_json::Value| list["links"].as_array().unwrap().iter().map(|row| row["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let mut options = super::links::Options::default();
+    let shown = ids(app.session.links_view_list(&options.list_params()).unwrap());
+    assert_eq!(shown, ids(app.run("links.list", json!({})).unwrap()));
+    options.sort = Some("name");
+    let sorted = ids(app.session.links_view_list(&options.list_params()).unwrap());
+    assert_eq!(sorted, [embedded, linked], "embedded.png comes before linked.png");
+    assert_eq!(shown.len(), sorted.len());
+}
+
 /// Unembed… gives the plain file name to the first image in the panel's displayed sort order
 /// when the selection also includes a linked image hidden by the Show filter.
 #[test]

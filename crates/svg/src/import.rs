@@ -45,7 +45,7 @@ mod prepass;
 pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -265,8 +265,11 @@ pub(crate) fn import_finding(
     let own = opts.file.map(files::identity);
     let with_art = chunks::reading_file(svg, own.clone(), || {
         with_linked_files(opts, |opts| {
-            let (joined, before) = linked_uses::joined(svg, opts).ok_or(())?;
-            import_after(before, &joined, opts, max_nodes, wanted, sizing).map_err(|_| ())
+            let attempt = |before: linked_uses::Before, joined: &str| {
+                let shown = before.shown;
+                import_after(before, joined, opts, max_nodes, wanted, sizing).ok().map(|imported| (imported, shown))
+            };
+            linked_uses::imported(svg, opts, max_nodes, attempt).ok_or(())
         })
     });
     if let Ok(imported) = with_art {
@@ -274,14 +277,17 @@ pub(crate) fn import_finding(
     }
     // The files whose art doesn't come in add no chunks.
     chunks::reading_file(svg, own, || {
-        with_linked_files(opts, |opts| import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing))
+        with_linked_files(opts, |opts| {
+            import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing).map(|imported| (imported, 0))
+        })
     })
 }
 
-/// [`chunks::with_room_of_files`] for `import`, which reads the linked files with the options it is given. A
-/// second result stands only when each linked file read before could be read again, it has no more placeholders
-/// than the first, and there was the memory for the images and filters that the first has.
-fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) -> Result<Imported, E>) -> Result<Imported, E> {
+/// [`chunks::with_room_of_files`] for `import`, which reads the linked files with the options it is given, and
+/// gives how many elements of other files its result shows. A second result stands only when each linked file read
+/// before could be read again, it shows no fewer of those elements and has no more placeholders than the first,
+/// and there was the memory for the images and filters that the first has.
+fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) -> Result<(Imported, usize), E>) -> Result<Imported, E> {
     let (known, is_gone) = (Mutex::new(HashSet::new()), AtomicBool::new(false));
     let read = |path: &str| {
         let file = opts.read.and_then(|read| read(path));
@@ -299,12 +305,13 @@ fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) ->
     let noting: ReadFile = &read;
     let opts = ImportOptions { folder: opts.folder, file: opts.file, read: opts.read.map(|_| noting) };
     let short_of_memory = [files::NO_MEMORY.to_string(), filter_budget::Past::Memory.warning()];
-    let has_lost = |first: &Imported, second: &Imported| {
+    let has_lost = |(first, shown): &(Imported, usize), (second, still_shown): &(Imported, usize)| {
         is_gone.load(Ordering::Relaxed)
+            || still_shown < shown
             || second.placeholders.len() > first.placeholders.len()
             || short_of_memory.iter().any(|note| second.warnings.contains(note) && !first.warnings.contains(note))
     };
-    chunks::with_room_of_files(|| import(&opts), has_lost)
+    chunks::with_room_of_files(|| import(&opts), has_lost).map(|(imported, _)| imported)
 }
 
 /// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
@@ -499,7 +506,7 @@ fn import_after(
     // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
     // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
-    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
+    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.only_clips(g) && im.text_slot(g).is_none());
     // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
     let hidden_wraps = found.hidden_wraps;
     let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
@@ -669,7 +676,7 @@ struct Importer {
     warnings: Vec<String>,
     /// What our export recorded on its masks, by mask id (see [`mask_flags`]).
     mask_flags: HashMap<String, MaskFlags>,
-    /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
+    /// The URL of each `<a href>`'s group, by its id or that of the clip path or mask that marks it ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
     slots: TextSlots,

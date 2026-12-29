@@ -24,6 +24,33 @@ fn a_larger_drawing_may_expand_to_more_objects() {
     });
 }
 
+/// The art of other files that fits is looked for within the object limit of all the chunks.
+#[test]
+fn more_linked_art_fits_in_a_larger_drawing() {
+    let cap = 10;
+    let widths = |chunks: u64, large: usize| {
+        let read = |path: &str| {
+            let (id, width, count) = if path.ends_with("icon.svg") { ("icon", 6, 1) } else { ("large", 20, large) };
+            let art = format!(r#"<g id="{id}">{}</g>"#, format!(r#"<rect width="{width}" height="8"/>"#).repeat(count));
+            Some((svg(&art).into_bytes(), vectorcraft_doc::LinkInfo::new(path.to_string())))
+        };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let text = svg(r##"<use href="large.svg#large"/><use href="icon.svg#icon"/>"##);
+        let (doc, warnings) = with_at_least(chunks, || crate::import::import(&text, &opts, cap)).unwrap();
+        let mut widths = vec![];
+        doc.walk(|n| {
+            if n.appearance.has_drawn_fill() {
+                widths.extend(n.path_data().and_then(|path| path.bounds()).map(|bounds| bounds.width().round() as i64));
+            }
+        });
+        (widths, warnings.iter().filter(|w| w.contains("left out")).count())
+    };
+    let (icon, both) = (vec![6], [vec![20; cap + 1], vec![6]].concat());
+    assert_eq!(widths(1, cap + 1), (icon.clone(), 1));
+    assert_eq!(widths(2, cap + 1), (both, 0));
+    assert_eq!(widths(2, 2 * cap + 1), (icon, 1));
+}
+
 #[test]
 fn what_an_svg_may_cost_grows_with_its_chunks() {
     let limits = |chunks: u64| with_at_least(chunks, || reading("<svg/>", Cost::limits));
@@ -211,6 +238,31 @@ fn a_linked_file_gone_before_the_second_run_stays_in_the_result() {
     for gone in ["", "b.svg", "c.svg"] {
         assert_eq!(imported(gone), (6, 3, vec![]), "{gone}");
     }
+}
+
+/// The first result stands when linked art that it shows doesn't fit in the second, as its file is larger by then.
+#[test]
+fn linked_art_that_does_not_fit_the_second_time_stays_in_the_result() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let main = svg(r##"<use href="a.svg#art"/><use href="b.svg#art"/>"##);
+    let art = |count: usize| svg(&format!(r#"<g id="art">{}</g>"#, r#"<rect width="1" height="1"/>"#.repeat(count)));
+    let reads = AtomicUsize::new(0);
+    let read = |path: &str| {
+        let count = reads.fetch_add(1, Ordering::Relaxed);
+        if count == 0 {
+            crate::chunks::note_short(1, 1);
+        }
+        let is_large = count >= 2 && path.ends_with("b.svg");
+        Some((art(if is_large { 500 } else { 1 }).into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
+    };
+    let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+    let import = || crate::import::import(&main, &opts, 5);
+    let (doc, warnings) = with_free(Some(u64::MAX), None, || with_chunks_of(main.len() as u64, u64::MAX, import)).unwrap();
+    let mut shapes = 0;
+    doc.walk(|n| shapes += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!((shapes, warnings), (2, vec![]));
+    assert_eq!(reads.into_inner(), 4);
 }
 
 /// Hidden art left out as the values it inherits are past one chunk's limit comes in once a linked file makes room.

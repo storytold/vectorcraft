@@ -2880,9 +2880,176 @@ fn an_envelope_bends_type_without_the_crop_marks_of_its_unpainted_frame() {
     }
 }
 
-/// A group with a Transform effect draws the Crop Marks of an unpainted type frame in it. With a fill
-/// of its own or a Pathfinder effect, which take the shapes of its members, it draws neither the marks
-/// nor the frame.
+/// The bounds of the paths in `art`, without the frames of type with Crop Marks ([`marked_frames`]).
+fn unmarked_paths(art: &Node) -> Vec<Rect> {
+    let mut boxes = vec![];
+    art.walk(&mut |n| {
+        if !crate::has_crop_marks(n) {
+            // test-lint: allow unpainted-bounds a clipping path has no paint, and its place counts too
+            boxes.extend(n.path_data().and_then(|path| path.bounds()));
+        }
+    });
+    boxes
+}
+
+/// How many paths in `art` have Crop Marks to draw.
+fn marked_frames(art: &Node) -> usize {
+    let mut frames = 0;
+    art.walk(&mut |n| frames += usize::from(n.path_data().is_some() && crate::has_crop_marks(n)));
+    frames
+}
+
+/// The lines of crop marks beside the clip group of `clip` in an export, and the region it clips to.
+fn exported_marks(clip: &Node) -> (Vec<Rect>, Rect) {
+    let (doc, region) = exported_clip(clip);
+    let art = &doc.layers[0].children().unwrap()[0];
+    assert!(!art.clips(), "the marks are beside the clip group");
+    let mut marks = vec![];
+    for sibling in art.children().unwrap().iter().filter(|c| !c.clips()) {
+        sibling.walk(&mut |n| {
+            if !n.appearance.stroke_paint().is_none() {
+                marks.extend(n.path_data().and_then(|path| path.bounds()));
+            }
+        });
+    }
+    (marks, bounds(&region))
+}
+
+/// Object-level Crop Marks on a clipping path or on clipping type without a stroke are drawn beside the
+/// clip, where the object has them when it does not clip, and the region stays that of the object
+/// without them.
+#[test]
+fn crop_marks_on_an_unstroked_clipping_object_draw_beside_the_clip() {
+    let mut filled = clipping_path(3, vec![]);
+    filled.appearance.items = Appearance::basic(blue(), Paint::None, 0.0).items;
+    let mut moved = clipping_path(3, vec![]);
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+    let cases = [
+        ("an unpainted path", clipping_path(3, vec![])),
+        ("a filled path", filled),
+        ("a moved path", moved),
+        ("unpainted type", painted_type(3, false, false)),
+        ("filled type", painted_type(3, true, false)),
+    ];
+    for (what, plain) in cases {
+        let mut marked = plain.clone();
+        marked.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+        let (marks, region) = exported_marks(&marked);
+        assert!(near_rect(region, bounds(&plain)), "{what}: {region:?}");
+        // The marks around the object when it does not clip.
+        marked.set_clipping_path(false);
+        let art = crate::crop_marks_art(None, &marked).expect("the object has marks");
+        let want = unmarked_paths(&art.children().unwrap()[1]);
+        assert!(!want.is_empty(), "{what}: the object draws marks");
+        assert_eq!(marks.len(), want.len(), "{what}");
+        for (mark, want) in marks.iter().zip(&want) {
+            assert!(near_rect(*mark, *want), "{what}: {mark:?}, want {want:?}");
+        }
+    }
+
+    let mut framed = area_type(false);
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("area type") };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, green(), 4.0)));
+    framed.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+    let mark_bounds = |n: &Node| {
+        let art = crate::crop_marks_art(None, n).expect("the object has marks");
+        art.children().unwrap()[1].visual_bounds().unwrap()
+    };
+    let want = mark_bounds(&framed);
+    framed.set_clipping_path(true);
+    let marks = framed.clip_paint().stroke.expect("the marks draw outside the clip");
+    assert!(near_rect(mark_bounds(&marks), want), "the marks include the reach of the frame's stroke");
+
+    let mut empty = area_type(false);
+    let NodeKind::Text(t) = &mut empty.kind else { panic!("area type") };
+    t.runs.clear();
+    empty.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+    let want = mark_bounds(&empty);
+    let path = Node::path(NodeId(4), shapes::rectangle(TYPE_FRAME), Appearance::default());
+    let mut clip = Node::group(NodeId(5), vec![Arc::new(empty), Arc::new(path)]);
+    clip.extras_mut().clip_pieces = true;
+    clip.extras_mut().clip_intersect = true;
+    clip.set_clipping_path(true);
+    assert!(crate::reshape::clip_region_path(&clip).is_none(), "empty type has no region to intersect");
+    let mut group = clip_group(2, clip);
+    crate::reshape::paint_type_clip(None, &mut group);
+    assert!(!group.clips(), "the empty clip reveals no art");
+    let members = group.children().unwrap();
+    assert_eq!(members.len(), 1, "only the marks member remains");
+    assert!(!members[0].is_clipping_path(), "the marks draw as art");
+    let pieces = members[0].children().unwrap();
+    assert_eq!(pieces.len(), 1, "only the marked piece draws");
+    assert!(near_rect(mark_bounds(&pieces[0]), want), "the marks draw around the empty frame");
+}
+
+/// The Crop Marks of an unpainted type frame are in the art of a repeat that an effect reshapes, once
+/// for each copy, and in the art of an opacity mask.
+#[test]
+fn reshaped_and_mask_art_keeps_the_crop_marks_of_an_unpainted_type_frame() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    let repeat = |marked: bool| {
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(area_type(marked))], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 2);
+        let mut repeat = Node::new(NodeId(8), NodeKind::Repeat(repeat));
+        repeat.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+        crate::reshape(None, &repeat, None).expect("the repeat is reshaped")
+    };
+    let mask = |marked: bool, grouped: bool, reserved: bool| {
+        let text = area_type(marked);
+        let art = if grouped { Node::group(NodeId(9), vec![Arc::new(text)]) } else { text };
+        let room: &dyn Fn(usize) -> bool = &|_| true;
+        crate::reshape::outlined_mask_art(None, &art, reserved.then_some(room))
+    };
+    let mut cases = vec![("a repeat".to_string(), repeat(true), repeat(false), 2)];
+    for (grouped, reserved) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("a mask, grouped: {grouped}, reserved: {reserved}");
+        cases.push((what, mask(true, grouped, reserved), mask(false, grouped, reserved), 1));
+    }
+    for (what, marked, plain, frames) in cases {
+        assert_eq!((marked_frames(&marked), marked_frames(&plain)), (frames, 0), "{what}");
+        assert!(!unmarked_paths(&marked).is_empty(), "{what}: the letters are drawn");
+    }
+}
+
+/// A clip group inside a clipping path clips by the letters of its type alone when a geometry effect
+/// around it reshapes the region: the frame and the strokes that the type paints are no part of it.
+#[test]
+fn what_nested_clipping_type_paints_adds_nothing_to_a_reshaped_region() {
+    let framed = |look: Appearance| {
+        let mut text = area_type(false);
+        let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+        t.type_path_paint = Some(Box::new(look));
+        text
+    };
+    let cases = [
+        ("a filled frame", framed(Appearance::basic(blue(), Paint::None, 0.0)), area_type(false)),
+        ("a stroked frame", framed(Appearance::basic(Paint::None, green(), 4.0)), area_type(false)),
+        ("Crop Marks on the frame", area_type(true), area_type(false)),
+        ("stroked letters", painted_type(3, true, true), painted_type(3, true, false)),
+    ];
+    for (what, painted, plain) in cases {
+        for nested in [false, true] {
+            let clip = |text: &Node| {
+                let mut clip = clip_group(2, text.clone());
+                if nested {
+                    clip = Node::group(NodeId(5), vec![Arc::new(clip)]);
+                }
+                clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 60})));
+                clip
+            };
+            let (painted, want) = (clip(&painted), extent(&clip(&plain)));
+            assert!(want.1 > 0.0, "{what}: the letters clip");
+            assert_extent(extent(&painted), want, &format!("{what}, nested: {nested}, on the canvas"));
+            assert_extent(extent(&exported_clip(&painted).1), want, &format!("{what}, nested: {nested}, exported"));
+        }
+    }
+}
+
+/// A group with a Transform effect draws the Crop Marks of an unpainted type frame in it, also with a
+/// fill of its own, which does not fill the frame. With a Pathfinder effect, which takes the shapes of
+/// its members, it draws neither the marks nor the frame. The other paths are where they are without
+/// the marks.
 #[test]
 fn the_unpainted_type_frame_of_crop_marks_is_no_shape_of_its_group() {
     let moved = |x: f64| fx("distort.transform", json!({"moveH": x}));
@@ -2890,7 +3057,7 @@ fn the_unpainted_type_frame_of_crop_marks_is_no_shape_of_its_group() {
     let effects = |effects: Vec<Effect>| Appearance { effects, ..Default::default() };
     let cases = [
         ("a Transform effect", effects(vec![moved(5.0)]), true),
-        ("a fill and a Transform effect", filled, false),
+        ("a fill and a Transform effect", filled, true),
         ("a Pathfinder effect", effects(vec![fx("pathfinder.add", json!({}))]), false),
     ];
     for (what, look, marks) in cases {
@@ -2908,9 +3075,14 @@ fn the_unpainted_type_frame_of_crop_marks_is_no_shape_of_its_group() {
                 let mut group = Node::group(NodeId(1), vec![Arc::new(member), square(20)]);
                 group.appearance = look.clone().into();
                 let art = crate::evaluate_container(None, &group).expect("the group's art");
-                art.geometric_bounds().expect("the art has bounds")
+                (art.geometric_bounds().expect("the art has bounds"), unmarked_paths(&art))
             };
-            let (plain, got) = (drawn(false), drawn(true));
+            let ((plain, plain_paths), (got, paths)) = (drawn(false), drawn(true));
+            assert!(!plain_paths.is_empty(), "{what}, clips: {clips}: the group draws its members");
+            assert_eq!(paths.len(), plain_paths.len(), "{what}, clips: {clips}: {paths:?}, want {plain_paths:?}");
+            for (path, want) in paths.iter().zip(&plain_paths) {
+                assert!(near_rect(*path, *want), "{what}, clips: {clips}: {path:?}, want {want:?}");
+            }
             assert!(plain.width() < TYPE_FRAME.width(), "{what}, clips: {clips}: {plain:?}");
             if marks {
                 assert!(got.width() > TYPE_FRAME.width() - 1.0, "{what}, clips: {clips}: {got:?}");
@@ -2919,6 +3091,17 @@ fn the_unpainted_type_frame_of_crop_marks_is_no_shape_of_its_group() {
             }
         }
     }
+
+    let mut member = area_type(true);
+    let NodeKind::Text(t) = &mut member.kind else { panic!("area type") };
+    t.type_path_paint.as_mut().unwrap().effects.push(fx("rasterize", json!({"background": "white"})));
+    let mut group = Node::group(NodeId(1), vec![Arc::new(member)]);
+    group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+    crate::reshape::outline_nested_text(None, &mut group, false);
+    let art = crate::without_carried_marks(&group);
+    let mut frame_draws = false;
+    art.walk(&mut |n| frame_draws |= n.path_data().is_some() && crate::raster::paints_without_input(&n.appearance.effects));
+    assert!(frame_draws, "the white frame draws as part of the group's art");
 }
 
 #[test]

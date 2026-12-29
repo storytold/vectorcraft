@@ -55,6 +55,11 @@ pub(super) fn is_pcx(bytes: &[u8]) -> bool {
     matches!(bytes, [0x0a, 0 | 2 | 3 | 4 | 5, 1, 1 | 2 | 4 | 8, ..])
 }
 
+/// Does PCX file `bytes` have one plane of one bit a pixel?
+pub(super) fn is_one_bit(bytes: &[u8]) -> bool {
+    bytes.get(3) == Some(&1) && bytes.get(65) == Some(&1)
+}
+
 /// The resolution in the header's HDpi and VDpi fields; `None` when either is 0 or the header is
 /// cut short.
 pub(super) fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
