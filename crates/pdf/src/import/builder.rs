@@ -963,7 +963,7 @@ impl<'p> Builder<'p> {
             if art.len() == 1 {
                 opacity = take_lone_opacity(&mut art);
             } else if self.lets_art_show(&art) {
-                self.keep_mixed_blends(&art, None);
+                self.keep_mixed_blends(&art, None, None);
                 art = self.knockout_elements(art, 0);
                 knockout = Knockout::On;
             }
@@ -1351,7 +1351,7 @@ impl<'p> Builder<'p> {
         if !self.open_groups.draws_elements() || !self.holds_see_through_group(children, 0) {
             return false;
         }
-        self.shown_below(children).is_some_and(|below| self.knock_out_groups(children, &below, None, 0))
+        self.shown_below(children).is_some_and(|below| self.knock_out_groups(children, &below, &mut below.clone(), None, 0))
     }
 
     /// Is there a group among `art`, or in the clip groups and plain neutral groups of it, that does not
@@ -1371,8 +1371,9 @@ impl<'p> Builder<'p> {
     /// [`Self::knock_out_inner_groups`] for the groups among `art`, and those in them, innermost first:
     /// the objects of each are elements of it. One stays as it is where no art of `below` shows through
     /// it, and where its objects show through each other ([`Self::overlaps_itself`]). `within`: the clips
-    /// round `art`. `depth`: the groups it is in.
-    fn knock_out_groups(&mut self, art: &mut [Arc<Node>], below: &Painted, within: Option<Rect>, depth: usize) -> bool {
+    /// round `art`. `depth`: the groups it is in. `drawn`: `below` and the art of the form before `art`, to
+    /// which `art` is added.
+    fn knock_out_groups(&mut self, art: &mut [Arc<Node>], below: &Painted, drawn: &mut Painted, within: Option<Rect>, depth: usize) -> bool {
         if depth >= vectorcraft_doc::MAX_DEPTH {
             return false;
         }
@@ -1380,16 +1381,19 @@ impl<'p> Builder<'p> {
         for n in art {
             let shows = composites_art(n) && self.group_shows_below(n, below, within);
             if !shows && !leaves_art_apart(n) {
+                self.painted_objects(std::slice::from_ref(n), within, 0, &mut |_, r| drawn.add(r));
                 continue;
             }
+            let earlier = shows.then(|| drawn.clone());
             // The first child of a clip group is its clip.
             let clip = n.children().and_then(|c| c.first()).filter(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. }));
             let clip = clip.and_then(|c| c.geometric_bounds());
             let inside = clip.map(|r| within.map_or(r, |w| w.intersect(r))).or(within);
             let Some(mut inner) = Arc::make_mut(n).children_mut().map(std::mem::take) else { continue };
-            any |= self.knock_out_groups(&mut inner, below, inside, depth + 1);
+            any |= self.knock_out_groups(&mut inner, below, drawn, inside, depth + 1);
             let knocks_out = shows && !self.overlaps_itself(&inner, inside);
             if knocks_out {
+                self.keep_mixed_blends(&inner, inside, earlier);
                 inner = self.knocked_out_art(n.id, inner);
                 any = true;
             }
@@ -1543,7 +1547,7 @@ impl<'p> Builder<'p> {
                 let within = clips.iter().fold(None, |within, clip| clip_bounds(clip, within));
                 if knockout {
                     self.keep_groups(&children);
-                    self.keep_mixed_blends(&children, within);
+                    self.keep_mixed_blends(&children, within, None);
                     children = self.knockout_elements(children, 0);
                 }
                 if knockout && composited {
@@ -2522,20 +2526,34 @@ impl<'p> Builder<'p> {
 
     /// Notes the groups among the art `children` of a knockout group that stay one element for their blend
     /// mode ([`Self::whole_blends`]): the groups that [mix their objects](Self::mixes_shapes) and that are
-    /// over no art of it, nor of the knockout groups round it. `within`: the form's clips. The others
-    /// are taken apart, so that they hide the art below them.
-    fn keep_mixed_blends(&mut self, children: &[Arc<Node>], within: Option<Rect>) {
-        if !self.any_painted_object(children, within, 0, false, &mut |n, _| self.mixes_shapes(n)) {
+    /// over no art of it, nor of the knockout groups round it. `within`: the form's clips. `below`: that art,
+    /// up to `children`. `None`: that of the groups open now ([`Self::art_below`]). The others are taken
+    /// apart, so that they hide the art below them.
+    fn keep_mixed_blends(&mut self, children: &[Arc<Node>], within: Option<Rect>, below: Option<Painted>) {
+        if !self.any_element(children, within, 0, &mut |n, _| self.mixes_shapes(n)) {
             return;
         }
-        let (mut below, mut kept) = (self.art_below(), vec![]);
-        self.painted_objects(children, within, 0, &mut |n, r| {
+        let (mut below, mut kept) = (below.unwrap_or_else(|| self.art_below()), vec![]);
+        self.any_element(children, within, 0, &mut |n, r| {
             if !below.meets(r) && self.mixes_shapes(n) {
                 kept.push(n.id);
             }
             below.add(r);
+            false
         });
         self.whole_blends.extend(kept);
+    }
+
+    /// [`Self::any_painted_object`] for the elements of a knockout group with the art `art`: the objects of
+    /// each group of [`Self::plain_groups`] take its place ([`Self::knockout_elements`]). `depth`: the groups
+    /// of those that `art` is in.
+    fn any_element(&self, art: &[Arc<Node>], within: Option<Rect>, depth: usize, test: &mut dyn FnMut(&Arc<Node>, Rect) -> bool) -> bool {
+        self.any_painted_object(art, within, 0, false, &mut |n, r| match n.children() {
+            Some(inner) if depth < vectorcraft_doc::MAX_DEPTH && self.plain_groups.contains_key(&n.id) => {
+                self.any_element(inner, Some(r), depth + 1, test)
+            }
+            _ => test(n, r),
+        })
     }
 
     /// Does the knockout group `n` show at one point a mix of two of its objects that its blend mode blends

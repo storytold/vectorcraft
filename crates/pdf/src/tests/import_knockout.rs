@@ -436,6 +436,11 @@ fn a_masked_object_beside_another_in_a_see_through_form_hides_the_art_of_a_knock
     let d = drawn_after(UNDER, "/H gs /X1 Do", ("", 100, art));
     assert_colors(&d, &[(30, GREEN), (55, [128, 128, 255]), (65, WHITE), (85, [255, 128, 128]), (95, GREEN)]);
     assert_eq!((groups(&d, Knockout::On), masks(&d)), ((vec![3], 0), 1));
+    // A masked object over another one of the form keeps its mask in the form, which stays one object.
+    let overlapping = "1 0 0 rg 40 40 20 20 re f /B gs 0 0 1 rg 50 40 20 20 re f";
+    let r = page("", true, UNDER, "/S gs /X1 Do", ("/K true", 100, overlapping));
+    assert!(masks_apart(&r), "{:?}", r.warnings);
+    assert_eq!(groups(&r.document, Knockout::On), (vec![2, 2], 0));
 }
 
 /// A fill and a stroke drawn one after the other in a form show through each other when the form and the
