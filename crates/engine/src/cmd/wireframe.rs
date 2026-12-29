@@ -9,7 +9,8 @@ use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::{Appearance, LineJoin, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_render::effects::{self, WireStrokes};
 
-use super::{CommandSpec, Result, Session, bad, checked_ids_or_selection, cmd, has_doc, switch_or};
+use super::edit::check_editable;
+use super::{CommandSpec, Result, Session, bad, checked_ids_or_selection, cmd, given, has_doc, switch_or};
 
 const C: &str = "effect.expandAsWireframes";
 
@@ -28,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Expand as Wireframes",
         [],
         None,
-        "{ids?: [..] (default: the selected objects), singleLineStrokes?: bool (default: the wireframesTraceStrokesAsLines preference, off unless changed)} replace each object that has a visible 3D effect (Extrude & Bevel, Revolve, Inflate, Rotate or one of their 3D (Classic) forms, on the object or on its fills and strokes) with a group of paths: the edges of the faces the effect draws, as the object is turned and projected now, each edge once (edges that meet end to end make one path, closed where it comes back to its start; curved edges stay curves; geometry effects after the 3D effect, on the object or on a fill or stroke, reshape them too; a stroke gives the edges of the band it is outlined to, both sides of it; with singleLineStrokes a stroked shape gives its own path, once and without arrowheads, with Rotate, and the edges of the solid inside its path with Extrude & Bevel and Inflate, where a shape with an open or a straight subpath, or with parts of its path that run along each other, keeps both sides of its strokes, as a stroke in a clipping group does with any effect; Revolve sweeps the path itself either way), stroked 0.5 pt black with round joins and no fill (VectorCraft's own); the group takes the object's place, id, name, opacity, blending mode, opacity mask, attributes, slice and text wrap and is selected (a layer stays a layer holding the edges, which are selected, and its ruler guides and paths made into guides; a path inside a compound path in ids stands for the compound path); objects without a visible 3D effect are left as they are; one undo step. An error, with nothing changed, when no object is selected or given, when none has a visible 3D effect, when an object's solid can't be built or the canvas draws its source art in its place, or when one object's wireframe has more than 1,000,000 edges → {ids}",
+        "{ids?: [..] (default: the selected objects; an object with a 3D effect that is hidden, locked or on a locked artboard is refused), singleLineStrokes?: bool (default: the wireframesTraceStrokesAsLines preference, off unless changed)} replace each object that has a visible 3D effect (Extrude & Bevel, Revolve, Inflate, Rotate or one of their 3D (Classic) forms, on the object or on its fills and strokes) with a group of paths: the edges of the faces the effect draws, as the object is turned and projected now, each edge once (edges that meet end to end make one path, closed where it comes back to its start; curved edges stay curves; geometry effects after the 3D effect, on the object or on a fill or stroke, reshape them too; a stroke gives the edges of the band it is outlined to, both sides of it; with singleLineStrokes a stroked shape gives its own path, once and without arrowheads, with Rotate, and the edges of the solid inside its path with Extrude & Bevel and Inflate, where a shape with an open or a straight subpath, or with parts of its path that run along each other, keeps both sides of its strokes, as a stroke in a clipping group does with any effect; Revolve sweeps the path itself either way), stroked 0.5 pt black with round joins and no fill (VectorCraft's own); the group takes the object's place, id, name, opacity, blending mode, opacity mask, attributes, slice and text wrap and is selected (a layer stays a layer holding the edges, which are selected, and its ruler guides and paths made into guides; a path inside a compound path in ids stands for the compound path); objects without a visible 3D effect are left as they are; one undo step. An error, with nothing changed, when no object is selected or given, when none has a visible 3D effect, when an object's solid can't be built or the canvas draws its source art in its place, or when one object's wireframe has more than 1,000,000 edges → {ids}",
         has_doc,
         expand_as_wireframes
     )]
@@ -89,9 +90,14 @@ fn expand_as_wireframes(s: &mut Session, p: &Value) -> Result<Value> {
     // they are.
     let d = &s.doc()?.doc;
     let within = effects::three_d_document(d, roots.iter().filter_map(|id| d.node(super::path::compound_or_self(d, *id))));
+    let has_3d = |id: &NodeId| d.node(super::path::compound_or_self(d, *id)).is_some_and(|n| effects::has_revolve(n) || effects::has_solid(n));
+    let targets: Vec<NodeId> = roots.into_iter().filter(has_3d).collect();
+    if given(p, "ids").is_some() {
+        check_editable(d, &targets, C)?;
+    }
     let mut wires = vec![];
     let mut seen = std::collections::HashSet::new();
-    for id in roots {
+    for id in targets {
         // A path inside a compound path stands for the compound path, which draws it. An id given
         // twice is expanded once.
         let id = super::path::compound_or_self(d, id);
@@ -99,9 +105,6 @@ fn expand_as_wireframes(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(n) = d.node(id) else { continue };
-        if !effects::has_revolve(n) && !effects::has_solid(n) {
-            continue;
-        }
         let wire = effects::three_d_wireframe_with(Some(&within), n, strokes).map_err(|e| bad(C, format!("object {}: {e}", id.0)))?;
         wires.push((id, wire));
     }

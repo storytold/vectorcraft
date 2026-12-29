@@ -510,14 +510,19 @@ fn layer_thumbnails_show_art_on_white_paper_unless_the_canvas_shows_the_transpar
     let key = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
     let request = ThumbRequest::for_cell(24.0, 1.0);
     let ctx = egui::Context::default();
-    let hidden = LayerThumbs::new(&ctx, &doc, layer_paper(session.active().unwrap()));
+    let paper = |session: &vectorcraft_engine::Session| layer_paper(session.active().unwrap(), session.prefs.transparency_grid_by_default);
+    let hidden = LayerThumbs::new(&ctx, &doc, paper(&session));
     let img = made_now(&hidden, &key, &request);
     assert_eq!(img.pixels[0], egui::Color32::WHITE, "with the grid hidden, white paper fills the corner");
     assert!(img.pixels.iter().any(|p| p.r() < 128), "and the line draws over it");
-    session.execute("view.transparencyGrid", &serde_json::json!({})).unwrap();
+    session.prefs.transparency_grid_by_default = true;
     let ctx = egui::Context::default();
-    let shown = LayerThumbs::new(&ctx, &doc, layer_paper(session.active().unwrap()));
+    let shown = LayerThumbs::new(&ctx, &doc, paper(&session));
     let img = made_now(&shown, &key, &request);
     assert_eq!(img.pixels[0].a(), 0, "with the grid shown, the corner is transparent and the checkerboard shows through");
     assert_ne!(hidden.revision(&key, &request), shown.revision(&key, &request), "showing the grid draws the thumbnails again");
+    session.execute("view.transparencyGrid", &serde_json::json!({})).unwrap();
+    let explicit_off = LayerThumbs::new(&ctx, &doc, paper(&session));
+    assert_eq!(explicit_off.paper, hidden.paper, "explicitly hiding the grid restores white paper despite the default");
+    assert_eq!(explicit_off.revision(&key, &request), hidden.revision(&key, &request), "the white-paper thumbnail is reusable");
 }

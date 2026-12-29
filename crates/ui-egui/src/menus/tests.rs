@@ -1309,6 +1309,54 @@ fn construction_guide_angles_sets_the_preference_and_checks_the_set_in_use() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }
 
+/// The rotation steps' submenus in View › Smart Guides (#973) set the preferences the tools read and check the step in
+/// use, each its own. The ticks' step is dimmed with a reason while Angle Ticks While Rotating is off, and Shift's never
+/// is. With no parameters a command reads its step, and a refused call changes nothing.
+#[test]
+fn rotation_steps_set_their_preferences_and_check_the_step_in_use() {
+    use super::smart_guides::{SHIFT_STEP, TICK_STEP};
+    let view = menu_nodes("View");
+    let items = submenu_nodes(&view, "Smart Guides").expect("View › Smart Guides");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.rotation_angle_ticks = true;
+    let undo = app.session.active().unwrap().history.undo.len();
+    for (command, label, key, default) in
+        [(TICK_STEP, "Angle Tick Step", "rotationTickStep", "5°"), (SHIFT_STEP, "Shift Step While Rotating", "rotationShiftStep", "45°")]
+    {
+        let rows = command_rows(submenu_nodes(items, label).unwrap_or_else(|| panic!("no {label}")));
+        assert_eq!(rows.len(), 7, "{label}: six ready steps and the row that asks for another");
+        assert!(rows.iter().all(|(_, id, _)| *id == command), "{label}");
+        let shown = |app: &VectorcraftApp| -> Vec<String> {
+            rows.iter().filter(|(_, id, p)| checked(app, id, p) == Some(true)).map(|(label, ..)| label.to_string()).collect()
+        };
+        assert_eq!(shown(&app), [default], "{label}: the default");
+        assert_eq!(app.run(command, json!({"angle": 15})).unwrap(), json!({"angle": 15.0}));
+        assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(15.0));
+        assert_eq!(app.ui.engine_prefs[key], json!(15.0), "the preferences to save hold it");
+        assert_eq!(shown(&app), ["15°"], "{label}");
+        for bad in [json!({"angle": 0}), json!({"angle": 181}), json!({"angle": "15"}), json!({"step": 15}), json!({"angle": 5, "x": 1}), json!([])] {
+            assert!(app.run(command, bad.clone()).is_err(), "{bad}");
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 15.0}), "{bad} changes nothing");
+        }
+    }
+
+    app.session.prefs.rotation_angle_ticks = false;
+    let why = "turn on Angle Ticks While Rotating first";
+    assert_eq!(super::why_off(&app, TICK_STEP), Some(Some(why.into())));
+    assert!(enabled(&app, SHIFT_STEP), "Shift's step needs no ticks");
+    // A shortcut of a dimmed row runs it too: it says why and changes nothing.
+    for params in [json!({"angle": 30}), json!({})] {
+        app.ui.status.clear();
+        invoke(&mut app, TICK_STEP, params.clone());
+        assert!(app.ui.status.contains(why), "{params}: {}", app.ui.status);
+        assert_eq!(app.session.prefs.rotation_tick_step, 15.0, "{params}");
+    }
+    invoke(&mut app, SHIFT_STEP, json!({"angle": 30}));
+    assert_eq!(app.session.prefs.rotation_shift_step, 30.0);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
 /// While Smart Guides is off, a choice that needs them stays available and its row says why it has no effect; the other
 /// choices, and every choice while Smart Guides is on, say nothing.
 #[test]
