@@ -772,7 +772,7 @@ pub(crate) fn writes_blend_loss(
         })
     };
     let users = OnceCell::new();
-    let may_use_lost = |node: &Node| users.get_or_init(|| ArtUsers::of(prepared, &holds_lost)).includes(node);
+    let may_use_lost = |node: &Node| users.get_or_init(|| ArtUsers::of(prepared, holds_lost)).includes(node);
     let mut left = MAX_GENERATED;
     let mut expand = |node: &Node| {
         if !regions.is_empty()
