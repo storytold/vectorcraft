@@ -1766,6 +1766,47 @@ mod expansion_tests {
         assert_eq!((linked.len(), linked), (4, instances(&doc, outer.id)));
     }
 
+    /// Flatten Transparency of type in a Repeat in an envelope places the copies, and the sampled instances
+    /// among them stay linked for the envelope too.
+    #[test]
+    fn flattening_type_in_an_enveloped_repeat_keeps_the_sampled_copies_linked() {
+        let mut doc = Document::new(100.0, 100.0);
+        let sampled = sampled_instance(&mut doc);
+        let style = vectorcraft_doc::CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 10.0), "H", style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let text_id = text.id;
+        let grid = RepeatSpec::grid(vec![Arc::new(text), Arc::new(sampled)], 2.0, 2.0);
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+        let kind = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(repeat)],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let envelope = Node::new(doc.alloc_id(), envelope);
+        let envelope_id = envelope.id;
+        doc.insert(doc.default_layer(), 0, envelope).unwrap();
+
+        let options = vectorcraft_flatten::FlattenOptions { text_to_outlines: true, ..Default::default() };
+        let mut placed = HashSet::new();
+        let mut work = RepeatExpansion::new(&mut placed);
+        let copies = vectorcraft_flatten::place_selected_repeat_sources(&mut doc, vec![text_id], &options, &mut work).unwrap();
+        let mut instances = vec![];
+        let envelope = doc.node(envelope_id).unwrap();
+        envelope.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                instances.push(n.id);
+            }
+        });
+        assert!(!vectorcraft_flatten::repeats::holds_repeat(envelope));
+        assert_eq!((copies.len(), instances.len()), (9, 9), "three rows and three columns of type and instances");
+        assert_eq!(work.into_linked(), instances);
+    }
+
     /// The envelope around a nested Repeat becomes its art. Type in it that is a clipping path, which
     /// clips by flat characters, loses its Pathfinder effect there, also in the copies of a Repeat,
     /// which the document does not hold. Elsewhere the effect stays and combines the 3D faces.
