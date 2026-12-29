@@ -983,21 +983,14 @@ fn bake_random_transforms(d: &mut Document, n: &mut Node) -> Result<()> {
 }
 
 fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
-    with_trim_param(s, p, "type.createOutlines", |s| create_text_outlines(s, &HashSet::new(), &mut vec![]))
+    with_trim_param(s, p, "type.createOutlines", create_text_outlines)
 }
 
-/// `type.createOutlines` for a step of Expand, except for the type in `kept`. `left` gets the type that
-/// stays because the own paint of a group around it does, also with an error.
-pub(super) fn create_outlines_leaving(s: &mut Session, kept: &HashSet<NodeId>, left: &mut Vec<NodeId>) -> Result<Value> {
-    with_trim_param(s, &json!({}), "type.createOutlines", |s| create_text_outlines(s, kept, left))
-}
-
-/// Outline the selected type and any glyph strokes that require filled paths. `kept` and `left` as for
-/// [`create_outlines_leaving`].
-fn create_text_outlines(s: &mut Session, kept: &HashSet<NodeId>, left: &mut Vec<NodeId>) -> Result<Value> {
+/// Outline the selected type and any glyph strokes that require filled paths.
+fn create_text_outlines(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let texts = outline_texts(&s.doc()?.doc, &roots, kept)?;
-    outline_selected_texts(s, roots, texts, left)
+    let texts = outline_texts(&s.doc()?.doc, &roots, &HashSet::new())?;
+    outline_selected_texts(s, roots, texts, &mut vec![])
 }
 
 /// Checks whether outlining type adds shapes to what a group paints.
@@ -1027,13 +1020,36 @@ fn keep_painted_look(d: &mut Document, texts: Vec<NodeId>, left: &mut Vec<NodeId
     Ok(texts)
 }
 
+/// `type.createOutlines` for a step of Expand, except for the type in `kept` and the type that `stays` picks.
+/// Does nothing when that is all of it. `left` gets the type that stays because the own paint of a group
+/// around it does, also with an error.
+pub(super) fn outline_type_except(
+    s: &mut Session,
+    kept: &HashSet<NodeId>,
+    stays: &mut dyn FnMut(&Document, &Node) -> bool,
+    left: &mut Vec<NodeId>,
+) -> Result<Value> {
+    with_trim_param(s, &json!({}), "type.createOutlines", |s| {
+        let roots = selected_roots(s)?;
+        let d = &s.doc()?.doc;
+        let mut texts = outline_texts(d, &roots, kept)?;
+        texts.retain(|id| d.node(*id).is_some_and(|n| !stays(d, n)));
+        if texts.is_empty() { Ok(json!({"ids": []})) } else { outline_selected_texts(s, roots, texts, left) }
+    })
+}
+
 /// Outline projected type with visible object geometry effects before Expand Appearance can bake it.
 /// Expand Appearance bakes the region of type in a clipping path itself, and the type that Create Outlines
-/// leaves for the paint of a group around it.
+/// leaves for the paint of a group around it. It leaves type that gives a 3D effect around it other faces
+/// once outlined.
 pub(super) fn outline_plane_effects(s: &mut Session) -> Result<()> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
-    let texts: Vec<_> = text_ids(d, &roots).into_iter().filter(|id| d.node(*id).is_some_and(|n| outlined_on_plane_first(d, n))).collect();
+    let mut texts: Vec<_> = text_ids(d, &roots).into_iter().filter(|id| d.node(*id).is_some_and(|n| outlined_on_plane_first(d, n))).collect();
+    if !texts.is_empty() {
+        let held = super::effectcmd::held_by_faces(d, &roots);
+        texts.retain(|id| d.ancestry(*id).is_none_or(|around| !around.iter().any(|id| held.contains(id))));
+    }
     if texts.is_empty() {
         return Ok(());
     }
@@ -1349,7 +1365,7 @@ fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_p
 }
 
 /// Outline the text in the selected roots and report any omitted parts, paint, or wrap options.
-/// `left` as for [`create_outlines_leaving`].
+/// `left` as for [`outline_type_except`].
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<Value> {
     let ((ids, boundary_parts_dropped), wrap_dropped) = with_dropped(|| outline_in_one_step(s, roots, texts, left))?;
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
@@ -1403,7 +1419,7 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
 
 /// Outline text in one undo step and keep other roots selected.
 /// Return the outline IDs and whether any Repeater boundary paint or parts were omitted. `left` as for
-/// [`create_outlines_leaving`].
+/// [`outline_type_except`].
 fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<(Vec<NodeId>, bool)> {
     s.edit("Create Outlines", |d, sel| {
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
