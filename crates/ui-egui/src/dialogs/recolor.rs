@@ -190,7 +190,8 @@ const REDUCED: &str = "__reduced";
 const RESTART: &str = "__restartHistory";
 
 const CMD: &str = "recolor.apply";
-const PRESETS: [&str; 5] = ["Custom", "1 Color Job", "2 Color Job", "3 Color Job", "Color Library"];
+const PRESETS: [&str; 5] =
+    [tl_later!("Custom"), tl_later!("1 Color Job"), tl_later!("2 Color Job"), tl_later!("3 Color Job"), tl_later!("Color Library")];
 /// The color modes of the sliders under the rows; a row whose new color is a spot color of the
 /// library also has Tint.
 const SLIDER_MODES: [ColorPanelMode; 4] =
@@ -199,7 +200,7 @@ const SLIDER_MODES: [ColorPanelMode; 4] =
 const TRACK_STOPS: usize = 7;
 /// The `sliderMode` of the Edit tab's Global Adjust sliders, and the menu's name for it.
 const GLOBAL: &str = "global";
-const GLOBAL_ADJUST: &str = "Global Adjust";
+const GLOBAL_ADJUST: &str = tl_later!("Global Adjust");
 /// The `globalAdjust` field's keys (and `recolor.apply`'s), in the order of the sliders.
 const ADJUSTS: [&str; 4] = ["saturation", "brightness", "temperature", "luminosity"];
 /// The slider values last shown: `{row, key, mode, v}` (HSB keeps its hue at no saturation).
@@ -2356,7 +2357,7 @@ fn toolbar(ui: &mut Ui, d: &mut Fields, feed: &Feed, filed: &mut Filed, (can_und
             filed.step = Some(false);
         }
         toggle_field(ui, d, GROUP_STORAGE, tl!("Show Color Groups"), "library", true);
-        let presets: Vec<Entry<usize>> = PRESETS.iter().enumerate().map(|(i, p)| Entry::new(i, Label::from(*p))).collect();
+        let presets: Vec<Entry<usize>> = PRESETS.iter().enumerate().map(|(i, p)| Entry::new(i, tl!(*p))).collect();
         if let Some(&i) = Select::new(tl!("Preset:"), Bind::given(preset_of(d)), &presets).show(ui).events.committed() {
             set_preset(d, i, feed.first_library.as_deref());
         }
@@ -2645,7 +2646,7 @@ fn assign_tab(
     let row = first_selected(d, rows);
     changed |= sliders(ui, feed, d, rows, row);
     Row::new().show(ui, |ui, _| {
-        let methods: Vec<Entry<usize>> = Method::ALL.iter().enumerate().map(|(i, m)| Entry::new(i, Label::from(m.label()))).collect();
+        let methods: Vec<Entry<usize>> = Method::ALL.iter().enumerate().map(|(i, m)| Entry::new(i, tl!(m.label()))).collect();
         let method = Method::parse(&d.str("method")).unwrap_or_default();
         let at = Method::ALL.iter().position(|m| m.id() == method.id()).unwrap_or(0);
         if let Some(&i) = Select::new(tl!("Method:"), Bind::given(at), &methods).show(ui).events.committed()
@@ -3117,14 +3118,14 @@ impl SliderTarget {
 fn mode_menu(ui: &mut Ui, d: &mut Fields, target: &SliderTarget, global: bool) {
     let mut modes: Vec<(&'static str, &'static str)> = SLIDER_MODES.iter().map(|m| (mode_id(*m), mode_label(*m))).collect();
     if target.spot.is_some() {
-        modes.push(("tint", "Tint"));
+        modes.push(("tint", tl_later!("Tint")));
     }
     if global {
         modes.push((GLOBAL, GLOBAL_ADJUST));
     }
     let current = if global && d.str("sliderMode") == GLOBAL { GLOBAL } else { target.mode(d).map_or("tint", mode_id) };
     let at = modes.iter().position(|(id, _)| *id == current).unwrap_or(0);
-    let entries: Vec<Entry<usize>> = modes.iter().enumerate().map(|(i, (_, label))| Entry::new(i, Label::from(*label))).collect();
+    let entries: Vec<Entry<usize>> = modes.iter().enumerate().map(|(i, (_, label))| Entry::new(i, tl!(*label))).collect();
     let chosen = Select::new(tl!("Color Mode:"), Bind::given(at), &entries).enabled(target.color.is_some() || global).show(ui);
     if let Some((id, _)) = chosen.events.committed().and_then(|i| modes.get(*i)) {
         d.fields.insert("sliderMode".into(), json!(id));
