@@ -126,6 +126,36 @@ fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
     }
 }
 
+/// After a move that failed, one of the two libraries that then have a linked graphic has its file: the
+/// one it was moved to when the other library's file was damaged, else the one it was in.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_move_leaves_a_linked_graphics_file_with_one_library() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let (damaged, refused) = (Some(Left::Damaged), Some(Left::Unchanged));
+    for (writes, owner) in [(vec![None, damaged], "Client"), (vec![None, refused], "Brand"), (vec![None, refused, refused], "Brand")] {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-move-fails");
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        let r = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+        run(&mut s, "library.create", json!({"name": "Client"}));
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        run(&mut s, "select.set", json!({"ids": [r]}));
+        let g = run(&mut s, "library.add", json!({"kind": "graphic", "name": "Logo"}))["id"].clone();
+        run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+        WRITES_LEAVE.with(|w| w.borrow_mut().extend(&writes));
+        let moved = s.execute("library.moveItems", &json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+        let unused = WRITES_LEAVE.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        assert!(moved.is_err() && unused.is_empty(), "{writes:?}: {moved:?}, {unused:?}");
+        // The next change of each library writes it.
+        for library in ["Client", "Brand"] {
+            run(&mut s, "library.createGroup", json!({"library": library, "name": "New"}));
+            let text = std::fs::read_to_string(dir.join(format!("{library}.vclibrary"))).unwrap();
+            assert_eq!(text.contains("linkedFiles"), library == owner, "{writes:?}: {library}");
+        }
+    }
+}
+
 /// A move that added nothing to the other library, and whose items can't leave theirs, does not write
 /// the other file a second time.
 #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +223,30 @@ fn a_library_whose_folder_cannot_be_flushed_is_made() {
     let id = made.unwrap()["id"].as_str().unwrap().to_string();
     assert!(s.libraries.get(&id).is_some());
     assert!(dir.join(format!("{id}.vclibrary")).is_file());
+}
+
+/// A new linked file that was written, though its folder could not be flushed, is placed. One that was not
+/// written whole does not stay.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_new_linked_file_is_placed_or_removed_after_a_failed_write() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    for left in [Left::Written, Left::Damaged, Left::Unchanged] {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-unflushed");
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let id = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        let g = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}))["id"].clone();
+        WRITES_LEAVE.with(|w| w.borrow_mut().push_back(Some(left)));
+        let placed = s.execute("library.use", &json!({"kind": "graphic", "item": g, "place": "linked"}));
+        WRITES_LEAVE.with(|w| w.borrow_mut().clear());
+        let written = left == Left::Written;
+        assert_eq!(placed.is_ok(), written, "{left:?}: {placed:?}");
+        let files = std::fs::read_dir(dir.join("Linked Graphics")).unwrap().count();
+        let named = s.libraries.get("Brand").unwrap().graphics[0].linked_files.len();
+        assert_eq!((files, named), (usize::from(written), usize::from(written)), "{left:?}");
+    }
 }
 
 /// A library whose file could not be read again is not written: the change that makes it too large

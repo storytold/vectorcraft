@@ -212,7 +212,7 @@ pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Docum
 }
 
 /// [`left_out`] for `a` in a copy of a Repeat, whose ids are not those of the objects it copies.
-fn copy_left_out(opts: &crate::RenderOptions, a: &Node) -> bool {
+pub(crate) fn copy_left_out(opts: &crate::RenderOptions, a: &Node) -> bool {
     !a.visible || a.is_ruler_guide() || crate::view_items::ViewItems::left_out(opts).hold(a)
 }
 

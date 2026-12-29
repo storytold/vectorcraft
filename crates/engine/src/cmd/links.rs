@@ -23,10 +23,10 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
@@ -2345,6 +2345,58 @@ impl ShownInks {
     }
 }
 
+/// The two previews that [`previews_through_both`] made of an image.
+struct PreviewPair {
+    /// The file they were made of, which this does not keep in memory.
+    of: Weak<Vec<u8>>,
+    colors: super::place::document::ColorsShown,
+    /// Through the document's profile, and through the one the file embeds.
+    previews: [Arc<Vec<u8>>; 2],
+}
+
+/// The pairs kept for the next copy of a document: Data Recovery makes one at every interval.
+static PREVIEW_PAIRS: Mutex<VecDeque<PreviewPair>> = Mutex::new(VecDeque::new());
+
+/// The most pairs [`PREVIEW_PAIRS`] holds. A preview is at most [`PROXY_SIZE`] pixels on a side.
+const MAX_PREVIEW_PAIRS: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread made the two previews of an image ([`previews_through_both`]).
+    static PAIRS_MADE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Linked CMYK image `blob` of `d` with the preview it has through the document's profile, and with
+/// the one it has through the profile its file embeds. One that can't be made is missing. Both are
+/// made once for the same file and color settings.
+fn previews_through_both(d: &Document, blob: &ImageBlob) -> [ImageBlob; 2] {
+    let colors = super::place::document::ColorsShown::of(&super::colormgmt::doc_cms(d));
+    let kept = {
+        let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        pairs.retain(|pair| pair.of.strong_count() > 0);
+        let at = pairs.iter().position(|pair| std::ptr::eq(pair.of.as_ptr(), Arc::as_ptr(&blob.bytes)) && pair.colors == colors);
+        at.and_then(|at| pairs.remove(at)).map(|pair| {
+            let previews = pair.previews.clone();
+            pairs.push_back(pair);
+            previews
+        })
+    };
+    if let Some(previews) = kept {
+        return previews.map(|preview| ImageBlob { proxy: Some(preview), ..blob.clone() });
+    }
+    #[cfg(test)]
+    PAIRS_MADE.set(PAIRS_MADE.get() + 1);
+    let made = [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
+    if let [Some(plain), Some(own)] = made.each_ref().map(|image| image.proxy.clone()) {
+        let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        while pairs.len() >= MAX_PREVIEW_PAIRS {
+            pairs.pop_front();
+        }
+        pairs.push_back(PreviewPair { of: Arc::downgrade(&blob.bytes), colors, previews: [plain, own] });
+    }
+    made
+}
+
 /// `d` as a file that stores only the previews of its linked images holds it. Where linked objects
 /// show one CMYK image both through the document's profile and through the one its file embeds, each
 /// way of showing it has an image with a preview of its own: the objects that show it through the
@@ -2369,8 +2421,7 @@ pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
     let mut out: Option<Document> = None;
     for key in shown.into_keys().filter(|key| linked.contains(*key)) {
         let Some(blob) = d.images.get(key).filter(|b| b.proxy.is_some() && !b.is_proxy() && shows_inks(b)) else { continue };
-        let [plain, own] =
-            [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
+        let [plain, own] = previews_through_both(d, blob);
         if plain.proxy == own.proxy && plain.proxy.is_some() {
             if plain.proxy != blob.proxy {
                 out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), plain);
@@ -8439,6 +8490,54 @@ mod tests {
         let accents = "é".repeat(200);
         assert_eq!(unembed_stem(&accents), "é".repeat(75));
         assert_eq!(unembed_stem(&format!("a{accents}")), format!("a{}", "é".repeat(74)));
+    }
+
+    /// A CMYK image linked through the document's profile and through its own gets its two previews
+    /// once for all copies of the document, and new ones when the document's profile changes. A copy
+    /// made from the kept previews is the same as the first.
+    #[test]
+    fn copies_of_a_document_share_the_two_previews_of_a_linked_image() {
+        use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+
+        let side = PROXY_SIZE + 1;
+        let data = [0u8, 255, 0, 0].repeat((side * side) as usize);
+        let image = Image { width: side, height: side, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
+        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: Some(&icc), xmp: None };
+        let blob = ImageBlob::new("image/tiff", write(&image, &layout).unwrap());
+
+        let mut d = Document::new(300.0, 300.0);
+        d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        let blob = ShownInks::in_document(&d, false).preview(blob);
+        d.images.insert("inks".into(), blob);
+        for through_own in [false, true] {
+            let object = ImageObject {
+                key: "inks".into(),
+                width: side,
+                height: side,
+                xf: Affine::IDENTITY,
+                link: Some(LinkInfo::new("inks.tif")),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)));
+            n.extras_mut().embedded_profile = through_own;
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        }
+        let made = |d: &Document| {
+            let before = PAIRS_MADE.get();
+            let previews: Vec<_> = with_previews_apart(d).images.values().map(|b| b.proxy.clone().expect("a preview")).collect();
+            (previews, PAIRS_MADE.get() - before)
+        };
+        let (first, count) = made(&d);
+        assert_eq!((first.len(), count), (2, 1), "one preview through each profile");
+        assert_ne!(first[0], first[1], "the profiles show the ink in different colors");
+        assert_eq!(made(&d), (first.clone(), 0), "the next copy");
+
+        d.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
+        let (other, count) = made(&d);
+        assert_eq!((other.len(), count), (2, 1), "another profile of the document");
+        assert_ne!(other, first);
     }
 
     /// A clipping path mapped through a distorted image's corners keeps the points that lie on or
