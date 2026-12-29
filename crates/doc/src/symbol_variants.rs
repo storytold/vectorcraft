@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::symbol_overrides::{part, part_mut, short_path};
-use crate::{Document, Node, NodeId, NodeKind, StoredRoot, Symbol};
+use crate::{ChangedMasks, Document, Node, NodeId, NodeKind, StoredRoot, Symbol};
 
 /// Document unknown key: `{ variantName: {of, swaps: [{path, symbol, scale}]} }`.
 pub const SYMBOL_VARIANTS: &str = "symbolVariants";
@@ -51,6 +51,11 @@ pub struct SymbolVariant {
 /// symbol, so that it matches its area in a document without the variant's link. `base` gives the
 /// name of a variant's base symbol, and `None` for any other symbol.
 pub fn name_template_sources<'b>(n: &mut Node, base: &dyn Fn(&str) -> Option<&'b str>) {
+    name_template_sources_with(n, base, &mut ChangedMasks::default());
+}
+
+/// [`name_template_sources`] for one tree of a pass over several, with `masks` for all of them.
+pub fn name_template_sources_with<'b>(n: &mut Node, base: &dyn Fn(&str) -> Option<&'b str>, masks: &mut ChangedMasks) {
     if let NodeKind::Repeat(r) = &mut n.kind
         && r.template_layout()
     {
@@ -61,18 +66,32 @@ pub fn name_template_sources<'b>(n: &mut Node, base: &dyn Fn(&str) -> Option<&'b
         }
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        name_template_sources_in(&mut mask.art, base);
+        let named = masks.changed(&mask.art, |art, masks| {
+            let mut art = art.clone();
+            name_template_sources_in_with(&mut art, base, masks).then_some(art)
+        });
+        if let Some(art) = named {
+            mask.art = art;
+        }
     }
     for c in n.children_mut().into_iter().flatten() {
-        name_template_sources_in(c, base);
+        name_template_sources_in_with(c, base, masks);
     }
 }
 
 /// [`name_template_sources`] of shared art, which stays shared when it holds no such source.
 pub fn name_template_sources_in<'b>(art: &mut Arc<Node>, base: &dyn Fn(&str) -> Option<&'b str>) {
-    if has_unnamed_template_source(art, base) {
-        name_template_sources(Arc::make_mut(art), base);
+    name_template_sources_in_with(art, base, &mut ChangedMasks::default());
+}
+
+/// [`name_template_sources_in`] for one tree of a pass over several, with `masks` for all of them.
+/// Returns whether the art holds such a source.
+pub fn name_template_sources_in_with<'b>(art: &mut Arc<Node>, base: &dyn Fn(&str) -> Option<&'b str>, masks: &mut ChangedMasks) -> bool {
+    let found = has_unnamed_template_source(art, base);
+    if found {
+        name_template_sources_with(Arc::make_mut(art), base, masks);
     }
+    found
 }
 
 /// The base symbol's name of the variant that unnamed instance `n` draws; `None` for any other object.
@@ -457,6 +476,32 @@ mod tests {
 
     fn instance(id: u64, symbol: &str) -> Arc<Node> {
         Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(2.0) }))
+    }
+
+    /// Naming the source of a Template Repeater in an opacity mask that the objects of several trees share
+    /// makes one copy of the mask, which they share.
+    #[test]
+    fn a_template_source_in_a_shared_opacity_mask_is_named_once_for_all_its_objects() {
+        use crate::repeater::{RepeaterGeometry, RepeaterGrid};
+
+        let mut grid = RepeaterGrid::for_source(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        grid.geometry = RepeaterGeometry::Template;
+        let kind = crate::RepeatKind::Repeater(Box::new(grid));
+        let repeater = Node::new(NodeId(3), NodeKind::Repeat(crate::RepeatSpec { kind, source: vec![instance(4, "Card variant")] }));
+        let mask = crate::OpacityMask::new(repeater, true);
+        let masked = |id| Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())));
+        let (mut objects, mut roots) = ([masked(10), masked(11)], [Arc::new(masked(12)), Arc::new(masked(13))]);
+
+        let base = |name: &str| (name == "Card variant").then_some("Card");
+        let mut masks = ChangedMasks::default();
+        objects.iter_mut().for_each(|n| name_template_sources_with(n, &base, &mut masks));
+        assert_eq!(roots.each_mut().map(|n| name_template_sources_in_with(n, &base, &mut masks)), [true, true]);
+
+        let art = |n: &Node| n.extras().mask.as_deref().unwrap().art.clone();
+        let first = art(&objects[0]);
+        assert_eq!([&objects[1], &*roots[0], &*roots[1]].map(|n| Arc::ptr_eq(&art(n), &first)), [true; 3]);
+        let NodeKind::Repeat(named) = &first.kind else { panic!("the mask's art is the repeater") };
+        assert_eq!(named.source[0].name.as_deref(), Some("Card"));
     }
 
     /// A document with symbols Card (holding an instance of Dot), Dot, Star and Card's variant.

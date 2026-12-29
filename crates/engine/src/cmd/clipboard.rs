@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::{Color, Swatch};
 use vectorcraft_doc::{
-    ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
-    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
+    ChangedMasks, ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
+    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources_in_with, name_template_sources_with,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -950,20 +950,24 @@ impl Clipboard {
     }
 
     /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
-    /// base symbol ([`name_template_sources`]), for a document without the variants' links.
+    /// base symbol ([`name_template_sources_with`]), for a document without the variants' links.
     pub(crate) fn with_template_names(&self) -> Cow<'_, Self> {
         if self.symbol_variants.is_empty() {
             return Cow::Borrowed(self);
         }
         let base = |name: &str| self.symbol_variants.get(name).map(|v| v.of.as_str());
         let mut clip = self.clone();
-        clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| name_template_sources(n, &base));
+        let mut masks = ChangedMasks::default();
+        let art = clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut()));
+        art.for_each(|n| name_template_sources_with(n, &base, &mut masks));
         clip.symbols
             .iter_mut()
             .map(|s| &mut s.art)
             .chain(clip.patterns.iter_mut().flat_map(|p| &mut p.art))
             .chain(clip.graph_designs.iter_mut().map(|g| &mut g.art))
-            .for_each(|art| name_template_sources_in(art, &base));
+            .for_each(|art| {
+                name_template_sources_in_with(art, &base, &mut masks);
+            });
         Cow::Owned(clip)
     }
 
