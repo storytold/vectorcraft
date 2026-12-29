@@ -22,7 +22,7 @@ use craft::ui::text::HexField;
 use egui::{Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_color::value::color_is_finite;
+use vectorcraft_color::value::{color_is_finite, hex_with_alpha};
 use vectorcraft_effects::addons::duotone::{MAX_CURVE_POINTS, MAX_TONES, tone_curve_points};
 
 use super::effect_adjust::{curve_body, json_value, readable_curve};
@@ -82,11 +82,12 @@ fn tones(fields: &DialogFields) -> Vec<Value> {
     }
 }
 
-/// Whether `tone` is a tone the rows can show: a color that reads, and a curve, swatch and switch of their own kinds
-/// where it has them.
+/// Whether `tone` is a tone the rows can show: a color that reads and has no alpha part, and a curve, swatch and switch
+/// of their own kinds where it has them.
 fn readable_tone(tone: &Value) -> bool {
     let given = |key: &str, reads: fn(&Value) -> bool| tone.get(key).is_none_or(|v| v.is_null() || reads(v));
     read_color(tone).is_some_and(|color| color_is_finite(&color))
+        && !tone["color"].as_str().is_some_and(hex_with_alpha)
         && given("curve", |curve| readable_curve(curve, 100.0, MAX_CURVE_POINTS))
         && given("swatch", Value::is_string)
         && tone.get("active").is_none_or(Value::is_boolean)

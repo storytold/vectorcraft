@@ -28,6 +28,7 @@ use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::{NumberField, TextField};
 use serde_json::{Value, json};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::{LAYER_COLORS, LayerColor, Node, NodeId, NodeKind};
 
 use crate::VectorcraftApp;
@@ -210,10 +211,12 @@ impl LayerOptionsValue {
         }
     }
 
-    /// Sets the colour from a preset's name (any case) or `#rrggbb`; `None` for anything else.
+    /// Sets the colour from a preset's name (any case) or `#rrggbb`; `None` for anything else, `#rrggbbaa` included.
     fn set_color_text(&mut self, text: &str) -> Option<()> {
         if let Some((name, _)) = LAYER_COLORS.iter().find(|(n, _)| n.eq_ignore_ascii_case(text)) {
             self.color = ChosenColor::Named((*name).to_owned());
+        } else if hex_with_alpha(text) {
+            return None;
         } else {
             self.custom = Some(Srgba::from_hex(text)?);
             self.color = ChosenColor::Custom;

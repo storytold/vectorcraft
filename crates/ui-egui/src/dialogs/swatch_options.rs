@@ -38,6 +38,7 @@ use craft::ui::text::{HexField, NumberField};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
 use vectorcraft_color::gradient::{MIDPOINT_RANGE, TintSource};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::inks::{SpotInks, shown_gradient_paint};
 use vectorcraft_engine::cmd::color_is_finite;
@@ -219,14 +220,14 @@ pub(super) fn set_color(fields: &mut DialogFields, c: Color) {
 
 /// Sets the color row from outside it: `color` as a hex code or a color object, `hex` as a hex code the row's next
 /// draw takes as typed in Hex Color, or `hsb` as hue, saturation and brightness in degrees and percent. `null` clears
-/// `hex` and `hsb`.
+/// `hex` and `hsb`. A hex code with an alpha part is refused, as `swatch.edit` refuses it.
 fn set_color_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
     if value.is_null() && key != "color" {
         fields.remove(key);
         return Ok(());
     }
     let reads = match (key, &value) {
-        ("color" | "hex", Value::String(hex)) => Color::from_hex(hex).is_some(),
+        ("color" | "hex", Value::String(hex)) => !hex_with_alpha(hex) && Color::from_hex(hex).is_some(),
         ("color", _) => serde_json::from_value::<Color>(value.clone()).is_ok_and(|color| color_is_finite(&color)),
         ("hsb", _) => serde_json::from_value::<[f32; 3]>(value.clone())
             .is_ok_and(|hsb| hsb.iter().zip([360.0, 100.0, 100.0]).all(|(v, max)| (0.0..=max).contains(v))),
@@ -1835,7 +1836,14 @@ mod tests {
                     assert_eq!(draft.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "{owner}, new={new}");
                 });
                 assert_eq!(cms::active().settings().rgb, other, "drawing the row restores the active profiles");
-                for (field, value) in [("hex", json!("invalid")), ("color", json!("invalid")), ("color", json!(null)), ("hsb", json!([400, 0, 0]))] {
+                for (field, value) in [
+                    ("hex", json!("invalid")),
+                    ("hex", json!("#ff000080")),
+                    ("color", json!("invalid")),
+                    ("color", json!("ff000080")),
+                    ("color", json!(null)),
+                    ("hsb", json!([400, 0, 0])),
+                ] {
                     assert!(host.with(|h| h.set_json_field(&ctx, id, field, value)).is_err(), "{field}");
                 }
                 crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());

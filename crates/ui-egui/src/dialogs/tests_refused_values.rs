@@ -66,6 +66,7 @@ fn adjustment_and_duotone_rows_refuse_values_they_cannot_show() {
             ("__tone", json!(4), "from 0 to 3"),
             ("tones", json!([]), "1 to 4 tones"),
             ("tones", json!([{"color": "reddish"}]), "1 to 4 tones"),
+            ("tones", json!([{"color": "#ff000080"}]), "1 to 4 tones"),
             ("tones", json!([{"color": "#ff0000", "active": "yes"}]), "1 to 4 tones"),
             ("tones", json!([{"color": "#ff0000", "curve": [[0, 0], [50]]}]), "1 to 4 tones"),
             ("tones", json!([{"color": "#ff0000", "curve": "not a curve"}]), "1 to 4 tones"),

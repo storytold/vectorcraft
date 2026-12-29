@@ -2417,7 +2417,8 @@ For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted
 
 `ui.dialog.set` returns an error for a value that a field cannot use, and every field keeps its value. A number outside
 its range is not moved to the nearer end. The error names the value, and in many dialogs also the range, for example
-"`rows` can't take 501: it takes a whole number from 1 to 500" in Split Into Grid.
+"`rows` can't take 501: it takes a whole number from 1 to 500" in Split Into Grid. A color in Swatch Options, New Swatch,
+the gradient stop options, Layer Options and the tones of Duotone cannot be a hex color with an alpha part.
 
 In Preferences, for preferences with one value, `ui.dialog.set` takes the values that `prefs.set` takes and refuses
 the others. A menu preference takes the ID of a choice or its label in any case, and `ui.dialog.fields` shows the ID.

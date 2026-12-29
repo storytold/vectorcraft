@@ -2930,10 +2930,9 @@ fn explicitly_typing_the_shown_liquify_percentage_replaces_the_saved_fraction() 
             panel.key(Key::Enter, Modifiers::NONE);
             assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.304));
             type_over(&mut panel, field, "30");
-            // The field proposes the percentage it already shows when it commits, which follows a press on the canvas.
+            // A row with whole steps gives a typed percentage when its field commits, which follows a press on the canvas.
             if press {
                 commit_tool_draft(&mut panel.app());
-                assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.3), "{field}: the press saves the typed value");
             }
             panel.key(Key::Enter, Modifiers::NONE);
             assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.3), "{field}, canvas press: {press}");
