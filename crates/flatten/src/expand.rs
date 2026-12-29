@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
-use vectorcraft_doc::pattern::{MAX_TILE_WORK, PatternDef, art_size, place_art};
+use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_WORK, PatternDef, art_size, place_art};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
@@ -16,6 +16,8 @@ use crate::outline::{
     assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
 };
 use crate::own_paint::PaintScope;
+pub use crate::tile_depth::Definitions;
+use crate::tile_depth::{StandIns, keep_depth};
 
 /// The definition and placement of a visible pattern fill whose pattern `d` defines.
 pub fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a FillLayer, &'d PatternDef, Affine)> {
@@ -308,9 +310,10 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
 /// first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
 /// groups or layers and in template layers stay as they are. Members of compound paths and shapes
 /// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
-/// too, down to the [`PATTERN_LEVELS`] the canvas draws, and the tile art the expansion makes is
-/// expanded again for it. A pattern fill stays, and a live object stays live, when its art would
-/// take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects, and a
+/// too, down to the [`MAX_TILE_DEPTH`] tiles the canvas draws one inside another, and the tile art
+/// the expansion makes is expanded again for it. The patterns inside that many tiles stay in one
+/// paint ([`PatternDef::stand_in_paint`]). A pattern fill stays, and a live object stays live, when
+/// its art would take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects, and a
 /// pattern fill whose tiles make more copies than a page can hold ([`copies_in_tiles_fit`]) stays too.
 /// Returns how many objects changed.
 pub fn expand_transparent_image_patterns(
@@ -346,7 +349,7 @@ pub(crate) fn expand_transparent_image_patterns_noting(
     let mut changed = 0;
     let made = std::cell::Cell::new(0usize);
     // Each pass brings the patterns in the expanded tiles' art up one level.
-    for levels in (1..=PATTERN_LEVELS).rev() {
+    for levels in (1..=MAX_TILE_DEPTH).rev() {
         let live = expand_live_with_transparent_image_patterns(d, root, see_through, colorize, levels, &made, budget)?;
         let (_, n) = replace_leaves(d, root, |d, l| {
             // Past the budget, and for most leaves, which have no pattern fill, skip the ancestry walk.
@@ -361,10 +364,12 @@ pub(crate) fn expand_transparent_image_patterns_noting(
                 return Ok(None);
             }
             let which = |d: &Document, i: &AppearanceItem| transparent_pattern_paint(d, l, i, see_through, colorize, levels, false);
+            let definitions = Definitions::of(d);
             let Some(art) = expand_patterns_where(d, l, which, budget - made.get()) else { return Ok(None) };
             // The copies of the shape's other items count too.
             let count = art.count_with_masks();
             if count > budget - made.get() || !copies_in_tiles_fit(&art) {
+                definitions.restore(d);
                 return Ok(None);
             }
             made.set(made.get() + count);
@@ -390,10 +395,6 @@ fn copies_in_tiles_fit(art: &Node) -> bool {
     !holds_copying_effects(art) || copied_size(art) <= TileWork::default().left()
 }
 
-/// How many levels of patterns the canvas draws: a pattern fill in the art of a pattern, and so
-/// on, as [`vectorcraft_render`] draws them.
-const PATTERN_LEVELS: u32 = 3;
-
 /// Whether a layer of `d` holds a pattern fill that [`expand_transparent_image_patterns`] would
 /// expand with `see_through` and `colorize` ([`holds_transparent_image_patterns`]).
 pub fn has_transparent_image_patterns(d: &Document, see_through: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool) -> bool {
@@ -411,7 +412,7 @@ pub fn holds_transparent_image_patterns(
     colorize: &dyn Fn(&Document, &Node) -> bool,
     painted_clips: bool,
 ) -> bool {
-    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS, painted_clips, false)
+    holds_transparent_image_patterns_within(d, n, see_through, colorize, MAX_TILE_DEPTH, painted_clips, false)
 }
 
 /// [`holds_transparent_image_patterns`] counting the patterns in tile art down to `levels`.
@@ -578,57 +579,88 @@ fn transparent_pattern_paint(
     include_stroke: bool,
 ) -> bool {
     let shape = d.ancestry(l.id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).any(blended);
-    pattern_paint_holds_transparent_image(d, i, see_through, colorize, shape, levels, include_stroke)
+    TileSearch { d, keys: see_through, colorize, stand_ins: Default::default(), seen: Default::default() }.paint(i, shape, levels, include_stroke)
 }
 
-/// Whether `i` paints pattern tiles with transparency down to `levels` patterns.
-fn pattern_paint_holds_transparent_image(
-    d: &Document,
-    i: &AppearanceItem,
-    keys: &BTreeSet<String>,
-    colorize: &dyn Fn(&Document, &Node) -> bool,
-    on: bool,
-    levels: u32,
-    include_stroke: bool,
-) -> bool {
-    if levels == 0 || !i.visible() || matches!(i, AppearanceItem::Stroke(stroke) if !include_stroke || stroke.width <= 0.0) {
-        return false;
+/// A search of pattern tiles for art that needs flattening.
+struct TileSearch<'a> {
+    d: &'a Document,
+    /// The keys of the images with see-through pixels.
+    keys: &'a BTreeSet<String>,
+    /// Which colorize paints count.
+    colorize: &'a dyn Fn(&Document, &Node) -> bool,
+    stand_ins: StandIns,
+    /// The answers for the patterns looked at, by name, transparency around the fill and levels, so that
+    /// each is walked once.
+    seen: std::cell::RefCell<std::collections::HashMap<(&'a str, bool, u32), bool>>,
+}
+
+impl<'a> TileSearch<'a> {
+    /// Whether `i` paints pattern tiles with transparency down to `levels` patterns. A pattern
+    /// inside the last tile is drawn in one paint, which counts when it is see-through.
+    fn paint(&self, i: &AppearanceItem, on: bool, levels: u32, include_stroke: bool) -> bool {
+        if !i.visible() || matches!(i, AppearanceItem::Stroke(stroke) if !include_stroke || stroke.width <= 0.0) {
+            return false;
+        }
+        let Paint::Pattern { pattern, xf } = i.paint() else { return false };
+        if !xf.inverse().is_finite() {
+            return false;
+        }
+        let Some(def) = self.d.pattern(pattern) else { return false };
+        if levels == 0 {
+            return !def.art.is_empty() && self.one_paint_shows_through(def);
+        }
+        self.tiles(def, on || i.opacity() < 1.0 || i.blend() != BlendMode::Normal, levels)
     }
-    let Paint::Pattern { pattern, .. } = i.paint() else { return false };
-    let Some(def) = d.pattern(pattern) else { return false };
-    let on = on || i.opacity() < 1.0 || i.blend() != BlendMode::Normal;
-    def.art.iter().any(|a| transparent_image(d, a, keys, colorize, on, levels - 1))
+
+    /// Whether the one paint of `def` is see-through.
+    fn one_paint_shows_through(&self, def: &PatternDef) -> bool {
+        let found = self.stand_ins.of(self.d, def);
+        !found.paint.is_none() && found.opacity < 1.0
+    }
+
+    /// Whether the tiles of `def` hold transparency down to `levels` patterns, them included.
+    fn tiles(&self, def: &'a PatternDef, on: bool, levels: u32) -> bool {
+        let key = (def.name.as_str(), on, levels);
+        if let Some(&known) = self.seen.borrow().get(&key) {
+            return known;
+        }
+        let found = def.art.iter().any(|a| self.art(a, on, levels - 1));
+        self.seen.borrow_mut().insert(key, found);
+        found
+    }
+
+    /// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
+    /// painted shapes, or patterns containing such art down to `levels` patterns. Pattern strokes
+    /// are checked only at `levels == 0`, where their pattern is drawn in one paint. `on` carries
+    /// object and group opacity, blending and opacity masks into visible art.
+    fn art(&self, n: &Node, on: bool, levels: u32) -> bool {
+        let (d, colorize) = (self.d, self.colorize);
+        if !n.visible {
+            return false;
+        }
+        let on = on || blended(n) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
+        match &n.kind {
+            NodeKind::Image(im) => {
+                let shown = d.shown_image(n, im);
+                let colorized = n.extras().colorize.is_some() && d.image_blob(&shown).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize);
+                let counted = n.extras().colorize.is_some() && colorize(d, n);
+                // A colorized image that `colorize` leaves out is written in its color.
+                on || counted || (!colorized && (self.keys.contains(&im.key) || self.keys.contains(&shown.key)))
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
+                    || n.appearance.items.iter().any(|i| self.paint(i, on, levels, levels == 0))
+            }
+            NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
+            _ => n.children().is_some_and(|ch| ch.iter().any(|c| self.art(c, on, levels))),
+        }
+    }
 }
 
 /// Whether `n` has opacity or a blending mode of its own.
 fn blended(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal
-}
-
-/// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
-/// painted shapes, or pattern fills containing such art down to `levels` patterns. `on` carries
-/// object and group opacity, blending and opacity masks into the art they contain. Hidden art
-/// doesn't count.
-fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool, on: bool, levels: u32) -> bool {
-    if !n.visible {
-        return false;
-    }
-    let on = on || blended(n) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
-    match &n.kind {
-        NodeKind::Image(im) => {
-            let shown = d.shown_image(n, im);
-            let colorized = n.extras().colorize.is_some() && d.image_blob(&shown).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize);
-            let counted = n.extras().colorize.is_some() && colorize(d, n);
-            // A colorized image that `colorize` leaves out is written in its color.
-            on || counted || (!colorized && (keys.contains(&im.key) || keys.contains(&shown.key)))
-        }
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
-                || n.appearance.items.iter().any(|i| pattern_paint_holds_transparent_image(d, i, keys, colorize, on, levels, false))
-        }
-        NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
-        _ => n.children().is_some_and(|ch| ch.iter().any(|c| transparent_image(d, c, keys, colorize, on, levels))),
-    }
 }
 
 /// The engine's `expand_patterns` for only the pattern fills `which` picks: the others stay like the other
@@ -637,11 +669,27 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
 /// Rasterize image of the path or of a pattern fill, the fill expands in that image
 /// ([`expanded_image`]), and `l` or the fill stays when its copies do not fit. A
 /// path that live-effect plug-ins paint is expanded piece by piece ([`expand_pieces`]).
+/// Adds patterns and swatches to `d` that the returned art names, and removes them on `None`.
+/// Callers that discard the art can remove them with [`Definitions`].
 pub fn expand_patterns_where(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
-    if vectorcraft_render::effects::has_painted_effects(l) {
-        return expand_pieces(d, l, budget, |d, piece, room| expand_piece_patterns(d, piece, &which, room));
+    let definitions = Definitions::of(d);
+    let art = if vectorcraft_render::effects::has_painted_effects(l) {
+        expand_pieces(d, l, budget, |d, piece, room| {
+            // A refused piece can stay beside pieces that expand.
+            let definitions = Definitions::of(d);
+            let art = expand_piece_patterns(d, piece, &which, room);
+            if art.is_none() {
+                definitions.restore(d);
+            }
+            art
+        })
+    } else {
+        expand_piece_patterns(d, l, &which, budget)
+    };
+    if art.is_none() {
+        definitions.restore(d);
     }
-    expand_piece_patterns(d, l, &which, budget)
+    art
 }
 
 /// [`expand_patterns_where`] of a path with no live-effect plug-in that paints what it returns.
@@ -692,6 +740,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         later -= usize::from(fill.is_some());
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
         let image = image_at(&images, at).filter(|_| !full);
+        let definitions = Definitions::of(d);
         let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room)));
         full |= image.is_some() && placed.is_none() && budget < usize::MAX;
         let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
@@ -705,6 +754,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, &t, &def)));
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
         let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
+            definitions.restore(d);
             if item.visible() && !item.paint().is_none() {
                 rest.push(at);
             }
@@ -738,7 +788,8 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
 /// draws scaled with the tile and an instance does not scale. Random Transform effects and brushes
 /// that vary at random in the art are baked first ([`seeds_baked`], [`random_brushes_baked`]).
 /// A stroke that cannot be outlined for placement also yields no tiles, and so do tiles that would
-/// hold more than [`MAX_TILE_WORK`] objects and points.
+/// hold more than [`MAX_TILE_WORK`] objects and points. The patterns in the art that are drawn in one
+/// paint for their depth keep it ([`tile_depth::keep_depth`](crate::tile_depth::keep_depth)).
 /// `None` when the tiles would hold more than `budget` objects.
 fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> Option<Vec<Node>> {
     if !moves_only(xf) && def.art.iter().any(|a| has_instances(a)) {
@@ -762,7 +813,9 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
     }
     let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() };
     if scales_evenly(xf) && (moves_only(xf) || !def.art.iter().any(|a| has_geometry_effects(a))) {
-        return Some(def.instances_in_with(xf, bounds, scaling));
+        let mut tiles = def.instances_in_with(xf, bounds, scaling);
+        keep_depth(d, &mut tiles);
+        return Some(tiles);
     }
     if def.art.iter().any(|a| has_unbakeable_effects(a)) {
         return Some(vec![]);
@@ -783,6 +836,7 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
         work = rest;
         place_art(t, xf, scaling);
     }
+    keep_depth(d, &mut tiles);
     Some(tiles)
 }
 
