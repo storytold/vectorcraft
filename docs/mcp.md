@@ -16134,6 +16134,8 @@ complex regions (areas the raster/vector balance rasterizes whole), all rasteriz
 flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
 `outlinedText` and `expandedPatterns` list the stroked, type and patterned objects in it with their own ids.
 `rasterizedRegions` and `allRasterized` list areas, with their bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
+In a CMYK document, a report on the whole document that preserves overprints counts the areas that an export draws as images because the
+ink below an overprint shows. A report on `ids` does not, as `object.flattenTransparency` does not draw them as images.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or
