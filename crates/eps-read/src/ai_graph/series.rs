@@ -115,6 +115,18 @@ fn written_slot(kept: &SeriesPaint, (kind, filled_lines): (GraphKind, bool), pat
     (slot, !(fill && stroke))
 }
 
+/// Whether the records of a series drawn without bands leave out what `slot` keeps for them alone: a fill that they
+/// wouldn't take from the stroke, else from the series' default color (`default` tells it), or an overprint of their
+/// outline other than the stroke's.
+fn bands_left_out(slot: &SeriesPaint, default: impl Fn(&Paint) -> bool) -> bool {
+    let stroke = slot.stroke.as_ref().filter(|p| !p.is_none());
+    let overprint = slot.band_overprint.is_some_and(|on| on != slot.stroke_overprint);
+    let follows = |band: &Paint| stroke.map_or_else(|| default(band), |stroke| stroke == band);
+    overprint || (slot.fill.is_none() && slot.band_fill.as_ref().is_some_and(|band| !follows(band)))
+}
+
+/// What the records give for series `s` of `g`, its paint as a paint style can give it ([`written_slot`]). `left_out` is set
+/// when they leave out some of it. `None` for a series they give no paint.
 fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], left_out: &mut bool) -> Option<SeriesLook> {
     let slot = g.series_paints.get(s)?;
     let kind = g.series_kind(s);
@@ -129,12 +141,14 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], lef
     };
     *left_out |= stroke_left_out && slot.stroke.as_ref().is_some_and(|p| !p.is_none());
     let cmyk = (mode == ColorMode::Cmyk).then_some(0.0);
+    *left_out |= !filled_lines && bands_left_out(slot, |p| default_series_fill(s, p, cmyk));
     let keeps_fill = slot.fill.is_some();
     // The fill the series keeps for its bands alone.
     let band_fill = slot.band_fill.as_ref().filter(|_| filled_lines && !keeps_fill);
     let (slot, partly) = &written_slot(slot, (kind, filled_lines), patterns);
     *left_out |= *partly;
-    let default_bands = band_fill.is_none_or(|p| default_series_fill(s, p, cmyk));
+    let default_outline = !filled_lines || slot.band_overprint.is_none_or(|on| on == slot.stroke_overprint);
+    let default_bands = default_outline && band_fill.is_none_or(|p| default_series_fill(s, p, cmyk));
     (!(default_bands && default_look(s, slot, (kind, filled_lines), cmyk))).then_some(())?;
     if band_fill.is_some_and(|p| !has_paint_style(p, patterns)) {
         *left_out = true;
@@ -153,6 +167,8 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], lef
         (!st.paint.is_none() && st.width > 0.0 && st.width.is_finite()).then_some(st)
     };
     let mark = stroke(Paint::solid(default_gray(1.0, 0.0, mode)), mark_width);
+    // Beside marks without a stroke the overprint of the bands' outline is read as the series' own.
+    *left_out |= !default_outline && mark.is_none();
     let series_line = (lines && !filled_lines && (slot.stroke.is_some() || slot.stroke_overprint))
         .then(|| Look { fill: None, stroke: stroke(default(), SERIES_LINE_WIDTH) });
     let column = s * columns_per_series(g.kind);
@@ -164,7 +180,10 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], lef
         // series keeps no fill, and a thin black outline.
         let kept = slot.fill.as_ref().or(band_fill).or_else(|| slot.stroke.as_ref().filter(|p| !keeps_fill && !p.is_none()));
         let band = kept.cloned().unwrap_or_else(default);
-        let outline = line(Paint::solid(default_gray(0.0, 1.0, mode)), FILLED_LINE_OUTLINE_WIDTH);
+        let outline = StrokeLayer {
+            overprint: slot.band_overprint.unwrap_or(slot.stroke_overprint),
+            ..StrokeLayer::new(Paint::solid(default_gray(0.0, 1.0, mode)), FILLED_LINE_OUTLINE_WIDTH)
+        };
         Some(Look { fill: filled(band), stroke: Some(outline) })
     } else {
         series_line
@@ -369,6 +388,36 @@ mod tests {
         let line = "%_0 Gl\n%_0 0 1 XA\n%_0 R\n%_1 w 0 J 0 j 10 M [] 0 d\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n";
         let markers = format!("%_{}%_0 O\n%_1 0 0 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n%_GT\n", default_fill_ops());
         assert_eq!(customizations("a line graph", &doc), format!("{line}{markers}"));
+    }
+
+    /// The outline of the bands of a line graph with filled lines has the overprint kept for it, and the stroke of the
+    /// markers keeps the series' own. A series in its default paint has customizations for that overprint too, but no
+    /// stroke that keeps its own, which is noted as left out.
+    #[test]
+    fn the_outline_of_bands_is_written_with_the_overprint_kept_for_it() {
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let plain = SeriesPaint { band_overprint: Some(true), ..SeriesPaint::default() };
+        let stroked = |stroke_overprint: bool| SeriesPaint {
+            stroke: Some(blue.clone()),
+            stroke_width: Some(2.0),
+            stroke_overprint,
+            band_overprint: Some(!stroke_overprint),
+            ..SeriesPaint::default()
+        };
+        for (what, paint, outline, markers) in [
+            ("default paint", plain, "%_1 R\n%_0.25 w", None),
+            ("the bands", stroked(false), "%_1 R\n%_0.25 w", Some("%_0 R\n%_2 w")),
+            ("the markers", stroked(true), "%_0 R\n%_0.25 w", Some("%_1 R\n%_2 w")),
+        ] {
+            let mut g = spec(GraphKind::Line);
+            g.filled_lines = true;
+            let doc = painted_in_records(g, vec![paint]);
+            let text = customizations(what, &doc);
+            let (bands, marks) = text.split_once("%_GX\n").expect("a customization of the bands");
+            assert!(bands.contains(outline), "{what}: {bands}");
+            assert_eq!(markers.is_some_and(|stroke| marks.contains(stroke)), markers.is_some(), "{what}: {marks}");
+            assert_eq!(made(&doc).paint_left_out, markers.is_none(), "{what}");
+        }
     }
 
     /// The operators of the fill the first series has by default.

@@ -41787,6 +41787,20 @@ fn graphs_are_written_with_their_records_and_open_live() {
     assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
 }
 
+/// A graph whose series have no fill, a line in a color of its own beside marks without a stroke, or bands that aren't
+/// painted as their marks opens live, and keeps that paint.
+#[test]
+fn a_graph_keeps_the_paint_that_only_its_drawn_series_show() {
+    use crate::ai_graph::sample;
+    for (what, doc, want) in sample::painted_in_art() {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        let graphs = sample::graphs(&read_back(&doc));
+        assert_eq!(graphs.len(), 1, "{what}");
+        assert_eq!(graphs[0].0.series_paints[0], want, "{what}");
+    }
+}
+
 /// The paint a graph keeps for a series is in its records too: with the art drawn as the graph draws it by default,
 /// the file opens with that paint, for each kind of series, a tint of a spot color included.
 #[test]
@@ -42427,6 +42441,43 @@ fn a_graph_with_effects_or_a_graphic_style_on_a_legend_stack_is_its_art() {
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
         assert!(sample::graphs(&read_back(&doc)).is_empty(), "{what}");
+    }
+}
+
+/// A graph stays live when a legend swatch is linked to a graphic style that the document doesn't have, or whose look or
+/// opacity the swatch doesn't have: the swatch is written as it is drawn, with the warning about the link.
+#[test]
+fn a_graph_with_a_changed_link_to_a_graphic_style_opens_live() {
+    use crate::ai_graph::sample;
+    let look = |c: Color| Appearance::basic(solid(c), Paint::None, 0.0);
+    let style = |c: Color, opacity: f32| {
+        let mut style = vectorcraft_doc::GraphicStyle::new("Legend Swatch", look(c));
+        (style.id, style.opacity) = (7, opacity);
+        style
+    };
+    for (what, held, live) in [
+        ("another color", Some(style(Color::WHITE, 1.0)), true),
+        ("another opacity", Some(style(LEAF, 0.5)), true),
+        ("a style the document doesn't have", None, true),
+        ("the swatch's own look", Some(style(LEAF, 1.0)), false),
+    ] {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let swatch = {
+            let legend = doc.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+            legend.children().unwrap()[0].id
+        };
+        doc.graphic_styles.extend(held);
+        let n = doc.node_mut(swatch).unwrap();
+        n.extras_mut().graphic_style = Some(7);
+        n.appearance = look(LEAF).into();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{what}: {:?}", out.warnings);
+        assert!(!live || out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{what}: {:?}", out.warnings);
+        let (written, graphs) = (sample::graphs(&doc), sample::graphs(&read_back(&doc)));
+        assert_eq!(graphs.len(), usize::from(live), "{what}");
+        for (was, back) in written.iter().zip(&graphs) {
+            assert!(sample::same(&was.0, &back.0), "{what}: {:#?}\n{:#?}", was.0, back.0);
+        }
     }
 }
 

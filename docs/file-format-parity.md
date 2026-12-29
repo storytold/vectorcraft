@@ -789,8 +789,9 @@ private editing data. VectorCraft:
   A gradient the art shows on every mark of a series, fitted
   to each one, in one place relative to each one or in one place on the page, stays the series' own. A series drawn as connected lines has one stroke for
   its lines and marks, so a stroke given to its marks alone is not kept unless its lines are filled. With filled lines, the marks' fill
-  and overprint must match the bands' to replace the drawn fill, with an exception for bands in the series stroke color and
-  marks in the default color. An unfilled line series whose marks the art does not show takes their fill from the records.
+  and overprint must match the bands' to replace the drawn fill, except that bands beside marks in the default color keep a
+  fill of their own. The bands' outline keeps an overprint of its own. Where the art shows only the bands or only the marks of
+  such a series, the records give the paint of the other part. An unfilled line series whose marks the art does not show takes their fill from the records.
   A stroke given to an axis' line or tick marks leaves the graph the solid stroke its axis lines have, which must have no dashes, and
   whose miter limit must not cut off a corner that the graph draws pointed. A series drawn with copies of a design
   keeps a supported paint style for when the design comes off, provided the copies use the design's own solid paints

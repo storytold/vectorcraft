@@ -31725,6 +31725,78 @@ fn a_line_series_takes_the_paint_of_its_line_and_its_marks() {
     }
 }
 
+/// A series with filled lines whose art shows its bands without marks, or marks without bands, keeps the paint the art
+/// shows and takes that of the other part from its customizations.
+#[test]
+fn filled_lines_take_the_paint_of_the_part_the_art_leaves_out() {
+    use vectorcraft_doc::SeriesPaint;
+    let record = |settings: &str, painted: &str, part: u8| format!("{settings}%_1 {painted} 1 0 0 Gf\n%_1 Gp\n%_{part} 0 Gx\n%_GX\n");
+    let whole = |settings: &str, painted: &str| record(settings, painted, 2);
+    let marks = |settings: &str, painted: &str| record(settings, painted, 6);
+    let solid = |c, m, y, k| Paint::solid(Color::cmyk(c, m, y, k));
+    let (red, cyan) = (solid(0.0, 1.0, 1.0, 0.0), solid(1.0, 0.0, 0.0, 0.0));
+    let (magenta, yellow) = (solid(0.0, 1.0, 0.0, 0.0), solid(0.0, 0.0, 1.0, 0.0));
+    let rgb = vectorcraft_doc::default_series_color(0, ColorMode::Rgb);
+    let Color::Cmyk { c, m, y, k } = crate::ai_ops::in_mode(rgb, ColorMode::Cmyk) else { panic!("CMYK color") };
+    let default = Paint::solid(vectorcraft_doc::default_series_color(0, ColorMode::Cmyk));
+    let band = |color: &str, overprint: u8| format!("{color} k\n0 0 0 1 K\n0.25 w\n{overprint} R\n{}B\n", rect_path(110.0, 120.0, 150.0, 128.0));
+    let marker = |color: &str| format!("{color} k\n{}f\n", rect_path(128.0, 122.0, 133.0, 127.0));
+    let stroked_marker = format!("0 0 0 1 k\n1 0 0 0 K\n2 w\n{}B\n", rect_path(128.0, 122.0, 133.0, 127.0));
+    let stroke = |paint: &Paint, width: Option<f64>| SeriesPaint { stroke: Some(paint.clone()), stroke_width: width, ..SeriesPaint::default() };
+    let filled = |paint: &Paint| SeriesPaint { fill: Some(paint.clone()), ..SeriesPaint::default() };
+    let yellow_marks = marks("%_0 0 1 0 k\n", "0");
+    for (what, header, customs, art, want) in [
+        (
+            "bands beside a recorded stroke of the marks",
+            "",
+            whole("%_1 0 0 0 k\n", "0") + &marks("%_0 0 1 0 k\n%_0 1 0 0 K\n%_0 R\n%_3 w\n", "1"),
+            band("1 0 0 0", 1),
+            SeriesPaint { fill: Some(cyan.clone()), band_overprint: Some(true), ..stroke(&magenta, Some(3.0)) },
+        ),
+        (
+            "an overprinted outline without a style of the marks",
+            "",
+            whole("%_1 0 0 0 k\n%_0 0 0 1 K\n%_0 R\n", "1"),
+            band("1 0 0 0", 1),
+            SeriesPaint { stroke_overprint: true, ..filled(&cyan) },
+        ),
+        (
+            "bands in the default color beside a recorded stroke",
+            CMYK_MODEL,
+            marks("%_0 1 1 0 K\n%_0 R\n%_3 w\n", "1"),
+            band(&format!("{c} {m} {y} {k}"), 1),
+            SeriesPaint { fill: Some(default), band_overprint: Some(true), ..stroke(&red, Some(3.0)) },
+        ),
+        (
+            "red bands beside a recorded stroke of default marks",
+            "",
+            whole("%_0 1 1 0 k\n", "0") + &marks("%_0 0 0 1 k\n%_1 0 0 0 K\n%_3 w\n", "1"),
+            band("0 1 1 0", 0),
+            SeriesPaint { band_fill: Some(red.clone()), ..stroke(&cyan, Some(3.0)) },
+        ),
+        ("marks in the default color", "", yellow_marks.clone(), marker("0 0 0 1"), filled(&yellow)),
+        ("marks in a color of their own", "", yellow_marks, marker("1 0 0 0"), filled(&cyan)),
+        (
+            "default marks beside a recorded fill of the bands",
+            "",
+            whole("%_0 1 1 0 k\n", "0") + &marks("%_0 0 0 1 k\n", "0"),
+            marker("0 0 0 1"),
+            stroke(&red, None),
+        ),
+        (
+            "stroked marks beside a recorded fill of the bands",
+            "",
+            whole("%_0 1 1 0 k\n", "0"),
+            stroked_marker,
+            SeriesPaint { band_fill: Some(red.clone()), ..stroke(&cyan, Some(2.0)) },
+        ),
+    ] {
+        let style = LIVE_STYLE.replace("%_5 0 0 14 0 1 0", "%_7 0 0 14 1 1 1");
+        let text = customized(&customs, [format!("{art}%_5 1 0 0 Go\n"), format!("0 R\n{}", band_series(140.0))]).replace(LIVE_STYLE, &style);
+        assert_eq!(one_live_graph_with_header(&text, header).series_paints[0], want, "{what}");
+    }
+}
+
 #[test]
 fn a_line_series_keeps_stroke_settings_without_a_recorded_color() {
     let line = "0 0 0 1 K\n1 w\n110 120 m\n150 150 L\nS\n%_5 1 0 0 Go\n";
