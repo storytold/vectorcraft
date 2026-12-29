@@ -74,7 +74,8 @@ pub struct AreaFinder {
     full: Option<(BuilderMap, Vec<usize>)>,
     /// The last maps of the paths in a window, each with the index of each of its shapes in
     /// `inputs`: a search near the last one maps the same paths. At most [`WINDOW_MAPS`], or one
-    /// with `one_shot`. Only the newest of them holds its sweep ([`BuilderMap::filled_sweep`]).
+    /// with `one_shot`. Of these maps and `full`, only the one built last can hold its sweep
+    /// ([`BuilderMap::filled_sweep`]), wherever it is in the list.
     windows: Vec<(BuilderMap, Vec<usize>)>,
     /// Only one search is made, so a window's map goes before the next map is made.
     one_shot: bool,
@@ -664,11 +665,7 @@ impl AreaFinder {
                 if self.windows.len() >= most {
                     self.windows.remove(0);
                 }
-                // Sweeps are large, so only the newest map keeps its own.
-                for (older, _) in &mut self.windows {
-                    older.release_sweep();
-                }
-                let map = self.map_of(&picked);
+                let map = self.make_map(&picked);
                 self.windows.push((map, picked));
             }
             let (map, picked) = self.windows.last()?;
@@ -722,7 +719,7 @@ impl AreaFinder {
             if self.one_shot {
                 self.windows.clear();
             }
-            let map = self.map_of(&picked);
+            let map = self.make_map(&picked);
             if !map.gaps_limited() {
                 self.windows.clear();
             }
@@ -750,8 +747,12 @@ impl AreaFinder {
         if every { self.full.is_some() } else { self.windows.iter().any(|(_, of)| of == picked) }
     }
 
-    /// The map of the inputs `picked`.
-    fn map_of(&self, picked: &[usize]) -> BuilderMap {
+    /// Makes the map of the inputs `picked`. The maps made before it let go of their sweeps, which
+    /// are large.
+    fn make_map(&mut self, picked: &[usize]) -> BuilderMap {
+        for (older, _) in self.windows.iter_mut().chain(&mut self.full) {
+            older.release_sweep();
+        }
         let shapes: Vec<po::Shape> = picked.iter().filter_map(|&i| self.inputs.get(i).map(|(s, ..)| s.clone())).collect();
         BuilderMap::of_shapes(shapes, false, self.gap)
     }
@@ -1411,10 +1412,10 @@ mod mask_boundary_tests {
         }
     }
 
-    /// Of the window maps a finder keeps, only the one made last holds its sweep. A map that let go
-    /// of its sweep gives the same area as before.
+    /// Of the maps a finder keeps, only the one made last holds its sweep. A map that let go of its
+    /// sweep gives the same area as before.
     #[test]
-    fn fill_area_keeps_the_sweep_of_the_newest_window_only() {
+    fn fill_area_keeps_the_sweep_of_the_newest_map_only() {
         let mut d = Document::new(2000.0, 2000.0);
         let l = d.layers[0].id;
         // Two pairs of overlapping squares, far apart: each pair is a window of its own.
@@ -1434,6 +1435,15 @@ mod mask_boundary_tests {
         // The first pair's map answers again and goes last.
         assert_eq!(finder.find(near), Some(area));
         assert_eq!(held(&finder), [true, false]);
+        // Between the pairs no window has an area, and the map of every path is made.
+        assert_eq!(finder.find(Point::new(500.0, 50.0)), None);
+        assert!(finder.windows.is_empty());
+        let full_holds = |finder: &AreaFinder| finder.full.as_ref().map(|(map, _)| map.holds_sweep());
+        assert_eq!(full_holds(&finder), Some(true));
+        // Past its gap search's work limit that map stays, and windows are searched first.
+        finder.full.as_mut().unwrap().0.gaps_limited = std::sync::OnceLock::from(true);
+        assert!(finder.find(far).is_some());
+        assert_eq!((held(&finder), full_holds(&finder)), (vec![true], Some(false)));
     }
 
     /// A path with too many segments for a window's map, checked against the area of the last

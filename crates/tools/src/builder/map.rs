@@ -44,9 +44,10 @@ pub struct BuilderMap {
     pub gaps_limited: std::sync::OnceLock<bool>,
     /// The exact gap bridges used to build this arrangement, when made by its constructors.
     pub gap_report: Option<po::GapSearchReport>,
-    /// The sweep of the filled areas that the map's constructors made it from, which its face
-    /// merger takes. It can take more memory than the rest of the map. Empty with open paths,
-    /// with closed gaps, and after [`BuilderMap::release_sweep`]: the merger then sweeps `shapes`.
+    /// The sweep of the filled areas that the map's constructors made it from, which the merges of
+    /// its regions reuse. It can take more memory than the rest of the map. It is empty when the
+    /// map was made without one that fits `shapes` (as with open paths or closed gaps) or has let
+    /// go of it to save memory, and a merge then makes the sweep it needs itself.
     pub filled_sweep: po::FilledSweep,
 }
 

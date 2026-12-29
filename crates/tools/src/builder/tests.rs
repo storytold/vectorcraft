@@ -903,6 +903,25 @@ fn shape_builder_map_holds_the_sweep_its_merges_take() {
     assert!(!map.holds_sweep());
 }
 
+/// An option that puts the tool's map away takes its sweep too, unless a merge still has the map.
+#[test]
+fn shape_builder_option_releases_the_sweep_of_the_old_map() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    for shared in [false, true] {
+        t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+        assert!(t.cache.built.map.holds_sweep());
+        let merge = shared.then(|| Arc::clone(&t.cache.built.map));
+        t.set_option("highlightFill", &json!(true));
+        assert_eq!(t.cache.built.map.holds_sweep(), shared);
+        drop(merge);
+    }
+}
+
 /// Each closed path a merge changes keeps its lines outside the merged region where its curves
 /// cross themselves, and gets no lines of the other paths: three rings of six looped curves, each
 /// turned from the last, where three clicks one after another each merge a region (#12847).
