@@ -301,6 +301,9 @@
 //! `dropped-edit` also reads code that ships: an engine command that drops the error of an edit, which then
 //! leaves the art as it was without a reason ([`dropped_edit`]).
 //!
+//! `foreign-href` also reads code that ships: the link of an XML element read as the first `href` in any
+//! namespace, so an `xlink:href` before a plain `href` wins ([`foreign_href`]).
+//!
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
@@ -392,6 +395,7 @@ mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod foreign_href;
 mod hand_caption;
 mod held_wait;
 pub mod icons;
@@ -586,6 +590,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedEdit,
     DroppedNotes,
+    ForeignHref,
     EnglishLabel,
     IdleFrame,
     ComplexType,
@@ -687,6 +692,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedEdit,
         Rule::DroppedNotes,
+        Rule::ForeignHref,
         Rule::EnglishLabel,
         Rule::IdleFrame,
         Rule::ComplexType,
@@ -788,6 +794,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::ForeignHref => "foreign-href",
             Rule::EnglishLabel => "english-label",
             Rule::IdleFrame => "idle-frame",
             Rule::ComplexType => "complex-type",
@@ -1020,6 +1027,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::ForeignHref => {
+                "take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`, or look for an `href` whose `namespace()` is `None` first and for the XLink one after it"
+            }
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
@@ -1139,7 +1149,7 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-edit`,
-/// `dropped-notes` and `english-label`, which read the code that ships too.
+/// `dropped-notes`, `foreign-href` and `english-label`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1157,6 +1167,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedEdit
             | Rule::DroppedNotes
+            | Rule::ForeignHref
             | Rule::EnglishLabel
             | Rule::IdleFrame
     )
@@ -3893,6 +3904,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(dropped_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
