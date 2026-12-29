@@ -1883,7 +1883,7 @@ impl Builder<'_> {
                 self.warn(SPAN_STROKES_OVER_FILLS);
             }
         }
-        if spaces.is_none() || over.is_some_and(|(key, on_page)| self.type3_sizes.ink(key, on_page).is_some()) {
+        if spaces.is_none() || over.is_some_and(|(key, _)| self.type3_sizes.may_draw(key)) {
             self.note_left_out(g);
         }
     }

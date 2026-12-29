@@ -30,6 +30,8 @@ const MAX_READ_IN_ALL: usize = 50_000;
 /// glyph in a form as one of the 50,000 things it draws at most in a page's forms, so these leave most of
 /// them to the page. Glyphs past it join their line.
 const MAX_INKS_READ: usize = 1024;
+/// How far a level or upright hairline reaches from its centerline, in points: it is a device's pixel wide.
+const HALF_HAIRLINE: f64 = 0.1;
 /// The most elements of the outlines of glyphs kept per document. The boxes tell for the others.
 const MAX_KEPT_IN_ALL: usize = 1 << 20;
 /// The most pixels of a bitmap glyph read to find its ink; a larger one counts whole.
@@ -140,8 +142,17 @@ impl Type3Sizes {
     /// [read](Self::read_ink).
     pub(super) fn ink(&self, key: u128, on_page: Affine) -> Option<(Rect, Option<&BezPath>)> {
         let ink = self.inks.get(&key)?;
-        let bounds = on_page.transform_rect_bbox(ink.bounds?);
+        let mut bounds = on_page.transform_rect_bbox(ink.bounds?);
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            bounds = bounds.inflate(HALF_HAIRLINE, HALF_HAIRLINE);
+        }
         bounds.is_finite().then_some((bounds, ink.outline.as_ref()))
+    }
+
+    /// Whether the glyph with cache key `key` may draw something: it does, or it wasn't
+    /// [read](Self::read_ink).
+    pub(super) fn may_draw(&self, key: u128) -> bool {
+        self.inks.get(&key).is_none_or(|ink| ink.bounds.is_some())
     }
 }
 

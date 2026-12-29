@@ -1293,6 +1293,40 @@ fn a_type3_glyph_past_the_most_read_joins_its_line() {
     }
 }
 
+/// An upright hairline that a Type 3 glyph strokes over the see-through stroke of a span is over it.
+#[test]
+fn a_type3_hairline_over_a_see_through_stroke_of_a_span_is_over_it() {
+    // The hairline of the B is at 44.4 points, and the A is from 20 to 52 points.
+    let content = "0 0 0 RG 1 1 0.8 rg /G gs BT 1 w /F1 48 Tf 1 0 0 1 20 80 Tm /Span << /ActualText (A) >> BDC 2 Tr (A) Tj 0 Tr EMC \
+                   0 w /T3 48 Tf 1 0 0 1 30 80 Tm (B) Tj ET";
+    let look = |text: &str, filled: bool| (text.to_string(), filled);
+    assert_eq!(filled_with_type3_pen(content), [look("A", true), look("A", false), look("B", true)]);
+}
+
+/// A Type 3 space on a line left out after the most glyphs read warns, as it may paint.
+#[test]
+fn a_type3_space_left_out_past_the_most_glyphs_read_warns() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let pen = first_extra(1);
+    let space = pen + 3;
+    let objects = [type3_font(pen, 'B', 0.01, "300 0 m 300 700 l S"), type3_font(space, ' ', 600.0, "0 0 600 700 re f")].concat();
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let resources = format!(
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {pen} 0 R /T4 {space} 0 R >> /ExtGState << /G << /ca 1 /CA 0.5 >> >>"
+    );
+    // The glyphs read for the stroke of the A, then a span with more glyphs than wait for its end.
+    let content = format!(
+        "0 0 0 RG 1 1 0.8 rg /G gs BT 1 w /F1 48 Tf 1 0 0 1 20 340 Tm 4 Tc /Span << /ActualText (A) >> BDC 2 Tr (A) Tj 0 Tr EMC \
+         0 Tc /T3 48 Tf ({}) Tj /F1 20 Tf 1 0 0 1 20 160 Tm /Span << /ActualText (one two) >> BDC {} 0 -100 Td /T4 20 Tf <20> Tj EMC ET",
+        "B".repeat(1024),
+        "(x) Tj 0 0 Td ".repeat(16_384)
+    );
+    let page = PdfPage { resources, ..PdfPage::new(300.0, 420.0, &content) };
+    let report = import_with_report(&pdf_with(&[page], &extra, None), &ImportOptions::default()).unwrap();
+    let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+    assert_eq!(told, 1, "{:?}", report.warnings);
+}
+
 /// After a span reaches its glyph limit, a Type 3 space on a later line warns if it paints ink.
 #[test]
 fn a_type3_space_after_a_span_reaches_its_glyph_limit_warns_if_it_paints() {
