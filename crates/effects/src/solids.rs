@@ -521,7 +521,7 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
         let b = union_bounds(&shapes).ok_or_else(|| format!("{label} requires a group holding a shape with at least two anchors"))?;
         check_profiles(id, p, &shapes, b)?;
         check_solids(id, p, &shapes)?;
-        check_side_graphics(&mut symbols, n, id, p, &shapes)?;
+        check_mapped_graphics(&mut symbols, n, id, p, &shapes)?;
         return check_membrane_graphics(&mut symbols, n, id, p, &shapes);
     }
     let (path, rule) = object_profile(n, label)?;
@@ -539,7 +539,7 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
     let b = union_bounds(&shapes).ok_or_else(anchors)?;
     check_profiles(id, p, &shapes, b)?;
     check_solids(id, p, &shapes)?;
-    check_side_graphics(&mut symbols, n, id, p, &shapes)?;
+    check_mapped_graphics(&mut symbols, n, id, p, &shapes)?;
     check_membrane_graphics(&mut symbols, n, id, p, &shapes)
 }
 
@@ -580,38 +580,47 @@ fn check_membrane_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &
     Ok(())
 }
 
-/// An error when the graphics on the side of Extrude & Bevel `id` with parameters `p`, with the
-/// symbols of `doc`, are past their limits on the side of the solid of `shapes` that takes them
-/// ([`side_carrier`]): their art, or the parts they draw on its pieces
-/// ([`graphics::surface_parts`]), or when the object `n`'s surfaces can't be built at all. They are
-/// built as the art builds them ([`surfaces_with`]), so its pieces are the ones the art draws, cuts
-/// included. On Extrude & Bevel (Classic), the art Map Art places on walls and bevels must also fit
-/// ([`graphics::validate_unrolled_symbols`]). Without `doc` nothing is drawn, and nothing is checked.
-fn check_side_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
-    if symbols.document().is_none() {
+/// Check mapped graphics using the same placements the renderer produces. The front and back
+/// caps can draw separate copies for groups of solids with different opacity or blending modes.
+/// Extrude & Bevel also checks the pieces cut to carry graphics on its side. Classic Map Art
+/// checks its unrolled walls and bevels.
+fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
+    if symbols.document().is_none() || wireframe::wireframe_params(id, p) {
         return Ok(());
     }
-    let Some(b) = union_bounds(shapes) else { return Ok(()) };
-    let (parts, bounds) = solid_parts(shapes, b);
-    // Map Art unrolls its art onto walls and bevels; the caps draw it as it is.
     if id == CLASSIC_EXTRUDE && !surface_maps(p).is_empty() {
+        let Some(b) = union_bounds(shapes) else { return Ok(()) };
+        let (parts, bounds) = solid_parts(shapes, b);
         let options = vectorcraft_three_d::Extrude { map_surfaces: true, ..classic_extrude_options(p) };
         let unrolled: Vec<Option<Point>> = parts
             .iter()
             .flat_map(|(_, _, area, rule, _, _)| vectorcraft_three_d::extrude_surfaces(area, *rule, bounds, options).unwrap_or_default())
             .map(|s| (!matches!(s.kind, SurfaceKind::End(_))).then(|| graphics::map_art::flat_center(&s)))
             .collect();
-        graphics::validate_unrolled_symbols(symbols, p, &|surface| surface.checked_sub(1).and_then(|k| unrolled.get(k).copied().flatten()))?;
+        return graphics::validate_unrolled_symbols(symbols, p, &|surface| surface.checked_sub(1).and_then(|k| unrolled.get(k).copied().flatten()));
     }
-    if side_carrier(id, p, &parts, bounds).is_none() {
+    if !matches!(id, EXTRUDE | ROTATE) {
         return Ok(());
     }
-    graphics::validate_surface_symbols(symbols, p, PlanarFace::Side)?;
+    let graphics = mapped_graphics(p);
+    let mut side = false;
+    if id == EXTRUDE && graphics.iter().any(|g| g.face == PlanarFace::Side) {
+        let Some(b) = union_bounds(shapes) else { return Ok(()) };
+        let (parts, bounds) = solid_parts(shapes, b);
+        side = side_carrier(id, p, &parts, bounds).is_some();
+        if side {
+            graphics::validate_surface_symbols(symbols, p, PlanarFace::Side)?;
+        }
+    }
+    if !side && !graphics.iter().any(|g| matches!(g.face, PlanarFace::Front | PlanarFace::Back)) {
+        return Ok(());
+    }
     let fx = Effect { id: id.into(), params: p.clone(), visible: true };
     let mut dropped = false;
-    // Art that can't be built draws the source path, without the side's graphics.
     let built = surfaces_with(symbols, n, &fx, shapes, false, false, &mut dropped);
-    if dropped || built.is_none() {
+    // A profile with no painted solid has no caps to validate. A side carrier, if there is one,
+    // still has to build the pieces that carry its graphics.
+    if dropped || side && built.is_none() {
         return Err("The graphics are too complex: simplify the symbols' art".into());
     }
     Ok(())
@@ -2475,7 +2484,7 @@ fn graphic_art(
     bounds: Rect,
     caps: &[&Facet],
     opacity: f32,
-    elements: &mut usize,
+    (elements, dropped): (&mut usize, &mut bool),
 ) -> Vec<(PlanarFace, Arc<Node>)> {
     let list = graphics::mapped_graphics(p);
     if list.is_empty() || !takes_graphics(effect) {
@@ -2491,10 +2500,16 @@ fn graphic_art(
             } else {
                 vectorcraft_three_d::extrude_face_map(bounds, extrude_options(p), view, face)
             }?;
-            graphics::face_art(symbols, id, &list, (face, &map), bounds.center(), &on, elements).map(|mut art| {
-                art.opacity *= opacity;
-                (face, Arc::new(art))
-            })
+            match graphics::face_art(symbols, id, &list, (face, &map), bounds.center(), &on, elements) {
+                Ok(art) => art.map(|mut art| {
+                    art.opacity *= opacity;
+                    (face, Arc::new(art))
+                }),
+                Err(()) => {
+                    *dropped = true;
+                    None
+                }
+            }
         })
         .collect()
 }
@@ -2533,6 +2548,7 @@ fn placed_graphics(
     bounds: Rect,
     filled: &[Filled],
     per_member: bool,
+    dropped: &mut bool,
 ) -> Vec<Placement> {
     let mut groups: Vec<Vec<&Filled>> = vec![];
     for f in filled {
@@ -2558,7 +2574,7 @@ fn placed_graphics(
         let first = group.first().map_or(0, |f| f.at);
         let opacity = group.first().map_or(1.0, |f| f.opacity);
         let blend = group.first().map_or(BlendMode::Normal, |f| f.blend);
-        for (face, mut art) in graphic_art(symbols, id, effect, bounds, &caps, opacity, &mut elements) {
+        for (face, mut art) in graphic_art(symbols, id, effect, bounds, &caps, opacity, (&mut elements, dropped)) {
             if let Some(f) = group.iter().rev().find(|f| f.caps.iter().any(|c| c.end == Some(face))) {
                 Arc::make_mut(&mut art).blend = blend;
                 out.push((first, f.at, face, art));
@@ -2629,8 +2645,7 @@ fn surfaces_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile
 
 /// [`surfaces_for`], with `membrane` building Inflate's solids with their front and puffed back
 /// carrying the graphics ([`built_solids_cast`]), and setting `dropped` when those graphics, or the
-/// graphics on Extrude & Bevel's side, are past their limits on the pieces drawn and the solid that
-/// takes them draws without them.
+/// graphics on Extrude & Bevel's side or a planar cap, are past their limits and are omitted.
 fn surfaces_with(
     symbols: &mut SymbolArt<'_>,
     n: &Node,
@@ -2680,7 +2695,7 @@ fn surfaces_with(
                 out.push((s.scopes.as_slice(), Arc::new(art)));
             }
         }
-        let arts = placed_graphics(symbols, n.id, (ROTATE, &p), b, &filled, masks);
+        let arts = placed_graphics(symbols, n.id, (ROTATE, &p), b, &filled, masks, dropped);
         let out = with_graphics(out, 0, &arts);
         return Some((if masks { masked(n.id, out) } else { out.into_iter().map(|(_, s)| s).collect() }, built));
     }
@@ -2794,7 +2809,7 @@ fn surfaces_with(
                 (!caps.is_empty()).then_some(Filled { at, member: *shape, caps, opacity, blend, masked })
             })
             .collect();
-        placed_graphics(symbols, n.id, (&fx.id, &p), bounds, &filled, masks)
+        placed_graphics(symbols, n.id, (&fx.id, &p), bounds, &filled, masks, dropped)
     };
     // With the pieces of the cuts, solid colors under colored lights past MAX_FACE_COMPOSITES draw
     // as one composite each, so their surfaces draw whole (below).
