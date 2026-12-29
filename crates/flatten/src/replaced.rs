@@ -16,7 +16,7 @@ use super::{Arc, Document, Effect, FillRule, Node, NodeId, NodeKind, PathData, R
 /// The most work that one check of an output's pages takes: the anchors of the outlines it intersects
 /// and [`OUTLINE_WORK`] for each. Art left when it runs out counts as shown, so that no warning is
 /// missing.
-const MAX_PAGE_WORK: usize = 1 << 19;
+pub(super) const MAX_PAGE_WORK: usize = 1 << 19;
 
 /// What an outline adds to the work besides its anchors.
 const OUTLINE_WORK: usize = 16;
@@ -61,8 +61,20 @@ pub(super) struct ReplacedArt {
 
 impl ReplacedArt {
     /// Art that can paint anywhere in `bounds`.
-    fn within(bounds: Rect) -> Self {
+    pub(super) fn within(bounds: Rect) -> Self {
         Self { bounds, outlines: vec![] }
+    }
+
+    /// The bounds of the part inside all of the outlines, or a rectangle around it when they are too
+    /// complex to intersect. `None` when they have no part in common.
+    pub(super) fn shown_bounds(&self) -> Option<Rect> {
+        if self.outlines.is_empty() {
+            return Some(self.bounds);
+        }
+        self.outlines_by_complexity()
+            .into_iter()
+            .fold(ClippedPage::new(self.bounds), |shown, (outline, rule)| shown.clipped_by(outline, *rule))
+            .shown_bounds()
     }
 
     /// The area `path` fills by `rule`. `None` for an empty path.
@@ -86,7 +98,7 @@ impl ReplacedArt {
             return false;
         }
         let mut shown = ClippedPage::new(part);
-        for (outline, rule) in &self.outlines {
+        for (outline, rule) in self.outlines_by_complexity() {
             let cost = outline.anchor_count() + OUTLINE_WORK;
             if cost > *work || vectorcraft_doc::cancel::is_cancelled() {
                 return true;
@@ -99,10 +111,17 @@ impl ReplacedArt {
         }
         true
     }
+
+    /// Simple outlines come first so their shape can narrow the search when a later intersection fails.
+    fn outlines_by_complexity(&self) -> Vec<&(Arc<PathData>, FillRule)> {
+        let mut outlines: Vec<_> = self.outlines.iter().collect();
+        outlines.sort_by_key(|(outline, _)| outline.anchor_count());
+        outlines
+    }
 }
 
 /// Whether one of `pages` (anywhere when `None`) shows part of `art`, looked at with at most `work`.
-fn shown_on(art: &[ReplacedArt], pages: Option<&[Rect]>, mut work: usize) -> bool {
+pub(super) fn shown_on(art: &[ReplacedArt], pages: Option<&[Rect]>, mut work: usize) -> bool {
     art.iter().any(|art| match pages {
         None => art.shows_in(art.bounds, &mut work),
         Some(pages) => pages.iter().any(|page| art.shows_in(art.bounds.intersect(*page), &mut work)),

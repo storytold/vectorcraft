@@ -14512,6 +14512,7 @@ an opacity mask, effects, a fill or a stroke, except that flat art of clipped ob
 There is one more exception: when the topmost object of another group of objects that flatten together lies between two
 objects of this group in paint order and the two groups touch, this group stays whole in the place of its topmost object.
 The same goes for a knockout layer or group, and for one with Knockout Group off in a knockout group or page.
+Objects of a knockout page or group that flatten together knock each other out in the flat art as they do on the page.
 The place is also in a layer that prints, shows and is a template as that of the topmost object does. An object that
 blends with the art below it stays with that art in an isolated layer or group, and so does an object under art there that
 is not a target and blends with it. With `preserveAlpha`, an object that blends does not blend with targets that it is
@@ -14521,7 +14522,8 @@ topmost objects that have one flatten together, drawn over the fills and over th
 its own layers draw it (over nothing with `preserveAlpha`), and the others are flattened on their own. Objects over a fill
 or over art in its clip group or clipping layer flatten apart from the rest when that gives the topmost object a place
 below the fill. Flat art over a stroke or type frame of a clipping path, or over a look of a layer or group, that it does
-not have in it keeps its opacity, unless one of its objects blends or knocks out. Where only objects that are flattened
+not have in it keeps its opacity, unless one of its objects blends or knocks out art below it regardless of its own
+opacity. Where only objects that are flattened
 apart from it show, the flat art covers nothing, but an image in it that is not clipped covers its whole rectangle.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays

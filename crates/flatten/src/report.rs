@@ -547,7 +547,7 @@ fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId,
 /// do. Fails as [`report`] does.
 pub fn report_targets(doc: &Document, targets: Targets, groups: &HashMap<NodeId, LayerGroup>, o: &FlattenOptions) -> Result<FlattenReport> {
     let mut o = FlattenOptions { target_clip_layers: targets.clip_layers, ..o.clone() };
-    let layers = flattened_clip_layers(doc, &o.target_clip_layers, &targets.roots, &o)?;
+    let layers = flattened_clip_layers(doc, &o.target_clip_layers, &targets.roots, &o, None)?;
     let mut r = if layers.is_empty() {
         report_with_groups(doc, &targets.roots, groups, &o)?
     } else {
