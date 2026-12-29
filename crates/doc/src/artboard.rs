@@ -197,11 +197,11 @@ impl ArtboardSide {
 
 #[cfg(any(test, feature = "locked-artboard-count"))]
 thread_local! {
-    /// How many objects [`LockedArtboards::overlaps`] has measured on this thread.
+    /// How many objects [`LockedArtboards`] has measured on this thread.
     static LOCKED_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many objects [`LockedArtboards::overlaps`] has measured on this thread, for other crates'
+/// How many objects [`LockedArtboards`] has measured on this thread, for other crates'
 /// tests that count how often art is measured to find what a locked artboard holds (the
 /// `locked-artboard-count` feature, dev-dependencies only).
 #[cfg(any(test, feature = "locked-artboard-count"))]
