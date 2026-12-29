@@ -2874,7 +2874,9 @@ impl Clipboard {
                 out.relink.plate_names.insert(key.clone(), names);
             }
             let reuse_source = same_doc && rewritten.is_none();
-            let of_folder = if reuse_source { folders.of_folder(key, image_copies(&d.images, key)) } else { BTreeSet::new() };
+            // A key with only the preview does not take the place of a whole file.
+            let holds_as_much = |k: &&str| original.is_proxy() || d.images.get(*k).is_some_and(|held| !held.is_proxy());
+            let of_folder = if reuse_source { folders.of_folder(key, image_copies(&d.images, key).filter(holds_as_much)) } else { BTreeSet::new() };
             let made_again = if reuse_source && of_folder.is_empty() { folders.made_again(d, key, original) } else { None };
             let blob = made_again.as_ref().or(rewritten.as_ref()).unwrap_or(original);
             let final_mappings: Option<BTreeSet<_>> = used.mapped_images.get(key).map(|maps| {
