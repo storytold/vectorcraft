@@ -247,13 +247,13 @@ fn art_in_the_hole_of_another_layers_ring_does_not_overlap_it() {
     // A ring from 0 to 80 around a hole from 10 to 70, which the red square is in.
     let ring = in_group("MC1", "0 0 1 rg 0 0 80 80 re 10 5 60 70 re f*");
     let frame = in_group("MC1", "0 0 1 RG 4 w 5 3 70 75 re S");
-    let (kept, stacked) = (["A r", "A g", "B b", "B b"], ["B b", "B b", "A r", "A g"]);
-    for (over, red, order, warnings) in [(&ring, 20, stacked, 0), (&frame, 20, stacked, 0), (&ring, 5, kept, 1), (&frame, 5, kept, 1)] {
-        // B has to be below A for the green square, and by the boxes of the red one above it.
+    for (over, red, warnings) in [(&ring, 20, 0), (&frame, 20, 0), (&ring, 5, 1), (&frame, 5, 1)] {
+        // B has to be below A for the green square, and by the boxes of the red one above it. Where no order
+        // is right, B stays below A, as the layer that is painted first.
         let content = [below.as_str(), &square("MC0", 'r', red), over, &square("MC0", 'g', 110)].concat();
         let r = open(&file(&[&content], "", ""));
         let (art, notes) = drawn(&r);
-        assert_eq!(art, order, "{content}");
+        assert_eq!(art, ["B b", "B b", "A r", "A g"], "{content}");
         assert_eq!(notes.len(), warnings, "{content}: {notes:?}");
     }
 }
@@ -289,9 +289,9 @@ fn a_hidden_layer_past_the_limit_on_areas_keeps_the_order_of_the_shown_ones() {
 fn a_sublayer_goes_between_objects_painted_in_one_turn() {
     // The green square is over the first blue one, and the second blue one over the red square.
     let split = [square("MC1", 'b', 100), square("MC0", 'r', 10), square("MC0", 'g', 110), square("MC1", 'b', 20)].concat();
-    // The red square is over the first blue one too.
+    // The red square is over the first blue one too: the sublayer, which is painted first, stays below.
     let stuck = [square("MC1", 'b', 25), square("MC0", 'r', 10), square("MC0", 'g', 110), square("MC1", 'b', 20)].concat();
-    for (content, art, warnings) in [(&split, ["A r", "B b", "B b", "A g"], 0), (&stuck, ["A r", "A g", "B b", "B b"], 1)] {
+    for (content, art, warnings) in [(&split, ["A r", "B b", "B b", "A g"], 0), (&stuck, ["B b", "B b", "A r", "A g"], 1)] {
         let r = open(&file(&[content], "/Order [{0} [{1}]]", ""));
         assert_eq!(r.document.layers.len(), 1, "{content}: one layer holds the art");
         let (drawn, notes) = drawn(&r);
