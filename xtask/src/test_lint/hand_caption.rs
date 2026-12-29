@@ -15,6 +15,7 @@
 //! is the last expression of a closure or a block, or a caption that the two places write in different ways. A
 //! control that a function without a `ui` makes is found when `.show(ui)` or `ui.add(…)` gets it, but not when a
 //! block, a method or another function with the `ui` does.
+//! When a statement gives a local another value and shows it, the rule uses the value from before the statement.
 
 use super::double_borrow::has_left;
 use super::flow::{arguments, path_start, plain_let, receiver, unborrowed};
@@ -293,7 +294,10 @@ fn function_start(m: &[u8], open: usize) -> Option<usize> {
 fn has_text(m: &[u8], args: &[(usize, usize)]) -> bool {
     args.iter().any(|&arg| {
         let (from, to) = unborrowed(m, arg);
-        [&b"\""[..], b"tl!"].iter().any(|text| m[from..to].starts_with(text))
+        let text = &m[from..to];
+        text.starts_with(b"\"")
+            || text.starts_with(b"tl!")
+            || text.strip_prefix(b"r").is_some_and(|raw| matches!(raw.iter().find(|&&c| c != b'#'), Some(b'"')))
     })
 }
 
@@ -363,12 +367,12 @@ fn assigns(caption: &Caption<'_>, (from, to): (usize, usize), control: &Control)
     words(m, control.name.as_bytes(), from, to).into_iter().any(|at| {
         let end = at + control.name.len();
         let equals = skip_ws(m, end);
-        let value = (equals + 1, statement_end(m, equals + 1).min(to));
-        is_assignment(m, equals)
-            && holds_control(m, (at, end), &control.name, from)
-            && !caption.is_given_in(value)
-            && !caption.is_made_by_function(value)
-            && !control.goes_into(caption, value, from)
+        if !is_assignment(m, equals) || !holds_control(m, (at, end), &control.name, from) {
+            return false;
+        }
+        let block_end = enclosing_block(m, at).and_then(|(open, _)| matching(m, open)).unwrap_or(to).min(to);
+        let value = (equals + 1, statement_end(&m[..block_end], equals + 1));
+        !caption.is_given_in(value) && !caption.is_made_by_function(value) && !control.goes_into(caption, value, from)
     })
 }
 
@@ -488,7 +492,9 @@ fn gives_caption(caption: &Caption<'_>, open: usize) -> bool {
     let Some((first, rest)) = args.split_first() else { return false };
     let before = head[..head.len() - name.len()].trim_ascii_end();
     if before.ends_with(b".") {
-        return name == b"label" && caption.is(first);
+        return name == b"label"
+            && caption.is(first)
+            && !matches!(caption.follow((receiver(m, head.len() - name.len()).0, close + 1)), Fate::Relabeled);
     }
     if is_type(before.strip_suffix(b"::")) {
         let made = (path_start(m, head.len() - name.len()), close + 1);
@@ -648,14 +654,18 @@ mod tests {
             "whole(unit(\"px\"), a, value).show(ui);",
             "rows::whole::<u8>(&a, value)?.enabled(on).show(&mut *ui);",
             "if let Some(n) = off_for(whole(a, value), on).show(ui).value() { save(n); }",
+            "if (whole(a, value)).show(ui).changed() { save(); }",
             "Row::new().show(ui, |ui, _| { whole(a, value).show(ui); });",
             "ui.add(whole(a, value).enabled(on));",
             "let field = (whole(a, value));\n(field).show(ui);",
             "let field = whole(a, value).enabled(on);\nfield.show(ui);",
             "let field = whole(a, value);\nlet field = off_for(field.enabled(on), off);\nlet out = field.show(ui);",
             "let field = whole(a, value);\nui.add(field);",
+            "let field;\nfield = whole(a, value);\nfield.show(ui);",
             "let mut field = whole(a, value);\nif on { field = field.enabled(false); }\nfield.show(ui);",
             "let mut field = whole(a, value);\nif on { field = whole(a, 1); }\nfield.show(ui);",
+            "let mut field = whole(a, value);\nif on { field = whole(a, 1) } else { field = whole(a, 2); }\nfield.show(ui);",
+            "let title = \"Apply\";\nbutton_with_tip(title, a).show(ui);",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
         }
@@ -668,10 +678,13 @@ mod tests {
             "whole(b, value).show(ui);",
             "(whole(a, value),).show(ui);",
             "button_with_tip(\"Apply\", a).show(ui);",
+            "button_with_tip(r\"Apply\", a).show(ui);",
+            "button_with_tip(r#\"Apply\"#, a).show(ui);",
             "button_with_tip(tl!(name), a).show(ui);",
             "button_with_tip(\"Apply\", make_tip(a)).show(ui);",
             "let tip = make_tip(a);\nbutton_with_tip(tl!(name), tip).show(ui);",
             "whole(a, value).label(b).show(ui);",
+            "whole(a, value).label(a).label(b).show(ui);",
             "off_for(whole(a, value), on).label(b).show(ui);",
             "whole(a, value).show(other);\nTextField::new(b, bind).show(ui);",
             "Text::new(about(a)).show(ui);",
@@ -697,6 +710,7 @@ mod tests {
             "let size = Row::new().measure_in(ui, Proposal::Ideal, |ui, _| TextField::new(a, bind).show(ui));",
             "let size = TextField::new(a, bind).measure_in(ui, Proposal::Ideal);",
             "TextField::new(a, bind).label(b).show(ui);",
+            "TextField::new(b, bind).label(a).label(b).show(ui);",
             "off_for(TextField::new(a, bind), on).label(b).show(ui);",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
