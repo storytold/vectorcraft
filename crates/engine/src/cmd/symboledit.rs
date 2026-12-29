@@ -885,21 +885,29 @@ fn put_guides_back(from: &Node, to: &mut Arc<Node>) {
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
 /// an instance of the symbol itself. Reports whether pixel alignment moved geometry or rounded a painted stroke.
 pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<bool> {
-    let Some(se) = d.symbol_edit.clone() else { return Ok(false) };
+    let Some(snapped) = write_back(before, d, wrap)? else { return Ok(false) };
+    // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
+    super::brushsym::derive_variants(d, wrap)?;
+    Ok(snapped)
+}
+
+/// [`sync`] without the art of the symbol's variants. `None` when it writes nothing back.
+pub(super) fn write_back(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<Option<bool>> {
+    let Some(se) = d.symbol_edit.clone() else { return Ok(None) };
     // The layer's art: ruler guides on it and on its sublayers are not part of the symbol.
     let art = d.edit_layer_art(se.layer);
     let (Some(art), Some(index)) = (art, d.symbols.iter().position(|x| x.name == se.symbol)) else {
         d.symbol_edit = None;
         let _ = d.remove_edit_layer(se.layer);
-        return Ok(false);
+        return Ok(None);
     };
     // Entering, and edits that left the layer's art alone, write nothing.
     let (old, old_group) = match before.symbol_edit.as_ref().filter(|b| b.layer == se.layer) {
-        None => return Ok(false),
+        None => return Ok(None),
         Some(b) => match before.edit_layer_art(se.layer) {
             // Turning on Align to Pixel Grid writes the art back too, so the layer shows it snapped.
             Some(old) if same_art(&old, &art) && (before.symbol_pixel_aligned(&se.symbol) || !d.symbol_pixel_aligned(&se.symbol)) => {
-                return Ok(false);
+                return Ok(None);
             }
             old => (old.unwrap_or_default(), b.group),
         },
@@ -962,9 +970,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         e.changed = true;
         e.group = group;
     }
-    // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
-    super::brushsym::derive_variants(d, wrap)?;
-    Ok(snapped)
+    Ok(Some(snapped))
 }
 
 #[cfg(test)]
