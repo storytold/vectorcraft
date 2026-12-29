@@ -44,6 +44,7 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc};
 
+mod hidden;
 mod lost;
 mod masks;
 mod placed_rasters;
@@ -51,6 +52,7 @@ mod report;
 mod shadow_cache;
 #[cfg(test)]
 mod spots_tests;
+pub(super) use hidden::WrittenHidden;
 pub(super) use lost::{LostImages, any_undecodable};
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
@@ -1291,6 +1293,33 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
     v
 }
 
+/// [`replace_with_image`], with the members that the image does not show ([`hidden::image_members`])
+/// beside it after `prepare` ([`hidden::put_beside`]).
+fn replace_with_hidden_members(out: &mut Document, v: Node, mut image: Node, report: &mut FlattenReport, prepare: Prepare) -> Node {
+    let hidden::ImageMembers { members, below, .. } = hidden::image_members(&v);
+    if members.is_empty() {
+        return replace_with_image(v, image);
+    }
+    let enclosing = report.knocked_out;
+    report.knocked_out = v.knocks_out(enclosing);
+    // Keep a group when the image would take its place directly.
+    if !v.is_layer() && !is_container(&image) && (image.blend == BlendMode::Normal || v.has_default_transparency()) {
+        let blend = std::mem::take(&mut image.blend);
+        image = Node::group(out.alloc_id(), vec![Arc::new(image)]);
+        image.blend = blend;
+    }
+    let clip = v.clipping_path().cloned();
+    let mut replacement = replace_with_image(v, image);
+    // A layer's ruler guides already stay with the image.
+    let kept: BTreeSet<_> = replacement.children().into_iter().flatten().map(|c| c.id).collect();
+    let members = members.into_iter().filter(|c| !kept.contains(&c.id));
+    let mut members: Vec<_> = members.map(|c| prepare(out, &c, report).map_or(c, Arc::new)).collect();
+    let above = members.split_off(below.min(members.len()));
+    hidden::put_beside(out, &mut replacement, members, above, clip.as_deref());
+    report.knocked_out = enclosing;
+    replacement
+}
+
 /// `m` with `image` of its shadows and outer glows painted below its art: the image goes first in
 /// a plain group or a layer (after a layer's clipping path). Anything else, a clip group included,
 /// is grouped with the image under its id, name, visibility, lock and transparency, with the art in
@@ -1685,9 +1714,10 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
 
 /// Does `n` hold raster effects that `which` turns into images: its own, its fills' and strokes',
 /// its opacity mask's or (groups and layers) its members'? A clipping path counts by what it paints
-/// ([`clip_paint_needs`]). Hidden objects, template layers and disabled opacity masks aren't drawn.
+/// ([`clip_paint_needs`]). Template layers, disabled opacity masks and the hidden objects that the file
+/// leaves out ([`hidden::written`]) aren't drawn.
 fn needs(n: &Node, which: Which) -> bool {
-    n.visible && needs_shown(n, which)
+    hidden::written(n) && needs_shown(n, which)
 }
 
 /// [`needs`] of the root of a symbol's art or of an opacity mask's, which is drawn whatever its own
@@ -1722,9 +1752,10 @@ fn clip_paint_needs(clip: &Node, which: Which) -> bool {
             || n.appearance.items.iter().any(|i| !i.effects().is_empty())
             || n.extras().mask.is_some()
     };
-    if !clip.visible || !effected(clip) {
+    if !hidden::written(clip) || !effected(clip) {
         return false;
     }
+    let clip = if clip.visible { Cow::Borrowed(clip) } else { Cow::Owned(Node { visible: true, ..clip.clone() }) };
     let paint = clip.clip_paint();
     [paint.background, paint.fill, paint.stroke].into_iter().flatten().any(|mut part| {
         part.set_clipping_path(false);
@@ -1872,7 +1903,7 @@ fn walk(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node
         return None;
     }
     let checkpoint = report.checkpoint();
-    let result = walk_inner(out, n, report);
+    let result = hidden::prepared(out, n, |out, n| walk_inner(out, n, report));
     report.attribute_since(checkpoint, n);
     result
 }
@@ -1882,7 +1913,8 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !needs(n, which) {
         return None;
     }
-    if let Some(mut group) = separate_raster_type_clip(n, which).or_else(|| separate_raster_clip(n, which)) {
+    let separate = |n: &Node| separate_raster_type_clip(n, which).or_else(|| separate_raster_clip(n, which));
+    if let Some(mut group) = hidden::separated(n, separate) {
         effects::keep_knockout_element(n, report.knocked_out, &mut group);
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1984,7 +2016,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         if image_loses_blend(n) {
             report.record_blend_loss(out, &image);
         }
-        replace_with_image(v, image)
+        replace_with_hidden_members(out, v, image, report, walk)
     };
     walk_mask(out, &mut m, report);
     Some(m)
@@ -2020,7 +2052,7 @@ fn separate_raster_clip(n: &Node, which: Which) -> Option<Node> {
 /// Does the fill or stroke of the clipping path meet `placed` when it paints on its own?
 fn clip_paint_places(n: &Node, placed: impl FnMut(&Node) -> bool) -> bool {
     let Some(clip) = n.clipping_path().filter(|_| !effects::has_pathfinder(n)) else { return false };
-    if !n.visible || !clip.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+    if !hidden::written(n) || !hidden::written(clip) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return false;
     }
     // Look for Rasterize before copying the clipping path's painted parts.
@@ -2061,20 +2093,21 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// ([`effects::placed_image_group`]), and with other raster effects there, one image. Inside groups,
 /// layers and opacity masks, the members are looked at the same way, after the effects, fills and
 /// strokes of the group or layer itself ([`drawn_before_images`]), which stay live in a symbol and in
-/// what draws nothing ([`FlattenReport::groups_live`]). `None` when nothing in `n` changes; hidden
-/// objects and template layers stay as they are.
+/// what draws nothing ([`FlattenReport::groups_live`]). `None` when nothing in `n` changes; template
+/// layers and the hidden objects that the file leaves out stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let checkpoint = report.checkpoint();
     let live = report.groups_live;
     report.groups_live |= n.opacity <= 0.0;
-    let result = staged_inner(out, n, report);
+    let result = hidden::prepared(out, n, |out, n| staged_inner(out, n, report));
     report.groups_live = live;
     report.attribute_since(checkpoint, n);
     result
 }
 
 fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
-    if let Some(mut group) = separate_raster_type_clip(n, report.which).or_else(|| separate_staged_clip(out, n)) {
+    let separate = |n: &Node| separate_raster_type_clip(n, report.which).or_else(|| separate_staged_clip(out, n));
+    if let Some(mut group) = hidden::separated(n, separate) {
         effects::keep_knockout_element(n, report.knocked_out, &mut group);
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
@@ -2135,7 +2168,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
 
 /// Apply [`staged`] to the members of group or layer `n` and return `true` when one changes.
 /// The clipping path of a clip group defines the clip region, so stage only its opacity mask and
-/// only when it is visible.
+/// only when the file holds the clipping path.
 fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
     let clip_at = n.clipping_path_index();
     let clipped: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip_at.is_some())).cloned().collect();
@@ -2144,7 +2177,7 @@ fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) 
     let Some(members) = n.children_mut() else { return false };
     report.knocked_out = knocked_out;
     let mut changed = false;
-    if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| c.visible && c.extras().mask.is_some()) {
+    if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| hidden::written(c) && c.extras().mask.is_some()) {
         changed = staged_mask(out, Arc::make_mut(clip), report);
     }
     if let Some(mut ch) = staged_all(out, &clipped, report) {
@@ -2208,7 +2241,7 @@ fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenR
         }
     });
     v.blend = row_blend(n).filter(|_| image.blend == BlendMode::Normal).unwrap_or(v.blend);
-    let mut m = replace_with_image(v, image);
+    let mut m = replace_with_hidden_members(out, v, image, report, staged);
     staged_mask(out, &mut m, report);
     Some(m)
 }
@@ -2304,13 +2337,17 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
 /// [`replace_definitions`]. Only files reached by [`drawn_files`] are prepared.
 fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: impl Fn(&Node) -> bool, prepare: Prepare) -> Vec<(String, Node)> {
     let mut made = vec![];
-    let mut keys = out.placed_files_where(holds);
+    let mut keys = {
+        let _resources = WrittenHidden::in_resources();
+        out.placed_files_where(holds)
+    };
     if keys.is_empty() {
         return made;
     }
     // SVG Tiny has no masks.
     let drawn = drawn_files(out, !matches!(report.which, Which::Pixel { filters: false, .. }));
     keys.retain(|key| drawn.contains(key));
+    let _resources = WrittenHidden::in_resources();
     for key in keys {
         let Some(art) = out.placed_file_art(&key) else { continue };
         if let Some(art) = report.prepare_placed_file(&key, out, &art, prepare) {
@@ -2325,7 +2362,7 @@ fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: imp
 fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
     // The root of a definition or mask and a member of a blend can draw while hidden.
     fn placed_in(n: &Node, root: bool, masks: bool, keys: &mut Vec<String>) {
-        if !n.visible && !root || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        if !root && !hidden::written(n) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
             return;
         }
         if let NodeKind::PlacedDocument(p) = &n.kind {
@@ -2343,7 +2380,11 @@ fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
         }
     }
     let mut left = vec![];
-    for n in d.layers.iter().chain(d.patterns.iter().flat_map(|p| &p.art)) {
+    for n in &d.layers {
+        placed_in(n, false, masks, &mut left);
+    }
+    let _resources = WrittenHidden::in_resources();
+    for n in d.patterns.iter().flat_map(|p| &p.art) {
         placed_in(n, false, masks, &mut left);
     }
     for s in &d.symbols {
@@ -2395,6 +2436,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         }
     }
 
+    let _resources = WrittenHidden::in_resources();
     let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
     let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
     let symbols: Vec<Option<Arc<Node>>> =
@@ -2539,9 +2581,13 @@ pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> Flatten
 /// placed files, hold raster effects that `which` turns into images ([`needs`]).
 fn document_needs(doc: &Document, which: Which) -> bool {
     let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
+    if any(&doc.layers) {
+        return true;
+    }
+    let _resources = WrittenHidden::in_resources();
     let definitions = |d: &Document| d.symbols.iter().any(|s| needs_shown(&s.art, which)) || d.patterns.iter().any(|p| any(&p.art));
     let files = |d: &Document| !d.placed_files_where(|n| needs(n, which)).is_empty();
-    any(&doc.layers) || definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted) || files(mounted))
+    definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted) || files(mounted))
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
@@ -2652,6 +2698,16 @@ pub fn export_pdf_with_report(
     export_pdf_noting(doc, opts).map(|(r, _)| r)
 }
 
+/// The hidden objects that a PDF of `doc` with `opts` holds.
+pub(super) fn pdf_hidden_artwork(
+    doc: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<super::fileio::HiddenArtwork, vectorcraft_pdf::PdfError> {
+    use super::fileio::HiddenArtwork;
+
+    Ok(if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted })
+}
+
 /// Keep in `report` the resolution reductions of the images that the pages of a PDF with `opts` show:
 /// those of objects on the pages, and those in the symbols and patterns that the pages of `written`
 /// use. `written` is `doc` with its raster effects as images. An image that staging made for a symbol
@@ -2665,9 +2721,9 @@ fn keep_written_reductions(
     written: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(), vectorcraft_pdf::PdfError> {
-    use super::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, ids_with_masks, pdf::pdf_art, shown_art};
+    use super::fileio::{drawn_definitions, drawn_ids, ids_with_masks, pdf::pdf_art, shown_art};
 
-    let hidden = if vectorcraft_pdf::writes_hidden_layers(written, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+    let hidden = pdf_hidden_artwork(written, opts)?;
     // The pages write the objects within 1 pt of their area.
     let pages: Vec<Rect> = vectorcraft_pdf::page_art_areas(written, opts)?.iter().map(|r| r.inflate(1.0, 1.0)).collect();
     let (before, after) = (OnceCell::new(), OnceCell::new());
@@ -2700,6 +2756,7 @@ pub(super) fn export_pdf_noting(
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _written = WrittenHidden::enter(pdf_hidden_artwork(doc, opts)?);
     let left_out = LeftOut::so_far();
     let mut report = FlattenReport::new(Which::All, doc);
     // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.

@@ -768,15 +768,16 @@ pub fn checking_type_edges<T>(on: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// Text warnings for an output area, including text rasterized before its writer lays it out.
-pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> Vec<String> {
-    export_text_warnings_in(d, layers, Some(areas))
+/// `hidden`: the hidden objects the output holds.
+pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect], hidden: HiddenArtwork) -> Vec<String> {
+    export_text_warnings_in(d, layers, Some(areas), hidden)
 }
 
 /// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
 /// meaning a selected output with no regions: [`export_type_warnings`], with the Ruby readings
 /// left out to keep the layout bounded. The type in the symbols, patterns and scatter brushes
 /// that the art of placed documents draws counts for the omitted Ruby readings.
-pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
+pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Vec<String> {
     let _reads = d.nest_placed_reads();
     // Strokes in placed art draw with the brushes of their own file, and the documents placed in
     // the art of stored brushes are mounted too.
@@ -786,7 +787,7 @@ pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas:
         scoped
     });
     let mounted = scoped.as_ref().unwrap_or(d).with_placed_art();
-    type_warnings(Printed { check_ruby: true, ..Printed::new(&mounted) }, layers, areas)
+    type_warnings(Printed { check_ruby: true, hidden, ..Printed::new(&mounted) }, layers, areas)
 }
 
 /// The objects behind production findings. Resource art points to its first visible owner on
@@ -1197,7 +1198,8 @@ impl<'a> Printed<'a> {
     fn node_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, force_root: bool) {
         let written = match self.hidden {
             HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            // The layers of symbols, patterns and placed files are not layers of a PDF.
+            HiddenArtwork::PdfLayers => self.own && matches!(n.kind, NodeKind::Layer { .. }),
             HiddenArtwork::Included => true,
         };
         if (!n.visible && !force_root && !written) || n.is_template() {

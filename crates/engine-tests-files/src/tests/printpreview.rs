@@ -1275,6 +1275,31 @@ fn exports_report_ruby_left_out_in_a_type_frames_brush() {
     }
 }
 
+/// An export that keeps type on a hidden layer as an image says once that the type left ruby out.
+#[test]
+fn exports_that_keep_a_hidden_layer_report_ruby_left_out_in_its_images() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let label = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "A\nB\nC\nD"})).unwrap()["id"].as_u64().unwrap();
+    let blur = json!({"ids": [label], "item": null, "effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    s.execute("effect.apply", &blur).unwrap();
+    s.edit("Add more ruby than a layout sets", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(NodeId(label)).unwrap().kind else { panic!("not type") };
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 7, "abcd"); 18];
+        d.node_mut(NodeId(layer)).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    for (format, option) in [("svg", "hiddenLayers"), ("pdf", "createLayers")] {
+        for (keeps, reported) in [(false, 0), (true, 1)] {
+            let v = s.execute("document.export", &json!({"format": format, option: keeps})).unwrap();
+            let ruby = v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("Ruby readings were omitted")).count();
+            assert_eq!(ruby, reported, "{format}, {option} {keeps}: {}", v["warnings"]);
+        }
+    }
+}
+
 #[test]
 fn type_in_an_opacity_mask_prints_and_type_clipped_away_does_not() {
     let mut s = Session::new();
