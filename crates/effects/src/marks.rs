@@ -61,10 +61,10 @@ fn outer_marks(n: &Node) -> Option<(usize, usize)> {
     (at >= from).then_some((at, from))
 }
 
-/// The marks that the effect of `n` at `at` draws around `bounds`, with the id `id`.
-fn marks_around(n: &Node, at: usize, bounds: Rect, id: NodeId) -> Node {
+/// The marks that the effect of `n` at `at` draws around `bounds`, with the id of `n`.
+fn marks_around(n: &Node, at: usize, bounds: Rect) -> Node {
     let style = n.appearance.effects.get(at).and_then(|e| e.params.get("style")?.as_str().and_then(MarkStyle::parse)).unwrap_or_default();
-    TrimMarks::of(style).group(bounds, &mut || id)
+    TrimMarks::of(style).group(bounds, &mut || n.id)
 }
 
 /// The visual bounds of `art`, symbol instances measured by their art in `doc`.
@@ -87,9 +87,8 @@ pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
 /// type, and of a group or layer holding type, whose shapes no effect changes go around the type's
 /// own box, such as its area frame, as they do when it has no copies. A painted type path whose own
 /// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]). The marks
-/// have the id of `source`, or the id 0 when they are not told apart
-/// ([`vectorcraft_doc::NodeExtras::untold_marks`]), and `piece` is left without Crop Marks effects.
-/// `None` when there are no such marks or nothing to go around.
+/// have the id of `source` and its [`vectorcraft_doc::NodeExtras::untold_marks`], and `piece` is left
+/// without Crop Marks effects. `None` when there are no such marks or nothing to go around.
 pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
@@ -99,8 +98,11 @@ pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut N
         // The piece as each copy draws it.
         art_bounds(doc, &without_carried_marks(piece))
     };
-    let id = if source.extras().untold_marks { NodeId(0) } else { source.id };
-    Some(marks_around(source, at, bounds?, id))
+    let mut marks = marks_around(source, at, bounds?);
+    if source.extras().untold_marks {
+        marks.extras_mut().untold_marks = true;
+    }
+    Some(marks)
 }
 
 /// Draw the painted type paths in `piece`, the art of `source` that a Transform effect is about to
@@ -185,9 +187,21 @@ pub(crate) fn with_frame_marks(text: Node, frame: Arc<Node>) -> Node {
 /// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the
 /// marks share an id, which objects of a document never do. The two copies of a path that an effect
 /// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0
-/// and are not told apart. An object and its 3D art in a group that the art measures
-/// ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as well, and are no copy.
+/// and are not told apart, also once print gives them ids ([`untold_marked_copy`]). An object and its 3D
+/// art in a group that the art measures ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as
+/// well, and are no copy.
 fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
+    copy_and_marks(n).filter(|(_, marks)| !marks.extras().untold_marks)
+}
+
+/// The copy and its marks when `n` is a group that [`with_marks`] made of an object whose marks are not told
+/// apart from its shapes under the id that print gave it ([`vectorcraft_doc::NodeExtras::untold_marks`]).
+pub(crate) fn untold_marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
+    copy_and_marks(n).filter(|(_, marks)| marks.extras().untold_marks)
+}
+
+/// The two members of `n`, a group that [`with_marks`] made of a copy with an id and its marks.
+fn copy_and_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     if n.extras().measured_by_last {
         return None;
     }
@@ -413,7 +427,7 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let art = uncounted(|| if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() });
         art?.visual_bounds_with(&symbols)
     });
-    let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, n))?, n.id);
+    let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, n))?);
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.name = object.name.take();
@@ -491,6 +505,33 @@ mod tests {
                 copies += usize::from(is_marked_copy(c));
             });
             assert_eq!((marks, copies), (2, told), "id {id}, untold: {untold}");
+        }
+    }
+
+    /// The shadows in the copies that a first Transform effect makes turn with the copy that a second one
+    /// makes of them, also when print gives a group without an id an id of its own.
+    #[test]
+    fn shadows_in_copies_with_untold_marks_turn_with_a_second_transform() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for (id, untold) in [(7, false), (0, false), (7, true)] {
+            let mut n = Node::group(NodeId(id), vec![Arc::new(square.clone())]);
+            n.appearance.effects = vec![
+                effect("stylize.dropShadow", json!({"x": 7, "y": 3})),
+                effect(CROP_MARKS, json!({})),
+                effect("distort.transform", json!({"moveH": 200, "copies": 1})),
+                effect("distort.transform", json!({"rotate": 90, "copies": 1})),
+            ];
+            n.extras_mut().untold_marks = untold;
+            let art = crate::evaluate_container(None, &n).unwrap();
+            let mut offsets = vec![];
+            art.walk(&mut |c| {
+                for e in c.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow") {
+                    offsets.push(["x", "y"].map(|key| e.params[key].as_f64().unwrap().round() as i64));
+                }
+            });
+            offsets.sort_unstable();
+            assert_eq!(offsets, [[3, -7], [3, -7], [7, 3], [7, 3]], "id {id}, untold: {untold}");
         }
     }
 

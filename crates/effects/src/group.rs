@@ -4561,8 +4561,12 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
 /// The bounds of the shapes that a Shaper group draws in `piece`, the evaluated art of the group
 /// `source`, whose own fills or strokes paint: without the art of those, which has the group's id,
 /// in the art itself or in each copy that an earlier Transform effect made
-/// ([`crate::reshape::copied_container_art`]).
+/// ([`crate::reshape::copied_container_art`]). Marks that are not told apart from the shapes of a copy
+/// ([`vectorcraft_doc::NodeExtras::untold_marks`]) count, though they have the group's id too.
 fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<Rect> {
+    if let Some((copy, marks)) = crate::marks::untold_marked_copy(piece) {
+        return craft_geom::union_opt(faces_bounds(doc, source, copy), measured_bounds(doc, marks));
+    }
     let members = piece.children()?;
     if let Some(t) = crate::reshape::copied_container_raster_at(source) {
         let mut before = source.clone();
