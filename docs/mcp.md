@@ -19446,7 +19446,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   mode, which hides none of the art, exports and print do not change.
 - `isolationDimOpacity` (0–100%, 50 by default; changed from the Dim others control on the isolation mode bar): sets the
   opacity of non-isolated artwork in isolation mode in both Preview and Outline modes (0% skips drawing it, 100% draws it
-  without an extra dimming layer). In Preview mode, when `showClippedArtInIsolation` is on, the clipped-art overlay
+  without an extra dimming layer). The elements of a knockout group beside the isolated object knock out what is below
+  them by the same percentage, and the fill and stroke of a clipping path around the object are dimmed too. In Preview mode, when `showClippedArtInIsolation` is on, the clipped-art overlay
   outside the clipping paths also follows this setting (Outline mode draws isolated clip-group members without clipping
   and does not apply the clipped-art overlay).
 - `isolateActiveLayerWhenNothingSelected` (General › Enter Isolation Mode Isolates the Active Layer When Nothing Is
