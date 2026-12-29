@@ -127,6 +127,12 @@ fn groups_around<'n>(around: &[Flattened<'n>], hidden: &VecDeque<HiddenMember<'n
     groups
 }
 
+/// The groups around the member of a knockout group that is written next: the first of the `hidden`
+/// members when it has at most `elements` elements below it, or else the element that `around` is for.
+fn next_groups<'a, 'n>(hidden: &'a VecDeque<HiddenMember<'n>>, elements: usize, around: &'a Flattened<'n>) -> &'a [HeldGroup<'n>] {
+    &hidden.front().filter(|(below, ..)| *below <= elements).map_or(around, |(_, _, around)| around).groups
+}
+
 /// Does `n` have an SVG id, data, classes, events or attributes of other applications?
 fn has_own_attributes(n: &Node) -> bool {
     n.extras().attrs.as_deref().is_some_and(|a| {
@@ -720,9 +726,9 @@ const TINY_MASKS: &str = "SVG Tiny 1.2 has no masks: opacity masks are left out 
 /// What SVG loses of a link in art written whole inside another link ([`Writer::linked`]).
 const NESTED_LINKS: &str = "links inside linked symbols, placed files and live art are left out: SVG links can't be nested";
 
-/// What happens to the SVG id of a group that a mask around some of its members splits
-/// ([`Writer::enter_groups`]).
-const SPLIT_ID: &str = "groups that a knockout mask covers in part are written in parts: the SVG id is on the first part only";
+/// What happens to a group that a mask around some of its members splits ([`Writer::masked_elements`]).
+const SPLIT_GROUP: &str = "groups that a knockout mask covers in part are written in parts: each part has the group's data, classes and events, and an \
+     SVG id that is written gets a number after the first part";
 
 /// What a knockout group too large to mask is written as.
 const KNOCKOUT_SIZE: &str = "knockout groups with too many overlapping elements to mask are written as plain groups";
@@ -3007,6 +3013,9 @@ impl Writer<'_> {
         for (i, ((c, mid), (_, body, ..))) in all.iter().zip(own).zip(written).enumerate() {
             while open.last() == Some(&i) {
                 open.pop();
+                if common_groups(&groups, next_groups(&hidden, i, around(i))) > outside.len() {
+                    self.warn(SPLIT_GROUP);
+                }
                 self.enter_groups(&mut groups, &outside);
                 self.depth -= 1;
                 self.line("</g>");
@@ -3089,10 +3098,6 @@ impl Writer<'_> {
         }
         for group in groups.iter().skip(common) {
             self.layer_nest += usize::from(group.node.is_layer());
-            let has_svg_id = group.node.extras().attrs.as_deref().is_some_and(|a| a.svg_id.as_deref().is_some_and(|id| !id.is_empty()));
-            if has_svg_id && self.identified.contains(&group.node.id) {
-                self.warn(SPLIT_ID);
-            }
             let id = self.id_attr(group.node);
             let mark = if self.knockout_restores { KnockoutMark::Neutral.attr() } else { String::new() };
             self.line(&format!("<g{id}{mark}>"));

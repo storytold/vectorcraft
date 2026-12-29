@@ -1220,12 +1220,15 @@ fn has_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
 
 /// Does fill `i` of layer or group `n`, limited to closed subpaths, paint one? The evaluation of `n`
 /// tells which subpaths count: a member that a Pathfinder effect of its own closes does, and an open one
-/// that a geometry effect closes afterward does not.
+/// that a geometry effect closes afterward does not. When a generation limit refuses the evaluation,
+/// each closed member counts.
 fn paints_closed_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
     let mut own = n.clone();
     own.appearance.items = vec![i.clone()];
     own.appearance.contents_index = None;
-    let Some(art) = effects::evaluate_container(Some(doc), &own) else { return false };
+    let Some(art) = effects::evaluate_container(Some(doc), &own) else {
+        return effects::member_shapes(Some(doc), n).iter().any(|(path, _)| path.subpaths.iter().any(|sp| sp.closed));
+    };
     let mut found = false;
     effects::each_own_paint_art(&own, &art, &mut |_, painted| {
         painted.walk(&mut |c| {

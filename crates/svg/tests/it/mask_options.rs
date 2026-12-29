@@ -735,30 +735,33 @@ fn knockout_groups_come_back_in_clip_groups_and_symbols() {
     }
 }
 
-/// The data, classes, events and SVG id of the neutral groups in `n`, in order.
+/// The data, classes, events, SVG id and attributes of other applications of the neutral groups in
+/// `n`, in order.
 fn neutral_attributes(n: &Node) -> Vec<ObjectAttributes> {
     let mut out = vec![];
     n.walk(&mut |c| {
         if c.children().is_some() && c.knockout == Knockout::Neutral {
             let attrs = c.extras().attrs.as_deref().cloned().unwrap_or_default();
-            let ObjectAttributes { data, classes, events, svg_id, .. } = attrs;
-            out.push(ObjectAttributes { data, classes, events, svg_id, ..Default::default() });
+            let ObjectAttributes { data, classes, events, svg_id, foreign, .. } = attrs;
+            out.push(ObjectAttributes { data, classes, events, svg_id, foreign, ..Default::default() });
         }
     });
     out
 }
 
 /// A neutral group in a knockout group whose members are elements of that group keeps its data,
-/// class, event and SVG id: it is written around its members, with and without masks, and comes back
-/// neutral.
+/// class, event, SVG id and attribute of another application: it is written around its members, with
+/// and without masks, and comes back neutral.
 #[test]
 fn a_neutral_group_in_a_knockout_group_keeps_its_attributes() {
     let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+    let pen = ForeignAttribute { ns: "urn:plotter".into(), prefix: "p".into(), name: "pen".into(), value: "2".into() };
     let cases = [
         ObjectAttributes { data: vec![pair("kind", "pair")], ..Default::default() },
         ObjectAttributes { classes: vec!["shiny".into()], ..Default::default() },
         ObjectAttributes { events: vec![pair("onclick", "pick()")], ..Default::default() },
         ObjectAttributes { svg_id: Some("both".into()), ..Default::default() },
+        ObjectAttributes { foreign: vec![pen], ..Default::default() },
     ];
     for attrs in cases {
         for (opacity, hidden) in [(0.5, false), (1.0, false), (0.5, true)] {
@@ -853,13 +856,18 @@ fn a_neutral_group_goes_around_or_partly_into_a_shared_mask() {
         }
         assert_same_picture(&d, &back, &svg);
 
-        // Only the first part can have the SVG id.
-        let mut with_id = d.clone();
-        with_id.edit_nodes_where(|n| n.extras().attrs.is_some(), |n| n.edit_attrs(|a| a.svg_id = Some("both".into())));
-        let (svg, warnings) = export_with_report(&with_id, &ExportOptions::default());
-        assert_eq!(svg.matches(" id=\"both\"").count(), 1, "{svg}");
-        let split = warnings.iter().filter(|w| w.contains("written in parts")).count();
-        assert_eq!(split, pieces.len() - 1, "{warnings:?}");
+        // The second part gets an SVG id of its own, and a warning tells of the parts with or without ids.
+        for (svg_id, ids) in [(None, [None, None]), (Some("both"), [Some("both"), Some("both-2")])] {
+            let mut d = d.clone();
+            d.edit_nodes_where(|n| n.extras().attrs.is_some(), |n| n.edit_attrs(|a| a.svg_id = svg_id.map(Into::into)));
+            let (svg, warnings) = export_with_report(&d, &ExportOptions::default());
+            let (back, _) = import_with_report(&svg).unwrap();
+            let written = back.layers[0].children().and_then(|c| c.last()).map(|group| neutral_attributes(group)).unwrap();
+            let written: Vec<Option<&str>> = written.iter().map(|a| a.svg_id.as_deref()).collect();
+            assert_eq!(written, ids[..pieces.len()], "{svg}");
+            let split = warnings.iter().filter(|w| w.contains("written in parts")).count();
+            assert_eq!(split, pieces.len() - 1, "SVG id {svg_id:?}: {warnings:?}");
+        }
     }
 }
 
