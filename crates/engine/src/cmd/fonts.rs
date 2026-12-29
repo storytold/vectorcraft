@@ -651,7 +651,7 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
 /// besides, count, found as [`printed_art`] finds them for Print. `hidden` names the hidden objects
-/// the export writes anyway.
+/// the export writes anyway. The other warnings in `all` are kept.
 pub(super) fn drawn_preview_warnings(
     all: &[String],
     d: &Document,
@@ -662,7 +662,8 @@ pub(super) fn drawn_preview_warnings(
     drawn_preview_warnings_with_trace_views(all, d, extra, areas, hidden, None)
 }
 
-/// Counts previews in printed art and in the hidden source images the trace views draw.
+/// Recounts previews in printed art and in the hidden source images the trace views draw.
+/// Keeps the other file warnings.
 pub(super) fn drawn_preview_warnings_with_trace_views(
     all: &[String],
     d: &Document,
@@ -686,7 +687,9 @@ pub(super) fn drawn_preview_warnings_with_trace_views(
     let areas = areas.map(PrintAreas::Sheet);
     walk.children(&mounted.layers, areas.as_ref());
     walk.children(extra, areas.as_ref());
-    super::print::fallback_warnings(&walk.fallbacks.unwrap_or_default())
+    let mut warnings = super::print::fallback_warnings(&walk.fallbacks.unwrap_or_default());
+    warnings.extend(all.iter().filter(|w| !super::fileio::tells_of_previews(w)).cloned());
+    warnings
 }
 
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the

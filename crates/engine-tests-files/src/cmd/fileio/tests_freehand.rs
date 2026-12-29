@@ -568,7 +568,9 @@ fn embed_warns_and_leaves_the_black_fallback_when_a_gray_file_turns_up() {
     let r = s.execute("links.embed", &json!({"ids": linked_ids(&s)})).unwrap();
     assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
     assert_eq!(picture_colors(&s), vec![(Some(Paint::solid(Color::BLACK)), false); 2]);
-    assert!(linked_images(&s).iter().all(|im| im.link.is_none()));
+    let images = linked_images(&s);
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|im| im.link.is_none()));
 }
 
 #[test]
@@ -590,7 +592,7 @@ fn selecting_a_data_set_warns_of_the_gray_file_that_refuses_the_color() {
 }
 
 #[test]
-fn updating_a_canvas_picture_warns_of_the_color_left_off_in_a_symbol() {
+fn updating_a_canvas_picture_settles_the_color_of_a_distorted_picture_in_a_symbol() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::NodeId;
 
@@ -598,18 +600,23 @@ fn updating_a_canvas_picture_warns_of_the_color_left_off_in_a_symbol() {
     let red = Paint::solid(Color::rgb8(255, 0, 0));
     let mut s = open_colored(&dir, &red, false);
     let ids = linked_ids(&s);
+    s.execute("select.set", &json!({"ids": [ids[1]]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[50, 100], [80, 105], [90, 160], [45, 150]]})).unwrap();
     s.execute("symbol.new", &json!({"name": "Mark", "ids": [ids[1]]})).unwrap();
     s.edit("Clear Color", |d, _| {
         d.node_mut(NodeId(ids[0])).unwrap().extras_mut().colorize = None;
         Ok(())
     })
     .unwrap();
+    let corners = |s: &Session| s.doc().unwrap().doc.symbols.iter().find(|sym| sym.name == "Mark").unwrap().art.image_quad().unwrap();
+    let before = corners(&s);
 
     write_gray_with_alpha(&dir.join("logo.png"));
     let r = s.execute("links.update", &json!({"ids": [ids[0]]})).unwrap();
     assert_eq!(r["updated"], json!([ids[0]]));
     assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
     assert_eq!(picture_colors(&s)[1], (Some(Paint::solid(Color::BLACK)), false));
+    assert_eq!(corners(&s), before);
 }
 
 #[test]
@@ -633,15 +640,23 @@ fn write_gray_palette(file: &std::path::Path) {
 }
 
 #[test]
-fn a_gray_palette_with_solid_white_leaves_off_black_without_a_warning() {
-    use vectorcraft_color::{Color, Paint};
+fn a_gray_palette_with_solid_white_warns_when_black_is_a_spot_color() {
+    use vectorcraft_color::{Color, Paint, swatch::Swatch};
 
-    for black in [Color::Gray { k: 1.0 }, Color::cmyk(0.0, 0.0, 0.0, 1.0)] {
+    for (color, spot) in [(Color::Gray { k: 1.0 }, false), (Color::cmyk(0.0, 0.0, 0.0, 1.0), false), (Color::BLACK, true)] {
         let dir = vectorcraft_testkit::TempDir::new("freehand-gray-palette");
-        let mut s = open_colored(&dir, &Paint::solid(black), true);
+        let paint = Paint::Solid { color, swatch: spot.then(|| "Ink".into()), tint: 1.0 };
+        let mut s = open_colored(&dir, &paint, true);
+        if spot {
+            s.edit("Add Spot Swatch", |d, _| {
+                d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot });
+                Ok(())
+            })
+            .unwrap();
+        }
         write_gray_palette(&dir.join("logo.png"));
         let r = s.execute("links.update", &json!({})).unwrap();
-        assert_eq!(notes_of(&r, "logo.png"), 0, "{r}");
+        assert_eq!(notes_of(&r, "logo.png"), usize::from(spot), "{r}");
         assert_eq!(picture_colors(&s), vec![(None, true); 2]);
     }
 }
@@ -706,15 +721,39 @@ fn an_export_warns_of_a_color_that_a_picture_found_later_does_not_take() {
 }
 
 #[test]
+fn an_export_warns_once_of_color_left_off_inside_a_placed_document() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-placed-export-alpha");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let placed = dir.join("mark.vectorcraft");
+    s.execute("document.save", &json!({"path": placed})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let r = s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
+    assert_eq!(r["linked"], true, "{r}");
+    write_gray_with_alpha(&dir.join("logo.png"));
+    let r = s.execute("document.export", &json!({"format": "png", "path": dir.join("out.png")})).unwrap();
+    assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+}
+
+#[test]
 fn printing_warns_once_of_a_color_that_a_picture_found_later_does_not_take() {
     use vectorcraft_color::{Color, Paint};
+    use vectorcraft_engine::cmd::print::{PreviewArtCache, preview_with_art};
 
     let dir = vectorcraft_testkit::TempDir::new("freehand-print-alpha");
     let red = Paint::solid(Color::rgb8(255, 0, 0));
     let mut s = open_colored(&dir, &red, false);
     write_gray_with_alpha(&dir.join("logo.png"));
+    let r = s.execute("print.preview", &json!({})).unwrap();
+    assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+    let mut cache = PreviewArtCache::default();
     for format in ["pdf", "postscript"] {
-        let r = s.execute("file.print", &json!({"format": format})).unwrap();
+        let params = json!({"format": format});
+        let r = s.execute("file.print", &params).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+        let preview = preview_with_art(&s, &params, &mut cache).unwrap();
+        assert_eq!(notes_of(&preview.0, "logo.png"), 1, "{}", preview.0);
+        let r = s.execute_print_preview(&params, &preview).unwrap();
         assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
     }
 }

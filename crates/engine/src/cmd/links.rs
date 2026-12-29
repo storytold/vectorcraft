@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. A color file keeps its own colors. A file with a palette of grays or a gray PSD with pixels stored in RGB keeps its own look and warns if it leaves off see-through white or a color other than black. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with an alpha channel that does not take the color given to its image before the file was read, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
+            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays, gray PSDs, and gray TIFFs with extra channels have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
             has_doc,
             update
         ),
@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Image",
             [],
             None,
-            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. Color Settings' policies apply to the pixels, as file.place applies them to an embedded image. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
+            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. If the linked file was never read, the new pixels take the image's color as described by links.update, with the same warning. Color Settings' policies apply to the pixels, as file.place applies them to an embedded image. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview; color or see-through white left off as in links.update; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             replace_embedded
         ),
@@ -1543,7 +1543,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
             }
         },
     );
-    if keys.is_empty() && svg_candidates.is_empty() {
+    if keys.is_empty() && svg_candidates.is_empty() && decoded.primary_notes.notes.is_empty() {
         return (Cow::Borrowed(d), vec![]);
     }
     let mut recovered = BTreeMap::new();
@@ -1584,13 +1584,12 @@ pub(super) fn output_linked_images_with_cache<'a>(
     let hashes = std::mem::take(&mut decoded.key_hashes);
     decoded.svg_plate_checks.retain(|(key, _), verified| *verified || hashes.get(key) != Some(&None));
     let mut out = Cow::Borrowed(d);
-    let mut warnings = vec![];
+    let mut notes = std::mem::take(&mut decoded.primary_notes);
     if !recovered.is_empty() || !svg_candidates.is_empty() {
         let doc = out.to_mut();
         editing_brush_art(doc, |doc| {
             // SVG hrefs for the exported document can follow a readable source independently
             // of the verified pixels used for output.
-            let mut notes = ProfileNotes::default();
             let mut printed = match art {
                 OutputArt::Print(notes) => Some(notes.borrow_mut()),
                 _ => None,
@@ -1604,9 +1603,6 @@ pub(super) fn output_linked_images_with_cache<'a>(
                 decoded,
                 printed.as_deref_mut().unwrap_or(&mut notes),
             );
-            if !matches!(art, OutputArt::Editable { image_warnings: false }) {
-                warnings.extend(notes.warnings());
-            }
             let update_masks = !recovered.is_empty();
             for (key, recovered) in recovered {
                 if recovered.unread {
@@ -1618,6 +1614,12 @@ pub(super) fn output_linked_images_with_cache<'a>(
                 super::refresh_color_masks(None, doc);
             }
         });
+    }
+    let mut warnings = vec![];
+    if search == OutputSearch::Primary {
+        decoded.primary_notes = notes;
+    } else if !matches!(art, OutputArt::Editable { image_warnings: false }) {
+        warnings = notes.warnings();
     }
     if search != OutputSearch::Primary && !keys.is_empty() {
         let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
@@ -1945,6 +1947,8 @@ type SvgPlateCheck = (String, SvgSourceIdentity);
 pub(super) struct OutputImageCache {
     candidates: BTreeMap<String, Option<Arc<DecodedOutputImage>>>,
     bytes_left: usize,
+    /// Warnings held until the copy pass so each file is reported once.
+    primary_notes: ProfileNotes,
     /// The result of reading each main file for SVG, including files that failed to decode
     /// or were too large to keep in the decoded cache.
     svg_reads: Option<BTreeMap<String, Option<String>>>,
@@ -1961,6 +1965,7 @@ impl OutputImageCache {
         Self {
             candidates: BTreeMap::new(),
             bytes_left: 64 << 20,
+            primary_notes: ProfileNotes::default(),
             svg_reads: None,
             svg_dcs_sources: BTreeMap::new(),
             svg_plate_checks: BTreeMap::new(),
@@ -1973,9 +1978,10 @@ impl OutputImageCache {
     }
 
     /// Drop decoded pixels while nested placements run their own recovery.
-    /// Keep the SVG fingerprints and plate checks for subsequent href resolution.
+    /// Keep the color warnings and SVG checks for the copy pass.
     pub(super) fn finish_primary(&mut self) {
         *self = Self {
+            primary_notes: std::mem::take(&mut self.primary_notes),
             svg_reads: self.svg_reads.take(),
             svg_dcs_sources: std::mem::take(&mut self.svg_dcs_sources),
             svg_plate_checks: std::mem::take(&mut self.svg_plate_checks),
@@ -3191,7 +3197,12 @@ impl<'a> LinkColors<'a> {
         let paint = n.extras().colorize.as_deref()?;
         if self.source.is_some_and(|source| source.alpha) && !colorizes_transparency_with(paint, |name| self.spots.contains(name)) {
             Some(REFUSED_COLOR)
-        } else if self.source.is_none() && self.img.gray && (!n.colorize_opaque() || !paint.color().is_some_and(is_process_black)) {
+        } else if self.source.is_none()
+            && self.img.gray
+            && (!n.colorize_opaque()
+                || !matches!(paint, Paint::Solid { color, swatch, .. }
+                    if is_process_black(*color) && !swatch.as_ref().is_some_and(|name| self.spots.contains(name))))
+        {
             Some(GRAY_IN_RGB)
         } else {
             None
@@ -3297,9 +3308,9 @@ fn install_with(
     let keep = |to: ClipTo, held: bool| if unembed { unembed_clip(to, held) } else { to };
     let new_pt = super::place::pt_per_px(img.ppi);
     let source = img.blob.gray_source();
-    let alpha = source.is_some_and(|source| source.alpha);
+    let needs_spots = source.map_or(img.gray, |source| source.alpha);
     let spots = OnceCell::new();
-    if alpha && ids.iter().filter_map(|id| d.node(*id)).any(awaits_file_color) {
+    if needs_spots && ids.iter().filter_map(|id| d.node(*id)).any(awaits_file_color) {
         spots.get_or_init(|| spot_names(d));
     }
     let empty = BTreeSet::new();
@@ -3315,7 +3326,7 @@ fn install_with(
             if let NodeKind::Image(im) = &n.kind
                 && pick(n)
             {
-                if alpha && awaits_file_color(n) {
+                if needs_spots && awaits_file_color(n) {
                     spots.get_or_init(|| spot_names(d));
                 }
                 if !old.contains_key(&im.key) {
@@ -6195,7 +6206,11 @@ impl EmbedRead {
 fn made_of(made: &MadeImages, img: &RasterImage) -> Option<EmbeddedImage> {
     let same = |own: &RasterImage| own.ppi == img.ppi && own.clip == img.clip && own.icc_left_out == img.icc_left_out;
     let own = made.get(&img.key)?.iter().find(|(own, _)| same(own));
-    own.map(|(_, made)| made.clone())
+    own.map(|(_, made)| {
+        let (mut image, note) = made.clone();
+        image.gray = img.gray;
+        (image, note)
+    })
 }
 
 /// The objects `links.embed` with `p` embeds in the document of `st`, whose art is `doc`

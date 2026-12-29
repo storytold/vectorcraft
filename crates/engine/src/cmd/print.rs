@@ -267,7 +267,7 @@ struct CachedPreviewArt {
     changed_plates: BTreeSet<vectorcraft_doc::NodeId>,
     /// The fonts the document was laid out in ([`Document::type_measured`]).
     type_measured: u64,
-    art: Arc<Document>,
+    art: PreparedPrintArt,
     files: Arc<super::links::OutputFiles>,
 }
 
@@ -392,7 +392,7 @@ impl PreviewArtCache {
 
     #[cfg(test)]
     pub(crate) fn prepared_art(&self) -> Option<Arc<Document>> {
-        self.prepared.as_ref().map(|art| art.art.clone())
+        self.prepared.as_ref().map(|art| art.art.doc.clone())
     }
 
     #[cfg(test)]
@@ -405,7 +405,7 @@ impl PreviewArtCache {
         self.prepared.as_ref().is_some_and(|art| !art.files.is_empty())
     }
 
-    fn art(&mut self, state: &crate::DocState, layers: PrintLayers, changed_plates: &BTreeSet<vectorcraft_doc::NodeId>) -> Arc<Document> {
+    fn art(&mut self, state: &crate::DocState, layers: PrintLayers, changed_plates: &BTreeSet<vectorcraft_doc::NodeId>) -> PreparedPrintArt {
         if let Some(cached) = &self.prepared
             && cached.matches_document(state)
             && cached.layers == layers
@@ -415,7 +415,6 @@ impl PreviewArtCache {
             return cached.art.clone();
         }
         let (art, files) = super::links::OutputFiles::capture(|| full_print_art(state, layers));
-        let art = Arc::new(art);
         self.link_check = None;
         self.prepared = Some(CachedPreviewArt {
             document: (state.uid, state.revision),
@@ -431,8 +430,17 @@ impl PreviewArtCache {
     }
 }
 
+/// Artwork prepared for a print preview, with warnings from reading its linked files.
+#[derive(Clone, Debug)]
+pub struct PreparedPrintArt {
+    /// The document the sheets draw.
+    pub doc: Arc<Document>,
+    /// The warnings for the colors that linked files left off.
+    color_notes: Vec<String>,
+}
+
 /// The print preview and the prepared artwork used for its sheet layout.
-pub type PreviewArtwork = (Value, Arc<Document>);
+pub type PreviewArtwork = (Value, PreparedPrintArt);
 
 pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<PreviewArtwork> {
     // A preview that fails leaves no images to check.
@@ -458,7 +466,7 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
         return Ok(Value::Null);
     }
     // Baking the art for printing keeps its swatches, which the inks come from, so the cached art is enough.
-    let (inks, _) = vectorcraft_pdf::document_inks(&cache.art(state, set.print_layers, &BTreeSet::new()), &set);
+    let (inks, _) = vectorcraft_pdf::document_inks(&cache.art(state, set.print_layers, &BTreeSet::new()).doc, &set);
     serde_json::to_value(inks).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -492,13 +500,14 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let flattener = super::printadvanced::flattener(C, &flattened, &s.prefs.flattener_presets)?;
     let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(C, e))?;
     let (laid, ppd) = laid_out(C, set.clone())?;
-    let full = match cache.as_deref_mut() {
+    let art = match cache.as_deref_mut() {
         Some(cache) => cache.art(state, laid.print_layers, &BTreeSet::new()),
-        None => Arc::new(full_print_art(state, laid.print_layers)),
+        None => full_print_art(state, laid.print_layers),
     };
+    let full = &art.doc;
     let _reads = full.use_prepared_placed_reads();
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
-    let doc = filled.as_ref().unwrap_or(&full);
+    let doc = filled.as_ref().unwrap_or(full);
     let (pv, fallback) = with_lobe_fallback(|| vectorcraft_pdf::preview_for_output(doc, &laid, postscript));
     let mut pv = pv.map_err(|e| pdf_error(C, e))?;
     if fallback {
@@ -530,6 +539,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
         warnings.push(super::rasterfx::UNDECODED.to_owned());
     }
     warnings.append(&mut pv.warnings);
+    warnings.extend(art.color_notes.iter().cloned());
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
     // What the job loses comes first, then the notes on the options.
@@ -542,7 +552,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     v["settings"] = to_json(&set)?;
     // Keep the resolved paper and unprintable edges together for preview consumers.
     v["layout"] = json!({"settings": to_json(&laid)?, "imageable": laid.imageable});
-    Ok((v, full))
+    Ok((v, art))
 }
 
 /// Read the paper settings from a preview, including the edges omitted when saving settings.
@@ -580,9 +590,9 @@ pub(super) fn preflight_context<'a>(
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
     let full = if let Some(cache) = cache {
         cache.invalidate_changed_links(Some(state));
-        (*cache.art(state, set.print_layers, changed_plates)).clone()
+        (*cache.art(state, set.print_layers, changed_plates).doc).clone()
     } else {
-        full_print_art(state, set.print_layers)
+        full_print_art_of(&state.doc, super::links::LinkBase::of(state), set.print_layers).0
     };
     let _reads = full.use_prepared_placed_reads();
     let filled = full.with_artboard_fills(0..full.artboards.len());
@@ -782,8 +792,9 @@ fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
     }
 }
 
-fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
-    full_print_art_of(&state.doc, super::links::LinkBase::of(state), which).0
+fn full_print_art(state: &crate::DocState, which: PrintLayers) -> PreparedPrintArt {
+    let (doc, color_notes) = full_print_art_of(&state.doc, super::links::LinkBase::of(state), which);
+    PreparedPrintArt { doc: Arc::new(doc), color_notes }
 }
 
 /// [`full_print_art`] of `doc`, whose links are looked for from `base`.
@@ -859,7 +870,7 @@ struct PrintRequest {
     /// The document's file and the file it was read from, which its links are looked for beside.
     link_paths: (Option<String>, Option<String>),
     /// The artwork of a confirmed Print dialog preview, printed as it is.
-    preview_art: Option<Arc<Document>>,
+    preview_art: Option<PreparedPrintArt>,
     set: PrintSettings,
     postscript: bool,
     spooler_copies: bool,
@@ -1079,7 +1090,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         }
     }
     let (full, color_notes) = match &preview_art {
-        Some(art) => (Cow::Borrowed(art.as_ref()), vec![]),
+        Some(art) => (Cow::Borrowed(art.doc.as_ref()), art.color_notes.clone()),
         None => {
             let base = super::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
             let (art, notes) = full_print_art_of(&source, base, set.print_layers);

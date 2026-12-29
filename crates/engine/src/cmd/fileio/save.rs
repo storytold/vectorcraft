@@ -975,7 +975,7 @@ fn numbered_in_document(note: String, board: usize) -> String {
 }
 
 /// Is `w` a warning that linked images or placed documents are output as their previews?
-fn tells_of_previews(w: &str) -> bool {
+pub(crate) fn tells_of_previews(w: &str) -> bool {
     use crate::cmd::{links, place::document};
     let Some(count) = w.split(' ').next().and_then(|n| n.parse().ok()) else { return false };
     let mut texts = Vec::new();

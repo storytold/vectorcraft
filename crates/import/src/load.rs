@@ -54,8 +54,9 @@ pub struct RasterImage {
     /// as Color Settings' CMYK policy has it (the engine's `ImagePolicies` sets it). `None` when
     /// no policy was applied: an object that shows another image already keeps what it has.
     pub embedded_profile: Option<bool>,
-    /// Only the engine's link readers set this when the file is black-and-white or gray
-    /// ([`super::freehand::is_gray`]). False also means the file was not checked.
+    /// The file this image was read from is black-and-white or gray, including a palette of grays
+    /// ([`super::freehand::is_gray`]), whatever pixels `blob` holds. The engine sets this for linked
+    /// files and for bytes that replace an image. False also means the file was not checked.
     pub gray: bool,
 }
 
@@ -342,7 +343,15 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
         None => match (kind == F::Tiff).then(|| vectorcraft_doc::cmyk::group3_tiff_rgba_within(bytes, most)).flatten() {
             Some(read) => {
                 let fax = read.map_err(err)?;
-                let gray = image::GrayImage::from_fn(fax.width(), fax.height(), |x, y| image::Luma([fax.get_pixel(x, y).0[0]]));
+                let (w, h) = fax.dimensions();
+                let mut pixels = fax.into_raw();
+                let len = pixels.len() / 4;
+                for i in 0..len {
+                    pixels[i] = pixels[4 * i];
+                }
+                pixels.truncate(len);
+                pixels.shrink_to_fit();
+                let gray = image::GrayImage::from_raw(w, h, pixels).ok_or_else(|| err("the image's size can't be read"))?;
                 image::DynamicImage::ImageLuma8(gray)
             }
             None => {
