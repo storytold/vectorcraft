@@ -3894,6 +3894,17 @@ mod tests {
         let save_then_package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "document.save"}, {"command": "file.package", "params": params}]});
         assert!(!with(save_then_package(json!({"folder": "/x"}))), "the redirected save gives each package its own name");
         assert!(with(save_then_package(json!({"folder": "/x", "name": "Fixed"}))), "an explicit name keeps the package folder fixed");
+        // The save may be of the document that a step before it made or activated.
+        let package = json!({"command": "file.package", "params": {"folder": "/x"}});
+        for (id, warned) in [("document.activate", true), ("file.new", true), ("file.recovery.restore", true), ("document.open", false)] {
+            let steps = json!([{"command": id}, {"command": "document.save"}, {"command": "document.activate", "params": {"index": 0}}, package]);
+            assert!(with(json!({"destinationFolder": "/out", "commands": steps})), "{id}, then back to the data sets' document");
+            let steps = json!([{"command": id}, {"command": "document.save"}, package]);
+            assert_eq!(with(json!({"destinationFolder": "/out", "commands": steps})), warned, "{id}, then a package");
+            let steps = json!([{"command": id}, {"command": "document.save"}]);
+            let close = json!({"destination": "saveAndClose", "destinationFolder": "/out", "commands": steps});
+            assert_eq!(with(close), warned, "{id}, then Save and Close");
+        }
     }
 
     /// For every engine command and param that name a write destination, the batch warns when the

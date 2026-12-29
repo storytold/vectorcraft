@@ -483,10 +483,13 @@ impl ExistingFile {
         use super::screens;
 
         let Some(possible) = screens::with_changed_presets(s, params, changes) else {
-            // An imported preset can give any format, any folder layout and, when the step names none, any folder.
+            // An imported preset can give any format, any folder layout and, when the step has no `folder`, any
+            // folder. A `folder` of the step wins over the preset's, also one that names none: no file is written then.
+            if params.get("folder").is_some() {
+                return self.is_written(params, 1..=3, &screens::writes_extension);
+            }
             let zip = params["zip"] == true;
-            let format = |ext: &str| if zip { ext == "zip" } else { screens::writes_extension(ext) };
-            return self.is_in(path_param(params, "folder").as_deref(), &(1..=3), &format);
+            return self.is_in(None, &(1..=3), &|ext| if zip { ext == "zip" } else { screens::writes_extension(ext) });
         };
         possible.iter().any(|params| {
             let (Ok(rows), Ok(depth)) = (screens::row_extensions(s, params), screens::folder_depth(params)) else { return false };
@@ -758,12 +761,13 @@ const CUT_EXPORT: &str = "cut.export";
 /// Whether an `action.batch` with params `p` plays on data sets of the open document in `s` and
 /// writes each data set to the same file. Save and Close saves the open document over its own file
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
-/// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
+/// first makes each data set's file the document's own and no step can switch to another document
+/// ([`saves_move_to_each_file`]). A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
 /// Documents, Export Cut File, Export CSS, Save Color Table, Unembed or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
 /// a Compare with Image step that gives a `diffPath`; a Package step that gives a `folder` (even an empty string),
-/// unless it uses the document's name and Override Save gives each data set its own document file;
+/// unless it uses the document's name and Override Save gives each data set its own document file in the same way;
 /// a Save step without a `path` when the document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
@@ -850,9 +854,12 @@ fn exports_font_file(id: &str) -> bool {
 
 /// Whether `steps` hold a Save, Save As or `document.save` step that Override Save points at each
 /// data set's own file in the destination folder (`redirected`). Such a step makes that file the
-/// document's own, so Save and Close then saves each data set to its own file.
+/// document's own, so Save and Close then saves each data set to its own file. Not when a step can
+/// make another document the active one: the save may then be that document's. The batch skips
+/// `document.open` steps.
 fn saves_move_to_each_file(steps: &[Value], redirected: bool) -> bool {
-    redirected && steps.iter().any(|c| retargeting_save(c, true))
+    let switches = |c: &Value| c["command"].as_str().is_some_and(|id| id != "document.open" && crate::action_art::changes_document(id));
+    redirected && steps.iter().any(|c| retargeting_save(c, true)) && !steps.iter().any(switches)
 }
 
 /// Whether step `c` is a Save, Save As or `document.save` that writes a file (its own `path`, or one
@@ -2945,6 +2952,8 @@ mod tests {
         let export = |name| json!({"command": "document.exportForScreens", "params": {"exportPreset": name}});
         let here = json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "folder": out.join("png").to_string_lossy()}});
         let zipped = json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "zip": true}});
+        let zipped_to =
+            |folder: Value| json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "zip": true, "folder": folder}});
         let cases: &[(&[Value], &str, bool)] = &[
             (&[export("New")], "Logo.png", false),
             (&[save("New", "png"), export("New")], "Logo.png", true),
@@ -2962,6 +2971,11 @@ mod tests {
             (&[import.clone(), here], "Logo.pdf", false),
             (&[import.clone(), zipped.clone()], "Logo.zip", true),
             (&[import.clone(), zipped], "Logo.pdf", false),
+            // The ZIP goes into the folder itself, and an empty or null folder of the step brings the data back.
+            (&[import.clone(), zipped_to(json!(folder))], "Logo.zip", true),
+            (&[import.clone(), zipped_to(json!(folder))], "png/Logo.zip", false),
+            (&[import.clone(), zipped_to(json!(""))], "Logo.zip", false),
+            (&[import.clone(), zipped_to(Value::Null)], "Logo.zip", false),
             // No step changes a built-in preset.
             (&[import, export("Print-Ready PDF")], "Logo.png", false),
         ];
