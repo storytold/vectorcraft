@@ -2446,9 +2446,31 @@ mod tests {
             assert!(s.doc().unwrap().doc.node(a).is_some_and(is_mesh), "{command}: the mesh stays");
             drop(web);
 
+            let _desktop = SaveLimits::set(None);
             run(&mut s, command, json!({}));
             let expanded = s.doc().unwrap().doc.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }));
             assert!(expanded, "{command}: the mesh is a group of pieces");
+        }
+    }
+
+    /// The pieces fit, but the outlines that the text then wraps around take the document past the limit.
+    #[test]
+    fn expansion_is_undone_when_text_wraps_take_the_document_past_the_save_limits() {
+        for command in ["object.mesh.expand", "object.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Area type", "area": {"width": 180, "height": 180}}));
+            let a = mesh(&mut s, 20.0);
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(a).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+            let NodeKind::Mesh(m) = &d.node(a).unwrap().kind else { panic!("a mesh") };
+            let pieces = m.pieces(8).iter().map(|p| p.pts.len()).sum::<usize>();
+            let _limits = SaveLimits::set(Some((usize::MAX, saved_size(d).1 + pieces)));
+            assert_eq!(mesh_budget(d).anchors, pieces, "{command}: the pieces fit");
+
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(error.to_string().contains(TOO_MANY_MESH_PIECES), "{command}: {error}");
+            assert!(s.doc().unwrap().doc.node(a).is_some_and(is_mesh), "{command}: the mesh stays");
         }
     }
 
