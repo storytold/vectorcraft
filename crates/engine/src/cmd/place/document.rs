@@ -868,6 +868,8 @@ pub(crate) fn own_key(d: &Document, s: &Source, link: &LinkInfo, replaced: impl 
 /// each folder, as [`own_key`] gives them: a document can store one key for them all. The first folder
 /// keeps the key, and the others get a copy of what is stored under it, with a preview made again from
 /// their file when it can be read. A file that is read and links to no file keeps one key.
+/// Each check for links and each preview made again takes one of [`MAX_PLACED_READS`] reads.
+/// When they run out, folders get separate keys without a check and keep the previews they have.
 /// The art of the stored brushes changes only when it is set on `d`
 /// ([`super::super::links::editing_brush_art`]).
 pub(crate) fn keep_folders_apart(d: &mut Document) {
@@ -880,15 +882,17 @@ pub(crate) fn keep_folders_apart(d: &mut Document) {
         }
     });
     // While a file is being read, the files placed in it are not read here.
-    let reads = READING.with_borrow(Vec::is_empty);
-    let holds_all = |p: &PlacedDocument| {
+    let mut remaining = if READING.with_borrow(Vec::is_empty) { MAX_PLACED_READS } else { 0 };
+    let mut holds_all = |p: &PlacedDocument| {
+        let Some(left) = remaining.checked_sub(1) else { return false };
+        remaining = left;
         let bytes = d.images.get(&p.key).and_then(|blob| full_bytes(p, blob));
         bytes.and_then(|bytes| read(p, &bytes)).is_some_and(|read| !links_files(&read))
     };
     let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut taken: HashSet<String> = HashSet::new();
+    let mut taken: HashSet<String> = folders.keys().map(|&key| key.to_owned()).collect();
     for (key, placed) in folders {
-        if placed.len() < 2 || (reads && holds_all(placed[0])) {
+        if placed.len() < 2 || holds_all(placed[0]) {
             continue;
         }
         let mut number = 2u32;
@@ -922,15 +926,16 @@ pub(crate) fn keep_folders_apart(d: &mut Document) {
             }
         },
     );
-    if reads {
+    if remaining > 0 {
         let own: BTreeSet<&String> = keys.keys().chain(keys.values().flat_map(BTreeMap::values)).collect();
-        preview_again(d, &own);
+        preview_again(d, &own, remaining);
     }
 }
 
 /// Make the previews of the placed documents of `keys` in `d` again from their files, in the active
-/// color settings. A file that can't be read with every file it links to keeps the preview it has.
-fn preview_again(d: &mut Document, keys: &BTreeSet<&String>) {
+/// color settings, using one of the `remaining` reads for each attempt. A file keeps its preview
+/// when the reads run out or when it can't be read with every file it links to.
+fn preview_again(d: &mut Document, keys: &BTreeSet<&String>, mut remaining: usize) {
     let mut first: BTreeMap<String, PlacedDocument> = BTreeMap::new();
     d.visit_placed(|_, p| {
         if keys.contains(&p.key) && !first.contains_key(&p.key) {
@@ -939,7 +944,11 @@ fn preview_again(d: &mut Document, keys: &BTreeSet<&String>) {
     });
     let active = cms::active();
     for (key, p) in first {
+        if remaining == 0 {
+            break;
+        }
         let Some(blob) = d.images.get(&key).cloned() else { continue };
+        remaining -= 1;
         let preview = full_bytes(&p, &blob).and_then(|_| current_preview(&p, &blob, &active));
         if let Some(preview) = preview {
             d.images.insert(key, with_preview(&blob, preview));
@@ -1055,19 +1064,16 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
 
 /// Whether `read`, `depth` files deep, shows every file that its art links to, and so do the files placed
 /// in it as deep as they are drawn, those in the art of the brushes, symbols and patterns it uses too
-/// ([`used_images`]). What only an unused brush, symbol or pattern links to does not count. `seen` tracks
-/// each file by key and link folder. More than [`MAX_PLACED_READS`] distinct pairs count as not whole.
+/// ([`used_images`]). What only an unused brush, symbol or pattern links to does not count. A used
+/// image with only a preview counts as missing. For a placed document, try to read its file when
+/// only a preview is stored, up to the drawing depth. At the drawing depth limit, a used placed
+/// document with only a preview counts as missing. `seen` tracks each placed file by key and link
+/// folder. More than [`MAX_PLACED_READS`] distinct pairs count as not whole.
 fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, String)>) -> bool {
     if read.is_stand_in() {
         return false;
     }
     let used = used_images(&read.doc, &read.art);
-    if unread_links(&read.doc) > 0 && read.doc.images.iter().any(|(key, blob)| blob.is_proxy() && used.contains(key)) {
-        return false;
-    }
-    if depth + 1 >= MAX_DEPTH {
-        return true;
-    }
     let mut placed = BTreeMap::new();
     let mut add = |n: &Node| {
         if let NodeKind::PlacedDocument(p) = &n.kind
@@ -1078,11 +1084,19 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, Stri
     };
     walk_with_masks(&read.art, &mut add);
     super::super::links::with_brush_art(&read.doc).visit_placed(|n, _| add(n));
+    let placed_keys: HashSet<_> = placed.keys().map(|(key, _)| key).collect();
+    let at_depth_limit = depth + 1 >= MAX_DEPTH;
+    if used.iter().any(|key| (at_depth_limit || !placed_keys.contains(key)) && read.doc.images.get(key).is_some_and(ImageBlob::is_proxy)) {
+        return false;
+    }
+    if at_depth_limit {
+        return true;
+    }
     placed.into_iter().all(|(file, p)| {
         if !seen.insert(file) {
             return true;
         }
-        let inner = || self::read(&p, &full_bytes_cached(&p, read.doc.images.get(&p.key)?)?);
+        let inner = || self::read(&p, &full_bytes(&p, read.doc.images.get(&p.key)?)?);
         seen.len() <= MAX_PLACED_READS && inner().is_some_and(|inner| is_whole(&inner, depth + 1, seen))
     })
 }
@@ -1924,7 +1938,7 @@ mod tests {
     use craft_geom::{Affine, Rect};
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::placed_document::{prime_with_inks, read, unread_links};
+    use vectorcraft_doc::placed_document::{MAX_DEPTH, prime_with_inks, read, unread_links};
     use vectorcraft_doc::{
         Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
     };
@@ -1992,5 +2006,46 @@ mod tests {
             let outer_read = prime_with_inks(&outer, bytes, None, (doc, art, frame));
             assert_eq!(is_whole(&outer_read, 0, &mut BTreeSet::new()), whole, "the file is placed in: {place}");
         }
+    }
+
+    #[test]
+    fn a_placed_document_with_only_a_preview_is_whole_while_its_file_can_be_read() {
+        use crate::tests_links::{Folder, RED, png, write};
+        use vectorcraft_doc::links::hash_bytes;
+
+        let _session = crate::Session::new();
+        let folder = Folder::new("is-whole-placed-preview");
+        let path = folder.file("inner.vectorcraft");
+        let bytes = vectorcraft_format::save_file(&Document::new(40.0, 20.0));
+        write(&path, &bytes);
+
+        let whole = |case: &str, depth| {
+            let mut inner = PlacedDocument {
+                link: LinkInfo::new(path.clone()),
+                key: format!("is-whole-placed-preview-inner-{case}"),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: PlacementOptions::default(),
+            };
+            inner.link.hash = Some(hash_bytes(&bytes));
+            let outer =
+                PlacedDocument { link: LinkInfo::new("outer.vectorcraft"), key: format!("is-whole-placed-preview-outer-{case}"), ..inner.clone() };
+            let mut doc = Document::new(40.0, 20.0);
+            let mut blob = ImageBlob::new("image/png", png(1, 1, RED));
+            blob.proxy = Some(blob.bytes.clone());
+            doc.images.insert(inner.key.clone(), blob);
+            let art = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(inner)));
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let read = prime_with_inks(&outer, Arc::new(vec![]), None, (doc, art, frame));
+            is_whole(&read, depth, &mut BTreeSet::new())
+        };
+        assert!(whole("present", 0));
+        assert!(!whole("present", MAX_DEPTH - 1));
+        std::fs::remove_file(&path).unwrap();
+        // The bytes read under the first key can stay in the cache.
+        assert!(!whole("missing", 0));
     }
 }
