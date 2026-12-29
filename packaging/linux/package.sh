@@ -8,6 +8,8 @@
 #   $DIST/vectorcraft-<version>-linux-<arch>.tar.gz    plain FHS-style tree (bin/, share/)
 #
 # Usage: packaging/linux/package.sh [--skip-build] [--formats "appimage deb rpm tar"] [--arch-tar-dir DIRECTORY]
+#                                   [--stage all|libraries|link|package|link-package]
+# --stage builds or packages a part of it (../build-stage.sh); the default does all of it.
 #
 # Cross-compiling (release.yml's linux-riscv64 job): set CROSS_ARCH (riscv64), CROSS_TARGET (the Rust
 # target), CROSS_COMPILE (the binutils prefix, for strip) and EMULATOR (e.g. qemu-riscv64, to
@@ -20,6 +22,8 @@
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
+# shellcheck source=../build-stage.sh
+. "$ROOT/packaging/build-stage.sh"
 HERE="$ROOT/packaging/linux"
 APP_ID=ai.storyteller.vectorcraft
 
@@ -35,10 +39,12 @@ while [[ $# -gt 0 ]]; do
       ARCH_TAR_DIR="$2"
       shift 2
       ;;
-    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
+    --stage) stage_select "${2:-}"; shift 2 ;;
+    -h | --help) sed -n '2,21p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+[[ "$SKIP_BUILD" = 0 || "$BUILD_STAGE" == all ]] || stage_die '--skip-build and --stage cannot be used together'
 
 ARCH="${CROSS_ARCH:-$(uname -m)}"
 case "$ARCH" in
@@ -74,14 +80,13 @@ if [[ "$IS_NIGHTLY" = 1 ]]; then
   # Nightly programs compile their fonts in and have no font folder.
   export VECTORCRAFT_EMBED_FONTS=1
 fi
-if [[ "$SKIP_BUILD" = 0 ]]; then
-  if [[ -n "${CROSS_TARGET:-}" ]]; then
-    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli --target "$CROSS_TARGET")
-  else
-    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli)
-  fi
-fi
 BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}$CARGO_PROFILE"
+if [[ "$SKIP_BUILD" = 0 ]]; then
+  STAGE_PROGRAMS=("$BIN/vectorcraft" "$BIN/vectorcraft-cli")
+  stage_build "linux-$ARCH-$CARGO_PROFILE" --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli \
+    ${CROSS_TARGET:+--target "$CROSS_TARGET"}
+fi
+if stage_ends_before_packaging; then exit 0; fi
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"

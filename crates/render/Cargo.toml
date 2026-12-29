@@ -24,6 +24,7 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 image = { workspace = true }
 craft-gif = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-memory = { workspace = true }
 jpeg-encoder = { workspace = true }
 craft-stream-codecs = { workspace = true }
 flate2 = { workspace = true }
