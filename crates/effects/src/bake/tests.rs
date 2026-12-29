@@ -8667,7 +8667,9 @@ fn brush_art_of_all_strokes_shares_one_limit() {
     e.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(copied_square(910, 1)) });
     let elsewhere = baker.bake(&e, square(60.0)).iter().map(Node::count).sum::<usize>();
     assert_eq!(art_left_out() - lost_here, 1);
+    let placed = baker.bake(&e, vec![Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY })]);
     made::LIMIT.set(before);
+    assert!(!matches!(placed[0].kind, NodeKind::SymbolInstance { .. }), "the symbols of the other document count: {placed:?}");
     assert!(counts[0] > 50, "{counts:?}");
     assert_eq!(counts, [counts[0], counts[0], 1, counts[0]], "only the copies of the second stroke don't fit");
     assert_eq!(measured, [counts[0]; 2], "measuring takes nothing");

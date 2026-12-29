@@ -805,10 +805,13 @@ mod tests {
         d.brush_plate = Some(BrushPlate::new(|_| {}, None));
         let square = |x: f64| {
             let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-            Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), look))
+            Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), look)
         };
+        // Its effect makes the baker draw the steps of the blend.
+        let mut key = square(0.0);
+        key.appearance.effects = vec![Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 1.0}), visible: true }];
         let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
-        let art = Node::new(NodeId(0), NodeKind::Blend { children: vec![square(0.0), square(20.0)], spec: Box::new(spec) });
+        let art = Node::new(NodeId(0), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(square(20.0))], spec: Box::new(spec) });
         let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
         let brushes = [Brush { name: "Blends".into(), kind }];
         let mut style = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);

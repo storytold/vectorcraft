@@ -29,9 +29,9 @@ pub struct BrushArtBaker {
 struct State {
     /// The document without its layers and brushes, to bake the pieces in, with the images made so far.
     doc: Document,
-    /// What tells the document that `doc` was made of ([`Self::is_of`]): its symbols' art, how many images
-    /// it had and its print plate.
-    of: (Vec<Arc<Node>>, usize, Option<vectorcraft_doc::BrushPlate>),
+    /// What tells the document that `doc` was made of ([`Self::is_of`]): its symbols' art, the keys of its
+    /// images and its print plate.
+    of: (Vec<Arc<Node>>, Vec<String>, Option<vectorcraft_doc::BrushPlate>),
     /// The symbols whose art needs baking, or shows one that does.
     symbols: HashSet<String>,
     left: Left,
@@ -133,7 +133,7 @@ impl State {
         }
         Self {
             symbols: drawn_symbols(&scratch, WRITTEN),
-            of: (doc.symbols.iter().map(|s| s.art.clone()).collect(), doc.images.len(), doc.brush_plate.clone()),
+            of: (doc.symbols.iter().map(|s| s.art.clone()).collect(), doc.images.keys().cloned().collect(), doc.brush_plate.clone()),
             doc: scratch,
             left: Left { art: ArtAllowance::new(vectorcraft_doc::live::max_generated()), symbol_nodes: vectorcraft_doc::MAX_SYMBOL_NODES },
             before: HashMap::new(),
@@ -144,7 +144,7 @@ impl State {
     fn is_of(&self, doc: &Document) -> bool {
         let (arts, images, plate) = &self.of;
         let same = |(art, s): (&Arc<Node>, &vectorcraft_doc::Symbol)| Arc::ptr_eq(art, &s.art);
-        arts.len() == doc.symbols.len() && arts.iter().zip(&doc.symbols).all(same) && *images == doc.images.len() && *plate == doc.brush_plate
+        arts.len() == doc.symbols.len() && arts.iter().zip(&doc.symbols).all(same) && images.iter().eq(doc.images.keys()) && *plate == doc.brush_plate
     }
 
     /// Does `piece` show a symbol whose art needs baking, or have an opacity mask with such art? Only

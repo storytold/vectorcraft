@@ -288,7 +288,6 @@ impl BrushCache {
     /// one checked last.
     pub(crate) fn forget_document(&mut self) {
         self.checked = (u64::MAX, 0);
-        self.plate_effects = Default::default();
     }
 }
 
