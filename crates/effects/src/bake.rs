@@ -3807,21 +3807,22 @@ fn knocked_out_in_definition(d: &Document, n: &Node) -> bool {
 /// elements of a knockout group there.
 fn definition_clip_elements(d: &Document) -> HashSet<NodeId> {
     /// Adds those in `art`, itself such an element when `on` is true. `defined`: `art` is not in a layer.
-    fn add(art: &Node, on: bool, defined: bool, out: &mut HashSet<NodeId>) {
+    fn add(art: &Node, on: bool, defined: bool, out: &mut HashSet<NodeId>, seen_masks: &mut HashSet<*const Node>) {
         if on && defined && art.clips() {
             out.insert(art.id);
         }
         let inside = art.knocks_out(on);
-        art.children().into_iter().flatten().for_each(|c| add(c, inside, defined, out));
-        if let Some(mask) = art.extras().mask.as_deref() {
-            add(&mask.art, false, true, out);
+        art.children().into_iter().flatten().for_each(|c| add(c, inside, defined, out, seen_masks));
+        if let Some(mask) = art.extras().mask.as_deref().filter(|mask| seen_masks.insert(Arc::as_ptr(&mask.art))) {
+            add(&mask.art, false, true, out, seen_masks);
         }
     }
     let mut out = HashSet::new();
+    let mut seen_masks = HashSet::new();
     let symbols = d.symbols.iter().map(|s| &s.art);
     let tiles = d.patterns.iter().flat_map(|p| &p.art);
-    symbols.chain(tiles).for_each(|art| add(art, false, true, &mut out));
-    d.layers.iter().for_each(|layer| add(layer, false, false, &mut out));
+    symbols.chain(tiles).for_each(|art| add(art, false, true, &mut out, &mut seen_masks));
+    d.layers.iter().for_each(|layer| add(layer, false, false, &mut out, &mut seen_masks));
     out
 }
 
