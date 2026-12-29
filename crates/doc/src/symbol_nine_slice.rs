@@ -1157,11 +1157,16 @@ impl Document {
     /// [`Self::place_symbol_art`] for writers that do not apply clipping
     /// ([`NineSliceMap::place_unclipped`]).
     pub fn place_symbol_art_unclipped(&self, name: &str, art: &Node, xf: Affine) -> Option<Node> {
+        self.place_symbol_art_unclipped_reserving(name, art, xf, |_| true)
+    }
+
+    /// Like [`Self::place_symbol_art_unclipped`], checking the caller's capacity for the objects that
+    /// the guides make ([`NineSliceMap::most_placed_unclipped`]) before placing them.
+    pub fn place_symbol_art_unclipped_reserving(&self, name: &str, art: &Node, xf: Affine, reserve_slices: impl FnOnce(u64) -> bool) -> Option<Node> {
         let boxes = self.symbol_boxes().quick();
-        match boxes.slice_map(name, xf).map(|m| m.unclipped()) {
-            Some(m) => (m.most_placed_with(art, &boxes) <= MAX_SYMBOL_NODES).then(|| m.place_with(art, &boxes)),
-            None => Some(transformed(art, xf)),
-        }
+        let Some(map) = boxes.slice_map(name, xf).map(|m| m.unclipped()) else { return Some(transformed(art, xf)) };
+        let most = map.most_placed_with(art, &boxes);
+        (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, &boxes))
     }
 }
 

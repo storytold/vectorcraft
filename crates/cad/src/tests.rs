@@ -3774,6 +3774,48 @@ fn an_envelope_writes_9_sliced_art_once() {
     assert_eq!([hatches(false), hatches(true)], [2, 2]);
 }
 
+/// A file placed at half its size that holds a stretched instance of a symbol whose gradient crosses
+/// its 9-slice guides is written with one hatch, as a file with the gradient's shape itself is.
+#[test]
+fn a_scaled_placed_file_writes_9_sliced_art_once() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let gradient = || {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+    };
+    let hatches = |key: &str, sliced: bool| {
+        let mut file = Document::new(200.0, 100.0);
+        let square = path(&mut file, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), gradient(), Paint::None, 0.0);
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(square) });
+        file.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let art = if sliced {
+            let xf = Affine::new([3.0, 0.0, 0.0, 1.0, 20.0, 40.0]);
+            Node::new(file.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf })
+        } else {
+            path(&mut file, shapes::rectangle(Rect::new(20.0, 40.0, 140.0, 80.0)), gradient(), Paint::None, 0.0)
+        };
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(art)]);
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("panel.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::scale(0.5),
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let d = doc_with(|d| {
+            d.images.insert(placed.key.clone(), blob);
+            vec![Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))]
+        });
+        kinds(&export(&d.with_placed_art(), &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!([hatches("dxf-placed-whole", false), hatches("dxf-placed-sliced", true)], [1, 1]);
+}
+
 /// The file of a CMYK image has the colors a fill of its inks has. An object that shows through
 /// the image's own profile has a file of its own, and so has a drawing with another profile, whose
 /// file would replace this one's in the same folder.

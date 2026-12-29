@@ -7012,24 +7012,35 @@ fn an_envelope_places_a_symbols_art_before_its_effects_bake() {
     assert!(near_rect(instance, art), "{instance:?}, not {art:?} as the art itself");
 }
 
-/// An envelope of a stretched instance of a symbol with 9-slice guides holds clipped cells for a
-/// writer that clips, and none for one that does not.
+/// A stretched instance of a symbol with 9-slice guides, in an envelope or with an effect of its own,
+/// becomes clipped cells for a writer that clips, and art without clips for one that does not.
 #[test]
-fn an_envelope_places_9_sliced_art_as_the_writer_draws_it() {
+fn reshaped_9_sliced_art_is_placed_as_the_writer_draws_it() {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
-    let sliced = NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::new([3.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
-    let mut d = doc_with(envelope(Node::new(NodeId(850), sliced), false));
-    let mut art = widened_square(900);
-    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
-    art.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
-    d.symbols.push(symbol("Wide", art));
-    d.set_symbol_nine_slice("Wide", Some(Default::default()));
-    for clips in [true, false] {
-        let out = bake_document_placing_symbols(&d, clips, WrittenLayers::default()).unwrap();
-        assert!(!is_live(&out, 870), "clips {clips}");
-        let mut clipped = false;
-        out.layers[0].walk(&mut |n| clipped |= n.clips());
-        assert_eq!(clipped, clips);
+    let sliced = |effects: Vec<Effect>| {
+        let kind = NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::new([3.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
+        let mut n = Node::new(NodeId(850), kind);
+        n.appearance.effects = effects;
+        n
+    };
+    let offset = fx("path.offsetPath", json!({"offset": 5.0}));
+    for (what, n) in [("in an envelope", envelope(sliced(vec![]), false)), ("with an effect", sliced(vec![offset]))] {
+        let mut d = doc_with(n);
+        let mut art = widened_square(900);
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+        art.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+        d.symbols.push(symbol("Wide", art));
+        d.set_symbol_nine_slice("Wide", Some(Default::default()));
+        let clipped = [true, false].map(|clips| {
+            let out = bake_document_placing_symbols(&d, clips, WrittenLayers::default()).unwrap();
+            let (mut clipped, mut live) = (false, false);
+            out.layers[0].walk(&mut |n| {
+                clipped |= n.clips();
+                live |= matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::SymbolInstance { .. });
+            });
+            (clipped, live)
+        });
+        assert_eq!(clipped, [(true, false), (false, false)], "{what}");
     }
 }
 
