@@ -185,13 +185,14 @@ impl Exporter<'_> {
     /// no inks for the paint to leave (ISO 32000-1, 11.7.4), so it knocks out, with a warning, where the
     /// file can't hold the mask that the other one is drawn through.
     #[inline(never)]
-    pub(super) fn open_to_overprints(&mut self, s: &Surface, n: &Node, page: Rect, whole: Whole) -> Whole {
+    pub(super) fn open_to_overprints(&mut self, s: &Surface, n: &Node, page: Rect, whole: Whole, knockout: bool) -> Whole {
         // Brush art or tiles that the paint around them marks to overprint do so whatever their own paints
         // are set to.
         let marked = self.keeps_inks_below() && self.holds_groups() && n.blend == BlendMode::Normal && n.opacity > 0.0;
         let grouped = n.opacity < 1.0 || (whole == Whole::Isolated && (n.blend != BlendMode::Normal || (marked && n.isolate)));
         let masked = !n.isolate && covers(s, page);
-        if !n.isolate && !masked && (whole == Whole::Open || n.blends_through_in(&self.symbols)) {
+        let isolates_without_mask = n.opacity < 1.0 || (whole != Whole::No && !(knockout && n.blend == BlendMode::Normal));
+        if !n.isolate && !masked && isolates_without_mask && (whole == Whole::Open || n.blends_through_in(&self.symbols)) {
             let mut open = n.clone();
             (open.opacity, open.blend, open.visible) = (1.0, BlendMode::Normal, true);
             if self.search_below(&open, Sought::Blending) {
