@@ -834,7 +834,7 @@ The rule scans the whole repository and the normal run fails on every hit, inclu
 
 `older` of the row lists the places that were there before the row and still have to change, with their number in each function. Do not add to it. When a change removes such a place, lower the number, or remove the entry when no place is left; the rule reports a number that is too high.
 
-A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
+A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The control can also be in a local that this statement shows, as in `let field = TextField::new(caption, …); field.show(ui);`, or in a local that is made from it, as in `let field = field.enabled(on);`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
@@ -845,6 +845,14 @@ A method row matches the name on every type, and so does a field assignment row:
 `app.run(id, params)` shows the error of an engine command in the status bar, and any refusal while a plug-in run holds the documents. The error that a command of the app gives itself is only returned. `app.run("ui.swatchOptions", params).ok();` then does nothing and shows nothing when the dialog can't open. Use `run_or_report(app, "ui.swatchOptions", params)` of `crates/ui-egui/src/panels.rs`, or `if let Err(e) = … { app.status(e); }`.
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
+
+### Params read inside an edit
+
+`Session::edit` ends typing in progress before it runs its closure. When `number_or(p, "rows", 1.0, C)?` inside the closure refuses the command, the typing has already become an undo step of its own. Read and check the params before the edit, and use the values inside it.
+
+`param-in-edit` reads the code of `crates/engine` that ships. It reports calls and method chains that use the JSON params when their errors leave the edit closure through a `?`, a `return` or the end of the closure. A chain such as `p.get("rows").map(parse_rows).transpose()?` can pass on a parser error. The rule follows a local that borrows or clones the JSON, and a local called `params` or like the parameter that a function makes from it. The local can be inside the closure or before the edit. It takes the result of a function whose name ends in `_param` or `_or`, or starts with `parse` or `checked`, as a checked value.
+
+The rule checks methods named `edit` or `edit_…` except those in `NO_EDIT` in `xtask/src/test_lint/param_in_edit.rs`. Add functions that run their closure after ending typing to `EDITS` in that file. `edit_counted`, `gradient::edit_characters` and their callers, including the freeform commands, can check the closure before ending typing. When an edit needs the JSON params inside its closure, write `// test-lint: allow param-in-edit <reason>` on the line above.
 
 ## Tests
 

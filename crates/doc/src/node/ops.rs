@@ -1290,7 +1290,17 @@ impl Node {
                             *h = (lin * h.to_point()).to_vec2();
                         }
                     }
-                    EnvelopeKind::TopObject { path, .. } => path.transform(a),
+                    EnvelopeKind::TopObject { path, corners, axes } => {
+                        // A move or a stretch along the page leaves the content as upright as it was: axes would
+                        // only turn it in the turned copies of a Repeat around the envelope.
+                        let turns = crate::live::envelope_frame(a) != Affine::IDENTITY;
+                        if sc.start_corner_axes && turns && axes.is_none() && corners.is_none() {
+                            *corners = crate::live::Coons::top_object_corners(path, None, None);
+                            *axes = Some(crate::live::CornerAxes::PAGE);
+                        }
+                        *axes = axes.map(|x| x.turned(a));
+                        path.transform(a);
+                    }
                     EnvelopeKind::Warp { .. } => {}
                 }
             }

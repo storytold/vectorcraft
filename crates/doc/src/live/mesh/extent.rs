@@ -5,7 +5,7 @@
 //! than [`TOLERANCE`]. A surface that would take more work than [`MOST_POINTS`] keeps the boxes of
 //! the pieces as they are by then, so the result holds the surface either way.
 
-use super::{Coons, EnvelopeKind, GradientMesh, envelope_grid, grid_len, grid_neighbors, warp_net};
+use super::{Coons, CornerAxes, EnvelopeKind, GradientMesh, envelope_grid, grid_len, grid_neighbors, warp_net};
 use craft_geom::{Affine, Point, Rect, Vec2};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -316,8 +316,8 @@ pub(in crate::live) fn surface_extent(kind: &EnvelopeKind, src: Rect, frame: Aff
             }
             patches_extent(down, across, us, vs, |r, c| smooth_net(down, across, points, r, c))
         }
-        EnvelopeKind::TopObject { path, corners } => {
-            let sides = Sides::new(&Coons::from_top_object(path, *corners)?, us, vs);
+        EnvelopeKind::TopObject { path, corners, axes } => {
+            let sides = Sides::new(&Coons::from_top_object_in(path, *corners, axes.and_then(CornerAxes::frame))?, us, vs);
             let whole = || std::iter::once(Cell { sides: &sides, across: [0, sides.us.len() - 1], down: [0, sides.vs.len() - 1] });
             extent(whole)
         }
@@ -385,7 +385,7 @@ mod tests {
         outline.push(Point::new(0.0, 60.0));
         let last = outline.len() as u32 - 1;
         let path = PathData { subpaths: vec![SubPath::polyline(&outline, true)] };
-        let kind = EnvelopeKind::TopObject { path, corners: Some([0, 2, 4, last]) };
+        let kind = EnvelopeKind::TopObject { path, corners: Some([0, 2, 4, last]), axes: None };
         // The tips lie between the places sampled here, so the surface is a little larger.
         assert_close("top object", &kind, [0.0, 1.0], [0.0, 1.0], 0.5);
         assert_close("top object", &kind, [0.2, 1.3], [-0.5, 0.8], 0.5);
@@ -401,7 +401,7 @@ mod tests {
         outline.extend((0..=n).map(|i| Point::new(100.0 - along(i), 60.0 + wave(i))));
         let corners = [0, n as u32, n as u32 + 1, 2 * n as u32 + 1];
         let path = PathData { subpaths: vec![SubPath::polyline(&outline, true)] };
-        let kind = EnvelopeKind::TopObject { path, corners: Some(corners) };
+        let kind = EnvelopeKind::TopObject { path, corners: Some(corners), axes: None };
         let got = surface_extent(&kind, Rect::new(0.0, 0.0, 100.0, 60.0), Affine::IDENTITY, [0.0, 1.0], [0.0, 1.0]).unwrap();
         let want = Rect::new(0.0, -0.3, 100.0, 60.3);
         assert!(got.inflate(1e-6, 1e-6).contains_rect(want) && want.inflate(0.01, 0.01).contains_rect(got), "{got:?}, not {want:?}");
