@@ -375,15 +375,16 @@ impl Plane {
     /// that is made of ([`crate::NodeExtras::clip_pieces`]), drawn on the plane, so that geometry
     /// effects reshape its region and its paint alike, and the art it clips still flat ([`Self::mark`]).
     fn with_drawn_clip(&self, n: &Node) -> Node {
+        let clip = n.clipping_path_index();
         let mut out = n.clone();
         for (index, c) in out.children_mut().into_iter().flatten().enumerate() {
             let c = Arc::make_mut(c);
-            if index == 0 && Self::draws_clip(c) { self.draw_pieces(c) } else { self.mark(c) }
+            if clip == Some(index) && Self::draws_clip(c) { self.draw_pieces(c) } else { self.mark(c) }
         }
         out
     }
 
-    /// Does [`Self::with_drawn_clip`] draw `clip`, the first member of its group, instead of marking it?
+    /// Does [`Self::with_drawn_clip`] draw `clip`, the clipping path of its group, instead of marking it?
     fn draws_clip(clip: &Node) -> bool {
         matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_pieces
     }
@@ -407,7 +408,7 @@ impl Plane {
 
     /// The anchors of the clipping path that [`Self::with_drawn_clip`] makes for `n`.
     fn clip_anchors(&self, n: &Node) -> usize {
-        n.children().and_then(|c| c.first()).filter(|c| Self::draws_clip(c)).map_or(0, |c| self.piece_anchors(c))
+        n.clipping_path().filter(|c| Self::draws_clip(c)).map_or(0, |c| self.piece_anchors(c))
     }
 }
 
@@ -4719,13 +4720,21 @@ mod tests {
             asked.set(asked.get() + 1);
             None
         };
-        let pieces = |_: &Node| Some(Node::group(NodeId(5), vec![Arc::new(square(6)), Arc::new(square(7))]));
+        // What makes the pieces has paid for them as they are when flat.
+        let pieces = |_: &Node| {
+            let made = Node::group(NodeId(5), vec![Arc::new(square(6)), Arc::new(square(7))]);
+            PlacementBudget::reserve(placement_size(&made)).then_some(made)
+        };
         let baked = |_: &Node| -> Option<Node> { None };
         let of_items = Hooks { item_pieces: Some(&pieces), piece_group_effects: Some(&drawn), ..Default::default() };
         let of_clip = Hooks { appearance: Some(&baked), separate_clip_paint: Some(&drawn), ..Default::default() };
         let clipped = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(square(2)), Arc::new(square(3))], clip: true });
+        // A group whose marked clipping path is above other art.
+        let mut marked = clipped.clone();
+        Arc::make_mut(&mut marked.children_mut().unwrap()[1]).set_clipping_path(true);
         let one = square_on_plane();
-        for (what, n, hooks, anchors) in [("pieces", square(1), of_items, 2 * one), ("clip", clipped, of_clip, one)] {
+        let cases = [("pieces", square(1), of_items, 2 * one), ("clip", clipped, of_clip, one), ("marked clip", marked.clone(), of_clip, one)];
+        for (what, n, hooks, anchors) in cases {
             let asks = |room: usize, counts_anchors: bool| {
                 let _budget = PlacementBudget::enter(room, counts_anchors);
                 asked.set(0);
@@ -4737,6 +4746,21 @@ mod tests {
             assert_eq!(asks(anchors - 1, true), (0, true), "{what} past the room");
             assert_eq!(asks(anchors - 1, false), (1, false), "{what} in a budget of objects alone");
         }
+        let art = on_a_plane(Hooks::default(), None).plane.unwrap().with_drawn_clip(&marked);
+        let drawn = art.children().unwrap().iter().map(|c| (c.own_anchors(), c.extras().flat_of.is_some())).collect::<Vec<_>>();
+        assert_eq!(drawn, [(square(2).own_anchors(), true), (one, false)], "the marked path is drawn, and the art under it stays flat");
+    }
+
+    /// A clip group on a plane whose marked clipping path is not its first member counts that path alone,
+    /// however many anchors the art below it has.
+    #[test]
+    fn dense_art_under_a_marked_clipping_path_does_not_refuse_its_group() {
+        let dense = Node::group(NodeId(2), (10..20).map(|id| Arc::new(square(id))).collect());
+        let mut clip = square(3);
+        clip.set_clipping_path(true);
+        let n = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(dense), Arc::new(clip)], clip: true });
+        let plane = on_a_plane(Hooks::default(), None).plane.unwrap();
+        assert_eq!(plane.clip_anchors(&n), square_on_plane());
     }
 
     #[test]
