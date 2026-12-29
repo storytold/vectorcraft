@@ -93,3 +93,5 @@ try {
   if (Test-Path -LiteralPath $gitRoot) { Remove-Item -LiteralPath $gitRoot -Recurse -Force }
 }
 Write-Output 'nightly source state is read from git and a dirty checkout is refused'
+
+& (Join-Path $PSScriptRoot 'build-stage-tests.ps1') -FixtureRoot $FixtureRoot

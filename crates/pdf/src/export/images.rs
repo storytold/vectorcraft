@@ -885,7 +885,7 @@ impl Exporter<'_> {
     }
 
     /// Whether the Compression settings resample any kind of image.
-    fn downsampled(&self) -> bool {
+    pub(super) fn downsampled(&self) -> bool {
         let c = self.compression;
         [c.color.downsample, c.gray.downsample, c.mono.downsample].iter().any(|d| *d != crate::Downsample::None)
     }
