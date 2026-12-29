@@ -1234,3 +1234,63 @@ fn an_older_top_object_envelope_keeps_its_look_until_it_is_turned() {
         }
     }
 }
+
+/// The contents of an envelope saved before top objects had corner axes turn with it in the turned copies
+/// of Step and Repeat, and under Free Distort and a turn by Replace Art.
+#[test]
+fn an_older_top_object_envelopes_contents_turn_with_every_edit_that_turns_it() {
+    let edits = [
+        ("object.stepAndRepeat", json!({"columns": 2, "rotate": "columns"})),
+        // Each corner of the box goes to the opposite one: half a turn.
+        ("object.distort", json!({"from": [80, 90, 330, 260], "corners": [[330, 260], [80, 260], [80, 90], [330, 90]]})),
+        ("art.replace", json!({"objectType": "envelope", "rotateDeg": 180})),
+    ];
+    for d in ["M80 90 L330 120 L300 260 L90 230 Z", "M80 170 C80 60 330 60 330 170 C330 280 80 280 80 170 Z"] {
+        for (cmd, params) in &edits {
+            let mut s = session();
+            let e = upright_envelope(&mut s, d);
+            let before = node(&s, e);
+            let r = s.execute(cmd, params).unwrap();
+            let turned = if *cmd == "object.stepAndRepeat" { NodeId(r["ids"][1].as_u64().unwrap()) } else { e };
+            let turned = node(&s, turned);
+            let (was, now) = (before.geometric_bounds().unwrap(), turned.geometric_bounds().unwrap());
+            let (map, after) = (EnvelopeMap::of(&before).unwrap(), EnvelopeMap::of(&turned).unwrap());
+            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.3, 0.6), (1.0, 1.0)] {
+                let p = map.at(u, v);
+                let want = Point::new(now.x1 - (p.x - was.x0), now.y1 - (p.y - was.y0));
+                assert!(after.at(u, v).distance(want) < 0.01, "{cmd}, {d}, ({u}, {v}): {:?}, not {want:?}", after.at(u, v));
+            }
+        }
+    }
+}
+
+/// An envelope with stored corners and no corner axes, as an older file can hold it: a shear takes the
+/// contents along a side made of segments in different directions, and the contents stay turned when the
+/// anchor at one of the corners is removed.
+#[test]
+fn an_envelope_with_stored_corners_goes_with_a_shear_and_stays_turned_without_a_corner_anchor() {
+    let mut s = session();
+    let e = upright_envelope(&mut s, "M80 90 L140 60 L330 120 L300 260 L90 230 Z");
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
+    let NodeKind::Envelope { kind, .. } = &mut n.kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { corners, .. } = &mut **kind else { panic!("expected a top object envelope") };
+    *corners = Some([0, 2, 3, 4]);
+    let before = node(&s, e);
+    let map = EnvelopeMap::of(&before).unwrap();
+    // Half a turn and a shear.
+    let m = [-1.0, 0.0, -0.6, -1.0, 600.0, 400.0];
+    s.execute("object.transform", &json!({ "matrix": m })).unwrap();
+    let turned = node(&s, e);
+    let after = EnvelopeMap::of(&turned).unwrap();
+    let m = Affine::new(m);
+    for (u, v) in [(0.0, 0.0), (0.3, 0.0), (0.6, 0.2), (1.0, 1.0)] {
+        let want = m * map.at(u, v);
+        assert!(after.at(u, v).distance(want) < 0.01, "({u}, {v}): {:?}, not {want:?}", after.at(u, v));
+    }
+    s.execute("object.mesh.deletePoint", &json!({"id": e.0, "index": 0})).unwrap();
+    let without = node(&s, e);
+    let after = EnvelopeMap::of(&without).unwrap();
+    // In the outline before the turn, whose box is centered on (205, 160).
+    let [first, last] = [(0.0, 0.0), (1.0, 1.0)].map(|(u, v)| m.inverse() * after.at(u, v));
+    assert!(first.x < 205.0 && first.y < 160.0 && last.x > 205.0 && last.y > 160.0, "{first:?}, {last:?}");
+}

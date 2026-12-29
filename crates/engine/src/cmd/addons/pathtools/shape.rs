@@ -110,7 +110,7 @@ fn carry(old: &ParametricShape, new: &ParametricShape) -> Option<Affine> {
 fn reshape(n: &mut Node, old: &DrawnShape, new: &DrawnShape, sc: Scaling, cmd: &str) -> Result<()> {
     let path = outline(new, cmd)?;
     if let Some(xf) = carry(&old.shape, &new.shape) {
-        n.transform(xf, sc);
+        n.transform(xf, sc.for_edit());
     }
     shape_node(n, new, path);
     Ok(())

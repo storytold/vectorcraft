@@ -1813,7 +1813,8 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                             (None, _) if delta.hypot() > 1e-9 => (c - *q).cross(delta).signum() * 0.1 * w,
                             (None, _) => 0.05 * w,
                         };
-                        n.transform(about(Affine::rotate(if alt && avg.is_none() { -a } else { a })), false);
+                        let turn = about(Affine::rotate(if alt && avg.is_none() { -a } else { a }));
+                        n.transform(turn, vectorcraft_doc::Scaling::default().for_edit());
                     }
                     "stain" | "style" => {
                         // The Styler's paint is the chosen style's fill; Average, which may have

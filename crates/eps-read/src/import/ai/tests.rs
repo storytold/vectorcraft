@@ -22183,7 +22183,8 @@ fn a_top_object_envelope_opens_live_with_its_outline() {
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     let (content, kind, ..) = live_envelope(&a[0]);
-    let EnvelopeKind::TopObject { path, corners, .. } = kind else { panic!("{kind:?}") };
+    let EnvelopeKind::TopObject { path, corners, axes } = kind else { panic!("{kind:?}") };
+    assert_eq!(*axes, Some(vectorcraft_doc::live::CornerAxes::PAGE), "the contents turn with the envelope");
     let anchors: Vec<Point> = path.subpaths.iter().flat_map(|s| s.anchors.iter().map(|a| a.p)).collect();
     for p in [(40.0, 20.0), (100.0, 5.0), (160.0, 20.0), (160.0, 80.0), (40.0, 80.0)] {
         assert!(anchors.iter().any(|q| (*q - Point::from(p)).hypot() < 1e-6), "{p:?} not in {anchors:?}");
