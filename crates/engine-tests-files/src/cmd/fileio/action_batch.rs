@@ -2464,6 +2464,27 @@ mod tests {
         }
     }
 
+    /// A step whose command does not write its `format` fails its data set and writes no file.
+    #[test]
+    fn batch_reports_an_export_step_with_a_format_its_command_does_not_write() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-refused-format");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.exportEps", "params": {"format": "svg"}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        assert!(r["processed"][0]["error"].as_str().unwrap().contains("`format` must be eps here, not `svg`"), "{r}");
+        assert_eq!(file_names(&dest), [""; 0], "{r}");
+    }
+
     #[test]
     fn batch_remembered_separate_artboards_keeps_existing_output() {
         let source = tmp("choice-remembered-separate-source");

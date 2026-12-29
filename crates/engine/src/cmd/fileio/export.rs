@@ -17,7 +17,7 @@ use crate::DocState;
 use super::super::clipboard::resources::{cut_to_layers, names_art_resources, retain_art_symbols_and_patterns};
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
-use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
+use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
 use super::encode::{encode_native_to, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
@@ -103,6 +103,21 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
         out["linked"] = linked.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
     }
     Ok(out)
+}
+
+/// The id of the format that export command `cmd`, which writes only `default` and the formats
+/// `others`, writes for the `format` in `p` (an id or extension, as [`super::format`] reads it):
+/// `default` when it is left out. A format the command does not write is an error, except in a
+/// saved step, which writes `default` as it did when it was recorded.
+pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[&'static str]) -> Result<&'static str> {
+    let ids = || std::iter::once(default).chain(others.iter().copied());
+    let own = |f: &Format| ids().find(|id| *id == f.id);
+    if is_reading_saved_step() {
+        return Ok(str_param(p, "format").and_then(super::format).and_then(own).unwrap_or(default));
+    }
+    let Some(asked) = text_param(p, "format", cmd)? else { return Ok(default) };
+    let f = writable(cmd, Some(asked), None)?;
+    own(f).ok_or_else(|| bad(cmd, format!("`format` must be {} here, not `{asked}`", ids().collect::<Vec<_>>().join(" or "))))
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
