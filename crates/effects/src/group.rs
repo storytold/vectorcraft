@@ -1526,7 +1526,7 @@ fn shaped_item(
     ctx: &crate::GeomContext,
 ) -> Option<(PathData, AppearanceItem)> {
     let alone = shape_node(NodeId(ctx.seed), path.clone(), rule, Appearance { items: vec![item.clone()], ..Default::default() });
-    if crate::has_transform_options(&alone) || crate::has_copied_row_raster(&alone) || crate::reshape::has_copied_row_brush(&alone) {
+    if crate::has_transform_options(&alone) || crate::has_copied_row_raster(&alone) {
         if (item.is_fill() && item.effects().iter().any(|e| e.visible && e.id == "path.outlineStroke")) || crate::has_plugin_effect(&alone) {
             return None;
         }

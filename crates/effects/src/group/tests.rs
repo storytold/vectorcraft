@@ -13524,3 +13524,30 @@ fn a_clip_groups_fill_below_its_contents_goes_below_all_the_clipped_members() {
         assert_eq!(ids, if on_top { [10, 1, 2, 3] } else { [3, 10, 1, 2] }, "clipping path on top: {on_top}");
     }
 }
+
+/// Pathfinder keeps the copies of a brushed stroke row's own Transform effect regardless of
+/// whether `stackOrder` is omitted, `"below"`, or `"above"`.
+#[test]
+fn pathfinder_keeps_brushed_stroke_copies_for_all_stack_orders() {
+    let run = |extra: Option<&str>| {
+        let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+        let st = n.appearance.stroke_mut().unwrap();
+        st.brush = Some("Charcoal".into());
+        let mut p = serde_json::json!({"moveH": 20, "copies": 2});
+        if let Some(order) = extra {
+            p["stackOrder"] = serde_json::json!(order);
+        }
+        st.effects.push(effect("distort.transform", p));
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.add", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        out.iter().filter_map(|c| c.geometric_bounds()).collect::<Vec<_>>()
+    };
+    let omitted = run(None);
+    let below = run(Some("below"));
+    let above = run(Some("above"));
+    assert!(!omitted.is_empty());
+    assert_eq!(below, omitted, "below matches omitted in Pathfinder");
+    assert_eq!(above, omitted, "above matches omitted in Pathfinder");
+    assert!(omitted.iter().any(|b| b.x1 > 30.0), "copies are included: {omitted:?}");
+}

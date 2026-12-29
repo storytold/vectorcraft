@@ -448,6 +448,8 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
         super::raster_effects::preset_of(&mut values);
     } else if id == vectorcraft_effects::addons::halftone::HALFTONE {
         super::halftone::canonical_choices(&mut values);
+    } else if id == "distort.transform" {
+        values.entry("stackOrder").or_insert_with(|| json!("below"));
     }
     values
 }
@@ -583,6 +585,17 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
         let style = take_warp_style(&open.cx.id, &result.fields, &mut edited);
         if super::effect_params::loads_texture(&open.cx.id) {
             edited.remove("texturePath");
+        }
+        if open.cx.id == "distort.transform" && edited.get("stackOrder").and_then(Value::as_str) == Some("below") {
+            let had = app
+                .session
+                .active()
+                .and_then(|st| st.action_studio.find_entry(entry_id))
+                .and_then(|e| e.params.get("params").and_then(|p| p.get("stackOrder")))
+                .is_some();
+            if !had {
+                edited.remove("stackOrder");
+            }
         }
         if let Err(why) = update_action_studio_effect(app, entry_id, &open.cx.id, edited, style) {
             app.effect_dialogs.effect = Some(open);
@@ -1474,5 +1487,27 @@ mod tests {
             effect_frame(&mut app);
             assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| open.asking), "{at}: the question closed");
         }
+    }
+
+    #[test]
+    fn transform_dialog_leaves_default_stack_order_out_and_keeps_unchanged_edit_clean() {
+        let mut app = app();
+        let node = rect(&mut app, 40);
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+
+        // A new Transform confirmed without touching Stacking Order stores no stackOrder key.
+        assert!(app.run("effect.dialog", json!({"effect": "distort.transform"})).is_ok());
+        effect_frame(&mut app);
+        set(&mut app, "copies", json!(2));
+        ok(&mut app);
+        assert!(params(&app, node).get("stackOrder").is_none(), "new Transform dialog should omit stackOrder");
+
+        // Re-opening and confirming without changes stores no stackOrder and adds no undo step.
+        let undo = steps(&app);
+        assert!(app.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+        effect_frame(&mut app);
+        ok(&mut app);
+        assert_eq!(steps(&app), undo, "unchanged Transform edit must not add an undo step");
+        assert!(params(&app, node).get("stackOrder").is_none(), "unchanged Transform edit should omit stackOrder");
     }
 }

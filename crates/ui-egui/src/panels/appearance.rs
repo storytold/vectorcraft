@@ -1904,6 +1904,8 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
         crate::dialogs::halftone::canonical_choices(&mut values);
     } else if e.id == vectorcraft_effects::RASTERIZE {
         raster_effects::preset_of(&mut values);
+    } else if e.id == "distort.transform" {
+        values.entry("stackOrder").or_insert_with(|| json!("below"));
     }
     values
 }

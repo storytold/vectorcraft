@@ -33900,6 +33900,20 @@ fn same_appearance_tells_appearances_apart() {
     let feathered = |params| Appearance { effects: vec![fx("stylize.feather", params)], ..base() };
     assert!(same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 4.0}))));
     assert!(!same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 5.0}))));
+    // Transform stackOrder: "below" matches omitted without a brushed stroke, but differs with one;
+    // "above" always differs from omitted.
+    let transformed = |brushed: bool, params| {
+        let mut ap = base();
+        if brushed && let Some(AppearanceItem::Stroke(st)) = ap.items.iter_mut().find(|i| matches!(i, AppearanceItem::Stroke(_))) {
+            st.brush = Some("Charcoal".into());
+        }
+        ap.effects = vec![fx("distort.transform", params)];
+        ap
+    };
+    assert!(same(&transformed(false, json!({"copies": 2, "stackOrder": "below"})), &transformed(false, json!({"copies": 2}))));
+    assert!(!same(&transformed(false, json!({"copies": 2, "stackOrder": "above"})), &transformed(false, json!({"copies": 2}))));
+    assert!(!same(&transformed(true, json!({"copies": 2, "stackOrder": "below"})), &transformed(true, json!({"copies": 2}))));
+    assert!(!same(&transformed(true, json!({"copies": 2, "stackOrder": "above"})), &transformed(true, json!({"copies": 2}))));
     // A width profile draws unless the stroke's brush doesn't follow it.
     let profiled = |brush: Option<&str>, follows: bool, profile: bool| {
         let mut st = StrokeLayer::new(black_fill(), 4.0);
