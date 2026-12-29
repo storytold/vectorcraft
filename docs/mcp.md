@@ -30010,6 +30010,11 @@ nothing. The ranges are VectorCraft's own (for example the Smooth tool's `fideli
 Shape Builder's `gapLength` are set to the nearest end of their range when a number outside it is given, as their
 sections above say.
 
+For the Dimension tool, a `style` that omits `units`, `precision` and `scale` keeps the current measurements and
+does not change the document. If per-document measurements are enabled and the saved style cannot be read or fails
+validation, the document stores the measurements in use. A `style` with only one or two of these keys uses the
+defaults for the others.
+
 ```json
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"twirl","values":{"width":60,"rate":90}}}}
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"smooth","key":"fidelity","value":-3}}}
