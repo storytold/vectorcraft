@@ -25,7 +25,7 @@ use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
 
 use super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
-use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, recorded_switch_or, str_param, switch_or, text_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_number_or, recorded_switch_or, str_param, switch_or, text_param};
 
 mod markup;
 mod output;
@@ -1520,7 +1520,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const P: &str = "document.exportForWeb.preview";
     let image = recorded_switch_or(p, "image", false, P)?;
     let settings = s.web_settings(p).map_err(|e| bad(P, e))?;
-    let kbps = f64_or(p, "kbps", 56.6);
+    let kbps = recorded_number_or(p, "kbps", 56.6, P)?;
     if !(kbps.is_finite() && kbps > 0.0) {
         return Err(bad(P, format!("kbps must be a positive number, not {kbps}")));
     }

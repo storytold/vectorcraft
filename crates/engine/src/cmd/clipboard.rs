@@ -48,7 +48,7 @@ pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::links::LinkPaths;
-use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, optional_point, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, optional_point, recorded_number_or, str_param};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 use crate::session::each_text_in;

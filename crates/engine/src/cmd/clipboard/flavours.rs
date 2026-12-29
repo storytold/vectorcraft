@@ -21,7 +21,9 @@ use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
 use super::nothing_left;
 use super::private::PRIVATE;
-use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, optional_point, str_param};
+use super::{
+    Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, has_doc, looks_like_svg, optional_point, recorded_number_or, str_param,
+};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
 pub const TEXT: &str = "text/plain";
@@ -791,9 +793,10 @@ fn data_param(p: &Value, cmd: &str) -> Result<Vec<u8>> {
 }
 
 fn export_png(s: &mut Session, p: &Value) -> Result<Value> {
-    let scale = f64_or(p, "scale", 1.0);
+    const C: &str = "clipboard.exportPng";
+    let scale = recorded_number_or(p, "scale", 1.0, C)?;
     if !(scale > 0.0 && scale <= 64.0) {
-        return Err(bad("clipboard.exportPng", "scale must be a number above 0, at most 64"));
+        return Err(bad(C, "scale must be a number above 0, at most 64"));
     }
     Ok(match s.clipboard_png(scale)? {
         Some((png, w, h, warnings)) => {

@@ -5950,6 +5950,12 @@ string or null, which saves every artboard. A save with `aiVersion` `"7"` does n
 `separateArtboards`. `document.patch` refuses such an `editLocked`. A saved step with
 such a value plays with the default, except for a `range` in a `.ai`, `.ait` or EPS save.
 
+`scale` in `clipboard.exportPng` and `kbps` in `document.exportForWeb.preview` refuse a string, an explicit null or another
+value that is not a number with `` `scale` must be a number, not "2" ``, naming the key. `start` and `end` in `charStyle.new`,
+`charStyle.redefine`, `paraStyle.new` and `paraStyle.redefine` refuse an explicit null or another value that is not a
+whole number of at least 0 with `` `start` must be a whole number ``, and so does `artboard` in `command.batch`, where a
+null counts as left out. The document and the undo history stay as they were. A saved step with such a value plays with the default.
+
 `text.setStyle` refuses a `size` that is neither a number nor a length with a unit (`"12 pt"`, `"5 mm"`) with
 `` `size` must be a number, not true ``, and a `tracking` that is neither a number nor a number written as a string
 (`"20"`) with `` `tracking` must be a number, not false ``. It and `text.setRangeStyle` refuse a `font` or `style` that is not a string

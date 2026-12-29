@@ -1243,6 +1243,41 @@ fn an_explicit_null_is_refused_and_only_an_omitted_key_takes_the_default() {
     assert_eq!(anchors(&s, id)[1], (50.0, 0.0));
 }
 
+/// A number of another type is refused with an error that names the key, and changes nothing. A saved step with one plays
+/// with the default.
+#[test]
+fn a_number_given_as_another_type_is_refused_and_a_saved_step_plays() {
+    let (mut s, id) = square();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (cmd, key) in [("clipboard.exportPng", "scale"), ("document.exportForWeb.preview", "kbps")] {
+        let default = s.execute(cmd, &json!({})).unwrap();
+        assert_ne!(s.execute(cmd, &json!({key: 2})).unwrap(), default, "{cmd}");
+        for v in [json!("2"), json!(true), json!(null)] {
+            let error = s.execute(cmd, &json!({key: v})).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}` must be a number, not {v}")), "{cmd}: {error}");
+            assert_eq!(s.replay(cmd, &json!({key: v})).unwrap(), default, "{cmd} {v}");
+        }
+    }
+    let batch = |artboard: Value| json!({"artboard": artboard, "commands": [{"command": "select.allOnArtboard", "params": {}}]});
+    for v in [json!("0"), json!(0.5), json!(-1), json!(true)] {
+        let error = s.execute("command.batch", &batch(v.clone())).unwrap_err().to_string();
+        assert!(error.contains("`artboard` must be a whole number"), "{v}: {error}");
+        assert!(s.doc().unwrap().selection.objects.is_empty(), "{v}: no step ran");
+    }
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.replay("command.batch", &batch(json!("0"))).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [crate::NodeId(id)]);
+    // A null counts as left out.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("command.batch", &batch(json!(null))).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [crate::NodeId(id)]);
+}
+
 /// A null `onLayer` keeps its own meaning: the shape is drawn normally on the active layer, outside
 /// the group in isolation mode, and isolation mode is still on afterwards.
 #[test]

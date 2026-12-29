@@ -27,7 +27,7 @@ use vectorcraft_text::edit::restyle_paragraphs;
 
 use super::clipboard::resources::{Imported, import_text_styles};
 use super::typecmd::{refresh_bounds, text_targets};
-use super::{CommandSpec, Result, Run, Session, bad, has_doc, index, object_param, ok, recorded_switch_or, str_param};
+use super::{CommandSpec, Result, Run, Session, bad, has_doc, object_param, ok, recorded_index, recorded_switch_or, str_param};
 
 /// What a style sets: a character style's character attributes or a paragraph style's paragraph
 /// attributes in `attrs`, and the character attributes a paragraph style gives its characters in
@@ -1028,15 +1028,17 @@ fn selection_attrs_as(
     align: Option<vectorcraft_doc::CharAlign>,
 ) -> Result<Option<StyleAttrs>> {
     let d = &s.doc()?.doc;
-    let id = match object_param(p, "id", &kind.cmd(verb))? {
+    let cmd = kind.cmd(verb);
+    let at = recorded_index(p, "start", &cmd)?.unwrap_or(0);
+    let end = recorded_index(p, "end", &cmd)?;
+    let id = match object_param(p, "id", &cmd)? {
         Some(id) => Some(id),
         None => text_targets(s, &json!({}), "").ok().and_then(|v| v.first().copied()),
     };
     let Some(NodeKind::Text(t)) = id.and_then(|i| d.node(i)).map(|n| &n.kind) else { return Ok(None) };
-    let at = p.get("start").and_then(Value::as_u64).map_or(0, index);
     Ok(Some(match kind {
         Kind::Char => {
-            let style = match p.get("end").and_then(Value::as_u64).map(index) {
+            let style = match end {
                 Some(end) => vectorcraft_text::edit::insertion_style(&t.runs, at.min(end), at.max(end)),
                 None => vectorcraft_text::edit::insertion_style(&t.runs, at, at),
             };
@@ -1048,7 +1050,6 @@ fn selection_attrs_as(
             if let Some(l) = para.list.as_mut() {
                 l.start = None;
             }
-            let end = p.get("end").and_then(Value::as_u64).map(index);
             let (styles, name) = (TypeStyles::of(d), para.style_name.as_deref());
             // As `super::create::new_type_style` and `new_type_alignment` give new type them.
             let without = || {
