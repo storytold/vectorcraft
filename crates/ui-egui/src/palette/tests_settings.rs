@@ -9,7 +9,6 @@ use vectorcraft_engine::Session;
 use super::super::tests::{Window, app_on, built_for, entry, fire, id_of, ranked};
 use super::super::{Built, command_matches, kept_build};
 use super::*;
-use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
 
 /// An app that lists the settings inside windows, with a selected rectangle.
@@ -623,6 +622,37 @@ fn a_setting_is_named_in_the_interface_language_and_found_in_english() {
     let ridges = entry(&entries, "effect:distort.zigZag#Ridges per segment");
     assert!(ridges.label().as_str().starts_with("Crêtes par segment"), "{}", ridges.label().as_str());
     assert_eq!(ridges.english().map(|l| l.as_str()), Some("Ridges per segment, in Zig Zag"), "an effect's own label, not its parameter");
+}
+
+/// A setting of a live-effect plug-in names its window by the plug-in's whole name, also when the name has ` › ` in it,
+/// and by the manifest's own name in English. Two plug-ins with one name are told apart by their items' ids.
+#[test]
+fn a_plugins_setting_names_the_whole_plugin() {
+    use vectorcraft_plugins::wat as tpl;
+    let _names = crate::tests::SHARED_PLUGIN_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let [glow, one, two] = ["test.ui.setting_glow", "test.ui.setting_twin_one", "test.ui.setting_twin_two"];
+    let translated = |name: &str| format!(r#","translations":{{"en":{{"name":"{name}"}}}}"#);
+    for (id, name, more) in
+        [(glow, "Batch › Glow", translated("Set › Shine")), (one, "Soft › Haze", translated("Twin › Haze")), (two, "Twin › Haze", String::new())]
+    {
+        let params = r#"{"wiggle":{"type":"number","min":0,"max":10,"default":2}}"#;
+        let manifest = format!(r#"{{"id":"{id}","name":"{name}","version":"1","kind":"effect","params":{params}{more}}}"#);
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap()).unwrap();
+    }
+    crate::i18n::set_current(Lang::EN);
+    let entries = super::super::entries(&listing(), Lang::EN);
+    for id in [glow, one, two] {
+        vectorcraft_plugins::registry::remove(id);
+    }
+    let names = |id: &str| {
+        let setting = entry(&entries, &format!("effect:plugin.{id}#Wiggle"));
+        (setting.label().as_str().to_string(), setting.english().map(|l| l.as_str().to_string()).unwrap_or_default())
+    };
+    assert_eq!(names(glow), ("Wiggle, in Set › Shine".to_string(), "Wiggle, in Batch › Glow".to_string()));
+    for (id, own) in [(one, "Soft › Haze"), (two, "Twin › Haze")] {
+        let keyed = |name: &str| format!("Wiggle, in {name}… (effect:plugin.{id})");
+        assert_eq!(names(id), (keyed("Twin › Haze"), keyed(own)));
+    }
 }
 
 /// Danish translates the menu item and the plain title of Area Type Options differently, and the dialog shows the
