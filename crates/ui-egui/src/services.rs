@@ -184,6 +184,9 @@ pub struct Services {
     /// Where Data Recovery keeps its copies when not in a folder (the web's browser storage;
     /// tests): installed into the session ([`vectorcraft_engine::cmd::recovery`]).
     pub recovery_store: Option<std::sync::Arc<dyn vectorcraft_engine::cmd::recovery::RecoveryStore>>,
+    /// Web: keeps the fonts of Type › Add Font Files… between visits ([`crate::kept_fonts`]). Without
+    /// it they last for the browser session.
+    pub kept_fonts: Option<std::rc::Rc<dyn crate::kept_fonts::KeptFontStore>>,
     /// File → Print: the system's printers and print queue (desktop), the browser's print dialog
     /// (web). Without it Print saves the job as a PDF.
     pub print: Option<Box<dyn print::PrintService>>,
