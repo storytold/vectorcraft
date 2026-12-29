@@ -1102,12 +1102,7 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool) -> Re
     let NodeKind::Blend { children: keys, .. } = &n.kind else { return Ok(None) };
     // Clear art draws nothing. A bake that places no symbols cannot tell which hidden art is written.
     let clear = PLACE.with(std::cell::Cell::get) == Place::Undrawn && !charges_hidden();
-    if keys.len() < 2
-        || clear
-        || UNWRITTEN.with(std::cell::Cell::get)
-        || !changes_steps(n)
-        || (KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
-    {
+    if keys.len() < 2 || clear || UNWRITTEN.with(std::cell::Cell::get) || !changes_steps(n) || keeps_spot_blends(d, n) {
         return Ok(None);
     }
     let count_lost = || {
@@ -1303,7 +1298,7 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         || UNWRITTEN.with(std::cell::Cell::get)
         || baking_clipping_path()
         || !(for_members(n, places) || used_contents_bake(n, bakes))
-        || (KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
+        || keeps_spot_blends(d, n)
     {
         return None;
     }
@@ -4946,6 +4941,12 @@ pub fn keeping_failed_outlines<T>(f: impl FnOnce() -> T) -> T {
 pub fn keeping_spot_blends<T>(f: impl FnOnce() -> T) -> T {
     let _keep = Flag::set(&KEEP_SPOT_BLENDS, true);
     f()
+}
+
+/// Is `n` a blend between different spot colors, or a live object with one in it, that
+/// [`keeping_spot_blends`] leaves live here?
+pub fn keeps_spot_blends(d: &Document, n: &Node) -> bool {
+    KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n)
 }
 
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a

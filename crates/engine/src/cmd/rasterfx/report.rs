@@ -44,6 +44,19 @@ pub(super) struct FlattenReport {
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
+    /// Whether the object being walked is a member of an object whose own live effects reshape its
+    /// members ([`super::reshapes_members`]).
+    pub reshaping: bool,
+    /// Whether the art of a symbol or pattern is prepared ([`Self::in_definition`]).
+    pub defining: bool,
+    /// The symbols whose instances change or recolor their art ([`super::overridden_symbols`]).
+    pub overridden_symbols: BTreeSet<String>,
+    /// Whether the art of one of `overridden_symbols` is prepared.
+    pub keeps_parts: bool,
+    /// How many more objects the walk may make of live objects ([`super::live_object_group`]).
+    pub live_left: usize,
+    /// What the images of the members of live objects may still take ([`super::live_object_group`]).
+    pub live_images: ImageBudget,
     pub blends_lost: BlendLosses,
     prepared_masks: HashMap<MaskContext, PreparedMask>,
     mask_order: VecDeque<MaskContext>,
@@ -56,6 +69,23 @@ struct PreparedMask {
     _source: Weak<Node>,
     art: Option<Arc<Node>>,
     losses: (u64, u64, u64),
+}
+
+/// How many images, and how many pixels in all of them, can still be made.
+#[derive(Clone, Copy)]
+pub(super) struct ImageBudget {
+    pub images: usize,
+    pub pixels: u64,
+}
+
+impl ImageBudget {
+    /// Take `images` images of `pixels` pixels each. `None` when they do not fit.
+    pub fn take(&mut self, images: usize, pixels: u64) -> Option<()> {
+        let left = self.images.checked_sub(images)?;
+        self.pixels = self.pixels.checked_sub(pixels.checked_mul(images as u64)?)?;
+        self.images = left;
+        Some(())
+    }
 }
 
 #[derive(Default)]
@@ -163,6 +193,12 @@ impl FlattenReport {
             svg_previews: None,
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
+            reshaping: false,
+            defining: false,
+            overridden_symbols: Default::default(),
+            keeps_parts: false,
+            live_left: vectorcraft_doc::live::max_generated(),
+            live_images: ImageBudget { images: super::effects::MAX_IMAGE_DRAWS, pixels: super::super::menucmds::MAX_PIXELS as u64 },
             blends_lost: Default::default(),
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
@@ -175,23 +211,30 @@ impl FlattenReport {
     pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
-        if !self.mask_definitions.contains(name) {
-            return make(self);
-        }
-        let reductions = self.reductions.len();
-        let made = self.in_mask(make);
-        self.reductions.truncate(reductions);
+        let enclosing = std::mem::replace(&mut self.defining, true);
+        let made = if self.mask_definitions.contains(name) {
+            let reductions = self.reductions.len();
+            let made = self.in_mask(make);
+            self.reductions.truncate(reductions);
+            made
+        } else {
+            make(self)
+        };
+        self.defining = enclosing;
         made
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
-    /// canvas does. The mask is no element of a knockout group around the masked object.
+    /// canvas does. The mask is no element of a knockout group around the masked object, and the effects
+    /// around that object do not reshape it.
     pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let spot_plates = std::mem::take(&mut self.spot_plates);
         let enclosing = std::mem::replace(&mut self.knocked_out, false);
+        let reshaping = std::mem::replace(&mut self.reshaping, false);
         let placed_rasters = std::mem::take(&mut self.placed_rasters);
         let made = make(self);
         self.placed_rasters = placed_rasters;
+        self.reshaping = reshaping;
         self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made

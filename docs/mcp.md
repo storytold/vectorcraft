@@ -21886,6 +21886,19 @@ PDF export renders the raster effects of every kind of object this way (paths, g
 images, symbol instances, live objects, and those in enabled opacity masks, symbols and pattern tiles; a disabled opacity mask is not drawn, so its art keeps its effects and makes no image): shadows and outer glows
 go in an image under the untouched vector art, whose translucent parts show them, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.
+A blend, a repeat, an Intertwine group or an envelope whose members have such effects is written as a group of the
+objects it draws, each with images of its own effects. SVG export does the same for the effects it writes as images.
+In one export, the live objects converted this way can make up to 4,004 images with 64,000,000 pixels in all, and one
+live object can make up to 8,009 objects. A live object is written without the raster effects of its members, and PDF
+export gives the warning that raster effects are left out, when:
+
+- it is past those limits;
+- it is in a symbol whose instances recolor its art or change parts of it;
+- it is in a symbol's art with a live effect of its own that reshapes it, or in a group there with such an effect or with
+  a fill or stroke;
+- it is a blend in a symbol or pattern with Smooth Color or Specified Distance spacing;
+- a member has an opacity mask with both raster effects and effects that make copies.
+
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
 without it, and their results carry the `warning` that Flatten Transparency gives. In both,
 `warningDetails` lists the same warnings as separate strings whenever `warning` is present. `object.rasterize` takes
