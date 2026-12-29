@@ -538,6 +538,39 @@ fn a_file_with_more_objects_than_are_read_says_so() {
     assert!(few.warnings.is_empty(), "{:?}", few.warnings);
 }
 
+/// The reader keeps 200,000 items for each 4 MB of a file, from memory and from disk, where the free memory
+/// is known. A file whose size doesn't explain more items is still cut short.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_items_of_the_reader_are_limited_for_each_chunk() {
+    use vectorcraft_doc::source::{Chunks, OpenFile, Source, with_free};
+
+    const ITEMS: usize = 200_010;
+    let line = |i: usize| (54, le(&[100 * (i as i32 % 2 + 1), 100]));
+    // LINETO records of 16 bytes, less than 4 MB of them.
+    let mut records: Vec<_> = (0..ITEMS).map(line).collect();
+    let short = hand_emf(5000, 3000, &records);
+    // A comment that draws nothing makes the file longer than 4 MB.
+    records.push((70, vec![0; 2 << 20]));
+    let long = hand_emf(5000, 3000, &records);
+    let chunks = |bytes: &[u8]| Chunks::of(bytes.len() as u64, 4 << 20);
+    assert_eq!([&short, &long].map(|b| chunks(b).count(1)), [1, 2]);
+
+    let read = |source: Source<'_>, bytes: &[u8], free| {
+        let pic = with_free(free, None, || crate::source::Metafile::new(source, chunks(bytes)).unwrap().parse().unwrap().unwrap());
+        (pic.items.len(), pic.truncated)
+    };
+    let cut = (200_000, true);
+    assert_eq!(read(Source::Borrowed(&short), &short, Some(u64::MAX)), cut);
+    assert_eq!(read(Source::Borrowed(&long), &long, None), cut, "the free memory isn't known");
+    assert_eq!(read(Source::Borrowed(&long), &long, Some(u64::MAX)), (ITEMS, false));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.emf");
+    std::fs::write(&path, &long).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    assert_eq!(read(Source::File(&file), &long, Some(u64::MAX)), (ITEMS, false));
+}
+
 #[test]
 fn a_file_cut_short_by_another_limit_says_so() {
     // SAVEDC past the 1,024 levels the reader keeps stops the parse: the rectangle after them is
