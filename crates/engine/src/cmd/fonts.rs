@@ -1113,6 +1113,12 @@ impl PrintAreas<'_> {
             Self::Clip(rect, None) => vec![rect],
             Self::Clip(rect, Some(parent)) => parent.boxes().into_iter().map(|b| b.intersect(rect)).collect(),
             Self::Translated(offset, parent) => parent.boxes().into_iter().map(|b| b + -offset).collect(),
+            Self::Placed(xf, parent) => {
+                let back = xf.inverse();
+                let boxes = if back.is_finite() { parent.boxes() } else { vec![] };
+                boxes.into_iter().map(|b| back.transform_rect_bbox(b)).collect()
+            }
+            Self::Spread(reach, parent) => parent.boxes().into_iter().map(|b| b.inflate(reach, reach)).collect(),
             Self::Knockout(_, _, parent) => parent.boxes(),
         }
     }
