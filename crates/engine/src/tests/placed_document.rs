@@ -884,6 +884,64 @@ fn a_document_with_one_key_for_two_folders_opens_with_a_key_for_each() {
     assert!(blobs.map(|blob| blob.bytes.clone()) == previews, "each folder's own preview");
 }
 
+/// A document in which each of `keys`, with the content `blob`, is placed from folder a and from folder b.
+fn placed_from_two_folders(keys: &[String], blob: &vectorcraft_doc::ImageBlob) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    for key in keys {
+        d.images.insert(key.clone(), blob.clone());
+        for folder in ["a", "b"] {
+            let placed = PlacedDocument {
+                link: vectorcraft_doc::LinkInfo::new(format!("/no-such-folder/{folder}/card.vectorcraft")),
+                key: key.clone(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 40.0,
+                height: 20.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            let id = d.alloc_id();
+            d.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        }
+    }
+    d
+}
+
+/// A file that links to nothing keeps one key for two folders. That is checked for a limited number of
+/// files, and the ones past it get a key for each folder.
+#[test]
+fn files_without_links_keep_one_key_for_two_folders_up_to_the_read_limit() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let _session = session();
+    let bytes = vectorcraft_format::save_file(&Document::new(40.0, 20.0));
+    let blob = vectorcraft_doc::ImageBlob::new("application/octet-stream", bytes);
+    let keys: Vec<String> = (0..=MAX_PLACED_READS).map(|i| format!("no-links-two-folders-{i:04}")).collect();
+    let mut d = placed_from_two_folders(&keys, &blob);
+    cmd::place::document::keep_folders_apart(&mut d);
+    let added: Vec<&String> = d.images.keys().filter(|key| !keys.contains(key)).collect();
+    assert_eq!(added, [&format!("{} 2", keys[MAX_PLACED_READS])]);
+}
+
+/// A file that can't be read gets a key for each folder, each with the preview that was stored.
+#[test]
+fn a_file_that_cannot_be_read_keeps_its_preview_under_a_key_for_each_folder() {
+    let _session = session();
+    let mut preview = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(4, 2, RED));
+    preview.proxy = Some(preview.bytes.clone());
+    let mut d = placed_from_two_folders(&["unreadable-two-folders".into()], &preview);
+    cmd::place::document::keep_folders_apart(&mut d);
+    let mut shown = std::collections::BTreeMap::new();
+    d.visit_placed(|_, p| {
+        shown.insert(p.link.path.clone(), p.key.clone());
+    });
+    let keys: std::collections::BTreeSet<&str> = shown.values().map(String::as_str).collect();
+    assert_eq!(keys.into_iter().collect::<Vec<_>>(), ["unreadable-two-folders", "unreadable-two-folders 2"]);
+    let stored: Vec<_> = shown.values().map(|key| d.images[key].proxy.clone()).collect();
+    assert!(stored == [preview.proxy.clone(), preview.proxy], "both keep the stored preview");
+}
+
 /// A save makes the preview of a placed file again when no read of the file is kept any more, as an
 /// image it links to can have changed, and stores the one made last when that image is gone.
 #[test]

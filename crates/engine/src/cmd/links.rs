@@ -2168,6 +2168,14 @@ pub(super) fn matches_image_key(stored: &str, content: &str) -> bool {
     parts.next() == Some(content) && parts.all(|part| part.parse::<u32>().is_ok_and(|number| number >= 2))
 }
 
+/// The key that `stored` is a numbered copy of ([`matches_image_key`]), or `stored` itself.
+pub(super) fn without_copy_numbers(stored: &str) -> &str {
+    match stored.split_once(' ') {
+        Some((content, _)) if matches_image_key(stored, content) => content,
+        _ => stored,
+    }
+}
+
 /// SVG imports use `img-<pixel hash>-img<path hash>`, before any copy numbers.
 fn svg_link_key(stored: &str) -> bool {
     let Some(key) = stored.split(' ').next() else { return false };

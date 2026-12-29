@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Rect};
@@ -822,7 +823,7 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
 /// and stored brushes included.
 fn links_files(read: &ReadDocument) -> bool {
     let mut links = super::super::links::holds_link(&read.art);
-    if !links && !read.doc.images.is_empty() {
+    if !links {
         let stored = super::super::links::with_brush_art(&read.doc);
         stored.visit_images(|_, im| links |= im.link.is_some());
         links |= stored.has_placed();
@@ -1261,29 +1262,25 @@ pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &Pl
     with_placed_files_of(d, part, &links.keys().cloned().collect())
 }
 
-/// The path, relative path and hash of the links to each placed document, by its key. Each link is
-/// there once, in the order the art holds them: the first that finds the file gives its art.
-pub(crate) type PlacedLinks = BTreeMap<String, Vec<(String, Option<String>, Option<String>)>>;
+/// The path, relative path and hash of the links to the file of each placed document, by its key, and
+/// to equal files of other keys ([`equal_places`]), which share one list. A key has each of its links
+/// there once, in the order the art holds them.
+pub(crate) type PlacedLinks = BTreeMap<String, Rc<Vec<(String, Option<String>, Option<String>)>>>;
 
 /// The links [`with_placed_files`] looks through for the files that the objects of `part` hold. No
 /// file is opened.
 pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
-    let keys = vectorcraft_render::encode::held_placed_keys(part);
+    let held: BTreeSet<String> = vectorcraft_render::encode::held_placed_keys(part).into_iter().collect();
     let mut links = PlacedLinks::new();
-    if keys.is_empty() {
+    if held.is_empty() {
         return links;
     }
-    let mut seen = HashSet::new();
-    super::super::links::with_brush_art(part).visit_stored(|n, _| {
-        if let NodeKind::PlacedDocument(p) = &n.kind
-            && keys.contains(&p.key)
-        {
-            let link = (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
-            if seen.insert((p.key.clone(), link.clone())) {
-                links.entry(p.key.clone()).or_default().push(link);
-            }
-        }
-    });
+    let stored = super::super::links::with_brush_art(part);
+    for keys in equal_places(&stored, &held).into_values() {
+        let link = |p: &PlacedDocument| (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
+        let list = Rc::new(keys.values().flatten().map(|p| link(p)).collect::<Vec<_>>());
+        links.extend(keys.keys().filter(|key| held.contains(**key)).map(|key| ((*key).to_owned(), list.clone())));
+    }
     links
 }
 
@@ -1344,6 +1341,67 @@ enum PlacementPass<'a> {
     AfterPrimaries(PrimaryPlacements),
 }
 
+/// Placed documents that show equal files: by the key without its copy numbers, which equal files in
+/// several folders have in common ([`own_key`]), then by key. Those of one key with the same link are
+/// there once.
+type EqualPlaces<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a PlacedDocument>>>;
+
+/// The placed documents that `d` stores of files equal to those of `keys`.
+fn equal_places<'a>(d: &'a Document, keys: &BTreeSet<String>) -> EqualPlaces<'a> {
+    use super::super::links::without_copy_numbers;
+
+    let files: HashSet<&str> = keys.iter().map(|key| without_copy_numbers(key)).collect();
+    let mut places = EqualPlaces::new();
+    let mut seen = HashSet::new();
+    d.visit_stored(|n, _| {
+        let NodeKind::PlacedDocument(p) = &n.kind else { return };
+        let file = without_copy_numbers(&p.key);
+        if files.contains(file) && seen.insert((&p.key, &p.link.path, &p.link.relative, &p.link.hash)) {
+            places.entry(file).or_default().entry(p.key.as_str()).or_default().push(p);
+        }
+    });
+    places
+}
+
+/// The placed documents in `places` that show files equal to that of `key`, those of `key` itself first.
+fn equal_files<'a>(places: &EqualPlaces<'a>, key: &str) -> impl Iterator<Item = &'a PlacedDocument> {
+    let file = places.get(super::super::links::without_copy_numbers(key));
+    let own = file.and_then(|keys| keys.get(key)).into_iter().flatten().copied();
+    let others = file.into_iter().flatten().filter(move |(other, _)| **other != key).flat_map(|(_, placed)| placed.iter().copied());
+    own.chain(others)
+}
+
+/// For the placed documents of `key`, whose own links lead to no file: an equal file that placed
+/// documents of other keys in `places` link to, with one of those of `key`. At most
+/// [`MAX_PLACED_READS`] of the others are looked through, with one allowance of reads. With
+/// `remaining`, the allowance of an enclosing file, what is found joins `staged` instead.
+fn load_equal_file<'a>(
+    d: &Document,
+    key: &str,
+    places: &EqualPlaces<'a>,
+    at: (LinkBase<'_>, OutputSearch),
+    remaining: Option<&Cell<usize>>,
+    art: super::super::links::OutputArt<'_>,
+    staged: &mut PrimaryPlacements,
+) -> Option<(&'a PlacedDocument, LoadedPlacedFile)> {
+    let preview = d.images.get(key).filter(|blob| blob.is_proxy())?;
+    let own = equal_files(places, key).next().filter(|p| p.key == key)?;
+    let budget = Cell::new(MAX_PLACED_READS);
+    let allowance = Some(remaining.unwrap_or(&budget));
+    let mut exhausted = false;
+    let mut others = equal_files(places, key).filter(|p| p.key != key).take(MAX_PLACED_READS);
+    let file = others.find_map(|p| load_placed_file(p, preview, at, allowance, art, &mut exhausted));
+    match file {
+        Some(file) if remaining.is_some() => staged.loaded.push((own.clone(), file)),
+        Some(file) => return Some((own, file)),
+        None if exhausted => {
+            staged.limited.insert(key.to_owned());
+        }
+        None => {}
+    }
+    None
+}
+
 fn recover_placed(
     out: &mut Cow<'_, Document>,
     selected: &Document,
@@ -1372,14 +1430,7 @@ fn recover_placed(
         },
     );
     let sources_with_brushes = with_brush_art(sources);
-    let mut copies: BTreeMap<&str, Vec<&LinkInfo>> = BTreeMap::new();
-    sources_with_brushes.visit_stored(|n, _| {
-        if let NodeKind::PlacedDocument(p) = &n.kind
-            && recoverable.contains(&p.key)
-        {
-            copies.entry(&p.key).or_default().push(&p.link);
-        }
-    });
+    let places = equal_places(&sources_with_brushes, &recoverable);
     let mut recovered = BTreeMap::new();
     let search = match &pass {
         PlacementPass::All => OutputSearch::All,
@@ -1396,8 +1447,7 @@ fn recover_placed(
     }
     let mut apply = |out: &mut Cow<'_, Document>, p: &PlacedDocument, file: LoadedPlacedFile| match file {
         LoadedPlacedFile::Document(file) => {
-            let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
-            if let Some(file) = finish_placed_file(*file, copies, base, warnings, remaining, in_files) {
+            if let Some(file) = finish_placed_file(*file, equal_files(&places, &p.key), base, warnings, remaining, in_files) {
                 apply_placed_file(out, p, file, &mut recovered, &mut previews);
             }
         }
@@ -1443,6 +1493,11 @@ fn recover_placed(
                     }
                 },
             );
+        }
+        for key in std::mem::take(&mut recoverable) {
+            if let Some((p, file)) = load_equal_file(out, &key, &places, (base, search), remaining, in_files, &mut staged) {
+                apply(out, p, file);
+            }
         }
     }
     if let Some(primary) = primary {
@@ -1604,9 +1659,9 @@ fn stage_primary_placements(
     staged
 }
 
-fn finish_placed_file(
+fn finish_placed_file<'c>(
     file: LoadedPlacedDocument,
-    copies: &[&LinkInfo],
+    copies: impl Iterator<Item = &'c PlacedDocument>,
     base: LinkBase<'_>,
     warnings: &mut Vec<String>,
     remaining: Option<&Cell<usize>>,
@@ -1660,8 +1715,8 @@ fn finish_placed_file(
 
 /// Search beside a copy only after a nested link has exhausted the parent's own paths. Both the
 /// copy's saved relative path and its original absolute path can identify the same source bytes.
-fn verified_copy_paths<'a>(
-    copies: &'a [&'a LinkInfo],
+fn verified_copy_paths<'a, 'c: 'a>(
+    copies: impl Iterator<Item = &'c PlacedDocument> + 'a,
     path: &'a str,
     bytes: &'a [u8],
     base: LinkBase<'a>,
@@ -1673,8 +1728,7 @@ fn verified_copy_paths<'a>(
     let mut tried = HashSet::from([path.to_owned()]);
     let hash = std::cell::OnceCell::new();
     copies
-        .iter()
-        .flat_map(move |link| places(link, base))
+        .flat_map(move |p| places(&p.link, base))
         .filter(move |candidate| tried.insert(candidate.clone()))
         .map_while(move |candidate| {
             let Some(next) = remaining.get().checked_sub(1) else {
@@ -1943,7 +1997,7 @@ mod tests {
         Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
     };
 
-    use super::{MIME, is_whole};
+    use super::{MIME, is_whole, links_files, placed_links};
 
     /// A file placed in an opacity mask or in the art of a brush that a stroke uses counts as the others
     /// do, and one that only an unused brush holds does not count.
@@ -2006,6 +2060,75 @@ mod tests {
             let outer_read = prime_with_inks(&outer, bytes, None, (doc, art, frame));
             assert_eq!(is_whole(&outer_read, 0, &mut BTreeSet::new()), whole, "the file is placed in: {place}");
         }
+    }
+
+    /// An image in the art of a stored brush counts as a link of the file, also when nothing is stored
+    /// of the image.
+    #[test]
+    fn a_file_whose_only_link_is_in_a_brush_links_to_files() {
+        for link in [None, Some(LinkInfo::new("missing.png"))] {
+            let linked = link.is_some();
+            let image = ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::IDENTITY,
+                link,
+                placement: PlacementOptions::default(),
+                pixels: None,
+            };
+            let scatter = Scatter { art: Node::new(NodeId(1), NodeKind::Image(Box::new(image))), ..Default::default() };
+            let mut doc = Document::new(40.0, 20.0);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(scatter) }]);
+            let outer = PlacedDocument {
+                link: LinkInfo::new("brush.vectorcraft"),
+                key: format!("links-files-brush-{linked}"),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: PlacementOptions::default(),
+            };
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let read = prime_with_inks(&outer, Arc::new(outer.key.clone().into_bytes()), None, (doc, Node::group(NodeId(2), vec![]), frame));
+            assert_eq!(links_files(&read), linked);
+        }
+    }
+
+    /// Equal files with a key for each folder share their links, in which the size of an export looks
+    /// for the files, and another file has its own.
+    #[test]
+    fn the_links_of_equal_files_with_numbered_keys_are_listed_together() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for (i, (key, path)) in [
+            ("card", "/a/card.vectorcraft"),
+            ("card 2", "/b/card.vectorcraft"),
+            ("card 2", "/b/card.vectorcraft"),
+            ("card two", "/c/other.vectorcraft"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let placed = PlacedDocument {
+                link: LinkInfo::new(path),
+                key: key.into(),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: PlacementOptions::default(),
+            };
+            let id = d.alloc_id();
+            d.insert(Some(layer), i, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        }
+        let links = placed_links(&d);
+        let paths = |key: &str| links[key].iter().map(|(path, _, _)| path.as_str()).collect::<Vec<_>>();
+        let both = ["/a/card.vectorcraft", "/b/card.vectorcraft"];
+        assert_eq!((paths("card"), paths("card 2")), (both.to_vec(), both.to_vec()));
+        assert_eq!(paths("card two"), ["/c/other.vectorcraft"]);
     }
 
     #[test]

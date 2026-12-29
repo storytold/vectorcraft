@@ -270,7 +270,7 @@ fn printing_recovers_raster_in_a_held_placement_without_a_cached_read() {
     let copy_id = place(&mut job, &copy);
     job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
     let placement = placed(&job, id);
-    assert_eq!(placement.key, placed(&job, copy_id).key);
+    assert_eq!(placed(&job, copy_id).key, format!("{} 2", placement.key));
 
     let doc = Arc::make_mut(&mut job.doc_mut().unwrap().doc);
     let blob = doc.images.get_mut(&placement.key).unwrap();
@@ -444,7 +444,7 @@ fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
     s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
     let duplicate = place(&mut s, &copy);
     s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
-    assert_eq!(placed(&s, id).key, placed(&s, duplicate).key);
+    assert_eq!(placed(&s, duplicate).key, format!("{} 2", placed(&s, id).key));
     save(&mut s, &saved);
     for path in [&card, &copy, &photo] {
         std::fs::remove_file(path).unwrap();
@@ -460,6 +460,42 @@ fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
     write(&dir.file("moved/backup/photo.png"), &pixels);
     let (full_size, warnings) = print_image_resolution(&mut s);
     assert!(full_size && !warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+/// A placed file that is gone prints from an equal file in another folder, which has a key of its own.
+#[test]
+fn printing_reads_a_missing_placed_file_from_an_equal_one_in_another_folder() {
+    let dir = Folder::new("print-equal-file-elsewhere");
+    let card = dir.file("primary/card.vectorcraft");
+    let copy = dir.file("backup/card.vectorcraft");
+    let saved = dir.file("parent.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    for folder in ["primary", "backup"] {
+        write(&dir.file(&format!("{folder}/photo.png")), &pixels);
+    }
+    let mut s = session();
+    crate::tests_links::place(&mut s, &dir.file("primary/photo.png"));
+    save(&mut s, &card);
+    let card_bytes = std::fs::read(&card).unwrap();
+    write(&copy, &card_bytes);
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let duplicate = place(&mut s, &copy);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    assert_eq!(placed(&s, duplicate).key, format!("{} 2", placed(&s, id).key));
+    save(&mut s, &saved);
+    std::fs::remove_file(&card).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    open(&mut s, &saved);
+
+    let (_, warnings) = print_image_resolution(&mut s);
+    assert!(warnings.contains("placed document output as its preview"), "{warnings}");
+    write(&copy, &card_bytes);
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(full_size && !warnings.contains("as its preview"), "{warnings}");
 }
 
 #[cfg(windows)]
@@ -485,7 +521,7 @@ fn print_preview_recovers_a_nested_image_after_a_locked_copy_becomes_readable() 
     let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
     job.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
     let duplicate = place(&mut job, &copy);
-    assert_eq!(placed(&job, id).key, placed(&job, duplicate).key);
+    assert_eq!(placed(&job, duplicate).key, format!("{} 2", placed(&job, id).key));
     job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
     save(&mut job, &saved);
     std::fs::remove_file(&photo).unwrap();
