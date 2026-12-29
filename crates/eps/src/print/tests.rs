@@ -2370,6 +2370,44 @@ fn a_brushed_stroke_in_an_overprinting_pattern_covers_the_art_of_its_tile() {
     }
 }
 
+/// The colors of an art brush cover each other in the tiles of an overprinting pattern: magenta or black
+/// over cyan leaves none of it on the Cyan plate, with the colors of the art or shades of the stroke's.
+#[test]
+fn the_colors_of_a_brush_in_an_overprinting_pattern_cover_each_other() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, store};
+
+    let cmyk = |c, m, k| Paint::solid(Color::cmyk(c, m, 0.0, k));
+    let band = |y0: f64, y1: f64, paint: Paint| {
+        let look = Appearance::basic(paint, Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, y0, 30.0, y1)), look))
+    };
+    // How the brush is colored, the stroke's paint, those of the art and of the band over it, and the band's ink.
+    let brushes = [
+        (Colorization::None, cmyk(0.0, 0.0, 1.0), cmyk(1.0, 0.0, 0.0), cmyk(0.0, 1.0, 0.0), "Magenta"),
+        (Colorization::TintsAndShades, cmyk(1.0, 0.0, 0.0), cmyk(0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0), "Black"),
+    ];
+    for (colorization, paint, below, above, own) in brushes {
+        let art = Node::group(NodeId(0), vec![band(0.0, 16.0, below), band(5.0, 11.0, above)]);
+        let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, colorization, ..Default::default() }) };
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Ribbon".into());
+        let line = Node::path(NodeId(0), shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look);
+        let mut d = over(None, &[overprinting(Paint::Pattern { pattern: "Brushed".into(), xf: Affine::IDENTITY }, Paint::None)]);
+        store(&mut d, &[ribbon]);
+        let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Brushed", vec![Arc::new(line)]) });
+        for level in [Level::Three, Level::Two] {
+            // In the tile that starts at (80, 40): the band in the middle of the stroke, and the cyan beside it.
+            for (ink, middle, beside) in [("Cyan", 253..=255, 0..=2), (own, 0..=2, 253..=255)] {
+                let (_, printed) = plate_of(&d, ink, level);
+                let got = (printed.over_white(100, 60)[0], printed.over_white(100, 54)[0]);
+                assert!(middle.contains(&got.0) && beside.contains(&got.1), "{colorization:?}, {ink}, {level:?}: {got:?}");
+            }
+        }
+    }
+}
+
 /// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,
 /// and what the page draws before the next image stays (#13948).
 #[test]

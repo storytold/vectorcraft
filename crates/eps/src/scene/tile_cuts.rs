@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Vec2};
 use kurbo::Shape;
+use vectorcraft_brush::Colorization;
 use vectorcraft_color::{BlendMode, GradientKind, Paint};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::overprint::is_white;
@@ -153,6 +154,9 @@ struct Depth {
     nest: u32,
     /// Whether the object is drawn though it is hidden: the art of a symbol.
     forced: bool,
+    /// Whether the object is brush art that is left out on the plates without its ink, so that it isn't
+    /// [`Piece::opaque`].
+    leaves: bool,
 }
 
 impl Depth {
@@ -223,7 +227,7 @@ impl Scene<'_> {
         let placed = self.placed;
         self.placed = placed * paint_xf * def.instance_xf(first);
         let mut found = Pieces::default();
-        let depth = Depth { level: 0, nest: self.nest, forced: false };
+        let depth = Depth { level: 0, nest: self.nest, forced: false, leaves: false };
         let known = def.art.iter().try_for_each(|n| self.find_pieces(n, &[], depth, &mut found));
         let cuts = known.and_then(|()| self.arrange(def, found, offsets));
         self.placed = placed;
@@ -256,7 +260,7 @@ impl Scene<'_> {
                 let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
                 let Some(art) = doc.place_symbol_art(symbol, &art, *xf) else { return Some(()) };
                 found.note(n);
-                self.find_pieces(&art, clips, Depth { level: depth.level + 1, nest: depth.nest + 1, forced: true }, found)
+                self.find_pieces(&art, clips, Depth { level: depth.level + 1, nest: depth.nest + 1, forced: true, leaves: depth.leaves }, found)
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.find_rows(n, (clips, depth), found),
             NodeKind::Text(t) => self.find_type(n, t, (clips, depth), found),
@@ -288,6 +292,7 @@ impl Scene<'_> {
         let mut inner = Pieces { visited: found.visited, ..Default::default() };
         members.iter().try_for_each(|m| self.find_pieces(m, &[], member_depth, &mut inner))?;
         found.visited = inner.visited;
+        inner.pieces.iter_mut().for_each(|p| p.opaque &= !member_depth.leaves);
         let Some(first) = inner.pieces.first() else { return Some(()) };
         if !settled && inner.mixes(self.touching()) {
             return None;
@@ -308,19 +313,20 @@ impl Scene<'_> {
     ) -> Option<()> {
         // All of an overprinting stroke's art overprints there ([`Scene::brush_art`]).
         let settled = self.in_rip && st.overprint;
+        // Shades and shifted hues of the plate's gray can be one color where those of the stroke's own paint
+        // aren't.
+        let by_hue = self.tiles_keep_below && matches!(brush.kind.colorization(), Colorization::TintsAndShades | Colorization::HueShift { .. });
+        let given = st.plate_source.as_deref().filter(|_| by_hue).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let mut left = MAX_SEARCHED_TILE_OBJECTS.saturating_sub(found.visited);
-        let art = vectorcraft_brush::stroke_pieces_within(self.doc, brush, path, st, &mut left);
+        let art = vectorcraft_brush::stroke_pieces_within(self.doc, brush, path, given.as_ref().unwrap_or(st), &mut left);
         if left == 0 {
             return None;
         }
         let members: Vec<&Node> = art.iter().collect();
-        let before = found.pieces.len();
-        self.find_whole((node, clips, settled), &members, Depth { nest: depth.nest + 1, ..depth.deeper() }, depth.nest, found)?;
-        // On a plate the art without its ink is left out as it is drawn.
-        if self.tiles_keep_below {
-            found.pieces.iter_mut().skip(before).for_each(|p| p.opaque = false);
-        }
-        Some(())
+        // On a plate the art without its ink is left out as it is drawn ([`Scene::brush_art`]), so colors of
+        // the brush that cover each other need cuts.
+        let inside = Depth { nest: depth.nest + 1, leaves: self.tiles_keep_below, ..depth.deeper() };
+        self.find_whole((node, clips, settled), &members, inside, depth.nest, found)
     }
 
     /// [`Self::find_pieces`] of the members `children` of a clipping group, as [`Self::clip_group`] draws
