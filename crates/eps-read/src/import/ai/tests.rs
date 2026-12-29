@@ -31769,6 +31769,13 @@ fn filled_lines_take_the_paint_of_the_part_the_art_leaves_out() {
             SeriesPaint { fill: Some(default.clone()), band_overprint: Some(true), ..stroke(&red, Some(3.0)) },
         ),
         (
+            "bands in a recorded color that shows as the default one",
+            CMYK_MODEL,
+            whole(&format!("%_{c} {m} {y} {k} k\n"), "0") + &marks("%_0 1 1 0 K\n%_0 R\n%_3 w\n", "1"),
+            band(&format!("{c} {m} {y} {k}"), 1),
+            SeriesPaint { fill: Some(solid(c, m, y, k)), band_overprint: Some(true), ..stroke(&red, Some(3.0)) },
+        ),
+        (
             "default bands beside a recorded fill of the bands in a CMYK file",
             CMYK_MODEL,
             red_bands_stroked_marks.clone(),

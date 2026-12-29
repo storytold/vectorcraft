@@ -377,7 +377,12 @@ impl Painted {
                     marks.keep_stroke(slot, kind, None, inks);
                     slot.band_overprint = (slot.stroke_overprint != outline).then_some(outline);
                 }
-                // Bands shown in the default color of a CMYK document's file leave the slot without a fill.
+                // Bands shown in the default color of a CMYK document's file leave the slot without a fill. A recorded
+                // color that shows as the default one is the one they have.
+                if Self::stroke_over_bands(slot).is_some() {
+                    let whole = self.whole.as_deref().filter(|whole| whole.fills);
+                    slot.fill = whole.and_then(|whole| whole.fill_with(inks)).map(|(band, _)| band).filter(is_default);
+                }
                 Self::keep_default_band_fill(of, slot);
                 if marks.fills
                     && (marks.fill_overprint == slot.fill_overprint || slot.fill.as_ref().is_some_and(Paint::is_none))
