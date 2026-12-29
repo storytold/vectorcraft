@@ -1287,6 +1287,12 @@ fn rgb_gradients_over_other_brush_art_cover_its_spot_inks() {
 fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, append};
 
+    let mut mesh = two_patches(&Paint::solid(YELLOW), &full("Other"), 1.0);
+    if let NodeKind::Mesh(m) = &mut mesh.kind {
+        for p in m.points.iter_mut().filter(|p| p.p.x > 5.0) {
+            p.opacity = 0.0;
+        }
+    }
     let mut moved = square(0.0, 10.0, full("Under"));
     let params = serde_json::json!({"moveH": 1.0, "label": "Other"});
     moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
@@ -1312,6 +1318,8 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
         ("a solid color", vec![square(0.0, 10.0, full("Under"))], vec![under]),
         ("a gradient", vec![square(0.0, 10.0, paint(spot_ramp("Under")))], vec![under]),
         ("a pattern with an uncolorized brush", vec![square(0.0, 10.0, pattern_paint("Dots"))], vec![under]),
+        ("a pattern with a tinted brush", vec![square(0.0, 10.0, pattern_paint("Tinted dots"))], vec!["/Cyan/Magenta/Yellow/Black/Other"]),
+        ("an ink only in a clear mesh patch", vec![mesh], vec![]),
         ("an effect label matching a swatch name", vec![moved], vec![under]),
         ("a hidden object beside it", vec![part_hidden], vec![under]),
         ("a fill at 0% opacity", vec![clear], vec![]),
@@ -1324,13 +1332,16 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
         ("0% of the ink", vec![square(0.0, 10.0, Paint::Solid { color: NONE, swatch: Some("Under".into()), tint: 0.0 })], vec![]),
     ] {
         let mut d = art_over(below, square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under", "Other"]);
-        let mut dot = square(1.0, 2.0, Paint::None);
-        dot.appearance = Appearance::basic(full("Under"), full("Other"), 1.0).into();
-        dot.appearance.stroke_mut().unwrap().brush = Some("Ribbon".into());
-        let tip = square(0.0, 1.0, Paint::solid(YELLOW));
-        let kind = BrushKind::Art(ArtBrush { art: tip, colorization: Colorization::None, ..Default::default() });
-        append(&mut d, &[Brush { name: "Ribbon".into(), kind }]);
-        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new("Dots", vec![Arc::new(dot)]) });
+        for (name, colorization, fill, tip) in
+            [("Dots", Colorization::None, full("Under"), Paint::solid(YELLOW)), ("Tinted dots", Colorization::Tints, Paint::None, full("Under"))]
+        {
+            let mut dot = square(1.0, 2.0, Paint::None);
+            dot.appearance = Appearance::basic(fill, full("Other"), 1.0).into();
+            dot.appearance.stroke_mut().unwrap().brush = Some(name.into());
+            let kind = BrushKind::Art(ArtBrush { art: square(0.0, 1.0, tip), colorization, ..Default::default() });
+            append(&mut d, &[Brush { name: name.into(), kind }]);
+            d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new(name, vec![Arc::new(dot)]) });
+        }
         d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(square(0.0, 10.0, full("Under"))), dynamic: false });
         let pdf = text(&export_with_report(&d, &options()).unwrap());
         assert!(pdf.contains("/ShadingType 2"), "{case}: {pdf}");

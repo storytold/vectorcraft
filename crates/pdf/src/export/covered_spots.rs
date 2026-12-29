@@ -7,14 +7,14 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use vectorcraft_brush::{BrushKind, Colorization};
+use vectorcraft_brush::{BrushKind, Colorization, colorize};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::pattern::{MAX_SEARCHED_TILE_LEVELS as MAX_LEVELS, MAX_SEARCHED_TILE_OBJECTS as MAX_VISITED};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 
 use super::exporter::q;
 use super::images::image_colorize;
-use super::paint::process_ink;
+use super::paint::{process_ink, shown_points};
 use super::tile_inks::paints;
 use super::{AppearanceItem, Document, Exporter, GradientKind, HashMap, Node, NodeKind, Paint, Standard};
 
@@ -30,6 +30,7 @@ const LAST_BIT: usize = (InkSet::BITS - 1) as usize;
 #[derive(Default)]
 pub(super) struct SpotInks {
     names: Vec<String>,
+    indices: HashMap<String, usize>,
     /// The spot inks of the document that have a plate of their own, once looked for.
     document: Option<BTreeSet<String>>,
     /// The mask for all document spot inks, once needed.
@@ -71,10 +72,14 @@ impl SpotInks {
         if !self.document(doc).contains(name) {
             return 0;
         }
-        let at = self.names.iter().position(|n| n == name).unwrap_or_else(|| {
-            self.names.push(name.to_string());
-            self.names.len() - 1
-        });
+        let at = if let Some(&at) = self.indices.get(name) {
+            at
+        } else {
+            let at = self.names.len();
+            self.names.push(name.to_owned());
+            self.indices.insert(name.to_owned(), at);
+            at
+        };
         1 << at.min(LAST_BIT)
     }
 
@@ -140,18 +145,23 @@ impl SpotInks {
             AppearanceItem::Stroke(st) => ex.brushes.stroke(ex.doc, st),
             _ => None,
         };
-        // Calligraphic and bristle pieces use the stroke paint. Of the art colorization modes,
-        // Tints links solid colors to the stroke's swatch.
-        let uses_paint = brush.as_ref().is_none_or(|b| {
-            matches!(b.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_))
-                || (b.kind.colorization() == Colorization::Tints && i.paint().color().is_some())
-        });
+        let uses_paint = brush.as_ref().is_none_or(|b| matches!(b.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
         let mut inks = if uses_paint { self.paint(ex, i.paint(), level) } else { 0 };
         for e in i.effects().iter().filter(|e| e.visible) {
             inks |= self.settings(ex.doc, &e.params);
         }
         if let Some(brush) = brush {
-            inks |= self.nodes(ex, brush.art().into_iter().filter(|n| shows(n)), level + 1);
+            let mode = brush.kind.colorization();
+            let art = brush.art().into_iter().filter(|n| shows(n));
+            inks |= if mode == Colorization::None {
+                self.nodes(ex, art, level + 1)
+            } else {
+                art.fold(0, |inks, n| {
+                    let mut recolored = n.clone();
+                    colorize(&mut recolored, mode, i.paint());
+                    inks | self.nodes(ex, [&recolored], level + 1)
+                })
+            };
         }
         inks
     }
@@ -224,6 +234,7 @@ impl SpotInks {
     /// The inks of what object `n` holds beside its paints.
     fn content(&mut self, ex: &Exporter, n: &Node, level: usize) -> InkSet {
         match &n.kind {
+            NodeKind::Mesh(m) if m.is_valid() => shown_points(m).iter().fold(0, |inks, p| inks | self.paint(ex, &p.paint(), level)),
             NodeKind::Mesh(m) => m.points.iter().fold(0, |inks, p| inks | self.paint(ex, &p.paint(), level)),
             NodeKind::Image(im) => {
                 let im = ex.doc.shown_image(n, im);

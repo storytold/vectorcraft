@@ -89,7 +89,7 @@ struct MeshPlates {
 }
 
 /// The points of the patches of valid mesh `m` that show: those with a corner above 0% opacity.
-fn shown_points(m: &vectorcraft_doc::live::GradientMesh) -> Vec<vectorcraft_doc::live::MeshPoint> {
+pub(super) fn shown_points(m: &vectorcraft_doc::live::GradientMesh) -> Vec<vectorcraft_doc::live::MeshPoint> {
     let mut shown = vec![false; m.points.len()];
     for r in 0..m.rows as usize {
         for c in 0..m.cols as usize {
