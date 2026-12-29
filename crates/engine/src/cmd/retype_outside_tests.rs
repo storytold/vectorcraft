@@ -46,7 +46,7 @@ fn a_stroked_shape_that_is_the_outside_of_a_glyph_is_that_glyph() {
     for turn in [0.0, 0.7] {
         let shape = Affine::translate((50.0, 90.0)) * Affine::rotate(turn) * Affine::scale(0.04) * outside.clone();
         let matched = |pieces: &[Piece], open: bool| read(&db, pieces, |_| open, std::slice::from_ref(&face), None).unwrap();
-        let Outsides { found, limited, limited_unmatched } = matched(&[outline(&shape, false), outline(&shape, true)], true);
+        let Outsides { found, limited, limited_unmatched, .. } = matched(&[outline(&shape, false), outline(&shape, true)], true);
         assert!(!limited && !limited_unmatched);
         let [(1, glyphs)] = found.as_slice() else { panic!("the stroked shape alone: {} found", found.len()) };
         assert_eq!((glyphs[0].ch, glyphs[0].exact), ('H', true));
@@ -67,6 +67,9 @@ fn a_limit_can_skip_glyphs_after_every_outline_matches() {
         assert_eq!(outsides.holds(0), matches);
         assert!(outsides.limited);
         assert_eq!(outsides.limited_unmatched, !matches);
+        // Only the piece compared can miss the glyphs left out, and it does not once it reads as united letters.
+        let beside = |united: &[usize]| outsides.limited_beside(&united.iter().copied().collect());
+        assert_eq!([beside(&[]), beside(&[1]), beside(&[0])], [true, true, false]);
     }
 }
 

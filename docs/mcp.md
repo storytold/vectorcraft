@@ -26918,8 +26918,8 @@ Create Outlines on a stroked letter whose glyph has contours that overlap gives 
 loaded fonts, exactly, at any `tolerance`. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
 shape. At most 131,072 glyphs, shared equally among the fonts, are drawn for it and
 4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
-limit skips glyphs. `type.retype` sets `truncated` for those limits only if they skip glyphs and a stroked outline in this
-comparison still matches nothing.
+limit skips glyphs, unless every stroked outline in this comparison is read as united letters. `type.retype` sets
+`truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still matches nothing.
 Installed fonts that are not loaded are not compared this way.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask

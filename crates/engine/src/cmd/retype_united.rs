@@ -75,7 +75,7 @@ type Letter = (BezPath, Vec<GlyphMatch>);
 /// A shape read as united letters, in reading order.
 pub(super) struct United {
     /// The shape's number among the pieces.
-    piece: usize,
+    pub(super) piece: usize,
     /// Its letters. Each matches glyphs of the same fonts.
     letters: Vec<Letter>,
     /// The ids of the fonts compared, first to last.

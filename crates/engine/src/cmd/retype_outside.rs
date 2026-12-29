@@ -4,6 +4,7 @@
 //! the glyph and matches none. The stroked outlines that match nothing are compared here with the outsides of
 //! the glyphs of the fonts compared, exactly.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use kurbo::{BezPath, PathEl, Shape};
@@ -31,6 +32,8 @@ pub(super) struct Outsides {
     pub(super) limited: bool,
     /// Whether a limit left out glyphs that an outline without a match may match.
     pub(super) limited_unmatched: bool,
+    /// The number of each piece compared, those that match nothing included.
+    compared: Vec<usize>,
 }
 
 impl Outsides {
@@ -46,6 +49,12 @@ impl Outsides {
     /// Whether piece number `piece` is one of these.
     pub(super) fn holds(&self, piece: usize) -> bool {
         self.found.iter().any(|(i, _)| *i == piece)
+    }
+
+    /// Whether a limit left out glyphs for a piece compared that is none of `united`, the pieces read as
+    /// united letters: such a piece is several glyphs and not the outside of one.
+    pub(super) fn limited_beside(&self, united: &HashSet<usize>) -> bool {
+        self.limited && self.compared.iter().any(|piece| !united.contains(piece))
     }
 }
 
@@ -115,7 +124,8 @@ fn read_with_outside_limit(
         }
     }
     let limited_unmatched = limited && found.len() < wanted.len();
-    Ok(Outsides { found, limited, limited_unmatched })
+    let compared = wanted.iter().map(|(i, _, _)| *i).collect();
+    Ok(Outsides { found, limited, limited_unmatched, compared })
 }
 
 /// The area of the convex hull of `path` over the square of the hull's length, independent of size,

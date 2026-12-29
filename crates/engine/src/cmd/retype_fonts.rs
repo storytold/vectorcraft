@@ -463,10 +463,10 @@ pub(super) fn rank_pieces(
     };
     let mut room = super::touching::Room::new(count);
     let (mut read, left) = super::touching::read(&search, &mut room, compared)?;
-    let mut limited = truncated || spent || left || outsides.limited;
+    let mut limited = truncated || spent || left;
     // Outlined letters united into one contour are read in the fonts compared, whatever their paint.
     let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, compared)?;
-    limited |= left;
+    limited |= left | outsides.limited_beside(&united.iter().map(|u| u.piece).collect());
     read.extend(united.into_iter().filter_map(super::united::United::into_touching));
     let super::touching::Separated { pieces, from, matches, outside, .. } = super::touching::separated(pieces, read, area);
     let other = {
