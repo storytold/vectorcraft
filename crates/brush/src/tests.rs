@@ -4050,13 +4050,13 @@ fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     budget.depth_limit = 1;
-    materialize_brush_symbols(&mut limited, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut limited, &doc, &plate, &mut budget, true, 0);
     assert!(limited.visible && !limited.children().unwrap()[0].visible);
     assert!(budget.left_out);
 
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, true, 0);
     assert!(!budget.left_out);
 
     let mut art = &stamp;
@@ -4081,7 +4081,7 @@ fn materialized_brush_symbols_leave_out_an_instances_pathfinder_effect() {
     }
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, true, 0);
     assert!(matches!(stamp.kind, NodeKind::Group { .. }));
     assert_eq!(stamp.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
 }

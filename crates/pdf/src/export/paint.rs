@@ -2181,7 +2181,7 @@ impl Exporter<'_> {
         let mut failed = Vec::new();
         for (scale, raster) in rasters {
             failed.push((scale, raster.bounds, (raster.width, raster.height)));
-            if self.write_contour_image(s, paint, g, style, raster, page).is_some() {
+            if self.write_contour_image(s, paint, (g, &shown), style, raster, page).is_some() {
                 return;
             }
         }
@@ -2191,7 +2191,7 @@ impl Exporter<'_> {
             if whole_bounds.is_some_and(|whole| whole != *bounds)
                 && let Ok(Some(whole)) = self.contour_raster(&shown, geometry, even_odd, *scale, fill, (None, true))
                 && whole.bounds != *bounds
-                && self.write_contour_image(s, paint, g, style, whole, page).is_some()
+                && self.write_contour_image(s, paint, (g, &shown), style, whole, page).is_some()
             {
                 return;
             }
@@ -2201,7 +2201,7 @@ impl Exporter<'_> {
         for (scale, _, size) in clipped {
             if let Ok(Some(image)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), true))
                 && (image.width, image.height) != size
-                && self.write_contour_image(s, paint, g, style, image, page).is_some()
+                && self.write_contour_image(s, paint, (g, &shown), style, image, page).is_some()
             {
                 return;
             }
@@ -2263,7 +2263,7 @@ impl Exporter<'_> {
         &mut self,
         s: &mut Surface,
         paint: &Paint,
-        g: &vectorcraft_color::GradientPaint,
+        (g, shown): (&vectorcraft_color::GradientPaint, &vectorcraft_color::GradientPaint),
         style: (f32, BlendMode, PaintOverprint),
         mut raster: ContourRaster,
         page: Rect,
@@ -2290,7 +2290,7 @@ impl Exporter<'_> {
             None
         };
         let pixels = if self.convert { self.out.pixels() } else { None };
-        let grays = only_grays(&g.gradient);
+        let grays = only_grays(&shown.gradient);
         if grays && self.shares_gray_noise() {
             share_noise(&mut raster.rgba);
         }

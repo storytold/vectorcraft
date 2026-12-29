@@ -103,8 +103,7 @@ pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, Overprinti
     (!made.patterns.is_empty()).then_some((d, made))
 }
 
-/// Name the copies `names` ([`overprinting_tiles`]) in the overprinting patterns of `n`'s subtree, art
-/// that a brush made for a plate.
+/// Name the pattern copies in brush art for a plate, after symbol overrides are applied.
 pub(super) fn use_copies(n: &mut Node, names: &BTreeMap<String, String>) {
     if names.is_empty() {
         return;
@@ -187,8 +186,8 @@ struct Copies<'a> {
     pending: Vec<PatternDef>,
     /// Objects that the symbol instances in the tiles may still draw.
     left: usize,
-    /// Symbols already checked for patterns in overprinting brush art.
-    stamp_symbols: BTreeSet<&'a str>,
+    /// Symbols already checked for patterns, keyed by whether the whole stamp overprints.
+    stamp_symbols: BTreeSet<(&'a str, bool)>,
     /// The key of the copy of each placed file used so far.
     files: BTreeMap<String, String>,
     /// The keys of those files and copies whose art hasn't been looked at yet, and that art.
@@ -277,18 +276,23 @@ impl Copies<'_> {
     fn stamp(&mut self, n: &Node, all: bool) {
         let mut pending = vec![n];
         while let Some(n) = pending.pop() {
-            if all && let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                let mut has_override = false;
                 for paint in super::plates::override_paints(n) {
                     if let Paint::Pattern { pattern, .. } = paint {
                         self.copy(pattern);
+                        has_override = true;
                     }
                 }
-                if let Some((&name, &(art, _))) = self.symbols.get_key_value(symbol.as_str())
-                    && self.stamp_symbols.insert(name)
+                if (all || has_override)
+                    && let Some((&name, &(art, _))) = self.symbols.get_key_value(symbol.as_str())
+                    && self.stamp_symbols.insert((name, all))
                 {
                     pending.push(art);
                 }
-                continue;
+                if all {
+                    continue;
+                }
             }
             for (name, overprint) in patterns(n) {
                 if overprint || all {
@@ -317,5 +321,73 @@ impl Copies<'_> {
         });
         self.left = room?;
         placed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Affine, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::placed_document::{PageBox, RESOURCE_PREFIX, prime};
+    use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeId, PlacedDocument};
+
+    use super::*;
+
+    fn place(doc: &mut Document, key: &str, file: Document, art: Node) -> Node {
+        let frame = file.artboards[0].rect;
+        let p = PlacedDocument {
+            link: LinkInfo::new(format!("{key}.vectorcraft")),
+            key: key.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&p, blob.bytes.clone(), (file, art, frame));
+        doc.images.insert(key.into(), blob);
+        Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+    }
+
+    #[test]
+    fn rewriting_a_nested_files_pattern_keeps_its_parents_baked_art() {
+        let (outer, inner) = ("overprinting-tile-parent", "overprinting-tile-child");
+        let mut file = Document::new(40.0, 40.0);
+        let frame = file.artboards[0].rect;
+        let solid = Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let tile = Node::path(NodeId(1), shapes::rectangle(frame), solid);
+        file.patterns.push(PatternDef::new("Magenta", vec![Arc::new(tile)]));
+        let mut look = Appearance::basic(pattern_paint("Magenta"), Paint::None, 0.0);
+        look.fill_mut().unwrap().overprint = true;
+        let fill = Node::path(NodeId(2), shapes::rectangle(frame), look);
+        let art = Node::group(NodeId(0), vec![Arc::new(fill)]);
+        let mut parent = Document::new(40.0, 40.0);
+        let nested = place(&mut parent, inner, file.clone(), art.clone());
+        let NodeKind::PlacedDocument(p) = &nested.kind else { panic!("a placed document") };
+        let nested_key = format!("{RESOURCE_PREFIX}{outer}/{inner}");
+        let mounted = PlacedDocument { key: nested_key.clone(), ..(**p).clone() };
+        prime(&mounted, parent.images[inner].bytes.clone(), (file, art, frame));
+
+        let mut doc = Document::new(40.0, 40.0);
+        let placed = place(&mut doc, outer, parent, Node::group(NodeId(0), vec![Arc::new(nested)]));
+        doc.insert(doc.default_layer(), 0, placed).unwrap();
+        vectorcraft_brush::scope_placed_brushes(&mut doc);
+        let mut doc = doc.with_placed_art().into_owned();
+        let mut baked = doc.placed_file_art(outer).unwrap();
+        baked.opacity = 0.5;
+        doc.bake_placed_art(outer, baked);
+        let before = doc.baked_placed_art(outer).unwrap();
+        let child = doc.placed_art_of(&nested_key).unwrap();
+        let (name, _) = patterns(&child.children().unwrap()[0]).next().unwrap();
+
+        let (copied, tiles) = overprinting_tiles(&doc).unwrap();
+        let child = copied.placed_art_of(&nested_key).unwrap();
+        let (rewritten, _) = patterns(&child.children().unwrap()[0]).next().unwrap();
+        assert_eq!(rewritten, tiles.patterns[name].as_str());
+        assert_ne!(rewritten, name);
+        assert!(Arc::ptr_eq(before, &copied.placed_art_of(outer).unwrap()));
     }
 }

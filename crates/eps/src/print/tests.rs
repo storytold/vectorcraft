@@ -6,7 +6,9 @@ use vectorcraft_color::{
     Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch,
 };
 use vectorcraft_doc::separated::{InkPlate, Separated};
-use vectorcraft_doc::{Appearance, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeGradientMode, TextObject};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, PlacedDocument, StrokeGradientMode, TextObject,
+};
 use vectorcraft_testkit::raster::{Image, render_region};
 
 use super::*;
@@ -2425,23 +2427,24 @@ fn magenta_pattern(name: &str) -> vectorcraft_doc::PatternDef {
     vectorcraft_doc::PatternDef::new(name, vec![std::sync::Arc::new(square)])
 }
 
-fn place(d: &mut Document, key: &str, linked: Document, art: Node) -> Node {
-    use vectorcraft_doc::LinkInfo;
-    use vectorcraft_doc::placed_document::{PageBox, PlacedDocument, prime};
-
-    let frame = linked.artboards[0].rect;
-    let placed = PlacedDocument {
-        link: LinkInfo::new("tiles.vectorcraft"),
+fn tile_placement(key: &str, frame: Rect) -> PlacedDocument {
+    PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("tiles.vectorcraft"),
         key: key.into(),
         bounding: false,
-        page_box: PageBox::Crop,
+        page_box: vectorcraft_doc::placed_document::PageBox::Crop,
         width: frame.width(),
         height: frame.height(),
         xf: Affine::IDENTITY,
         placement: Default::default(),
-    };
+    }
+}
+
+fn place(d: &mut Document, key: &str, linked: Document, art: Node) -> Node {
+    let frame = linked.artboards[0].rect;
+    let placed = tile_placement(key, frame);
     let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
-    prime(&placed, blob.bytes.clone(), (linked, art, frame));
+    vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (linked, art, frame));
     d.images.insert(key.into(), blob);
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
 }
@@ -2526,6 +2529,75 @@ fn patterned_square(area: Rect, name: &str, overprint: bool) -> Node {
     Node::path(NodeId(0), shapes::rectangle(area), look)
 }
 
+#[test]
+fn two_placements_in_an_overprinting_tile_share_a_copy_and_the_page_placement_knocks_out() {
+    use std::sync::Arc;
+    use vectorcraft_doc::PatternDef;
+
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let fill = patterned_square(Rect::new(20.0, 10.0, 180.0, 50.0), "Placed", true);
+    let mut d = over(Some(cyan), &[fill]);
+    let mut linked = Document::new(40.0, 40.0);
+    linked.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let key = "file-shared-by-page-and-tile";
+    let square = Node::group(NodeId(0), magenta_pattern("Art").art);
+    let first = place(&mut d, key, linked, square);
+    let mut second = first.clone();
+    second.id = d.alloc_id();
+    second.transform(Affine::translate((40.0, 0.0)), false);
+    let tile = Rect::new(0.0, 0.0, 80.0, 40.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Placed", vec![Arc::new(first.clone()), Arc::new(second)]) });
+    let mut page = first;
+    page.transform(Affine::translate((80.0, 55.0)), false);
+    d.insert(d.default_layer(), usize::MAX, page).unwrap();
+
+    let collision = format!("{key}.overprint");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(1, 1, image::Rgb([0, 0, 0])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    d.images.insert(collision.clone(), ImageBlob::png(png.into_inner()));
+    for level in [Level::Three, Level::Two] {
+        let (plate, out) = separation(&d, "Cyan", level);
+        let copy = plate.pattern("Placed.overprint").unwrap();
+        let [first, second] = copy.art.as_slice() else { panic!("two placements in the tile") };
+        let copy_key = placement_key(first);
+        assert_eq!(copy_key, placement_key(second));
+        assert_ne!(copy_key, key);
+        assert_ne!(copy_key, collision.as_str());
+        let back = crate::import(&out.bytes).unwrap().document;
+        let printed = render_region(&back, d.artboards[0].rect, 1.0);
+        assert!((60..140).all(|x| printed.over_white(x, 30)[0] < 32), "{level:?}: cyan stays below both tile placements");
+        assert!(printed.over_white(100, 75)[0] > 240, "{level:?}: the page placement knocks out cyan");
+        assert!(inked(&d, "Magenta", level, 30) > 0.9, "{level:?}: both tile placements print magenta");
+    }
+}
+
+fn placement_key(n: &Node) -> &str {
+    let NodeKind::PlacedDocument(p) = &n.kind else { panic!("a placed document") };
+    &p.key
+}
+
+#[test]
+fn an_unread_placed_file_in_an_overprinting_tile_keeps_its_key() {
+    use std::sync::Arc;
+    use vectorcraft_doc::PatternDef;
+
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let fill = patterned_square(Rect::new(20.0, 10.0, 180.0, 90.0), "Unread", true);
+    let mut d = over(Some(cyan), &[fill]);
+    let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let key = "unread-file-in-an-overprinting-tile";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"unreadable".to_vec()));
+    let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(tile_placement(key, tile))));
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Unread", vec![Arc::new(placed)]) });
+
+    for level in [Level::Three, Level::Two] {
+        let (plate, out) = separation(&d, "Cyan", level);
+        assert!(plate.placed_art_of(key).is_none());
+        assert_eq!(placement_key(&plate.pattern("Unread.overprint").unwrap().art[0]), key);
+        assert!(out.bytes.starts_with(b"%!PS"));
+    }
+}
+
 fn ribbon(name: &str, overprint: bool) -> vectorcraft_brush::Brush {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
 
@@ -2548,29 +2620,39 @@ fn brushed_line(y: f64, overprint: bool) -> Node {
 fn an_overprinting_pattern_in_the_art_of_a_brush_keeps_the_ink_below() {
     use std::sync::Arc;
     use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter, store};
-    use vectorcraft_doc::{PatternDef, Symbol};
+    use vectorcraft_doc::{PatternDef, Symbol, SymbolOverride};
 
     let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
     let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
-    let stamp = || Brush {
-        name: "Stamp".into(),
-        kind: BrushKind::Scatter(Scatter { art: instance.clone(), colorization: Colorization::None, ..Default::default() }),
+    let stamp = |overrides| {
+        let mut art = instance.clone();
+        if overrides {
+            art.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(pattern("Art")), ..Default::default() });
+        }
+        Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }
     };
     let line = |overprint| brushed_line(50.0, overprint);
-    // The brush, the object on the page, the art of the pattern Outer, and whether the cyan stays.
+    // The symbol option gives the overprint flag of a fill that the instance replaces.
     let cases = [
-        ("the stroke", ribbon("Art", false), line(true), None, true),
-        ("the art", ribbon("Art", true), line(false), None, true),
-        ("a symbol in the art", stamp(), line(true), None, true),
-        ("a tile", ribbon("Art", false), overprinting(pattern("Outer"), Paint::None), Some(line(false)), true),
-        ("nothing", ribbon("Art", false), line(false), None, false),
-        ("nothing, with a symbol", stamp(), line(false), None, false),
+        ("the stroke", ribbon("Art", false), line(true), None, None, true),
+        ("the art", ribbon("Art", true), line(false), None, None, true),
+        ("a symbol in the art", stamp(false), line(true), None, None, true),
+        ("a symbol override", stamp(true), line(false), None, Some(true), true),
+        ("a tile", ribbon("Art", false), overprinting(pattern("Outer"), Paint::None), Some(line(false)), None, true),
+        ("nothing", ribbon("Art", false), line(false), None, None, false),
+        ("nothing, with a symbol", stamp(false), line(false), None, None, false),
+        ("nothing, with a symbol override", stamp(true), line(false), None, Some(false), false),
     ];
-    for (case, brush, object, outer, keeps) in cases {
+    for (case, brush, object, outer, replaced_overprints, keeps) in cases {
         let mut d = over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[object]);
         store(&mut d, &[brush]);
-        let square = patterned_square(Rect::new(-10.0, -10.0, 10.0, 10.0), "Art", false);
-        d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+        let mut square = patterned_square(Rect::new(-10.0, -10.0, 10.0, 10.0), "Art", false);
+        if let Some(overprint) = replaced_overprints {
+            let fill = square.appearance.fill_mut().unwrap();
+            fill.paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+            fill.overprint = overprint;
+        }
+        d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square), dynamic: replaced_overprints.is_some() });
         d.patterns.push(magenta_pattern("Art"));
         if let Some(outer) = outer {
             let tile = Rect::new(0.0, 0.0, 200.0, 100.0);
