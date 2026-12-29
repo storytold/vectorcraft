@@ -30619,8 +30619,9 @@ side spread evenly along the segments; a side that is still shorter gets the res
 point. An open path paired with a closed one is closed with a straight segment between its ends and matched as a closed
 path, so every step is closed. Its width profile, pen recordings and a gradient along it run over its own segments, and go
 back to their first values along the closing segment; the steps place the gradient by length along the outline. In a key that also has other contours, the stroke stays as drawn
-unless all of them close alike. An open path that lies on a straight line is matched as a closed path
-that runs along it and back, and so is any open path in a blend whose stored match did that. A key that is a single point takes the other key's open or closed state. A start anchor given in
+unless all of them close alike. An open path that lies on a straight line runs out and back. A bent open path runs out and back only
+when the stored match still fits the keys. The fold side, picked starts, anchor counts, stored start, and growth must fit.
+A key that is a single point takes the other key's open or closed state. A start anchor given in
 `starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. So does a
 zero-size live rectangle paired with one that is not zero-size. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
@@ -30757,9 +30758,9 @@ up, and the places between two such pairs spread evenly from one to the next. A 
 its centroid, as a letter C does, is matched by length along both outlines instead. With a picked start, positions count
 from the picked anchors. Once the corners are paired, two other anchors within 1% of a turn that are each
 other's nearest pair up with no split. Equal-count contours whose anchors are all corners retain their existing one-to-one corner rotation. A corner there is an anchor where the outline turns by more than 15 degrees, or any vertex between two straight sides, so two polygons with the same number of sides keep one anchor per vertex. A step of a position-matched pair can have as many anchors as both contours together. Freshly matched square/circle pairs can gain anchors and different intermediate geometry too. At an exact key, two closed contours with equal anchor counts recover their original anchors after splitting, except where a stroke needs a generated start point to keep its alignment. A contour that was open keeps its generated anchors. A stroke that depends on where its contours start, such as one with dashes or a gradient along it, turns with the contours when all of a key's contours turn alike and, with a dash pattern that is not fitted to corners, one dash offset suits them all. Otherwise the key's stroke stays as drawn, and each step's contours start where the own contours of the key its stroke comes from do (the nearer key in color, or the only one whose stroke draws and depends on the start) and run the same way, so the dashes of the steps next to a key lie where the key's do. A filled step whose fill rule is nonzero and comes from the other key keeps that key's contour directions, so no hole fills in. Where the two keys' contours start apart, the dashes move once, halfway through the color change. Intermediate steps retain the prepared anchors. When either contour
-has more than 20,000 anchors, or a straight open contour pairs with a closed one, the contour with fewer anchors (the open
-contour's counted after it is run out and back) gains up to 20,000 along its longest segments, and any still
-missing at its end.
+has more than 20,000 anchors, or an open contour runs out and back, the contour with fewer anchors gains up to 20,000 along its
+longest segments. Any anchors still missing are added at its end. This applies to a straight open contour or one that runs
+out and back because of a stored match, whose anchors are counted after it runs out and back.
 `object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
 places contours are split to gain anchors. The blend keeps them when it is resized, repeated or
 expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it

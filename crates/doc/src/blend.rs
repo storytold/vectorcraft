@@ -2959,7 +2959,7 @@ fn closed_samples<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V, share: f6
 }
 
 /// Fit the stroke's profiles and along-path gradient into the first `share` of the closed outline.
-/// Return to their first values on the closing segment. Pen angles take the shortest turn.
+/// Return to their first values if the closing segment has length. Pen angles take the shortest turn.
 fn close_stroke(s: &mut StrokeLayer, share: f64) {
     s.profile_start = 0.0;
     if share >= 1.0 - 1e-12 {
@@ -3186,6 +3186,13 @@ fn match_counts(drawn: [usize; 2]) -> [u32; 2] {
     drawn.map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// Check the start and growth parts of a match without positional splits.
+fn growth_match_fits(m: &BlendMatch, drawn: [usize; 2]) -> bool {
+    let (fewer, more) = (drawn[0].min(drawn[1]), drawn[0].max(drawn[1]));
+    let parts_fit = if fewer == more { m.parts.is_empty() } else { growth_parts_fit(&m.parts, fewer, (more - fewer).min(MAX_GROWTH)) };
+    m.splits.iter().all(Vec::is_empty) && (m.start as usize) < more && parts_fit
+}
+
 impl<'a> Matcher<'a> {
     /// Indexes stored matches by contour, keeping the first entry for duplicates.
     fn with_stored(contours: &'a [BlendMatch]) -> Self {
@@ -3205,24 +3212,19 @@ impl<'a> Matcher<'a> {
     }
 
     /// The open contour runs out and back if it is straight or has a usable stored fold.
-    /// A stored fold must fit the side, picked starts, anchor counts, and growth.
+    /// A stored fold must fit the side, picked starts, anchor counts, start, and growth.
     fn runs_out_and_back(&self, at: u32, picked: [Option<u32>; 2], a: &SubPath, b: &SubPath) -> bool {
         if lies_on_a_line(if a.closed { b } else { a }) {
             return true;
         }
         let counts = [a, b].map(|sp| if sp.closed { sp.anchors.len() } else { folded_anchors(sp) });
-        let (fewer, more) = (counts[0].min(counts[1]), counts[0].max(counts[1]));
         self.stored.get(&at).is_some_and(|m| {
             let same_side = match m.fold {
                 Some(BlendFold::First(_)) => !a.closed,
                 Some(BlendFold::Second(_)) => !b.closed,
                 None => false,
             };
-            same_side
-                && m.picked == picked
-                && m.anchors == match_counts(counts)
-                && (m.start as usize) < more
-                && (m.parts.is_empty() || (fewer < more && growth_parts_fit(&m.parts, fewer, (more - fewer).min(MAX_GROWTH))))
+            same_side && m.picked == picked && m.anchors == match_counts(counts) && growth_match_fits(m, counts)
         })
     }
 
@@ -3705,13 +3707,10 @@ impl PathPair {
             }
             let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
             if matched || by_position.is_some() || (align_closed && !parts.is_empty()) {
-                // A stored start indexes the anchors after its stored splits.
-                let unsplit = |m: &BlendMatch| m.splits.iter().all(Vec::is_empty);
-                let stored = stored.filter(|m| matched && m.parts == parts && unsplit(m) && (drawn[0] == drawn[1] || !parts.is_empty()));
                 let r = if let Some(m) = &by_position {
                     m.start
                 } else if matched {
-                    stored.map(|m| m.start as usize).filter(|&s| s < sb.anchors.len()).unwrap_or_else(|| best_rotation(&sa, &sb))
+                    stored.filter(|m| growth_match_fits(m, drawn)).map(|m| m.start as usize).unwrap_or_else(|| best_rotation(&sa, &sb))
                 } else {
                     0
                 };
@@ -11690,6 +11689,23 @@ mod tests {
         assert_eq!(profile.points.last(), Some(&(1.0, 1.0, 2.0)));
     }
 
+    /// Closing a bent open contour with coincident ends keeps its original width samples.
+    #[test]
+    fn closing_a_bent_open_contour_with_coincident_ends_keeps_its_widths() {
+        let points = [(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (0.0, 0.0)];
+        let samples = vec![(0.0, 1.0, 2.0), (0.5, 2.0, 3.0), (1.0, 3.0, 4.0)];
+        let mut open = stroked_key(&points, false, |s| {
+            s.profile = Some(WidthProfile { points: samples.clone() });
+        });
+        let mut contour = open.path_data().unwrap().subpaths[0].clone();
+        let share = close_straight(&mut contour);
+        assert_eq!(share, 1.0);
+        assert!(contour.closed);
+        let stroke = open.appearance.stroke_mut().unwrap();
+        close_stroke(stroke, share);
+        assert_eq!(stroke.profile.as_ref().unwrap().points, samples);
+    }
+
     /// The closing segment takes a short turn back to the first bearing and rotation.
     #[test]
     fn an_open_keys_pen_angles_take_the_short_turn_on_the_closing_segment() {
@@ -11838,6 +11854,10 @@ mod tests {
             spec.matches[0].contours[0].start = 4;
             assert_eq!(blend_matches(&keys, &spec), fresh);
 
+            spec.matches[0].contours[0] = stored.clone();
+            spec.matches[0].contours[0].splits[0].push(BlendSplit { segment: 0, at: 0.5 });
+            assert_eq!(blend_matches(&keys, &spec), fresh);
+
             let mut grown_keys = keys;
             let closed_side = usize::from(matches!(fold, BlendFold::First(_)));
             let mut five_sides = FOUR_SIDES.to_vec();
@@ -11852,6 +11872,9 @@ mod tests {
             assert_eq!((grown.fold, grown.start, &grown.parts), (stored.fold, stored.start, &stored.parts));
 
             spec.matches[0].contours[0].parts[0] = 3;
+            assert_eq!(blend_matches(&grown_keys, &spec), fresh);
+
+            spec.matches[0].contours[0].parts.clear();
             assert_eq!(blend_matches(&grown_keys, &spec), fresh);
         }
     }

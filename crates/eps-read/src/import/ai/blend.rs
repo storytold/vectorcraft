@@ -487,9 +487,10 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     // Type is measured before the keys' centers are taken, and the steps' type with it.
     keys.iter_mut().chain(&mut drawn).for_each(measure_type);
     share_type_paths(&mut keys);
-    // An unwritten spine joins the keys' centers in the record's order.
-    let own_line = in_order || (backwards && record.orientation == Some(BlendOrientation::AlignToPage));
-    // The reversed line can affect spacing and the direction of turned steps.
+    // Two keys need no spine to match either orientation. More keys can turn on a reversed spine.
+    let two_keys = keys.len() == 2;
+    let own_line = in_order || (backwards && (two_keys || record.orientation == Some(BlendOrientation::AlignToPage)));
+    // The reversed line can affect spacing even between two keys.
     let mut backwards_line = if spine.is_none() && own_line && !in_order {
         straight_spine(&keys, ids, roles).and_then(|line| on_spine(&keys, &line).map(|anchors| (line, anchors)))
     } else {
@@ -531,7 +532,8 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         paths_cost(&keys, &steps, &drawn, budget)?;
     }
     let taken = before - *budget;
-    let mut found = laid_as_drawn(&keys, &spec, backwards_line, &compared, record.orientation, budget);
+    let turned_along = backwards_line.filter(|_| !two_keys);
+    let mut found = laid_as_drawn(&keys, &spec, turned_along, &compared, record.orientation, budget);
     // The second spacing layout costs as much as the first.
     let curved = spec.spine.as_ref().and_then(|s| s.subpaths.first()).is_some_and(|s| (0..s.segment_count()).any(|i| !s.segment_is_line(i)));
     let matches_whole = |found: &Option<(BlendSpec, bool)>| found.as_ref().is_some_and(|(_, whole)| *whole);
@@ -5242,6 +5244,7 @@ mod tests {
     }
 
     /// A backwards distance blend keeps its spine when the drawn count needs it.
+    /// It stays drawn when neither layout gives that count.
     #[test]
     fn keys_named_backwards_keep_the_line_that_matches_the_drawn_count() {
         let rect = |id, x, y, half_width| {
@@ -5264,8 +5267,11 @@ mod tests {
         let Some(NodeKind::Blend { spec, .. }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
         assert_eq!(
             (spec.spacing, spec.orientation, spec.spine, spec.key_anchors),
-            (spacing, BlendOrientation::AlignToPath, Some(line), vec![2, 1, 0])
+            (spacing, BlendOrientation::AlignToPath, Some(line.clone()), vec![2, 1, 0])
         );
+        let drawn = laid_out(&keys, &line, 3, BlendOrientation::AlignToPath);
+        budget = MAX_BLEND_OBJECTS;
+        assert!(live_blend(&edit, &drawn, &record, &roles, &mut budget).is_none());
     }
 
     /// Triangles pointing right on a spine that runs right, down and back left, with their steps
