@@ -5852,9 +5852,9 @@ enum Along {
 /// is outgrown ([`point_pair_reach`]): the easing gives a step near one key the stroke weight of the other
 /// ([`BlendSpec::color_position`]), or the steps change halfway from one key's copies, joins, caps,
 /// alignments and arrowheads to the other's. `painted` are the visual boxes of the keys, and `measure` gives
-/// the geometric box of an object, or with `true` its visual box, in the same frame. A step counts by
-/// its own place, so steps that change evenly from key to key take no more room than the keys. `None` when
-/// there are no such steps, and between keys whose steps the spine moves off the straight line.
+/// the geometric box of an object, or with `true` its visual box, in the same frame. When a key holds
+/// a blend, the box allows for steps anywhere between the keys. Otherwise it uses the counted step
+/// positions. Pairs whose spine moves the steps off the straight line contribute no box.
 pub(crate) fn uneven_reach(
     (keys, spec): (&[Arc<Node>], &BlendSpec),
     painted: &[Option<Rect>],
@@ -5865,7 +5865,7 @@ pub(crate) fn uneven_reach(
     let uneven = spec.color_shift != 0.0 || (spec.eases_along_spine() && !spec.ease.is_linear());
     let walk = ExcessWalk { inner: &inner, measure, uneven };
     let around = Around { edges: spec.stroke_edges && !single_strokes(), ..Around::default() };
-    // Counted only for keys whose steps can paint past them.
+    // Set up the rail and step positions once, when a pair needs room.
     let drawn = OnceCell::new();
     let mut reach = None;
     for (i, (pair, boxes)) in keys.windows(2).zip(painted.windows(2)).enumerate() {
@@ -5876,21 +5876,49 @@ pub(crate) fn uneven_reach(
         }
         let (rail, steps) = drawn.get_or_init(|| {
             let rail = Rail::new(keys, spec);
-            let steps = StepCount::default().blend(keys, spec, rail.as_ref(), |_, _| ()).0;
+            // Counting Smooth Color steps measures the keys' visual boxes.
+            let steps = (!keys.iter().any(|key| holds_blend(key))).then(|| StepCount::default().blend(keys, spec, rail.as_ref(), |_, _| ()).0);
             (rail, steps)
         });
         if rail.as_ref().is_some_and(|rail| rail.moves_steps(a, i)) {
             continue;
         }
-        let steps = steps.get(i).copied().unwrap_or(0);
+        let steps = steps.as_ref().map(|steps| steps.get(i).copied().unwrap_or(0));
+        reach = craft_geom::union_opt(reach, uneven_pair_reach((*first, *second), excess, spec, rail.is_some(), steps));
+    }
+    reach
+}
+
+/// The box of the excess paint between two keys, at counted places or over the whole span.
+fn uneven_pair_reach((first, second): (Rect, Rect), excess: Excess, spec: &BlendSpec, railed: bool, steps: Option<usize>) -> Option<Rect> {
+    let mut reach = None;
+    let mut add_box = |t: f64, more: f64| {
+        let side = |x: f64, y: f64| lerp_f64(x, y, t);
+        let step = Rect::new(side(first.x0, second.x0), side(first.y0, second.y0), side(first.x1, second.x1), side(first.y1, second.y1));
+        reach = craft_geom::union_opt(reach, Some(step.inflate(more, more)));
+    };
+    if let Some(steps) = steps {
         for j in 1..=steps {
-            let (t, tc) = step_position(spec, rail.is_some(), j, steps);
+            let (t, tc) = step_position(spec, railed, j, steps);
             let more = excess.at(t, tc);
             if more > 1e-9 {
-                let side = |x: f64, y: f64| lerp_f64(x, y, t);
-                let step = Rect::new(side(first.x0, second.x0), side(first.y0, second.y0), side(first.x1, second.x1), side(first.y1, second.y1));
-                reach = craft_geom::union_opt(reach, Some(step.inflate(more, more)));
+                add_box(t, more);
             }
+        }
+    } else {
+        const STRETCHES: usize = 1000;
+        let (mut previous_t, tc) = step_position(spec, railed, 0, STRETCHES - 1);
+        let mut previous_excess = excess.at(previous_t, tc);
+        for j in 1..=STRETCHES {
+            let (t, tc) = step_position(spec, railed, j, STRETCHES - 1);
+            let current_excess = excess.at(t, tc);
+            // The extra hundredth covers growth up to a switch inside the stretch.
+            let more = previous_excess.max(current_excess) * 1.01;
+            if more > 1e-9 {
+                add_box(previous_t, more);
+                add_box(t, more);
+            }
+            (previous_t, previous_excess) = (t, current_excess);
         }
     }
     reach
@@ -21154,6 +21182,23 @@ mod tests {
         for step in &steps {
             assert!(bounds.inflate(1e-6, 1e-6).contains_rect(turned(step)), "{bounds:?} holds {:?}", turned(step));
         }
+    }
+
+    #[test]
+    fn visual_bounds_of_nested_blends_measure_keys_at_most_quadratically() {
+        use crate::art_bounds::VISUAL_BOXES;
+
+        let measured = |levels: u32| {
+            let live = Node::new(NodeId(2), NodeKind::Intertwine { children: vec![Arc::new(round_square(0.0, 40.0))] });
+            let blend =
+                (1..=levels).fold(live, |key, level| blend_of(key, filled_square(f64::from(level) * 20.0, 0.0, 10.0), BlendSpacing::default()));
+            let before = VISUAL_BOXES.with(std::cell::Cell::get);
+            assert!(blend.visual_bounds().is_some());
+            VISUAL_BOXES.with(std::cell::Cell::get) - before
+        };
+        let short = measured(12);
+        let long = measured(24);
+        assert!(long < 8 * short, "12 levels measured {short} boxes and 24 levels measured {long}");
     }
 
     /// The steps nearer to a key have its alignment at a weight between those of the two strokes.
