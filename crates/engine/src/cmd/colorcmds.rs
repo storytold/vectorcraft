@@ -1223,12 +1223,11 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
     let adjust: Box<dyn Fn(Color) -> Color> = match mode.as_str() {
         "rgb" => {
             let (dr, dg, db) = (g("r"), g("g"), g("b"));
+            let moved = move |[r, g, b]: [f32; 3]| [cl(r + dr), cl(g + dg), cl(b + db)];
             Box::new(move |c| {
-                let [r, gg, b] = c.to_rgb();
-                let to = [cl(r + dr), cl(gg + dg), cl(b + db)];
                 // The kept model takes the display numbers themselves: the working RGB space may
                 // not hold them.
-                if convert { c.in_model(Model::Rgb).showing(to) } else { c.showing(to) }
+                if convert { c.in_model(Model::Rgb).showing(moved(c.to_rgb())) } else { c.changed_by(moved) }
             })
         }
         "cmyk" => {
@@ -1359,8 +1358,10 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
     }
     let first = ids.first().and_then(|id| d.node(*id)).and_then(fill_color).unwrap_or_default();
     let last = ids.last().and_then(|id| d.node(*id)).and_then(fill_color).unwrap_or_default();
-    // Ends in one model blend in it; mixed ones give colours in the document's model.
+    // Ends in one model blend in it; mixed ones give colours in the document's model, which mix the
+    // inks of both ends when that is CMYK.
     let model = if first.model() == last.model() { first.model() } else { d.color_mode.model() };
+    let [first, last] = [first, last].map(|c| if model == Model::Cmyk { c.separated() } else { c });
     let n = ids.len();
     let label = match order {
         BlendOrder::Stack => "Blend Front to Back",
@@ -1377,10 +1378,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
             let f: Box<dyn Fn(Color) -> Color> = match d.node(*id).map(|n| (&n.kind, fill_color(n))) {
                 Some((NodeKind::Mesh(_), Some(mean))) => {
                     let ([cr, cg, cb], [mr, mg, mb]) = (c.to_rgb(), mean.to_rgb());
-                    Box::new(move |p| {
-                        let [r, g, b] = p.to_rgb();
-                        p.showing([r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0)))
-                    })
+                    Box::new(move |p| p.changed_by(|[r, g, b]| [r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0))))
                 }
                 _ => Box::new(move |_| c),
             };

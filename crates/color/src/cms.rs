@@ -1305,12 +1305,8 @@ impl Cms {
                 let [r, g, b] = self.srgb_to_rgb(self.display_rgb(c));
                 Color::Rgb { r, g, b }
             }
-            (_, Model::Gray) => {
-                // Neutral with the same L* (grey ink percentage is 1 − lightness on screen).
-                let l = self.lab(c).l;
-                let v = lab::xyz_to_srgb(lab::lab_to_xyz(Lab::new(l, 0.0, 0.0)))[1];
-                Color::Gray { k: (1.0 - v).clamp(0.0, 1.0) }
-            }
+            (Color::Rgb { .. } | Color::Cmyk { .. }, Model::Gray) => Color::from_display_rgb_in(self.display_rgb(c), model),
+            (_, Model::Gray) => gray_of_lab(self.lab(c)),
         }
     }
 
@@ -2252,6 +2248,13 @@ pub(crate) fn rgb_is_srgb() -> bool {
 }
 pub(crate) fn cmyk_is_device() -> bool {
     active_conversion_flags() & CMYK_IS_DEVICE != 0
+}
+
+/// The gray that shows as the neutral of the same L* as `lab`. Its ink is one minus the display
+/// value of that neutral.
+pub(crate) fn gray_of_lab(lab: Lab) -> Color {
+    let v = lab::xyz_to_srgb(lab::lab_to_xyz(Lab::new(lab.l, 0.0, 0.0)))[1];
+    Color::Gray { k: (1.0 - v).clamp(0.0, 1.0) }
 }
 
 #[cfg(test)]

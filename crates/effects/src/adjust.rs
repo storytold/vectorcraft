@@ -127,11 +127,11 @@ impl ColorMap {
         c
     }
 
-    /// Adjust a colour with its swatch link and tint (`link`, `tint`), as a paint holds them;
-    /// true when it changed. A colour that changes loses its link, except that Duotone with one
-    /// tone of a swatch the document has (`swatches`, [`SwatchKinds`]) links it to that swatch at
-    /// the tone's tint. The adjustments between Duotones work in display RGB, each run keeping
-    /// the colour's model.
+    /// Adjust a color with its swatch link and tint (`link`, `tint`) and return whether it changed.
+    /// A color that changes loses its link, except when Duotone uses one tone of a document swatch
+    /// (`swatches`, [`SwatchKinds`]). In that case, link to the swatch at the tone's tint.
+    /// Each run between Duotones adjusts the display RGB values and converts the result back to
+    /// the color's model, using the active CMYK profile for CMYK colors ([`Color::changed_as`]).
     pub fn apply_link(&self, c: &mut Color, link: &mut Option<String>, tint: &mut f32, swatches: &SwatchKinds) -> bool {
         let mut changed = false;
         let mut rest: &[Adjust] = &self.0;
@@ -140,8 +140,11 @@ impl ColorMap {
             if !run.is_empty() {
                 let rgb = c.to_rgb();
                 let out = apply_rgb(run, rgb);
-                if !out.iter().zip(rgb).all(|(a, b)| (a - b).abs() < 1e-6) {
-                    *c = Color::from_display_rgb_in(out, c.model());
+                let same = out.iter().zip(rgb).all(|(a, b)| (a - b).abs() < 1e-6);
+                let new = if same { *c } else { c.changed_as(rgb, out, |probe| apply_rgb(run, probe)) };
+                // Keep the swatch link when the converted color is unchanged.
+                if new != *c {
+                    *c = new;
                     *link = None;
                     *tint = 1.0;
                     changed = true;
@@ -721,6 +724,38 @@ mod tests {
         }
         let cmyk = Color::cmyk(0.1, 0.2, 0.3, 0.4);
         assert_eq!(map("adjust.levels", json!({})).apply(cmyk), cmyk, "an untouched colour keeps its exact values");
+    }
+
+    /// An adjusted CMYK color takes the inks of the adjusted display color through the CMYK
+    /// profile. Black ink alone stays black ink alone unless the adjustment adds a hue.
+    #[test]
+    fn an_adjusted_cmyk_color_is_separated_through_the_profile() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
+        let profiles = Arc::new(cms::Cms::new(&settings).unwrap());
+        cms::with_active(profiles.clone(), || {
+            let ink = Color::cmyk(0.2, 0.5, 0.3, 0.1);
+            let gray = Color::cmyk(0.0, 0.0, 0.0, 0.3);
+            for (id, params) in [
+                ("adjust.brightnessContrast", json!({"brightness": 60})),
+                (crate::addons::color::INVERT, json!({})),
+                (crate::addons::color::EXPOSURE, json!({"exposure": -1})),
+            ] {
+                let m = map(id, params);
+                let [c, m_, y, k] = profiles.srgb_to_cmyk(m.apply_rgb(ink.to_rgb()), cms::Intent::RelativeColorimetric);
+                assert_eq!(m.apply(ink), Color::cmyk(c, m_, y, k), "{id}");
+                let changed = m.apply(gray);
+                assert!(changed.black_ink().is_some_and(|k| k > 0.0 && (k - 0.3).abs() > 0.03), "{id}: {changed:?}");
+            }
+            let warm = map("adjust.temperatureTint", json!({"temperature": 60})).apply(gray);
+            assert_eq!(warm.black_ink(), None, "{warm:?}");
+            // Full black shows lighter than the darker look asked for, but holds no more ink.
+            let darker = map(crate::addons::color::EXPOSURE, json!({"exposure": -1}));
+            let (mut c, mut link, mut tint) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Some("Black".to_string()), 1.0);
+            assert!(c.to_rgb().iter().sum::<f32>() > 0.1);
+            assert!(!darker.apply_link(&mut c, &mut link, &mut tint, &|_| None), "{c:?}");
+            assert_eq!((c, link.as_deref()), (Color::cmyk(0.0, 0.0, 0.0, 1.0), Some("Black")), "it keeps its swatch link");
+        });
     }
 
     /// Under a working RGB space other than sRGB, an adjusted color shows as the adjustment of the

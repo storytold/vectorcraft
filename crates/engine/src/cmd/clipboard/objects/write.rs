@@ -730,7 +730,7 @@ impl<'a> Writer<'a> {
             .iter()
             .map(|s| Stop {
                 offset: f64::from(s.offset),
-                colour: self.colour(&model.map_or(s.color, |m| s.color.in_model(m))),
+                colour: self.colour(&model.map_or(s.color, |m| s.color.in_model_separated(m))),
                 opacity: f64::from(s.opacity) * opacity,
                 midpoint: f64::from(s.midpoint),
             })

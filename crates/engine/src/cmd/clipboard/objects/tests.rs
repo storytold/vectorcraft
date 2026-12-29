@@ -1006,6 +1006,31 @@ fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
     }
 }
 
+/// An RGB stop after a CMYK one is written in the inks of the CMYK profile the objects were copied
+/// with, and a gray one as black ink alone.
+#[test]
+fn mixed_gradient_stops_take_the_inks_of_the_copied_profile() {
+    use vectorcraft_color::cms::{self, Intent};
+    let blue = Color::rgb8(51, 102, 153);
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let stops = [Color::cmyk(1.0, 0.0, 0.0, 0.0), blue, Color::gray(0.4)];
+    let stops = stops.iter().zip([0.0, 0.5, 1.0]).map(|(c, at)| GradientStop::new(at, *c)).collect();
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(gradient(GradientKind::Linear, geom, stops))]);
+    let clip = Clipboard { nodes: vec![n], source_profiles: Some([cms::SRGB.into(), cms::FOGRA51_CMYK.into()]), ..Clipboard::default() };
+    let out = to_objects(&clip);
+    let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+    let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+    let profiles = cms::for_document(Some(cms::SRGB), Some(cms::FOGRA51_CMYK));
+    let inks = profiles.srgb_to_cmyk(blue.to_rgb_uncalibrated(), Intent::RelativeColorimetric);
+    assert_eq!(g.stops.len(), 3);
+    for (stop, want) in g.stops.iter().zip([[1.0, 0.0, 0.0, 0.0], inks, [0.0, 0.0, 0.0, 0.4]]) {
+        assert_eq!((stop.colour.space, stop.colour.components.len()), (ColourSpace::Cmyk, 4));
+        for (got, want) in stop.colour.components.iter().zip(want) {
+            assert!((got - f64::from(want)).abs() < 1e-3, "{:?}, not {want}", stop.colour.components);
+        }
+    }
+}
+
 /// A session with a symbol instance and point type on the right plane of a two-point grid: the
 /// session, the instance's id and the type's id.
 fn in_perspective() -> (crate::Session, NodeId, NodeId) {
