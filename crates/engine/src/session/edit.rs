@@ -449,8 +449,9 @@ pub(crate) struct Settled {
     /// The Global Edit members the edit reached besides the selection.
     spread: Propagation,
     snapped: bool,
-    /// Type kept wrap shapes that no longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
-    pub(crate) wrap_warning: Option<&'static str>,
+    /// Released clips lost text wrap options ([`cmd::fit_released_clips`]), and type kept wrap shapes that no
+    /// longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
+    pub(crate) wrap_warnings: Vec<&'static str>,
     /// The inline graphics' cache for the settled document.
     pub inline: Option<cmd::inline::Resolved>,
 }
@@ -486,7 +487,7 @@ pub(crate) fn settle(
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
-    let (inline, snapped, wrap_warning) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    let (inline, snapped, wrap_warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
     // A later edit that commits a changed copy of this document is not checked for these Repeaters.
@@ -505,7 +506,7 @@ pub(crate) fn settle(
     {
         return Err(out_of_range());
     }
-    Ok(Settled { spread, snapped, wrap_warning, inline })
+    Ok(Settled { spread, snapped, wrap_warnings, inline })
 }
 
 fn out_of_range() -> EngineError {
@@ -519,7 +520,7 @@ fn refresh_after_edit(
     selection: &mut Selection,
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
-) -> Result<(Option<cmd::inline::Resolved>, bool, Option<&'static str>)> {
+) -> Result<(Option<cmd::inline::Resolved>, bool, Vec<&'static str>)> {
     // Clips keep their clipping paths, or stop clipping without them.
     cmd::refresh_clips(before, Arc::make_mut(doc))?;
     // The variants of an edited symbol take its options before their instances go on the pixel grid,
@@ -538,6 +539,8 @@ fn refresh_after_edit(
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
     let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
     let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
+    // The edit, the first step above or a rebuilt Shaper Group can have released a clip.
+    let wrap_dropped = cmd::fit_released_clips(before, doc)?;
     refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
     let mut resolved = None;
@@ -585,7 +588,8 @@ fn refresh_after_edit(
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     }
-    Ok((resolved, snapped, wrap.warning()))
+    let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
+    Ok((resolved, snapped, warnings))
 }
 
 impl Session {
@@ -989,7 +993,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
         let mut snapped = false;
-        let mut wrap_warning = None;
+        let mut wrap_warnings = vec![];
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
@@ -1039,7 +1043,7 @@ impl Session {
             })?;
             if commit {
                 st.inline_resolved = settled.inline;
-                wrap_warning = settled.wrap_warning;
+                wrap_warnings = settled.wrap_warnings;
             }
             Ok(v)
         });
@@ -1120,9 +1124,7 @@ impl Session {
                 Err(e)
             }
         };
-        if let Some(warning) = wrap_warning {
-            self.note_settled_warning(warning);
-        }
+        wrap_warnings.into_iter().for_each(|warning| self.note_settled_warning(warning));
         if !previewing {
             self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         }

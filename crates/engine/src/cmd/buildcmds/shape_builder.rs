@@ -3,9 +3,11 @@ use std::collections::HashSet;
 use vectorcraft_tools::SwatchPlace;
 
 use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
+use super::super::intertwine::fit_freed_wraps;
 use super::super::pathops::Style;
+use super::super::textwrap_results::{warn_then_dropped, with_dropped};
 use super::{
-    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value,
+    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Selection, Session, Touched, Value,
     as_one_key, b, bad, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or,
     outermost, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, root_ids, sb_gaps_too_many,
     shape_node, switch_or,
@@ -273,7 +275,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let ends = marquee.map_or_else(|| [pts.first().copied(), pts.last().copied()], |(a, b)| [Some(a), Some(b)]);
     let how = b::MergeHow { gap, open_filled_as_closed, erase, swatches, painted: fill.is_some(), ends };
     let label = if erase { "Shape Builder Delete" } else { "Shape Builder" };
-    let (ids, merged, touched, split, winding_limited) = s.edit(label, |d, sel| {
+    type Built = (Vec<NodeId>, Option<NodeId>, Touched, Option<NodeId>, bool);
+    let build = |d: &mut Document, sel: &mut Selection| -> Result<Built> {
+        let before = d.clone();
         let (map, leaves) = merge_map(d, &roots, &how, erase || split_tol.is_some(), shared.as_ref());
         let map = &*map;
         let outlines = if split_tol.is_some() { b::drawn_outlines(d, &leaves.iter().collect::<Vec<_>>()) } else { vec![] };
@@ -289,6 +293,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((ids, split, touched)) =
             split_stroke(d, &roots, (&leaves, &outlines), map, click, open_filled_as_closed, (fill.as_ref(), shaped))?
         {
+            fit_freed_wraps(&before, d, ids.iter().copied())?;
             sel.set(ids.iter().copied());
             return Ok((ids, None, touched, Some(split), false));
         }
@@ -317,9 +322,12 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             Some(leaf) if d.node(m).is_none() => leaf.id,
             _ => m,
         });
+        // What is left of a path has its text wrap options and can have more corners than the path had.
+        fit_freed_wraps(&before, d, new_ids.iter().copied())?;
         sel.set(new_ids.iter().copied());
         Ok((new_ids, merged_id, touched, None, parts.geometry.winding_limited))
-    })?;
+    };
+    let ((ids, merged, touched, split, winding_limited), wrap_dropped) = with_dropped(|| s.edit(label, build))?;
     let mut out = json!({
         "ids": ids_json(&ids),
         "merged": merged.map(|m| m.0),
@@ -330,9 +338,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(e) = split {
         out["split"] = json!(e.0);
     }
-    if winding_limited {
-        out["warning"] = json!(WINDING_WARNING);
-    }
+    warn_then_dropped(&mut out, winding_limited.then_some(WINDING_WARNING), wrap_dropped);
     Ok(out)
 }
 

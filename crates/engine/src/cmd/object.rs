@@ -40,7 +40,7 @@ pub(crate) use align::{PlacedAnchors, align_direction, align_shift, choice, plac
 pub(crate) use arrange::group_nodes;
 pub use arrange::selection_has_ungroup_target;
 pub(crate) use bounds::{add_flat_warning, bounds_rewrite, bounds_work_limit, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
-pub(crate) use clipping::{mark_replacement, refresh as refresh_clips};
+pub(crate) use clipping::{fit_released as fit_released_clips, mark_replacement, refresh as refresh_clips, released as released_clips};
 pub use commands::specs;
 pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{

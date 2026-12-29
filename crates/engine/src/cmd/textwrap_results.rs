@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, TextWrap};
 use vectorcraft_flatten::wraps::holds_wrap;
 pub(super) use vectorcraft_flatten::wraps::{
@@ -11,6 +12,19 @@ pub(super) use vectorcraft_flatten::wraps::{
 };
 
 use super::textwrap::WrapRefreshBudget;
+
+/// Puts `warning` in `reply`, and [`WRAPS_DROPPED`] after it when `dropped`. `warningDetails` lists them
+/// when `dropped`.
+pub(super) fn warn_then_dropped(reply: &mut Value, warning: Option<&str>, dropped: bool) {
+    if let Some(warning) = warning {
+        if dropped {
+            append_warning(reply, warning);
+        } else {
+            reply["warning"] = json!(warning);
+        }
+    }
+    warn_dropped(reply, dropped);
+}
 
 /// The options type runs around all the art of `objects` with. `None` when they differ or some of
 /// the art has none.

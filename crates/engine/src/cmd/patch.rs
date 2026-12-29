@@ -665,7 +665,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
     let mut inline = st.inline_resolved.clone();
-    let mut wrap_warning = None;
+    let mut wrap_warnings = vec![];
     let mut settle = |doc: &mut Arc<Document>, before: &Document, before_sel: &Selection| -> Result<Selection> {
         let mut selection = before_sel.clone();
         let edit = Edit {
@@ -679,7 +679,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         };
         let settled = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?;
         inline = settled.inline;
-        wrap_warning = wrap_warning.or(settled.wrap_warning);
+        wrap_warnings.extend(settled.wrap_warnings);
         Arc::make_mut(doc).clear_clipping_records();
         Ok(selection)
     };
@@ -730,9 +730,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     }
     st.inline_resolved = inline;
     st.revision += 1;
-    if let Some(warning) = wrap_warning {
-        s.note_settled_warning(warning);
-    }
+    wrap_warnings.into_iter().for_each(|warning| s.note_settled_warning(warning));
     let open = s.active().and_then(|st| st.interaction.as_ref());
     let numbers = open.map_or(DragNumbers::Hold, |it| drag_numbers(&*s.tool, s.tool_drag, it, &began, &dragged, &it.doc, true));
     match numbers {

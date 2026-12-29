@@ -718,23 +718,33 @@ struct PlainWrap {
     root: usize,
 }
 
-/// Drop the wraps of `roots` in the order of [`plain_wrap_order`] until the refresh fits. Each root
-/// is marked true when it is a group that its member replaces. Keep wraps that already had area
-/// type below them with the same kind and options and an outline at least as large before the edit. Keep
-/// the original wraps if the refresh still exceeds the budget after all candidates are gone.
+/// Drops wraps from `roots` and released clips together in the order of [`plain_wrap_order`] until the
+/// refresh fits. Each root is marked true when its member replaces it. Keeps wraps with area type
+/// below them before the edit when their kind and options match and their outline does not grow.
+/// Keeps the original wraps if the refresh still exceeds the budget after all candidates are gone.
 fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]) -> Result<()> {
     use super::textwrap::WrapRefreshBudget;
 
-    if WrapRefreshBudget::fits(before, d) {
-        return Ok(());
-    }
-    // A Shaper Group that a shape left still has the outline it had with that shape. The edit makes the
-    // group again, or removes an empty one, before the type is laid out, so that is done here in a copy.
+    // The copy accounts for clips that stop clipping and can then lose their wraps too.
     let mut settled = d.clone();
-    if super::shaper::refresh(before, &mut settled)? && WrapRefreshBudget::fits(before, &settled) {
+    super::refresh_clips(before, &mut settled)?;
+    let released = super::released_clips(before, &settled);
+    if released.is_empty() && WrapRefreshBudget::fits(before, d) {
         return Ok(());
     }
-    let mut order = plain_wrap_order(before, &settled, roots)?;
+    // The edit rebuilds Shaper Groups that lose shapes, or removes them when empty, before type layout.
+    let rebuilt = super::shaper::refresh(before, &mut settled)?;
+    let released = if rebuilt { super::released_clips(before, &settled) } else { released };
+    if (rebuilt || !released.is_empty()) && WrapRefreshBudget::fits(before, &settled) {
+        return Ok(());
+    }
+    let mut roots = roots.to_vec();
+    for released in freed_roots(&settled, released) {
+        if roots.iter().all(|(id, _)| *id != released.0) {
+            roots.push(released);
+        }
+    }
+    let mut order = plain_wrap_order(before, &settled, &roots)?;
     order.retain(|w| d.node(w.id).is_some());
     if order.is_empty() {
         return Ok(());
