@@ -40,6 +40,7 @@ mod shape;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
 mod svg_glyph;
+mod table_order;
 #[cfg(any(test, feature = "test-fonts"))]
 pub mod test_fonts;
 pub mod thread;

@@ -209,13 +209,6 @@ pub struct Services {
     /// processor, recent commands and frame times, and the hang reports of this session and the
     /// one before). Without it the command copies the version only ([`crate::troubleshooting`]).
     pub troubleshooting: Option<Box<dyn Fn() -> String>>,
-    /// Preferences › ArtCraft Account and Window › Generate Image: the account service, where the sign-in and the pictures
-    /// are kept, and what opens the approval page (desktop). Without it the window has neither.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub artcraft: Option<crate::artcraft_account::ArtCraftHost>,
-    /// Image Trace's AI Enlarge: what enlarges a small picture on this computer (desktop). Without it, or without
-    /// `artcraft`, Image Trace has no such setting.
-    pub enlarger: Option<std::sync::Arc<dyn crate::ai_enlarge::PictureEnlarger>>,
 }
 
 /// The density of a display as far as the host has read it ([`Services::screen_ppi`]).

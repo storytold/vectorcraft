@@ -626,11 +626,10 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
-    let generate_image = (!crate::artcraft_generate::listed(app)).then(|| format!("panel:{}", crate::artcraft_generate::ID));
     let commands = drafts
         .iter()
         .zip(params)
-        .filter(|(d, _)| d.id != menus::TODO && generate_image.as_ref() != Some(&d.id))
+        .filter(|(d, _)| d.id != menus::TODO)
         .enumerate()
         .map(|(at, (d, params))| {
             let home = homes.get(&d.id);
@@ -2072,30 +2071,22 @@ mod tests {
         assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 
-    /// Each panel is a result under Window › Show Panel, but for Generate Image while the app does not
-    /// use ArtCraft. A pick shows the panel, and a second pick leaves it showing rather than hiding it
-    /// as the Window menu item does.
+    /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick
+    /// leaves it showing rather than hiding it as the Window menu item does.
     #[test]
     fn a_panel_is_a_result_whose_pick_shows_it() {
-        let app = app_on(Session::new());
-        let built = built_for(&app);
+        let built = built_for(&app_on(Session::new()));
         let panels: std::collections::HashSet<_> = built.entries.iter().filter_map(|e| id_of(e).strip_prefix("panel:").map(str::to_owned)).collect();
-        let is_listed = |id: &String| id != crate::artcraft_generate::ID || crate::artcraft_generate::listed(&app);
-        let listed: std::collections::HashSet<_> = crate::state::all_panels().map(|(id, _)| id.to_owned()).filter(is_listed).collect();
+        let listed: std::collections::HashSet<_> = crate::state::all_panels().map(|(id, _)| id.to_owned()).collect();
         assert_eq!(panels, listed);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut app = app_on(Session::new());
-            crate::artcraft_generate::open_sample(&mut app);
-            assert!(built_for(&app).entries.iter().any(|e| id_of(e) == format!("panel:{}", crate::artcraft_generate::ID)));
-        }
         // Many results hold "layers" in their menu path; the panel, named Layers, is shown first,
         // and "color guide" shows the Color Guide panel first too.
         for (query, want) in [("layers", "panel:layers"), ("color guide", "panel:colorGuide"), ("Layers ", "panel:layers")] {
             let shown = ranked(&built, query);
             assert_eq!(shown.first().map(String::as_str), Some(want), "{query}: {shown:?}");
             // English plural and verb forms can find more results than the text alone.
-            assert!(substring_rule(&built.entries, query).iter().all(|id| shown.contains(id)), "{query}");
+            let by_text = substring_rule(&built.entries, query);
+            assert!(!by_text.is_empty() && by_text.iter().all(|id| shown.contains(id)), "{query}");
         }
         assert_eq!(name_of(&names(Lang::EN), "panel:layers"), "Window › Show Panel › Layers");
         let zh = Lang::from_code("zh-hant").unwrap();
