@@ -679,6 +679,7 @@ impl From<NodeWire> for Node {
             measured_by_last: false,
             untold_marks: false,
             told_pieces: false,
+            clip_apart: false,
             inside_symbols: None,
             kept_shape: false,
             flat_of: None,

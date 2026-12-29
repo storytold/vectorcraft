@@ -198,7 +198,9 @@ impl ArtBox {
 /// paint in it, where the paint of the containers that `n` is in reaches `outer`. `None` when `n`
 /// shows no type. The paint of a container goes along the type in its plain groups, so the widest of
 /// nested ones counts. It goes round the paint of a compound shape, a clip group or a live object, so
-/// their reach adds up, and it leaves out symbol instances ([`Node::visual_of_measured_members`]).
+/// their reach adds up, and it leaves out symbol instances ([`Node::visual_of_measured_members`]). Of
+/// a clip group, only a clipping path that paints counts, since the clip cuts off the paint of the
+/// other members ([`crate::live::painted_past_clip`]).
 fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> {
     let farthest = |members: &[Arc<Node>], outer: f64| members.iter().filter_map(|c| reach_round_type(c, outer, symbols)).reduce(f64::max);
     let inner = match &n.kind {
@@ -222,6 +224,7 @@ fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> 
             let paint = |n: &Arc<Node>| reach_round_type(n, 0.0, symbols).unwrap_or(0.0);
             reach.max(crate::blend::steps_outset(children, reach, &paint))
         }),
+        _ if crate::live::cuts_off_members(n) => farthest(crate::live::painted_past_clip(n), 0.0),
         _ => n.children().and_then(|children| farthest(children, 0.0)),
     };
     inner.map(|reach| outer + reach)
@@ -5424,6 +5427,30 @@ mod tests {
         let shown = (steps(false), characters(false));
         assert!(shown.0 > 0.0 && (shown.1 - 5.0).abs() < 1e-9, "without a clip: {shown:?}");
         assert_eq!((steps(true), characters(true)), (0.0, 0.0));
+    }
+
+    /// The paint of a group goes round the type in it. It takes no room past a clip that cuts that group
+    /// off, and it does round a clip group whose clipping path is type.
+    #[test]
+    fn the_paint_round_clipped_type_takes_no_room_and_that_round_clipping_type_does() {
+        let mut d = Document::new(200.0, 200.0);
+        let letters = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "Ab", Default::default())))));
+        let square = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0));
+        let group = |children: Vec<Arc<Node>>, clip: bool, width: f64| {
+            let mut g = Node::new(NodeId(90), NodeKind::Group { children, clip });
+            let stroke = if width > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+            g.appearance = Appearance::basic(Paint::None, stroke, width).into();
+            Arc::new(g)
+        };
+        let boxes = d.symbol_boxes();
+        let framed = group(vec![letters.clone()], false, 20.0);
+        let reach = |n: &Node| reach_round_type(n, 0.0, &boxes);
+        let own = framed.appearance.outset();
+        assert!(own >= 10.0, "the group's stroke reaches {own}");
+        assert_eq!(reach(&group(vec![square.clone(), framed.clone()], false, 0.0)), Some(own), "without a clip");
+        assert_eq!(reach(&group(vec![square.clone(), framed], true, 0.0)), None, "under a clip");
+        let clipping = group(vec![letters, square], true, 0.0);
+        assert_eq!(reach(&group(vec![clipping], false, 20.0)), Some(own), "round clipping type");
     }
 
     #[test]

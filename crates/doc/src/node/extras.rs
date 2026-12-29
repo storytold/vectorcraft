@@ -159,6 +159,11 @@ pub struct NodeExtras {
     /// group and what its clipping type paints beside it. That clip group has the flag too. Copies keep
     /// it. Documents do not save it.
     pub told_pieces: bool,
+    /// While art is evaluated: this group with the id 0 holds a clip group and what its clipping path
+    /// paints beside it. That clip group has the flag too. Unrelated objects that live objects make
+    /// share the id 0, so the ids do not tell these pieces. An object with an id of its own does not use
+    /// the flag. Copies keep it. Documents do not save it.
+    pub clip_apart: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -473,6 +478,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     measured_by_last: false,
     untold_marks: false,
     told_pieces: false,
+    clip_apart: false,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,

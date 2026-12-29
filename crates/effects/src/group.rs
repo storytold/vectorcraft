@@ -4512,12 +4512,8 @@ fn evaluated_container(
         let (below, above) = (art(below), art(above));
         // Art below the contents takes the place of a Shaper group's original shapes.
         drop_shaper_sources(&mut m);
-        let inner_id = wrapped.then(|| crate::reshape::painted_clip_inner(&m).map(|inner| inner.id)).flatten();
-        let target = if let Some(id) = inner_id {
-            m.children_mut().and_then(|ch| ch.iter_mut().find(|c| c.clips() && c.id == id)).map(Arc::make_mut)
-        } else {
-            Some(&mut m)
-        };
+        let inner_at = if wrapped { crate::reshape::painted_clip_inner_at(&m) } else { None };
+        let target = if let Some(at) = inner_at { m.children_mut().and_then(|ch| ch.get_mut(at)).map(Arc::make_mut) } else { Some(&mut m) };
         // Below the members the clipping path clips: above the clipping path only when it is the
         // bottom member.
         let at = target.as_deref().map_or(0, |t| usize::from(t.clipping_path_index() == Some(0)));

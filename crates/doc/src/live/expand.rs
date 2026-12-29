@@ -3354,14 +3354,14 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
 
 /// Returns true when a group or layer clips its members to the clipping path. Pathfinder effects that
 /// replace the members bypass the clip. Trap keeps the clip in place.
-fn cuts_off_members(n: &Node) -> bool {
+pub(crate) fn cuts_off_members(n: &Node) -> bool {
     n.clips() && !crate::open_fills::replaces_members(n)
 }
 
 /// The member of clip group or clipping layer `n` whose strokes can paint past the clip: its clipping
 /// path when that paints ([`Node::strokes_past_clip`]), as [`Node::visual_bounds`] measures `n`. The
 /// clip cuts off the strokes of the other members.
-fn painted_past_clip(n: &Node) -> &[Arc<Node>] {
+pub(crate) fn painted_past_clip(n: &Node) -> &[Arc<Node>] {
     n.clipping_path().filter(|clip| clip.strokes_past_clip()).map_or(&[], std::slice::from_ref)
 }
 
