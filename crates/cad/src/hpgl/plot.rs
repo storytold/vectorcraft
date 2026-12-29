@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use craft_geom::FillRule;
 use kurbo::{Affine, BezPath, PathEl, Point, Shape as _, Vec2};
+use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{LineCap, LineJoin};
 
 use super::lex::{ETX, Lexer, Pe, PeItem};
@@ -24,10 +25,17 @@ pub(super) const LIMIT: f64 = 16_777_216.0;
 /// The widest pen (plotter units): 409.6 mm, the least a device must take before it draws its own
 /// widest pen instead.
 const MAX_WIDTH: f64 = 16_384.0;
-/// The most objects an import makes.
-const MAX_SHAPES: usize = 1 << 20;
-/// The most path elements an import makes.
-const MAX_ELEMENTS: usize = if cfg!(test) { 200_000 } else { 4_000_000 };
+/// How many bytes of a plot get [`MAX_SHAPES`] and [`MAX_ELEMENTS`] (4 MiB). An instruction that draws an
+/// object takes 3 bytes and a point of an encoded polyline takes 2, so a longer chunk could hold
+/// more ordinary art than its limits allow.
+pub(super) const CHUNK_BYTES: u64 = 4 << 20;
+/// The most objects an import makes for each chunk of the plot.
+pub(super) const MAX_SHAPES: usize = if cfg!(test) { 20_000 } else { 1 << 20 };
+/// The most path elements an import makes for each chunk of the plot.
+pub(super) const MAX_ELEMENTS: usize = if cfg!(test) { 200_000 } else { 4_000_000 };
+/// Past the limits of one chunk, how many times the import checks the free memory while it makes as much
+/// again.
+pub(super) const MEMORY_CHECKS: usize = 8;
 /// The most pens a palette holds.
 const MAX_PENS: i64 = 32_768;
 
@@ -41,8 +49,10 @@ const PLOT_SIZE: &str = "the declared plot size (PS) was ignored; drawing scale 
 pub(super) const PAGES: &str = "the file has more than 1,000 pages: the art of the rest is drawn on the last artboard";
 pub(super) const CANVAS: &str = "pages that don't fit on the canvas were left out";
 pub(super) const FAR_AWAY: &str = "objects far outside the drawing were left out";
-pub(super) const TOO_MANY: &str = "the file has more than 1,048,576 objects: the rest are left out";
-pub(super) const TOO_MANY_POINTS: &str = "the file has more than 4,000,000 path points: the rest are left out";
+/// The warning past [`MAX_SHAPES`] times the plot's chunks, wherever in the plot the shapes are.
+pub(super) const TOO_MANY: &str = "the file has more than 1,048,576 objects for each 4 MB of it: the rest are left out";
+/// The warning past [`MAX_ELEMENTS`] times the plot's chunks, wherever in the plot the points are.
+pub(super) const TOO_MANY_POINTS: &str = "the file has more than 4,000,000 path points for each 4 MB of it: the rest are left out";
 
 /// The instructions polygon mode plays (the others are ignored there).
 const POLYGON_MODE: &[[u8; 2]] =
@@ -261,9 +271,15 @@ struct Run {
 pub(super) struct Plot {
     pub shapes: Vec<Shape>,
     pub warnings: Vec<String>,
-    /// A budget ran out: nothing more is drawn.
+    /// A budget or the memory ran out: nothing more is drawn.
     pub full: bool,
+    /// The memory ran out ([`Plot::check_memory`]): the plot can't be opened.
+    pub no_memory: bool,
     elements: usize,
+    /// The most shapes and path elements that all the chunks of the plot may make.
+    most: (usize, usize),
+    /// How often the free memory was checked.
+    memory_checks: usize,
     // The coordinate system.
     p1: Point,
     p2: Point,
@@ -308,12 +324,16 @@ pub(super) struct Plot {
 }
 
 impl Plot {
-    pub fn new() -> Self {
+    /// A plotter for a file read in `chunks`, each with [`MAX_SHAPES`] and [`MAX_ELEMENTS`].
+    pub fn new(chunks: Chunks) -> Self {
         let mut p = Self {
             shapes: vec![],
             warnings: vec![],
             full: false,
+            no_memory: false,
             elements: 0,
+            most: (chunks.count(MAX_SHAPES), chunks.count(MAX_ELEMENTS)),
+            memory_checks: 0,
             p1: Point::ZERO,
             p2: HARD_CLIP,
             scaling: None,
@@ -512,19 +532,49 @@ impl Plot {
 
     /// Count `n` path elements against the budget → whether they fit.
     fn spend(&mut self, n: usize) -> bool {
-        self.elements += n;
-        if self.elements > MAX_ELEMENTS {
+        let elements = self.elements.saturating_add(n);
+        if elements > self.most.1 {
             self.warn(TOO_MANY_POINTS);
             self.full = true;
+        } else {
+            self.elements = elements;
+            self.check_memory(n, 0);
         }
         !self.full
+    }
+
+    /// Whether the plot has more shapes or path elements than one chunk of it may make.
+    pub fn is_past_one_chunk(&self) -> bool {
+        self.shapes.len() > MAX_SHAPES || self.elements > MAX_ELEMENTS
+    }
+
+    /// Checks the free memory past the limits of one chunk, before `n` path elements or a shape is added:
+    /// [`MEMORY_CHECKS`] times for each chunk's art, and whenever the shapes move to a buffer for `grown` of
+    /// them (0 when they don't). The line or polygon being drawn may move to a buffer of twice its length
+    /// too. Once the memory ran out nothing more is drawn.
+    fn check_memory(&mut self, n: usize, grown: usize) {
+        let one_chunk = self.most.0 <= MAX_SHAPES;
+        if one_chunk || (self.shapes.len() < MAX_SHAPES && self.elements <= MAX_ELEMENTS) {
+            return;
+        }
+        let made = (self.shapes.len() / (MAX_SHAPES / MEMORY_CHECKS)).saturating_add(self.elements / (MAX_ELEMENTS / MEMORY_CHECKS));
+        if made <= self.memory_checks && grown == 0 {
+            return;
+        }
+        self.memory_checks = made;
+        let run = self.run.as_ref().map_or(0, |r| r.path.elements().len());
+        let polygon = self.poly.as_ref().map_or(0, |p| p.fill.elements().len() + p.edge.elements().len());
+        let bytes = n.saturating_add(2 * (run + polygon)).saturating_mul(size_of::<PathEl>()).saturating_add(grown * size_of::<Shape>());
+        if need_memory(bytes as u64).is_err() {
+            (self.no_memory, self.full) = (true, true);
+        }
     }
 
     fn push(&mut self, shape: Shape) {
         if shape.path.elements().len() < 2 {
             return;
         }
-        if self.shapes.len() >= MAX_SHAPES {
+        if self.shapes.len() >= self.most.0 {
             self.warn(TOO_MANY);
             self.full = true;
             return;
@@ -533,7 +583,11 @@ impl Plot {
         if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= LIMIT) {
             return self.warn(FAR_AWAY);
         }
-        self.shapes.push(shape);
+        let grown = if self.shapes.len() == self.shapes.capacity() { 2 * self.shapes.len() } else { 0 };
+        self.check_memory(0, grown);
+        if !self.no_memory {
+            self.shapes.push(shape);
+        }
     }
 
     /// End the line being drawn.
@@ -1283,10 +1337,9 @@ impl Plot {
     fn polyline_encoded(&mut self, lex: &mut Lexer) {
         let mut st = Pe::default();
         let (mut rect, mut corner) = (false, false);
-        while let Some(item) = lex.pe(&mut st) {
-            if self.full {
-                continue;
-            }
+        while !self.full
+            && let Some(item) = lex.pe(&mut st)
+        {
             match item {
                 PeItem::Pen(n) => {
                     if self.poly.is_none() {

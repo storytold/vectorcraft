@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::PathData;
 use kurbo::{Affine, Point, Rect, Shape};
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::text::Kashida;
+use vectorcraft_doc::text::{Kashida, NewTypeDefaults};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextObject};
 
 use crate::harakat::{harakat_ranges, is_gdef_mark, is_harakat, own_chars, paint_only, paint_only_mark_boundary};
@@ -175,6 +175,7 @@ fn paint_only_keeps_every_drawing_attribute_and_partial_equality() {
         b.features = a.features.clone();
         b.diacritic_horizontal = a.diacritic_horizontal;
         b.diacritic_vertical = a.diacritic_vertical;
+        b.new_type = a.new_type;
         *a == b
     }
 
@@ -227,6 +228,8 @@ fn paint_only_keeps_every_drawing_attribute_and_partial_equality() {
     field!(tcy_up_down, 1.0, false);
     field!(tcy_left_right, 1.0, false);
     field!(standard_vertical_roman, true, false);
+    field!(warichu_chars_before, 2, false);
+    field!(warichu_chars_after, 2, false);
     field!(digits, Digits::Hindi, false);
     field!(diacritic_horizontal, 100.0, true);
     field!(diacritic_vertical, -100.0, true);
@@ -245,6 +248,7 @@ fn paint_only_keeps_every_drawing_attribute_and_partial_equality() {
     field!(stroke_dash, None, true);
     field!(stroke_align, StrokeAlign::Outside, true);
     field!(style_name, None, true);
+    field!(new_type, NewTypeDefaults { language: Some("ar"), char_align: None }, true);
     // Only the first style's ignored fields survive the old normalization. A NaN in the
     // second style's paint is ignored, but reversing the arguments must still return false.
     field!(fill, Paint::solid(Color::Gray { k: f32::NAN }), true);
@@ -731,12 +735,14 @@ fn duplicate_authored_glyphs_keep_occurrence_order() {
         gid: 7,
         xf: Affine::IDENTITY,
         rtl: true,
+        upright: false,
         scale: 1.0,
         image: None,
         colour: None,
         bend: None,
         unturned: Affine::IDENTITY,
         pivot: Point::ZERO,
+        turn_center: Point::ZERO,
         carets: Vec::new(),
         width: 0.0,
         width_start: 0.0,

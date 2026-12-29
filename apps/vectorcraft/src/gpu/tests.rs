@@ -51,6 +51,31 @@ fn an_unreadable_handoff_file_is_an_error() {
     assert!(file.exists());
 }
 
+/// A start that can't write the handoff file (here to a folder that is not there) gives the new start the error to
+/// report. A written file is named instead, and a start asked to open nothing gives neither.
+#[test]
+fn a_restart_that_cannot_hand_over_its_files_passes_on_the_error() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let paths = ["/tmp/a b.ai".to_string()];
+    let handed = |dir: &Path, paths: &[String]| {
+        let mut c = std::process::Command::new("vectorcraft");
+        let file = hand_over_files(&mut c, dir, paths);
+        let set: Vec<_> = c.get_envs().map(|(key, value)| (key.to_owned(), value.unwrap().to_owned())).collect();
+        (file, set)
+    };
+    let (file, set) = handed(&dir.path().join("gone"), &paths);
+    assert_eq!(file, None);
+    let [(key, error)] = set.as_slice() else { panic!("{set:?}") };
+    assert_eq!(key, OPEN_HANDOFF_ERROR_ENV);
+    assert!(!error.is_empty());
+
+    let (file, set) = handed(dir.path(), &paths);
+    let file = file.unwrap();
+    assert_eq!(read_open_handoff(&file).unwrap(), paths);
+    assert_eq!(set, [(OPEN_HANDOFF_ENV.into(), file.into_os_string())]);
+    assert_eq!(handed(dir.path(), &[]), (None, Vec::new()));
+}
+
 /// A restart keeps requests the first UI frame took before presentation and requests still queued.
 #[test]
 fn a_restart_keeps_taken_and_queued_finder_requests_without_duplicates() {
@@ -749,6 +774,7 @@ fn linux_starts_again_on_mesa_through_wgpu() {
 /// ("power preference LowPower, 0 adapters") and the app ended without a window. Such a start now
 /// starts again with eframe's OpenGL renderer, and only when that fails too does the app end,
 /// saying the window needs Metal or OpenGL.
+// test-lint: allow never-run macOS only; CI runs tests on Linux, FreeBSD and Windows
 #[cfg(target_os = "macos")]
 #[test]
 fn a_mac_without_a_metal_adapter_starts_again_with_opengl() {
@@ -803,6 +829,7 @@ fn an_ended_start_frees_the_start_file_while_a_copy_of_its_handle_is_open() {
     starting.track(&dir, None, false);
     let copy = starting.start.lock().unwrap().as_ref().map(|start| start.file.try_clone().unwrap());
     assert!(copy.is_some(), "the start holds the file");
+    assert!(matches!(StartFile::open(&dir), Ok(None)), "no other start takes the file while this one runs");
     starting.ended();
     assert!(StartFile::open(&dir).unwrap().is_some(), "an ended start frees the start file");
     drop(copy);

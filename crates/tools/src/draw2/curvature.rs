@@ -5,7 +5,9 @@
 //! double-click a point toggles it between smooth and corner; drag a point to move it; click the
 //! first point to close; Backspace/Delete removes the last touched point; Esc/Enter ends the path.
 //! A rubber band shows the curve to the cursor (Enable Rubber Band for Curvature Tool). Each point
-//! placed or dragged snaps to Smart Guides ([`DrawSnap`]), as the Pen's anchors do.
+//! placed or dragged snaps to Smart Guides ([`DrawSnap`]), as the Pen's anchors do. Undo takes back
+//! the last edit and drawing goes on from the path as it then is, open again after the Undo of
+//! closing it.
 //!
 //! It edits any selected path too, whatever drew it, keeping its shape except where edited
 //! (#798). A click on one of its points makes that the current point (direct-selected); a drag
@@ -20,13 +22,16 @@
 //! through the new points, and a click on the path's other end closes it. Each edit is one
 //! `path.curvatureEdit`, `path.convertAnchor` or `path.removeAnchor` (one undo step).
 
+use std::borrow::Cow;
+
 use craft_geom::{Anchor, AnchorKind, BezPath, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, Selection};
 
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::select::past_mark;
+use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The command that edits a selected path.
 const EDIT: &str = "path.curvatureEdit";
@@ -44,13 +49,167 @@ pub struct CurvatureTool {
     /// Last touched point of the path being drawn (Backspace removes it).
     current: Option<usize>,
     hover: Option<Point>,
-    /// The end the last click on a selected path placed.
-    placed: Option<Placed>,
+    /// The pointer at the last hover before snapping: the next segment's label shows beside it.
+    hover_raw: Point,
+    /// The document the path being drawn is in ([`ToolContext::revision`]).
+    doc: Option<u64>,
+    /// The undo step that created the path being drawn, recorded when first observed.
+    created_step: Option<u64>,
+    /// Snapshots of the path being drawn, most recently recorded last, with one per known undo
+    /// step. They let the tool restore its points and flags after Undo and Redo.
+    drawn: Vec<Drawn>,
+    /// Whether the history moved outside the tool since the points were last read from the document.
+    moved: bool,
+    /// The ends the clicks on a selected path placed, the latest last. One moved before the path went
+    /// on from it follows where it was placed.
+    placed: Vec<Placed>,
     snap: DrawSnap,
     /// What was selected when the click that started the path being drawn came, selected again
     /// when Escape or Enter ends the path while Select Newly Drawn Objects is off
     /// ([`crate::reselect_after_drawing`]).
     before: Option<DrawingSelection>,
+    /// Whether a blend turned the path being drawn when its points were last read from the canvas.
+    turned: bool,
+}
+
+/// The point budget for the saved shapes in [`CurvatureTool::drawn`]. Undo back past the shapes
+/// kept can end the drawing.
+const MAX_DRAWN_POINTS: usize = 1_000_000;
+
+/// A shape the tool gave the path being drawn.
+#[derive(Clone, Debug, PartialEq)]
+struct Drawn {
+    /// Where the canvas showed each point, and whether it is a corner.
+    pts: Vec<(Point, bool)>,
+    closed: bool,
+    /// The current point then.
+    current: Option<usize>,
+    /// The undo step this snapshot describes ([`ToolContext::undo_step`]), if observed by the tool.
+    step: Option<u64>,
+}
+
+impl Drawn {
+    /// It as the path being drawn, `id`.
+    fn drawing(&self, id: NodeId) -> Drawing<'_> {
+        Drawing { id, pts: Cow::Borrowed(&self.pts), closed: self.closed, current: self.current }
+    }
+}
+
+/// The path being drawn as the document has it.
+struct Drawing<'a> {
+    id: NodeId,
+    pts: Cow<'a, [(Point, bool)]>,
+    closed: bool,
+    current: Option<usize>,
+}
+
+impl Drawing<'_> {
+    /// The point a press at `p` takes.
+    fn hit_point(&self, cx: &ToolContext, p: Point) -> Option<usize> {
+        let tol = cx.tol(5.0);
+        self.pts.iter().position(|(q, _)| q.distance(p) <= tol)
+    }
+}
+
+/// Whether `a` and `b` are the same curve but for rounding.
+fn same_curve(a: &SubPath, b: &SubPath) -> bool {
+    let near = |p: Point, q: Point| p.distance(q) <= 1e-6;
+    a.closed == b.closed
+        && a.anchors.len() == b.anchors.len()
+        && a.anchors.iter().zip(&b.anchors).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
+}
+
+/// Whether `a` and `b` have the same corners, smooth points and handles, wherever those are: an uneven
+/// scale bends the curve away from the one the tool draws, and keeps these.
+fn same_kinds(a: &SubPath, b: &SubPath) -> bool {
+    let kinds = |a: &Anchor| (a.kind, a.has_in(), a.has_out());
+    a.closed == b.closed && a.anchors.len() == b.anchors.len() && a.anchors.iter().zip(&b.anchors).all(|(a, b)| kinds(a) == kinds(b))
+}
+
+/// Points with their corner flags, and which of them is the current one.
+type Flagged = (Vec<(Point, bool)>, Option<usize>);
+
+/// The point of `pts` at the place of each anchor of `sp`. `None` when an anchor is at none of them.
+fn placed(sp: &SubPath, pts: &[(Point, bool)]) -> Option<Vec<usize>> {
+    let at = |p: Point, i: usize| pts.get(i).is_some_and(|(q, _)| q.distance(p) <= 1e-6);
+    let place = |(i, a): (usize, &Anchor)| if at(a.p, i) { Some(i) } else { (0..pts.len()).find(|&j| at(a.p, j)) };
+    sp.anchors.iter().enumerate().map(place).collect()
+}
+
+/// The points of `sp`, each with the corner flag of the point of `pts` that `from` gives for it, and
+/// where that leaves the `current` one.
+fn flagged(sp: &SubPath, pts: &[(Point, bool)], current: Option<usize>, from: &[usize]) -> Flagged {
+    let points = sp.anchors.iter().zip(from).map(|(a, &i)| (a.p, pts.get(i).is_some_and(|p| p.1))).collect();
+    (points, current.and_then(|c| from.iter().position(|&i| i == c)))
+}
+
+/// Whether the anchors of `sp` are as far from its first one as the points of `pts`, in the order `from`,
+/// are from theirs, all in one proportion: so a move, a turn, a mirror and an even scale leave them. With
+/// `rigid` that proportion is 1.
+fn alike(sp: &SubPath, pts: &[(Point, bool)], from: &[usize], rigid: bool) -> bool {
+    let was: Vec<Point> = from.iter().filter_map(|&i| pts.get(i).map(|(p, _)| *p)).collect();
+    let (Some(first), Some(start)) = (sp.anchors.first().map(|a| a.p), was.first().copied()) else { return false };
+    let arms: Vec<(f64, f64)> = sp.anchors.iter().zip(&was).map(|(a, q)| (a.p.distance(first), q.distance(start))).collect();
+    let (now, before) = arms.iter().fold((0.0, 0.0), |(now, before), (n, b)| (now + n, before + b));
+    let scale = if rigid || before == 0.0 { 1.0 } else { now / before };
+    arms.iter().all(|(n, b)| (n - b * scale).abs() <= 1e-6)
+}
+
+/// Whether the anchors of `sp` are the points of `pts`, in the order `from`, moved and scaled evenly, with no turn or
+/// mirror.
+fn resized(sp: &SubPath, pts: &[(Point, bool)], from: &[usize]) -> bool {
+    let was: Vec<Point> = from.iter().filter_map(|&i| pts.get(i).map(|(p, _)| *p)).collect();
+    let (Some(first), Some(start)) = (sp.anchors.first().map(|a| a.p), was.first().copied()) else { return false };
+    let arms: Vec<(Vec2, Vec2)> = sp.anchors.iter().zip(&was).map(|(a, q)| (a.p - first, *q - start)).collect();
+    let (now, before) = arms.iter().fold((0.0, 0.0), |(now, before), (n, b)| (now + n.hypot(), before + b.hypot()));
+    before > 0.0 && arms.iter().all(|(n, b)| (*n - *b * (now / before)).hypot() <= 1e-6)
+}
+
+/// Whether the anchors of `sp` are the points of `pts`, in their order, moved and scaled along each axis. With
+/// `turned` they are also turned by a quarter, so that each axis lies along the other one; a mirror that swaps
+/// the axes does not count.
+fn stretched(sp: &SubPath, pts: &[(Point, bool)], turned: bool) -> bool {
+    // The scale from one axis of the points to an axis of the anchors.
+    let fits = |was: fn(Point) -> f64, now: fn(Point) -> f64| {
+        let pairs = || pts.iter().zip(sp.anchors.iter()).map(|((p, _), a)| (was(*p), now(a.p)));
+        let low = pairs().min_by(|a, b| a.0.total_cmp(&b.0));
+        let high = pairs().max_by(|a, b| a.0.total_cmp(&b.0));
+        let ((from, to), (far, far_to)) = low.zip(high)?;
+        let scale = if far > from { (far_to - to) / (far - from) } else { 0.0 };
+        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6).then_some(scale)
+    };
+    if turned {
+        // A turn takes one axis to the other and that one to the opposite of the first.
+        fits(|p| p.x, |p| p.y).zip(fits(|p| p.y, |p| p.x)).is_some_and(|(across, down)| across * down <= 0.0)
+    } else {
+        fits(|p| p.x, |p| p.x).is_some() && fits(|p| p.y, |p| p.y).is_some()
+    }
+}
+
+/// The points of `sp` with the corner flags and the current point of `pts`, as many points. Anchors all at
+/// places of `pts` take those of the point there. Else the path was moved, scaled or reversed: they go by
+/// number, or by number from the other end, whichever draws the curve `sp` is or, after an uneven scale,
+/// one with its corners and smooth points. `None` when neither does.
+fn carried(sp: &SubPath, pts: &[(Point, bool)], current: Option<usize>) -> Option<Flagged> {
+    if let Some(from) = placed(sp, pts) {
+        return Some(flagged(sp, pts, current, &from));
+    }
+    let forward: Vec<usize> = (0..pts.len()).collect();
+    let back: Vec<usize> = (0..pts.len()).rev().collect();
+    // Flags that read the same from both ends do not tell the ends apart. The distances can, and a scale of
+    // the points in their own order comes first. A quarter turn with an uneven scale comes before a reversal with
+    // a turn or a mirror and a scale, and after one that keeps the size or only scales.
+    let in_order = stretched(sp, pts, false) || alike(sp, pts, &forward, false);
+    let from_the_end = alike(sp, pts, &back, true) || resized(sp, pts, &back);
+    let reversed = !in_order && (from_the_end || !stretched(sp, pts, true) && alike(sp, pts, &back, false));
+    let orders = if reversed { [back, forward] } else { [forward, back] };
+    let ways = orders.map(|from| {
+        let points = flagged(sp, pts, current, &from);
+        let drawn = curvature_spline(&points.0, sp.closed);
+        (points, drawn)
+    });
+    let way = ways.iter().find(|(_, drawn)| same_curve(drawn, sp)).or_else(|| ways.iter().find(|(_, drawn)| same_kinds(drawn, sp)));
+    way.map(|(points, _)| points.clone())
 }
 
 /// What a press grabbed for a drag.
@@ -74,6 +233,15 @@ struct Placed {
     start: bool,
     anchors: usize,
     corner: bool,
+    /// Where the canvas showed it once the click placed it, or as the path went on from it.
+    p: Point,
+}
+
+impl Placed {
+    /// Whether it is an end of the same side of the same subpath as `e`.
+    fn same_side(&self, e: &End) -> bool {
+        (self.id, self.si, self.start) == (e.id, e.si, e.start)
+    }
 }
 
 /// The current point of a selected path while it is an end of an open subpath: where clicks go on
@@ -511,12 +679,12 @@ fn bend_last(sp: &mut SubPath, to: Point, how: EndCurve) {
     }
 }
 
-/// Subpath `si` of `id`, a selected path the tool edits.
-fn subpath<'a>(cx: &ToolContext<'a>, id: NodeId, si: usize) -> Option<&'a SubPath> {
+/// Subpath `si` of `id`, a selected path the tool edits, where the canvas draws it.
+fn subpath<'a>(cx: &ToolContext<'a>, id: NodeId, si: usize) -> Option<Cow<'a, SubPath>> {
     if !editable_paths(cx).any(|e| e == id) {
         return None;
     }
-    cx.doc.node(id)?.path_data()?.subpaths.get(si)
+    drawn::subpath(cx.doc, id, si)
 }
 
 /// The current point of a selected path: its one direct-selected anchor (path, subpath, anchor).
@@ -562,9 +730,10 @@ fn delete_point((id, si, ai): (NodeId, usize, usize)) -> Action {
 fn toggle(cx: &ToolContext, (id, si, ai): (NodeId, usize, usize)) -> Option<Action> {
     let sp = subpath(cx, id, si)?;
     let a = sp.anchors.get(ai)?;
-    let smooth = if open_end(sp, ai) { a.has_in() || a.has_out() } else { a.kind == AnchorKind::Smooth };
+    let smooth = if open_end(&sp, ai) { a.has_in() || a.has_out() } else { a.kind == AnchorKind::Smooth };
     let to = if smooth { "corner" } else { "smooth" };
-    Some(Action::Exec("path.convertAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "to": to})))
+    let params = json!({"id": id.0, "subpath": si, "anchor": ai, "to": to});
+    Some(Action::Exec("path.convertAnchor".into(), drawn::on_canvas(cx, [id], params)))
 }
 
 /// Whether anchor `ai` is an end of the open subpath `sp`.
@@ -576,7 +745,7 @@ fn open_end(sp: &SubPath, ai: usize) -> bool {
 /// pulls).
 fn hold_targets(snap: &mut DrawSnap, cx: &ToolContext, id: NodeId, si: usize, anchors: &[usize]) {
     let sel = Selection { objects: vec![id], anchors: [(id, anchors.iter().map(|&ai| (si, ai)).collect())].into(), ..Selection::default() };
-    snap.hold(cx, || Targets::for_anchor_drag(cx.doc, &sel));
+    snap.hold(cx, || Targets::for_anchor_drag(cx.snap_art(), &sel));
 }
 
 /// How near a press picks a point.
@@ -585,28 +754,200 @@ fn point_tol(cx: &ToolContext) -> f64 {
 }
 
 impl CurvatureTool {
-    /// The path being drawn, if it is still the single selected object and matches our points.
-    fn active(&self, cx: &ToolContext) -> Option<NodeId> {
+    /// The path being drawn, if it is still the single selected object and has the points the tool
+    /// gave it. After Undo or Redo those are the points of an earlier or later shape.
+    fn drawing(&self, cx: &ToolContext) -> Option<Drawing<'_>> {
         let id = self.id?;
         if cx.selection.objects != [id] {
             return None;
         }
         let pd = cx.doc.node(id)?.path_data()?;
-        (pd.subpaths.len() == 1 && pd.anchor_count() == self.pts.len()).then_some(id)
+        if pd.subpaths.len() != 1 {
+            return None;
+        }
+        // A drag goes on with the points it began with.
+        if self.moved && self.drag.is_none() {
+            return self.drawing_after_edit(cx, id);
+        }
+        (pd.anchor_count() == self.pts.len()).then(|| Drawing { id, pts: Cow::Borrowed(&self.pts), closed: self.closed, current: self.current })
     }
 
-    fn params(&self) -> Value {
-        let pts: Vec<Value> = self.pts.iter().map(|(p, c)| json!({"x": p.x, "y": p.y, "corner": c})).collect();
-        let mut v = json!({"points": pts, "closed": self.closed});
+    /// The path being drawn, `id`, after an edit, Undo or Redo outside the tool. A known step with
+    /// matching topology supplies the corner flags and current point, and the document supplies
+    /// the positions. Other steps are matched by geometry: the points left of the path as it was come
+    /// before the shapes it had earlier, whose curve can be the same with other flags.
+    fn drawing_after_edit(&self, cx: &ToolContext, id: NodeId) -> Option<Drawing<'_>> {
+        if self.doc != Some(cx.revision.0) || self.creation_undone(cx) {
+            return None;
+        }
+        let sp = drawn::subpath(cx.doc, id, 0)?;
+        // A transform can change the curve's handles, and different flags can draw the same curve.
+        if let Some(d) = self.drawn.iter().rev().find(|d| d.step == Some(cx.undo_step) && d.closed == sp.closed && d.pts.len() == sp.anchors.len()) {
+            let by_number = || flagged(&sp, &d.pts, d.current, &(0..d.pts.len()).collect::<Vec<_>>());
+            let (pts, current) = carried(&sp, &d.pts, d.current).unwrap_or_else(by_number);
+            return Some(Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current });
+        }
+        let is_path = |pts: &[(Point, bool)], closed: bool| {
+            closed == sp.closed && pts.len() == sp.anchors.len() && same_curve(&curvature_spline(pts, closed), &sp)
+        };
+        // An edit that left the shape alone, such as a new color.
+        if is_path(&self.pts, self.closed) {
+            return Some(Drawing { id, pts: Cow::Borrowed(&self.pts), closed: self.closed, current: self.current });
+        }
+        // Points were removed, or the path was reversed: those left keep their flags.
+        if let Some(from) = placed(&sp, &self.pts).filter(|from| !from.is_empty()) {
+            let (pts, current) = flagged(&sp, &self.pts, self.current, &from);
+            if is_path(&pts, sp.closed) {
+                return Some(Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current });
+            }
+        }
+        if let Some(d) = self.drawn.iter().rev().find(|d| is_path(&d.pts, d.closed)) {
+            return Some(d.drawing(id));
+        }
+        // The same points elsewhere: the path was moved, turned, evenly scaled or reversed. Any two points
+        // draw a line whatever their flags are, so an earlier line counts only at its own length, or when Undo
+        // went back to it.
+        let count = sp.anchors.len();
+        let undone = |d: &Drawn| cx.step_undone.zip(d.step).is_some_and(|(undone, step)| undone(step));
+        let left = self.drawn.iter().rev().find(|d| !undone(d));
+        let is_line = |d: &Drawn| {
+            count == self.pts.len()
+                || count > 2
+                || left.is_some_and(|left| std::ptr::eq(left, d))
+                || alike(&sp, &d.pts, &[0, 1][..count.min(2)], true)
+        };
+        for d in self.drawn.iter().rev().filter(|d| d.pts.len() == count && is_line(d)) {
+            if let Some((pts, current)) = carried(&sp, &d.pts, d.current).filter(|(pts, _)| is_path(pts, d.closed)) {
+                return Some(Drawing { id, pts: Cow::Owned(pts), closed: d.closed, current });
+            }
+        }
+        if count != self.pts.len() {
+            return None;
+        }
+        let (pts, current) = carried(&sp, &self.pts, self.current).or_else(|| self.converted(&sp))?;
+        Some(Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current })
+    }
+
+    /// The points of `sp`, as many as the path being drawn has, when most of them are in their places: the
+    /// others were moved and turned into corners or smooth points, which their anchors tell. An end keeps
+    /// its flag, as its anchor does not always tell it.
+    fn converted(&self, sp: &SubPath) -> Option<Flagged> {
+        let last = sp.anchors.len().saturating_sub(1);
+        let stays = |(a, (q, _)): &(&Anchor, &(Point, bool))| a.p.distance(*q) <= 1e-6;
+        if sp.anchors.iter().zip(&self.pts).filter(stays).count() * 2 <= sp.anchors.len() {
+            return None;
+        }
+        let flag = |(i, (a, (q, corner))): (usize, (&Anchor, &(Point, bool)))| {
+            let told = a.p.distance(*q) > 1e-6 && (sp.closed || (i != 0 && i != last));
+            (a.p, if told { a.kind != AnchorKind::Smooth } else { *corner })
+        };
+        Some((sp.anchors.iter().zip(&self.pts).enumerate().map(flag).collect(), self.current))
+    }
+
+    /// Whether Undo took back the click that started the path being drawn.
+    fn creation_undone(&self, cx: &ToolContext) -> bool {
+        self.created_step.zip(cx.step_undone).is_some_and(|(step, undone)| undone(step))
+    }
+
+    /// The object being drawn ([`Self::drawing`]).
+    fn active(&self, cx: &ToolContext) -> Option<NodeId> {
+        self.drawing(cx).map(|d| d.id)
+    }
+
+    /// Takes the points of the path being drawn from the document after an edit, Undo or Redo outside
+    /// the tool, so that drawing goes on from the path as it is, and notes the undo step and the
+    /// current point the path has now.
+    fn follow_history(&mut self, cx: &ToolContext) {
+        if self.drag.is_some() {
+            return;
+        }
+        if self.moved {
+            // Another object has the id of the path that Undo removed, so Redo cannot bring it back.
+            if self.creation_undone(cx) && self.id.is_some_and(|id| cx.doc.node(id).is_some()) {
+                self.reset();
+                return;
+            }
+            let Some(Drawing { pts, closed, current, .. }) = self.drawing(cx) else { return };
+            let pts = pts.into_owned();
+            (self.pts, self.closed, self.current) = (pts, closed, current);
+        } else if self.active(cx).is_none() {
+            return;
+        }
+        self.created_step.get_or_insert(cx.undo_step);
+        self.remember(Some(cx.undo_step));
+        self.moved = false;
+    }
+
+    /// Records the current shape for an observed undo step or an edit about to be applied. Updates
+    /// an existing record for the same known step and drops the oldest shapes past
+    /// [`MAX_DRAWN_POINTS`].
+    fn remember(&mut self, step: Option<u64>) {
+        if step.is_some() {
+            // With no intervening history change, this observation replaces the pending snapshot.
+            // After Undo the pending shape can still be needed for Redo.
+            if !self.moved && self.drawn.last().is_some_and(|d| d.step.is_none()) {
+                self.drawn.pop();
+            }
+            if let Some(d) = self.drawn.last_mut().filter(|d| d.step == step && d.closed == self.closed && d.pts == self.pts) {
+                d.current = self.current;
+                return;
+            }
+            if let Some(i) = self.drawn.iter().rposition(|d| d.step == step) {
+                self.drawn.remove(i);
+            }
+        }
+        self.drawn.push(Drawn { pts: self.pts.clone(), closed: self.closed, current: self.current, step });
+        let mut kept = 0;
+        let fits = self.drawn.iter().rev().take_while(|d| {
+            kept += d.pts.len();
+            kept <= MAX_DRAWN_POINTS
+        });
+        let over = self.drawn.len() - fits.count().max(1);
+        self.drawn.drain(..over);
+    }
+
+    /// Gives the path being drawn the tool's points, as one undo step, and then notes the step
+    /// ([`Tool::notify`]).
+    fn draw(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.remember(None);
+        let done = if self.id.is_some() { "drawn" } else { "created" };
+        vec![Action::Exec("path.curvature".into(), self.params(cx)), Action::Notify(done.into())]
+    }
+
+    /// Takes the points of the path being drawn, `id`, from where the canvas shows them when a blend
+    /// turns it, or did before: a point placed can change that turn.
+    fn follow_turn(&mut self, cx: &ToolContext, id: NodeId) {
+        let turned = !vectorcraft_doc::hit::drawn_transforms(cx.doc, [id]).is_empty();
+        if !std::mem::replace(&mut self.turned, turned) && !turned {
+            return;
+        }
+        let Some(sp) = subpath(cx, id, 0) else { return };
+        for ((at, _), a) in self.pts.iter_mut().zip(&sp.anchors) {
+            *at = a.p;
+        }
+    }
+
+    /// The params of `path.curvature` for the path being drawn, whose points are where the canvas
+    /// shows them.
+    fn params(&self, cx: &ToolContext) -> Value {
+        let pts = self.pts.iter().map(|(p, c)| json!({"x": p.x, "y": p.y, "corner": c})).collect();
+        let mut v = json!({"points": null, "closed": self.closed});
+        v["points"] = Value::Array(pts);
         if let Some(id) = self.id {
             v["id"] = json!(id.0);
+            v = drawn::on_canvas(cx, [id], v);
         }
         v
     }
 
-    fn hit_point(&self, cx: &ToolContext, p: Point) -> Option<usize> {
-        let tol = cx.tol(5.0);
-        self.pts.iter().position(|(q, _)| q.distance(p) <= tol)
+    /// Where the point that a press at `p` takes is: one of the path being drawn ([`Drawing::hit_point`]),
+    /// or with none an anchor of a selected path ([`Self::press_selected`]).
+    fn point_under(&self, cx: &ToolContext, p: Point) -> Option<Point> {
+        if let Some(d) = self.drawing(cx) {
+            return d.hit_point(cx, p).and_then(|i| d.pts.get(i)).map(|(at, _)| *at);
+        }
+        let (id, si, ai) = anchor_in(cx, editable_paths(cx), p, point_tol(cx))?;
+        subpath(cx, id, si)?.anchors.get(ai).map(|a| a.p)
     }
 
     fn reset(&mut self) {
@@ -615,44 +956,63 @@ impl CurvatureTool {
         self.id = None;
         self.drag = None;
         self.current = None;
-        self.placed = None;
+        self.doc = None;
+        self.created_step = None;
+        self.drawn.clear();
+        self.moved = false;
+        self.placed.clear();
         self.snap.clear();
         self.before = None;
+        self.turned = false;
     }
 
     /// Ends the path being drawn: with Select Newly Drawn Objects off, the action that selects again
-    /// what was selected before it ([`crate::reselect_after_drawing`]).
-    fn finish_path(&mut self, cx: &ToolContext) -> Option<Action> {
+    /// what was selected before it ([`crate::reselect_after_drawing`]). None for a closed path, which
+    /// ended when it closed.
+    fn finish_path(&self, cx: &ToolContext) -> Option<Action> {
         // During a drag the selection it began with decides, not the one its preview made.
         let restored = cx.cancel_selection.filter(|_| self.drag.is_some_and(|d| d.2)).map(|restored| restored());
         let cx = &ToolContext { selection: restored.as_ref().unwrap_or(cx.selection), ..*cx };
-        let drawn = self.active(cx);
-        let before = self.before.take();
-        before.zip(drawn).and_then(|(before, id)| crate::reselect_after_drawing(cx, before, id, None))
+        let drawn = self.drawing(cx).filter(|d| !d.closed)?.id;
+        crate::reselect_after_drawing(cx, self.before.clone()?, drawn, None)
     }
 
     /// The path the next click goes on (left out of the snap targets, its anchors still pulling)
     /// and the segment to it: the path being drawn, or the selected one whose end is current.
     fn leave(&self, cx: &ToolContext) -> Option<(NodeId, Leave)> {
-        match self.active(cx) {
-            Some(id) => self.pts.last().map(|(p, _)| (id, Leave::segment(cx, *p, false).without_contact())),
+        match self.drawing(cx) {
+            Some(d) => d.pts.last().map(|(p, _)| (d.id, Leave::segment(cx, *p, false).without_contact())),
             None => current_end(cx).map(|e| (e.id, Leave::segment(cx, e.p, false).without_contact())),
         }
     }
 
     /// How end `e` bends into the next segment: as [`Placed`] says for the end the last click
-    /// placed, else it keeps its curve.
+    /// placed, or for one an earlier click placed that Undo made the end again, else it keeps its
+    /// curve.
     fn how(&self, e: &End) -> EndCurve {
-        match self.placed {
-            Some(pl) if (pl.id, pl.si, pl.start, pl.anchors) == (e.id, e.si, e.start, e.anchors) => {
-                if pl.corner {
-                    EndCurve::Corner
-                } else {
-                    EndCurve::Smooth
-                }
-            }
-            _ => EndCurve::Keep,
+        match self.placed_end(e) {
+            Some(pl) if pl.corner => EndCurve::Corner,
+            Some(_) => EndCurve::Smooth,
+            None => EndCurve::Keep,
         }
+    }
+
+    /// The point a click placed that is end `e` now.
+    fn placed_end(&self, e: &End) -> Option<Placed> {
+        let last = self.placed.len().saturating_sub(1);
+        let is_end = |i: usize, pl: &Placed| pl.same_side(e) && pl.anchors == e.anchors && (i == last || pl.p.distance(e.p) <= 1e-6);
+        self.placed.iter().enumerate().rev().find(|&(i, pl)| is_end(i, pl)).map(|(_, pl)| *pl)
+    }
+
+    /// Notes that a click placed a point at `p` past end `e`, a corner with `corner`.
+    fn note_placed(&mut self, e: &End, p: Point, corner: bool) {
+        // A drag or a nudge may have moved the last end placed, on either side.
+        let far = End { start: !e.start, p: e.other, other: e.p, ..*e };
+        let moved = [*e, far].map(|end| self.placed_end(&end).filter(|pl| pl.p != end.p).map(|pl| Placed { p: end.p, ..pl }));
+        // Undo can bring back either end of this subpath with as many anchors as now or fewer.
+        self.placed.retain(|pl| (pl.id, pl.si) == (e.id, e.si) && pl.anchors <= e.anchors);
+        self.placed.extend(moved.into_iter().flatten());
+        self.placed.push(Placed { id: e.id, si: e.si, start: e.start, anchors: e.anchors + 1, corner, p });
     }
 
     /// A press on a selected path the tool isn't drawing: on the other end of the open path going
@@ -664,16 +1024,15 @@ impl CurvatureTool {
         // An Alt-click on the other end makes it current instead (below).
         if let Some(e) = end.filter(|e| !ev.mods.alt && e.anchors >= 3 && p.distance(e.other) <= tol) {
             let how = self.how(&e);
-            self.placed = None;
             let v = json!({"id": e.id.0, "subpath": e.si, "op": "close", "end": e.name(), "from": how.name()});
-            return Some(vec![Action::Exec(EDIT.into(), v)]);
+            return Some(vec![Action::Exec(EDIT.into(), drawn::on_canvas(cx, [e.id], v))]);
         }
         if let Some(hit) = anchor_in(cx, editable_paths(cx), p, tol) {
             let mut out = vec![select_point(hit)];
             let (id, si, ai) = hit;
             if ev.mods.alt {
                 // On an end of an open path the path goes on from it; any other point toggles.
-                if !subpath(cx, id, si).is_some_and(|sp| open_end(sp, ai)) {
+                if !subpath(cx, id, si).is_some_and(|sp| open_end(&sp, ai)) {
                     out.extend(toggle(cx, hit));
                 }
                 return Some(out);
@@ -685,16 +1044,16 @@ impl CurvatureTool {
         if let Some(e) = end {
             let q = self.snap.press(cx, p, &[e.id], Some(&Leave::segment(cx, e.p, false).without_contact()));
             let how = self.how(&e);
-            self.placed = Some(Placed { id: e.id, si: e.si, start: e.start, anchors: e.anchors + 1, corner: ev.mods.alt });
+            self.note_placed(&e, q, ev.mods.alt);
             let v = json!({"id": e.id.0, "subpath": e.si, "op": "extend", "end": e.name(), "x": q.x, "y": q.y, "from": how.name(), "corner": ev.mods.alt});
-            return Some(vec![Action::Exec(EDIT.into(), v)]);
+            return Some(vec![Action::Exec(EDIT.into(), drawn::on_canvas(cx, [e.id], v))]);
         }
         let (id, si, seg, t) = segment_in(cx, editable_paths(cx), p, tol)?;
         let n = subpath(cx, id, si)?.anchors.len().max(1);
         hold_targets(&mut self.snap, cx, id, si, &[seg, (seg + 1) % n]);
         self.drag = Some((Grab::Inserted(id, si, seg, t), p, true));
         let v = json!({"id": id.0, "subpath": si, "op": "insert", "segment": seg, "t": t});
-        Some(vec![Action::Begin("Curvature".into()), Action::Preview(EDIT.into(), v)])
+        Some(vec![Action::Begin("Curvature".into()), Action::Preview(EDIT.into(), drawn::on_canvas(cx, [id], v))])
     }
 }
 
@@ -705,31 +1064,49 @@ impl Tool for CurvatureTool {
     fn busy(&self) -> bool {
         self.drag.is_some()
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.hover = None;
+            self.snap.clear();
+        }
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
+        self.follow_history(cx);
         let active = self.active(cx);
         if active.is_none() && self.id.is_some() && matches!(ev.kind, PointerKind::Down) {
             self.reset();
+        }
+        if let Some(id) = active.filter(|_| self.drag.is_none()) {
+            self.follow_turn(cx, id);
         }
         match ev.kind {
             PointerKind::Move => {
                 let (on, from) = self.leave(cx).unzip();
                 self.hover = Some(self.snap.hover(cx, p, on.as_slice(), from.as_ref()));
+                self.hover_raw = p;
+                // A press on a point takes it, not the whole pixel beside it.
+                if cx.smart_guides
+                    && cx.snaps_to_pixel(PixelOp::Drawing)
+                    && let Some(at) = self.point_under(cx, p)
+                {
+                    self.snap.label(at, "anchor");
+                }
                 vec![]
             }
             PointerKind::Down => {
                 if let Some(id) = active {
-                    if let Some(i) = self.hit_point(cx, p) {
+                    if let Some(i) = self.drawing(cx).and_then(|d| d.hit_point(cx, p)) {
                         let was_current = self.current.replace(i);
                         if ev.mods.alt {
                             self.pts[i].1 = !self.pts[i].1;
-                            return vec![Action::Exec("path.curvature".into(), self.params())];
+                            return self.draw(cx);
                         }
                         if i == 0 && !self.closed && self.pts.len() >= 3 {
-                            self.closed = true;
                             // Closing finishes the path.
                             let reselect = self.finish_path(cx);
-                            return std::iter::once(Action::Exec("path.curvature".into(), self.params())).chain(reselect).collect();
+                            self.closed = true;
+                            return self.draw(cx).into_iter().chain(reselect).collect();
                         }
                         // The point dragged and the curve through it move: the rest pull.
                         hold_targets(&mut self.snap, cx, id, 0, &[i]);
@@ -742,7 +1119,7 @@ impl Tool for CurvatureTool {
                         let p = self.snap.press(cx, p, &[id], from.as_ref());
                         self.pts.push((p, ev.mods.alt));
                         self.current = Some(self.pts.len() - 1);
-                        return vec![Action::Exec("path.curvature".into(), self.params())];
+                        return self.draw(cx);
                     }
                 }
                 if let Some(out) = self.press_selected(cx, ev) {
@@ -751,10 +1128,11 @@ impl Tool for CurvatureTool {
                 // Start a new path.
                 self.reset();
                 self.before = Some(DrawingSelection::new(cx.doc, cx.selection.clone()));
+                self.doc = Some(cx.revision.0);
                 let p = self.snap.press(cx, p, &[], None);
                 self.pts.push((p, ev.mods.alt));
                 self.current = Some(0);
-                vec![Action::Exec("path.curvature".into(), self.params()), Action::Notify("created".into())]
+                self.draw(cx)
             }
             PointerKind::Drag => {
                 let Some((grab, start, began)) = self.drag else { return vec![] };
@@ -772,22 +1150,30 @@ impl Tool for CurvatureTool {
                         if let Some(pt) = self.pts.get_mut(i) {
                             pt.0 = p;
                         }
-                        Action::Preview("path.curvature".into(), self.params())
+                        Action::Preview("path.curvature".into(), self.params(cx))
                     }
-                    Grab::Anchor(id, si, ai) => Action::Preview(
-                        EDIT.into(),
-                        json!({"id": id.0, "subpath": si, "op": "move", "anchor": ai, "x": p.x, "y": p.y, "reflow": true}),
-                    ),
+                    Grab::Anchor(id, si, ai) => {
+                        let params = json!({"id": id.0, "subpath": si, "op": "move", "anchor": ai, "x": p.x, "y": p.y, "reflow": true});
+                        Action::Preview(EDIT.into(), drawn::on_canvas(cx, [id], params))
+                    }
                     Grab::Inserted(id, si, seg, t) => {
-                        Action::Preview(EDIT.into(), json!({"id": id.0, "subpath": si, "op": "insert", "segment": seg, "t": t, "x": p.x, "y": p.y}))
+                        let params = json!({"id": id.0, "subpath": si, "op": "insert", "segment": seg, "t": t, "x": p.x, "y": p.y});
+                        Action::Preview(EDIT.into(), drawn::on_canvas(cx, [id], params))
                     }
                 });
                 out
             }
             PointerKind::Up => {
                 self.snap.clear();
+                self.hover = None;
                 match self.drag.take() {
-                    Some((_, _, true)) => vec![Action::Commit],
+                    Some((grab, _, true)) => {
+                        // Undo during the drag can leave this shape available to Redo.
+                        if matches!(grab, Grab::Drawn(_)) {
+                            self.remember(None);
+                        }
+                        vec![Action::Commit]
+                    }
                     _ => vec![],
                 }
             }
@@ -795,9 +1181,9 @@ impl Tool for CurvatureTool {
                 if active.is_none() {
                     return anchor_in(cx, editable_paths(cx), p, point_tol(cx)).and_then(|hit| toggle(cx, hit)).into_iter().collect();
                 }
-                let Some(i) = self.hit_point(cx, p) else { return vec![] };
+                let Some(i) = self.drawing(cx).and_then(|d| d.hit_point(cx, p)) else { return vec![] };
                 self.pts[i].1 = !self.pts[i].1;
-                vec![Action::Exec("path.curvature".into(), self.params())]
+                self.draw(cx)
             }
             PointerKind::TripleClick => vec![],
         }
@@ -806,6 +1192,14 @@ impl Tool for CurvatureTool {
         if what == "created" && cx.selection.objects.len() == 1 {
             self.id = Some(cx.selection.objects[0]);
         }
+        if matches!(what, "created" | "drawn") {
+            self.follow_history(cx);
+        }
+    }
+    /// An edit, Undo or Redo outside the tool can give the path being drawn other points: the tool
+    /// reads them from the document, and drawing goes on from there.
+    fn history_moved(&mut self) {
+        self.moved = self.id.is_some();
     }
     /// A path being drawn: Escape ends it.
     fn ends_on_escape(&self, cx: &ToolContext) -> bool {
@@ -814,7 +1208,7 @@ impl Tool for CurvatureTool {
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         matches!(key, ToolKey::Backspace | ToolKey::Delete)
             && self.drag.is_none()
-            && if self.active(cx).is_some() { self.pts.len() > 1 } else { current_point(cx).is_some() }
+            && self.drawing(cx).map_or_else(|| current_point(cx).is_some(), |d| d.pts.len() > 1)
     }
     /// A dropped press does not end the path being drawn, as Escape would: a point it grabbed
     /// goes back to where it was at the press, and the current point to the one before the press.
@@ -829,6 +1223,7 @@ impl Tool for CurvatureTool {
         vec![]
     }
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _m: Mods) -> Vec<Action> {
+        self.follow_history(cx);
         match key {
             ToolKey::Escape | ToolKey::Enter => {
                 let dragging = self.drag.is_some_and(|d| d.2);
@@ -845,22 +1240,27 @@ impl Tool for CurvatureTool {
                 vec![Action::Exec("select.set".into(), json!({"ids": crate::json_ids(&cx.selection.objects)}))]
             }
             ToolKey::Backspace | ToolKey::Delete if self.claims_key(cx, key) => {
-                if self.active(cx).is_none() {
+                let Some(id) = self.active(cx) else {
                     return current_point(cx).map(delete_point).into_iter().collect();
-                }
+                };
+                self.follow_turn(cx, id);
                 let i = self.current.unwrap_or(self.pts.len() - 1).min(self.pts.len() - 1);
                 self.pts.remove(i);
                 if self.pts.len() < 3 {
                     self.closed = false;
                 }
                 self.current = None;
-                vec![Action::Exec("path.curvature".into(), self.params())]
+                self.draw(cx)
             }
             _ => vec![],
         }
     }
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
         let dragging = self.drag.is_some_and(|d| d.2);
+        // The history may have moved since the last event, which the tool is not told of here.
+        if self.doc.is_some() {
+            self.history_moved();
+        }
         let reselect = self.finish_path(cx);
         self.reset();
         let commit = dragging.then_some(Action::Commit);
@@ -872,7 +1272,7 @@ impl Tool for CurvatureTool {
         let idle = self.drag.is_none();
         let band = cx.curvature_rubber_band;
         let mut bp = BezPath::new();
-        if self.active(cx).is_none() {
+        let Some(drawing) = self.drawing(cx) else {
             // The curve on from the current end of a selected path: its last segment and the next.
             if idle
                 && let (Some(e), Some(h)) = (current_end(cx), self.hover)
@@ -891,37 +1291,37 @@ impl Tool for CurvatureTool {
                     o.push(Overlay::Path { path: bp, color: FEEDBACK, width: 1.0, dashed: false });
                 }
                 if cx.measurement_labels && e.p.distance(h) > 1e-9 {
-                    o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(e.p, h) });
+                    o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(e.p, h) });
                 }
             }
             return o;
-        }
+        };
         if idle
-            && !self.closed
+            && !drawing.closed
             && let Some(h) = self.hover
         {
             if band {
-                let mut pts = self.pts.clone();
+                let mut pts = drawing.pts.to_vec();
                 pts.push((h, false));
                 curvature_spline(&pts, false).to_bezpath_into(&mut bp);
                 o.push(Overlay::Path { path: bp, color: FEEDBACK, width: 1.0, dashed: false });
             }
-            if let Some((from, _)) = self.pts.last()
+            if let Some((from, _)) = drawing.pts.last()
                 && cx.measurement_labels
                 && from.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(*from, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(*from, h) });
             }
         }
-        for (i, (p, _)) in self.pts.iter().enumerate() {
-            o.push(Overlay::CurvePoint { p: *p, color: FEEDBACK, filled: Some(i) == self.current, size: 6.0 });
+        for (i, (p, _)) in drawing.pts.iter().enumerate() {
+            o.push(Overlay::CurvePoint { p: *p, color: FEEDBACK, filled: Some(i) == drawing.current, size: 6.0 });
         }
         o
     }
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
-        if self.active(cx).is_some() {
-            return match self.hit_point(cx, p) {
-                Some(0) if !self.closed && self.pts.len() >= 3 => Cursor::PenClose,
+        if let Some(d) = self.drawing(cx) {
+            return match d.hit_point(cx, p) {
+                Some(0) if !d.closed && d.pts.len() >= 3 => Cursor::PenClose,
                 Some(_) if m.alt => Cursor::PenConvert,
                 Some(_) => Cursor::Move,
                 None => Cursor::Curvature,
@@ -933,7 +1333,7 @@ impl Tool for CurvatureTool {
             return Cursor::PenClose;
         }
         if let Some((id, si, ai)) = anchor_in(cx, editable_paths(cx), p, tol) {
-            return if subpath(cx, id, si).is_some_and(|sp| open_end(sp, ai)) {
+            return if subpath(cx, id, si).is_some_and(|sp| open_end(&sp, ai)) {
                 Cursor::PenContinue
             } else if m.alt {
                 Cursor::PenConvert

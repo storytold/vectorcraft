@@ -8,6 +8,19 @@ pub struct TextStyleDef {
     pub name: String,
     #[serde(default)]
     pub attrs: serde_json::Map<String, serde_json::Value>,
+    /// The character attributes a paragraph style gives the characters of its paragraphs, by the
+    /// serialized names of [`CharStyle`]'s fields, under their own character style and overrides
+    /// ([`super::TypeStyles`]). A character style leaves it empty: its attributes are `attrs`.
+    #[serde(default, skip_serializing_if = "crate::skip::is_empty_map")]
+    pub char_attrs: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TextStyleDef {
+    /// Style `name` with the attributes `attrs`, which gives characters none when it is a
+    /// paragraph style.
+    pub fn new(name: impl Into<String>, attrs: serde_json::Map<String, serde_json::Value>) -> Self {
+        Self { name: name.into(), attrs, char_attrs: serde_json::Map::new() }
+    }
 }
 
 /// A run of text sharing one character style.
@@ -30,6 +43,20 @@ impl TextRun {
     /// An inline graphic run showing `art`.
     pub fn inline(art: InlineArt, style: CharStyle) -> Self {
         Self { text: INLINE_CHAR.to_string(), style, inline: Some(art) }
+    }
+    /// Does this run look the same as `before`, the run it follows, so that the two would be one run
+    /// without the record of what their characters were made with ([`CharStyle::new_type`])?
+    pub fn continues(&self, before: &Self) -> bool {
+        let (style, last) = (&self.style, &before.style);
+        self.inline.is_none()
+            && before.inline.is_none()
+            && style.glyph_alternate.is_none()
+            && CharStyle { new_type: last.new_type, ..style.clone() } == *last
+    }
+    /// Is this run apart from `before`, the run it follows, only by that record? Two runs that
+    /// are equal, record included, are not.
+    pub fn split_by_new_type(&self, before: &Self) -> bool {
+        self.style.new_type != before.style.new_type && self.continues(before)
     }
 }
 
@@ -150,7 +177,7 @@ fn fraction(x: f64) -> f64 {
 
 /// `path` run the other way, each point as far from its new start as it was from its old end
 /// (the subpaths in reverse order, a closed one keeping its first anchor first).
-pub(super) fn reverse_from_end(path: &mut PathData) {
+pub(crate) fn reverse_from_end(path: &mut PathData) {
     path.subpaths.reverse();
     for sp in &mut path.subpaths {
         sp.reverse();

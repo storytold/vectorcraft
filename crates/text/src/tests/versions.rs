@@ -64,3 +64,22 @@ fn every_face_of_a_postscript_name_is_found() {
     assert_eq!(names("OtherInk-Bold"), ["OtherInk-Bold"]);
     assert!(names("NoSuchInk-Bold").is_empty());
 }
+
+/// A face's PostScript names keep their own case and punctuation: a static face's name ID 6, and a
+/// variable font's named instance's own name, not another instance's.
+#[test]
+fn postscript_names_include_the_static_name_and_the_named_instance_name() {
+    use crate::test_fonts::{VARIABLE_FAMILY, named_copy, variable_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    let static_name = "RawnameInk-Bold";
+    db.add_font(named_copy(false, ("Rawname Ink", "Bold", "Version 1.000", static_name)).unwrap());
+    db.add_font(variable_font().unwrap());
+
+    let static_face = db.face("Rawname Ink", "Bold").unwrap();
+    assert!(static_face.postscript_names().iter().any(|name| name == static_name));
+    let bold = db.face(VARIABLE_FAMILY, "Bold").unwrap();
+    let regular = db.face(VARIABLE_FAMILY, "Regular").unwrap();
+    let names = bold.postscript_names();
+    assert!(names.contains(&bold.postscript_name()));
+    assert!(!names.contains(&regular.postscript_name()));
+}

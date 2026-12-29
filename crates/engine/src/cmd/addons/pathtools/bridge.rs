@@ -5,24 +5,18 @@
 use craft_geom::PathData;
 use craft_pathops::addons::pathtools as pt;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::super::super::pathops::{Beside, remove_each};
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_selection, switch_or};
 use super::given;
 use crate::{EngineError, Result, Session};
 
-#[cfg(test)]
-mod tests;
+use vectorcraft_addons::pathtools::bridge::{C, GAPS, RADII, not_a_circle, refusal, remove_emptied};
 
-/// The command, and its undo step's name.
-const C: &str = "addon.pathtools.bridge";
 const LABEL: &str = "Smooth Bridge";
 /// The arcs' radius as a percentage of the smaller circle's radius: by default, and the range.
 const RADIUS: f64 = 100.0;
-const RADII: (f64, f64) = (1.0, 1000.0);
-/// The gap (pt) added to the smaller circle's radius to give the arcs' radius: the range.
-const GAPS: (f64, f64) = (0.0, 1000.0);
 /// How far apart (pt) the outlines of two of three or more circles may be for a bridge between
 /// them: by default, and the range.
 const REACH: f64 = 10.0;
@@ -172,63 +166,7 @@ fn members(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
-/// Why object `id`, which is not a circle the command bridges, is refused; `editable` says whether it can be
-/// edited (not hidden or locked).
-fn not_a_circle(d: &Document, id: NodeId, editable: bool) -> &'static str {
-    // A pie spanning the whole turn, or none of it, is the whole ellipse.
-    let whole = |(start, end): (f64, f64)| {
-        let span = (end - start).rem_euclid(360.0);
-        span < 1e-9 || 360.0 - span < 1e-9
-    };
-    match d.node(id).map(|n| &n.kind) {
-        _ if !editable => "a selected object is hidden or locked",
-        // A transform that stretches an ellipse leaves its stored width and height as they were, so one stored with
-        // equal width and height gets the general message.
-        Some(NodeKind::Path { live: Some(live), guide: false, clipping: false, .. }) if matches!(**live, LiveShape::Ellipse { w, h, pie, .. } if whole(pie) && w != h) => {
-            "an ellipse whose width and height differ is not a circle: draw it with Shift held, or give it equal width and height"
-        }
-        Some(NodeKind::Compound { .. }) => "a compound path is not a circle: release it first",
-        _ => "a selected object is not a circle",
-    }
-}
-
-/// Remove each of `parents` that is left with nothing in it, and then each group above it left with
-/// nothing in it in turn. Layers stay.
-fn remove_emptied(d: &mut Document, parents: Vec<NodeId>) -> Result<()> {
-    for parent in parents {
-        let mut at = Some(parent);
-        while let Some(id) = at {
-            match d.node(id) {
-                Some(n) if !n.is_layer() && n.children().is_some_and(|c| c.is_empty()) => {
-                    at = d.parent_of(id);
-                    d.remove(id)?;
-                }
-                _ => break,
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The ids of `circles` at indices `at`, in paint order (the circles are listed in paint order).
 fn roots_of(circles: &[(NodeId, pt::Circle)], at: &[usize]) -> Vec<NodeId> {
     at.iter().filter_map(|&i| circles.get(i)).map(|(id, _)| *id).collect()
-}
-
-/// The error for circles that arcs of `arc` can't bridge. A larger radius or gap bridges circles a
-/// smaller one cannot, so it suggests one only when `bridges` says the largest allowed would.
-fn refusal(e: pt::BridgeError, arc: pt::ArcRadius, bridges: impl FnOnce(pt::ArcRadius) -> bool) -> EngineError {
-    let largest = match arc {
-        pt::ArcRadius::Share(_) => pt::ArcRadius::Share(RADII.1 / 100.0),
-        pt::ArcRadius::Gap(_) => pt::ArcRadius::Gap(GAPS.1),
-    };
-    let would = e == pt::BridgeError::TooFar && bridges(largest);
-    match (e, arc, would) {
-        (pt::BridgeError::Inside, ..) => bad(C, "one circle is inside the other"),
-        (pt::BridgeError::TooFar, pt::ArcRadius::Share(_), true) => bad(C, "the circles are too far apart for this radius: raise the radius"),
-        (pt::BridgeError::TooFar, pt::ArcRadius::Share(_), false) => bad(C, "the circles are too far apart for this radius"),
-        (pt::BridgeError::TooFar, pt::ArcRadius::Gap(_), true) => bad(C, "the circles are too far apart for this gap: raise the gap"),
-        (pt::BridgeError::TooFar, pt::ArcRadius::Gap(_), false) => bad(C, "the circles are too far apart for this gap"),
-        (pt::BridgeError::Bad, ..) => bad(C, "select two or more circles to bridge"),
-    }
 }

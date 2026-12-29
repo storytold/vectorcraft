@@ -1,7 +1,7 @@
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
-    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, req_str, screenshot,
-    select_ids, transform,
+    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
+    screenshot, select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
 use vectorcraft_doc::resample::{Resample, fitted};
@@ -86,7 +86,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
                 Some(v @ Value::Object(_)) => v.clone(),
                 Some(_) => return Err("`params` must be an object".into()),
             };
-            let method = if name == "invoke_menu" && b.has_ui() { "ui.menu.invoke" } else { "engine.execute" };
+            let method = if name == "invoke_menu" && b.ui()? { "ui.menu.invoke" } else { "engine.execute" };
             j(b.call(method, json!({"command": cmd, "params": params}))?)
         }
         "doc_inspect" | "inspect_document" => {
@@ -191,7 +191,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(b.call("app.open", p)?)
         }
         "save_file" => {
-            let mut p = json!({"path": a.get("path").and_then(Value::as_str).map(|p| absolute_path(b, p)).transpose()?});
+            let mut p = json!({"path": opt_path(b, a)?});
             for k in SAVE_FILE_OPTIONS {
                 if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
@@ -199,7 +199,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             }
             // The app writes the file before it replies, even with Background Save on, so a failed
             // save is this call's error.
-            if b.has_ui() {
+            if b.ui()? {
                 p["wait"] = json!(true);
             }
             j(b.call("app.save", p)?)
@@ -450,5 +450,9 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     .map_err(|e| format!("encode preview: {e}"))?;
     let out = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
         .map_err(|e| format!("encode preview: {e}"))?;
-    Ok(image_result(&out, json!({"width":img.width(),"height":img.height()})))
+    let mut info = json!({"width":img.width(),"height":img.height()});
+    if let Some(warnings) = r.get("warnings") {
+        info["warnings"] = warnings.clone();
+    }
+    Ok(image_result(&out, info))
 }

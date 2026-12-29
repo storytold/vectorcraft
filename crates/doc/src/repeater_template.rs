@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
-use crate::{Node, NodeKind};
+use crate::repeater_path::STEP_SLACK;
+use crate::{Document, Node, NodeKind, RepeatKind, RepeatSpec, VariantBases};
 
 /// A named object overrides the name of its symbol definition.
 pub fn template_name(node: &Node) -> Option<&str> {
@@ -15,6 +17,13 @@ pub fn template_name(node: &Node) -> Option<&str> {
         NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
         _ => None,
     })
+}
+
+/// [`template_name`] in `doc`: an unnamed instance of a symbol's variant has the symbol's name.
+pub fn template_name_in<'a>(node: &'a Node, doc: Option<&'a Document>) -> Option<&'a str> {
+    let name = template_name(node)?;
+    let own = node.name.as_deref().is_some_and(|own| !own.is_empty());
+    Some(doc.filter(|_| !own).map_or(name, |d| d.base_symbol(name)))
 }
 
 /// The named areas from the template group, snapshotted in its own centered frame.
@@ -65,6 +74,56 @@ impl RepeaterTemplate {
             area.bounds = transform.transform_rect_bbox(area.bounds);
         }
     }
+}
+
+impl RepeatSpec {
+    /// Would the areas of this Repeater's template take other art when symbol `from` is renamed to
+    /// `to`? They would when an instance without a name of its own matches an area named `from`, or
+    /// comes to match one named `to` that another object matches already. An instance of a variant
+    /// matches by the name `bases` gives.
+    pub fn symbol_rename_moves_template_art(&self, from: &str, to: &str, bases: &VariantBases) -> bool {
+        let RepeatKind::Repeater(grid) = &self.kind else { return false };
+        let (Some(template), art) = (grid.template.as_deref(), self.repeated()) else { return false };
+        let taken =
+            |name: &str| template.areas.iter().any(|area| area.name == name) && art.iter().any(|node| name_with_bases(node, bases) == Some(name));
+        art.iter().any(|node| unnamed_instance_of(node, from, bases)) && (taken(from) || taken(to))
+    }
+
+    /// Keeps the art that the areas of this Repeater's template take when symbol `from` is renamed to
+    /// `to`: the areas named `from` take the new name, or, when that would mix up the art of other
+    /// objects, the instances of the symbol or of its variants without a name of their own take the
+    /// name `from`.
+    pub fn keep_template_art(&mut self, from: &str, to: &str, bases: &VariantBases) {
+        let count = self.repeated().len();
+        let others = |node: &Arc<Node>| {
+            name_with_bases(node, bases).is_some_and(|name| name == to || (name == from && !unnamed_instance_of(node, from, bases)))
+        };
+        let RepeatKind::Repeater(grid) = &mut self.kind else { return };
+        let Some(template) = &mut grid.template else { return };
+        if template.areas.iter().any(|area| area.name == to) || self.source.iter().take(count).any(others) {
+            for node in self.source.iter_mut().take(count).filter(|node| unnamed_instance_of(node, from, bases)) {
+                Arc::make_mut(node).name = Some(from.to_string());
+            }
+        } else {
+            for area in template.areas.iter_mut().filter(|area| area.name == from) {
+                area.name = to.to_string();
+            }
+        }
+    }
+}
+
+/// Is `node` an instance of `symbol`, or of a variant of it, without a name of its own?
+fn unnamed_instance_of(node: &Node, symbol: &str, bases: &VariantBases) -> bool {
+    node.name.as_deref().is_none_or(str::is_empty)
+        && matches!(&node.kind, NodeKind::SymbolInstance { .. })
+        && name_with_bases(node, bases) == Some(symbol)
+}
+
+/// [`template_name_in`] the document that `bases` is of.
+fn name_with_bases<'a>(node: &'a Node, bases: &'a VariantBases) -> Option<&'a str> {
+    let name = template_name(node)?;
+    let own = node.name.as_deref().is_some_and(|own| !own.is_empty());
+    Some(bases.get(name).filter(|_| !own).map_or(name, String::as_str))
 }
 
 #[derive(Clone, Copy)]
@@ -122,8 +181,16 @@ fn ordered_template_placements(
     if matched.is_empty() {
         return Some(Vec::new());
     }
-    let columns = tile_indices(region.x0, region.x1, tile.x0, tile.width())?;
-    let rows = tile_indices(region.y0, region.y1, tile.y0, tile.height())?;
+    let columns = tile_indices((region.x0, region.x1), tile.x0, tile.width(), |offset| {
+        matched.iter().any(|(_, _, bounds, _)| reaches((bounds.x0 + offset, bounds.x1 + offset), (region.x0, region.x1)))
+    })?;
+    let rows = tile_indices((region.y0, region.y1), tile.y0, tile.height(), |offset| {
+        matched.iter().any(|(_, _, bounds, _)| reaches((bounds.y0 + offset, bounds.y1 + offset), (region.y0, region.y1)))
+    })?;
+    // With no column to place in, the rows would cost work that the limit below does not see.
+    if columns.is_empty() || rows.is_empty() {
+        return Some(Vec::new());
+    }
     let count = |range: &Range<i64>| usize::try_from(range.end.checked_sub(range.start)?).ok();
     let budget = count(&columns)?.checked_mul(count(&rows)?)?.checked_mul(matched.len())?;
     if budget > MAX_REPEATER_CELLS {
@@ -137,7 +204,7 @@ fn ordered_template_placements(
             let offset = Vec2::new(column as f64 * tile.width(), row as f64 * tile.height());
             let translation = Affine::translate(offset);
             for &(area, source, bounds, transform) in &matched {
-                if (bounds + offset).intersect(region).area() > 0.0 {
+                if overlaps(bounds + offset, region) {
                     let art_transform = translation * transform;
                     if !art_transform.is_finite() {
                         return None;
@@ -150,16 +217,40 @@ fn ordered_template_placements(
     Some(placements)
 }
 
-/// Indices of the grid tiles that overlap this half-open interval.
-fn tile_indices(min: f64, max: f64, origin: f64, step: f64) -> Option<Range<i64>> {
-    let first = ((min - origin) / step).floor();
-    let end = ((max - origin) / step).ceil();
-    // Adjacent integers must remain distinct when converted back to floating-point offsets.
-    let exact = -((1_u64 << 53) as f64)..=(1_u64 << 53) as f64;
-    (exact.contains(&first) && exact.contains(&end) && end > first).then_some(first as i64..end as i64)
+/// Whether an area overlaps the region by more than the rounding of their shared edge.
+fn overlaps(area: Rect, region: Rect) -> bool {
+    reaches((area.x0, area.x1), (region.x0, region.x1)) && reaches((area.y0, area.y1), (region.y0, region.y1))
 }
 
-fn positive(bounds: Rect) -> bool {
+/// [`overlaps`] along one axis.
+fn reaches(area: (f64, f64), region: (f64, f64)) -> bool {
+    let overlap = area.1.min(region.1) - area.0.max(region.0);
+    overlap > (area.1 - area.0).min(region.1 - region.0) * STEP_SLACK
+}
+
+/// Indices of the grid tiles that can overlap the region along one axis. `reached` tells whether
+/// any area of the tile at an offset overlaps it. Every tile with such an area is included.
+fn tile_indices(region: (f64, f64), origin: f64, step: f64, reached: impl Fn(f64) -> bool) -> Option<Range<i64>> {
+    // The quotients are rounded, so start one tile further out on each side.
+    let first = ((region.0 - origin) / step).floor() - 1.0;
+    let end = ((region.1 - origin) / step).ceil() + 1.0;
+    // Adjacent integers must remain distinct when converted back to floating-point offsets.
+    let exact = -((1_u64 << 53) as f64)..=(1_u64 << 53) as f64;
+    let mut tiles = (exact.contains(&first) && exact.contains(&end)).then_some(first as i64..end as i64)?;
+    // Drop the added tile and one that only touches the region, so neither counts toward the work limit.
+    for _ in 0..2 {
+        if !tiles.is_empty() && !reached(tiles.start as f64 * step) {
+            tiles.start += 1;
+        }
+        if !tiles.is_empty() && !reached((tiles.end - 1) as f64 * step) {
+            tiles.end -= 1;
+        }
+    }
+    Some(tiles)
+}
+
+/// Whether a template can place art or an area with `bounds`: finite, with positive width and height.
+pub(crate) fn positive(bounds: Rect) -> bool {
     bounds.is_finite() && bounds.width().is_finite() && bounds.height().is_finite() && bounds.width() > 0.0 && bounds.height() > 0.0
 }
 
@@ -220,11 +311,77 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_past_the_target_by_rounding_gets_no_copy_but_a_narrow_overlap_does() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let area = NamedTile { name: "unit", bounds: tile };
+        let count = |x0, x1| template_placements(tile, Rect::new(x0, 0.0, x1, 1.0), &[area], &[area]).unwrap().len();
+        assert_eq!(count(-1e-12, 3.0 + 1e-12), 3);
+        assert_eq!(count(1e-12, 3.0 - 1e-12), 3);
+        assert_eq!(count(-0.0005, 3.0005), 5);
+        // Far from the origin, a tile that overlaps the target by a sliver still counts.
+        assert_eq!(count(1_000_000.999_5, 1_000_001.0), 1);
+        // So does an area that is narrow next to its tile, when the target holds all of it.
+        let tile = Rect::new(0.0, 0.0, 1e5, 1.0);
+        let narrow = NamedTile { name: "narrow", bounds: Rect::new(0.0, 0.0, 1e-5, 1.0) };
+        let copies = template_placements(tile, Rect::new(0.0, 0.0, 1e5 + 5e-5, 1.0), &[narrow], &[narrow]).unwrap();
+        assert_eq!(copies.len(), 2);
+    }
+
+    #[test]
+    fn a_tile_far_from_the_template_that_overlaps_the_target_by_a_sliver_gets_a_copy() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let wide = NamedTile { name: "wide", bounds: tile };
+        let half = NamedTile { name: "half", bounds: Rect::new(0.0, 0.0, 0.5, 1.0) };
+        let source = |name| NamedTile { name, bounds: tile };
+        let (low, high) = (1_000_000.0, 1_000_001.0);
+        // Both slivers are just over one part in a billion of the tile's width.
+        let slivers = [
+            (Rect::new(low - 1.05e-9, 0.0, high, 1.0), 999_999.0),
+            (Rect::new(low, 0.0, high + 1.05e-9, 1.0), 1_000_001.0),
+            (Rect::new(0.0, low - 1.05e-9, 1.0, high), 999_999.0),
+            (Rect::new(0.0, low, 1.0, high + 1.05e-9), 1_000_001.0),
+        ];
+        for (target, past) in slivers {
+            // A narrower area in the template does not change where the wide one goes.
+            for (areas, sources) in [(&[wide][..], &[source("wide")][..]), (&[wide, half][..], &[source("wide"), source("half")][..])] {
+                let copies = template_placements(tile, target, areas, sources).unwrap();
+                let wide: Vec<_> = copies.iter().filter(|copy| copy.area == 0).map(|copy| copy.area_transform.translation()).collect();
+                assert_eq!(wide.len(), 2, "{target:?}");
+                assert!(wide.iter().any(|at| at.x.max(at.y) == past), "{target:?}: {wide:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_past_the_target_by_rounding_do_not_count_toward_the_work_limit() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let area = NamedTile { name: "unit", bounds: tile };
+        let width = super::MAX_REPEATER_CELLS as f64;
+        for error in [-1e-10, 0.0, 1e-10] {
+            let target = Rect::new(-error, -error, width + error, 1.0 + error);
+            let copies = template_placements(tile, target, &[area], &[area]).map(|copies| copies.len());
+            assert_eq!(copies, Some(super::MAX_REPEATER_CELLS), "off by {error}");
+        }
+    }
+
+    #[test]
+    fn a_long_target_that_misses_every_area_does_not_visit_its_tiles() {
+        let tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let right = NamedTile { name: "corner", bounds: Rect::new(0.5, 0.5, 1.0, 1.0) };
+        for target in [Rect::new(0.1, 0.0, 0.2, 1e12), Rect::new(0.0, 0.1, 1e12, 0.2)] {
+            assert_eq!(template_placements(tile, target, &[right], &[right]).map(|copies| copies.len()), Some(0), "{target:?}");
+        }
+    }
+
+    #[test]
     fn a_subarea_outside_the_target_does_not_get_a_copy() {
         let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
         let area = NamedTile { name: "right", bounds: Rect::new(10.0, 0.0, 20.0, 20.0) };
-        let output = template_placements(tile, Rect::new(0.0, 0.0, 8.0, 20.0), &[area], &[area]).expect("valid layout");
-        assert!(output.is_empty());
+        // The second target reaches the area only by rounding.
+        for width in [8.0, 10.0 + 1e-12] {
+            let output = template_placements(tile, Rect::new(0.0, 0.0, width, 20.0), &[area], &[area]).expect("valid layout");
+            assert!(output.is_empty(), "a target {width} pt wide");
+        }
     }
 
     #[test]

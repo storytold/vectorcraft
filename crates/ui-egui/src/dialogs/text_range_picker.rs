@@ -141,8 +141,9 @@ mod tests {
     }
 
     #[test]
-    fn implicit_fill_picker_uses_the_selected_pending_type_and_keeps_its_undo() {
+    fn implicit_fill_picker_uses_the_selected_new_typing_and_keeps_its_undo() {
         let (mut app, ctx, id) = fixture();
+        let stored = runs(&app, id).to_vec();
         app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
         select(&mut app, 9, 9);
         let view = app.view_info();
@@ -151,18 +152,18 @@ mod tests {
         let pending = app.session.tool_options();
         assert_eq!(pending["typing"], json!(true));
         assert_eq!((pending["start"].as_u64(), pending["end"].as_u64()), (Some(9), Some(11)));
-        assert_eq!(character::text_editing(&app), Some((id, 9, 9)), "the old document clamps the requested range");
-        let stored = runs(&app, id).to_vec();
-        assert_eq!(stored.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["AAAA ", "BBBB"]);
+        assert_eq!(character::text_editing(&app), Some((id, 9, 11)));
+        let typed = runs(&app, id).to_vec();
+        assert_eq!(typed.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["AAAA ", "BBBBCC"]);
         let undo_before_typing = app.session.doc().unwrap().history.undo.len();
 
-        // An explicitly supplied color still takes precedence and does not commit the pending range.
+        // An explicitly supplied color still takes precedence and does not commit the typing.
         open_fill(&mut app, json!({"stroke": false, "color": "#205ea0"}), "#205ea0");
         let picker = app.color_dialogs.pickers.last().unwrap().id;
         assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, picker)));
         frame(&mut app, &ctx);
         assert_eq!(app.session.tool_options()["typing"], json!(true));
-        assert_eq!(runs(&app, id), stored);
+        assert_eq!(runs(&app, id), typed);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_before_typing);
 
         open_fill(&mut app, json!({"stroke": false}), "#8030c0");

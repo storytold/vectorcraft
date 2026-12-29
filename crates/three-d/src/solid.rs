@@ -17,6 +17,7 @@ mod build;
 mod face_map;
 mod inflate;
 mod membrane;
+mod mesh_art;
 mod outline;
 mod rings;
 mod side;
@@ -25,11 +26,11 @@ mod side;
 pub(crate) use build::EXTRUDED;
 #[cfg(test)]
 pub(crate) use build::PLANES;
-pub(crate) use build::{Attrs, Face3, Keep, PlaneUv, extrude_faces, plane_faces, rings_bounds};
+pub(crate) use build::{Attrs, Face3, Keep, PlaneUv, extrude_faces, extrude_surface_faces, plane_faces, rings_bounds};
 #[cfg(test)]
 use build::{Camera, cuts, edge_distance, newell, section};
-pub use build::{extrude, extrude_side_size, extrude_surfaces, plane};
-pub use face_map::{FaceMap, MeshFace, extrude_face_map, extrude_mesh_face, plane_face_map, plane_mesh_face};
+pub use build::{extrude, extrude_side_size, extrude_surfaces, plane, plane_lines};
+pub use face_map::{FaceMap, MeshFace, extrude_face_map, extrude_mesh_face, plane_face_map, plane_mesh_face, revolve_face_map, revolve_mesh_face};
 pub(crate) use inflate::inflate_faces;
 #[cfg(test)]
 use inflate::{FLAT_BUDGET, FLAT_WORK, GRID_WORK, MAX_FLAT_CORNERS, MAX_FLAT_WORK};
@@ -38,6 +39,7 @@ pub(crate) use inflate::{INFLATED, PUFFED, SOLVE_FIRST};
 pub use inflate::{inflate, inflate_each, inflate_together};
 #[cfg(test)]
 use membrane::{Edges, GRID_BUDGET, MAX_EDGE_ENTRIES, MAX_GRID_WORK, Membrane, cell_triangles};
+pub use mesh_art::{extrude_mesh_art, inflate_mesh_art, plane_mesh_art, revolve_mesh_art};
 pub use rings::TOO_COMPLEX_SURFACE as TOO_COMPLEX_SOLID;
 use rings::signed_area;
 #[cfg(test)]
@@ -62,6 +64,8 @@ pub struct View {
     pub shade: bool,
     /// The surface's Roughness and Metallic, as Revolve's.
     pub material: crate::Material,
+    /// The surroundings the surface reflects, as Revolve's.
+    pub environment: crate::Environment,
 }
 
 impl Default for View {
@@ -82,6 +86,7 @@ impl Default for View {
             ambient: r.ambient,
             shade: r.shade,
             material: r.material,
+            environment: r.environment,
         }
     }
 }
@@ -98,10 +103,10 @@ impl View {
         self.revolve().active_lights()
     }
 
-    /// Whether the view shades with a material other than [`crate::Material::DEFAULT`], which also
-    /// needs RGB shading: its highlight ([`Facet::highlight`]) and a metal's tint.
+    /// Whether the view shades with its material and environment, which also needs RGB shading
+    /// ([`Revolve::shades_material`]).
     pub fn shades_material(self) -> bool {
-        crate::material::shades(&self.revolve())
+        self.revolve().shades_material()
     }
 
     /// The same rotation, projection and lighting maths as Revolve's.
@@ -121,6 +126,7 @@ impl View {
             ambient: self.ambient,
             shade: self.shade,
             material: self.material,
+            environment: self.environment,
             ..Revolve::default()
         }
         .sanitized()
@@ -323,7 +329,8 @@ impl Default for Extrude {
 /// Where a facet lies on one of its solid's numbered surfaces, laid out flat: the surface's index,
 /// the facet's corners on the page, and the point of the flat surface at each corner, in points
 /// (x along the surface from its left edge as it is seen from outside the solid, y from the edge
-/// nearer the front of the solid).
+/// nearer the front of the solid). On a run of Revolve's profile x runs around the axis and y along
+/// the run ([`crate::revolve_surfaces`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapCell {
     pub surface: usize,
@@ -334,13 +341,14 @@ pub struct MapCell {
 /// What a numbered surface of a solid is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceKind {
-    /// The front or back cap, or a plane's only face.
+    /// The front or back cap, a plane's only face, or a cut face of Revolve's partial sweep.
     End(PlanarFace),
-    /// A side wall: the part of the side between two corners of the outline.
+    /// A side wall: the part of the side between two corners of the outline, or the part Revolve
+    /// sweeps from a run of the profile between two corner anchors.
     Wall,
     /// The bevel between the front cap and a side wall.
     Bevel,
-    /// Revolve's swept side.
+    /// Revolve's swept side as one surface.
     Side,
 }
 
@@ -433,7 +441,8 @@ pub struct Facet {
     /// Draw Hidden Faces) and draws it behind the facets turned toward the viewer.
     pub away: bool,
     /// The planar end of the solid the facet is: Extrude & Bevel's front or back cap, or a plane
-    /// (its front). `None` for every other facet.
+    /// (its front), or a cut face of Revolve's partial sweep built with [`Revolve::map_runs`].
+    /// `None` for every other facet.
     pub end: Option<PlanarFace>,
     /// For a piece of Extrude & Bevel's side built for graphics ([`Extrude::map_surface`]): where
     /// its corners lie on the side unrolled flat, for a graphic mapped onto it. x runs along the
@@ -451,8 +460,8 @@ pub struct Facet {
     /// 0.001 pt off one plane (a piece of a twisted wall) or reach the eye.
     pub plane: Option<DepthPlane>,
     /// Where the facet lies on one of its solid's numbered surfaces. `None` unless the solid was
-    /// built with its surfaces laid out ([`Extrude::map_surfaces`], [`Revolve::map_surface`]),
-    /// and for the ends, whose art is placed through a [`FaceMap`].
+    /// built with its surfaces laid out ([`Extrude::map_surfaces`], [`Revolve::map_surface`],
+    /// [`Revolve::map_runs`]), and for the ends, whose art is placed through a [`FaceMap`].
     pub cell: Option<Box<MapCell>>,
     /// The contours in view space, before projection, for tests that measure depths.
     #[cfg(test)]
@@ -478,12 +487,12 @@ impl DepthPlane {
         let [nx, ny, nz] = self.normal;
         let (x, y) = (p.x - self.center.x, p.y - self.center.y);
         let z = match self.eye {
-            None => (nz.abs() > 1e-9).then(|| (self.offset - nx * x - ny * y) / nz)?,
+            None => (nz.abs() > 1e-9).then_some((self.offset - nx * x - ny * y) / nz)?,
             Some(e) => {
                 // On the ray through `p`, the point at depth z is at (x, y) × (e - z) / e.
                 let a = (nx * x + ny * y) / e;
                 let den = nz - a;
-                let z = (den.abs() > 1e-9).then(|| (self.offset - a * e) / den)?;
+                let z = (den.abs() > 1e-9).then_some((self.offset - a * e) / den)?;
                 (z < e).then_some(z)?
             }
         };
@@ -526,9 +535,8 @@ impl Facet {
     /// Revolve's face `face` as a facet: its polygon, curved outline, depth, plane, normal and lighting.
     /// A face that joins the profile's ends round the axis is a side; a cap is an end.
     pub(crate) fn of_face(face: crate::Face) -> Self {
-        // The side is the surface's only numbered surface. A face that shows its inside carries
-        // no cell.
-        let cell = face.surface.filter(|c| c.outward && !face.cap).map(|c| Box::new(MapCell { surface: 0, page: c.page, uv: c.uv }));
+        // A face that shows its inside carries no cell.
+        let cell = face.surface.filter(|c| c.outward && !face.cap).map(|c| Box::new(MapCell { surface: c.surface, page: c.page, uv: c.uv }));
         Facet {
             cell,
             contours: vec![face.points],
@@ -540,8 +548,8 @@ impl Facet {
             highlight: face.highlight,
             outline: face.outline,
             side: !face.cap,
-            // A revolved cap is not one of the planar faces graphics map onto.
-            end: None,
+            // The cut faces are planar faces graphics map onto. A revolved cap is not.
+            end: face.end,
             away: false,
             // Revolve's graphics are drawn from its faces, before they become facets.
             surface: None,
