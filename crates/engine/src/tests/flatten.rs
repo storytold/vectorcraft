@@ -189,6 +189,31 @@ fn move_to_layer_above(s: &mut Session, ids: &[u64]) -> NodeId {
     id
 }
 
+/// On a knockout page, the art of a top layer at 0% opacity removes the art below it. A flattening for a
+/// file without transparency draws that hole as the canvas does.
+#[test]
+fn a_clear_layer_on_a_knockout_page_removes_the_art_below_it() {
+    let _settings = settings_lock();
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0000ff");
+    let red = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ff0000");
+    let layer = move_to_layer_above(&mut s, &[red]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(layer).unwrap().opacity = 0.0;
+    doc.page_knockout = true;
+    let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+    let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
+    let flat = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    for (what, shown) in [("canvas", picture(&s)), ("file", flat)] {
+        for (x, y, want) in [(80.5, 80.5, [255u8; 3]), (20.5, 20.5, [0, 0, 255])] {
+            let color = pixel(&shown, Point::new(x, y));
+            for (got, want) in color.into_iter().zip(want) {
+                assert!(got.abs_diff(want) <= 2, "{what}, at {x}, {y}: {color:?}");
+            }
+        }
+    }
+}
+
 /// A flattened document shows a layer at the top of the document with the layer's own opacity, blend
 /// mode, opacity mask, isolated blending, knockout group, effects, fill and clipping mask, over the
 /// art of the layer below.
