@@ -2156,6 +2156,9 @@ impl<'a> Writer<'a> {
             let grouped = self.sublayers_grouped == Some(self.nest) && !self.in_symbol;
             return if grouped { self.sublayer_group(n) } else { self.write_layer(n, n, &[], false) };
         }
+        if self.tries_marked_art(n) {
+            return self.marked_instance(n, around, knocks_out, tag);
+        }
         self.write_object(n, around, knocks_out, tag);
     }
 
