@@ -49,6 +49,8 @@ craft-dwg = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484
 # The DWG reader and writer craft-dwg uses, at the rev craft-libs pins (its Cargo.toml). Tests only: it writes the
 # R12, R13 and R14 DWG files that craft-dwg's writer, 2000 and later, does not.
 acadrust = { git = "https://github.com/storytold/acadrust.git", rev = "468b9d8e317755209020d5d3f2f1c8a76210c47f" }
+# The memory a program can still take, read as craft-dwg reads it.
+craft-memory = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d748f4a276303e7752456043fbd8" }
 # WMF, EMF and EMF+ reader (craft-libs#778).
 craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d748f4a276303e7752456043fbd8" }
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d748f4a276303e7752456043fbd8" }
