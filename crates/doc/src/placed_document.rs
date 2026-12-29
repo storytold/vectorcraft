@@ -4574,8 +4574,10 @@ impl Document {
         if self.placed_reads.files.is_empty() {
             return vec![];
         }
-        let named =
-            |file: Option<&str>, _: &Node, stroke: &crate::StrokeLayer| stroke.brush.as_deref().map_or_else(Vec::new, |name| brush_art(file, name));
+        let named = |file: Option<&str>, _: &Node, stroke: &crate::StrokeLayer| {
+            let art = stroke.brush.as_deref().map_or_else(Vec::new, |name| brush_art(file, name));
+            art.into_iter().map(Cow::Borrowed).collect::<Vec<_>>()
+        };
         let used = self.used_placements(false, named, |_| false);
         self.placed_art_where(|key| used.contains(key))
     }

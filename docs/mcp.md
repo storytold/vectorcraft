@@ -12532,8 +12532,8 @@ mix into other inks than those of its points (cyan and gray, for example), the p
 A fill or stroke with a blend mode other than Normal blends and does not overprint. The file does not mark it to
 overprint, nor a colorized image with such a mode, except in Difference, Exclusion, Hue, Saturation, Color and
 Luminosity: spot inks take these as Normal, so the paint still overprints them. The tiles of a pattern fill or stroke in
-one of these six modes knock out, unless their own art overprints. The fills, strokes and characters of an object with a
-blend mode are marked, because they overprint before the object blends, and their grays and gradients are written in only
+one of these six modes knock out, unless their own art overprints. The overprinting fills, strokes and characters of an object
+with a blend mode are marked, because they overprint before the object blends, and their grays and gradients are written in only
 the inks they put down. An object with a blend mode in the art of an overprinting brush stroke or in overprinting
 pattern tiles blends in all its inks. Gradients with colors that are written in RGB or Lab, gradients in grays alone in
 an RGB document, contour gradients, ones mixed around the hue wheel, ones that print a spot ink (more than a 0% tint of

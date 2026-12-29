@@ -1649,8 +1649,13 @@ pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<N
 
 /// Whether a file that keeps overprints marks any art of `doc` that the layers show, in the brush tiles
 /// that strokes can draw too ([`Document::has_marked_overprint`], [`vectorcraft_brush::Brush::drawn_art`]).
+/// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it.
 pub(super) fn has_marked_overprint(doc: &Document) -> bool {
+    use std::borrow::Cow;
+
     let brushes = MaskBrushes::new(doc);
+    // The tiles given in the colors of a stroke, by their address and the text of those colors.
+    let recolored = std::cell::RefCell::new(HashSet::new());
     // The brush renderer omits symbols and pattern paints that draw brushed strokes.
     let drawn_tiles: BTreeMap<_, std::cell::OnceCell<Option<Node>>> =
         brushes.art().map(|art| (std::ptr::from_ref(art), std::cell::OnceCell::new())).collect();
@@ -1665,11 +1670,19 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
             stroke
         });
         let stroke = undashed.as_ref().unwrap_or(stroke);
-        brush
-            .drawn_art(n, stroke, || n.stroke_path())
-            .into_iter()
-            .filter_map(|(_, art)| drawn_tiles.get(&std::ptr::from_ref(art))?.get_or_init(|| vectorcraft_brush::drawn_tile(doc, art)).as_ref())
-            .collect()
+        let colors = if doc.setup.discard_white_overprint { vectorcraft_brush::TileColors::of(brush, stroke) } else { None };
+        let colors = colors.map(|colors| (format!("{colors:?}"), colors));
+        let drawn = |(_, art): (usize, &Node)| {
+            let address = std::ptr::from_ref(art);
+            let tile = drawn_tiles.get(&address)?.get_or_init(|| vectorcraft_brush::drawn_tile(doc, art)).as_ref()?;
+            let Some((key, colors)) = &colors else { return Some(Cow::Borrowed(tile)) };
+            recolored.borrow_mut().insert((address, key.clone())).then(|| {
+                let mut tile = tile.clone();
+                colors.apply(&mut tile);
+                Cow::Owned(tile)
+            })
+        };
+        brush.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(drawn).collect()
     })
 }
 
