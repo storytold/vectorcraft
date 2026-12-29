@@ -1902,11 +1902,11 @@ mod tests {
         for at in [edge, guide_object, upright, slanted] {
             stays(&off, at);
         }
-        let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
         moves(&locked, guide_object, Point::new(350.0, 470.0));
         moves(&locked, upright, Point::new(450.0, 320.0));
         moves(&locked, slanted, Point::new(270.0, 430.0));
-        let hidden = ToolContext { guides: false, guides_visible: false, ..smart };
+        let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..smart };
         for at in [guide_object, upright, slanted] {
             stays(&hidden, at);
         }
@@ -1926,8 +1926,8 @@ mod tests {
         let (d, s) = doc_with_paths_and_guides();
         let p = paint();
         let shown = cx(&d, &s, &p);
-        let hidden = ToolContext { guides: false, guides_visible: false, ..cx(&d, &s, &p) };
-        let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+        let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..cx(&d, &s, &p) };
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
         let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
         let (guide_object, ruler) = (Point::new(350.0, 471.0), Point::new(451.0, 320.0));
         for (at, on_guide, when_points) in

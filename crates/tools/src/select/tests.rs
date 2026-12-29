@@ -413,7 +413,7 @@ fn a_marquee_over_a_locked_guide_in_a_group_selects_nothing() {
     d.insert(Some(l), 0, vectorcraft_doc::Node::group(gid, vec![std::sync::Arc::new(guide), std::sync::Arc::new(art)])).unwrap();
     let (none, p) = (Selection::default(), paint());
     let marquee = |guides: bool, x0: f64, x1: f64| {
-        let c = ToolContext { guides, ..cx(&d, &none, &p) };
+        let c = ToolContext { guides_pickable: guides, ..cx(&d, &none, &p) };
         let mut t = SelectionTool::default();
         t.pointer(&c, &ev(PointerKind::Down, x0, 50.0));
         t.pointer(&c, &ev(PointerKind::Drag, x1, 110.0));
@@ -445,8 +445,8 @@ fn an_enclosing_marquee_measures_a_group_without_its_locked_guides() {
     d.insert(Some(l), 0, vectorcraft_doc::Node::group(gid, vec![std::sync::Arc::new(guide), std::sync::Arc::new(art)])).unwrap();
     let (none, p) = (Selection::default(), paint());
     let r = Rect::new(50.0, 50.0, 200.0, 200.0);
-    assert_eq!(crate::select::inside(&ToolContext { guides: false, ..cx(&d, &none, &p) }, r, vec![gid]), [gid], "locked or hidden");
-    assert!(crate::select::inside(&ToolContext { guides: true, ..cx(&d, &none, &p) }, r, vec![gid]).is_empty(), "shown and unlocked");
+    assert_eq!(crate::select::inside(&ToolContext { guides_pickable: false, ..cx(&d, &none, &p) }, r, vec![gid]), [gid], "locked or hidden");
+    assert!(crate::select::inside(&ToolContext { guides_pickable: true, ..cx(&d, &none, &p) }, r, vec![gid]).is_empty(), "shown and unlocked");
 }
 
 thread_local! {
@@ -1892,7 +1892,7 @@ fn a_guide_hidden_during_a_move_from_inside_stops_landing() {
         assert!(moved_by(m, want), "{m:?}: guides shown, shift {shift}");
         assert_eq!(label.as_deref(), Some("anchor"), "shift {shift}");
         // The same drag goes on with the guides hidden.
-        let hidden = ToolContext { guides: false, guides_visible: false, ..on };
+        let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..on };
         let (m, label) = dragged_with(&mut t, &hidden, press, by, mods);
         assert!(moved_by(m, by), "{m:?}: guides hidden during the drag, shift {shift}");
         assert_eq!(label, None, "shift {shift}");
@@ -1929,7 +1929,7 @@ fn a_guide_locked_during_a_move_from_inside_stops_landing() {
                 after_lock.add(held);
             }
             let on = cx(&d, &s, &p);
-            let locked = ToolContext { guides: false, selection: &after_lock, ..on };
+            let locked = ToolContext { guides_pickable: false, selection: &after_lock, ..on };
             let (press, mods) = ((130.0, 160.0), Mods { shift, ..Mods::default() });
             let mut t = SelectionTool::default();
             t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
@@ -2605,7 +2605,7 @@ fn a_cmd_shift_double_click_releases_the_guide_under_the_pointer() {
     for m in [Mods { cmd: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }, Mods::default()] {
         assert!(!releases(&dbl(&c, 200.0, 150.0, m)), "{m:?}");
     }
-    let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
     assert!(!releases(&dbl(&locked, 350.0, 301.0, both)));
     assert!(!releases(&dbl(&locked, 200.0, 150.0, both)));
     // A double-click on art that is not a guide does not release it.
@@ -2954,7 +2954,7 @@ fn a_move_reaches_ruler_guides_within_the_snapping_tolerance() {
         v["matrix"][4].as_f64().unwrap()
     };
     let c = cx(&d, &s, &p);
-    assert!(c.smart_guides && c.snap_to_point && c.guides);
+    assert!(c.smart_guides && c.snap_to_point && c.guides_pickable);
     // The right edge, 3 px short of the guide, lands on it, with or without Shift.
     assert_eq!(dx(&c, 150.0 + 137.0), 140.0);
     let (m, _) = shift_moved(&c, (150.0 + 137.0, 150.0));
@@ -4074,7 +4074,7 @@ fn marquee_ignores_locked_guides() {
     let s = Selection::default();
     let p = paint();
     let mut cx_locked = cx(&d, &s, &p);
-    cx_locked.guides = false;
+    cx_locked.guides_pickable = false;
     let mut t = SelectionTool::default();
     t.pointer(&cx_locked, &ev(PointerKind::Down, 50.0, 50.0));
     t.pointer(&cx_locked, &ev(PointerKind::Drag, 120.0, 120.0));
@@ -4097,7 +4097,7 @@ fn marquee_passes_through_locked_guide_objects() {
     d.insert(Some(l), 1, guide).unwrap();
     let s = Selection::default();
     let p = paint();
-    let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
     for (x, y) in [(20.0, 60.0), (50.0, 50.0)] {
         let mut t = SelectionTool::default();
         assert!(t.pointer(&locked, &ev(PointerKind::Down, x, y)).is_empty(), "press at ({x}, {y})");
@@ -4109,7 +4109,7 @@ fn marquee_passes_through_locked_guide_objects() {
         assert_eq!(c, "select.set", "press at ({x}, {y})");
         assert!(v["ids"].as_array().unwrap().contains(&json!(id.0)), "press at ({x}, {y}): {a:?}");
     }
-    let unlocked = ToolContext { guides: true, ..cx(&d, &s, &p) };
+    let unlocked = ToolContext { guides_pickable: true, ..cx(&d, &s, &p) };
     let mut t = SelectionTool::default();
     assert_eq!(t.pointer(&unlocked, &ev(PointerKind::Down, 20.0, 60.0)), vec![Action::Exec("select.set".into(), json!({"ids": [g.0]}))]);
 }
@@ -4668,7 +4668,7 @@ fn a_move_leaves_hidden_guide_objects_alone() {
     // A ruler guide pulls while it shows, locked or not, freely and along Shift's line.
     let towards_ruler = Vec2::new(449.0, 0.0);
     for shown in [&smart, &points] {
-        let locked = ToolContext { guides: false, ..*shown };
+        let locked = ToolContext { guides_pickable: false, ..*shown };
         let mut snap = MoveSnap::new(shown);
         for (c, x) in [(shown, 450.0), (&guides_hidden(shown), towards_ruler.x), (&locked, 450.0)] {
             assert_eq!(snap.snap(c, held, towards_ruler, false).0.x, x);
@@ -4713,7 +4713,7 @@ fn handle_drag_snaps_to_anchors_and_ruler_guides_with_snap_to_point() {
     let r = drag(&cx(&d, &s, &p), (200.0, 150.0), (233.0, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "{r:?}");
     // Lock Guides leaves it pulling, and hiding the guides does not.
-    let r = drag(&ToolContext { guides: false, ..off }, (200.0, 150.0), (231.5, 150.0));
+    let r = drag(&ToolContext { guides_pickable: false, ..off }, (200.0, 150.0), (231.5, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "locked: {r:?}");
     let r = drag(&guides_hidden(&off), (200.0, 150.0), (231.5, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 231.5, 200.0)), "hidden: {r:?}");

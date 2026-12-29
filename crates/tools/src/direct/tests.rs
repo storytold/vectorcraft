@@ -256,7 +256,7 @@ fn a_cmd_shift_double_click_releases_the_guide_under_the_pointer() {
     let both = Mods { cmd: true, shift: true, ..Mods::default() };
     let index = vec![Action::Exec("view.guides.release".into(), json!({"index": 0}))];
     let ids = vec![Action::Exec("view.guides.release".into(), json!({"ids": [id.0]}))];
-    let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
     for group in [false, true] {
         let dbl = |c: &ToolContext, x: f64, y: f64, m: Mods| {
             DirectSelectionTool::new(group).pointer(c, &PointerEvent::new(PointerKind::DoubleClick, x, y).with_mods(m))
@@ -3946,7 +3946,7 @@ fn segment_preview_yields_to_corner_widgets_and_ruler_guides() {
     let c = ToolContext { corner_widgets: false, ..cx(&d, &selection, &paint) };
     let mods = Mods { alt: true, cmd: true, ..Mods::default() };
     let mut t = DirectSelectionTool::new(false);
-    assert!(t.segment_edit_at(&ToolContext { guides: false, ..c }, at, mods).is_some());
+    assert!(t.segment_edit_at(&ToolContext { guides_pickable: false, ..c }, at, mods).is_some());
     assert!(t.segment_edit_at(&c, at, mods).is_none(), "the ruler guide takes priority too");
     let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
     assert!(matches!(actions.as_slice(), [Action::Exec(cmd, _)] if cmd == "guide.select"), "{actions:?}");
@@ -5326,10 +5326,10 @@ fn a_dragged_handle_and_anchor_land_on_a_locked_ruler_guide() {
         // goes, and how far the anchor dragged from x = 300 to 261 moves.
         for (guides, guides_visible, handle_x, anchor_dx) in [(true, true, 121.0, -40.0), (false, true, 121.0, -40.0), (false, false, 120.0, -39.0)] {
             let state = format!("smart guides {smart_guides}, unlocked {guides}, shown {guides_visible}");
-            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&arch_d, &whole, &p) };
+            let c = ToolContext { smart_guides, guides_pickable: guides, guides_visible, ..cx(&arch_d, &whole, &p) };
             let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (100.0, 250.0), (120.0, 240.0), none);
             assert_eq!(v["x"], json!(handle_x), "{state}: {v}");
-            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&squares, &corner, &p) };
+            let c = ToolContext { smart_guides, guides_pickable: guides, guides_visible, ..cx(&squares, &corner, &p) };
             let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (300.0, 300.0), (261.0, 240.0), none);
             assert_eq!(v["dx"], json!(anchor_dx), "{state}: {v}");
         }
@@ -6135,7 +6135,7 @@ fn a_lone_anchor_stays_occluded_when_a_stroke_is_the_top_hit() {
         if remove_stroke {
             doc.remove(line).unwrap();
         }
-        let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+        let c = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
         assert!(vectorcraft_doc::hit::hit_test_fill(&doc, at, c.selection_hit_options()).is_none());
         assert_eq!(hovered_anchor(&c, at), Some((lone, at)));
         assert_eq!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
@@ -6160,13 +6160,13 @@ fn a_guide_keeps_the_real_fill_below_it_in_the_anchor_occlusion_test() {
     *is_guide = true;
     doc.insert(Some(layer), 2, node).unwrap();
     let (selection, paint) = (Selection::default(), paint());
-    let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    let c = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
     let hit = hit_test(&doc, at, c.selection_hit_options()).unwrap();
     assert_eq!((hit.leaf, hit.kind), (guide, HitKind::Fill));
     assert_eq!(vectorcraft_doc::hit::hit_test_fill(&doc, at, c.selection_hit_options()).unwrap().leaf, fill);
     assert_eq!(hit_anchor(&c, at, c.point_tol()), None, "a real fill covers the anchor in the two-anchor path");
     doc.remove(fill).unwrap();
-    let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    let c = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
     assert_eq!(hit_anchor(&c, at, c.point_tol()), Some((behind, 0, 0, at)));
 }
 
@@ -6217,10 +6217,10 @@ fn a_locked_guide_anchor_does_not_intercept_a_click_on_the_fill_below_it() {
     let (selection, paint) = (Selection::default(), paint());
     let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
 
-    let locked = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&doc, &selection, &paint) };
     assert_eq!(hovered_anchor(&locked, at), None);
     assert_eq!(DirectSelectionTool::new(false).pointer(&locked, &click), vec![Action::Exec("select.set".into(), json!({"ids": [fill.0]}))]);
-    let unlocked = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    let unlocked = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
     assert_eq!(
         DirectSelectionTool::new(false).pointer(&unlocked, &click),
         vec![Action::Exec("select.anchors".into(), json!({"id": guide.0, "anchors": [[0, 0]], "mode": "set"}))]
@@ -6228,7 +6228,7 @@ fn a_locked_guide_anchor_does_not_intercept_a_click_on_the_fill_below_it() {
 
     let mut selection = selection;
     selection.add(guide);
-    let locked = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&doc, &selection, &paint) };
     assert_eq!(hovered_anchor(&locked, at), None);
 }
 
@@ -6515,7 +6515,7 @@ fn a_press_on_a_dynamic_instance_passes_over_guides_while_they_cannot_be_picked(
     let (none, p) = (Selection::default(), paint());
     let part = |path: Value| vec![Action::Exec("symbol.instance.selectPart".into(), json!({"id": id.0, "path": path}))];
     let down = |d: &vectorcraft_doc::Document, guides: bool, x: f64, y: f64| {
-        let c = ToolContext { guides, ..cx(d, &none, &p) };
+        let c = ToolContext { guides_pickable: guides, ..cx(d, &none, &p) };
         DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, x, y))
     };
     assert_eq!(down(&d, false, 305.0, 305.0), part(json!([0])), "guides off: the square beneath");
@@ -6662,7 +6662,7 @@ fn a_marquee_skips_the_anchors_and_segments_of_guides_that_cannot_be_picked() {
     }
     let (s, p) = (Selection::default(), paint());
     let marquee = |guides: bool, from: (f64, f64), to: (f64, f64)| {
-        let cx = ToolContext { guides, ..cx(&d, &s, &p) };
+        let cx = ToolContext { guides_pickable: guides, ..cx(&d, &s, &p) };
         let mut t = DirectSelectionTool::new(false);
         t.pointer(&cx, &PointerEvent::new(PointerKind::Down, from.0, from.1));
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1));
