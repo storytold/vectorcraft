@@ -1383,6 +1383,9 @@ fn panel_dividers_change_the_lines_of_every_bar() {
     assert_eq!(choose(&mut app, "gray"), gray, "Gray again");
     app.run("prefs.set", json!({"key": "uiContrast", "value": "high"})).unwrap();
     let high = choose(&mut app, "gray");
+    for (bar, lines) in &high {
+        assert!(!lines.is_empty(), "{bar} has separators with high contrast");
+    }
     for choice in ["tint", "glow"] {
         assert_eq!(choose(&mut app, choice), high, "{choice}: high contrast has one line for every choice");
     }
