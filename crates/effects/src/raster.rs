@@ -1391,7 +1391,7 @@ pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
 }
 
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
-pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
+pub fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
     let is_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(_));
     let count = fx.iter().filter(|fx| is_rasterize(fx)).count();
     if count <= MAX_RASTERIZE {
@@ -2088,17 +2088,21 @@ impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
     /// members will still go through.
     pub(crate) fn enter(owner: &Node) -> Self {
-        Self::enter_effects(&owner.appearance.effects, owner.id.0)
+        Self::enter_outlined(&owner.appearance.effects, owner.id.0, crate::reshape::OutlinedMembers::enter_node(owner))
     }
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
+        Self::enter_outlined(effects, seed, crate::reshape::OutlinedMembers::enter(effects))
+    }
+
+    fn enter_outlined(effects: &[Effect], seed: u64, outlined: crate::reshape::OutlinedMembers) -> Self {
         let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
         LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups { was, offset, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
+        LaterGroups { was, offset, _outlined: outlined }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
