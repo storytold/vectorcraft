@@ -113,20 +113,29 @@ pub fn scale_for_drag(r: Rect, handle: Handle, p: Point, proportional: bool, fro
     Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(clamp(sx), clamp(sy)) * Affine::translate(-origin.to_vec2())
 }
 
-/// Rotation about `center` taking `from` to `to`; `snap` constrains to 45° steps.
-pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Affine, f64) {
+/// Rotation about `center` taking `from` to `to`; with a `step` (degrees, as
+/// [`crate::ToolContext::shift_turn`] gives it), the turn is the nearest of its steps
+/// ([`crate::rotation_step::nearest`]). The turn is the shorter way round, at most half a turn, and its degrees are
+/// counter-clockwise.
+pub fn rotate_for_drag(center: Point, from: Point, to: Point, step: Option<f64>) -> (Affine, f64) {
+    use std::f64::consts::{PI, TAU};
     let a0 = (from - center).atan2();
     let a1 = (to - center).atan2();
     let mut a = a1 - a0;
-    if snap {
-        let step = std::f64::consts::FRAC_PI_4;
-        a = (a / step).round() * step;
+    // Each direction is within half a turn of the page's right, so their difference can pass half a turn.
+    if a > PI {
+        a -= TAU;
+    } else if a <= -PI {
+        a += TAU;
+    }
+    if let Some(step) = step {
+        a = crate::rotation_step::nearest(a.to_degrees(), step).to_radians();
     }
     (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
 }
 
-/// [`rotate_for_drag`] that snaps to the angle ticks ([`crate::guides::ticks`]): without `snap`
-/// (Shift's 45° steps), a turn whose pointer lies near enough to a 5° tick by `ticks`
+/// [`rotate_for_drag`] that snaps to the angle ticks ([`crate::guides::ticks`]): without a `step`
+/// (Shift's), a turn whose pointer lies near enough to a tick by `ticks`
 /// ([`TickSnap::turn`]) takes that tick's turn. [`TickSnap::NONE`], as
 /// [`TickSnap::rotation`] gives with the ticks off, snaps to none. A turn near enough to a level
 /// of `level` ([`LevelTurn::turn`]) takes that level's turn first.
@@ -134,12 +143,12 @@ pub(crate) fn rotate_for_drag_ticked(
     center: Point,
     from: Point,
     to: Point,
-    snap: bool,
+    step: Option<f64>,
     ticks: TickSnap,
     level: Option<LevelTurn<'_>>,
 ) -> (Affine, f64) {
-    let (a, deg) = rotate_for_drag(center, from, to, snap);
-    if snap {
+    let (a, deg) = rotate_for_drag(center, from, to, step);
+    if step.is_some() {
         return (a, deg);
     }
     let radius = (to - center).hypot();
@@ -256,9 +265,23 @@ mod tests {
 
     #[test]
     fn rotate_snaps() {
-        let (_, deg) = rotate_for_drag(Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 9.0), true);
+        let (_, deg) = rotate_for_drag(Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 9.0), Some(45.0));
         assert!((deg + 45.0).abs() < 1e-9);
         assert!(in_rotate_zone(R, Point::new(-8.0, -8.0), 4.0, 20.0).is_some());
         assert!(in_rotate_zone(R, Point::new(5.0, 5.0), 4.0, 20.0).is_none());
+    }
+
+    /// A drag that passes the page's left, where directions change sign, turns by the shorter way round, so its degrees
+    /// are one of the steps: from 45° to 195° clockwise is 150° and back is -150°.
+    #[test]
+    fn a_turn_past_the_left_of_the_pivot_is_at_most_half_a_turn() {
+        let at = |deg: f64| Point::ZERO + Vec2::from_angle(deg.to_radians()) * 10.0;
+        for step in [None, Some(50.0), Some(30.0)] {
+            for (from, to, turn) in [(45.0, 195.0, 150.0), (195.0, 45.0, -150.0)] {
+                let (m, deg) = rotate_for_drag(Point::ZERO, at(from), at(to), step);
+                assert!((deg + turn).abs() < 1e-9, "{from} to {to} by {step:?}: {deg}");
+                assert!(((m * at(from)) - at(to)).hypot() < 1e-9, "{from} to {to} by {step:?}");
+            }
+        }
     }
 }

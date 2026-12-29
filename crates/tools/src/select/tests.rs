@@ -4220,6 +4220,33 @@ fn a_bounding_box_rotation_snaps_to_angle_ticks_with_the_preference_on() {
     }
 }
 
+/// #973: a bounding-box rotation takes Shift's step from Smart Guides › Shift Step While Rotating, with Smart Guides off
+/// too, and its ticks from Angle Tick Step. A step that does not divide a full turn stops at the same turn either way
+/// round, however the pointer got there.
+#[test]
+fn a_bounding_box_rotation_turns_in_the_steps_of_the_preferences() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let shift = Mods { shift: true, ..Mods::default() };
+    for (step, deg, want) in [(45.0, 31.0, 45.0), (15.0, 31.0, 30.0), (15.0, -98.0, -105.0), (50.0, 179.0, 150.0), (50.0, -179.0, -150.0)] {
+        for smart_guides in [true, false] {
+            let c = ToolContext { rotation_shift_step: step, smart_guides, ..cx(&d, &s, &p) };
+            let (turn, ticks, _) = box_turn(&c, deg, shift);
+            assert!((turn - want).abs() < 1e-9, "{step}° steps, {deg}°: {turn}");
+            assert_eq!(ticks, 0);
+        }
+    }
+    // 21° is near a tick at 5° steps, and at 15° steps between two.
+    for (step, deg, want, count) in [(5.0, 21.0, 20.0, 72), (15.0, 31.0, 30.0, 24), (15.0, 21.0, 21.0, 24), (50.0, 151.0, 150.0, 7)] {
+        let c = ToolContext { rotation_angle_ticks: true, rotation_tick_step: step, ..cx(&d, &s, &p) };
+        let (turn, ticks, _) = box_turn(&c, deg, Mods::default());
+        assert!((turn - want).abs() < 1e-9, "ticks every {step}°, {deg}°: {turn}");
+        assert_eq!(ticks, count, "ticks every {step}°");
+    }
+}
+
 /// Cmd/Ctrl pressed during a bounding-box rotation suspends snapping to the angle ticks.
 #[test]
 fn cmd_pressed_during_a_bounding_box_rotation_suspends_angle_snapping() {

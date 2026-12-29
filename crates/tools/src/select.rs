@@ -2757,7 +2757,7 @@ impl Tool for SelectionTool {
                 let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
                 // A backquote drag turns only pattern tiles, which have no anchors to level.
                 let level = self.rotation_level.as_ref().filter(|_| !suspended && !ev.backquote);
-                let (a, deg) = rotate_for_drag_ticked(center, start, to, m.shift, ticks, level.and_then(|l| l.at(cx)));
+                let (a, deg) = rotate_for_drag_ticked(center, start, to, cx.shift_turn(m.shift), ticks, level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, center, start, to);
                 self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());

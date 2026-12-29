@@ -397,8 +397,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "rotationAngleTicks",
-        "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
+        "While you rotate art or guides by dragging, shows angle ticks around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
+    ("rotationTickStep", "The angle between two ticks of Angle Ticks While Rotating, counted both ways from where the drag begins."),
+    ("rotationShiftStep", "The angle that a rotation by dragging turns in with Shift held, counted both ways from where the drag begins."),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",

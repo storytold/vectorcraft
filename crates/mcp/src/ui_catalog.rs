@@ -913,6 +913,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle Smart Guides › Angle Ticks While Rotating (the rotationAngleTicks preference); it has no effect while view.smartGuides is off → true when on",
     ),
     (
+        "view.smartGuides.rotationTickStep",
+        "Other Angle Tick Step…",
+        "",
+        "{angle?: 1–180} set the degrees between two ticks of Smart Guides › Angle Ticks While Rotating (the rotationTickStep preference, 5 by default); it has no effect while Angle Ticks While Rotating or view.smartGuides is off; omitted reads the step in use → {angle}",
+    ),
+    (
+        "view.smartGuides.rotationShiftStep",
+        "Other Shift Step While Rotating…",
+        "",
+        "{angle?: 1–180} set the degrees a rotation drag with Shift held turns in (the rotationShiftStep preference, 45 by default), with view.smartGuides on or off; omitted reads the step in use → {angle}",
+    ),
+    (
         "view.smartGuides.rotationLevelGuides",
         "Level Guides While Rotating",
         "",

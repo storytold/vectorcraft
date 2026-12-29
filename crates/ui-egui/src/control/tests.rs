@@ -1241,6 +1241,27 @@ fn invoking_construction_guide_angles_refuses_a_set_while_guides_are_off() {
     assert_eq!(app.session.prefs.construction_angles, "45° Angles", "with Construction Guides on, the row sets the angles");
 }
 
+/// `ui.menu.invoke` of the row that asks for a rotation step opens its dialog, as a click on it does, and
+/// `engine.execute` reads the step. While the angle ticks are off, the row of their step is refused and Shift's opens.
+#[test]
+fn invoking_a_rotation_step_row_opens_its_dialog() {
+    use crate::menus::smart_guides::{SHIFT_STEP, TICK_STEP};
+    for (id, ticks, opens) in [(TICK_STEP, true, true), (TICK_STEP, false, false), (SHIFT_STEP, false, true)] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("prefs.set", json!({"key": "rotationAngleTicks", "value": ticks})).unwrap();
+        app.run(id, json!({"angle": 30})).unwrap();
+        let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": id, "params": {}}));
+        assert_eq!(r["result"], json!({"angle": 30.0}), "{id}: {r}");
+        assert!(!dialog_open(&app), "{id}");
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], opens, "{id} with the ticks {ticks}: {r}");
+        assert_eq!(dialog_open(&app), opens, "{id} with the ticks {ticks}");
+        if !opens {
+            assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+        }
+    }
+}
+
 #[test]
 fn invoking_a_snapping_options_row_applies_a_pending_tool_edit() {
     for (id, kind) in [

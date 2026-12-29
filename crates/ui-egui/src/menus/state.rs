@@ -82,6 +82,11 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(option) = super::smart_guides::option(id) => option.is_on(&app.session.prefs),
         // With no set named, as on a toolbar button, the command asks for one and has no check.
         super::smart_guides::ANGLES if p.get("angles").is_some() => super::smart_guides::is_angle_set(&app.session.prefs, p),
+        id if p.get("angle").is_some()
+            && let Some(step) = super::smart_guides::step(id) =>
+        {
+            super::smart_guides::is_step(&app.session.prefs, step, p)
+        }
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,

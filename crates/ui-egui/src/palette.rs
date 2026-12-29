@@ -1441,6 +1441,28 @@ mod tests {
         assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
     }
 
+    /// A pick of a rotation step opens a dialog on the step in use, whose field takes 1° to 180° and keeps a fraction, and
+    /// OK sets the step typed.
+    #[test]
+    fn a_pick_of_a_rotation_step_asks_for_the_step() {
+        let mut app = app_on(Session::new());
+        app.session.prefs.rotation_angle_ticks = true;
+        for command in [menus::smart_guides::TICK_STEP, menus::smart_guides::SHIFT_STEP] {
+            app.run(command, json!({"angle": 22.5})).unwrap();
+            pick(&mut app, command);
+            close_dialogs(&mut app, true);
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 22.5}), "OK with nothing changed keeps the step in use");
+
+            pick(&mut app, command);
+            let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+            crate::tests::picks::answer_dialog(&mut app, dialog, &[("angle", json!(11.25))], true);
+            assert!(!app.any_dialog_open());
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+        }
+        let prefs = &app.session.prefs;
+        assert_eq!([prefs.rotation_tick_step, prefs.rotation_shift_step], [11.25, 11.25]);
+    }
+
     /// Every palette command whose menu bar items all give it the same params does what a click on
     /// such an item does: with no document open, in an empty document and with one or several
     /// objects selected, the pick and the click leave the same dialog, undo steps and status. While

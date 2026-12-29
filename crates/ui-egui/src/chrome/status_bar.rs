@@ -1763,6 +1763,35 @@ mod tests {
         assert_eq!(names.iter().filter(|name| name.starts_with(&format!("{label} "))).count(), 1, "the menu's button: {names:?}");
     }
 
+    /// Angle Tick Step in the Smart Guides menu is dimmed while Angle Ticks While Rotating is off. On, it opens a submenu
+    /// with the step in use checked, and a row of it sets the preference.
+    #[test]
+    fn the_smart_guides_menu_sets_the_angle_tick_step() {
+        use craft::behavior::Mixed;
+        let mut panel = settled_status_bar();
+        panel.room(egui::vec2(1600.0, 900.0));
+        panel.app().session.prefs.rotation_angle_ticks = false;
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        assert!(!panel.menu_item_enabled("Angle Tick Step"));
+        assert!(panel.menu_item_enabled("Shift Step While Rotating"));
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+        panel.app().session.prefs.rotation_angle_ticks = true;
+        panel.frame();
+        panel.frame();
+        panel.click("Smart Guides Options");
+        panel.click_menu_item("Angle Tick Step");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.toggled("5°"), Some(Mixed::Same(true)));
+        assert_eq!(panel.toggled("15°"), Some(Mixed::Same(false)));
+        panel.click_role("15°", Role::MENU_ITEM_CHECK_BOX);
+        assert_eq!(panel.app().session.prefs.rotation_tick_step, 15.0);
+        assert_eq!(panel.app().session.prefs.rotation_shift_step, 45.0, "Shift's step is its own");
+    }
+
     /// Construction Guide Angles in the Smart Guides menu opens a submenu with the set in use checked, and a row of it sets
     /// the preference. Its row is dimmed while Construction Guides is off.
     #[test]

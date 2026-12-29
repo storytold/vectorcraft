@@ -24,6 +24,7 @@ use vectorcraft_doc::shape_data::{self, MAX_STORED, SLICE_OPEN};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::guides::DrawSnap;
+use crate::rotation_step::DEFAULT_SHIFT;
 use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -215,7 +216,7 @@ enum Grip {
     Move,
     /// The box's lower right corner: sizes it about its centre (Shift keeps its proportions).
     Size,
-    /// Above the top: turns it (Shift: 45° steps).
+    /// Above the top: turns it (Shift: steps of [`ToolContext::rotation_shift_step`]).
     Rotate,
     /// On the box's top edge, the radius in from its left end: the corner radius.
     Corner,
@@ -278,11 +279,12 @@ fn grips(cx: &ToolContext, s: &ParametricShape) -> impl Iterator<Item = (Grip, P
     .flatten()
 }
 
-/// The angle (degrees clockwise from straight up) of `p` seen from `c`; with Shift in 45° steps.
-fn angle(c: Point, p: Point, shift: bool) -> f64 {
+/// The angle (degrees clockwise from straight up) of `p` seen from `c`; with a `step`, the nearest of its steps from
+/// straight up ([`crate::rotation_step::nearest`]).
+fn angle(c: Point, p: Point, step: Option<f64>) -> f64 {
     let d = p - c;
     let deg = d.x.atan2(-d.y).to_degrees();
-    craft_geom::normalize_deg(if shift { (deg / 45.0).round() * 45.0 } else { deg })
+    craft_geom::normalize_deg(step.map_or(deg, |step| crate::rotation_step::nearest(deg, step)))
 }
 
 /// A drag under way.
@@ -303,6 +305,8 @@ pub struct ParametricShapeTool {
     drag: Option<Drag>,
     /// Where the pointer last was during the drag, and the keys held.
     last: (Point, Mods),
+    /// The step (degrees) that Shift turns the rotation handle in.
+    shift_step: f64,
     /// Where it was before snapping: the label shows beside it.
     raw: Point,
     /// Smart Guides for a new shape's center and the point dragged out from it.
@@ -316,6 +320,7 @@ impl Default for ParametricShapeTool {
             slice_open: false,
             drag: None,
             last: (Point::ZERO, Mods::default()),
+            shift_step: DEFAULT_SHIFT,
             raw: Point::ZERO,
             snap: DrawSnap::default(),
         }
@@ -352,7 +357,8 @@ impl ParametricShapeTool {
                     center,
                     width: fit(2.0 * r * aspect),
                     height: fit(2.0 * r),
-                    rotation: angle(center, p, mods.shift),
+                    // The drag draws the shape, so Shift keeps the steps drawing has.
+                    rotation: angle(center, p, mods.shift.then_some(DEFAULT_SHIFT)),
                     ..self.next
                 };
                 ("addon.pathtools.shape.create", s, None)
@@ -367,7 +373,7 @@ impl ParametricShapeTool {
                         ParametricShape { width: fit(s.width * k), height: fit(s.height * k), ..s }
                     }
                     Grip::Size => ParametricShape { width: fit(2.0 * local.x.abs()), height: fit(2.0 * local.y.abs()), ..s },
-                    Grip::Rotate => ParametricShape { rotation: angle(s.center, p, mods.shift), ..s },
+                    Grip::Rotate => ParametricShape { rotation: angle(s.center, p, mods.shift.then_some(self.shift_step)), ..s },
                     Grip::Corner => ParametricShape { radius: (local.x + rx).clamp(0.0, rx.min(MAX_SIZE)), ..s },
                     Grip::Value => value_from(s, Point::new(local.x / rx, local.y / ry)),
                     Grip::SliceStart | Grip::SliceEnd => {
@@ -458,6 +464,7 @@ impl Tool for ParametricShapeTool {
                 // The point a new shape is dragged out to snaps; a handle's drag does not.
                 let pos = if matches!(self.drag, Some(Drag::Create { .. })) { self.snap.drag(cx, ev.pos, None) } else { ev.pos };
                 self.last = (pos, ev.mods);
+                self.shift_step = cx.rotation_shift_step;
                 let Some(preview) = self.preview() else { return vec![] };
                 if ev.kind == PointerKind::Drag {
                     return vec![preview];
@@ -752,7 +759,7 @@ mod tests {
         assert!(t.overlays(&cx(&d, &none, &p)).is_empty());
         let mut sel = Selection::default();
         sel.set([id]);
-        let cx = cx(&d, &sel, &p);
+        let mut cx = cx(&d, &sel, &p);
         let ov = t.overlays(&cx);
         assert!(matches!(ov.first(), Some(Overlay::Path { dashed: true, .. })) && ov.len() >= 6, "{ov:?}");
         // The size handle, at the box's lower right corner: 150 × 120 now.
@@ -772,6 +779,13 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Down, 250.0, 200.0 - STEM_PX));
         let (_, p) = preview_of(&t.pointer(&cx, &ev(PointerKind::Drag, 350.0, 250.0)));
         assert_eq!(p["rotation"], json!(90.0));
+        // Shift turns it in the steps of the preference, 45° when none is set: the pointer is at 63.4°.
+        let shifted = ev(PointerKind::Drag, 350.0, 200.0).with_mods(Mods { shift: true, ..Mods::default() });
+        for (step, want) in [(DEFAULT_SHIFT, 45.0), (15.0, 60.0)] {
+            cx.rotation_shift_step = step;
+            let (_, p) = preview_of(&t.pointer(&cx, &shifted));
+            assert_eq!(p["rotation"], json!(want), "{step}");
+        }
         t.key(&cx, ToolKey::Escape, Mods::default());
         // The star's inner radius, on its first inner corner.
         let inner = Point::new(250.0, 250.0) + Vec2::new((36f64).to_radians().sin(), -(36f64).to_radians().cos()) * 25.0;

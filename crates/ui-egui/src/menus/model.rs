@@ -199,6 +199,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (prefs.menu_toggle_checkmarks, prefs.window_panels_in_one_list).hash(&mut h);
     // View › Smart Guides and View › Snapping: their checks, and the tooltip of a row that needs Smart Guides on.
     (super::smart_guides::states(prefs), super::smart_guides::angle_set(prefs), v.smart_guides).hash(&mut h);
+    super::smart_guides::steps(prefs).map(f64::to_bits).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.font_metric_guides, v.artboards, v.rulers, v.video_rulers).hash(&mut h);
     (v.bounding_box, v.guides, v.grid).hash(&mut h);
@@ -782,8 +783,9 @@ struct TreeInputs {
     fonts_ready: bool,
     /// Font Preview, its samples on white, and font names in English.
     font_prefs: [bool; 3],
-    /// Construction Guides, which its submenu of angles is dimmed without ([`super::smart_guides::dims_submenu`]).
-    construction_guides: bool,
+    /// Construction Guides and Angle Ticks While Rotating, which their submenus of angles are dimmed without
+    /// ([`super::smart_guides::dims_submenu`]).
+    angle_guides: [bool; 2],
     overrides: Arc<craft::keymap::Overrides>,
 }
 
@@ -797,7 +799,7 @@ impl TreeInputs {
             revisions: [plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision(), fonts.generation()],
             fonts_ready: fonts.installed_fonts_ready(),
             font_prefs: [prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english],
-            construction_guides: prefs.construction_guides,
+            angle_guides: [prefs.construction_guides, prefs.rotation_angle_ticks],
             overrides: app.shortcut_overrides.clone(),
         }
     }
