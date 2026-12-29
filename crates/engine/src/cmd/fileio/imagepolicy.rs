@@ -438,8 +438,11 @@ impl ImagePolicies {
     fn recolored(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
         let mut bpc_skipped = false;
         let unusable = |space: &str, why: &str| {
-            let prefix = if space == "CMYK" { UNUSABLE_CMYK_NOTE_PREFIX } else { "the RGB profile the image embeds can't be used (" };
-            format!("{prefix}{why}), so its colors were not converted")
+            if space == "CMYK" {
+                format!("{UNUSABLE_CMYK_NOTE_PREFIX}{why}), so its colors were not converted")
+            } else {
+                format!("the RGB profile the image embeds can't be used ({why}), so its colors were not converted")
+            }
         };
         let (space, made) = match self.plan(&img.blob) {
             Plan::Keep => {

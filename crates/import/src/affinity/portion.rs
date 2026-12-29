@@ -1,5 +1,5 @@
-//! The reader limits `max_entry`, `max_total`, and `max_pixel_bytes` grow with the number of 64 MB chunks
-//! that fit in free memory. The other reader limits keep their values for a file of any size.
+//! The limits of the reader on a whole document hold for each 64 MB of its file, as far as the free memory
+//! goes. The limit on the nodes of one curve or outline is the same for a file of any size.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,10 +12,11 @@ use super::{Builder, Kind, af};
 
 /// The bytes of a file that make one chunk, for which the import limits hold.
 pub(super) const CHUNK_BYTES: u64 = 64 << 20;
-/// The memory for one chunk: about the most that its unpacked entries and the pixels of its layers take. A
-/// file gets the limits of no more chunks than the free memory has room for.
-const CHUNK_MEMORY: u64 = 3 << 30;
-/// The bytes taken between two checks of the free memory. On macOS a check starts a process.
+/// The memory for one chunk: about the most that its largest unpacked entry, the pixels of its layers, and the
+/// objects and values of its document stream take. A file gets the limits of no more chunks than the free
+/// memory has room for.
+const CHUNK_MEMORY: u64 = 4 << 30;
+/// The bytes taken between two checks of the free memory.
 const CHECK_BYTES: u64 = 16 << 20;
 /// About the bytes that one object of the document takes.
 const OBJECT_MEMORY: u64 = 1 << 10;
@@ -25,16 +26,34 @@ const WORK_MEMORY: u64 = 64;
 const PIXEL_MEMORY: u64 = 8;
 
 /// What the reader calls the limits that grow with the chunks and that it refuses a document for.
-const REFUSED_FOR: [&str; 2] = ["archive entry too large", "document too large"];
+const REFUSED_FOR: [&str; 8] = [
+    "archive entry too large",
+    "document too large",
+    "too many archive entries",
+    "archive entry names too long",
+    "too many objects",
+    "too many values in the document stream",
+    "too many layers",
+    "too much shared geometry or page data",
+];
+/// What the reader says of an embedded document it refused for one of the limits in [`REFUSED_FOR`], up to the
+/// name of the limit.
+const EMBEDDED_REFUSED: &str = "embedded documents that could not be read (Affinity file exceeds a safety limit: ";
 /// Said when free memory lowered the limit that refused the document.
 pub(super) const LOWERED: &str = "the limits would be higher with more free memory";
 /// What the reader and the import say of parts that were left out for a limit that grows with the chunks.
-const LEFT_OUT: [&str; 7] = [
+/// The reader says the one about compound outlines for the limit on one outline too, which does not grow.
+const LEFT_OUT: [&str; 12] = [
+    "compound outlines exceeding the geometry work limit",
     "pixel layers beyond the pixels one document may hold",
     "pixel layers too large to read (left out)",
     "embedded documents beyond the size limit (left out)",
-    "embedded documents that could not be read (Affinity file exceeds a safety limit: archive entry too large)",
-    "embedded documents that could not be read (Affinity file exceeds a safety limit: document too large)",
+    "tables beyond the cells one document may hold (left out)",
+    "text beyond the work one document may hold (truncated)",
+    "text beyond the characters one document may hold (truncated)",
+    "lists beyond the work one document may take (left out)",
+    "layer names beyond the characters one document may hold (cut)",
+    "pressure strokes beyond the pressure points one document may hold (imported as plain strokes)",
     "overlay effects beyond the work one import may take (left out)",
     super::document::MASTERS_CUT,
 ];
@@ -61,14 +80,25 @@ impl Portion {
         Self { chunks: Chunks::of(fit, 1), short: fit < chunks }
     }
 
-    /// The reader limits `max_entry`, `max_total`, and `max_pixel_bytes` grow from the values in `one` with
-    /// the number of chunks. The other reader limits keep their values from `one` for a file of any size.
+    /// The reader limits for the file: those in `one` for each of its chunks, except the one on the nodes of a
+    /// curve or outline (`max_outline_nodes`).
     pub(super) fn limits(self, one: Limits) -> Limits {
+        let all = |limit| self.chunks.count(limit);
         Limits {
-            max_entry: self.chunks.count(one.max_entry),
-            max_total: self.chunks.count(one.max_total),
-            max_pixel_bytes: self.chunks.count(one.max_pixel_bytes),
-            ..one
+            max_entry: all(one.max_entry),
+            max_total: all(one.max_total),
+            max_pixel_bytes: all(one.max_pixel_bytes),
+            max_records: all(one.max_records),
+            max_record_name_bytes: all(one.max_record_name_bytes),
+            max_objects: all(one.max_objects),
+            max_values: all(one.max_values),
+            max_layers: all(one.max_layers),
+            max_outline_nodes: one.max_outline_nodes,
+            max_chars: all(one.max_chars),
+            max_cells: all(one.max_cells),
+            max_pressure_points: all(one.max_pressure_points),
+            max_work: all(one.max_work),
+            max_layer_name_chars: all(one.max_layer_name_chars),
         }
     }
 
@@ -87,7 +117,11 @@ impl Portion {
 
     /// Whether the parts that `warning` names might have been read with more free memory.
     pub(super) fn may_have_left_out(self, warning: &str) -> bool {
-        self.short && LEFT_OUT.iter().any(|w| warning.contains(w))
+        let embedded = |warning: &str| {
+            let why = warning.split_once(EMBEDDED_REFUSED).map(|(_, why)| why);
+            why.is_some_and(|why| REFUSED_FOR.iter().any(|limit| why.starts_with(limit)))
+        };
+        self.short && (LEFT_OUT.iter().any(|w| warning.contains(w)) || embedded(warning))
     }
 }
 
@@ -266,9 +300,34 @@ mod tests {
             assert_eq!(got.memory_check().is_some(), chunks > 1, "{free:?}");
         }
         let one = Limits::default();
-        let three = Limits { max_entry: 3 * one.max_entry, max_total: 3 * one.max_total, max_pixel_bytes: 3 * one.max_pixel_bytes, ..one };
+        let three = Limits {
+            max_entry: 3 * one.max_entry,
+            max_total: 3 * one.max_total,
+            max_pixel_bytes: 3 * one.max_pixel_bytes,
+            max_records: 3 * one.max_records,
+            max_record_name_bytes: 3 * one.max_record_name_bytes,
+            max_objects: 3 * one.max_objects,
+            max_values: 3 * one.max_values,
+            max_layers: 3 * one.max_layers,
+            max_outline_nodes: one.max_outline_nodes,
+            max_chars: 3 * one.max_chars,
+            max_cells: 3 * one.max_cells,
+            max_pressure_points: 3 * one.max_pressure_points,
+            max_work: 3 * one.max_work,
+            max_layer_name_chars: 3 * one.max_layer_name_chars,
+        };
         assert_eq!(portion(200 * MIB, room(3)).limits(one), three);
         assert_eq!(Portion::default().limits(one), one);
+    }
+
+    #[test]
+    fn an_embedded_document_refused_for_a_limit_names_the_free_memory() {
+        let short = Portion { chunks: Chunks::default(), short: true };
+        let refused = |e: vectorcraft_affinity::Error| format!("embedded documents that could not be read ({e})");
+        let layers = refused(vectorcraft_affinity::Error::Limit("too many layers"));
+        assert!(short.may_have_left_out(&layers));
+        assert!(!two_chunks().may_have_left_out(&layers), "the file got all its limits");
+        assert!(!short.may_have_left_out(&refused(vectorcraft_affinity::Error::Limit("objects nested too deeply"))));
     }
 
     #[test]

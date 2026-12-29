@@ -17,6 +17,30 @@ mod tests {
         app.run("perspective.attach", json!({"ids": [id], "plane": "right"})).unwrap();
     }
 
+    /// The choices for the objects on the plane show in the interface language.
+    #[test]
+    fn object_choices_show_in_the_interface_language() {
+        use crate::i18n::{Lang, LangExt, tr};
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+
+        let cs = Lang::from_code("cs").unwrap();
+        let english = ["Move All Objects", "Copy All Objects"];
+        let names = english.map(|name| tr(cs, name));
+        assert!(!names.iter().any(|name| english.contains(name)), "Czech has rows for the names");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+        app.session.prefs.interface_language = "cs".into();
+        crate::i18n::set_current(cs);
+        let mut panel = Panel::new(app, dialogs);
+        panel.app().run("ui.perspectivePlane", json!({"plane": "right"})).unwrap();
+        panel.frame();
+        let shown = names.map(|name| panel.shows_role(name, Role::RADIO_BUTTON));
+        crate::i18n::set_current(Lang::EN);
+        assert_eq!(shown, [true, true], "Move All Objects and Copy All Objects in Czech");
+    }
+
     #[test]
     fn plane_options_keep_the_plane_and_copied_objects_in_the_opening_document() {
         let mut app = app();
