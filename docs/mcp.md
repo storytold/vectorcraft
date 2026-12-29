@@ -2239,7 +2239,10 @@ until a mode is picked for it.
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
-Selecting a tile uses the swatch's display RGB value before CMYK preview adjustments.
+Selecting a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch. An
+RGB color still becomes CMYK in a CMYK drawing. When the picker opens without `color` on a
+target that has a solid color, OK on a swatch that has that color keeps the paint. A target with no paint, a gradient
+or a pattern takes the swatch's color.
 An open picker keeps to the drawing it was opened for, also behind another drawing. When `edit.assignProfile` gives that
 drawing another profile, the picker's RGB and CMYK fields, gamut warning and swatch tiles follow it, and the color it
 holds stays. In an RGB drawing, the CMYK fields of a picker opened on an RGB color use the built-in coated CMYK instead.
@@ -4706,6 +4709,11 @@ shows it too, unless a file keeps each spot ink on a plate of its own there. Whe
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
 `Black 2`, because another swatch or a color group has its name or because the document already holds the color under
 the numbered name.
+The canvas of a CMYK document mixes the inks of any two colors, outside opacity mask art, which it draws in display
+colors. SVG and CSS exports add stops there that follow the mixed inks to within about one color level, and leave
+out those that a straight mix of display colors doesn't need. The images and conic wedges that SVG writes for a gradient
+have the colors of the mixed inks too. A moved midpoint that gets such stops beside it opens from the SVG as ordinary
+stops.
 In a CMYK document, a gradient of a spot ink that an `.ai` file defines in RGB goes through the tints of that RGB color, to
 paper white, to another tint of the ink and over another such ink. A `tint` below 100 of that ink, in a solid paint or a
 stop, is mixed from the RGB color too, until the swatch gets another color or is no longer a spot color.
@@ -15284,7 +15292,9 @@ and names Object › Path › Outline Stroke. The members stay editable (Direct 
 the Layers panel, isolation mode). `object.compoundShape.setMode {mode, ids?}` sets the mode of the members the
 selection is or is in, `object.compoundShape.release` gives the members back as they were, except
 that they can take the shape's text wrap options (see Text Wrap around groups), and
-`object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area. A saved file
+`object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area.
+`object.path.outlineStroke`, and `object.expand` with `stroke` on, turn a compound shape with a stroke of its own into the
+path of its area and the filled outline of that stroke, if the stroke is visible and has paint and a width above 0. The strokes its members keep paint nothing, so they are left out. A saved file
 keeps the compound shape (`compound_shape` on the group, `shape_mode` on each member); a mode the file doesn't name
 reads as Add.
 
@@ -15650,7 +15660,11 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or
+glow replaces the object with the image). When a group, layer or blend whose members knock each other out has such a
+shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
+sublayers or with a clipping path that paints, and in a live group such as a graph or a Live Paint group: there the
+image is one of the members that knock each other out. The pieces of any other object never knock each other out, so the object
+stays one element of a knockout group around it. When a fill or stroke of a path, compound path or type has a blend mode, or
 a shadow or outer glow has one, each fill and stroke becomes an object or an image of its own, so it blends with the
 art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
 stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
@@ -16144,7 +16158,7 @@ shape keeps its gradient and pattern fills, which the compound shape does not pa
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
 stay live. `object.expand.info` answers which options have something to expand in the selection
-(`{object, fill, stroke, gradient, appearance, symbolArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
+(`{object, fill, stroke, gradient, appearance, symbolArt?, strokeArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
 Gradient To applies to, that it turns into art: it is false when every such fill repeats or reflects in more than 256
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
 ruby character, underline or strikethrough, and for a fill of the type object itself the box of its whole outline;
@@ -16153,7 +16167,9 @@ only when the type has an outline, which type of only spaces does not); `appeara
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
 holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
-only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
+only their art or that group holds it, which Fill and Stroke reach only with `object` on;
+`strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
+expands only with `stroke` on, since that makes the shape a path), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
@@ -17029,8 +17045,9 @@ the drag moves the whole selection, the points picked on other shapes with the p
 The arrow keys also move the corners that a drag would take along, and bend the curves that lie on a picked one. With
 `doubleClickAddsAnchorPoints` on, a double-click on a shared edge adds an anchor wherever that edge is visible through its clipping masks.
 Straight segments that lie on each other for a part of their length count as shared too: they are picked and move together,
-each one whole. `mods.alt` alone adds an anchor on a shared edge or on an edge that passes through the pressed corner
-(`path.insertAnchor`). `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
+each one whole. Anchors and edges that clipping masks hide where they are shared are not picked and do not move.
+`mods.alt` alone adds an anchor on a shared edge or on each straight edge that passes through the pressed corner
+(`path.insertAnchor`); a curved edge that passes through the corner stays as it is. `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
 takes one undo step. The press finds its first path as a plain click does. A fill over all candidate paths blocks the edit.
 Once a visible path is hit, the edit includes shared anchors or edges covered by a fill. Clipping masks still limit which
 anchors and edges take part. A press that finds
@@ -21892,6 +21909,22 @@ PDF export renders the raster effects of every kind of object this way (paths, g
 images, symbol instances, live objects, and those in enabled opacity masks, symbols and pattern tiles; a disabled opacity mask is not drawn, so its art keeps its effects and makes no image): shadows and outer glows
 go in an image under the untouched vector art, whose translucent parts show them, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.
+A blend, a repeat, an Intertwine group or an envelope whose members have such effects is written as a group of the
+objects it draws, each with images of its own effects. SVG export does the same for the effects it writes as images.
+In one export, the live objects converted this way can make up to 4,004 images with 64,000,000 pixels in all, and one
+live object can make up to 8,009 objects. The images that Transform effects place after Rasterize in a blend, a repeat
+or an Intertwine group count toward the same limits, and are made first. A live object is written without the raster
+effects of its members, and the PDF or SVG export gives a warning about them, when:
+
+- it is past those limits;
+- it is a blend between different spot colors, or holds one, in a print job with separations;
+- it is in a placed file (only PDF export gives the warning for one there);
+- it is in a symbol whose instances recolor its art or change parts of it;
+- it is in a symbol's art with a live effect of its own that reshapes it, or in a group there with such an effect or with
+  a fill or stroke;
+- it is a blend in a symbol or pattern with Smooth Color or Specified Distance spacing;
+- a member has an opacity mask with both raster effects and effects that make copies.
+
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
 without it, and their results carry the `warning` that Flatten Transparency gives. In both,
 `warningDetails` lists the same warnings as separate strings whenever `warning` is present. `object.rasterize` takes
@@ -22049,9 +22082,27 @@ one area. When the art of such places is too complex to resolve, or winds more t
 its subpaths is followed on its own with its holes filled in, or as its box, and Expand Appearance leaves the object
 as it is. Where the places of an image would need more than 2,000,000 anchors, a later Transform effect takes its
 reference point from the boxes of the places. PDF and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
-when any other raster effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a
-geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art. With
-a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
+when any other raster effect follows. They also keep the placed images of the objects in a blend, a repeat or an
+Intertwine group, and write it as a group of the objects it draws. One export makes at most 4,004 such images with
+4,004 places and 64,000,000 pixels in all, from blends, repeats, Intertwine groups and recolored symbol instances that
+draw at most 4,000,000 objects in all. The images of the other raster effects in blends, repeats, Intertwine groups and
+envelopes count toward the limits of images and pixels too. A blend, repeat or Intertwine group past those limits is
+not written this way, and neither is one that draws more than 8,009 objects: the Transform effects move the art of its
+members, and only its own raster effects make an image. PDF export returns a warning with the number of objects past
+the limits. In one that has a clipping path with raster effects, the images are made of the moved art of the members.
+An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects:
+they are made of the art of its members and not of placed images. An object that holds an instance of a symbol whose
+art becomes an image still loses a 3D effect or Vector Bevel in exports. Crop Marks on an object that holds placed
+images stay where the canvas draws them, except those on a group in the art of a symbol, which can go around the images.
+A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine group recolors the art before these
+images are made, so the white background of Rasterize stays white. The images in a symbol instance past the limits of
+images, places and pixels are made of its moved and recolored art. When the art of the instance exceeds the object
+limit, the images are made of the art of the symbol before it is recolored. In the art of a symbol whose instances
+change parts of it or recolor it, a color adjustment recolors the images instead, and a blend, repeat or Intertwine
+group is written as one past the limits is. So are a blend in a symbol or pattern with Smooth Color or Specified
+Distance spacing and, in a print job with separations, a blend between different spot colors. Expand Appearance and
+`object.rasterize` make one image of the object. When a geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the
+reshaped art. With a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
@@ -24216,7 +24267,23 @@ inside a blend (a mesh whose every point is at 0% opacity draws nothing). An env
 type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
 Clipping masks cut the art they clip, and the art is cut at the artboard's edges. Hidden and non-printing layers,
 hidden objects, objects at 0% opacity, template layers and guides are left out, and so are placed images, with a
-warning. Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
+warning. A stroked path in an envelope is its distorted center line too, also with `distortAppearance` on. The one
+exception is an envelope in a placed document that another envelope holds: its strokes are drawn as their outlines.
+A placed file is plotted with the effects in its art, and with all its art on the artboard, also the art past the box
+that the file was placed by.
+
+A plot without lines gives the warning `the plot is empty`, or `the plot of artboard 2 is empty` in a document with more
+than one artboard. The warning names what the plot leaves out: art off the artboard, hidden or non-printing art (art at
+0% opacity included), and paths and type with no visible fill or stroke. A plot with lines gives the warning
+`the plot leaves out …` with the same reasons, where art counts as off the artboard only when it lies off every artboard
+of the document. Guides, template layers, clipping paths, empty type and paths without a length are not counted. The art
+of a symbol instance, live object or placed file counts as one object, and so does the art under a clipping mask, which counts as off the
+artboard also where the mask hides all of it. Art off the artboard under the clipping mask of a layer is not named, nor
+is a symbol instance or placed file off every artboard whose art has effects that change its shape when other art is
+plotted, and in a very large document the search for art off every artboard stops early, so the warning can be missing. The search of
+symbol instances with a stain or other changes of their own stops after 100,000 objects of their symbols' art.
+
+Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
 center with `origin: "center"`, rounded to whole units, as the HP-GL/2 and HP RTL Reference Guide defines them
 ([book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146);
 the [vendor's support page](https://support.hp.com/sg-en/document/c01121263) names it as the language reference).
@@ -24242,7 +24309,9 @@ These defaults, the 255-pen limit and the rules for pen numbers, colors and the 
 VectorCraft's own.
 
 `hpglVersion: "hpgl"` (the default) writes `IN;`, then for each pen `PU;SP<n>;` and each path `PUx,y;PDx,y,…;`, and
-ends with `PU;SP0;`. `"hpgl2"` also writes the palette (`NP` and a `PC` color for each pen) and draws each pen's
+ends with `PU;SP0;`. A path with more moves than fit in 255 bytes takes several `PD` instructions in a row, each at most
+255 bytes long, and draws the same unbroken line. The language sets no limit on the length of a `PD` instruction, but some
+readers cut long ones short; the 255 bytes are VectorCraft's own. `"hpgl2"` also writes the palette (`NP` and a `PC` color for each pen) and draws each pen's
 paths as one encoded polyline (`PE`, base 64), which takes fewer bytes than the same moves as text. An `"hpgl"` plot
 with a coordinate outside −32,768 to 32,767 units (about 82 cm from the origin, the range of 16-bit numbers) is written
 as it is, with a warning that older devices may not read it; this check is VectorCraft's own. `warnings` names
@@ -30217,7 +30286,9 @@ a stroke when it has `rect`. With both `rect` and `points`, the command also tou
 `press_key` Escape during a Shape Builder drag, a marquee included, cancels it: the release sends no
 `shapeBuilder.merge`. During a pending merge, Escape cancels a queued press that is still held and lets the merge
 finish. Otherwise, Escape cancels the pending merge and the clicks waiting for it. Escape also cancels a released
-gesture waiting for its first region map.
+gesture waiting for its first region map. With more than 128 path segments selected, or art clipped by type, a group or
+a path with an effect, the art is read on another thread too, so the window goes on and Escape works during that time.
+The web build has no other threads: there the window waits while the art is read, and Escape cannot stop it.
 
 A clip group with filled art, an image or type in it is one object for the Shape Builder, with the outline of its
 clipping path. Its edges cannot be erased on their own. Deleting or merging a region makes the clipping path smaller
@@ -30228,7 +30299,8 @@ where their masks show them. When a region or edge is removed from a closed, str
 its own outline under the masks. Contours the masks hide completely are dropped.
 The merged shape goes in place of its style source. If a surrounding mask would hide part of the union, it goes in
 place of the front-most contributor whose surrounding masks show the whole union, and keeps the opacity and blending
-mode that the groups around the style source gave it. If no placement shows the whole
+mode that the groups around the style source gave it. Its own opacity goes no higher than 100%, so in a group with a
+lower opacity than that look it shows at the group's: a shape from a 50% group that goes into a 20% group shows at 20%. If no placement shows the whole
 union, the merge returns an error and changes nothing.
 
 ```json
@@ -30246,8 +30318,8 @@ found, no part of it bounds an area, and an area it crosses or comes within the 
 when every mask around it reaches that area. While the
 pointer hovers an area, the tool outlines it in red and the pointer shows the bucket with paint; elsewhere the pointer
 shows the empty bucket, and a click there does nothing. The new path appears on the press and is kept on the release;
-Escape or a canceled touch before the release takes it back. In a document of more than 128 path segments the tool looks
-for the hovered area on another thread, and the outline appears when that search is done. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
+Escape or a canceled touch before the release takes it back. In a document of more than 128 path segments, or with art clipped by type, a group
+or a path with an effect, the tool reads the paths and looks for the hovered area on another thread, and the outline appears when that search is done. The web build does both at once, and the window waits for them. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
 length (`gap`, 0 with Gap Detection off) and its `openFilledAsClosed`: the two tools share `gapDetection`, `gapLength`
 and `openFilledAsClosed`, so `tool.setOption` on either one sets them for both, and `fillArea` has no other options.
 Double-clicking the Fill Area tool opens the Shape Builder Tool Options (`tool.options {tool: "fillArea"}`, dialog
@@ -33181,12 +33253,15 @@ Document Tools is a built-in add-on for whole-document chores: its commands are 
 app it lives in Object › Plug-ins › Document Tools.
 
 `addon.document.saveTimestampedCopy {folder?, format?, time?}` writes a copy of the document named
-`<name>_YYYY-MM-DD_HH-MM.<ext>`, with `-2`, `-3`… added when that name is taken. The date and time are `time` (Unix
-seconds; now by default) in UTC. The copy goes in the document's own folder, or in `folder`, which a document never
-saved needs (the desktop app asks for one with the folder picker); `format` is a save format (`vectorcraft`, `pdf`,
-`svg`, `svgz`, `ai`, `eps`; the document's own by default). It is written as `file.saveCopy` writes, inside the
-automation roots in force: the document keeps its path, title and modified state, and no undo step is made. The
-command is off where there is no clock (the web). → `{path, format, bytes, warnings}`
+`<name>_YYYY-MM-DD_HH-MM.<ext>`, with `-2`, `-3`… added when that name, or the name of an artboard file the copy
+writes beside it, is taken, so neither is replaced. An image that an SVG copy links to is named after its content and
+is written as `file.saveCopy` writes it. When another program takes an artboard file's name once the first file of the
+copy is written, its file is kept and the command returns an error that says the copy is not complete. The date and
+time are `time` (Unix seconds; now by default) in UTC. The copy goes in the document's own folder, or in `folder`,
+which a document never saved needs (the desktop app asks for one with the folder picker); `format` is a save format
+(`vectorcraft`, `pdf`, `svg`, `svgz`, `ai`, `eps`; the document's own by default). It is written as `file.saveCopy`
+writes, inside the automation roots in force: the document keeps its path, title and modified state, and no undo step
+is made. The command is off where there is no clock (the web). → `{path, format, bytes, warnings}`
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.document.saveTimestampedCopy","params":{}}}

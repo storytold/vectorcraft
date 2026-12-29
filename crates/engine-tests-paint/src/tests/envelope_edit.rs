@@ -1140,3 +1140,97 @@ fn reset_with_mesh_keeps_the_warp_shape_along_the_grid() {
         assert!(q.p.distance(*p) < 1e-9 && q.handles == *h);
     }
 }
+
+/// Type in an envelope goes with it when it is reflected, rotated or sheared, by itself or with its
+/// group: where the envelope puts each place of the type moves as the type's own frame does. With a top
+/// object whose corners lie on anchors and one whose corners lie inside curves, as with a warp and a
+/// mesh (#16208).
+#[test]
+fn the_contents_of_an_envelope_turn_with_it() {
+    let tops = ["M80 90 L330 120 L300 260 L90 230 Z", "M80 170 C80 60 330 60 330 170 C330 280 80 280 80 170 Z"];
+    let makers = [
+        ("object.envelope.makeWithTopObject", json!({}), Some(tops[0])),
+        ("object.envelope.makeWithTopObject", json!({}), Some(tops[1])),
+        ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 40}), None),
+        ("object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}), None),
+    ];
+    let turns = [
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.reflect", json!({"axis": "horizontal"})),
+        ("object.rotate", json!({"angle": 90})),
+        ("object.rotate", json!({"angle": 180})),
+        ("object.rotate", json!({"angle": 25})),
+        ("object.shear", json!({"angle": 30})),
+        ("object.transformEach", json!({"rotate": 180})),
+        ("object.transformEach", json!({"reflectX": true})),
+    ];
+    for (make, params, top) in &makers {
+        for (turn, by) in &turns {
+            for grouped in [false, true] {
+                let what = format!("{make} {top:?}, {turn} {by}, grouped: {grouped}");
+                let mut s = session();
+                let t = id_of(&s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Turn", "size": 72})).unwrap());
+                let mut ids = vec![t.0];
+                ids.extend(top.map(|d| id_of(&s.execute("path.create", &json!({ "d": d })).unwrap()).0));
+                s.execute("select.set", &json!({ "ids": ids })).unwrap();
+                let e = id_of(&s.execute(make, params).unwrap());
+                if grouped {
+                    s.execute("object.group", &json!({})).unwrap();
+                }
+                let frame = |s: &Session| match node(s, t).kind {
+                    NodeKind::Text(t) => t.xf,
+                    k => panic!("{k:?}"),
+                };
+                let places = [(110.0, 150.0), (150.0, 190.0), (230.0, 160.0), (180.0, 140.0)].map(Point::from);
+                let (was, before) = (frame(&s), node(&s, e));
+                let map = EnvelopeMap::of(&before).unwrap();
+                s.execute(turn, by).unwrap();
+                let (moved, after) = (frame(&s) * was.inverse(), node(&s, e));
+                assert_ne!(moved, Affine::IDENTITY, "{what}");
+                let turned = EnvelopeMap::of(&after).unwrap();
+                let off = places.map(|p| turned.map(moved * p).distance(moved * map.map(p))).into_iter().fold(0.0, f64::max);
+                assert!(off < 0.01, "{what}: the contents are {off} pt off");
+            }
+        }
+    }
+}
+
+/// The corner axes, corners and point map of a top object envelope of type in `s`, made with outline
+/// `d` and then set to how files from before the axes hold it.
+fn upright_envelope(s: &mut Session, d: &str) -> NodeId {
+    let t = id_of(&s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Turn", "size": 72})).unwrap());
+    let top = id_of(&s.execute("path.create", &json!({ "d": d })).unwrap());
+    s.execute("select.set", &json!({"ids": [t.0, top.0]})).unwrap();
+    let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
+    let NodeKind::Envelope { kind, .. } = &mut n.kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { corners, axes, .. } = &mut **kind else { panic!("expected a top object envelope") };
+    (*corners, *axes) = (None, None);
+    e
+}
+
+/// An envelope saved before top objects had corner axes looks as it did when art is placed turned to be
+/// drawn, also after a stretch, and its contents turn with it once it is turned by an edit, whichever
+/// way it was turned before.
+#[test]
+fn an_older_top_object_envelope_keeps_its_look_until_it_is_turned() {
+    for d in ["M80 90 L330 120 L300 260 L90 230 Z", "M80 170 C80 60 330 60 330 170 C330 280 80 280 80 170 Z"] {
+        let mut s = session();
+        let e = upright_envelope(&mut s, d);
+        s.execute("object.scale", &json!({"sx": 150, "sy": 80})).unwrap();
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
+        n.transform(Affine::rotate_about(std::f64::consts::PI, Point::new(200.0, 170.0)), false);
+        let placed = node(&s, e);
+        let map = EnvelopeMap::of(&placed).unwrap();
+        // Upright: the top left of the contents, now at the bottom right, is still drawn at the top left.
+        assert!(map.at(0.0, 0.0).x < 200.0 && map.at(0.0, 0.0).y < 170.0, "{d}: {:?}", map.at(0.0, 0.0));
+        s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
+        let turned = node(&s, e);
+        let (b, after) = (turned.geometric_bounds().unwrap(), EnvelopeMap::of(&turned).unwrap());
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.3, 0.6), (1.0, 1.0)] {
+            let was = map.at(u, v);
+            let want = Point::new(b.x0 + b.x1 - was.x, was.y);
+            assert!(after.at(u, v).distance(want) < 0.01, "{d}, ({u}, {v}): {:?}, not {want:?}", after.at(u, v));
+        }
+    }
+}

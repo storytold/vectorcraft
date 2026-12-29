@@ -1676,9 +1676,9 @@ fn images_of_a_type_frame_share_the_outer_image_limit() {
 }
 
 /// The canvas keeps type whose own effects place an image of it as type in the art of an instance with a
-/// raster effect. It outlines the type when the instance reshapes or recolors the art, or passes an effect
-/// on to it, when a group in the art recolors it, when the type has a visible effect on a fill or
-/// stroke that paints, and when the type is a clipping path.
+/// raster effect or a color adjustment, also in a group with one. It outlines the type when the instance
+/// reshapes the art or passes an effect on to it, when the type has a visible effect on a fill or stroke
+/// that paints, when the type is a clipping path, and when recolored type has an inline graphic.
 #[test]
 fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
     if !fonts() {
@@ -1696,16 +1696,26 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
     let mut clipped = Node::group(NodeId(1), vec![member(effects()), member(effects())]);
     let NodeKind::Group { clip, .. } = &mut clipped.kind else { panic!("a group") };
     *clip = true;
+    let mut inline = type_node(2, effects());
+    let NodeKind::Text(t) = &mut inline.kind else { panic!("type") };
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Dot"), Default::default()));
+    let mut own = inline.clone();
+    own.appearance.effects.insert(0, recolor());
+    let own = Node::group(NodeId(1), vec![Arc::new(own)]);
+    let inline = Node::group(NodeId(1), vec![Arc::new(inline)]);
 
     let around = |effects: Vec<Effect>| instance(9, effects).0;
     let shaded = || around(vec![shadow(1.0, 1.0, 0.0)]);
     let cases = [
+        ("a shadow around type with an inline graphic", shaded(), &inline, 1),
+        ("a color adjustment around type with an inline graphic", around(vec![recolor()]), &inline, 0),
+        ("a shadow around type with an inline graphic and a color adjustment", shaded(), &own, 0),
         ("a shadow", shaded(), &art, 1),
         ("a shadow around a clip group", shaded(), &clipped, 1),
         ("a shadow around type without an image", shaded(), &plain, 0),
         ("a shadow on the type's own fill", shaded(), &fill_shadow, 0),
-        ("a shadow around a recolored group", shaded(), &recolored, 0),
-        ("a color adjustment", around(vec![recolor()]), &art, 0),
+        ("a shadow around a recolored group", shaded(), &recolored, 1),
+        ("a color adjustment", around(vec![recolor()]), &art, 1),
         ("a Transform effect", around(vec![transform(json!({"rotate": 30}))]), &art, 0),
         ("an effect of the fill", with_row(shaded(), false, vec![shadow(1.0, 1.0, 0.0)]), &art, 0),
     ];
@@ -1713,6 +1723,74 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
         let mut live = 0;
         crate::canvas_art(None, &n, Some(art)).unwrap().walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::Text(_))));
         assert_eq!(live, kept, "{what}");
+    }
+}
+
+/// The canvas keeps type whose own effects place an image of it as type in the art of a blend with Knockout
+/// Group off, a repeat or an Intertwine group with a raster effect or a color adjustment. It outlines the
+/// type when a Repeater's boundary distorts it and when an envelope bends it, and it outlines type without
+/// such an image.
+#[test]
+fn the_canvas_keeps_type_with_an_image_of_its_own_in_the_art_of_live_objects() {
+    use vectorcraft_doc::Knockout;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+
+    if !fonts() {
+        eprintln!("skipped: built without the default font");
+        return;
+    }
+    let turned: fn() -> Vec<Effect> = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let lettered = |id: u64, effects: Vec<Effect>| {
+        let mut n = type_node(id, effects);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        Arc::new(n)
+    };
+    let around = |kind: NodeKind, effects: Vec<Effect>| {
+        let mut n = Node::new(NodeId(1), kind);
+        n.appearance.effects = effects;
+        // The canvas draws a blend that knocks out from its steps, not from this art.
+        n.knockout = Knockout::Off;
+        n
+    };
+    let blend = |effects: fn() -> Vec<Effect>| NodeKind::Blend {
+        children: vec![lettered(2, effects()), lettered(3, effects())],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+    };
+    let shaded = |kind: NodeKind| around(kind, vec![shadow(1.0, 1.0, 0.0)]);
+    let boundary = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+    let mut repeater = RepeatSpec::repeater(vec![lettered(2, turned())], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![transform(json!({"moveH": 20}))] }));
+    let envelope = NodeKind::Envelope {
+        content: vec![lettered(2, turned())],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: EnvelopeOptions::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let recolored = |kind: NodeKind| around(kind, vec![fx("adjust.brightnessContrast", json!({"brightness": 50}))]);
+    let repeat = || NodeKind::Repeat(RepeatSpec::grid(vec![lettered(2, turned())], 20.0, 20.0));
+    let intertwine = || NodeKind::Intertwine { children: vec![lettered(2, turned()), lettered(3, turned())] };
+    let cases = [
+        ("a blend", shaded(blend(turned)), true),
+        ("a repeat", shaded(repeat()), true),
+        ("an Intertwine group", shaded(intertwine()), true),
+        ("a recolored blend", recolored(blend(turned)), true),
+        ("a recolored repeat", recolored(repeat()), true),
+        ("a recolored Intertwine group", recolored(intertwine()), true),
+        ("a blend of type without an image", shaded(blend(Vec::new)), false),
+        ("a distorted Repeater", shaded(NodeKind::Repeat(repeater)), false),
+        ("an envelope", shaded(envelope), false),
+    ];
+    for (what, n, kept) in cases {
+        let art = crate::canvas_art(None, &n, None).unwrap();
+        let mut live = 0;
+        art.walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::Text(_))));
+        assert_eq!((live > 0, paths_in(&art) > 0), (kept, !kept), "{what}: {live} type objects");
     }
 }
 

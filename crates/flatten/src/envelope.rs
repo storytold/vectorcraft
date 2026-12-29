@@ -112,7 +112,7 @@ pub fn keep_own_look(d: &Document, n: &Node, g: &mut Node, enclosing: bool) {
 /// ([`Node::members_knock_out`])?
 pub fn in_knockout_group(d: &Document, id: NodeId) -> bool {
     let around = d.ancestry(id).unwrap_or_default();
-    around.iter().filter(|a| **a != id).filter_map(|a| d.node(*a)).fold(d.page_knockout, |enclosing, n| n.members_knock_out(enclosing))
+    around.iter().filter(|a| **a != id).filter_map(|a| d.node(*a)).fold(d.in_knockout_page(id), |enclosing, n| n.members_knock_out(enclosing))
 }
 
 /// The Knockout Group that the groups replacing the live objects in `n` which `expands` picks need
