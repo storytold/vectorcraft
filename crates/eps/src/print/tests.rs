@@ -2382,16 +2382,21 @@ fn the_colors_of_a_brush_in_an_overprinting_pattern_cover_each_other() {
         let look = Appearance::basic(paint, Paint::None, 0.0);
         Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, y0, 30.0, y1)), look))
     };
-    // How the brush is colored, the stroke's paint, those of the art and of the band over it, and the band's ink.
+    // How the brush and the stroke's own options color it, the stroke's paint, those of the art and of the
+    // band over it, and the band's ink.
+    let shades = || (cmyk(1.0, 0.0, 0.0), cmyk(0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0), "Black");
     let brushes = [
-        (Colorization::None, cmyk(0.0, 0.0, 1.0), cmyk(1.0, 0.0, 0.0), cmyk(0.0, 1.0, 0.0), "Magenta"),
-        (Colorization::TintsAndShades, cmyk(1.0, 0.0, 0.0), cmyk(0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0), "Black"),
+        (Colorization::None, None, (cmyk(0.0, 0.0, 1.0), cmyk(1.0, 0.0, 0.0), cmyk(0.0, 1.0, 0.0), "Magenta")),
+        (Colorization::TintsAndShades, None, shades()),
+        (Colorization::None, Some(serde_json::json!({"method": "tintsAndShades"})), shades()),
     ];
-    for (colorization, paint, below, above, own) in brushes {
+    for (colorization, option, (paint, below, above, own)) in brushes {
+        let case = format!("{colorization:?}, {option:?}");
         let art = Node::group(NodeId(0), vec![band(0.0, 16.0, below), band(5.0, 11.0, above)]);
         let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, colorization, ..Default::default() }) };
         let mut look = Appearance::basic(Paint::None, paint, 1.0);
         look.stroke_mut().unwrap().brush = Some("Ribbon".into());
+        look.stroke_mut().unwrap().brush_options.extend(option.map(|o| ("colorization".to_owned(), o)));
         let line = Node::path(NodeId(0), shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look);
         let mut d = over(None, &[overprinting(Paint::Pattern { pattern: "Brushed".into(), xf: Affine::IDENTITY }, Paint::None)]);
         store(&mut d, &[ribbon]);
@@ -2402,7 +2407,7 @@ fn the_colors_of_a_brush_in_an_overprinting_pattern_cover_each_other() {
             for (ink, middle, beside) in [("Cyan", 253..=255, 0..=2), (own, 0..=2, 253..=255)] {
                 let (_, printed) = plate_of(&d, ink, level);
                 let got = (printed.over_white(100, 60)[0], printed.over_white(100, 54)[0]);
-                assert!(middle.contains(&got.0) && beside.contains(&got.1), "{colorization:?}, {ink}, {level:?}: {got:?}");
+                assert!(middle.contains(&got.0) && beside.contains(&got.1), "{case}, {ink}, {level:?}: {got:?}");
             }
         }
     }

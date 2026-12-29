@@ -315,7 +315,9 @@ impl Scene<'_> {
         let settled = self.in_rip && st.overprint;
         // Shades and shifted hues of the plate's gray can be one color where those of the stroke's own paint
         // aren't.
-        let by_hue = self.tiles_keep_below && matches!(brush.kind.colorization(), Colorization::TintsAndShades | Colorization::HueShift { .. });
+        let own = Some(&st.brush_options).filter(|o| self.tiles_keep_below && !o.is_empty()).and_then(|o| brush.with_stroke_options(o).ok());
+        let colorization = own.as_ref().unwrap_or(brush).kind.colorization();
+        let by_hue = self.tiles_keep_below && matches!(colorization, Colorization::TintsAndShades | Colorization::HueShift { .. });
         let given = st.plate_source.as_deref().filter(|_| by_hue).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let mut left = MAX_SEARCHED_TILE_OBJECTS.saturating_sub(found.visited);
         let art = vectorcraft_brush::stroke_pieces_within(self.doc, brush, path, given.as_ref().unwrap_or(st), &mut left);
