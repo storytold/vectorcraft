@@ -2927,6 +2927,19 @@ impl ClipBoundary {
         near.into_iter().map(|i| &self.segments[i].1)
     }
 
+    /// Uses the same winding as fill containment on the closed path.
+    fn fills(&self, p: Point) -> bool {
+        let Some(bounds) = self.bounds else { return false };
+        // Allow for rounding when kurbo splits a segment at its extrema.
+        let pad = 32.0 * f64::EPSILON * bounds.y0.abs().max(bounds.y1.abs()).max(p.y.abs());
+        let level = Rect::new(bounds.x0, p.y - pad, bounds.x1, p.y + pad);
+        let winding = BezPath::from_path_segments(self.segments_in(level).copied()).winding(p);
+        match self.rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        }
+    }
+
     /// Is `p` in the filled area ([`fill_contains`]) or on its effective boundary
     /// ([`point_on_effective_boundary`])? Only the segments level with `p` and not right of it are measured:
     /// no other one winds round `p` or passes through it.
@@ -2988,25 +3001,25 @@ impl PreparedClip {
 
     /// The stretches of `seg` that lie in this clipping region, as [`PreparedClipPart::visible_ranges`]
     /// gives them.
-    fn visible_ranges(&self, seg: &PathSeg) -> Vec<(f64, f64)> {
-        fn of(area: &ClipArea<PreparedClipPart>, seg: &PathSeg) -> Vec<(f64, f64)> {
+    fn visible_ranges(&self, seg: &PathSeg, include_boundary: bool) -> Vec<(f64, f64)> {
+        fn of(area: &ClipArea<PreparedClipPart>, seg: &PathSeg, include_boundary: bool) -> Vec<(f64, f64)> {
             match area {
-                ClipArea::Shapes(part) => part.visible_ranges(seg),
-                ClipArea::Union(areas) => joined_ranges(areas.iter().flat_map(|area| of(area, seg)).collect(), PARAM_TIE),
+                ClipArea::Shapes(part) => part.visible_ranges(seg, include_boundary),
+                ClipArea::Union(areas) => joined_ranges(areas.iter().flat_map(|area| of(area, seg, include_boundary)).collect(), PARAM_TIE),
                 ClipArea::Overlap(areas) => {
                     let Some((first, others)) = areas.split_first() else { return vec![] };
-                    let mut shown = of(first, seg);
+                    let mut shown = of(first, seg, include_boundary);
                     for area in others {
                         if shown.is_empty() {
                             break;
                         }
-                        shown = overlaps(&shown, &of(area, seg));
+                        shown = overlaps(&shown, &of(area, seg, include_boundary));
                     }
                     shown
                 }
             }
         }
-        of(&self.area, seg)
+        of(&self.area, seg, include_boundary)
     }
 }
 
@@ -3043,9 +3056,9 @@ impl PreparedClipPart {
         self.boundaries().iter().filter_map(|b| b.bounds).any(|b| boxes_meet(b, r))
     }
 
-    /// The stretches of `seg` in a filled area or along its effective boundary, as ranges of its
-    /// parameter, ascending and apart from each other. Where it only touches one is no stretch.
-    fn visible_ranges(&self, seg: &PathSeg) -> Vec<(f64, f64)> {
+    /// The ranges of `seg` in the filled areas, including their effective boundaries when
+    /// `include_boundary` is true.
+    fn visible_ranges(&self, seg: &PathSeg, include_boundary: bool) -> Vec<(f64, f64)> {
         let reach = control_box(seg).inflate(1e-6, 1e-6);
         let mut shown: Vec<(f64, f64)> = vec![];
         for boundary in self.boundaries() {
@@ -3064,7 +3077,10 @@ impl PreparedClipPart {
                 *last = 1.0;
             }
             let stretches = at.iter().zip(at.iter().skip(1)).map(|(a, b)| (*a, *b));
-            shown.extend(stretches.filter(|(a, b)| boundary.shows(seg.eval(0.5 * (a + b)))));
+            shown.extend(stretches.filter(|(a, b)| {
+                let p = seg.eval(0.5 * (a + b));
+                if include_boundary { boundary.shows(p) } else { boundary.fills(p) }
+            }));
         }
         joined_ranges(shown, PARAM_TIE)
     }
@@ -3303,6 +3319,17 @@ impl AncestorClips {
     /// The pieces of `seg` that [`Self::clip_segment`] gives, as ranges of the segment's parameter:
     /// [`WHOLE_SEGMENT`] alone when all of it shows.
     pub fn shown_ranges(&self, seg: &PathSeg) -> Vec<(f64, f64)> {
+        self.ranges(seg, true)
+    }
+
+    /// The parameter ranges of `seg` inside the filled areas of every mask, using the same point
+    /// rule as [`Self::contains`].
+    pub fn filled_ranges(&self, seg: &PathSeg) -> Vec<(f64, f64)> {
+        self.ranges(seg, false)
+    }
+
+    /// Intersects the ranges that each mask shows along `seg`.
+    fn ranges(&self, seg: &PathSeg, include_boundary: bool) -> Vec<(f64, f64)> {
         if self.0.is_empty() {
             return vec![WHOLE_SEGMENT];
         }
@@ -3311,7 +3338,7 @@ impl AncestorClips {
         }
         let mut shown = vec![WHOLE_SEGMENT];
         for clip in &self.0 {
-            shown = overlaps(&shown, &clip.visible_ranges(seg));
+            shown = overlaps(&shown, &clip.visible_ranges(seg, include_boundary));
             if shown.is_empty() {
                 break;
             }

@@ -394,8 +394,7 @@ impl BuilderMap {
                     ts.extend(seg.intersect_line(line).iter().map(|x| x.line_t).filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0));
                 }
             }
-            let n = ((len / (tol / 2.0).max(1e-3)).ceil() as usize).min(4000);
-            ts.extend((1..n).map(|k| k as f64 / n as f64));
+            ts.extend(tolerance_steps(len, tol));
             ts.sort_by(f64::total_cmp);
         }
         ts.into_iter().map(|t| a.lerp(b, t)).collect()
@@ -771,6 +770,13 @@ pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
         }
     }
     roots.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The places along a line `len` long, as fractions of it, that divide it into steps of `piece_tol / 2` or
+/// less, at most 4,000 of them, without its ends: where [`BuilderMap::hits_along`] tests for pieces close by.
+pub fn tolerance_steps(len: f64, piece_tol: f64) -> impl Iterator<Item = f64> {
+    let n = ((len / (piece_tol / 2.0).max(1e-3)).ceil() as usize).min(4000);
+    (1..n).map(move |k| k as f64 / n as f64)
 }
 
 /// Sample points along a polyline every `step` units (always including the vertices).

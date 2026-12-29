@@ -146,7 +146,7 @@ pub(super) mod tests {
     use vectorcraft_doc::geom::path::with_anchor_budget;
     use vectorcraft_doc::node::with_node_budget;
 
-    use super::super::{cmx_opens_whole, cmx_opens_within, cmx_pages_open_whole};
+    use super::super::{CmxPages, cmx_opens_whole, cmx_opens_within, cmx_pages_opened};
     use super::*;
 
     fn outline(behind_fill: bool) -> cd::Outline {
@@ -265,7 +265,7 @@ pub(super) mod tests {
         for (pages, width, layers, whole) in
             [(2, 150_000.0, 1, true), (30, 150_000.0, 1, false), (1, 100.0, max_layers + 1, false), (2, 100.0, max_layers / 2 + 1, true)]
         {
-            assert_eq!(cmx_pages_open_whole(drawing_of(pages, width, layers)), whole, "{pages} pages of {width} pt, {layers} layers");
+            assert_eq!(cmx_pages_opened(drawing_of(pages, width, layers)).whole, whole, "{pages} pages of {width} pt, {layers} layers");
         }
     }
 
@@ -291,7 +291,7 @@ pub(super) mod tests {
             let mut b = Builder::new();
             b.document(&craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap());
             assert_eq!(b.notes.contains(&Warning::TooDeep), !whole, "the import of {pages} pages of {width} pt, a line at {x}");
-            assert_eq!(cmx_pages_open_whole(d), whole, "{pages} pages of {width} pt, a line at {x}");
+            assert_eq!(cmx_pages_opened(d).whole, whole, "{pages} pages of {width} pt, a line at {x}");
         }
     }
 
@@ -305,7 +305,35 @@ pub(super) mod tests {
             let mut b = Builder::new();
             assert_eq!(b.document(&drawing_at(x, grouped)).artboards.len(), 25);
             assert_eq!(b.notes.contains(&Warning::TooDeep), !whole, "the import at {x}, grouped: {grouped}");
-            assert_eq!(cmx_pages_open_whole(drawing_at(x, grouped)), whole, "{x}, grouped: {grouped}");
+            assert_eq!(cmx_pages_opened(drawing_at(x, grouped)).whole, whole, "{x}, grouped: {grouped}");
+        }
+    }
+
+    /// A page side past the shortest or longest one opens at another length than the file gives, and is
+    /// found also when art is left out. A side that the file rounds to the shortest one is not.
+    #[test]
+    fn page_sides_past_the_limits_are_found_as_the_file_holds_them() {
+        for (pages, width, x, whole, resized) in [
+            (1, 1.0, 0.0, true, false),
+            // 3,527.5 units, which the file holds as 3,528, more than 1 pt.
+            (1, 0.9999212598425197, 0.0, true, false),
+            (1, 0.5, 0.0, true, true),
+            (1, 163_830.0, 0.0, true, false),
+            (1, 163_831.0, 0.0, true, true),
+            (24, 163_831.0, 160_000.0, false, true),
+        ] {
+            let d = pages_with_a_line(pages, width, x, false);
+            // Pages without a size of their own take the drawing's.
+            let mut inherited = d.clone();
+            inherited.page_size = Some((width, 100.0));
+            inherited.pages.iter_mut().for_each(|p| p.size = None);
+            for drawing in [d, inherited] {
+                let bytes = craft_cdr::write_cmx(&drawing, craft_cdr::Limits::default()).unwrap().bytes;
+                let mut b = Builder::new();
+                b.document(&craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap());
+                assert_eq!(b.pages_cut || b.pages_enlarged, resized, "the import of {pages} pages of {width} pt");
+                assert_eq!(cmx_pages_opened(drawing), CmxPages { whole, resized }, "{pages} pages of {width} pt, a line at {x}");
+            }
         }
     }
 
