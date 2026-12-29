@@ -95,6 +95,8 @@ struct Ink {
     name: String,
     /// It is a spot ink: neither a process plate nor a named process color.
     spot: bool,
+    /// It is given in its RGB form ([`ink`]).
+    in_rgb: bool,
     /// The swatch that a corner in this ink alone is linked to ([`linked_name`]).
     link: Option<Arc<str>>,
 }
@@ -129,7 +131,8 @@ impl Ink {
             Some("Process") => false,
             _ => !PROCESS_PLATES.contains(&name.as_str()),
         };
-        Some(Ink { color: ink(a, names)?, name, spot, link: linked_name(a, names).map(Arc::from) })
+        let in_rgb = a.iter().any(|v| matches!(v, V::Name(_)) && v.text().as_deref() == Some("DeviceRGB"));
+        Some(Ink { color: ink(a, names)?, name, spot, in_rgb, link: linked_name(a, names).map(Arc::from) })
     }
 }
 
@@ -309,6 +312,8 @@ pub(super) struct MeshReader {
     pub named: Vec<Named>,
     /// The names in [`Self::named`].
     linked: HashSet<Arc<str>>,
+    /// The names of the inks given in their RGB form that corners link to.
+    pub in_rgb: HashSet<Arc<str>>,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
@@ -354,6 +359,9 @@ impl MeshReader {
                             if !self.links_dropped && (self.named_inks | self.pending_named_inks) & bit == 0 {
                                 self.pending_named_inks |= bit;
                                 self.pending_named.push((name.clone(), ink.color, ink.spot));
+                                if ink.in_rgb {
+                                    self.in_rgb.insert(name.clone());
+                                }
                             }
                             Some((name, tint))
                         });
@@ -615,15 +623,17 @@ fn same_color(a: &Color, b: &Color) -> bool {
 }
 
 /// Give the points of `meshes` that show a tint below 100% of a spot ink the tint of the RGB color that
-/// the file defines the ink in ([`Names::tint_source`]). `named`: the named colors of the meshes, of
+/// the file defines the ink in ([`Names::tint_source`]), when the mesh gives the ink in its RGB form too
+/// (`in_rgb`): one that gives the ink in CMYK has CMYK tints. `named`: the named colors of the meshes, of
 /// which global process colors keep their tints.
-pub(super) fn show_tints<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &[Named], names: &Names) {
-    if names.sources.is_empty() {
+pub(super) fn show_tints<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, (named, in_rgb): (&[Named], &HashSet<Arc<str>>), names: &Names) {
+    if names.sources.is_empty() || in_rgb.is_empty() {
         return;
     }
     let process: HashSet<&str> = named.iter().filter(|n| !n.spot).map(|n| n.name.as_str()).collect();
     for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points).filter(|p| p.tint < 1.0) {
-        if let Some(source) = p.swatch.as_deref().filter(|name| !process.contains(name)).and_then(|name| names.tint_source(name))
+        if let Some(source) =
+            p.swatch.as_deref().filter(|name| in_rgb.contains(*name) && !process.contains(name)).and_then(|name| names.tint_source(name))
             && same_color(&p.color, &source.shown.tinted(p.tint))
         {
             p.color = source.ink.tinted(p.tint);

@@ -459,14 +459,15 @@ impl Builder {
             let blob = ImageBlob { mime: PROXY_MIME.into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() };
             self.doc.images.insert(key.clone(), blob);
         }
-        if image.transparent || image.color.is_some_and(not_black) {
-            self.warn("a linked image has a color or see-through white in the drawing, which a black-and-white or gray image does not show");
-        }
         let xf = place * Affine::scale(1.0 / f64::from(MISSING_SIDE));
         // The file is looked for beside the drawing too.
         let link = Some(LinkInfo { relative: Some(file.name.clone()), ..LinkInfo::new(path) });
         let object = ImageObject { key, width: MISSING_SIDE, height: MISSING_SIDE, xf, link, placement: Default::default(), pixels: None };
-        Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
+        let mut node = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)));
+        // The placeholder does not show the color. `cmd::links` takes it off when the file turns out
+        // not to be black-and-white or gray.
+        self.colorize(&mut node, image, false);
+        Ok(Arc::new(node))
     }
 
     /// `file` decoded within what is left of [`IMAGE_BYTES`].
@@ -856,10 +857,6 @@ fn unit_square_of(part: Rect) -> Affine {
     Affine::scale_non_uniform(1.0 / part.width(), 1.0 / part.height()) * Affine::translate(-part.origin().to_vec2())
 }
 
-fn not_black(c: Rgba) -> bool {
-    c.r > 0.0 || c.g > 0.0 || c.b > 0.0
-}
-
 /// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
 fn draws_nothing(n: &Node) -> bool {
     match &n.kind {
@@ -920,7 +917,7 @@ fn shown_level(rgb: [u8; 3]) -> u8 {
 }
 
 /// Whether the picture's header says it is black-and-white or gray, or gives it a palette of grays.
-fn is_gray(file: &[u8]) -> bool {
+pub fn is_gray(file: &[u8]) -> bool {
     use craft_image_codecs::RasterColorType as T;
     if psdread::is_psd(file) {
         return psdread::is_gray(file);
@@ -1405,14 +1402,22 @@ mod tests {
     }
 
     #[test]
-    fn a_color_or_see_through_white_given_to_a_linked_image_is_reported() {
-        for (color, transparent, warned) in
-            [(None, false, 0), (Some(BLACK), false, 0), (Some(RED), false, 1), (None, true, 1), (Some(BLACK), true, 1), (Some(RED), true, 1)]
-        {
+    fn a_linked_image_keeps_the_color_and_see_through_white_for_its_file() {
+        for (given, transparent, kept) in [
+            (None, false, None),
+            (Some(BLACK), false, Some(BLACK)),
+            (Some(RED), false, Some(RED)),
+            (None, true, Some(BLACK)),
+            (Some(RED), true, Some(RED)),
+        ] {
+            let case = format!("{given:?}, transparent {transparent}");
             let mut builder = Builder::new(Document::new(100.0, 80.0));
-            let node = builder.image(&fh::Image { color, transparent, ..linked("logo.tif", None) }).unwrap();
-            assert!(node.extras().colorize.is_none());
-            assert_eq!(builder.warnings.len(), warned, "{color:?}, transparent {transparent}: {:?}", builder.warnings);
+            let node = builder.image(&fh::Image { color: given, transparent, ..linked("logo.tif", None) }).unwrap();
+            assert_eq!(node.extras().colorize.as_deref(), kept.map(|c| Paint::solid(color(c))).as_ref(), "{case}");
+            assert_eq!(node.extras().colorize_opaque, !transparent, "{case}");
+            assert!(builder.warnings.is_empty(), "{case}: {:?}", builder.warnings);
+            let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+            assert!(!builder.doc.images[&picture.key].takes_colorize(), "{case}: the placeholder keeps its own look");
         }
     }
 
