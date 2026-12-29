@@ -158,6 +158,7 @@ impl Exporter<'_> {
                         }
                         Cow::Owned(left)
                     }
+                    None if fill.is_none() => Cow::Borrowed(outlined.fill()),
                     None => Cow::Borrowed(outlined.fill_with_stroke()),
                 };
                 let style = (1.0, BlendMode::Normal, overprint);

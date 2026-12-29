@@ -29,6 +29,7 @@ fn extras_are_written_flat_in_order() {
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
         e.pixel_aligned = true;
         e.warp_piece = true;
+        e.warp_outline = Some([[-0.125, 0.0], [0.5, 0.0], [0.5, 0.75]]);
         e.clip_pieces = true;
     }
     /// The top-level keys of a JSON object, in the order written.
@@ -82,6 +83,7 @@ fn extras_are_written_flat_in_order() {
         "envelope_edit_margin",
         "pixel_aligned",
         "warp_piece",
+        "warp_outline",
         "clip_pieces",
     ];
     assert_eq!(keys, order);
@@ -3096,6 +3098,21 @@ fn automatic_layer_names_read_the_previous_wire_key() {
     let saved = serde_json::to_value(read).unwrap();
     assert_eq!(saved["auto_layer_name"], 1);
     assert!(saved.get("eps_page_layer").is_none());
+}
+
+/// A number too large for the stored type reads as infinity, which a saved file can't hold.
+#[test]
+fn extras_leave_out_numbers_that_are_not_finite() {
+    let group = serde_json::to_value(Node::group(NodeId(1), vec![])).unwrap();
+    for (key, value) in [
+        ("warp_outline", serde_json::json!([[0.0, 0.0], [1e39, 0.0], [0.5, 0.75]])),
+        ("envelope_edit_margin", serde_json::json!([0.5, 0.5, 1e39, 0.25])),
+    ] {
+        let mut wire = group.clone();
+        wire.as_object_mut().unwrap().insert(key.into(), value);
+        let read: Node = serde_json::from_value(wire).unwrap();
+        assert!(serde_json::to_value(read).unwrap().get(key).is_none(), "{key}");
+    }
 }
 
 /// Frame effects remain background artwork while character pieces omit the frame.

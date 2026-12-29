@@ -301,7 +301,7 @@
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
 //! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
 //! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
-//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects,
+//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
 //! instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
 //! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
 //! instances that stretch symbols painted with freeform gradients or turn them by other than quarter
@@ -667,6 +667,7 @@ fn export_held_inner(
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
         _ => writer::ExpandedType::new(),
     };
+    let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
     if let Some(b) = &baked {
         let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
         unstyled_warps |= copied;
@@ -689,6 +690,13 @@ fn export_held_inner(
         symbol_styled.retain(|name, _| !left_out.contains(name));
         unbaked_type.retain(|name, _| !left_out.contains(name));
         unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));
+    }
+    // A definition's guides are told by the box of the art it holds, and an instance is placed, and
+    // measured, by the box that the canvas cuts: that of the art before baking.
+    let outlined = |n: &Node| writer::outlined_stroke(n, o.version);
+    let symbol_grids = crate::symbol_guides::grids(baked.as_ref().unwrap_or(doc), &symbol_cuts, &outlined);
+    if let Some(baked) = &mut baked {
+        baked.keep_slice_boxes_of(doc);
     }
     let links = writer::style_links(&unbaked);
     // The meshes the document holds, before baking copies them.
@@ -728,10 +736,11 @@ fn export_held_inner(
         }
         d
     });
+    let shaped_symbols = writer::ShapedSymbols::of(live);
     let mut file_blends = writer::FileBlends::default();
     let (mut full_size_symbols, mut full_size) = (HashSet::new(), HashMap::new());
     if scale != 1.0 {
-        full_size_symbols = writer::symbols_at_full_size(doc, &mut file_blends);
+        full_size_symbols = writer::symbols_at_full_size(doc, &shaped_symbols.bakeable().collect(), &mut file_blends);
         full_size = writer::counted_at_full_size(doc, &doc.layers, &full_size_symbols, &mut file_blends, 1.0 / scale);
     }
     // Symbols are defined at their own size, whatever the canvas.
@@ -769,7 +778,8 @@ fn export_held_inner(
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.live = live;
-    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
+    w.shaped_symbols = shaped_symbols;
+    w.symbol_grids = symbol_grids;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
@@ -779,6 +789,9 @@ fn export_held_inner(
     w.image_effects = image_effects;
     w.images_crowded = crowded;
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
+    if type_outlined {
+        w.warn(writer::TYPE);
+    }
     w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
