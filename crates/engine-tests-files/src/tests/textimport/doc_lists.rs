@@ -216,6 +216,84 @@ fn doc_list_markers_in_table_cells_are_text() {
     assert_eq!(warnings, [TABLES]);
 }
 
+/// The second cell is empty and lacks `sprmPFInTable`. Its cell mark puts it in the table.
+#[test]
+fn doc_list_marker_of_a_cell_that_only_its_mark_puts_in_the_table_is_text() {
+    let cell = |props: Vec<u8>| [props, prls(&[(0x2416, &[1])])].concat();
+    let paras = [cell(item(1, 0)), item(1, 0), cell(prls(&[(0x2417, &[1])])), item(1, 0)];
+    let (t, _) = place(&mut session(), &document("a\u{7}\u{7}\u{7}c\r", &paras, &[nested()], &[(0, vec![])]));
+    assert_eq!(shown(&t), ["|1. a\t2.", "3.|c"]);
+    assert_eq!(indents(&t), [(0.0, 0.0), (36.0, -18.0)]);
+    // A hidden mark ends no cell, so the text goes on in the line of a list.
+    let mut hidden = document("a\u{7}b\r", &[item(1, 0), item(1, 0)], &[nested()], &[(0, vec![])]);
+    hidden.chpx = vec![(1, 2, prls(&[(0x083C, &[1])]))];
+    let (t, warnings) = place(&mut session(), &hidden);
+    assert_eq!(shown(&t), ["1.|ab"]);
+    assert_eq!(indents(&t), [(36.0, -18.0)]);
+    assert_eq!(warnings, [""; 0]);
+}
+
+/// A hidden marker still counts, and the text of its paragraph starts at the start indent.
+#[test]
+fn doc_list_markers_that_are_hidden_are_counted_and_left_out() {
+    let hidden = Lvl { chpx: prls(&[(0x083C, &[1])]), ..Lvl::new(DECIMAL, "\0.", 720) };
+    let levels = vec![hidden, Lvl::new(DECIMAL, "\0.\u{1}", 1440)];
+    let paras = [item(1, 0), item(1, 1), item(1, 0), item(1, 1)];
+    let (t, warnings) = place(&mut session(), &document("a\rb\rc\rd\r", &paras, &[levels], &[(0, vec![])]));
+    assert_eq!(shown(&t), ["|a", "|1.1\tb", "|c", "|2.1\td"]);
+    assert_eq!(indents(&t), [(36.0, 0.0), (72.0, -18.0), (36.0, 0.0), (72.0, -18.0)]);
+    assert_eq!(warnings, [""; 0]);
+}
+
+/// A right-aligned marker (`jc` 2) ends where the first line starts, so the line starts its width earlier.
+#[test]
+fn doc_right_aligned_list_markers_end_where_the_first_line_starts() {
+    let right = |text: &'static str| vec![Lvl { flags: 2, ..Lvl::new(DECIMAL, text, 720) }];
+    let lists = [vec![Lvl::new(DECIMAL, "\0.", 720)], right("\0."), right("\0)")];
+    let overrides = [(0, vec![]), (1, vec![]), (2, vec![])];
+    let (t, _) = place(&mut session(), &document("a\rb\rc\r", &[item(1, 0), item(2, 0), item(3, 0)], &lists, &overrides));
+    assert_eq!(shown(&t), ["1.|a", "1.|b", "|1)\tc"]);
+    let starts: Vec<(f64, bool)> = indents(&t).into_iter().map(|(start, first)| (start, first < -18.0)).collect();
+    assert_eq!(starts, [(36.0, false), (36.0, true), (36.0, true)]);
+}
+
+/// The start indent of a right-to-left paragraph is at its right. A marker placed as text has a space after
+/// it there, and its line doesn't hang.
+#[test]
+fn doc_list_markers_of_right_to_left_paragraphs() {
+    let level = |text: &'static str| {
+        let papx = prls(&[(0x845E, &720i16.to_le_bytes()), (0x8411, &(-360i16).to_le_bytes())]);
+        vec![Lvl { papx, ..Lvl::new(DECIMAL, text, 720) }]
+    };
+    let rtl = |ilfo: i16| [item(ilfo, 0), prls(&[(0x2441, &[1])])].concat();
+    let doc = document("a\rb\r", &[rtl(1), rtl(2)], &[level("\0."), level("\0)")], &[(0, vec![]), (1, vec![])]);
+    let (t, _) = place(&mut session(), &doc);
+    assert_eq!(shown(&t), ["1.|a", "|1) b"]);
+    // A list paragraph measures its left indent from the right.
+    assert_eq!(indents(&t), [(36.0, -18.0), (0.0, 0.0)]);
+    let paras = t.paragraph_styles();
+    assert_eq!(paras.iter().map(|p| p.right_indent).collect::<Vec<_>>(), [0.0, 36.0]);
+    let to_left = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    assert_eq!(paras.iter().map(|p| p.direction).collect::<Vec<_>>(), [to_left, to_left]);
+}
+
+/// A list draws its number in the font of the line's first character. When that is a symbol font and the
+/// marker's font is another one, the number is text. A bullet stays a list bullet.
+#[test]
+fn doc_list_numbers_before_text_in_a_symbol_font_are_text() {
+    let symbol = || prls(&[(0x4A4F, &[1, 0])]);
+    let rows = [
+        ("text in Symbol", DECIMAL, "\0.", 1, "|1.\ta"),
+        ("text and mark in Symbol", DECIMAL, "\0.", 2, "1.|a"),
+        ("bullet", BULLET, "\u{2022}", 1, "\u{2022}|a"),
+    ];
+    for (what, format, text, symbols, expected) in rows {
+        let doc = document("a\r", &[item(1, 0)], &[vec![Lvl::new(format, text, 720)]], &[(0, vec![])]);
+        let doc = Word97 { chpx: vec![(0, symbols, symbol())], ..doc };
+        assert_eq!(shown(&place(&mut session(), &doc).0), [expected], "{what}");
+    }
+}
+
 #[test]
 fn doc_list_markers_come_once_in_a_line_and_not_after_a_line_break() {
     let paras = [item(1, 0), item(1, 0), item(1, 0), item(1, 0)];
@@ -261,6 +339,9 @@ fn doc_lists_that_cant_be_read_leave_the_text_without_markers() {
         ("no override", missing),
         ("no list", other_list),
         ("no level", past_levels),
+        // A list has nine levels, 0 to 8.
+        ("level 9", document("a\r", &[item(1, 9)], &[nested()], &[(0, vec![])])),
+        ("level 11", document("a\r", &[item(1, 11)], &[nested()], &[(0, vec![])])),
     ];
     for (what, doc) in docs {
         let (t, warnings) = place(&mut session(), &doc);
@@ -296,7 +377,7 @@ fn doc_text_that_goes_back_to_a_style_with_a_font_level_change_has_the_warning()
 /// warning; a size given after them replaces what they did.
 #[test]
 fn doc_font_level_changes_that_are_left_out_have_a_warning() {
-    let rows: [(&str, Vec<u8>, f64, bool); 9] = [
+    let rows: [(&str, Vec<u8>, f64, bool); _] = [
         ("a level up", prls(&[(0x2A44, &[1])]), 12.0, true),
         ("no level", prls(&[(0x2A44, &[0])]), 12.0, false),
         ("a level up, then a size", prls(&[(0x2A44, &[1]), (0x4A43, &[30, 0])]), 15.0, false),

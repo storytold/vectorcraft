@@ -1871,7 +1871,7 @@ impl<'a> Reader<'a> {
             {
                 let key = (run_at(chpx, ch.1), ch.3);
                 let mark = self.chars(key, &base, (chpx, &mut directs), prl_left, cmd)?;
-                self.set_mark(mark);
+                self.set_mark(ch.0, mark);
                 last_mark = Some((key, mark));
             }
             for (k, ch) in segment.iter().enumerate() {

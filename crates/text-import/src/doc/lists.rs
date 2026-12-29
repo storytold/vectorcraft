@@ -383,8 +383,8 @@ impl Items {
 
 impl Reader<'_> {
     /// Starts to read a paragraph with formatting `para`, whose text has the formatting `base` before any of
-    /// its own. True: it is in a list, and [`Self::set_mark`] gives the formatting of its mark.
-    pub(super) fn begin_paragraph(&mut self, mut para: Para, base: Chars) -> bool {
+    /// its own. True: it is in a list, and [`Self::set_mark`] gives its mark.
+    pub(super) fn begin_paragraph(&mut self, para: Para, base: Chars) -> bool {
         let joined = std::mem::take(&mut self.items.joined);
         // A covered cell's paragraphs aren't placed, and a row's mark is no paragraph.
         let counted = !self.cells.cover(self.at) && !para.row_end;
@@ -397,17 +397,22 @@ impl Reader<'_> {
             return false;
         }
         let place = self.items.place(&para).filter(|_| counted);
-        if let Some(place) = place.filter(|_| !para.in_table) {
-            self.items.indent(&mut para, place);
-        }
         self.para = para;
         (self.items.numbered, self.items.base, self.items.marked) = (place, base, false);
         place.is_some()
     }
 
-    /// The mark of the paragraph being read is in formatting `mark`.
-    pub(super) fn set_mark(&mut self, mark: Chars) {
+    /// The paragraph being read, which is in a list, ends with the character `c` in formatting `mark`. Outside
+    /// a table it takes the indents of its list level.
+    pub(super) fn set_mark(&mut self, c: char, mark: Chars) {
         self.items.mark = mark;
+        // A paragraph that ends a cell is in a table, also when its properties don't say so. A mark that is
+        // left out ends no cell.
+        let ends_cell = (c == '\u{7}' || self.para.cell_end) && !mark.hidden && !mark.deleted;
+        self.para.in_table |= ends_cell;
+        if let Some(place) = self.items.numbered.filter(|_| !self.para.in_table) {
+            self.items.indent(&mut self.para, place);
+        }
     }
 
     /// Is there text on the line, or in the cell, being written?

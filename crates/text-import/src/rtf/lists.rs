@@ -24,8 +24,9 @@
 //!   right-aligned or right-to-left paragraph.
 //!
 //! A list counts its paragraphs in the document's text and in each footnote and endnote by
-//! themselves, as in a Word document, so a note doesn't change the numbers after it. The lists of a header or footer are its own, and the list tables are not read for it,
-//! so that its markers are those of `\pn`, `\listtext` and `\pntext`.
+//! themselves, as in a Word document, so a note doesn't change the numbers after it. The lists of a
+//! header or footer are its own, and the list tables are not read for it, so that its markers are
+//! those of `\pn`, `\listtext` and `\pntext`.
 //!
 //! The markers of lists are counted, written and placed as those of a Word document are
 //! ([`Lists`](docx::Lists)), and the same limits hold. A file with more than [`text::MAX_TEXT`]
