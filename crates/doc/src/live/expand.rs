@@ -1723,8 +1723,16 @@ pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
     mesh_piece_nodes(m, m.pieces(n))
 }
 
-/// Turn the mesh pieces into filled paths and carry over their source inks.
+/// Turn all the pieces of a mesh into filled paths and carry over their source inks and mesh.
 pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
+    let mut cutting = crate::appearance::Cutting::new(m);
+    let art = cut_piece_nodes(m, pieces, &mut cutting);
+    cutting.finish();
+    art
+}
+
+/// [`mesh_piece_nodes`] for some of the pieces, those that `cutting` has not seen.
+fn cut_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>, cutting: &mut crate::appearance::Cutting) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
     let mut corner_inks = None;
@@ -1757,10 +1765,11 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
                 .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
                 .cloned();
             let mesh_inks = corner_inks.as_ref().and_then(|corners| crate::MeshInks::new(&q.paint, corners, q.uv)).map(Arc::new);
+            let mesh_source = cutting.piece(&q.paint, q.opacity);
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(q.paint);
             fl.source_inks = sources.clone();
-            fl.mesh_inks = mesh_inks;
+            (fl.mesh_inks, fl.mesh_source) = (mesh_inks, mesh_source);
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);
@@ -1819,7 +1828,9 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             const SUBDIVISION: usize = 8;
             if let Some(reserve) = hooks.reserve {
                 let mut art = Vec::new();
-                let complete = m.try_piece_patches(SUBDIVISION, reserve, |pieces| art.extend(mesh_piece_nodes(m, pieces)));
+                let mut cutting = crate::appearance::Cutting::new(m);
+                let complete = m.try_piece_patches(SUBDIVISION, reserve, |pieces| art.extend(cut_piece_nodes(m, pieces, &mut cutting)));
+                cutting.finish();
                 return if complete { art } else { vec![] };
             }
             mesh_quad_nodes(m, SUBDIVISION)
