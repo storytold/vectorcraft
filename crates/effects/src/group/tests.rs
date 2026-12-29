@@ -3061,8 +3061,8 @@ fn doc_with_nested_symbols() -> Document {
 }
 
 /// An Offset Path and a Warp of a group reshape the art of a symbol instance without effects of its own,
-/// at any depth of symbols and groups, as they reshape that art placed in the group. A symbol in its own
-/// art stays an instance there.
+/// at any depth of symbols and groups, as they reshape that art placed in the group. An instance of a
+/// symbol that shows itself stays an instance.
 #[test]
 fn a_groups_offset_and_warp_reach_the_art_of_plain_and_nested_instances() {
     let doc = doc_with_nested_symbols();
@@ -3081,8 +3081,36 @@ fn a_groups_offset_and_warp_reach_the_art_of_plain_and_nested_instances() {
         }
     }
     let (paths, instances, effects) = paths_and_rest(&drawn_group(&doc, vec![instance_of(6, "outermost")], offset_10()));
-    let widths: Vec<f64> = paths.iter().map(|b| b.width().round()).collect();
-    assert_eq!((widths, instances, effects), (vec![120.0], 1, 0), "beside its own symbol");
+    assert_eq!((paths.len(), instances, effects), (0, 1, 0), "an instance of a symbol that shows itself");
+}
+
+/// Under a group's Offset Path, an instance without effects of its own stays one when its symbol shows
+/// itself through another symbol, in an opacity mask or in a line of type. The instance of a symbol that
+/// only holds such an instance is reshaped, with that instance left in it, and so is that of a symbol that
+/// holds itself hidden.
+#[test]
+fn a_groups_offset_leaves_the_instances_of_symbols_that_show_themselves() {
+    let holding = |members: Vec<Node>| Node::group(NodeId(20), members.into_iter().map(Arc::new).collect());
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
+    let doc = doc_with_symbols(vec![
+        ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
+        ("second", holding(vec![instance_of(7, "first")])),
+        ("masked", holding(vec![masked_by(square_at_100(), instance_of(7, "masked"), true)])),
+        ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
+        ("around", holding(vec![square_at_100(), instance_of(7, "first")])),
+        ("hidden", holding(vec![square_at_100(), Node { visible: false, ..instance_of(7, "hidden") }])),
+    ]);
+    let widths = |symbol: &str| {
+        let art = drawn_group(&doc, vec![instance_of(6, symbol)], offset_10());
+        paths_and_rest(&art).0.iter().map(|b| b.width().round()).collect::<Vec<_>>()
+    };
+    for symbol in ["first", "second", "masked", "typed"] {
+        assert_eq!(widths(symbol), Vec::<f64>::new(), "{symbol}");
+    }
+    for symbol in ["around", "hidden"] {
+        assert_eq!(widths(symbol), [120.0], "{symbol}");
+    }
 }
 
 /// An Offset Path of an instance reshapes the art of the instances without effects nested in its symbol,

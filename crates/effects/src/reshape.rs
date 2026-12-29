@@ -7555,7 +7555,7 @@ pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
 /// every one that an effect around it reaches ([`crate::group::Reached`]), as those in `n` are when
 /// `reached`. An instance nested deeper than that art is made ([`vectorcraft_doc::depth::MAX_DEPTH`])
 /// counts what it places as well. Copies, and members of groups whose own effects can leave fewer
-/// objects, are not counted, and neither is an instance that its mask leaves an instance.
+/// objects, are not counted, and neither is an instance that its mask or its symbol leaves an instance.
 pub(crate) fn nested_art_nodes(doc: &Document, n: &Node, reached: bool) -> u64 {
     struct Count<'a> {
         doc: &'a Document,
@@ -7569,10 +7569,10 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node, reached: bool) -> u64 {
                 return 0;
             }
             let inside = reached || crate::group::reaches_instances(&n.appearance.effects);
+            let doc = self.doc;
+            let taken = |symbol: &str| reached && !crate::group::has_placed_mask(n) && !crate::group::keeps_reached_instances(doc, symbol);
             match &n.kind {
-                NodeKind::SymbolInstance { symbol, .. } if has_own_effects_art(n) || reached && !crate::group::has_placed_mask(n) => {
-                    self.of_symbol(symbol, inside, depth)
-                }
+                NodeKind::SymbolInstance { symbol, .. } if has_own_effects_art(n) || taken(symbol) => self.of_symbol(symbol, inside, depth),
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                     let clip = n.clipping_path_index();
                     let members = children.iter().enumerate().filter(|(i, _)| Some(*i) != clip);

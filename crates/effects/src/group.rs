@@ -4837,11 +4837,93 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
 /// The art of symbol instance `n`, a visible member without geometry effects of its own, when an effect
 /// around it reaches that art ([`is_reached`]): made as [`drawn_instance`] makes that of one with effects.
 /// `None` when it stays an instance: without `doc`, in a clipping path, for its mask
-/// ([`DrawnPlaced::stays`]) or for what `drawn_instance` gives no art for.
+/// ([`DrawnPlaced::stays`]), for its symbol ([`keeps_reached_instances`]) or for what `drawn_instance`
+/// gives no art for.
 fn reached_instance(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let doc = doc.filter(|_| is_reached(n) && !instances_stay() && !DrawnPlaced::stays(n))?;
+    if keeps_reached_instances(doc, symbol) {
+        return None;
+    }
     let around = n.extras().inside_symbols.clone().unwrap_or_default();
     replaced(n, || in_symbols(&around, || drawn_instance(doc, n, masks)))
+}
+
+/// Do the instances of the symbol of `doc` called `symbol` that have no geometry effects of their own stay
+/// instances under an effect that reaches others ([`Reached`])? They do when the symbol shows itself
+/// ([`symbol_shows_itself`]).
+pub(crate) fn keeps_reached_instances(doc: &Document, symbol: &str) -> bool {
+    doc.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| symbol_shows_itself(doc, s))
+}
+
+/// Does the art of `symbol`, one of `doc`, show that symbol again, itself or through other symbols, those in
+/// opacity masks and in the lines of type included? Hidden members of groups and layers show none. What
+/// draws a group in that art leaves out the instances of the symbols around the group. Here those symbols
+/// are not known, and art made of such an instance no longer names its symbol. While a
+/// [`members_as_drawn`] call runs, what is found of each symbol reached is kept, so it reads the art of
+/// each once.
+fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool {
+    /// Add the names of the symbols that `n` shows to `names`.
+    fn add_shown<'a>(n: &'a Node, names: &mut BTreeSet<&'a str>) {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                names.insert(symbol);
+            }
+            NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
+            _ => {}
+        }
+        if let Some(mask) = n.extras().mask.as_deref() {
+            add_shown(&mask.art, names);
+        }
+        // The steps of a blend can show a hidden key.
+        let skips_hidden = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        for c in n.children().into_iter().flatten().filter(|c| c.visible || !skips_hidden) {
+            add_shown(c, names);
+        }
+    }
+    let keep = DRAWN.get().0 > 0;
+    let key = |s: &vectorcraft_doc::Symbol| (Arc::as_ptr(&s.art) as usize, s.name.clone());
+    let known = |s: &vectorcraft_doc::Symbol| {
+        let key = key(s);
+        SHOW_THEMSELVES.with_borrow(|known| known.get(&key).filter(|_| keep).map(|(_, found)| *found))
+    };
+    if let Some(found) = known(symbol) {
+        return found;
+    }
+    let mut by_name: HashMap<&str, &vectorcraft_doc::Symbol> = HashMap::new();
+    // The symbols reached, their places in this list by name, and the places of those that each shows.
+    let mut reached = vec![symbol];
+    let mut places = HashMap::from([(symbol.name.as_str(), 0)]);
+    let mut shows: Vec<Vec<usize>> = vec![];
+    while let Some(&s) = reached.get(shows.len()) {
+        let mut names = BTreeSet::new();
+        add_shown(&s.art, &mut names);
+        if by_name.is_empty() && !names.is_empty() {
+            // The first of two symbols of one name is the one drawn.
+            by_name.extend(doc.symbols.iter().rev().map(|s| (s.name.as_str(), s)));
+        }
+        let mut shown = vec![];
+        for name in names {
+            if let Some(&at) = places.get(name) {
+                shown.push(at);
+            } else if let Some(&next) = by_name.get(name)
+                // All that a known symbol reaches is known, so it does not show `s`.
+                && known(next).is_none()
+            {
+                places.insert(name, reached.len());
+                shown.push(reached.len());
+                reached.push(next);
+            }
+        }
+        shows.push(shown);
+    }
+    let (_, themselves) = vectorcraft_doc::dependencies::dependency_order(&shows);
+    if keep {
+        SHOW_THEMSELVES.with_borrow_mut(|known| {
+            known.extend(reached.iter().zip(&themselves).map(|(s, found)| (key(s), (s.art.clone(), *found))));
+        });
+    }
+    themselves.first().is_some_and(|found| *found)
 }
 
 /// Is `n` a symbol instance without geometry effects of its own whose art an effect around it reshapes
@@ -5105,10 +5187,18 @@ fn holds_undrawn(n: &Node) -> bool {
         .any(|(i, c)| if Some(i) == clip { crate::clip::clip_takes_geometry(c, true) } else { is_undrawn(c) })
 }
 
+/// The value of `SHOW_THEMSELVES`: by the address of a symbol's art and its name, the art and whether the
+/// symbol shows itself.
+type ShownSymbols = HashMap<(usize, String), (Arc<Node>, bool)>;
+
 thread_local! {
     /// How many [`members_as_drawn`] calls are running, one inside another, and how many members
     /// they have visited since the outermost one started.
     static DRAWN: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+
+    /// Whether each symbol that those calls looked at shows itself, by the address of its art, which the
+    /// entry keeps, and its name ([`symbol_shows_itself`]).
+    static SHOW_THEMSELVES: RefCell<ShownSymbols> = RefCell::new(HashMap::new());
 
     /// How often members stayed as they are on this thread because as many [`members_as_drawn`] calls as
     /// may run were running ([`DrawnFrame::enter`]).
@@ -5380,6 +5470,9 @@ impl Drop for DrawnFrame {
             let (frames, members) = d.get();
             d.set((frames.saturating_sub(1), members));
         });
+        if DRAWN.get().0 == 0 {
+            SHOW_THEMSELVES.take();
+        }
     }
 }
 
