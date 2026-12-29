@@ -280,8 +280,9 @@ fn sample_texts(selected: Option<&str>) -> Vec<SampleText<'_>> {
         .collect()
 }
 
-/// The font family picker and the font style select of the selected text (Character and Properties
-/// panels, Control bar, Contextual Task Bar), applying what they pick.
+/// The font family picker and the font style select of the Control bar and the Contextual Task Bar, applying what they
+/// pick to the selected or edited type, or to new type. They show a mixed value where the frames of an empty story
+/// selected whole differ ([`crate::panels::character::shown_font`]).
 pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(s) = crate::panels::character::font_field_style(app) else { return };
     let (family, face) = crate::panels::character::shown_font(app, &s);

@@ -2551,6 +2551,9 @@ fn a_shared_style_stays_listed_for_an_empty_story_with_a_missing_family() {
         let offered = style_choices(&app, &char_style(&app).unwrap());
         assert_eq!(offered, ["Bold"], "the edited frame has {edited}");
         assert_eq!(empty_story_families(&app), [edited, other]);
+        set_frame_fonts(&mut app, [(a, edited, "Bold"), (b, other, "Regular"), (c, edited, "Bold")]);
+        let offered = style_choices(&app, &char_style(&app).unwrap());
+        assert!(offered.is_empty(), "no style is in both, and the frames share none: {offered:?}");
     }
 }
 
