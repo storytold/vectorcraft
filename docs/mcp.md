@@ -2124,6 +2124,12 @@ of `appearance.setItem`, `anchor` of `path.removeAnchor` and `addon.pen.removePo
 value such as `"3"`, `2.5`, `-1` or `true` with `` `index` must be a whole number ``, naming the key, and reports a key
 left out or null as missing (such as `` missing integer `index` ``). An optional one, such as `subpath`, keeps its default when
 left out and refuses a null the same way; `appearance.setActiveItem` reads a null `index` as clearing the active item.
+A point is a list of exactly two numbers. The optional `center` of `edit.paste`, `edit.pasteWithoutFormatting`,
+`library.use` and the `clipboard.import*` commands and `viewCenter` of `symbol.edit` use their defaults when left
+out. An invalid value, such as `[10, 20, 30]` or null, is refused with `` `center` must be [x, y] ``, naming the
+key. A saved step accepts a longer list if its first two entries are numbers and uses those entries as the point.
+If it cannot read a point, it uses the default. `library.use` reads `center` only when placing a graphic or a
+standalone text object. Pasting into text being edited ignores `center`.
 `file.new` refuses a number given for `artboards`, `artboardLayout.columns` or `artboardLayout.rows` that is not a
 whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document. A null `artboards` keeps the
 default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
@@ -4844,7 +4850,9 @@ CSS palette export skips contour swatches.
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
-`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). With
+`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step).
+`opacity` and `spread` take 0 to 1, or a percentage up to 100, and `t` takes 0 to 1. A number outside its range is
+refused, also for the points of a paint's `freeform`. A saved step uses the nearest end of the range. With
 characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
 `gradient.presets.apply` and the point and line commands change only those characters (after Select All in threaded
 text, those of every frame), on the `stroke` param's kind or else the active proxy's, and leave the default for new
@@ -30609,7 +30617,8 @@ saves a curve in pieces) leaves how the side shares out the content as it was. C
 still move, since one at the outline's nearest point snaps onto an anchor within 0.5% of its segment's parameter. A
 side only partly made of one curve keeps the polygon shares. An envelope opened from an `.ai` file
 keeps the corners the file saves, and they stay on the same anchors when the envelope is moved, rotated or
-reflected. These are VectorCraft's own rules, and existing top-object envelopes redraw by them.
+reflected. An envelope from an older file, whose contents stayed upright, turns its contents from the first edit that
+turns it. These are VectorCraft's own rules, and existing top-object envelopes redraw by them.
 A warp bends the content's bounds as one Bézier patch. The style sets the patch's control points from the bend and
 the size of the bounds (Arc's top and bottom edges, for example, are cubic curves close to arcs around one center), then
 the horizontal distortion scales each column of control points about its middle, and the vertical distortion scales
@@ -31340,8 +31349,9 @@ between them by length; on a closed path the gaps run all the way round. The att
 path's direction there. An object rotated by other than a multiple of 90° is first turned to the nearest multiple.
 `rotate` tilts every object by that many degrees counter-clockwise. Without `pivot` or `rotate`, the command uses the
 Objects on Path tool's options (4, the center, and 0 until they are changed). Without `path`, the command chooses the
-Objects on Path tool (`objectsOnPath`), whose click on a path sends `{path, pivot, rotate}` from its options. As the
-path, the command
+Objects on Path tool (`objectsOnPath`), whose click on a path sends `{path, pivot, rotate}` from its options. Before
+choosing the tool, a new command checks `pivot` and `rotate` and verifies that `ids` contains valid object IDs in the
+document. The tool stays as it was if a check fails. As the path, the command
 refuses a guide, a compound path, type, a path without length, a path already in an Objects on Path group, a
 clipping path, and a path inside a compound path, blend, envelope, repeat or Intertwine group. As objects, it skips
 layers and refuses graphs, objects already in an Objects on Path group, clipping paths, and objects inside a blend,
@@ -31357,15 +31367,17 @@ or cancellation.
 The group stays live: after every edit its objects go back on its path. Editing the path moves them, an object moved
 on its own goes back to its place, an object moved into the group (`layer.move` with `place: "inside"`) joins the end
 of the path, an object moved out of it leaves, and art that replaces an object (`symbol.breakLink`) keeps its place.
-`object.objectsOnPath.options {ids?, pivot?, rotate?, spacing?, start?}` changes Pivot, Rotate and Space, and
-`object.objectsOnPath.expand {ids?}` makes the groups plain groups. Both act on the groups that `ids` names (Objects
-on Path groups or objects in them), or on the groups of the selection when `ids` is not given. The native file keeps
-the group with an `objects_on_path` record; SVG, PDF and the other exports write the path and the objects as plain
-art.
+`object.objectsOnPath.options {ids?, pivot?, rotate?, spacing?, start?}` changes Pivot, Rotate and Space. An omitted
+option keeps each group's own value. A saved step reads an explicit null as an omitted option. An explicit null in a
+new command is an error. `object.objectsOnPath.expand {ids?}` makes the groups plain groups. Both act on the groups
+that `ids` names (Objects on Path groups or objects in them), or on the groups of the selection when `ids` is omitted.
+The native file keeps the group with an `objects_on_path` record. SVG, PDF, and the other exports write the path and
+the objects as plain art.
 
 Space sets the distance along the path between neighboring objects' attachment points. `spacing` takes points, 0 or
-more, or `"auto"`, the default, which spreads the objects evenly with the last one at the end of an open path. `start`
-is the distance in points along the path from its first anchor to the first object's attachment point (default 0). A
+more, or `"auto"`, which spreads the objects evenly with the last one at the end of an open path. `start` is the
+distance in points along the path from its first anchor to the first object's attachment point. A new group has
+`"auto"` and 0. A
 `spacing` larger than the path has room for is drawn smaller: on an open path the last object stops at the end, and on
 a closed path the objects go no more than once around. The value is kept, so lengthening the path again brings the
 objects back to it. On a closed path, `start` counts around from the first anchor. Pivot, Rotate, moving the group and
