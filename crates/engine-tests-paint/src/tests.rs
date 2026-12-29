@@ -47,6 +47,7 @@ mod labspots;
 mod linked_stops;
 mod makeids;
 mod maskview;
+mod mixed_stops;
 mod objexpand;
 mod opacitymask;
 mod outlined_type_stroke;

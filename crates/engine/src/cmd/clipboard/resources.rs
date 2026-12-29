@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::swatch::{InkColor, REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_doc::inks::MixedStops;
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
@@ -1091,8 +1092,9 @@ struct Relink {
     filters: BTreeMap<(String, String), (String, String)>,
     /// Graphic style id on the clipboard → its id in the document. Links to other ids are dropped.
     styles: BTreeMap<u32, u32>,
-    /// Swatch (its name in the document) → the colour linked colours show at 100 %.
-    colors: BTreeMap<String, InkColor>,
+    /// Swatch (its name in the document) → the colour linked colours show at 100 %, and how the
+    /// gradient stops follow that print its ink with process plates.
+    colors: BTreeMap<String, (InkColor, MixedStops)>,
     /// A custom Kinsoku set the pasted paragraphs and paragraph styles hold → the document's set
     /// they take, or none (Hard) when the document has no room for it ([`Clipboard::import_kinsoku_sets`]).
     kinsoku: HashMap<KinsokuSet, Option<Arc<KinsokuSet>>>,
@@ -1150,19 +1152,20 @@ impl Relink {
             }
             _ => {}
         }
-        p.map_links(&mut |c, link, tint| {
+        let mut relink = |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
             if let Some(l) = link {
                 self.name(Res::Swatch, l);
-                if let Some(base) = self.colors.get(l.as_str()) {
+                if let Some((base, _)) = self.colors.get(l.as_str()) {
                     *c = base.tinted(*tint);
                 }
             }
             false
-        });
+        };
+        p.map_links_mixing(&mut relink, &|stop| self.colors.get(stop.swatch.as_deref()?)?.1.color(stop));
         // A stop mixes its tints as the document's swatch does.
         if let Paint::Gradient(g) = p {
             for stop in &mut g.gradient.stops {
-                if let Some(base) = stop.swatch.as_ref().and_then(|l| self.colors.get(l)) {
+                if let Some((base, _)) = stop.swatch.as_ref().and_then(|l| self.colors.get(l)) {
                     stop.tints = base.stop_source(stop);
                 }
             }
@@ -2228,17 +2231,29 @@ impl Clipboard {
     pub(super) fn conflicts<'a, 'd>(&'a self, d: &'d Document, used: &Used) -> Vec<(&'a Swatch, &'d Swatch)> {
         let bases = self.used_bases(used);
         let ours = d.swatches_named(bases.iter().map(|w| w.name.as_str()));
-        bases
-            .into_iter()
-            .filter_map(|w| Some((w, *ours.get(w.name.as_str())?)))
-            .filter(|(w, t)| is_base(t) && (t.paint != w.paint || t.spot != w.spot || !tints_alike(d, t, self.tint_source_of(w))))
-            .collect()
+        bases.into_iter().filter_map(|w| Some((w, *ours.get(w.name.as_str())?))).filter(|(w, t)| self.conflict(d, w, t)).collect()
+    }
+
+    /// Does `t`, a swatch of `d`, give the name of `w`, a global or spot swatch here, another color?
+    fn conflict(&self, d: &Document, w: &Swatch, t: &Swatch) -> bool {
+        is_base(t) && (t.paint != w.paint || t.spot != w.spot || !tints_alike(d, t, self.tint_source_of(w)))
     }
 
     /// The RGB color that the tints of `w`, a swatch here, are mixed from ([`Document::own_ink`]).
     fn tint_source_of(&self, w: &Swatch) -> Option<Color> {
         let source = self.tint_sources.get(&w.name).filter(|_| w.spot && self.source_settings.color_mode == ColorMode::Cmyk)?;
         (w.paint.color() == Some(source.shown)).then_some(source.ink)
+    }
+
+    /// What links to `w`, a swatch here, show when they link to `own`, a swatch of `d`: its colors, and how the
+    /// gradient stops follow that print the ink of `w` with process plates.
+    fn shown_as(&self, d: &Document, w: &Swatch, own: &Swatch) -> Option<(InkColor, MixedStops)> {
+        let ink = d.own_ink(own)?;
+        let mixes = match MixedStops::of(w, own, ink) {
+            MixedStops::Keep if !tints_alike(d, own, self.tint_source_of(w)) => MixedStops::Mix(ink),
+            mixes => mixes,
+        };
+        Some((ink, mixes))
     }
 
     /// Add the resources the objects use to `d` (inside the paste's undo step) and work out how
@@ -2272,11 +2287,16 @@ impl Clipboard {
             return;
         }
         let used = self.used(d);
-        let colors: BTreeMap<String, InkColor> = self
-            .conflicts(d, &used)
+        let bases = self.used_bases(&used);
+        let ours = d.swatches_named(bases.iter().map(|w| w.name.as_str()));
+        let mut seen = HashSet::new();
+        // Links follow the first source base swatch of each name.
+        let colors: BTreeMap<_, _> = bases
             .into_iter()
-            .filter(|(w, _)| choices.of(&w.name) == SwatchChoice::Merge)
-            .filter_map(|(w, t)| d.own_ink(t).map(|c| (w.name.clone(), c)))
+            .filter(|w| seen.insert(w.name.as_str()) && choices.of(&w.name) == SwatchChoice::Merge)
+            .filter_map(|w| Some((w, *ours.get(w.name.as_str())?)))
+            .filter(|(w, t)| self.conflict(d, w, t))
+            .filter_map(|(w, t)| Some((w.name.clone(), self.shown_as(d, w, t)?)))
             .collect();
         if colors.is_empty() {
             return;
@@ -2936,8 +2956,9 @@ impl Clipboard {
         // Linked colours show the document's swatch of their link.
         for w in &bases {
             let name = out.relink.renamed(Res::Swatch, &w.name);
-            if let Some(c) = index.get(d, &name).and_then(|w| d.own_ink(w)) {
-                out.relink.colors.insert(name, c);
+            if let Some(shown) = index.get(d, &name).and_then(|own| self.shown_as(d, w, own)) {
+                // Links to a name that several swatches have follow the first of them.
+                out.relink.colors.entry(name).or_insert(shown);
             }
         }
         // Then the tint and gradient swatches, linked like the objects.

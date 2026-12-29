@@ -28,7 +28,7 @@ use super::fileio::{self, create_dir, extension, read_file, write_file, write_ne
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, map_swatch_paints, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
@@ -1493,7 +1493,9 @@ fn shown_library(d: &vectorcraft_doc::Document, lib: &SwatchLibrary) -> Option<S
     let mut out = lib.clone();
     let mut follow = labs.follow();
     let swatches = out.swatches.iter_mut().chain(out.groups.iter_mut().flat_map(|g| &mut g.swatches));
-    swatches.for_each(|w| w.paint.map_links_keeping_mixes(&mut follow));
+    for w in swatches {
+        w.paint.map_links_keeping_mixes(&mut follow);
+    }
     Some(out)
 }
 
@@ -1511,7 +1513,10 @@ pub fn shown_patterns(d: &vectorcraft_doc::Document, src: &vectorcraft_doc::Docu
     }
     let mut out = src.clone();
     out.spot_use_lab = d.spot_use_lab;
-    (map_swatch_links(&mut out, &mut labs.follow()) > 0).then_some(out)
+    let mut follow = labs.follow();
+    let changed = map_swatch_paints(&mut out, &mut |p| p.map_links_keeping_mixes(&mut follow)) > 0;
+    // The option also decides the colors between stops of different inks.
+    (changed || src.spot_use_lab != d.spot_use_lab).then_some(out)
 }
 
 /// Paint `p` with each link to a swatch that `links` names changed to the name it maps to.

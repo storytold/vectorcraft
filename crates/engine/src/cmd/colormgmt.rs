@@ -809,12 +809,16 @@ fn convert_colors(
         vectorcraft_brush::store(d, &brushes);
     }
     // This pass gives tint swatches their converted swatch's color at their tint; the passes above already did the same for the art's tints.
-    d.map_solid_paints(&mut |c, link, tint| match link.as_ref().and_then(|name| bases.get(name)) {
+    let mut tinted = |c: &mut Color, link: &mut Option<String>, tint: &mut f32| match link.as_ref().and_then(|name| bases.get(name)) {
         Some(base) if *tint < 1.0 => {
             *c = base.tinted(*tint);
             true
         }
         _ => false,
+    };
+    d.map_paints(&mut |p| {
+        let mut p = matches!(p, Paint::Solid { .. } | Paint::Gradient(_)).then(|| p.clone())?;
+        p.map_links_keeping_mixes(&mut tinted).then_some(p)
     });
     // The gradient stops of these inks mix their tints from the same color.
     if !sourced.is_empty() {
@@ -1513,7 +1517,7 @@ fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
     by_name
 }
 
-/// [`proof::map_node_colors`] over `n`'s subtree, then [`map_more_colors`]. Dimension recipes
+/// [`vectorcraft_doc::inks::map_node_inks`] over `n`'s subtree, then [`map_more_colors`]. Dimension recipes
 /// use `convert_ink` so their stored colors do not count as drawn colors or match brush keys.
 /// Returns whether any saved dimension inks changed.
 fn map_art_colors(
@@ -1523,7 +1527,8 @@ fn map_art_colors(
     brush_colors: &BrushColors,
     initialize_dimension_inks: bool,
 ) -> bool {
-    proof::map_node_colors(n, f);
+    // A stop with process plates is given without its link, as [`map_paint_colors`] gives it.
+    vectorcraft_doc::inks::map_node_inks(n, &mut |c, link, plates| f(c, link.filter(|_| plates.is_none())));
     map_more_colors(n, f, convert_ink, brush_colors, initialize_dimension_inks)
 }
 
@@ -1641,13 +1646,14 @@ fn map_graph_colors(g: &mut vectorcraft_doc::GraphSpec, f: &mut dyn FnMut(&Color
     });
 }
 
-/// `f` applied to solid, gradient-stop and freeform-control colors, with any swatch link.
+/// `f` applied to solid, gradient-stop and freeform-control colors, with any swatch link. A stop with process plates is
+/// given without its link: its color is how the ink and the plates look together, and no tint of the swatch.
 fn map_paint_colors(p: &mut Paint, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
     match p {
         Paint::Solid { color, swatch, tint } => *color = f(color, swatch.as_deref().map(|s| (s, *tint))),
         Paint::Gradient(g) => {
             for st in &mut g.gradient.stops {
-                st.color = f(&st.color, st.swatch.as_deref().map(|s| (s, st.tint)));
+                st.color = f(&st.color, st.swatch.as_deref().filter(|_| st.plates.is_none()).map(|s| (s, st.tint)));
             }
             if let Some(freeform) = &mut g.freeform {
                 for point in &mut freeform.points {

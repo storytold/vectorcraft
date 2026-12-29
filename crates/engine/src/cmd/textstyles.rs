@@ -1380,6 +1380,7 @@ fn sort_tabs(st: &mut ParaStyle, attrs: &Map<String, Value>, kept: Option<&Map<S
 
 /// Check a character style's `fill` or `stroke` (`key`): each solid color and gradient stop has a
 /// tint from 0 to 1, and a link to a global swatch of `d`, whose color at that tint it takes. A
+/// stop that prints a spot ink with process plates keeps its color, which is how they look together. A
 /// gradient equal to the one its gradient swatch in `d` holds keeps the links and colors of that
 /// swatch's stops, as the gradient of a text range does.
 fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c: &str) -> Result<()> {
@@ -1392,7 +1393,16 @@ fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c:
             if tints_fit && swatch.is_some_and(|w| same(&w.paint) || same(&super::gradient::unplaced(&w.paint))) {
                 return Ok(());
             }
-            g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))?;
+            for stop in &mut g.gradient.stops {
+                let given = stop.color;
+                style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c)?;
+                if stop.swatch.as_deref().and_then(|name| d.swatch(name)).is_none_or(|w| !w.spot) {
+                    // Plates beside a color that is no spot ink don't print.
+                    stop.plates = None;
+                } else if stop.plates.is_some() {
+                    stop.color = given;
+                }
+            }
             d.source_stops(&mut g.gradient);
             Ok(())
         }

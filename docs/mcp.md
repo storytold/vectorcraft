@@ -15952,7 +15952,11 @@ Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient
 highlights it; new stops drop the link). A gradient stop can link to a global or spot swatch like a solid colour:
 give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `color` in `paint.editGradient
 {stops}` or a `gradient` paint's stops. Editing or deleting the swatch then recolours or unlinks the stop, in art and
-in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
+in gradient swatches. A stop that prints a spot ink with process `plates` shows the color of that mix. It keeps this color
+when the swatch is renamed, when the art is pasted beside the same ink, and when a character style takes its gradient.
+When the swatch takes another color, or the stop another ink on pasting or another tint through
+`edit.colors.adjustBalance`, the stop shows the color of its new mix. When its swatch is no longer a spot color, the stop
+loses its process plates and shows a tint of the swatch. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
 colors exports as a DeviceN shading of the spot and process inks. A spot swatch named exactly `Cyan`, `Magenta`,
 `Yellow` or `Black` (the case counts) prints in its gradients on the process plate of that name: its tint is layered
