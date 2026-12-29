@@ -725,7 +725,8 @@ impl<'a> Reader<'a> {
     /// A `W` path clips until the `Q` of the clipping group around it (§5.6.2), so visible wraparound text right in a
     /// clipping group leaves copies of its clipping paths there ([`Self::clips_out_of_wraparound`]). The paths themselves
     /// stay in the text's group with what they paint, under the group's transparency. The copies clip that group too, so a
-    /// path's stroke loses what is outside the path, and its fill what is outside a later path, with a warning.
+    /// path's stroke loses what is outside the path, and its fill what is outside a later path, with a warning. A hidden
+    /// path in that text clips too, as one right in the clipping group does.
     /// Returns true when the type or such copies go out and the group of other objects is added with the unread kinds in
     /// `unread`, noted as partly read since `counts` ([`Self::note_partly_read`]).
     fn end_wraparound(
@@ -810,7 +811,7 @@ impl<'a> Reader<'a> {
     /// its index. They clip the clipping group around that text. An error past the limit of objects.
     fn clips_out_of_wraparound(&mut self, kids: &[Node], paths: &HashSet<usize>) -> Result<Vec<Indexed>, String> {
         let last = paths.iter().copied().max().unwrap_or(0);
-        let cut = kids.iter().enumerate().any(|(i, kid)| {
+        let cut = kids.iter().enumerate().filter(|(_, kid)| kid.visible).any(|(i, kid)| {
             if !paths.contains(&i) {
                 return i < last && self.clip_fills.contains(&kid.id);
             }
@@ -2631,6 +2632,10 @@ impl<'a> Reader<'a> {
         }
         // The clipping paths made of paths and type, which are paths once the type is out of them.
         let mixed: HashSet<usize> = clip.iter().filter(|(i, n)| !clips.contains(i) && self.holds_type_and_paths(n)).map(|(i, _)| *i).collect();
+        // A marked path among the art would be the group's clipping path in place of an unmarked one, such as a compound path.
+        for (_, n) in clip.iter_mut().filter(|(i, _)| !clips.contains(i) && !mixed.contains(i)) {
+            n.set_clipping_path(false);
+        }
         clip.append(&mut rest);
         clip.sort_unstable_by_key(|(i, _)| *i);
         let (mut kids, mut left, mut copies) = (Vec::with_capacity(clip.len()), Vec::with_capacity(clips.len()), 0);
@@ -6675,6 +6680,27 @@ mod tests {
             assert_eq!(nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip })), nesting, "at {at}");
             assert_eq!(reader.warnings, notes, "at {at}");
         }
+    }
+
+    /// A copy of a wraparound text's clipping path that is too many to nest is art after the clipping path that stays, a
+    /// compound path, and doesn't take its place.
+    #[test]
+    fn a_wraparound_clip_copy_that_stops_clipping_leaves_a_compound_path_to_clip() {
+        let mut reader = Reader::new(&[]);
+        let [mut path, shifted] = paths_that_only_nest();
+        path.set_clipping_path(true);
+        let mut copies = reader.clips_out_of_wraparound(std::slice::from_ref(&path), &HashSet::from([0])).unwrap();
+        let Some((0, copy)) = copies.pop() else { panic!("no copy") };
+        let spare = copy.id;
+        // An effect keeps the two from being read as one.
+        let mut outer = compound_of(10);
+        outer.appearance = shifted.appearance.clone();
+        let art = group_of(98, vec![Node::path(NodeId(99), PathData::default(), Default::default())], false);
+        let (children, clip) = reader.clip_first(vec![outer, copy, art], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 2).unwrap();
+        let group = Node::new(NodeId(97), NodeKind::Group { children, clip });
+        assert_eq!(nesting_of(&group), format!("clip(10 {} group(99))", spare.0));
+        assert_eq!(group.clipping_path().map(|n| n.id), Some(NodeId(10)));
+        assert_eq!(reader.warnings, [PATHS_NOT_CLIPPED]);
     }
 
     /// Of two linked text objects that clip a container beside a path, the inner one alone stops clipping where only one

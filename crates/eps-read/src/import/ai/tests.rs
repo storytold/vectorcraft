@@ -10629,6 +10629,8 @@ fn a_clipping_path_in_legacy_wraparound_text_clips_the_clipping_group_around_it(
     let stroked = format!("1 0 0 XA\n4 w\n{}", path.replace("W\nf\n", "W\nb\n"));
     let filled = format!("{path}{}", clip_rect([30.0, 20.0, 60.0, 40.0], false));
     for (clipping, notes) in [
+        // A hidden path has no paint to cut.
+        (format!("1 Xw\n{stroked}0 Xw\n"), vec![]),
         (stroked, vec![read::WRAPAROUND_PATH_PAINT_CUT]),
         (filled, vec![read::WRAPAROUND_PATH_PAINT_CUT]),
         (clip_rect([30.0, 20.0, 60.0, 40.0], false).repeat(2), vec![]),
@@ -11064,7 +11066,7 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     assert!(matches!(r.doc.layers[0].kind, NodeKind::Layer { clip: false, .. }));
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     // A clipping path inside an earlier container can wrap the lifted type.
-    for earlier in [format!("*w\n{path}*W\n"), format!("u\n{path}{square}U\n"), format!("q\n{path}{square}Q\n")] {
+    for earlier in [format!("u\n{path}{square}U\n"), format!("q\n{path}{square}Q\n")] {
         let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
         let a = art(&r.doc);
         let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
@@ -11075,11 +11077,30 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
         assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{:?}", children[1]);
         assert!(r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
     }
+    // One inside earlier wraparound text does too, and a copy of it without the wrap clips them all. A hidden one clips them
+    // as well and wraps nothing, so the type clips what is around its text.
+    let in_text = format!("*w\n{path}*W\n");
+    let r = legacy_read(&format!("q\n{in_text}{later}{square}Q\n"));
+    let a = art(&r.doc);
+    let (copy, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(copy.kind, NodeKind::Path { clipping: true, .. }) && wrap_of(copy).is_none(), "{copy:?}");
+    let [first, second, _] = clipped else { panic!("{clipped:?}") };
+    assert!(wrap_of(clip_and_art(first).0).is_some(), "{first:?}");
+    let (clip, wrapped) = clip_and_art(second);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{second:?}");
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    let r = legacy_read(&format!("q\n*w\n1 Xw\n{path}0 Xw\n*W\n{later}{square}Q\n"));
+    let a = art(&r.doc);
+    let (copy, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(copy.kind, NodeKind::Path { clipping: true, .. }) && !copy.visible, "{copy:?}");
+    let [inner] = clipped else { panic!("{clipped:?}") };
+    let (clip, clipped) = clip_and_art(inner);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{inner:?}");
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     // Objects without an outline leave area type free to clip its parent.
     let guide = format!("{}(n) *\n", rect_path(0.0, 0.0, 40.0, 40.0));
     let line = "0 0 m\n40 40 L\nS\n";
     for earlier in [
-        format!("*w\n1 Xw\n{path}0 Xw\n*W\n"),
         format!("1 Xw\nq\n0 Xw\n{path}{square}Q\n0 Xw\n"),
         format!("*w\n{guide}*W\n"),
         format!("*w\n{line}*W\n"),
@@ -11893,6 +11914,23 @@ fn a_multi_layer_mask_can_be_painted_linked_type() {
         // Two clipping paths, one fill and two strokes.
         assert_eq!((threads.len(), r.doc.text_threads.len()), (5, 5), "{mask}");
         assert_eq!(stories_drawn(&r.doc.layers), threads, "{mask}");
+    }
+    // Painted frames paint once too, in the first layer, behind the mask's group and over the objects before the mask.
+    let framed = linked.replace("n\nTP", "f\nTP");
+    for mask in [framed.clone(), format!("*u\n{framed}{path}*U\n")] {
+        let (a, b) = (format!("{}{}", begin7("A", 1), masked(5.0)), begin7("B", 1));
+        let r = read7(&format!("{a}Mb\n{BLACK_AND_RED}{mask}Md\n{}{END7}{b}{}MB\n{END7}", masked(15.0), masked(30.0)));
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{mask}: {:?}", r.warnings);
+        let [first, second] = r.doc.layers.as_slice() else { panic!("{mask}: {:?}", r.doc.layers) };
+        let [before, behind, group, over] = first.children().unwrap().as_slice() else { panic!("{mask}: {first:?}") };
+        assert!(matches!(before.kind, NodeKind::Path { clipping: false, .. }), "{mask}: {before:?}");
+        assert_eq!(behind.children().unwrap().iter().map(|n| fill(n).color()).collect::<Vec<_>>(), [black; 2], "{mask}");
+        let (clip, clipped) = clip_and_art(group);
+        assert_eq!((texts_in(clip).len(), clipped.len(), texts_in(behind).len()), (2, 2, 0), "{mask}");
+        assert_eq!(run_paint(&over.children().unwrap()[1]), (None, red), "{mask}");
+        let [group, _] = second.children().unwrap().as_slice() else { panic!("{mask}: {second:?}") };
+        assert_eq!(clip_and_art(group).1.len(), 1, "{mask}");
+        assert_eq!(r.doc.text_threads.len(), 5, "{mask}");
     }
 }
 

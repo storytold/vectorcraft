@@ -670,6 +670,20 @@ mod tests {
         assert_eq!(compound(true, true), (102, 0, 1));
     }
 
+    /// A mask of linked type that paints nothing has no paint of its own, and drops the drawn looks kept for it and its frames.
+    #[test]
+    fn a_mask_of_unpainted_linked_type_drops_the_looks_kept_for_it() {
+        let mut reader = Reader::new(&[]);
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let frames = [2, 3].map(|id| Arc::new(leaf(id)));
+        let mut mask = Node::new(NodeId(1), NodeKind::Group { children: Vec::from(frames), clip: false });
+        reader.linked_clips.extend([2, 3].map(|id| (NodeId(id), NodeId(3))));
+        reader.masked_looks.extend([1, 2, 3, 4].map(|id| (NodeId(id), leaf(10 + id))));
+        let paint = reader.mask_type_paint(&mut mask).unwrap();
+        assert_eq!([paint.behind, paint.under, paint.over].map(|parts| parts.len()), [0; 3]);
+        assert_eq!(reader.masked_looks.keys().copied().collect::<Vec<_>>(), [NodeId(4)]);
+    }
+
     /// A count of copies past the limit of objects stays just past it, so that the objects after it are refused too.
     #[test]
     fn copies_past_the_limit_of_objects_refuse_what_follows() {
