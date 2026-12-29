@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::placed_document::BrushOwners;
+use vectorcraft_doc::placed_document::{BrushOwners, PlacedBrushIdentity};
 use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ShapeMode};
 pub use vectorcraft_engine_art::outlines::{node_path, text_outline};
 use vectorcraft_engine_art::plain_shape;
@@ -140,12 +140,62 @@ pub fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node> {
 /// A brush of a placed file, and whether its art uses resources of that file
 /// ([`vectorcraft_brush::placed_brush_with_resources`]).
 type FileBrush = Option<(Arc<vectorcraft_brush::Brush>, bool)>;
-type FileBrushes = HashMap<(Arc<str>, String), FileBrush>;
+
+/// The brushes of placed files that [`KeptBrushes`] keeps.
+struct FileBrushes {
+    /// Documents that do not mount their placed files share the brushes: they are one document and
+    /// its copies.
+    one_document: bool,
+    /// The mounted files that `read` is of.
+    mounted: Option<PlacedBrushIdentity>,
+    /// The brushes read, by placement key and name.
+    read: HashMap<(Arc<str>, String), FileBrush>,
+}
+
+impl FileBrushes {
+    fn new(one_document: bool) -> Self {
+        Self { one_document, mounted: None, read: HashMap::new() }
+    }
+}
 
 thread_local! {
-    /// The brushes of placed files read while [`PlacedBrushes`] is alive on this thread, by placement
-    /// key and name.
+    /// The brushes of placed files read while [`KeptBrushes`] is alive on this thread.
     static FILE_BRUSHES: RefCell<Option<FileBrushes>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many brushes of placed files [`file_brush`] read.
+    pub(crate) static FILE_BRUSH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, [`stroke_brush`] reads each brush of a placed file once on this thread, as long as the
+/// documents it is asked about mount the same files with the same brush art and swatch links.
+#[must_use]
+pub struct KeptBrushes {
+    /// What was kept before. `None` when this one joined it.
+    outer: Option<Option<FileBrushes>>,
+}
+
+impl KeptBrushes {
+    /// Keep brushes from here on. Those of documents that do not mount their placed files are kept
+    /// only for `one_document`: one document and its copies, whose placed files do not change.
+    fn start(one_document: bool) -> Self {
+        Self { outer: Some(FILE_BRUSHES.replace(Some(FileBrushes::new(one_document)))) }
+    }
+
+    /// [`Self::start`], or what is kept already when this is inside another one.
+    pub fn join(one_document: bool) -> Self {
+        if FILE_BRUSHES.with_borrow(Option::is_some) { Self { outer: None } } else { Self::start(one_document) }
+    }
+}
+
+impl Drop for KeptBrushes {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            FILE_BRUSHES.set(outer);
+        }
+    }
 }
 
 /// While alive, the strokes in the art made of a document's placed files on this thread name the file
@@ -154,37 +204,59 @@ thread_local! {
 #[must_use]
 pub struct PlacedBrushes {
     _owners: BrushOwners,
-    outer: Option<FileBrushes>,
+    _kept: KeptBrushes,
 }
 
 impl PlacedBrushes {
     pub fn name() -> Self {
-        Self { _owners: BrushOwners::name(), outer: FILE_BRUSHES.replace(Some(HashMap::new())) }
-    }
-}
-
-impl Drop for PlacedBrushes {
-    fn drop(&mut self) {
-        FILE_BRUSHES.set(self.outer.take());
+        Self { _owners: BrushOwners::name(), _kept: KeptBrushes::start(true) }
     }
 }
 
 /// The brush `name` of the file placed in `d` under `key`.
 fn file_brush(d: &Document, key: &Arc<str>, name: &str) -> FileBrush {
-    let read = || vectorcraft_brush::placed_brush_with_resources(d, key, name);
     let at = (key.clone(), name.to_owned());
-    if let Some(found) = FILE_BRUSHES.with_borrow(|known| Some(known.as_ref()?.get(&at).cloned())) {
-        return found.unwrap_or_else(|| {
-            let brush = read();
-            FILE_BRUSHES.with_borrow_mut(|known| {
-                if let Some(known) = known {
-                    known.insert(at, brush.clone());
-                }
-            });
-            brush
-        });
+    let mounted = d.mounted_brush_identity();
+    let keeps = |kept: &FileBrushes| kept.one_document || mounted.is_some();
+    let found = FILE_BRUSHES.with_borrow_mut(|kept| {
+        let kept = kept.as_mut().filter(|kept| keeps(kept))?;
+        if kept.mounted != mounted {
+            kept.mounted.clone_from(&mounted);
+            kept.read.clear();
+        }
+        kept.read.get(&at).cloned()
+    });
+    if let Some(brush) = found {
+        return brush;
     }
-    read()
+    #[cfg(test)]
+    FILE_BRUSH_READS.with(|count| count.set(count.get() + 1));
+    let brush = vectorcraft_brush::placed_brush_with_resources(d, key, name);
+    FILE_BRUSHES.with_borrow_mut(|kept| {
+        if let Some(kept) = kept.as_mut().filter(|kept| keeps(kept)) {
+            kept.read.insert(at, brush.clone());
+        }
+    });
+    brush
+}
+
+/// The brush that [`stroke_brush`] finds.
+pub enum StrokeBrush<'a> {
+    /// One of the document's own.
+    Own(&'a vectorcraft_brush::Brush),
+    /// One of a placed file.
+    File(Arc<vectorcraft_brush::Brush>),
+}
+
+impl std::ops::Deref for StrokeBrush<'_> {
+    type Target = vectorcraft_brush::Brush;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Own(brush) => brush,
+            Self::File(brush) => brush,
+        }
+    }
 }
 
 /// The brush of stroke `st` of art in `d`, and the stroke to draw: the brush of that name in
@@ -198,16 +270,16 @@ pub fn stroke_brush<'a>(
     d: &Document,
     brushes: &'a [vectorcraft_brush::Brush],
     st: &'a StrokeLayer,
-) -> Option<(std::borrow::Cow<'a, vectorcraft_brush::Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+) -> Option<(StrokeBrush<'a>, std::borrow::Cow<'a, StrokeLayer>)> {
     use std::borrow::Cow;
     let name = st.brush.as_deref()?;
-    let own = || brushes.iter().find(|b| b.name == name).map(Cow::Borrowed);
+    let own = || brushes.iter().find(|b| b.name == name).map(StrokeBrush::Own);
     let Some(key) = &st.brush_placement else { return Some((own()?, Cow::Borrowed(st))) };
     let (brush, uses_resources) = file_brush(d, key, name)?;
     if uses_resources && !d.holds_placed_resources(key) {
         return Some((own()?, Cow::Owned(StrokeLayer { brush_placement: None, ..st.clone() })));
     }
-    Some((Cow::Owned(Arc::unwrap_or_clone(brush)), Cow::Borrowed(st)))
+    Some((StrokeBrush::File(brush), Cow::Borrowed(st)))
 }
 
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
@@ -744,4 +816,64 @@ pub fn replace_objects(
         }
     }
     Ok((replacement, changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    use super::*;
+
+    /// A kept brush of a placed file serves the documents that mount the file alike. One that mounts
+    /// other brush art reads it again, and one that does not mount its files reads it each time, unless
+    /// it is the only document.
+    #[test]
+    fn a_kept_brush_serves_the_documents_that_mount_it_alike() {
+        let mut source = Document::new(100.0, 20.0);
+        let mut pen = vectorcraft_brush::library(&source).into_iter().find(|b| b.name == "3 pt. Round").unwrap();
+        pen.name = "Pen".into();
+        vectorcraft_brush::store(&mut source, &[pen]);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("pen.vectorcraft"),
+            key: "kept-brushes".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+        let read = (source, Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 100.0, 20.0));
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), read);
+        let mut unmounted = Document::new(100.0, 20.0);
+        unmounted.images.insert(placed.key.clone(), blob);
+        let node = Node::new(unmounted.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        unmounted.insert(Some(unmounted.layers[0].id), 0, node).unwrap();
+        let mut mounted = unmounted.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut mounted);
+        let mut other = mounted.clone();
+        other.set_mounted_brush_art("kept-brushes", "Other".into(), "Pen".into(), vec![]);
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let stroke = StrokeLayer { brush: Some("Pen".into()), brush_placement: Some("kept-brushes".into()), ..StrokeLayer::new(black, 1.0) };
+        let reads = |docs: &[&Document]| {
+            FILE_BRUSH_READS.with(|count| count.set(0));
+            for d in docs {
+                let (brush, _) = stroke_brush(d, &[], &stroke).unwrap();
+                assert_eq!(brush.name, "Pen");
+            }
+            FILE_BRUSH_READS.with(std::cell::Cell::get)
+        };
+
+        let kept = KeptBrushes::join(false);
+        assert_eq!(reads(&[&mounted, &mounted.clone()]), 1);
+        assert_eq!(reads(&[&mounted, &other, &other]), 1, "only the other brush art is read");
+        assert_eq!(reads(&[&unmounted, &unmounted]), 2);
+        drop(kept);
+        assert_eq!(reads(&[&mounted, &mounted]), 2, "nothing is kept any more");
+
+        let _kept = KeptBrushes::join(true);
+        assert_eq!(reads(&[&unmounted, &unmounted]), 1);
+    }
 }
