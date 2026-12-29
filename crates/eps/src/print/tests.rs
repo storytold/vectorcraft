@@ -2273,6 +2273,10 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
         d.patterns.push(PatternDef::new("Art", vec![square(40.0, cmyk(0.0, 1.0)), square(20.0, cmyk(0.5, 0.0)), square(10.0, cmyk(0.0, 0.0))]));
         d.patterns.push(PatternDef::new("Nested", vec![square(40.0, pattern("Art"))]));
         d.patterns.push(PatternDef { tile, ..PatternDef::new("Symbol", vec![Arc::new(instance.clone())]) });
+        // White over the tile, with a magenta square over the white.
+        let look = Appearance::basic(cmyk(0.0, 1.0), Paint::None, 0.0);
+        let corner = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), look);
+        d.patterns.push(PatternDef::new("White", vec![square(40.0, cmyk(0.0, 0.0)), Arc::new(corner)]));
         // Up to half a percent of cyan beside a 100% black counts as none.
         d.patterns.push(PatternDef::new("Black", vec![square(40.0, Paint::solid(Color::cmyk(0.004, 0.0, 0.0, 1.0)))]));
         let mesh =
@@ -2297,6 +2301,7 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
         ("nested", overprinting(pattern("Nested"), Paint::None), true),
         ("type", type_, true),
         ("symbol", overprinting(pattern("Symbol"), Paint::None), false),
+        ("white", overprinting(pattern("White"), Paint::None), false),
         ("black", overprinting(pattern("Black"), Paint::None), false),
         ("mesh", overprinting(pattern("Mesh"), Paint::None), false),
     ];
@@ -2325,6 +2330,8 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
                 check("magenta", at(magenta), below);
                 if *squares {
                     check("light cyan", at(light), 120..=135);
+                }
+                if *squares || *name == "white" {
                     // The white covers the light cyan, so what is below the pattern shows without the setting.
                     check("white", at(white), if overprint && !discard { 0..=2 } else { 253..=255 });
                 }
@@ -2382,26 +2389,35 @@ fn the_colors_of_a_brush_in_an_overprinting_pattern_cover_each_other() {
         let look = Appearance::basic(paint, Paint::None, 0.0);
         Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, y0, 30.0, y1)), look))
     };
+    let gray = |k| Paint::solid(Color::Gray { k });
     // How the brush and the stroke's own options color it, the stroke's paint, those of the art and of the
-    // band over it, and the band's ink.
+    // band over it, and the band's ink. The last brush has the band alone, over a cyan square of the tile.
     let shades = || (cmyk(1.0, 0.0, 0.0), cmyk(0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0), "Black");
     let brushes = [
         (Colorization::None, None, (cmyk(0.0, 0.0, 1.0), cmyk(1.0, 0.0, 0.0), cmyk(0.0, 1.0, 0.0), "Magenta")),
         (Colorization::TintsAndShades, None, shades()),
         (Colorization::None, Some(serde_json::json!({"method": "tintsAndShades"})), shades()),
+        (Colorization::None, None, (cmyk(0.0, 0.0, 1.0), cmyk(1.0, 0.0, 0.0), gray(1.0), "Black")),
     ];
     for (colorization, option, (paint, below, above, own)) in brushes {
-        let case = format!("{colorization:?}, {option:?}");
-        let art = Node::group(NodeId(0), vec![band(0.0, 16.0, below), band(5.0, 11.0, above)]);
+        let case = format!("{colorization:?}, {option:?}, {above:?}");
+        let (mut art, mut tile) = (vec![band(5.0, 11.0, above.clone())], vec![]);
+        if above == gray(1.0) {
+            let look = Appearance::basic(below, Paint::None, 0.0);
+            tile.push(Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(5.0, 12.0, 35.0, 28.0)), look)));
+        } else {
+            art.insert(0, band(0.0, 16.0, below));
+        }
+        let art = Node::group(NodeId(0), art);
         let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, colorization, ..Default::default() }) };
         let mut look = Appearance::basic(Paint::None, paint, 1.0);
         look.stroke_mut().unwrap().brush = Some("Ribbon".into());
         look.stroke_mut().unwrap().brush_options.extend(option.map(|o| ("colorization".to_owned(), o)));
-        let line = Node::path(NodeId(0), shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look);
+        tile.push(Arc::new(Node::path(NodeId(0), shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look)));
         let mut d = over(None, &[overprinting(Paint::Pattern { pattern: "Brushed".into(), xf: Affine::IDENTITY }, Paint::None)]);
         store(&mut d, &[ribbon]);
-        let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
-        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Brushed", vec![Arc::new(line)]) });
+        let pattern = vectorcraft_doc::PatternDef::new("Brushed", tile);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..pattern });
         for level in [Level::Three, Level::Two] {
             // In the tile that starts at (80, 40): the band in the middle of the stroke, and the cyan beside it.
             for (ink, middle, beside) in [("Cyan", 253..=255, 0..=2), (own, 0..=2, 253..=255)] {
