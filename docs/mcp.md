@@ -6086,13 +6086,24 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed; a call of
   `importPerspectiveGridPreset` counts, since the saved presets are kept with the preferences).
 - `problems` lists what would stop the script loading as written (strings, comments, regular expressions,
-  template literals and XML literals that aren't closed, brackets that don't match, syntax newer than ES3 and
-  unknown directives) and notes on its text (bytes that aren't valid UTF-8, mixed line endings, and nesting deeper
+  template literals and XML literals that aren't closed, brackets that don't match, syntax newer than ES3,
+  unknown directives and the preprocessor lines below) and notes on its text (bytes that aren't valid UTF-8, mixed line endings, and nesting deeper
   than the check follows: more than 4,096 open brackets, or XML literals and the code in their braces nested more
   than 4,096 levels deep). Newer syntax includes a private name (`#name`, given with its escapes read, unless the
   name they spell would make the line a directive) and a `\u{…}` escape in a name (given as written). A `#` and a
   name at the start of a line is a private name, not a directive, when the name starts with an escape, or when the
   line is inside braces and the name is not a directive's.
+- `problems` also lists the preprocessor lines that `script.run` ends at for their value or place, with the line, cut
+  as other echoed text is, as `detail`. A file an `#include` line names that is not found is in `includes` instead.
+  `refusedDirective` is a line whose value a run does not take: a name on a `#targetengine` or `#engine` line that
+  breaks the rules under Script engines below, a `#strict` value other than `on` and `off`, an `#include`, `#script` or
+  `#target` line without a value, a value of more than 4,096 bytes, or a value that starts with a quote and does not
+  end with the same quote. A run reads the whole line as the value, so a `;` or a `//` comment after an engine's name
+  is reported, and so is one after the closing quote of any directive's value unless it ends with that quote too.
+  `misplacedEngine` is a `#targetengine` or `#engine` line after the script's
+  code or an `#include` line, or in an included file, and `repeatedEngine` is a second one. An engine line in the
+  wrong place is listed once, and its name is not checked. A `#engine` line inside braces is listed as newer syntax,
+  since a class may have a private member with that name.
 
 Each entry of `targets`, `directives`, `includes` and `problems` has the `line` it is on (a problem with the whole
 text has none) and, when it is in an included file, that file's path as `file`. `features`, `menuCommands.strings`
@@ -11511,7 +11522,7 @@ already walks Image Trace. Short agent entry points:
   link in `destinationFolder` is a file of its own there, a hard link to the source file and a link that leads nowhere
   included. A write into `destinationFolder`, or a folder inside it, that would replace a file or link there that the
   batch did not write fails instead, other than
-  the source file (for data sets, the document's own file), so a write these names do not foresee, such as an
+  the source file (for data sets, the document's own file) and, when that is a link, the file it leads to, so a write these names do not foresee, such as an
   artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
   `images: link`, or a DXF or DWG export with images, does not write an image again when the file by its name is a
   plain file that is not read-only, that Batch can read under the file access in force, and that holds its bytes
@@ -14018,6 +14029,34 @@ saved), Save works as in any other document; scripts and plug-ins can't run the 
 document opened from the same graphic, and the document counts as not saved. A double click on a graphic in the panel,
 or Edit in its context menu, runs it; dragging the graphic to the canvas or Place places a copy
 ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
+With `place: "copy"` (the default) `library.use` places a graphic as a copy; any value but `copy` and `linked` is an error.
+`library.use {kind: "graphic", item, place: "linked", center?}`, Place Linked in the graphic's menu, places it as a placed
+document linked to a file instead (→ `{kind, ids, linked: true, warning?}`), one undo step. The file is written to
+`Linked Graphics` in the library folder the first time and is the graphic's from then on: a save of the graphic writes it
+again, and the Links panel shows the link as modified or updates it in its bounds, as Preferences › File Handling › Update Links says.
+When the graphic is saved but the file can't be written, `document.save` replies with a warning and the link keeps the
+art from before; the next save tries again, also when nothing changed since or after a restart.
+`links.*`, exports and Package treat the link as any other. It follows the graphic when the graphic or its library is
+renamed (the Links panel goes on showing the file's name, which starts with the graphic's first name) and when the graphic
+is moved to another library, also when that library has the same art already: the graphic there then has both files. A
+copy, an export or an import of the graphic has no linked file. A library file with linked graphics says which library their
+files belong to (`linksOwner`, that library's id), so a copy of it in the folder, whatever its name, leaves the links with the original. Deleting the graphic or its library deletes the file, and
+the link is then missing; the file stays while another library file in the folder names it, or the folder or any of them can't be read.
+`library.removeItem` and `library.delete`, which reply null, reply `{warnings: [text]}` when the file stays because a
+library file can't be read or the file can't be deleted: the links go on showing the art.
+`links.editOriginal` opens the library's graphic, as `library.editGraphic` does. When it isn't open already, its library is
+first read again from its file, so the graphic has the art that another window saved, in the library that window moved it to;
+a document open for another item that was changed or deleted there counts as not saved and has no item any more, which the
+reply says: `{path, warnings: [text]}`, with the warnings of opening the graphic, and `{path}` when there are none. A library
+file made since the libraries were read is found and added too; a linked file that no library names is an error. A linked file changed in another way is
+written from the library again by the next save of the graphic; placing the graphic linked writes only the file it places.
+When another window of the app saved the graphic since the library was read, its art from there is placed; when that
+window changed or deleted an item open for editing here, placing the graphic linked is an error, that item's document
+counts as not saved and has no item any more, and the next try places the graphic if the library still has it. When it deleted the graphic and another one has the id now,
+placing it linked is an error too that asks to pick the graphic again. The first linked placement of a graphic
+saves its library with everything another window changed in it. A placement that fails leaves no new file. Any change of a library that would drop
+the link of a graphic another window added or changed, or put a linked graphic's old art or name back, is an error instead: the library is read again, and the next try works on what it has now. Without a library folder (the web
+app, sessions without a window), when the library's file is gone (another window deleted the library), and where the automation roots do not let the file be read, it is an error that places nothing.
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
 applying it, so no text needs to be selected: a document style of that name with the same attributes is reused
@@ -16136,6 +16175,8 @@ complex regions (areas the raster/vector balance rasterizes whole), all rasteriz
 flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
 `outlinedText` and `expandedPatterns` list the stroked, type and patterned objects in it with their own ids.
 `rasterizedRegions` and `allRasterized` list areas, with their bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
+In a CMYK document, a report on the whole document that preserves overprints counts the areas that an export draws as images because the
+ink below an overprint shows. A report on `ids` does not, as `object.flattenTransparency` does not draw them as images.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or

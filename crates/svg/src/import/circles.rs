@@ -79,7 +79,7 @@ use std::rc::Rc;
 
 use usvg::roxmltree;
 
-use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
+use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name, tref_id};
 use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
 use crate::{MAX_ELEMENT_DEPTH, chunks};
@@ -860,12 +860,6 @@ fn places(n: XNode) -> u64 {
 /// How many kinds of line `value` of `text-decoration` asks for.
 fn lines(value: &str) -> u64 {
     ["underline", "overline", "line-through"].into_iter().filter(|line| value.split(' ').any(|v| v == *line)).count() as u64
-}
-
-/// The id of the element whose text `<tref>` `n` shows.
-fn tref_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
-    let link = n.attribute((XLINK_NS, "href")).or_else(|| n.attribute("href"))?;
-    svgtypes::IRI::from_str(link).ok().map(|iri| iri.0)
 }
 
 /// The characters of all the text inside `n`.
