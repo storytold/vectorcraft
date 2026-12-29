@@ -32,7 +32,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
+use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::pattern::MaskScope;
@@ -2798,8 +2798,8 @@ pub fn in_faces(doc: &Document, id: NodeId) -> bool {
     around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| builds_faces(doc, n))
 }
 
-/// Adds to `out` the objects in `n`, itself included, that Expand Appearance can't make art of without
-/// changing the faces that a 3D effect around `n` builds from it ([`in_faces`]). The effects of a group,
+/// Adds to `out` the objects in `n`, itself included, whose effects Expand Appearance preserves to
+/// keep the faces that a 3D effect around `n` builds from it ([`in_faces`]). The effects of a group,
 /// a symbol instance or a live object read its own strokes and fills in the faces, and those of each
 /// path it draws in the art ([`reads_other_paint`]). An object whose expansion makes art of such a
 /// member is listed with it. Hidden objects and those with a 3D effect of their own are left out, and
@@ -2837,15 +2837,25 @@ fn reads_other_paint(doc: &Document, n: &Node) -> bool {
     let effects = &n.appearance.effects;
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some();
     let stroke = |ap: &Appearance| ap.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
-    (crate::reshape::outlines_stroke(effects) && draws_with(doc, n, false, &stroke, &mut HashSet::new()))
-        || (effects.iter().any(plugin) && draws_with(doc, n, false, &|ap| !ap.items.is_empty(), &mut HashSet::new()))
+    (crate::reshape::outlines_stroke(effects) && draws_with(doc, n, false, &stroke, 0, &mut HashMap::new()))
+        || (effects.iter().any(plugin) && draws_with(doc, n, false, &|ap| !ap.items.is_empty(), 0, &mut HashMap::new()))
 }
 
 /// Has `n`, an object it shows or the art of a symbol placed in it fills and strokes that `picked` takes?
 /// Type in its characters' own paint and placed documents count as having them. `in_blend` is as for
-/// [`shows_hidden_members`], and `seen` holds the symbols already looked into, each with the instance
-/// when that one changes the symbol's art.
-fn draws_with(doc: &Document, n: &Node, in_blend: bool, picked: &dyn Fn(&Appearance) -> bool, seen: &mut HashSet<(String, Option<NodeId>)>) -> bool {
+/// [`shows_hidden_members`]. `seen` records the shallowest visit to each symbol, keyed also by
+/// instance when that instance changes the symbol's art.
+fn draws_with(
+    doc: &Document,
+    n: &Node,
+    in_blend: bool,
+    picked: &dyn Fn(&Appearance) -> bool,
+    symbol_depth: usize,
+    seen: &mut HashMap<(String, Option<NodeId>), usize>,
+) -> bool {
+    if symbol_depth >= MAX_DEPTH && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return false;
+    }
     if picked(&n.appearance) {
         return true;
     }
@@ -2859,15 +2869,19 @@ fn draws_with(doc: &Document, n: &Node, in_blend: bool, picked: &dyn Fn(&Appeara
         NodeKind::SymbolInstance { symbol, .. } => {
             // An instance with changes to its symbol's art draws other art than the plain ones.
             let changed = !n.extras().symbol_overrides.is_empty();
-            seen.insert((symbol.clone(), changed.then_some(n.id)))
-                && doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| {
-                    let art = if changed { Cow::Owned(symbol_overrides::instance_art(&s.art, n)) } else { Cow::Borrowed(&*s.art) };
-                    draws_with(doc, &art, false, picked, seen)
-                })
+            let shallowest = seen.entry((symbol.clone(), changed.then_some(n.id))).or_insert(MAX_DEPTH);
+            if *shallowest <= symbol_depth {
+                return false;
+            }
+            *shallowest = symbol_depth;
+            doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| {
+                let art = if changed { Cow::Owned(symbol_overrides::instance_art(&s.art, n)) } else { Cow::Borrowed(&*s.art) };
+                draws_with(doc, &art, false, picked, symbol_depth + 1, seen)
+            })
         }
         _ => {
             let hidden = shows_hidden_members(n, in_blend);
-            n.children().into_iter().flatten().any(|c| (hidden || c.visible) && draws_with(doc, c, hidden, picked, seen))
+            n.children().into_iter().flatten().any(|c| (hidden || c.visible) && draws_with(doc, c, hidden, picked, symbol_depth, seen))
         }
     }
 }

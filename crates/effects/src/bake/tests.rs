@@ -1900,6 +1900,23 @@ fn placing_symbols_reaches_the_art_of_nested_instances() {
     assert!(near_rect(bounds(&out, 900), Rect::new(110.0, 140.0, 120.0, 150.0)), "{:?}", bounds(&out, 900));
 }
 
+#[test]
+fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
+    let deep = instance(900, &format!("s{MAX_DEPTH}"), Affine::IDENTITY);
+    let mut d = doc_with(deep.clone());
+    add_symbol(&mut d, "s0", moved_square(800));
+    for level in 1..=MAX_DEPTH {
+        let art = instance(800 + level as u64, &format!("s{}", level - 1), Affine::IDENTITY);
+        add_symbol(&mut d, &format!("s{level}"), art);
+    }
+    let reads = |n: &Node| draws_with(&d, n, false, &|ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    assert!(!reads(&deep));
+
+    let shallower = instance(901, &format!("s{}", MAX_DEPTH - 1), Affine::IDENTITY);
+    let group = Node::group(NodeId(902), vec![Arc::new(deep), Arc::new(shallower)]);
+    assert!(reads(&group));
+}
+
 /// A 10 pt square with id `id`, masked by `art` (the mask enabled unless `disabled`).
 fn masked_square(id: u64, art: Node, disabled: bool) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());

@@ -12839,7 +12839,7 @@ read, an export writes its preview without the solid. An image, alone or in a gr
 with Object › Image Trace › Make", a placed document whose file can't be read with its file's name, and the command changes nothing. On a group, an opacity mask on a member, or on a group inside
 it, masks that member's solids ([three-d.md](three-d.md#groups)).
 Outline Stroke and plug-in effects on a group, symbol instance or live object read its own strokes and fills when a 3D
-effect on an object around it builds the faces. Expand Appearance leaves such an object as it is, with a warning, or an
+effect on an object around it builds the faces. Expand Appearance leaves such an object and its effects, with a warning, or an
 error when nothing else expands, because its expanded art would make other faces. Expand the object with the 3D effect
 instead (VectorCraft's own rule).
 

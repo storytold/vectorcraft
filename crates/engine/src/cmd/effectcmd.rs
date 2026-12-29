@@ -2058,10 +2058,10 @@ pub(super) const PATTERN_NESTING_LIMIT: &str = "Expand Appearance: the pattern n
 pub(crate) const EFFECTS_LEFT: &str = "Expand Appearance left some objects as they were because a geometry effect could not be applied in full";
 /// Expand Appearance's error when nothing expands because a geometry effect could not be applied in full.
 pub const EFFECT_INCOMPLETE: &str = "Expand Appearance: a geometry effect could not be applied in full";
-/// The warning for objects that keep the faces of a 3D effect around them, and Expand Appearance's error
-/// when nothing else expands.
+/// The warning when Expand Appearance preserves effects to keep the faces of a surrounding 3D
+/// effect, and its error when nothing else expands.
 pub(super) const FACES_LEFT: &str =
-    "Expand Appearance left some objects as they were because expanding them would change what a 3D effect around them draws";
+    "Expand Appearance left the effects of some objects as they were because expanding them would change what a 3D effect around them draws";
 
 /// An image that would exceed the raster budget or a partial expansion that must be discarded.
 #[derive(Debug)]
@@ -4040,7 +4040,7 @@ pub(super) struct EffectObjects {
     pub(super) left: usize,
     /// The objects that stay as they are because their effects made more than that, and what is in them.
     pub(super) whole: HashSet<NodeId>,
-    /// The objects that stay as they are for the faces of a 3D effect around them, and what is in them.
+    /// The objects whose effects Expand Appearance preserves for surrounding 3D faces, and their descendants.
     pub(super) held: HashSet<NodeId>,
 }
 
@@ -4093,16 +4093,27 @@ fn expansion_targets(s: &Session, targets: Vec<NodeId>) -> Result<Vec<NodeId>> {
     Ok(targets.into_iter().flat_map(|id| if shape(&id) { expanded(id) } else { vec![id] }).collect())
 }
 
-/// The objects in `roots` of `d` that keep their effects, because a 3D effect on an object around the
-/// root builds other faces from the art they would become ([`effects::list_face_readers`]).
+/// The objects in `roots` of `d` whose effects Expand Appearance preserves because expanding them
+/// would change the faces of a surrounding 3D effect ([`effects::list_face_readers`]).
 fn held_by_faces(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
     let mut held = HashSet::new();
-    // Whether the members of each parent are in faces: the solids around them are built once.
+    // Cache whether each parent is in 3D faces once a reader needs the result.
     let mut solid: HashMap<Option<NodeId>, bool> = HashMap::new();
     for id in roots {
+        let has_three_d = d.ancestry(*id).is_some_and(|around| {
+            around
+                .iter()
+                .rev()
+                .skip(1)
+                .filter_map(|id| d.node(*id))
+                .any(|n| n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id)))
+        });
+        if !has_three_d || super::flatten::in_clipping_path(d, *id) {
+            continue;
+        }
         let mut readers = HashSet::new();
         let reads = d.node(*id).is_some_and(|n| effects::list_face_readers(d, n, &mut readers));
-        if reads && !super::flatten::in_clipping_path(d, *id) && *solid.entry(d.parent_of(*id)).or_insert_with(|| effects::in_faces(d, *id)) {
+        if reads && *solid.entry(d.parent_of(*id)).or_insert_with(|| effects::in_faces(d, *id)) {
             held.extend(readers);
         }
     }
@@ -4110,7 +4121,7 @@ fn held_by_faces(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
 }
 
 /// Expand Appearance's error when it changes nothing: the first reason `raster` has for leaving an
-/// object, then `held`, whether the faces of a 3D effect hold one.
+/// object, followed by `held`, which indicates that effects were preserved to keep 3D faces.
 fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
     let reasons = [
         (raster.strokes_left > 0, STROKE_TOO_COMPLEX),

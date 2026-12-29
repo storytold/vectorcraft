@@ -2869,16 +2869,22 @@ fn item_sliced(h: &Host, a: &[Data]) -> Answer {
 
 /// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
 /// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
-/// refused.
+/// refused. Releasing a slice through its crop marks group checks the sliced object.
 fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "sliced")?;
-    let (same, class) = with_doc(h, item.doc, |_, st| {
+    let (same, target, class) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
-        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+        let sliced = n.and_then(crate::doc::Node::sliced);
+        let target = if on { n } else { sliced.or(n) };
+        (
+            n.is_some() && sliced.is_some() == on,
+            Item { id: target.map_or(item.id, |n| n.id), ..item },
+            target.and_then(typename).unwrap_or("page item"),
+        )
     });
     if !same {
-        text::refuse_protected(h, item, class)?;
+        text::refuse_protected(h, target, class)?;
         let (id, params) = slice_command(item.id, on);
         edit_item(h, item, id, &params)?;
     }
