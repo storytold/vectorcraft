@@ -87,9 +87,16 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
 
 /// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
 /// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
-/// tiles the instances put on that art. The caller places the rest of the symbols' art.
+/// tiles the instances put on that art. The cut corners of live shapes stretch as `m` does. The caller
+/// places the rest of the symbols' art.
 pub fn placed(mut node: Node, m: Affine) -> Node {
-    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
+    let scaling = Scaling {
+        strokes: true,
+        effects: Some(vectorcraft_effects::scale_effect),
+        symbol_art_strokes: true,
+        stretch_corners: true,
+        ..Default::default()
+    };
     vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
     each_mut(&mut node, &mut |n| {
         vectorcraft_doc::pattern::transform_pattern_paints(n, m);

@@ -3006,6 +3006,7 @@ impl Exporter<'_> {
             effects: Some(vectorcraft_effects::scale_effect),
             symbol_art_strokes: true,
             patterns: true,
+            stretch_corners: true,
             ..Default::default()
         };
         vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);

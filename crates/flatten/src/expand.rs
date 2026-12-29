@@ -811,7 +811,13 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
     if !def.copies_fit(count) {
         return Some(vec![]);
     }
-    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() };
+    let scaling = Scaling {
+        strokes: true,
+        effects: Some(vectorcraft_render::effects::scale_effect),
+        patterns: true,
+        stretch_corners: true,
+        ..Scaling::default()
+    };
     if scales_evenly(xf) && (moves_only(xf) || !def.art.iter().any(|a| has_geometry_effects(a))) {
         let mut tiles = def.instances_in_with(xf, bounds, scaling);
         keep_depth(d, &mut tiles);

@@ -1303,11 +1303,11 @@ fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_p
     let unpainted = if !reshaped {
         without_paint(n)
     } else if !on_plane && n.projection().is_none() {
-        // An Outline Stroke effect goes on taking the settings of the type's strokes.
-        let mut unstroked = n.only_fills();
-        let mut items = std::mem::take(&mut unstroked.appearance.items);
-        items.retain(|i| !i.is_fill());
-        let mut unpainted = without_paint(&unstroked);
+        // An Outline Stroke effect goes on taking the settings of the type's strokes, and a live-effect
+        // plug-in is still given the type's own fills and strokes.
+        let mut hidden = n.only_fills().only_strokes();
+        let items = std::mem::take(&mut hidden.appearance.items);
+        let mut unpainted = without_paint(&hidden);
         (unpainted.appearance.items, unpainted.appearance.effects) = (items, n.appearance.effects.clone());
         unpainted
     } else {

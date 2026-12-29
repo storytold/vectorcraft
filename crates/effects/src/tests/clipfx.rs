@@ -1467,6 +1467,51 @@ fn an_export_draws_a_clipping_paths_plug_in_paints_as_the_canvas_does() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A live-effect plug-in that takes its shape from a stroke or a fill of the clipping path gives its fill
+/// and its stroke the shape of the region: each part holds the row the plug-in reads.
+#[test]
+fn a_plug_in_on_a_clipping_path_shapes_its_parts_as_its_region() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let object = |b: Rect| json!({"objects": [{"path": shapes::rectangle(b)}]}).to_string();
+    let (reads, misses) = (Rect::new(60.0, 60.0, 180.0, 140.0), Rect::new(10.0, 10.0, 20.0, 20.0));
+    // The width of the stroke, and the red component of the fill.
+    for (id, row, needle) in [("test.effects.clip.width", "the stroke", "7.25"), ("test.effects.clip.color", "the fill", "0.375")] {
+        let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &object(reads), &object(misses));
+        registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+        let mut clip = clipping_path(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+        clip.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.375, 0.0, 0.0)), Paint::solid(Color::BLACK), 7.25).items;
+        let region = bounds(&clip);
+        assert!(same_box(region, reads), "given {row}: the region {region:?}");
+        let paint = clip.clip_paint();
+        for (what, part) in [("fill", paint.fill), ("stroke", paint.stroke)] {
+            let part = part.unwrap();
+            let (path, _) = crate::bake::apply(&part.appearance.effects, part.path_data().unwrap(), &crate::GeomContext::of(&part));
+            let shape = path.bounds().unwrap();
+            assert!(same_box(region, shape), "given {row}: the {what} {shape:?}, the region {region:?}");
+        }
+        registry::remove(id);
+    }
+}
+
+/// The fill that a plug-in on a clipping path is given with the stroke adds no outline to the region
+/// where Transform effects on the fill and on the stroke move both.
+#[test]
+fn the_hidden_fill_beside_a_moved_stroke_is_no_part_of_the_region() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let id = "test.effects.clip.moved";
+    let piece = shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0));
+    let object = json!({"objects": [{"path": piece}]}).to_string();
+    let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, "objects", &object, &object);
+    registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+    let mut clip = clipping_path(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+    clip.appearance.items = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0).items;
+    clip.appearance.items[0].effects_mut().push(fx("distort.transform", json!({"moveH": 100, "patterns": true})));
+    clip.appearance.items[1].effects_mut().push(fx("distort.transform", json!({"moveH": 100})));
+    let region = bounds(&clip);
+    registry::remove(id);
+    assert!(same_box(region, Rect::new(160.0, 60.0, 240.0, 140.0)), "{region:?}");
+}
+
 /// A thousand overlapping copies, which are too many to unite, still clip by where they lie.
 #[test]
 fn a_clipping_paths_copies_past_the_limit_still_clip() {

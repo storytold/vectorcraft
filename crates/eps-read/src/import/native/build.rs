@@ -69,6 +69,7 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     keep_type_strokes: false,
     symbol_art_strokes: false,
     keep_corners: false,
+    stretch_corners: false,
     patterns: true,
     pattern_frame: None,
     keep_fit_when_flat: false,

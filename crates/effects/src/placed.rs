@@ -29,11 +29,12 @@ fn effect_scale(xf: Affine) -> f64 {
 
 /// Places the geometry, strokes, pattern tiles and opacity masks of `n` by `xf` and scales its effect
 /// distances by `effect_scale` so the bounds cover the effects along both document axes. The symbol
-/// instances in `n` scale the strokes in their symbols' art too ([`Node::scale_art_strokes`]).
+/// instances in `n` scale the strokes in their symbols' art too ([`Node::scale_art_strokes`]), and the
+/// cut corners of live shapes stretch as the placement does ([`Scaling::stretch_corners`]).
 pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
     use vectorcraft_doc::pattern::place_art;
 
-    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, ..Default::default() };
+    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, stretch_corners: true, ..Default::default() };
     if effect_scale == 0.0 || !effect_scale.is_finite() || !(1.0 / effect_scale).is_finite() {
         place_art(n, xf, scaling);
         return;
@@ -47,12 +48,24 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
     }
 }
 
+/// What scales with art whose effects stay live where it is placed: its strokes, those in the art of its
+/// symbols, its pattern tiles, the cut corners of its live shapes, and the distances of its effects.
+fn placed_live() -> Scaling {
+    Scaling {
+        strokes: true,
+        symbol_art_strokes: true,
+        patterns: true,
+        stretch_corners: true,
+        effects: Some(scale_for_placement),
+        ..Default::default()
+    }
+}
+
 /// Places `n`, art of the document, by `xf` with everything it draws: its strokes, pattern tiles and
 /// opacity masks, and its effects as those in the art of a placed document follow the placement
 /// ([`follow_effects`]). The distances of the effects that do not follow it take its mean scale.
 pub(crate) fn place_drawn(n: &mut Node, xf: Affine) {
-    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
-    vectorcraft_doc::pattern::place_art(n, xf, scaling);
+    vectorcraft_doc::pattern::place_art(n, xf, placed_live());
     let turn = xf.with_translation(Vec2::ZERO);
     if turn != Affine::IDENTITY {
         follow_placement(n, turn, Later::NONE);
@@ -147,8 +160,7 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
             art = materialized;
         }
     }
-    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
-    vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
+    vectorcraft_doc::pattern::place_art(&mut art, file.xf, placed_live());
     if resized {
         follow_placement(&mut art, linear, around);
     }
@@ -210,10 +222,10 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
 /// `doc` shows in place of the file's ([`FileArt::made`]) names the symbols of `doc`.
 fn placed_symbols(doc: &Document, file: &FileArt<'_>, resized: bool) -> HashSet<String> {
     if let Some(art) = file.made() {
-        return symbols_to_place(doc, art, resized, file.changes_slices()).into_iter().map(str::to_owned).collect();
+        return symbols_to_place(doc, art, resized, file).into_iter().map(str::to_owned).collect();
     }
     let prefix = file.resource_prefix();
-    let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
+    let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file);
     symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()
 }
 
@@ -224,12 +236,13 @@ fn follows_around(art: &Node) -> bool {
 }
 
 /// The symbols of `doc` that `art` shows, in the art of other symbols too, whose art depends on
-/// more of a placement than its instances carry: their art or that of symbols within them has
-/// pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances or
-/// placed documents, whose files can hold such effects, or, when `changes_slices`
-/// ([`FileArt::changes_slices`]), they have 9-slice guides. So do the symbols with an instance that
+/// more of the placement of `file` than its instances carry: their art or that of symbols within them
+/// has pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances or
+/// placed documents, whose files can hold such effects, or, when the placement stretches the art,
+/// live shapes with cut corners, which an instance cuts again, or, when
+/// [`FileArt::changes_slices`], they have 9-slice guides. So do the symbols with an instance that
 /// puts a pattern paint of its own on their art.
-fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes_slices: bool) -> HashSet<&'d str> {
+fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, file: &FileArt<'_>) -> HashSet<&'d str> {
     fn shown<'d>(n: &'d Node, out: &mut Vec<&'d str>, found: &mut HashSet<&'d str>) {
         walk_with_masks(n, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -246,7 +259,8 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes
     if left.is_empty() {
         return HashSet::new();
     }
-    let sliced = if changes_slices { doc.symbols_with_slices() } else { HashSet::new() };
+    let sliced = if file.changes_slices() { doc.symbols_with_slices() } else { HashSet::new() };
+    let stretched = !crate::reshape::is_similarity(file.xf);
     let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
     let mut shows: HashMap<&str, Vec<&str>> = HashMap::new();
     while let Some(name) = left.pop() {
@@ -254,6 +268,7 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes
         let mut depends = sliced.contains(name) || resized && follows_around(art);
         walk_with_masks(art, &mut |n| {
             depends |= n.extras().mask.as_ref().is_some_and(|m| !m.linked && !m.disabled)
+                || stretched && n.live_shape().is_some_and(vectorcraft_doc::LiveShape::cuts_corners)
                 || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
         });
         if depends {
