@@ -345,14 +345,22 @@ pub(crate) struct PendingStroke {
 #[derive(Clone, Default)]
 struct StrokeSelection {
     objects: HashSet<NodeId>,
+    /// The objects with selected anchors or segments. While one is selected, `select.remove` does not open it.
+    partial: HashSet<NodeId>,
     /// Whether it may have objects that `objects` leaves out.
     unlisted: bool,
 }
 
 impl StrokeSelection {
-    /// A selection of the objects `ids` name.
+    /// A selection of the objects `ids` name, each as a whole.
     fn of(ids: &[Value]) -> Self {
-        Self { objects: ids.iter().filter_map(Value::as_u64).map(NodeId).collect(), unlisted: false }
+        Self { objects: ids.iter().filter_map(Value::as_u64).map(NodeId).collect(), ..Self::default() }
+    }
+
+    /// Takes `id` out with its selected anchors and segments. Returns whether it was selected.
+    fn take(&mut self, id: NodeId) -> bool {
+        self.partial.remove(&id);
+        self.objects.remove(&id)
     }
 
     /// Whether it may have an object other than `art`.
@@ -401,7 +409,11 @@ impl StrokeSelectionSnapshot {
     pub(crate) fn capture(st: &crate::DocState, doc: &Document, selection: &Selection, command: &str) -> Option<Self> {
         let stroke = st.pending_stroke.as_ref().filter(|stroke| st.action_studio.is_newest_entry(stroke.entry))?;
         let holders = doc.ancestry(stroke.art)?;
-        let selection = StrokeSelection { objects: selection.objects.iter().copied().collect(), unlisted: false };
+        let selection = StrokeSelection {
+            objects: selection.objects.iter().copied().collect(),
+            partial: selection.anchors.keys().chain(selection.segments.keys()).copied().collect(),
+            unlisted: false,
+        };
         // Only the steps of a batch change the selection before others run on it.
         let groups = if command == "command.batch" { &holders[..holders.len() - 1] } else { &[] };
         let inside = groups.iter().map(|id| objects_inside(doc, *id)).collect();
@@ -413,7 +425,7 @@ impl StrokeSelectionSnapshot {
             for set in doc.saved_selections.iter() {
                 saved.entry(set.name.clone()).or_insert_with(|| StrokeSelection {
                     objects: set.objects.iter().copied().filter(|id| selectable(*id)).collect(),
-                    unlisted: false,
+                    ..StrokeSelection::default()
                 });
             }
         }
@@ -451,23 +463,24 @@ impl StrokeSelectionSnapshot {
     }
 
     /// Takes `id` out of the selection of `pick` as `select.remove` does: a selected group around it gives way to the
-    /// objects in it ([`Selection::expand_to`]). Only the groups around the stroke are known here, as they were before
-    /// the batch. An object in another group, or one after an edit, may open a group too, so the selection may then have
-    /// objects that are not listed.
+    /// objects in it ([`Selection::expand_to`]), unless some of its anchors or segments are selected. Only the groups
+    /// around the stroke are known here, as they were before the batch. An object in another group, or one after an
+    /// edit, may open a group too, so the selection may then have objects that are not listed.
     fn remove(&self, pick: &mut StrokePick, id: NodeId) {
         let selection = &mut pick.selection;
         let around = if pick.edited { None } else { self.inside.iter().position(|inside| inside.contains(&id)) };
         let outermost = around.and_then(|at| self.holders[..=at].iter().position(|holder| selection.objects.contains(holder)));
         if let Some((top, at)) = outermost.zip(around)
+            && !selection.partial.contains(&self.holders[top])
             && (top..at).all(|i| self.inside[i].contains(&self.holders[i + 1]))
         {
             // A group in the one that opened before it opens too.
             for (holder, inside) in self.holders.iter().zip(&self.inside).take(at + 1).skip(top) {
-                selection.objects.remove(holder);
+                selection.take(*holder);
                 selection.objects.extend(inside);
             }
         }
-        selection.objects.remove(&id);
+        selection.take(id);
         if let Some(at) = self.holders.iter().position(|holder| *holder == id) {
             // A group that can't open, as around a locked stroke, does not count as the stroke's.
             for holder in &self.holders[..at] {
@@ -512,7 +525,8 @@ impl StrokeSelectionSnapshot {
             }
             ("select.save", _) => {
                 if let Some(name) = params["name"].as_str().and_then(SavedSelection::clean_name) {
-                    pick.saved.insert(name, pick.selection.clone());
+                    // Only the objects are saved, not their selected anchors.
+                    pick.saved.insert(name, StrokeSelection { partial: HashSet::new(), ..pick.selection.clone() });
                 }
                 return false;
             }
@@ -522,17 +536,34 @@ impl StrokeSelectionSnapshot {
                 }
             }
             _ if replaces_selection(command, params) => {
-                pick.replace(StrokeSelection { objects: HashSet::new(), unlisted: command == "select.all" });
+                pick.replace(StrokeSelection { unlisted: command == "select.all", ..StrokeSelection::default() });
             }
             ("select.toggle", Some(ids)) => {
                 // Each selected one leaves the selection, in the order given.
                 for id in ids.iter().filter_map(Value::as_u64).map(NodeId) {
-                    if !pick.selection.objects.remove(&id) {
+                    if !pick.selection.take(id) {
                         pick.selection.objects.insert(id);
                     }
                 }
             }
-            (_, Some(ids)) if command.starts_with("select.") => pick.selection.objects.extend(StrokeSelection::of(ids).objects),
+            ("select.anchors" | "select.segments", Some(ids)) => {
+                let named = StrokeSelection::of(ids).objects;
+                if !matches!(params["mode"].as_str(), Some("add" | "toggle")) {
+                    pick.replace(StrokeSelection::default());
+                }
+                pick.selection.partial.extend(&named);
+                pick.selection.objects.extend(named);
+            }
+            (_, Some(ids)) if command.starts_with("select.") => {
+                let named = StrokeSelection::of(ids).objects;
+                if command == "select.add" && params["whole"] == true {
+                    // The groups inside a named one are selected whole too.
+                    let outermost = self.holders.iter().position(|holder| named.contains(holder));
+                    let inner = outermost.map_or(&[][..], |at| &self.holders[at..]);
+                    pick.selection.partial.retain(|id| !named.contains(id) && !inner.contains(id));
+                }
+                pick.selection.objects.extend(named);
+            }
             _ => return false,
         }
         true

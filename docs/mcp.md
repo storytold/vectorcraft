@@ -18825,7 +18825,9 @@ set to its own file. The result carries `warning` when every data set saves over
 with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print, Unembed or export step (PDF, EPS, DXF, Save for Web,
 Save for Office Documents, cut file, CSS, color table and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`.
 A `document.compare` step with a `diffPath` counts too. A `file.package` step with a `folder` (even an empty string)
-counts when it has a fixed `name` or Override Save leaves the data sets sharing the document's file name.
+counts when it has a fixed `name` or no Save or Save As step before it gives each data set its own document file through
+Override Save. After a save that comes later, the document still has the last data set's file name when the next one is
+packaged.
 A step that can open, activate or close a document, such as `file.new` or `document.activate`, makes it unsure which
 document the redirected save is for, so `saveAndClose` and such a package count then too. The batch skips
 `document.open` steps, so they don't matter here.
@@ -18903,8 +18905,12 @@ saves that preset, before or after the export, the files it gives count too. Whe
 can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder; with an
 empty `folder` the step writes no file, so none counts. A save
 or an export to a `path` can write artboard files, images or an image map beside its file, so a file there, or in a
-folder there, counts when it has the extension of an export format, `.vctemplate`, `.html` or `.map`. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. For
+folder there, counts when it has any extension of an export format (`.jpeg` as well as `.jpg`), `.vctemplate`, `.html` or
+`.map`. So does a file beside it with the same extension, whatever that is, and the name in the `path` with `-` or `_`
+and more after it, as an artboard file has. So does a file named
+as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
+`folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
+one any folder whose name ends in ` Folder`. For
 `document.exportForWeb.saveColorTable` and `links.unembed`, the file at `path` and files at that path with an extension
 the step can add count. Prints, font exports and `cut.export` count only by the file they name. A step that Override
 Save or Override Export points into the destination
@@ -28746,7 +28752,8 @@ needs in the style's `features`, so that copied text and Find keep the character
 not check which glyph is drawn, as the panel does, and the characters around the new ones can change it. So check
 afterwards: `chosen` in the reply of `text.glyphAlternates {id, start}`, with the first new character as `start`, is the
 glyph drawn there. `edit.undo` takes the text out again when it is another one. Make the text fit its frame before the
-check: for a character that overflows, `chosen` is the glyph of that character set alone, not the ligature. For a glyph that goes in as
+check: for a character that overflows, `chosen` is the glyph of that character set alone, not the ligature. A change to
+the frame after the insertion is an undo step of its own, so undo it first, then the insertion. For a glyph that goes in as
 U+FFFD, the run's style has the glyph choice. `font` is the face's PostScript
 name and `version` its version string. `text.getRange` gives the whole style of the text there. The character is drawn in that font also when the font has no glyph for U+FFFD:
 

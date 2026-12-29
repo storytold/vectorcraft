@@ -3894,8 +3894,22 @@ mod tests {
         let save_then_package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "document.save"}, {"command": "file.package", "params": params}]});
         assert!(!with(save_then_package(json!({"folder": "/x"}))), "the redirected save gives each package its own name");
         assert!(with(save_then_package(json!({"folder": "/x", "name": "Fixed"}))), "an explicit name keeps the package folder fixed");
-        // The save may be of the document that a step before it made or activated.
         let package = json!({"command": "file.package", "params": {"folder": "/x"}});
+        let (save, save_as) = (json!({"command": "document.save"}), json!({"command": "file.saveAs"}));
+        let template = json!({"command": "document.save", "params": {"format": "template"}});
+        for (steps, warned) in [
+            // A save after the package leaves the last data set's name for the next one.
+            (json!([package, save]), true),
+            (json!([package, save, package]), true),
+            (json!([template, package, save_as]), true),
+            (json!([save_as, package]), false),
+            (json!([save, package, package, save]), false),
+        ] {
+            assert_eq!(with(json!({"destinationFolder": "/out", "commands": steps})), warned, "{steps}");
+        }
+        let close = json!({"destination": "saveAndClose", "destinationFolder": "/out", "commands": [{"command": "object.unlockAll"}, save]});
+        assert!(!with(close), "Save and Close comes after every step");
+        // The save may be of the document that a step before it made or activated.
         for (id, warned) in [("document.activate", true), ("file.new", true), ("file.recovery.restore", true), ("document.open", false)] {
             let steps = json!([{"command": id}, {"command": "document.save"}, {"command": "document.activate", "params": {"index": 0}}, package]);
             assert!(with(json!({"destinationFolder": "/out", "commands": steps})), "{id}, then back to the data sets' document");
