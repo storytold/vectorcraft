@@ -896,8 +896,10 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
         Value::Number(n) => {
             let whole = n.is_i64() || n.is_u64();
             let range = number_range(command, key);
-            // A ranged number (a fold angle) is shown to every place it keeps.
+            // A ranged number (a fold angle) is shown to every place it keeps. A rotation step takes three places, as in
+            // the Preferences window.
             let decimals = match range {
+                Some(_) if crate::menus::smart_guides::step(command).is_some() => 3,
                 Some(_) => u32::try_from(crate::addons::packaging::angle_places(n.as_f64())).unwrap_or(u32::MAX),
                 None if whole => 0,
                 None => 3,
@@ -1064,6 +1066,7 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
 fn number_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
     match (command, key) {
         (crate::addons::packaging::SET_FOLD_ANGLE, "angle") => Some(crate::addons::packaging::FOLD_ANGLES),
+        (command, "angle") if crate::menus::smart_guides::step(command).is_some() => Some(vectorcraft_tools::rotation_step::RANGE),
         _ => None,
     }
 }
