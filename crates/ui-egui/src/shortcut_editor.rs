@@ -2849,6 +2849,7 @@ mod tests {
         let path = dir.join("Draw.jsx");
         std::fs::write(&path, "").unwrap();
         app.session.attach_scripts_dir(dir.to_path_buf());
+        app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
         crate::scripts_menu::refresh(&app, &ctx);
         crate::scripts_menu::finish();
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);

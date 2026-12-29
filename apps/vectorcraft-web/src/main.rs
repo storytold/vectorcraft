@@ -17,7 +17,8 @@
 //!   hover, palm rejection, fingers navigate once a pen has been seen, the pen's eraser end
 //!   selects the Eraser tool);
 //! - a Cmd or Ctrl chord the keymap binds runs its command, not the browser's own action as well
-//!   (`Cmd+=` zooms the canvas, not the page; `Cmd+Z` undoes in the document) (`keys`).
+//!   (`Cmd+=` zooms the canvas, not the page; `Cmd+Z` undoes in the document) (`keys`);
+//! - the fonts of Type → Add Font Files are kept in the browser's IndexedDB (`font_store`).
 //!
 //! URL query flags: `?webgl` forces the WebGL2 backend instead of WebGPU; `?lang=es` (any
 //! language code) stands in for the browser's languages when the interface language is Automatic;
@@ -32,6 +33,10 @@ mod drop_order;
 mod file_drops;
 #[cfg(any(target_arch = "wasm32", test))]
 mod font_manifest;
+#[cfg(any(target_arch = "wasm32", test))]
+mod font_records;
+#[cfg(target_arch = "wasm32")]
+mod font_store;
 #[cfg(any(target_arch = "wasm32", test))]
 mod font_timeout;
 #[cfg(target_arch = "wasm32")]
