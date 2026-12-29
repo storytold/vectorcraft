@@ -4204,23 +4204,28 @@ fn pngs_count_the_steps_of_a_blend_in_a_repeater_of_a_slanted_symbol() {
     let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
     let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
     grid.extent_w *= 3.0;
-    // The slant turns the rows by 45 degrees, where the blend is lower than its cell by a factor of the square root
-    // of 2. The copies take that size too.
-    let slant = Affine::new([1.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
-    let mut slanted = spec.clone();
-    slanted.transform(slant, false);
-
-    let mut clip = doubling_symbols(0);
-    clip.symbols[0].art = Arc::new(Node::new(NodeId(5), NodeKind::Repeat(spec)));
-    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: slant };
+    let mut clip = doubling_symbols(1);
+    clip.symbols[0].art = Arc::new(Node::new(NodeId(5), NodeKind::Repeat(spec.clone())));
+    let instance = |symbol: &str, xf: Affine| Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    let (slant, turn, wide) = (Affine::new([1.0, 1.0, 0.0, 1.0, 0.0, 0.0]), craft_geom::rotate_deg(45.0), Affine::scale_non_uniform(2.0, 1.0));
+    clip.symbols[1].art = Arc::new(instance("S0", turn));
     let doc = clip.to_document();
-    let copies = slanted.transforms_by_source(Some(&doc)).len() as u64;
-    // The slant stretches by 1.62, which rounds up to 2^0.75, so the keys are 200 * 2^1.25 pt apart.
-    let steps = 118;
-    // The instance, the Repeater, a group of the blend, its keys and its steps for each copy, and the boundary.
-    let objects = 2 + copies * (1 + 3 + steps) + 1;
-    assert!(objects > 512, "a PNG counts at least 512 objects");
-    assert_png_objects(&doc, &clip.nodes[0], false, objects, "slanted");
+    // The slant turns the rows by 45 degrees, where the blend is lower than its cell by a factor of the square root
+    // of 2, which the copies are enlarged by. The slant stretches by 1.62, which rounds up to 2^0.75, so the keys are
+    // 200 * 2^1.25 pt apart. A turn in a symbol twice as wide slants too: the copies are 1.25 times as large, which
+    // rounds up to 2^0.5, and the keys are 200 * 2^1.5 pt apart. The turned instance counts as an object of the art
+    // and as the art it shows.
+    for (what, n, placed, steps, more) in
+        [("slanted", instance("S0", slant), slant, 118, 0), ("turned in a wide symbol", instance("S1", wide), wide * turn, 140, 2)]
+    {
+        let mut drawn = spec.clone();
+        drawn.transform(placed, false);
+        let copies = drawn.transforms_by_source(Some(&doc)).len() as u64;
+        // The instance, the Repeater, a group of the blend, its keys and its steps for each copy, and the boundary.
+        let objects = more + 2 + copies * (1 + 3 + steps) + 1;
+        assert!(objects > 512, "a PNG counts at least 512 objects");
+        assert_png_objects(&doc, &n, false, objects, what);
+    }
 }
 
 /// A step between a Repeater and a key of other proportions stretches the Repeater unevenly, so the blends in it
@@ -4280,6 +4285,37 @@ fn pngs_count_the_steps_of_a_blend_in_the_colors_of_the_instance() {
     // The outer instance, the group, and each instance in it as an object and as the art it shows.
     let objects = 2 + each + past + each * (4 + 127) + past * (4 + 999);
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, objects, "many stains");
+}
+
+/// Instances that a stain gives one color are spaced by distance as the keys of a blend, also in art with more
+/// stains than are counted one by one.
+#[test]
+fn pngs_count_the_steps_between_instances_that_a_stain_gives_one_color() {
+    use super::budget::MAX_WAYS;
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let stained = |id: u64, symbol: &str, x: f64, color: Color| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((x, 0.0)) });
+        n.appearance = Appearance { items: vec![fill(Paint::solid(color))], ..Default::default() }.into();
+        n
+    };
+    let keys = |colors: [Color; 2]| [stained(1, "S0", 0.0, colors[0]), stained(2, "S0", 10_000.0, colors[1])];
+    let [apart, alike] = [[Color::BLACK, Color::WHITE], [Color::BLACK, Color::BLACK]]
+        .map(|colors| blend_steps(&keys(colors).map(Arc::new), &BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() })[0]);
+    assert!(alike > apart, "{alike} steps in one color and {apart} in two");
+
+    let mut clip = doubling_symbols(2);
+    clip.symbols[1].art = Arc::new(blend(3, keys([Color::BLACK, Color::WHITE]).to_vec(), BlendSpacing::SmoothColor));
+    let each = MAX_WAYS as u64 + 6;
+    let instances = (0..each).map(|k| Arc::new(stained(100 + k, "S1", 0.0, Color::Rgb { r: k as f32 / 100.0, g: 0.0, b: 0.0 }))).collect();
+    clip.symbols[2].art = Arc::new(Node::group(NodeId(12), instances));
+    // Each key and step is an instance that shows a group of a square.
+    let drawn = 2 + alike as u64;
+    // The outer instance and the group, and each instance in it with the group of its art, the blend, and the keys
+    // and steps.
+    let objects = 2 + each * (1 + 1 + 1 + 3 * drawn);
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, objects, "stained instances");
 }
 
 /// Each copy of a Repeater that places one source at a time counts the one that it draws, in any order of the

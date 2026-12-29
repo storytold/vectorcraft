@@ -12,7 +12,7 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::pattern::in_solid_colors;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::symbol_overrides::stain;
+use vectorcraft_doc::symbol_overrides::{stain, tint_node};
 use vectorcraft_doc::{
     BlendOrientation, BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, RepeatSpec, SymbolOverride, TextObject,
 };
@@ -135,9 +135,9 @@ impl Shear {
         (self != Self::UNKNOWN).then(|| Affine::new([1.0, 0.0, k, s, 0.0, 0.0]))
     }
 
-    /// The shear of art stretched so and then placed by `xf`.
-    fn then(self, xf: Affine) -> Self {
-        self.placement().map_or(Self::UNKNOWN, |first| Self::of(xf * first))
+    /// The shear of art placed by `xf` in art stretched so.
+    fn around(self, xf: Affine) -> Self {
+        self.placement().map_or(Self::UNKNOWN, |outer| Self::of(outer * xf))
     }
 
     /// `repeat` stretched so. A Repeater then fits its sources to its cells and fills its boundary again. Other
@@ -212,21 +212,21 @@ impl Counted {
             smaller: sized.smaller || !even,
             uneven: self.uneven || !even,
             turned: self.turned || !keeps_axes,
-            shear: self.shear.then(xf),
+            shear: self.shear.around(xf),
             ..sized
         }
     }
 
-    /// A copy that a Repeat stretched by [`Self::shear`] places by `xf`, next to the Repeat itself. `self` has a
-    /// scale of 1.
+    /// A copy that a Repeat stretched by [`Self::shear`] places by `xf`, next to the Repeat itself. The Repeat
+    /// is stretched first, and `xf` moves the stretched source. `self` has a scale of 1.
     fn copy(self, xf: Affine) -> Self {
-        let Some(outer) = self.shear.placement() else {
+        let Some(first) = self.shear.placement() else {
             // The cells can give the copies any size.
             return Self { scale: Self::PAST_SCALES, smaller: true, uneven: true, turned: true, ..self };
         };
-        let sized = self.resized(max_stretch(xf * outer) / max_stretch(outer));
+        let sized = self.resized(max_stretch(xf * first) / max_stretch(first));
         let placed = self.through(xf);
-        Self { scale: sized.scale, smaller: sized.smaller || placed.smaller, ..placed }
+        Self { scale: sized.scale, smaller: sized.smaller || placed.smaller, shear: Shear::of(xf * first), ..placed }
     }
 
     /// The scale, or one that gives a Blend spaced by distance the most steps past the largest.
@@ -666,7 +666,14 @@ impl SymbolBudget {
             let one: Option<&[Color]> = (how.one_color || how.any_colors).then_some(&[Color::BLACK]);
             let two: Option<&[Color]> = how.any_colors.then_some(&[Color::BLACK, Color::WHITE]);
             for colors in one.into_iter().chain(two) {
-                for (made, other) in steps.iter_mut().zip(steps_as_placed(&in_solid_colors(keys, colors), spec, how)) {
+                let mut painted = in_solid_colors(keys, colors);
+                if how.any_colors {
+                    // The fills of symbol instances, which the steps are counted from too.
+                    for (key, color) in painted.iter_mut().zip(colors.iter().cycle()) {
+                        tint_node(Arc::make_mut(key), color, 1.0);
+                    }
+                }
+                for (made, other) in steps.iter_mut().zip(steps_as_placed(&painted, spec, how)) {
                     *made = other.max(*made);
                 }
             }
