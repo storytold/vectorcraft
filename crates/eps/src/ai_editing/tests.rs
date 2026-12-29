@@ -35724,6 +35724,43 @@ fn art_brushed_paths_with_effects_come_back_with_both() {
     }
 }
 
+/// A closed path with an Art brush and Scribble comes back with both. One whose scribble another effect
+/// reshapes, and one whose lines are too many for the reader to draw, are written as the brush's art,
+/// with a warning.
+#[test]
+fn art_brushed_paths_with_scribble_come_back_with_both() {
+    use serde_json::json;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    crate::import::use_test_draw_work();
+    let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art: brush_art_node(), ..ArtBrush::default() }) };
+    let scribble = |spacing: f64, width: f64| {
+        let params = json!({
+            "angle": 30.0, "spacing": spacing, "strokeWidth": width, "curviness": 0.0,
+            "curvinessVariation": 0.0, "spacingVariation": 0.0, "overlapVariation": 0.0,
+        });
+        fx("stylize.scribble", params)
+    };
+    let written = |effects: Vec<vectorcraft_doc::Effect>| {
+        own_settings_line(Rect::new(0.0, 0.0, 300.0, 200.0), &ribbon, &json!({}), &|_, line| {
+            let corners = [(20.0, 50.0), (180.0, 70.0), (100.0, 150.0)].map(craft_geom::Point::from);
+            let NodeKind::Path { path, .. } = &mut line.kind else { panic!("a path") };
+            *path = PathData::single(craft_geom::SubPath::polyline(&corners, true));
+            line.appearance.effects.clone_from(&effects);
+        })
+    };
+    let (n, warned) = written(vec![scribble(20.0, 3.0)]);
+    assert!(!warned, "{n:#?}");
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+    let [back] = n.appearance.effects.as_slice() else { panic!("one effect: {n:#?}") };
+    assert_eq!((back.id.as_str(), back.params["spacing"].as_f64()), ("stylize.scribble", Some(20.0)));
+    for (what, effects) in [("a Zig Zag after it", vec![scribble(20.0, 3.0), ridges()]), ("many wide lines", vec![scribble(0.8, 60.0)])] {
+        let (n, warned) = written(effects);
+        assert!(warned, "{what}");
+        assert!(!matches!(n.kind, NodeKind::Path { .. }), "{what}: {n:#?}");
+    }
+}
+
 /// A ribbon keeps its live Feather or Inner Glow settings and warns that its drawn look loses the fade.
 #[test]
 fn a_ribbon_keeps_its_live_fade_and_warns_that_its_drawn_look_loses_it() {

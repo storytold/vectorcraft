@@ -989,8 +989,8 @@ impl Drawn {
 /// the brush's art, and the estimated cost of drawing the stroke ([`vectorcraft_brush::draw_count`]).
 /// A Calligraphic brush pays for what it draws, with a minimum of one eighth of the estimate. A count
 /// that stops takes the work it did ([`vectorcraft_brush::CountStopped`]).
-/// Returns `None` when the budget is insufficient, the object is unsupported, an effect is Scribble
-/// or a Transform with copies, or `brush` cannot supply a stroke's brush.
+/// Returns `None` when the budget is insufficient, the object is unsupported, an effect reshapes the
+/// lines of a Scribble or is a Transform with copies, or `brush` cannot supply a stroke's brush.
 pub(super) fn as_drawn<'a>(
     object: &Node,
     appearance: &Appearance,
@@ -1023,7 +1023,10 @@ pub(super) fn as_drawn<'a>(
         *left = left.checked_sub(work)?;
         let mut live = plain(object.clone());
         live.appearance = appearance.clone().into();
-        reshaped = Some(vectorcraft_effects::bake_art(&mut doc, &live)?);
+        let bake = |doc: &mut Document| vectorcraft_effects::bake_art(doc, &live);
+        let made =
+            if appearance.effects.iter().any(|e| e.visible && e.id == SCRIBBLE) { within_work(left, || bake(&mut doc))? } else { bake(&mut doc) };
+        reshaped = Some(made?);
     }
     let (object, appearance) = reshaped.as_ref().map_or((object, appearance), |n| (n, &*n.appearance));
     let outline = vectorcraft_brush::node_bezpath(object)?;
@@ -1080,17 +1083,43 @@ pub(super) fn as_drawn<'a>(
     Some(Drawn { group, brushed, has_other_paint })
 }
 
+/// The id of the Scribble effect.
+const SCRIBBLE: &str = "stylize.scribble";
+
+/// The steps of [`vectorcraft_effects::geometry_work`] that count as one unit of the work left here:
+/// those one point of an outline takes.
+const STEPS_PER_UNIT: u64 = 8;
+
+/// What `make` gives with no more geometry work than `left` has, which the steps it takes come off.
+/// `None`, with nothing left, when it needs more.
+fn within_work<T>(left: &mut usize, make: impl FnOnce() -> T) -> Option<T> {
+    let most = u64::try_from(*left).unwrap_or(u64::MAX).saturating_mul(STEPS_PER_UNIT);
+    let before = vectorcraft_effects::geometry_work();
+    let made = vectorcraft_effects::within_geometry_work(most, make);
+    let steps = vectorcraft_effects::geometry_work() - before;
+    spend(left, usize::try_from(steps.div_ceil(STEPS_PER_UNIT)).unwrap_or(usize::MAX)).then_some(made)
+}
+
 /// Sums the estimated output weights of the visible geometry effects, starting from [`art_weight`]
 /// `weight`. Pucker & Bloat, Tweak, and Transform without copies preserve the weight. Zig Zag grows
-/// it by the ridge count plus two, and other effects use a growth factor of 64. Returns `None` for
-/// Scribble because the weight of its output does not account for the work of generating its rows.
+/// it by the ridge count plus two, and other effects use a growth factor of 64. The lines Scribble
+/// draws depend on the area and their spacing, so its work is counted as they are made
+/// ([`within_work`]). Returns `None` for an effect that reshapes those lines, as their number is not
+/// known ahead.
 fn reshaping_work(mut weight: usize, effects: &[Effect]) -> Option<usize> {
     let mut work = 0usize;
+    let mut scribbled = false;
     for e in effects.iter().filter(|e| e.visible && vectorcraft_effects::is_geometry(&e.id)) {
+        if scribbled {
+            return None;
+        }
         let growth = match e.id.as_str() {
+            SCRIBBLE => {
+                scribbled = true;
+                1
+            }
             "distort.puckerBloat" | "distort.tweak" | "distort.transform" => 1,
             "distort.zigZag" => e.params["ridges"].as_f64().unwrap_or(4.0).clamp(0.0, 100.0) as usize + 2,
-            "stylize.scribble" => return None,
             _ => 64,
         };
         weight = weight.saturating_mul(growth);

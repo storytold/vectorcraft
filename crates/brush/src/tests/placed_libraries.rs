@@ -52,6 +52,40 @@ fn place_art(doc: &mut Document, key: &str, source: Document, art: Vec<Arc<Node>
     doc.insert(doc.default_layer(), usize::MAX, node).unwrap();
 }
 
+/// The art of the level line from (10, 10) to (90, 10) in a file placed by `xf`, whose Calligraphic
+/// brush `nib` draws it, and how far the brush is taken to reach past the line's visual box.
+fn placed_pieces(key: &str, nib: &Brush, xf: Affine) -> (Rect, Rect) {
+    let _owners = vectorcraft_doc::placed_document::BrushOwners::name();
+    let mut doc = Document::new(100.0, 100.0);
+    place(&mut doc, key, std::slice::from_ref(nib), &[nib.name.as_str()]);
+    let mut object = Node::clone(&doc.layers[0].children().unwrap()[0]);
+    let NodeKind::PlacedDocument(p) = &mut object.kind else { panic!("a placed file") };
+    p.xf = xf;
+    let placed = p.clone();
+    let art = placed.art_in(&object, Some(&doc));
+    let [group] = art.as_slice() else { panic!("one group: {art:#?}") };
+    let line = &group.children().unwrap()[0];
+    let left = reach(&doc.symbol_boxes(), line);
+    (bounds(&node_pieces(&doc, line).unwrap()), line.visual_bounds().unwrap().inflate(left, left))
+}
+
+/// The nib of a placed file turns and stretches with the file, and the room for its art holds it: a
+/// flat nib is as thin across a line turned upright as across the level line in the file, and a round
+/// nib becomes an ellipse in a file stretched down the page.
+#[test]
+fn the_nib_of_a_placed_file_turns_and_stretches_with_it() {
+    let flat = Brush { name: "Flat".into(), ..calli(0.0, 20.0, 10.0) };
+    let (drawn, _) = placed_pieces("nib-turned", &flat, craft_geom::rotate_deg(90.0));
+    for (got, want) in [(drawn.x0, -11.0), (drawn.x1, -9.0), (drawn.y0, 5.0), (drawn.y1, 95.0)] {
+        assert!(near(got, want, 0.05), "{drawn:?}");
+    }
+    let (drawn, room) = placed_pieces("nib-stretched", &nib("Round", 60.0), Affine::scale_non_uniform(1.0, 4.0));
+    for (got, want) in [(drawn.x0, -20.0), (drawn.x1, 120.0), (drawn.y0, -80.0), (drawn.y1, 160.0)] {
+        assert!(near(got, want, 0.5), "{drawn:?}");
+    }
+    assert_eq!(room.union(drawn), room, "the room holds the art {drawn:?}");
+}
+
 /// The brush each stroke of `doc` names, in paint order.
 fn names(doc: &Document) -> Vec<String> {
     let mut names = vec![];

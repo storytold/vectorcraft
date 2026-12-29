@@ -3000,7 +3000,7 @@ fn without_placed_brushes(d: &Document, n: &Node) -> Option<Node> {
             if matches!(item, AppearanceItem::Stroke(s) if s.brush_placement.as_deref().is_some_and(|key| !d.prepared_placement(key)))
                 && let AppearanceItem::Stroke(s) = &mut out.get_or_insert_with(|| look.clone()).items[i]
             {
-                (s.brush, s.brush_placement) = (None, None);
+                (s.brush, s.brush_placement, s.brush_space) = (None, None, None);
             }
         }
         out

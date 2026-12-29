@@ -400,8 +400,8 @@ impl FileArt<'_> {
     /// `g`, which names its resources as [`Self::art`] does, placed as [`Self::placed_art`] is.
     fn place(&self, mut g: Node) -> Node {
         self.show_unsliced(&mut g);
-        crate::pattern::place_art(&mut g, self.xf, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
-        each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, self.xf));
+        start_brush_spaces(&mut g);
+        place_file_art(&mut g, self.xf);
         g
     }
 
@@ -2944,6 +2944,7 @@ pub fn name_joined_brushes(n: &mut Arc<Node>, names: &CarriedBrushes) {
             return;
         }
         for stroke in strokes_mut(c) {
+            stroke.brush_space = None;
             let (Some(key), Some(name)) = (stroke.brush_placement.take(), &mut stroke.brush) else { continue };
             if let Some(joined) = names.get(&*key).and_then(|names| names.get(name.as_str())) {
                 name.clone_from(joined);
@@ -2989,6 +2990,32 @@ pub fn brushed_strokes(n: &Node) -> impl Iterator<Item = &crate::StrokeLayer> {
         AppearanceItem::Stroke(stroke) if stroke.brush.is_some() => Some(stroke),
         _ => None,
     })
+}
+
+/// Place `g`, art in the coordinates of a placed file, by `xf`. Its unlinked opacity masks and its
+/// pattern paints move with it, and its strokes, also those in the art of its symbols, scale with it.
+pub fn place_file_art(g: &mut Node, xf: Affine) {
+    crate::pattern::place_art(g, xf, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
+    each_mut(g, &mut |c| crate::pattern::transform_pattern_paints(c, xf));
+}
+
+/// Mark that `art` lies in the coordinates of its file, before it is placed: the brushed strokes in it
+/// that name a placement and have no [`crate::StrokeLayer::brush_space`] yet get one, which later
+/// transforms of the art add to.
+pub fn start_brush_spaces(art: &mut Node) {
+    let starts = |s: &crate::StrokeLayer| s.brush.is_some() && s.brush_placement.is_some() && s.brush_space.is_none();
+    each_mut(art, &mut |n| {
+        if brushed_strokes(n).any(starts) {
+            strokes_mut(n).filter(|s| starts(s)).for_each(|s| s.brush_space = Some(Box::new(Affine::IDENTITY)));
+        }
+    });
+}
+
+/// Add transform `a` of `n` to the [`crate::StrokeLayer::brush_space`] of its brushed strokes.
+pub(crate) fn move_brush_spaces(n: &mut Node, a: Affine) {
+    if brushed_strokes(n).any(|s| s.brush_space.is_some()) {
+        strokes_mut(n).filter_map(|s| s.brush_space.as_deref_mut()).for_each(|space| *space = a * *space);
+    }
 }
 
 /// Mutable access to the same strokes as [`brushed_strokes`], including strokes without brushes.
@@ -6944,13 +6971,24 @@ pub(crate) mod tests {
         };
         let named = Some(p.key.clone());
 
+        // The file is drawn at twice its size and 10 pt to the right and down.
+        let spaces = || {
+            let mut art = p.art_in(&n, Some(&host)).remove(0);
+            let space = |art: &Node| art.appearance.stroke().unwrap().brush_space.as_deref().map(|xf| xf.as_coeffs());
+            let placed = space(&art);
+            art.transform(Affine::translate((5.0, 0.0)), true);
+            (placed, space(&art))
+        };
+
         assert_eq!(owner(), None);
+        assert_eq!(spaces(), (None, None));
         assert_eq!(mounted_owner(), None);
         assert_eq!(resources_owners(), [None, None]);
         {
             let _outer = BrushOwners::name();
             drop(BrushOwners::name());
             assert_eq!(owner().as_deref(), Some(p.key.as_str()));
+            assert_eq!(spaces(), (Some([2.0, 0.0, 0.0, 2.0, 10.0, 10.0]), Some([2.0, 0.0, 0.0, 2.0, 15.0, 10.0])));
             assert_eq!(mounted_owner().as_deref(), Some(p.key.as_str()));
             assert_eq!(resources_owners(), [named.clone(), named], "copies kept without the guard are not used");
         }
