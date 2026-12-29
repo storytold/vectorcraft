@@ -4513,8 +4513,18 @@ fn an_update_read_retries_only_targets_that_keep_their_links() {
     let im = image(&s, id);
     assert_eq!((im.link.unwrap().path, im.width), (other, 30));
 
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::SRGB})).unwrap();
-    assert_eq!(both.again(s.doc().unwrap()).expect("other color settings for the remaining target").name(), "kept.png");
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    let retry = both.again(s.doc().unwrap()).expect("other color settings for the remaining target");
+    assert_eq!(retry.name(), "kept.png");
+    let read = retry.read().unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let retry = read.again(s.doc().unwrap()).expect("the original link is restored");
+    assert_eq!(retry.name(), "2 files");
+    assert!(retry.read().unwrap().again(s.doc().unwrap()).is_none());
 }
 
 /// The file of a linked image that has no pixels in the document is read ahead of `links.embed`, also

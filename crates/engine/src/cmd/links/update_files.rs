@@ -127,14 +127,17 @@ pub(super) enum Updated {
 /// command ([`Session::prepare_update`]).
 pub struct UpdateJob {
     ids: Option<Vec<NodeId>>,
+    /// The links of all the objects the first job was given. `None` until that job is read, and when it
+    /// was given none.
+    links: Option<EmbedLinks>,
     doc: Arc<Document>,
     paths: LinkPaths,
     policies: fileio::ImagePolicies,
 }
 
 impl UpdateJob {
-    fn new(st: &crate::DocState, ids: Option<Vec<NodeId>>) -> Self {
-        Self { ids, doc: Arc::clone(&st.doc), paths: LinkPaths::of(st), policies: fileio::ImagePolicies::of(&st.doc) }
+    fn new(st: &crate::DocState, ids: Option<Vec<NodeId>>, links: Option<EmbedLinks>) -> Self {
+        Self { ids, links, doc: Arc::clone(&st.doc), paths: LinkPaths::of(st), policies: fileio::ImagePolicies::of(&st.doc) }
     }
 
     /// The names of the files, by their stored paths.
@@ -153,8 +156,8 @@ impl UpdateJob {
 
     /// Finds, reads and decodes the files. The command reports those that are missing.
     pub fn read(self) -> Result<UpdateRead> {
-        let Self { ids, doc, paths, policies } = self;
-        let links = ids.as_ref().map(|ids| EmbedLinks::of(&with_brush_art(&doc), ids.iter().copied()));
+        let Self { ids, links, doc, paths, policies } = self;
+        let links = links.or_else(|| ids.as_ref().map(|ids| EmbedLinks::of(&with_brush_art(&doc), ids.iter().copied())));
         let (places, files) = cms::with_active(Arc::clone(policies.color_settings()), || {
             let include = |_: &Group| true;
             let places = FilePlaces::find(&doc, ids.as_deref(), paths.base(), &include);
@@ -213,7 +216,7 @@ impl UpdateRead {
         if ids.as_ref().is_some_and(Vec::is_empty) {
             return None;
         }
-        let now = UpdateJob::new(st, ids);
+        let now = UpdateJob::new(st, ids, self.links.clone());
         let ids = now.ids.as_deref();
         let read = self.follows(st, &now.policies, ids)
             && FileToUpdate::all(&st.doc, ids, &self.places, &now.policies, &|_: &Group| true).iter().all(|file| self.holds(file));
@@ -227,7 +230,7 @@ impl Session {
     /// the command would refuse `p`: it then runs at once.
     pub fn prepare_update(&self, p: &Value) -> Option<UpdateJob> {
         let ids = ids_param(p, "ids", CMD).ok()?;
-        let job = UpdateJob::new(self.active()?, ids);
+        let job = UpdateJob::new(self.active()?, ids, None);
         (!job.names().is_empty()).then_some(job)
     }
 
