@@ -56,7 +56,6 @@ pub fn from_object_name(name: &str) -> String {
 /// Whether `id` is a usable XML ID for Identify Objects By › XML ID: non-empty, no whitespace,
 /// starts with a letter, `_` or `:`, and otherwise letters, digits, `.`, `-`, `_` or `:`.
 pub fn is_valid(id: &str) -> bool {
-    let id = id.trim();
     if id.is_empty() || id.chars().any(char::is_whitespace) {
         return false;
     }
