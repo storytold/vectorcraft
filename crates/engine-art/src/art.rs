@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharPosition, ColorMode, DocSetup, Document, Node, NodeKind, Scaling, StrokeLayer, TextObject};
+use vectorcraft_doc::{Appearance, ChangedMasks, CharPosition, ColorMode, DocSetup, Document, Node, NodeKind, Scaling, StrokeLayer, TextObject};
 
 /// A superscript or subscript in `setup`'s proportions.
 pub fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
@@ -108,6 +108,25 @@ pub fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
         for c in ch {
             each_mut(Arc::make_mut(c), f);
         }
+    }
+}
+
+/// [`each_mut`] for one tree of a pass over several, with `masks` for all of them: `f` runs once for each object
+/// in an opacity mask that objects share, and they go on sharing the mask.
+pub fn each_mut_with(n: &mut Node, masks: &mut ChangedMasks, f: &mut impl FnMut(&mut Node)) {
+    f(n);
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let art = masks.changed(&m.art, |art, masks| {
+            let mut art = (**art).clone();
+            each_mut_with(&mut art, masks, f);
+            Some(Arc::new(art))
+        });
+        if let Some(art) = art {
+            m.art = art;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        each_mut_with(Arc::make_mut(c), masks, f);
     }
 }
 

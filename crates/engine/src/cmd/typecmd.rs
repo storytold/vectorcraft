@@ -407,11 +407,20 @@ fn unmeasured(t: &TextObject) -> bool {
 /// design's, or an object of a pattern tile, opacity-mask art included) that lacks the layout
 /// caches is laid out, its inline graphics at the sizes the symbols of `d` give them.
 pub(crate) fn refresh_bounds_in(d: &Document, art: &mut Arc<Node>) {
-    let mut lay = |t: &mut TextObject| {
+    each_text_where(art, &mut unmeasured, &mut lay_out_in(d));
+}
+
+/// [`refresh_bounds_in`] for one tree of a pass over several, with `masks` for all of them.
+pub(crate) fn refresh_bounds_in_with(d: &Document, art: &mut Arc<Node>, masks: &mut ChangedMasks) {
+    each_text_with(art, masks, &mut unmeasured, &mut lay_out_in(d));
+}
+
+/// Lays out type with its inline graphics at the sizes the symbols of `d` give them.
+fn lay_out_in(d: &Document) -> impl FnMut(&mut TextObject) {
+    move |t: &mut TextObject| {
         d.resolve_text_inline(t);
         refresh_bounds(t);
-    };
-    each_text_where(art, &mut unmeasured, &mut lay);
+    }
 }
 
 /// Lay out the type in the trees that `trees` runs its closure on, of `d` or drawn with its

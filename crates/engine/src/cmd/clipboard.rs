@@ -895,10 +895,11 @@ impl Clipboard {
     pub(crate) fn pasted_bounds(&self, d: &Document, imported: &mut resources::Imported, shown: bool) -> Option<Rect> {
         let threaded = self.text_threads.iter().flatten().copied().collect();
         let mut nodes = self.nodes.clone();
+        let mut masks = resources::RelinkedMasks::default();
         for n in &mut nodes {
             super::threads::start_unthreaded_stories(n, &threaded);
             n.set_clipping_path(false);
-            imported.apply(n, d);
+            imported.apply_with(n, d, &mut masks);
         }
         let settled = imported.settled(d, &mut nodes);
         let inline = settled.inline_bounds();

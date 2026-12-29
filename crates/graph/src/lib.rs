@@ -53,7 +53,7 @@ pub use generate::{calculated_axes, column_designs_fit};
 pub use labels::{Defaults, Line, defaults_in_mode, each_kept_paint, kept_line_rows, line_slot};
 pub use markers::markers_fit;
 pub use series::{
-    Bands, LabelTextChange, RowWrites, SeriesBands, SeriesCounts, SeriesRef, both_kinds, capture_fold_angle, capture_label_anti_alias,
+    Bands, LabelTextChange, RestoredMasks, RowWrites, SeriesBands, SeriesCounts, SeriesRef, both_kinds, capture_fold_angle, capture_label_anti_alias,
     capture_label_changes, capture_label_kind_rows, capture_label_object_opacity, capture_label_overprint, capture_label_overprint_changes,
     capture_label_paragraphs, capture_label_rows, capture_label_styles, capture_label_styles_given, capture_label_text, capture_line_changes,
     capture_line_fill_stroke_rows, capture_line_kind_rows, capture_line_paint_writes, capture_line_row_writes, capture_line_rows,

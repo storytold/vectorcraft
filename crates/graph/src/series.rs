@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use craft_geom::Shape;
 use vectorcraft_color::{BlendMode, GradientGeom, GradientKind};
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle};
 pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
@@ -1359,19 +1359,37 @@ fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMo
     }
 }
 
+/// Wedge darkness by the IDs of the objects whose masks lead to the pie, then the pie's ID.
+pub type WedgeShades = HashMap<(Vec<NodeId>, NodeId), Vec<bool>>;
+
+/// Visit each object before its mask and children, following a shared mask only through its first object.
+fn walk_with_mask_scope(n: &Node, scope: &mut Vec<NodeId>, seen: &mut HashSet<*const Node>, f: &mut impl FnMut(&Node, &[NodeId])) {
+    f(n, scope);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && seen.insert(Arc::as_ptr(&mask.art))
+    {
+        scope.push(n.id);
+        walk_with_mask_scope(&mask.art, scope, seen, f);
+        scope.pop();
+    }
+    for c in n.children().into_iter().flatten() {
+        walk_with_mask_scope(c, scope, seen, f);
+    }
+}
+
 /// Whether each wedge shows a dark fill, for each pie in `n` (`n` itself or one inside it, opacity-mask art included)
 /// with Legends in Wedges whose legend labels' fill is not their own, so a redraw sets it by its wedge. Read before the
 /// colors linked to a swatch change (a paste, a swatch edit), for [`follow_wedge_shades`].
-pub fn wedge_shades(n: &Node) -> HashMap<NodeId, Vec<bool>> {
+pub fn wedge_shades(n: &Node) -> WedgeShades {
     let mut out = HashMap::new();
-    walk_with_masks(n, &mut |m| {
+    walk_with_mask_scope(n, &mut Vec::new(), &mut HashSet::new(), &mut |m, scope| {
         if let Some(g) = m.extras().graph.as_deref()
             && g.kind == GraphKind::Pie
             && g.legend
             && g.pie_legend_in_wedges
             && !g.label_styles.legend_fill_is_own()
         {
-            out.insert(m.id, pie_wedges(m).iter().map(|w| w.dark).collect());
+            out.insert((scope.to_vec(), m.id), pie_wedges(m).iter().map(|w| w.dark).collect());
         }
     });
     out
@@ -1379,23 +1397,64 @@ pub fn wedge_shades(n: &Node) -> HashMap<NodeId, Vec<bool>> {
 
 /// Give the legend labels of each pie in `n` that [`wedge_shades`] read as `was` the contrast a redraw sets, where a
 /// wedge now shows a fill of the other darkness: white on a dark wedge, black on a light one, in color mode `mode`. Pies
-/// whose wedges all kept their darkness keep their labels as they are.
-pub fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>, mode: ColorMode) {
+/// whose wedges all kept their darkness keep their labels as they are. `masks` is for all the trees of one pass, whose
+/// objects go on sharing their opacity masks.
+pub fn follow_wedge_shades(n: &mut Node, was: &WedgeShades, mode: ColorMode, masks: &mut RestoredMasks) {
     let changed = reshaded_pies(n, was);
     if !changed.is_empty() {
-        restore_contrast(n, &changed, mode);
+        restore_contrast(n, &changed, mode, masks);
+    }
+}
+
+/// The art of the opacity masks whose legend labels one pass over some trees has set, in one color mode
+/// ([`follow_wedge_shades`]). By the art before and the pies in it that were set: trees can use the same id for other
+/// objects beside the mask, and then differ in the pies that changed.
+#[derive(Default)]
+pub struct RestoredMasks(HashMap<(*const Node, Vec<NodeId>), RestoredMask>);
+
+struct RestoredMask {
+    /// The art before, kept so that no other art gets its address.
+    _was: Arc<Node>,
+    art: Arc<Node>,
+}
+
+impl RestoredMasks {
+    /// `art`, the art of an opacity mask, with the labels of the pies `ids` set ([`restore_contrast`]). `None` when it
+    /// holds none of them.
+    fn restored(&mut self, art: &Arc<Node>, ids: &[NodeId], mode: ColorMode) -> Option<Arc<Node>> {
+        let mut held: Vec<NodeId> = vec![];
+        walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
+            if ids.contains(&n.id) && !held.contains(&n.id) {
+                held.push(n.id);
+            }
+        });
+        if held.is_empty() {
+            return None;
+        }
+        let key = (Arc::as_ptr(art), held);
+        if let Some(known) = self.0.get(&key) {
+            return Some(Arc::clone(&known.art));
+        }
+        let mut restored = (**art).clone();
+        restore_contrast(&mut restored, &key.1, mode, self);
+        let restored = Arc::new(restored);
+        self.0.insert(key, RestoredMask { _was: Arc::clone(art), art: Arc::clone(&restored) });
+        Some(restored)
     }
 }
 
 /// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
-fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
+fn reshaded_pies(n: &Node, was: &WedgeShades) -> Vec<NodeId> {
     let mut changed = vec![];
     if was.is_empty() {
         return changed;
     }
-    walk_with_masks(n, &mut |m| {
-        if let Some(before) = was.get(&m.id)
+    let mut reported = HashSet::new();
+    walk_with_mask_scope(n, &mut Vec::new(), &mut HashSet::new(), &mut |m, scope| {
+        if m.extras().graph.is_some()
+            && let Some(before) = was.get(&(scope.to_vec(), m.id))
             && pie_wedges(m).iter().map(|w| w.dark).ne(before.iter().copied())
+            && reported.insert(m.id)
         {
             changed.push(m.id);
         }
@@ -1407,14 +1466,15 @@ fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
 /// labels of each pie in that art ([`Document::art_roots`]) the contrast of its wedges ([`follow_wedge_shades`]). Only
 /// trees holding a pie whose labels change are copied. Returns what `recolor` does, the number of paints it changed.
 pub fn recolor_with_wedge_labels(d: &mut Document, recolor: impl FnOnce(&mut Document) -> usize) -> usize {
-    let was: Vec<HashMap<NodeId, Vec<bool>>> = d.art_roots().map(|n| wedge_shades(n)).collect();
+    let was: Vec<WedgeShades> = d.art_roots().map(|n| wedge_shades(n)).collect();
     let recolored = recolor(d);
     if recolored > 0 && was.iter().any(|w| !w.is_empty()) {
         let mode = d.color_mode;
+        let mut masks = RestoredMasks::default();
         for (n, was) in d.art_roots_mut().zip(&was) {
             let changed = reshaded_pies(n, was);
             if !changed.is_empty() {
-                restore_contrast(Arc::make_mut(n), &changed, mode);
+                restore_contrast(Arc::make_mut(n), &changed, mode, &mut masks);
             }
         }
     }
@@ -1423,8 +1483,9 @@ pub fn recolor_with_wedge_labels(d: &mut Document, recolor: impl FnOnce(&mut Doc
 
 /// Set the legend labels of the pies `ids` in `n` (`n` itself or ones inside it, opacity-mask art included) as a redraw
 /// in a document of color mode `mode` sets them on their wedges. Only black characters on a dark wedge and white ones on
-/// a light wedge change ([`black_or_white`]); characters in another color keep it.
-fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
+/// a light wedge change ([`black_or_white`]); characters in another color keep it. The labels in an opacity mask that
+/// objects share are set once.
+fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode, masks: &mut RestoredMasks) {
     if ids.contains(&n.id) {
         let on_dark = match n.extras().graph.as_deref() {
             Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
@@ -1435,17 +1496,17 @@ fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
     }
     let holds = |c: &Node| {
         let mut found = false;
-        walk_with_masks(c, &mut |m| found |= ids.contains(&m.id));
+        walk_with_masks_once(c, &mut HashSet::new(), &mut |m| found |= ids.contains(&m.id));
         found
     };
-    if n.extras().mask.as_ref().is_some_and(|m| holds(&m.art))
+    if let Some(art) = n.extras().mask.as_ref().and_then(|m| masks.restored(&m.art, ids, mode))
         && let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {
-        restore_contrast(Arc::make_mut(&mut m.art), ids, mode);
+        m.art = art;
     }
     for c in n.children_mut().into_iter().flatten() {
         if holds(c) {
-            restore_contrast(Arc::make_mut(c), ids, mode);
+            restore_contrast(Arc::make_mut(c), ids, mode, masks);
         }
     }
 }

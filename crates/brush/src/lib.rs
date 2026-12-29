@@ -870,6 +870,14 @@ impl Brush {
         }
     }
 
+    /// The brush with an empty group for each piece of its art, and the pieces in the order of
+    /// [`Brush::art_mut`], to compare apart.
+    pub fn apart(&self) -> (Brush, Vec<Arc<Node>>) {
+        let mut brush = self.clone();
+        let art = brush.art_mut().into_iter().map(|art| Arc::new(std::mem::replace(art, Node::group(NodeId(0), vec![])))).collect();
+        (brush, art)
+    }
+
     /// The brush that `v` holds, its values as they are ([`Brush::from_json`] keeps them within their
     /// ranges). Outside this crate, use this instead of `serde_json::from_value`, for the reason
     /// [`Node::from_value`] gives.

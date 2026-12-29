@@ -26,12 +26,12 @@ use vectorcraft_brush::Brush;
 use vectorcraft_color::swatch::{InkColor, REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::pattern::pattern_paint;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ChangedMasks, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku, KinsokuSet,
-    Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, comparable_art, name_template_sources, name_template_sources_in,
-    name_template_sources_in_with, name_template_sources_with,
+    Appearance, AppearanceItem, ArtTrees, ChangedMasks, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku,
+    KinsokuSet, Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, name_template_sources_in, name_template_sources_in_with,
+    name_template_sources_with, same_art_exactly,
 };
 pub use vectorcraft_flatten::names::SymbolOptions;
 use vectorcraft_flatten::names::{could_be_legacy_plate_prefix, has_swatch_source_tag};
@@ -43,7 +43,7 @@ use super::super::inline::symbols_sized;
 use super::super::swatchlib::taken_names;
 use super::super::textstyles::same_def;
 use super::super::textwrap::AddedWrap;
-use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted, without_fit};
+use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in_with, same_once_fitted, without_fit};
 
 use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, Session, bad, unique_name};
@@ -1080,7 +1080,7 @@ struct Relink {
     /// clipboard does: type set in one is measured again ([`Clipboard::redefined_families`]).
     redefined: BTreeSet<String>,
     /// A variant of a dynamic symbol on the clipboard → its base symbol's name, which an unnamed
-    /// Template Repeater source that draws the variant takes ([`name_template_sources`]). Once the
+    /// Template Repeater source that draws the variant takes ([`name_template_sources_with`]). Once the
     /// symbols are placed, only the variants that are none of that symbol in the document.
     template_names: BTreeMap<String, String>,
     /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
@@ -1218,17 +1218,30 @@ impl Relink {
         }
     }
     /// Relink a node tree (the mirror of [`node_refs`]). A pie's legend labels in wedges that now show a color of the
-    /// other darkness take the contrast a redraw sets there.
-    fn node(&self, n: &mut Node) {
+    /// other darkness take the contrast a redraw sets there. `masks` is for all the trees of one pass, whose objects go on
+    /// sharing their opacity masks.
+    fn node(&self, n: &mut Node, masks: &mut RelinkedMasks) {
         if !self.template_names.is_empty() {
-            name_template_sources(n, &|name| self.template_names.get(name).map(String::as_str));
+            name_template_sources_with(n, &|name| self.template_names.get(name).map(String::as_str), &mut masks.named);
         }
         let shades = crate::cmd::graph::wedge_shades(n);
-        self.links(n);
-        crate::cmd::graph::follow_wedge_shades(n, &shades, self.color_mode);
+        self.links(n, &mut masks.linked);
+        crate::cmd::graph::follow_wedge_shades(n, &shades, self.color_mode, &mut masks.shaded);
+    }
+    /// [`Self::links`] for the opacity mask of `n`, once for all the objects that share its art.
+    fn mask_links(&self, n: &mut Node, masks: &mut ChangedMasks) {
+        let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) else { return };
+        let art = masks.changed(&mask.art, |art, masks| {
+            let mut art = (**art).clone();
+            self.links(&mut art, masks);
+            Some(Arc::new(art))
+        });
+        if let Some(art) = art {
+            mask.art = art;
+        }
     }
     /// [`Self::node`] without the legend labels' contrast.
-    fn links(&self, n: &mut Node) {
+    fn links(&self, n: &mut Node, masks: &mut ChangedMasks) {
         self.appearance(&mut n.appearance);
         let mut reset = false;
         if !self.fonts.is_empty() {
@@ -1237,9 +1250,7 @@ impl Relink {
         if !self.keep_styles {
             n.extras_mut().graphic_style = n.extras().graphic_style.and_then(|id| self.styles.get(&id).copied());
         }
-        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            self.links(Arc::make_mut(&mut m.art));
-        }
+        self.mask_links(n, masks);
         if let Some(e) = n.extras_if_any() {
             [&mut e.colorize, &mut e.repeater_color].into_iter().filter_map(|p| p.as_deref_mut()).for_each(|p| self.paint(p));
             e.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(|p| self.paint(p));
@@ -1331,9 +1342,17 @@ impl Relink {
             _ => {}
         }
         for c in n.children_mut().into_iter().flatten() {
-            self.links(Arc::make_mut(c));
+            self.links(Arc::make_mut(c), masks);
         }
     }
+}
+
+/// The art of the opacity masks that one pass of [`Relink::node`] has changed, by the step that changed it.
+#[derive(Default)]
+pub(super) struct RelinkedMasks {
+    named: ChangedMasks,
+    linked: ChangedMasks,
+    shaded: crate::cmd::graph::RestoredMasks,
 }
 
 /// The characters and sequences of Kinsoku set `s`, without its name.
@@ -1346,10 +1365,11 @@ fn kinsoku_chars(s: &KinsokuSet) -> (&[char], &[char], &[char], &[String]) {
 /// don't count: they are relinked last.
 fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
     let relinked = |r: &Relink, art: &[Arc<Node>]| -> Vec<Arc<Node>> {
+        let mut masks = RelinkedMasks::default();
         art.iter()
             .map(|n| {
                 let mut n = (**n).clone();
-                r.node(&mut n);
+                r.node(&mut n, &mut masks);
                 Arc::new(n)
             })
             .collect()
@@ -1358,7 +1378,7 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
 }
 
 /// Art `art` of a definition of `d` with the names a paste into another document gives the sources of
-/// its Template Repeaters ([`name_template_sources`]), to compare with copied art.
+/// its Template Repeaters ([`name_template_sources_in`]), to compare with copied art.
 fn as_copied(d: &Document, art: &Arc<Node>) -> Arc<Node> {
     let mut art = art.clone();
     name_template_sources_in(&mut art, &|name| d.variant_base(name));
@@ -1396,21 +1416,21 @@ fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Op
 /// `art` without its graphic style links, which are relinked last.
 fn unstyled(art: &Node) -> Arc<Node> {
     let mut n = art.clone();
-    Relink::default().links(&mut n);
+    Relink::default().links(&mut n, &mut ChangedMasks::default());
     Arc::new(n)
 }
 
-/// Are `a` and `b` the same art, whatever ids the objects of each have ([`comparable_art`])? A
+/// Are `a` and `b` the same art, whatever ids the objects of each have ([`ArtTrees::comparable`])? A
 /// document gives the art of its definitions new ids when it is opened with ids its other objects
 /// hold, and when art is copied into it or drawn again. Type that was not laid out yet is compared
 /// as laying it out leaves it too ([`same_once_fitted`]): a definition the document took in is laid
 /// out, and the library's own is not.
 pub(in crate::cmd) fn same_but_ids(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
     let same = |a: &[Arc<Node>], b: &[Arc<Node>]| {
-        let comparable = |art: &[Arc<Node>]| comparable_art(&Node::group(vectorcraft_doc::NodeId(0), art.to_vec()));
-        comparable(a) == comparable(b)
+        let comparable = |art: &[Arc<Node>]| ArtTrees::comparable(&[Arc::new(Node::group(vectorcraft_doc::NodeId(0), art.to_vec()))]);
+        comparable(a).same(&comparable(b))
     };
-    a == b || (a.len() == b.len() && (same(a, b) || same_once_fitted(a, b, same)))
+    a.len() == b.len() && (same_art_exactly(a, b) || same(a, b) || same_once_fitted(a, b, same))
 }
 
 /// The art of a definition with its type measured and wrapped in the current fonts. An inline graphic
@@ -1437,9 +1457,10 @@ fn wrapped_now(art: &[Arc<Node>], sizes: &HashMap<String, craft_geom::Rect>) -> 
 /// one showing the same symbol in the other art.
 pub(in crate::cmd) fn same_wrapped_now(a: &[Arc<Node>], b: &[Arc<Node>], same: impl Fn(&[Arc<Node>], &[Arc<Node>]) -> bool) -> bool {
     let has_wrap = |art: &[Arc<Node>]| {
+        let mut seen = HashSet::new();
         art.iter().any(|root| {
             let mut found = false;
-            walk_with_masks(root, &mut |n| found |= n.extras().wrap.is_some());
+            walk_with_masks_once(root, &mut seen, &mut |n| found |= n.extras().wrap.is_some());
             found
         })
     };
@@ -1476,16 +1497,12 @@ pub(in crate::cmd) fn same_definition(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool 
 fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
     let relinked = |r: &Relink, b: &Brush| {
         let mut b = b.clone();
-        b.art_mut().into_iter().for_each(|a| r.node(a));
-        b
+        let mut masks = RelinkedMasks::default();
+        b.art_mut().into_iter().for_each(|a| r.node(a, &mut masks));
+        b.apart()
     };
-    let comparable = |b: &Brush| {
-        let mut b = b.clone();
-        b.art_mut().into_iter().for_each(|a| *a = comparable_art(a));
-        b
-    };
-    let (ours, theirs) = (relinked(&Relink::default(), ours), relinked(r, theirs));
-    ours == theirs || comparable(&ours) == comparable(&theirs)
+    let ((ours, our_art), (theirs, their_art)) = (relinked(&Relink::default(), ours), relinked(r, theirs));
+    ours == theirs && (same_art_exactly(&our_art, &their_art) || ArtTrees::comparable(&our_art).same(&ArtTrees::comparable(&their_art)))
 }
 
 /// A character or paragraph style, symbol (with the Symbol Options copied with it), pattern or
@@ -1828,7 +1845,7 @@ pub(crate) struct Imported {
 /// and those that the art of these symbols in `d` shows, at any depth.
 fn symbols_shown<'a>(d: &'a Document, roots: impl Iterator<Item = &'a Node>) -> HashSet<&'a str> {
     fn shown_in<'a>(root: &'a Node, names: &mut Vec<&'a str>) {
-        walk_with_masks(root, &mut |n| match &n.kind {
+        walk_with_masks_once(root, &mut HashSet::new(), &mut |n| match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => names.push(symbol),
             NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
             _ => {}
@@ -1900,10 +1917,11 @@ impl Imported {
         });
         let unmeasured: Vec<Arc<Node>> = d.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
         let sized = (!self.added_designs.is_empty() && !self.added_symbols.is_empty()).then(|| symbols_sized(d));
+        let mut masks = ChangedMasks::default();
         for i in 0..d.graph_designs.len() {
             if self.added_designs.contains(&d.graph_designs[i].name) {
                 let mut art = Arc::clone(&d.graph_designs[i].art);
-                refresh_bounds_in(sized.as_ref().unwrap_or(d), &mut art);
+                refresh_bounds_in_with(sized.as_ref().unwrap_or(d), &mut art, &mut masks);
                 d.graph_designs[i].art = art;
             }
         }
@@ -2034,11 +2052,17 @@ impl Imported {
     /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black
     /// or white of `d`'s color mode. Fonts the copy carries are bound to the faces `d` holds.
     pub(crate) fn apply(&mut self, n: &mut Node, d: &Document) {
+        self.apply_with(n, d, &mut RelinkedMasks::default());
+    }
+
+    /// [`Self::apply`] for one of several copies, with `masks` for all of them: the copies go on sharing the opacity
+    /// masks they share.
+    pub(super) fn apply_with(&mut self, n: &mut Node, d: &Document, masks: &mut RelinkedMasks) {
         if self.relinks {
             if self.unformatted {
                 swap_reset_family(n, true);
             }
-            self.relink.node(n);
+            self.relink.node(n, masks);
             if self.unformatted {
                 swap_reset_family(n, false);
             }
@@ -2275,8 +2299,9 @@ impl Clipboard {
             return;
         }
         let relink = Relink { colors, keep_styles: true, color_mode: d.color_mode, ..Default::default() };
+        let mut masks = RelinkedMasks::default();
         for n in &mut self.nodes {
-            relink.node(n);
+            relink.node(n, &mut masks);
         }
     }
 
@@ -2520,13 +2545,14 @@ impl Clipboard {
                 out.relink.style(s);
             }
         }
+        let mut masks = RelinkedMasks::default();
         for s in d.symbols.iter_mut().filter(|s| added_symbols.contains(&s.name)) {
-            out.relink.node(Arc::make_mut(&mut s.art));
+            out.relink.node(Arc::make_mut(&mut s.art), &mut masks);
         }
         out.added_symbols = added_symbols.into_iter().collect();
         for p in d.patterns.iter_mut().filter(|p| added_patterns.contains(&p.name)) {
             for a in &mut p.art {
-                out.relink.node(Arc::make_mut(a));
+                out.relink.node(Arc::make_mut(a), &mut masks);
             }
         }
         out.added_patterns = added_patterns.into_iter().collect();
@@ -2536,7 +2562,7 @@ impl Clipboard {
         {
             for raw in stored.iter_mut().filter(|raw| raw.get("name").and_then(Value::as_str).is_some_and(|name| added_brushes.contains(name))) {
                 let Ok(mut b) = Brush::from_json(raw.clone()) else { continue };
-                b.art_mut().into_iter().for_each(|a| out.relink.node(a));
+                b.art_mut().into_iter().for_each(|a| out.relink.node(a, &mut masks));
                 if let Ok(v) = serde_json::to_value(&b) {
                     *raw = v;
                 }
@@ -2652,9 +2678,10 @@ impl Clipboard {
                 found.push(set.clone());
             }
         };
+        let mut masks = HashSet::new();
         let mut nodes = |n: &Node| {
             // Opacity-mask art included.
-            vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+            walk_with_masks_once(n, &mut masks, &mut |m| {
                 if let NodeKind::Text(t) = &m.kind {
                     t.para_styles().filter_map(|p| p.kinsoku_set.as_deref()).for_each(&mut note);
                 }
@@ -3115,7 +3142,7 @@ impl Clipboard {
             return None;
         }
         let mut art = Arc::clone(art);
-        out.relink.node(Arc::make_mut(&mut art));
+        out.relink.node(Arc::make_mut(&mut art), &mut RelinkedMasks::default());
         // Comparing art must not consume document ids.
         let mut d = d.clone();
         // The paste lays out the type of the art it adds before it draws the graphs again, as
@@ -3151,7 +3178,7 @@ impl Clipboard {
                 return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
             }
             let mut art = (*g.art).clone();
-            out.relink.node(&mut art);
+            out.relink.node(&mut art, &mut RelinkedMasks::default());
             let art = d.reid(&art);
             d.graph_designs.push(GraphDesign { name: g.name.clone(), art: Arc::new(art) });
             out.placed(Res::GraphDesign, &g.name, &Placed::Added);
@@ -3582,6 +3609,7 @@ fn add_swatch(
 mod tests {
     use super::*;
     use crate::session::remeasure_tree;
+    use vectorcraft_doc::comparable_art;
 
     /// Pasted art takes the names its swatches and patterns have in the document in each paint it keeps
     /// beside its appearance.
@@ -3609,7 +3637,7 @@ mod tests {
         let renamed = |from: &str, to: &str| BTreeMap::from([(from.to_string(), to.to_string())]);
         let renames = BTreeMap::from([(Res::Swatch, renamed("Ink", "Ink 2")), (Res::Pattern, renamed("Checks", "Checks 2"))]);
         let mut art = painted("Ink", "Checks");
-        Relink { renames, ..Relink::default() }.links(&mut art);
+        Relink { renames, ..Relink::default() }.links(&mut art, &mut ChangedMasks::default());
         assert_eq!(art, painted("Ink 2", "Checks 2"));
     }
 
@@ -3704,6 +3732,59 @@ mod tests {
         };
         assert!(same_wrapped_now(&art(1, 20.0), &art(10, 30.0), same));
         assert_eq!(shared.take(), [3; 4]);
+    }
+
+    /// How many of `objects` have the opacity mask art that the first one has.
+    fn sharing_the_first_mask(objects: &[Arc<Node>]) -> usize {
+        let art = |n: &Arc<Node>| n.extras().mask.as_deref().map(|m| Arc::clone(&m.art)).unwrap();
+        let first = art(&objects[0]);
+        objects.iter().filter(|n| Arc::ptr_eq(&art(n), &first)).count()
+    }
+
+    /// Relinking objects that share an opacity mask makes one copy of it, and art compared with relinked art
+    /// matches by the names in the mask.
+    #[test]
+    fn relinked_objects_go_on_sharing_an_opacity_mask() {
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let art = |id: u64, swatch: &str| -> Vec<Arc<Node>> {
+            let ink = Paint::Solid { color: Color::BLACK, swatch: Some(swatch.into()), tint: 1.0 };
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mask = OpacityMask::new(Node::path(NodeId(id), path, Appearance::basic(ink, Paint::None, 0.0)), true);
+            (id + 1..id + 4).map(|id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))))).collect()
+        };
+        let renames = BTreeMap::from([(Res::Swatch, BTreeMap::from([("Ink".to_string(), "Ink 2".to_string())]))]);
+        let relink = Relink { renames, ..Relink::default() };
+        let mut masks = RelinkedMasks::default();
+        let mut relinked = art(1, "Ink");
+        relinked.iter_mut().for_each(|n| relink.node(Arc::make_mut(n), &mut masks));
+        assert_eq!(relinked, art(1, "Ink 2"));
+        assert_eq!(sharing_the_first_mask(&relinked), 3);
+
+        let theirs = art(1, "Ink");
+        assert_eq!([art(20, "Ink 2"), art(20, "Ink")].map(|ours| same_art(&relink, &ours, &theirs)), [true, false]);
+    }
+
+    /// Two added graph designs whose objects share an opacity mask of type go on sharing it once the type is
+    /// laid out.
+    #[test]
+    fn added_graph_designs_are_laid_out_with_their_opacity_mask_shared() {
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let label = TextObject::point(craft_geom::Point::ZERO, "Label", Default::default());
+        let mask = OpacityMask::new(Node::new(NodeId(1), NodeKind::Text(Box::new(label))), true);
+        let design = |id: u64, name: &str| {
+            let art = Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())));
+            GraphDesign { name: name.into(), art: Arc::new(art) }
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.graph_designs.extend([design(2, "Bar"), design(3, "Dot")]);
+        let mut imported = Imported { added_designs: ["Bar".to_string(), "Dot".to_string()].into(), ..Imported::default() };
+        imported.lay_out_added(&mut d, &mut AddedWrap::new());
+        let arts: Vec<Arc<Node>> = d.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
+        assert_eq!(sharing_the_first_mask(&arts), 2);
+        let NodeKind::Text(label) = &arts[0].extras().mask.as_deref().unwrap().art.kind else { panic!("expected type") };
+        assert!(label.cached_bounds.is_some_and(|bounds| bounds.width() > 0.0));
     }
 
     /// Brushes whose art differs in its ids only are the same; another shape is not.

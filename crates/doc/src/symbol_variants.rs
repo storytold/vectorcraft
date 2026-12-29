@@ -49,12 +49,8 @@ pub struct SymbolVariant {
 
 /// Name each unnamed source of the Template Repeaters in art `n` that draws a variant after its base
 /// symbol, so that it matches its area in a document without the variant's link. `base` gives the
-/// name of a variant's base symbol, and `None` for any other symbol.
-pub fn name_template_sources<'b>(n: &mut Node, base: &dyn Fn(&str) -> Option<&'b str>) {
-    name_template_sources_with(n, base, &mut ChangedMasks::default());
-}
-
-/// [`name_template_sources`] for one tree of a pass over several, with `masks` for all of them.
+/// name of a variant's base symbol, and `None` for any other symbol. `masks` is for all the trees of
+/// one pass, whose objects go on sharing their opacity masks.
 pub fn name_template_sources_with<'b>(n: &mut Node, base: &dyn Fn(&str) -> Option<&'b str>, masks: &mut ChangedMasks) {
     name_own_sources(n, base);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
@@ -71,7 +67,7 @@ pub fn name_template_sources_with<'b>(n: &mut Node, base: &dyn Fn(&str) -> Optio
     }
 }
 
-/// [`name_template_sources`] of shared art, which stays shared when it holds no such source.
+/// [`name_template_sources_with`] of shared art, which stays shared when it holds no such source.
 pub fn name_template_sources_in<'b>(art: &mut Arc<Node>, base: &dyn Fn(&str) -> Option<&'b str>) {
     name_template_sources_in_with(art, base, &mut ChangedMasks::default());
 }
@@ -110,7 +106,7 @@ pub fn name_template_sources_in_with<'b>(art: &mut Arc<Node>, base: &dyn Fn(&str
     found
 }
 
-/// Name the unnamed sources of `n`, when that is a Template Repeater, as [`name_template_sources`] does.
+/// Name the unnamed sources of `n`, when that is a Template Repeater, as [`name_template_sources_with`] does.
 fn name_own_sources<'b>(n: &mut Node, base: &dyn Fn(&str) -> Option<&'b str>) {
     if let NodeKind::Repeat(r) = &mut n.kind
         && r.template_layout()
