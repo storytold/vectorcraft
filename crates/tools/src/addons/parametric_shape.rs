@@ -809,6 +809,7 @@ mod tests {
         assert!(t.pointer(&cx, &ev(PointerKind::DoubleClick, 250.0, 250.0)).is_empty());
     }
 
+    /// The rotation handle keeps the preview at the same position and uses the current Shift step at a new position.
     #[test]
     fn the_rotation_handle_keeps_the_last_shift_step_on_release() {
         let (d, id) = doc_with_star();
@@ -818,15 +819,17 @@ mod tests {
         let mut cx = cx(&d, &sel, &p);
         let mut tool = ParametricShapeTool::default();
         let shift = Mods { shift: true, ..Mods::default() };
-        tool.pointer(&cx, &ev(PointerKind::Down, 250.0, 200.0 - STEM_PX));
-        cx.rotation_shift_step = 15.0;
-        let drag = tool.pointer(&cx, &ev(PointerKind::Drag, 350.0, 200.0).with_mods(shift));
-        assert_eq!(preview_of(&drag).1["rotation"], json!(60.0));
+        for (release_y, want) in [(200.0, 60.0), (190.0, 45.0)] {
+            tool.pointer(&cx, &ev(PointerKind::Down, 250.0, 200.0 - STEM_PX));
+            cx.rotation_shift_step = 15.0;
+            let drag = tool.pointer(&cx, &ev(PointerKind::Drag, 350.0, 200.0).with_mods(shift));
+            assert_eq!(preview_of(&drag).1["rotation"], json!(60.0));
 
-        cx.rotation_shift_step = 45.0;
-        let up = tool.pointer(&cx, &ev(PointerKind::Up, 350.0, 200.0).with_mods(shift));
-        assert_eq!(preview_of(&up).1["rotation"], json!(60.0));
-        assert_eq!(up.last(), Some(&Action::Commit));
+            cx.rotation_shift_step = 45.0;
+            let up = tool.pointer(&cx, &ev(PointerKind::Up, 350.0, release_y).with_mods(shift));
+            assert_eq!(preview_of(&up).1["rotation"], json!(want));
+            assert_eq!(up.last(), Some(&Action::Commit));
+        }
     }
 
     #[test]

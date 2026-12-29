@@ -1262,6 +1262,25 @@ fn invoking_a_rotation_step_row_opens_its_dialog() {
     }
 }
 
+/// The rotation step dialog rejects out-of-range angle values from automation and keeps its current value.
+#[test]
+fn setting_a_rotation_step_dialog_angle_out_of_range_is_refused() {
+    use crate::menus::smart_guides::SHIFT_STEP;
+    use crate::testing::control_reply;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run(SHIFT_STEP, json!({"angle": 22.5})).unwrap();
+    let r = control_reply(&mut app, "ui.menu.invoke", json!({"command": SHIFT_STEP}));
+    assert_eq!(r["ok"], true, "{r}");
+    for angle in [0, 181] {
+        let r = control_reply(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "angle", "value": angle}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["error"], format!("`angle` can't take {angle}"));
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the rotation step dialog");
+        assert_eq!(dialog.fields.unwrap()["angle"], json!(22.5));
+    }
+}
+
 #[test]
 fn invoking_the_angle_tick_step_with_a_value_requires_angle_ticks() {
     use crate::menus::smart_guides::TICK_STEP;

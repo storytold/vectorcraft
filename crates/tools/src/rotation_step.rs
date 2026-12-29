@@ -22,7 +22,7 @@ pub const DEFAULT_SHIFT: f64 = 45.0;
 /// The angle ticks' step when none is set.
 pub const DEFAULT_TICK: f64 = crate::angle_ticks::TICK_DEG as f64;
 
-/// How far past half a turn rounding may put a step that ends on it.
+/// The tolerance in degrees for a step that ends at half a turn.
 const SLACK: f64 = 1e-9;
 
 /// `step` when it is in [`RANGE`], else `default`: a hand-edited preferences file can hold any number.
@@ -32,7 +32,9 @@ pub fn valid_or(step: f64, default: f64) -> f64 {
 
 /// The number of whole steps in half a turn.
 fn in_half_turn(step: f64) -> f64 {
-    (180.0 / step + SLACK).floor().max(0.0)
+    let count = 180.0 / step;
+    let upper = count.ceil();
+    if upper * step <= 180.0 + SLACK { upper } else { count.floor() }
 }
 
 /// The step nearest the turn `deg` (degrees). A turn past half a turn counts from its nearest whole turn, so a drag
@@ -96,6 +98,18 @@ mod tests {
         assert_eq!(all(120.0).collect::<Vec<_>>(), [0.0, 120.0, -120.0]);
         for (step, count) in [(1.0, 360), (5.0, 72), (7.2, 50), (22.5, 16), (72.0, 5)] {
             assert_eq!(all(step).count(), count, "{step}");
+        }
+    }
+
+    /// Only steps that reach half a turn within the rounding tolerance include that tick.
+    #[test]
+    fn steps_stop_at_half_a_turn_within_rounding_tolerance() {
+        let step = 90.00000001;
+        assert_eq!(all(step).collect::<Vec<_>>(), [0.0, step, -step]);
+        assert_eq!(nearest(180.0, step), step);
+        for step in [1.0, 1.2, 3.6, 5.0, 7.2, 22.5, 180.0 / 7.0] {
+            assert_eq!(all(step).filter(|tick| (*tick - 180.0).abs() < 1e-9).count(), 1, "{step}");
+            assert!((nearest(180.0, step) - 180.0).abs() < 1e-9, "{step}");
         }
     }
 

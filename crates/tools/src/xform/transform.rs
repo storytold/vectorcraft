@@ -1,8 +1,9 @@
 //! Rotate (R), Reflect (O), Scale (S) and Shear tools.
 //!
-//! The reference point defaults to the centre of the selection. A click sets it (shown as a cyan
-//! target); a drag transforms about it with a live preview (Shift constrains to 45° / uniform, Alt
-//! at release makes a copy: Alt-drag, [`ToolContext::drag_copies`]). Alt-click (the release of a click made with Alt) sets the
+//! The reference point defaults to the center of the selection. A click sets it and shows a cyan
+//! target. A drag transforms around it with a live preview. Shift turns Rotate in steps of `rotationShiftStep`,
+//! constrains Reflect's axis to 45° steps, and makes Scale uniform.
+//! Alt at release makes a copy ([`ToolContext::drag_copies`]). Alt-click (the release of a click made with Alt) sets the
 //! point and opens the tool's dialog; double-click or Return opens the dialog too. A clicked or
 //! Alt-clicked point snaps to the nearest anchor or centre (Snap to Point / Smart Guides), else to a
 //! ruler guide or, with Smart Guides, a path (#12859), labelled while hovering, so transforms pivot
@@ -1250,7 +1251,7 @@ mod tests {
         assert_eq!(tick_count(&t.overlays(&c), &c), 18);
     }
 
-    /// Anchors selected with Direct Selection turn on release by Shift's step, as in the drag.
+    /// Selected anchors keep the previewed turn when the Shift step changes before release.
     #[test]
     fn a_shift_rotate_drag_of_selected_anchors_keeps_its_step_on_release() {
         let (d, id) = doc_with_rect();
@@ -1258,7 +1259,7 @@ mod tests {
         s.add(id);
         s.anchors.insert(id, [(0, 0), (0, 1)].into());
         let p = paint();
-        let c = ToolContext { rotation_shift_step: 20.0, ..cx(&d, &s, &p) };
+        let mut c = ToolContext { rotation_shift_step: 20.0, ..cx(&d, &s, &p) };
         let mut t = TransformTool::new(TransformKind::Rotate);
         let pivot = t.reference_point(&c).unwrap();
         let from = pivot + Vec2::new(100.0, 0.0);
@@ -1266,9 +1267,11 @@ mod tests {
         let shift = Mods { shift: true, ..Mods::default() };
         assert!(t.pointer(&c, &ev(PointerKind::Down, from.x, from.y)).is_empty());
         let drag = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(shift));
-        let up = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(shift));
         assert!((turn_of(&drag[1]) - 40.0).abs() < 1e-9, "{drag:?}");
-        assert!((turn_of(&up[0]) - 40.0).abs() < 1e-9, "{up:?}");
+        c.rotation_shift_step = 45.0;
+        let up = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(shift));
+        assert_eq!(matrix(&up[0]), matrix(&drag[1]));
+        assert_eq!(up.last(), Some(&Action::Commit));
     }
 
     /// #12272: a Rotate drag whose pointer Smart Guides pull onto another object's anchor keeps
