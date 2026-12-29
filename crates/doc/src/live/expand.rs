@@ -2126,6 +2126,24 @@ pub fn with_inner_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T
     made
 }
 
+/// What `build` makes while it may reserve at most `room` objects ([`reserve_placement_work`]), or `None`
+/// once it asks for more. What it reserves also comes out of a placement limit that is already running,
+/// which goes on taking art after such a refusal. A running limit that has refused art, that has no more
+/// than `room` left, or that counts anchors or the work ([`counts_work`]) applies alone: `build` runs
+/// inside it, and the result is not `None`.
+pub fn within_placement_room<T>(room: usize, build: impl FnOnce() -> T) -> Option<T> {
+    let limit = match PLACEMENT_BUDGET.get() {
+        Some(outer) if outer.refused || outer.anchors || outer.work || outer.left <= room => return Some(build()),
+        _ => PlacementWork { left: room, refused: false, anchors: false, work: false },
+    };
+    let budget = PlacementBudget::replace(Some(limit));
+    let made = build();
+    let (spent, refused) = (room.saturating_sub(PlacementBudget::left()), PlacementBudget::refused());
+    drop(budget);
+    PlacementBudget::reserve(spent);
+    (!refused).then_some(made)
+}
+
 /// What `build` makes. Inside a placement limit, the objects that `count` finds in it are charged
 /// as far as `build` did not reserve them, and the result is `None` once the limit refuses. They are
 /// made by then: those that do not fit take all that the limit has left.
@@ -3555,6 +3573,35 @@ mod placement_tests {
             assert_eq!(fits.then_some(left), inner_left, "{work} objects with {inner} left inside {outer}");
             assert_eq!(whole.is_some().then_some(around), outer_left, "{work} objects with {inner} left inside {outer}: the outer limit");
         }
+    }
+
+    #[test]
+    fn a_placement_room_comes_out_of_the_limit_around_it() {
+        // The room, the allowance around it, what the work reserves, whether the room takes it, and what
+        // the allowance has left, or `None` once it refuses the art.
+        let cases =
+            [(5, 10, 3, true, Some(7)), (5, 10, 6, false, Some(10)), (10, 5, 4, true, Some(1)), (10, 5, 6, true, None), (5, 5, 6, true, None)];
+        for (room, outer, work, fits, outer_left) in cases {
+            let mut around = outer;
+            let whole = with_placement_work(&mut around, || (within_placement_room(room, || reserve_placement_work(|| work)).is_some(), 0));
+            let what = format!("{work} objects in a room of {room} inside {outer}");
+            assert_eq!(whole, outer_left.map(|_| (fits, 0)), "{what}");
+            assert_eq!(whole.map(|_| around), outer_left, "{what}: the allowance");
+        }
+    }
+
+    #[test]
+    fn a_placement_room_limits_work_without_a_limit_around_it() {
+        assert_eq!([3, 4].map(|work| within_placement_room(3, || reserve_placement_work(|| work))), [Some(true), None]);
+        assert!(reserve_placement_work(|| 100), "the room ends with the work");
+    }
+
+    /// Work that takes copies in a path as objects is limited by its own limit, not by the room.
+    #[test]
+    fn a_limit_on_the_work_applies_without_a_placement_room() {
+        let mut left = 10;
+        let made = with_inner_placement_work(&mut left, || (within_placement_room(3, || reserve_copy_work(4)), 0));
+        assert_eq!((made, left), (Some((Some(true), 0)), 6));
     }
 
     #[test]

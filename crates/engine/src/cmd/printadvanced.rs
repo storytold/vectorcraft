@@ -360,7 +360,7 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
         symbols: &symbols,
         inline_bounds: &inline_bounds,
         remaining: &remaining,
-        row_effects: effects::InstanceEffectTransfer::new(&symbols),
+        row_effects: effects::InstanceEffectTransfer::new(&symbols).with_allowance(&remaining),
         reaches: RefCell::default(),
         ids_shared: Cell::new(false),
     };
@@ -1043,7 +1043,8 @@ impl<'a> CharacterOutlines<'a> {
             self.outline(text, OutlineDepth { remaining: depth.remaining + 1, clip_groups: None, ..depth }, inline_depth, rows)?;
         }
         let nodes = group.count_with_masks();
-        let art = effects::framed_group_art(Some(self.doc), group, frames);
+        let made = effects::framed_group_art_within(Some(self.doc), group, frames, self.remaining.get());
+        let art = made.ok_or_else(|| self.row_effect_error())?;
         self.charge(art.count_with_masks().saturating_sub(nodes))?;
         *node = Arc::new(art);
         Ok(true)

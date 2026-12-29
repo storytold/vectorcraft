@@ -701,11 +701,19 @@ type PrintOutliner<'a> = &'a dyn Fn(&Node, usize, usize, bool) -> Option<Node>;
 pub struct InstanceEffectTransfer<'a> {
     symbols: &'a SymbolBoxes<'a>,
     recursive: RefCell<HashMap<String, HashMap<String, bool>>>,
+    /// How many objects print may still make, when the caller tells ([`Self::with_allowance`]).
+    left: Option<&'a Cell<usize>>,
 }
 
 impl<'a> InstanceEffectTransfer<'a> {
     pub fn new(symbols: &'a SymbolBoxes<'a>) -> Self {
-        Self { symbols, recursive: RefCell::new(HashMap::new()) }
+        Self { symbols, recursive: RefCell::new(HashMap::new()), left: None }
+    }
+
+    /// With `left`, how many objects print may still make: what the `reserve` given to a transfer takes
+    /// from. Effects then stop making copies that print cannot take, before the copies are charged.
+    pub fn with_allowance(self, left: &'a Cell<usize>) -> Self {
+        Self { left: Some(left), ..self }
     }
 
     /// Transfer an instance's active effects using the print artwork budget.
@@ -819,6 +827,27 @@ impl<'a> RowTransfer<'a> {
             self.slice_levels += 2;
         }
         self
+    }
+
+    /// The most work that the effects of `n` take in print to make art that fits
+    /// ([`effect_work_room`]), with `held` of its objects charged already. `None` without an allowance.
+    fn work_room(self, n: &Node, held: usize) -> Option<usize> {
+        let left = self.print.and_then(|(cache, ..)| cache.left)?;
+        Some(effect_work_room(self.doc, n, left.get().saturating_add(held)))
+    }
+
+    /// What `make` makes, refused while it is made once it takes more than `room` ([`Self::work_room`]).
+    /// The caller charges what `make` adds. `None` when print refuses it.
+    fn within_room<T>(self, room: Option<usize>, make: impl FnOnce() -> T) -> Option<T> {
+        let Some(room) = room else { return Some(make()) };
+        let made = vectorcraft_doc::live::within_placement_room(room, make);
+        if made.is_none()
+            && let Some((_, reserve, _)) = self.print
+        {
+            // Print reports art that a limit leaves out as past its own limit.
+            reserve(usize::MAX);
+        }
+        made
     }
 }
 
@@ -970,11 +999,11 @@ fn printed_own_effects(n: &Node, transfer: RowTransfer<'_>, reserve: ReserveArtw
     }
     drop(later);
     let within = (&SymbolNodes::default(), &[] as &[String], Some(reserve));
-    let Some(art) = art_with_own_effects(transfer.doc, transfer.doc, n, Some(&evaluated), &outline_text, within) else {
-        return reserve(0).then_some(evaluated);
-    };
-    let growth = art.count_with_masks().saturating_sub(evaluated.count_with_masks());
-    reserve(growth).then_some(art)
+    let nodes = evaluated.count_with_masks();
+    let room = transfer.work_room(n, nodes);
+    let made = transfer.within_room(room, || art_with_own_effects(transfer.doc, transfer.doc, n, Some(&evaluated), &outline_text, within))?;
+    let Some(art) = made else { return reserve(0).then_some(evaluated) };
+    reserve(art.count_with_masks().saturating_sub(nodes)).then_some(art)
 }
 
 /// Do the effects of live object `n` reshape its art, so that the type in the art becomes outlines
@@ -1025,7 +1054,7 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>, frames: MarkedF
 fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>, frames: MarkedFrames) -> bool {
     let Some((_, reserve, outline)) = transfer.print else { return true };
     if !c.visible {
-        return outline_hidden_type(c, transfer.doc, reserve, frames);
+        return outline_hidden_type(c, transfer, frames);
     }
     if !matches!(c.kind, NodeKind::Text(_)) {
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) && inline_graphics_held() > 0 {
@@ -1096,10 +1125,11 @@ fn printed_type_art(c: &Node, transfer: RowTransfer<'_>, frames: MarkedFrames) -
             left_out => return left_out,
         }
     }
-    let art = framed_group_art(transfer.doc, group, frames);
     // The type's opacity mask was charged with the type.
-    let mask = c.count_with_masks().saturating_sub(1);
-    let growth = art.count_with_masks().saturating_sub(mask).saturating_sub(charged);
+    let held = c.count_with_masks().saturating_sub(1).saturating_add(charged);
+    let room = transfer.work_room(&group, held);
+    let Some(art) = transfer.within_room(room, || framed_group_art(transfer.doc, group, frames)) else { return PrintedType::Refused };
+    let growth = art.count_with_masks().saturating_sub(held);
     if reserve(growth) { PrintedType::Art(Arc::new(art)) } else { PrintedType::Refused }
 }
 
@@ -1120,20 +1150,25 @@ fn printed_characters_art(c: &Node, transfer: RowTransfer<'_>) -> PrintedType {
             return PrintedType::Refused;
         }
     }
-    let Some(art) = as_art(transfer.doc, c, Some(&outlines)) else { return PrintedType::Stays };
     // The type's opacity mask was charged with the type.
-    let mask = c.count_with_masks().saturating_sub(1);
-    let growth = art.count_with_masks().saturating_sub(mask).saturating_sub(outlines.count_with_masks());
+    let held = c.count_with_masks().saturating_sub(1).saturating_add(outlines.count_with_masks());
+    let room = transfer.work_room(c, held);
+    let Some(made) = transfer.within_room(room, || as_art(transfer.doc, c, Some(&outlines))) else { return PrintedType::Refused };
+    let Some(art) = made else { return PrintedType::Stays };
+    let growth = art.count_with_masks().saturating_sub(held);
     if reserve(growth) { PrintedType::Art(Arc::new(art)) } else { PrintedType::Refused }
 }
 
 /// Keep hidden geometry for effect bounds, that of the type frames that only Crop Marks draw as `frames`
 /// says too. Outline type without placing its inline graphics.
-fn outline_hidden_type(c: &mut Arc<Node>, doc: Option<&Document>, reserve: ReserveArtwork<'_>, frames: MarkedFrames) -> bool {
+fn outline_hidden_type(c: &mut Arc<Node>, transfer: RowTransfer<'_>, frames: MarkedFrames) -> bool {
+    let (doc, Some((_, reserve, _))) = (transfer.doc, transfer.print) else { return true };
     match c.kind {
         NodeKind::Text(_) => {
-            let art = framed_hidden_type(doc, c, frames).or_else(|| as_art(doc, c, outline_text(c).as_ref()));
-            let Some(mut art) = art else { return reserve(0) };
+            let room = transfer.work_room(c, c.count_with_masks());
+            let outlined = || framed_hidden_type(doc, c, frames).or_else(|| as_art(doc, c, outline_text(c).as_ref()));
+            let Some(made) = transfer.within_room(room, outlined) else { return false };
+            let Some(mut art) = made else { return reserve(0) };
             art.take_shape_mode(c);
             {
                 let mut extras = art.extras_mut();
@@ -1148,7 +1183,7 @@ fn outline_hidden_type(c: &mut Arc<Node>, doc: Option<&Document>, reserve: Reser
             let clip = c.clipping_path_index();
             let (frames, _left_out) = frames.in_members_of(c, false);
             let members = Arc::make_mut(c).children_mut().into_iter().flatten().enumerate();
-            members.filter(|(i, _)| clip != Some(*i)).all(|(_, child)| outline_hidden_type(child, doc, reserve, frames))
+            members.filter(|(i, _)| clip != Some(*i)).all(|(_, child)| outline_hidden_type(child, transfer, frames))
         }
         _ => true,
     }
@@ -1227,7 +1262,10 @@ fn printed_graphics_as_drawn(art: &mut Node, id: NodeId, transfer: RowTransfer<'
             return false;
         }
         let nodes = graphic.count_with_masks();
-        crate::group::members_as_drawn(transfer.doc, &mut graphic);
+        let room = transfer.work_room(&graphic, nodes);
+        if transfer.within_room(room, || crate::group::members_as_drawn(transfer.doc, &mut graphic)).is_none() {
+            return false;
+        }
         if !reserve(graphic.count_with_masks().saturating_sub(nodes)) {
             return false;
         }
@@ -6473,6 +6511,71 @@ pub fn keep_pieces_told(n: &mut Node) {
     }
 }
 
+/// How many objects the effects of `n` may reserve ([`vectorcraft_doc::live::reserve_placement_work`]) while
+/// they make art of at most `finished` objects. The work can reserve the same objects at several stages. The
+/// fills and strokes reserve the shapes that they paint, together at most the finished art, and one more
+/// group for each of them. Each stage ([`EffectStages`]) reserves at most twice the finished art: a
+/// Transform effect the original, the copies it keeps and one that it discards. Art without a stage has the
+/// room of one. `doc` has the symbols of the art.
+fn effect_work_room(doc: Option<&Document>, n: &Node, finished: usize) -> usize {
+    let stages = EffectStages { doc, symbols: HashMap::new(), depth: 0 }.of(n).max(1);
+    finished.saturating_mul(stages.saturating_mul(2).saturating_add(1)).saturating_add(n.appearance.items.len())
+}
+
+/// Counts the stages that one after another make art of the same part of an object.
+struct EffectStages<'a> {
+    doc: Option<&'a Document>,
+    /// The stages in the art of the symbols counted so far, by name. A symbol whose art is being counted has
+    /// none, so one that holds itself ends.
+    symbols: HashMap<&'a str, usize>,
+    /// How many objects are around the one being counted.
+    depth: usize,
+}
+
+impl EffectStages<'_> {
+    /// The visible effects of `n` and of its fills and strokes, but for those that copies carry as they are
+    /// ([`crate::raster::on_copies`]), one for a live object or symbol instance, which places art, and the
+    /// most stages in one of its members, its opacity mask or the symbols it shows. Art nested deeper than
+    /// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`], which does not draw, has none.
+    fn of(&mut self, n: &Node) -> usize {
+        if self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            return 0;
+        }
+        self.depth += 1;
+        let making = |effects: &[Effect]| effects.iter().filter(|e| e.visible && !crate::raster::on_copies(e)).count();
+        let places = matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n);
+        let items: usize = n.appearance.items.iter().map(|item| making(item.effects())).sum();
+        let own = making(&n.appearance.effects) + items + usize::from(places);
+        let mut within = n.extras().mask.as_ref().map_or(0, |mask| self.of(&mask.art));
+        for c in n.children().into_iter().flatten() {
+            within = within.max(self.of(c));
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => within = within.max(self.of_symbol(symbol)),
+            NodeKind::Text(t) => {
+                for graphic in t.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                    within = within.max(self.of_symbol(&graphic.symbol).saturating_add(1));
+                }
+            }
+            _ => {}
+        }
+        self.depth -= 1;
+        own.saturating_add(within)
+    }
+
+    /// The stages in the art of the symbol named `name`.
+    fn of_symbol(&mut self, name: &str) -> usize {
+        if let Some(&stages) = self.symbols.get(name) {
+            return stages;
+        }
+        let Some(symbol) = self.doc.and_then(|doc| doc.symbol(name)) else { return 0 };
+        self.symbols.insert(&symbol.name, 0);
+        let stages = self.of(&symbol.art);
+        self.symbols.insert(&symbol.name, stages);
+        stages
+    }
+}
+
 /// Turn the fills and strokes of the groups and layers in `n` into art ([`crate::evaluate_container`])
 /// where the pieces of an object are told by the ids they share ([`shares_ids`]). Those are no shapes that
 /// the fills and strokes paint, and new ids would make them shapes. The art of opacity masks gets new ids
@@ -6499,14 +6602,8 @@ pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, lef
         return true;
     }
     if crate::group::has_own_paint(n) && shares_ids(n) {
-        // The work can reserve the same objects at several stages. The fills and strokes reserve the shapes that
-        // they paint, together at most the finished art, and one more group for each of them. Each Transform
-        // effect with copies reserves at most twice the finished art: the original, the copies it keeps and one
-        // that it discards. Other effects have the room of one such stage. The exact limit applies to the
-        // objects the finished art adds.
-        let stages = copies_made(&n.appearance.effects).filter(|&copies| copies > 0).count().max(1);
-        let finished = left.saturating_add(n.count_with_masks());
-        let mut room = finished.saturating_mul(stages.saturating_mul(2).saturating_add(1)).saturating_add(n.appearance.items.len());
+        // The exact limit applies to the objects the finished art adds.
+        let mut room = effect_work_room(doc, n, left.saturating_add(n.count_with_masks()));
         let made = vectorcraft_doc::live::with_placement_work(&mut room, || {
             let art = crate::evaluate_container(doc, n);
             let added = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()));
@@ -6876,7 +6973,7 @@ pub fn framed_type_group(doc: Option<&Document>, n: &Node, frames: MarkedFrames)
 /// outlines. For [`MarkedFrames::Carried`] the frame becomes the marks that the characters carry
 /// ([`crate::marks::with_frame_marks`]): it follows the Transform effects on the art, and is no part of
 /// its shapes or bounds.
-pub fn framed_group_art(doc: Option<&Document>, mut group: Node, frames: MarkedFrames) -> Node {
+fn framed_group_art(doc: Option<&Document>, mut group: Node, frames: MarkedFrames) -> Node {
     if frames == MarkedFrames::Carried
         && let Some(pieces) = group.children_mut()
         && let [frame, text] = pieces.as_slice()
@@ -6889,6 +6986,14 @@ pub fn framed_group_art(doc: Option<&Document>, mut group: Node, frames: MarkedF
     }
     outline_nested_text(doc, &mut group, false);
     group
+}
+
+/// The art that the effects of `group`, that of [`framed_type_group`], make with its frame as `frames` says,
+/// where print may still make `left` objects. `None` once the effects take more work than art that fits
+/// does, before they make the rest. The caller charges the objects that the art adds to `group`.
+pub fn framed_group_art_within(doc: Option<&Document>, group: Node, frames: MarkedFrames, left: usize) -> Option<Node> {
+    let room = effect_work_room(doc, &group, left.saturating_add(group.count_with_masks()));
+    vectorcraft_doc::live::within_placement_room(room, || framed_group_art(doc, group, frames))
 }
 
 /// The frame and the characters of [`marked_frame_art`] in their group, before the effects of the
@@ -14799,6 +14904,58 @@ mod review11_marks {
         }
     }
 
+    /// Clip group 7 taken apart ([`separate_clip`]), with ids of its own for the pieces, as print gives them.
+    fn told_apart_with_new_ids() -> Node {
+        let mut apart = separate_clip(&clipped(7, 8, 6.0)).unwrap();
+        keep_pieces_told(&mut apart);
+        apart.id = NodeId(20);
+        for (child, id) in apart.children_mut().unwrap().iter_mut().zip(21..) {
+            Arc::make_mut(child).id = NodeId(id);
+        }
+        apart
+    }
+
+    /// A ruler guide in the group around a clip group told by a flag is no paint of its clipping path.
+    #[test]
+    fn a_ruler_guide_does_not_paint_beside_a_clip_group() {
+        let with_id_zero = separate_clip(&clipped(0, 0, 6.0)).unwrap();
+        for (what, mut apart) in [("the id 0", with_id_zero), ("ids of their own", told_apart_with_new_ids())] {
+            let guide = NodeKind::RulerGuide { vertical: true, pos: 20.0, angle: 0.0, artboard: None };
+            apart.children_mut().unwrap().push(Arc::new(Node::new(NodeId(0), guide)));
+            let members = apart.children().unwrap();
+            let beside: Vec<bool> = members.iter().map(|part| paints_beside(&members[0], part)).collect();
+            assert_eq!(beside, [false, true, false], "pieces with {what}: the clip group, the stroke and the guide");
+        }
+    }
+
+    /// Only pieces that share an id of their own are kept told. Unrelated objects that a live object makes
+    /// all have the id 0.
+    #[test]
+    fn pieces_with_the_id_zero_are_not_kept_told() {
+        let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), Appearance::default_art()));
+        let told = |mut n: Node| {
+            keep_pieces_told(&mut n);
+            n.extras().told_pieces
+        };
+        let clip_and_paint = |id, part| Node::group(NodeId(id), vec![Arc::new(clipped(id, part, 0.0)), square(part)]);
+        assert_eq!([clip_and_paint(7, 8), clip_and_paint(0, 0)].map(told), [true, false], "a clip group and what is beside it");
+        let marked = |id| crate::marks::with_frame_marks(Node::clone(&square(id)), square(id));
+        assert_eq!([marked(7), marked(0)].map(told), [true, false], "a copy and its marks");
+    }
+
+    /// Each copy of a clip group taken apart tells its clip group with the flag that the group had, and
+    /// the group of the copies does not have it.
+    #[test]
+    fn copies_of_a_clip_group_taken_apart_are_told_each() {
+        let mut art = told_apart_with_new_ids();
+        let room = Cell::new(1000);
+        let scaling = vectorcraft_doc::Scaling::default();
+        copy_art(&mut art, Affine::translate((200.0, 0.0)), 2, scaling, Budget::EFFECTS, &room);
+        let found: Vec<Option<usize>> = art.children().unwrap().iter().map(|copy| painted_clip_inner_at(copy)).collect();
+        assert_eq!(found, [Some(0); 3], "the original and two copies");
+        assert!(!art.extras().told_pieces, "the group of the copies");
+    }
+
     /// An object with an id of its own in a document keeps no flag of the art it was made from.
     #[test]
     fn a_clip_group_taken_apart_loses_its_flag_with_an_id_of_its_own() {
@@ -16566,6 +16723,126 @@ mod row_effect_transfer_tests {
         let marks = Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
         text.type_path_paint = Some(Box::new(Appearance { effects: vec![marks], ..Default::default() }));
         Node::new(NodeId(2), NodeKind::Text(Box::new(text)))
+    }
+
+    /// `n` with a Transform effect that makes `copies` copies, each with a shadow of its own.
+    fn with_shadowed_copies(mut n: Node, copies: u32) -> Node {
+        n.appearance.effects = vec![
+            Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true },
+            Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 1, "copies": copies}), visible: true },
+        ];
+        n
+    }
+
+    /// Framed type with copies prints when its finished art just fits. With far too many copies it is
+    /// refused after a part of them.
+    #[test]
+    fn copies_of_framed_type_stop_once_print_cannot_take_them() {
+        let print = |copies: u32, left: usize| {
+            let text = with_shadowed_copies(crop_marked_type("H"), copies);
+            let group = framed_type_group(None, &text, MarkedFrames::Carried).expect("only Crop Marks draw the frame");
+            let nodes = group.count_with_masks();
+            crate::distort::COPIES_MADE.set(0);
+            let art = framed_group_art_within(None, group, MarkedFrames::Carried, left);
+            (art.map(|art| art.count_with_masks() - nodes), crate::distort::COPIES_MADE.get())
+        };
+        let (added, made) = print(3, 1000);
+        assert!(made >= 3, "{made} copies made");
+        let added = added.expect("print takes three copies");
+        assert_eq!(print(3, added).0, Some(added), "art that just fits");
+        let (refused, made) = print(1000, 100);
+        assert_eq!(refused, None);
+        assert!(made < 500, "{made} of 1,000 copies made");
+    }
+
+    /// The effects of type, framed or not, shown or hidden, those of a live object and those of a member of
+    /// an inline graphic stop making copies once print cannot take them.
+    #[test]
+    fn copies_in_printed_live_art_stop_once_print_cannot_take_them() {
+        let doc = Document::new(2000.0, 200.0);
+        let symbols = doc.symbol_boxes().quick();
+        // Whether print takes the art that `work` makes with `allowed` objects left, and the copies made.
+        let print = |allowed: usize, work: &dyn Fn(RowTransfer<'_>) -> bool| {
+            let left = Cell::new(allowed);
+            let reserve = |nodes: usize| {
+                let rest = left.get().checked_sub(nodes);
+                left.set(rest.unwrap_or(0));
+                rest.is_some()
+            };
+            let outline = |n: &Node, _: usize, _: usize, _: bool| outline_text(n);
+            let instance = InstanceEffectTransfer::new(&symbols).with_allowance(&left);
+            crate::distort::COPIES_MADE.set(0);
+            let fits = work(instance.print_transfer(&reserve, &outline));
+            (fits, crate::distort::COPIES_MADE.get())
+        };
+        let check = |what: &str, work: &dyn Fn(RowTransfer<'_>, u32) -> bool| {
+            let (fits, made) = print(1000, &|transfer| work(transfer, 3));
+            assert!(fits && made >= 3, "{what}: print takes three copies, {made} made");
+            let (fits, made) = print(100, &|transfer| work(transfer, 1000));
+            assert!(!fits && made < 500, "{what}: taken: {fits}, {made} of 1,000 copies made");
+        };
+
+        let mut plain = crop_marked_type("H");
+        if let NodeKind::Text(t) = &mut plain.kind {
+            t.type_path_paint = None;
+        }
+        for (what, text) in [("type", plain), ("framed type", crop_marked_type("H"))] {
+            for visible in [true, false] {
+                check(&format!("{what}, visible: {visible}"), &|transfer, copies| {
+                    let member = Node { visible, ..with_shadowed_copies(text.clone(), copies) };
+                    let mut art = Node::group(NodeId(20), vec![Arc::new(member)]);
+                    outline_printed_type(&mut art, transfer, MarkedFrames::Members)
+                });
+            }
+        }
+
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut grid = RepeatSpec::grid(vec![Arc::new(square.clone())], 0.0, 0.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let live = Node::new(NodeId(3), NodeKind::Repeat(grid));
+        check("a live object", &|transfer, copies| row_member_art_fits(&with_shadowed_copies(live.clone(), copies), transfer));
+
+        let member = Node::group(NodeId(4), vec![Arc::new(square)]);
+        check("an inline graphic", &|transfer, copies| {
+            let mut art = Node::group(NodeId(5), vec![Arc::new(with_shadowed_copies(member.clone(), copies))]);
+            printed_graphics_as_drawn(&mut art, NodeId(5), transfer)
+        });
+    }
+
+    /// The room for the work of effects grows with the effects that make art one after another, those in the
+    /// art of a symbol included, and not with shadows. A symbol that holds itself counts once.
+    #[test]
+    fn the_work_room_counts_the_effects_that_make_art() {
+        let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+        let with = |mut n: Node, effects: &[&str]| {
+            n.appearance.effects = effects.iter().map(|id| effect(id)).collect();
+            n
+        };
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let moved = |id| with(square(id), &["distort.transform", "distort.transform"]);
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Node::group(NodeId(1), vec![Arc::new(moved(2)), Arc::new(instance(3))]);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        let cases = [
+            ("no effects", square(4), 1),
+            ("shadows", with(square(4), &["stylize.dropShadow", "stylize.dropShadow"]), 1),
+            ("two members", Node::group(NodeId(5), vec![Arc::new(moved(6)), Arc::new(moved(7))]), 2),
+            ("a member in a moved group", with(Node::group(NodeId(5), vec![Arc::new(moved(6))]), &["distort.transform"]), 3),
+            ("a symbol that holds itself", instance(8), 3),
+        ];
+        for (what, n, stages) in cases {
+            let room = effect_work_room(Some(&doc), &n, 10);
+            assert_eq!(room, 10 * (2 * stages + 1), "{what}");
+        }
+    }
+
+    /// Does print take the art of live object `n` with its own effects?
+    fn row_member_art_fits(n: &Node, transfer: RowTransfer<'_>) -> bool {
+        let Some((_, reserve, _)) = transfer.print else { return false };
+        printed_own_effects(n, transfer, reserve).is_some()
     }
 
     /// Clipping type that is a group of pieces loses its Crop Marks in a filled group only when it has no

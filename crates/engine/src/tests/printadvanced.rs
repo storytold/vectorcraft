@@ -2339,6 +2339,38 @@ fn crop_marked_text(doc: &mut Document, overprints: bool) -> Node {
     framed
 }
 
+/// Print takes framed type with a few copies, each with a shadow, and reports the artwork limit for type
+/// whose copies pass it, in the document and in the art of an instance whose fill has an effect.
+#[test]
+fn simulated_character_outlines_limit_the_copies_of_marked_type() {
+    use vectorcraft_doc::Effect;
+
+    for in_instance in [false, true] {
+        let print = |copies: u32| {
+            let mut doc = Document::new(2000.0, 200.0);
+            let mut framed = crop_marked_text(&mut doc, true);
+            let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+            framed.appearance.effects =
+                vec![effect("stylize.dropShadow", json!({})), effect("distort.transform", json!({"moveH": 1, "copies": copies}))];
+            if in_instance {
+                define(&mut doc, "Framed", framed);
+                framed = instance(&mut doc, "Copies", "Framed", Affine::IDENTITY);
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+                fill.effects.push(effect("distort.transform", json!({"moveH": 3})));
+                framed.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+            }
+            insert(&mut doc, framed);
+            let before = doc.clone();
+            let printed = outline_simulated_characters("file.print", &mut doc, 1_000);
+            (printed.map_err(|error| error.to_string()), doc == before)
+        };
+        assert_eq!(print(3), (Ok(()), false), "in an instance: {in_instance}: outlined");
+        let (printed, unchanged) = print(1000);
+        assert!(printed.is_err_and(|error| error.contains("print artwork limit")), "in an instance: {in_instance}");
+        assert!(unchanged, "in an instance: {in_instance}: the refused document stays as it was");
+    }
+}
+
 /// `n` with the fills and effects of the groups in it as art.
 fn painted_groups(doc: &Document, n: &Node) -> Node {
     let mut art = vectorcraft_render::effects::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
