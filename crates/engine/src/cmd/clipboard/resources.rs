@@ -2051,6 +2051,13 @@ impl Imported {
     }
 }
 
+/// [`Clipboard::shared_definition_masks`] of a clipboard with these objects and definitions.
+fn shared_definition_masks(nodes: &[Node], symbols: &[Symbol], patterns: &[PatternDef], graph_designs: &[GraphDesign]) -> usize {
+    let art = symbols.iter().map(|s| &s.art).chain(patterns.iter().flat_map(|p| &p.art)).chain(graph_designs.iter().map(|g| &g.art));
+    let all = crate::cmd::object::shared_mask_objects(nodes.iter().chain(art.map(|a| &**a)));
+    all.saturating_sub(crate::cmd::object::shared_mask_objects(nodes))
+}
+
 impl Clipboard {
     /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
     /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
@@ -2117,11 +2124,8 @@ impl Clipboard {
         let symbols: Vec<Symbol> = src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect();
         let patterns: Vec<PatternDef> = src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect();
         let graph_designs: Vec<GraphDesign> = src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect();
-        let art = symbols.iter().map(|s| &s.art).chain(patterns.iter().flat_map(|p| &p.art)).chain(graph_designs.iter().map(|g| &g.art));
-        let shared_masks = crate::cmd::object::shared_mask_objects(nodes.iter().chain(art.map(|a| &**a)));
-        let shared_definition_masks = shared_masks - crate::cmd::object::shared_mask_objects(&nodes);
         Self {
-            shared_definition_masks,
+            shared_definition_masks: shared_definition_masks(&nodes, &symbols, &patterns, &graph_designs),
             composite_fonts: used.composite_fonts_from(src),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
             symbols,
@@ -2183,6 +2187,8 @@ impl Clipboard {
         self.para_styles.retain(|s| used.has(Res::ParaStyle, &s.name));
         self.brushes.retain(|b| used.has(Res::Brush, &b.name));
         self.graph_designs.retain(|g| used.has(Res::GraphDesign, &g.name));
+        self.shared_mask_objects = crate::cmd::object::shared_mask_objects(&self.nodes);
+        self.shared_definition_masks = shared_definition_masks(&self.nodes, &self.symbols, &self.patterns, &self.graph_designs);
         self
     }
 

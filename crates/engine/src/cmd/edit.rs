@@ -2065,6 +2065,7 @@ pub(crate) fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
 pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::Point) -> Result<Value> {
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     let st = s.doc()?;
+    clip.check_paste_masks(st, 1)?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, None, true, clip.source_doc == Some(st.uid));
     let mut reply = paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)?;
     append_read_warnings(&mut reply, clip.read_warnings.clone());

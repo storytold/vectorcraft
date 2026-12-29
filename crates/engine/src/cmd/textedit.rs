@@ -452,6 +452,7 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
     let TypePaste { id, range, clear, first_continues, continues, joined, copied, clip } = type_paste(s, p, C)?;
     let (a, b) = (range.start, range.end);
     let st = s.doc()?;
+    clip.check_paste_masks(st, 1)?;
     let same_doc = s.clipboard.source_doc == Some(st.uid);
     // Colors from another document take its profiles and color mode, as `edit.paste`'s do.
     let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, same_doc);

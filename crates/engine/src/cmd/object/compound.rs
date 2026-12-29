@@ -196,7 +196,7 @@ pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
 
 /// The most objects that the copies of opacity masks made by one command may hold in all, for the
 /// paths that leave compound paths, the parts of released ones and the copies of objects that share a mask.
-/// Also the most that the copies [`check_copied_objects`] counts may hold.
+/// Also the most that the copies [`check_copied_objects`] and [`check_replacement_copies`] count may hold.
 const MAX_COPIED_MASK_OBJECTS: usize = 250_000;
 
 #[cfg(test)]
@@ -296,6 +296,21 @@ pub(crate) fn shared_mask_objects<'a>(nodes: impl IntoIterator<Item = &'a Node>)
 pub(crate) fn check_copied_objects<'a>(copies: impl IntoIterator<Item = (&'a Node, usize)>) -> Result<()> {
     let mut masks = CopyCount::default();
     let objects = copies.into_iter().fold(0, |all: usize, (n, times)| all.saturating_add(masks.count(n).saturating_mul(times)));
+    check_copy_limit(objects)
+}
+
+/// An error when `count` copies of `n` would add more than [`MAX_COPIED_MASK_OBJECTS`] objects: every object
+/// of the copies after the first, and in the first the copies of masks that objects in `n` share.
+pub(crate) fn check_replacement_copies(n: &Node, count: usize) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut masks = CopyCount::default();
+    let size = masks.count(n);
+    check_copy_limit(masks.shared.saturating_add(size.saturating_mul(count - 1)))
+}
+
+fn check_copy_limit(objects: usize) -> Result<()> {
     if objects > MAX_COPIED_MASK_OBJECTS {
         return Err(EngineError::Other(format!("the copies would hold too many objects (at most {MAX_COPIED_MASK_OBJECTS})")));
     }
@@ -1073,8 +1088,7 @@ mod tests {
         assert_eq!(DOCUMENTS_MADE.get(), 0);
     }
 
-    /// Replace with Top Object counts the objects of its copies after the first, the art of the opacity
-    /// mask included.
+    /// Replace with Top Object counts the full size of each copy after the first, including its opacity mask.
     #[test]
     fn replace_with_top_object_is_refused_over_the_copy_limit() {
         // The compound path, its one path and the 1000 objects of its mask, 250 times after the first.
@@ -1101,6 +1115,18 @@ mod tests {
         let out = s.execute("addon.arrange.replace", &json!({})).unwrap();
         let arts: BTreeSet<NodeId> = mask_arts(&s, &out).into_iter().collect();
         assert_eq!(arts.len(), 3, "each copy has a mask of its own");
+    }
+
+    #[test]
+    fn replace_with_top_object_combines_the_copy_and_shared_mask_counts() {
+        let (mut s, _, compound, _) = masked_compound(1, 1000);
+        let paths = add_paths_with_the_first_mask(&mut s, 202);
+        s.execute("select.set", &json!({"ids": &paths[1..]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [compound.0, paths[0], group]})).unwrap();
+
+        // The first copy adds 200,000 mask objects and the second contains 201,202 objects.
+        assert_refused(&mut s, &[("addon.arrange.replace", json!({}))]);
     }
 
     /// Release to Layers (Build) counts the copies it adds up in all its layers. Release to Layers

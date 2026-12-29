@@ -34,7 +34,7 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_copied_objects, check_shared_masks, choice, ensure_stayed_on_drawing_area,
+    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_replacement_copies, choice, ensure_stayed_on_drawing_area,
     keep_aligned_in_with, keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn,
     scaling, snaps_after_edit, transform_node, transform_patterns,
 };
@@ -421,12 +421,10 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// An error when `count` copies of object `top` would hold too many objects: those of the copies after
-/// the first, and those that one copy has more because objects in `top` share an opacity mask.
+/// An error when `count` copies of object `top` would hold too many objects ([`check_replacement_copies`]).
 fn check_replacements(d: &Document, top: NodeId, count: usize) -> Result<()> {
     let Some(n) = d.node(top) else { return Ok(()) };
-    check_shared_masks([n])?;
-    check_copied_objects([(n, count.saturating_sub(1))])
+    check_replacement_copies(n, count)
 }
 
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
