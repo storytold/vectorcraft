@@ -1393,7 +1393,7 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                 // A forced line break keeps the line in its paragraph: no new list number, first-line
                 // indent or paragraph space.
                 // The spaces are those that hang at a wrap (`SGlyph::is_space`): none inside a warichu
-                // block, where only a tab is not set with the block.
+                // or, in vertical type, a tate-chu-yoko block, where only a tab is not set with the block.
                 let space = |c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}');
                 let in_block = |byte: usize| {
                     let mut end = 0;
@@ -1401,7 +1401,7 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                         end += r.text.len();
                         byte < end
                     });
-                    run.is_some_and(|r| r.style.warichu && !(t.vertical && r.style.tate_chu_yoko))
+                    run.is_some_and(|r| r.style.warichu || (t.vertical && r.style.tate_chu_yoko))
                 };
                 let hangs = |(i, c): (usize, char)| space(c) && (c == '\t' || !in_block(line_start + i));
                 let a = plain

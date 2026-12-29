@@ -5051,6 +5051,21 @@ fn area_to_point_keeps_the_spaces_of_a_warichu_block() {
     assert!(txt.starts_with("ab\u{3000}\u{2028}0"), "{txt:?}");
 }
 
+/// In vertical type a space at the end of a tate-chu-yoko block is set with the block, so only the
+/// space after the block gives way to the forced line break.
+#[test]
+fn area_to_point_keeps_the_spaces_of_a_tate_chu_yoko_block() {
+    let mut s = session();
+    let words = "ab\u{3000} 00000000000000000000";
+    let area = json!({"width": 400, "height": 60});
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": words, "size": 12, "vertical": true, "area": area})).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": a.0, "start": 0, "end": "ab\u{3000}".len(), "tateChuYoko": true})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let txt = plain(&s, a);
+    assert!(txt.starts_with("ab\u{3000}\u{2028}0"), "{txt:?}");
+}
+
 /// Convert To Point Type keeps the lines that a paragraph return or a forced line break (U+2028)
 /// starts as they are: neither gets a paragraph return added after it.
 #[test]

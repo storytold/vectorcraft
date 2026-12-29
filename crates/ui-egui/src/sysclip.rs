@@ -137,7 +137,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
     let markup = Arc::new(OnceLock::new());
     for mime in clip.flavour_types(svg, pdf, emf) {
         if mime == TEXT
-            && let Some(text) = clip.text()
+            && let Some(text) = clip.plain_text()
         {
             parts.push(Flavor::text(&text).into());
             continue;
@@ -1709,7 +1709,7 @@ impl VectorcraftApp {
     fn publish_svg_text(&mut self, cut: bool, svg_refused: bool, snapshot: Arc<InternalClipboard>) {
         let mut notes: Vec<String> = snapshot.mask_note().into_iter().collect();
         let made = if !notes.is_empty() {
-            snapshot.text().map(|text| (text, vec![]))
+            snapshot.plain_text().map(|text| (text, vec![]))
         } else if self.session.prefs.copy_as_svg && !svg_refused {
             snapshot.quick_svg()
         } else {
