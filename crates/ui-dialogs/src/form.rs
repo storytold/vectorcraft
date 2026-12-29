@@ -710,14 +710,19 @@ mod plugin_field_tests {
     fn a_color_row_reads_the_forms_the_commands_take() {
         let params = [Param::new("color", "Color", ParamKind::color(None))];
         let read = |color: Value| fields_of(&params, &Map::from_iter([("color".to_owned(), color)])).color("color");
-        for red in [json!("#ff0000"), json!("#ff000080"), json!([1, 0.0, 0]), json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0})] {
+        for red in
+            [json!("#ff0000"), json!("#ff000080"), json!("rgb 255 0 0"), json!([1, 0.0, 0]), json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0})]
+        {
             assert_eq!(read(red.clone()), Some([1.0, 0.0, 0.0]), "{red}");
         }
-        assert_eq!(read(json!({"gray": 0})), read(json!({"model": "gray", "k": 0.0})));
-        assert_eq!(read(json!({"c": 0, "m": 100, "y": 100, "k": 0})), read(json!({"model": "cmyk", "c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0})));
+        assert_eq!(read(json!({"gray": 0})).unwrap(), read(json!({"model": "gray", "k": 0.0})).unwrap());
         assert_eq!(
-            read(json!({"model": "cmyk", "c": 10, "m": 90, "y": 20, "k": 0})),
-            read(json!({"model": "cmyk", "c": 0.1, "m": 0.9, "y": 0.2, "k": 0.0}))
+            read(json!({"c": 0, "m": 100, "y": 100, "k": 0})).unwrap(),
+            read(json!({"model": "cmyk", "c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0})).unwrap()
+        );
+        assert_eq!(
+            read(json!({"model": "cmyk", "c": 10, "m": 90, "y": 20, "k": 0})).unwrap(),
+            read(json!({"model": "cmyk", "c": 0.1, "m": 0.9, "y": 0.2, "k": 0.0})).unwrap()
         );
         for bad in [json!([1, 0]), json!([1, "0", 0]), json!("red-ish")] {
             assert_eq!(read(bad.clone()), None, "{bad}");

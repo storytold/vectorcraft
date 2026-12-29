@@ -2613,6 +2613,15 @@ mod tests {
         assert_eq!((&updated["shape"], updated["angle"].as_f64()), (&json!("line"), Some(30.0)));
 
         let dialog = open_halftone(&mut app, entry);
+        let previewed = previewed_with(&mut app, dialog, "style", json!("custom"));
+        assert_eq!(previewed["shape"], "line");
+        assert_eq!(previewed["angle"].as_f64(), Some(30.0));
+        let updated = confirm_with(&mut app, dialog, entry, "angle", json!(10.0));
+        assert_eq!(updated["style"], "custom");
+        assert_eq!(updated["shape"], "line");
+        assert_eq!(updated["angle"].as_f64(), Some(10.0));
+
+        let dialog = open_halftone(&mut app, entry);
         let previewed = previewed_with(&mut app, dialog, "style", json!("gridDots"));
         assert_eq!(previewed["style"], "gridDots");
         assert_eq!((previewed.get("shape"), previewed.get("angle")), (None, None), "the preview applies the picked style's shape and angle");
