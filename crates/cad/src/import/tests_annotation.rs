@@ -709,6 +709,15 @@ fn a_multileader_is_its_lines_arrowheads_and_text() {
 }
 
 #[test]
+fn a_caret_line_feed_keeps_multileader_paragraphs_separate() {
+    let mut note = NOTE.to_vec();
+    let (_, content) = note.iter_mut().find(|(code, _)| *code == 304).unwrap();
+    *content = "Note^JTwo^J^JFour";
+    let r = Parts::entities(&[note.as_slice(), TWO_LINES, &[(170, "0"), (172, "2")]].concat()).open();
+    assert_eq!(text(&art_only(&r.document)), "Note\nTwo\n\nFour");
+}
+
+#[test]
 fn a_multileaders_text_takes_its_own_color_and_place() {
     let r = note(&[(170, "0"), (172, "2")]).open();
     // Without lines the text is the only part, so it is not in a group.
