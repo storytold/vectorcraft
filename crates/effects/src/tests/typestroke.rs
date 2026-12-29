@@ -746,6 +746,14 @@ fn a_stroke_that_shows_nothing_counts_only_for_outline_stroke() {
     clear.effects.push(effect("path.outlineStroke"));
     n.appearance.items = vec![fill(), AppearanceItem::Fill(clear), stroke(0.0)];
     assert_eq!(own(&n), (4, vec![true, true, false]), "a clear fill");
+
+    // A fill below the characters is on a path of its own, apart from a stroke above them.
+    n.appearance.items = vec![fill(), fill(), stroke(1.0)];
+    n.appearance.contents_index = Some(1);
+    n.appearance.effects = vec![effect("path.offsetPath")];
+    let art = outline_text_to_paint(&n).unwrap();
+    let rows = painted(art.children().unwrap());
+    assert_eq!([rows.first(), rows.last()], [Some(&(4, vec![true])), Some(&outside)]);
 }
 
 #[test]

@@ -1230,19 +1230,18 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     // The object's own fills and strokes (not its characters') paint the whole outline:
     // those below the Characters row under the characters, the others over them, with
     // their unplaced gradients fixed to the layout's bounds in the document.
-    let own = &n.appearance.items;
-    let all = if own.is_empty() {
-        Default::default()
-    } else {
-        // An Outline Stroke effect around the type takes strokes that show nothing too.
-        let whole = || vectorcraft_render::effects::whole_type_outline_under(lay, &bars, own, &n.appearance.effects);
-        vectorcraft_render::effects::outlining_clip_in(d, d.parent_of(n.id), whole)
-    };
-    if !all.is_empty() {
+    if !n.appearance.items.is_empty() {
         let (below, above) = n.appearance.split_contents();
         let tb = t.xf.transform_rect_bbox(lay.bounds);
         let one_path = clipping || vectorcraft_render::effects::outlines_as_one_path(n);
+        let holder = d.parent_of(n.id);
         let mut whole = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {
+            // An Outline Stroke effect around the type takes strokes that show nothing too.
+            let outline = || vectorcraft_render::effects::whole_type_outline_of(lay, &bars, items, &n.appearance);
+            let all = vectorcraft_render::effects::outlining_clip_in(d, holder, outline);
+            if all.is_empty() {
+                return vec![];
+            }
             let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
             ap.pin_gradients(tb);
             let rows = if one_path { vec![(all.stroke(), ap.items.as_slice())] } else { all.rows(&ap.items) };
