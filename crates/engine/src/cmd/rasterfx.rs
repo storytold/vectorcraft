@@ -52,6 +52,8 @@ mod sized;
 mod spots_tests;
 pub(super) use lost::{LostImages, any_undecodable};
 use report::FlattenReport;
+#[cfg(test)]
+pub(crate) use report::UNSIZED_SYMBOLS;
 use shadow_cache::ShadowCache;
 #[cfg(test)]
 pub(crate) use sized::ROOM as SIZED_ROOM;

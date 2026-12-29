@@ -12,7 +12,7 @@ use super::placed_rasters::PlacedRasters;
 use super::{BlendLosses, ShadowCache, Stored, Which};
 
 /// The warning for [`FlattenReport::unsized_symbols`].
-pub(super) const UNSIZED_SYMBOLS: &str =
+pub(crate) const UNSIZED_SYMBOLS: &str =
     "the document has too many different sizes of symbols with raster effects: some of the effects are scaled with their instances";
 
 pub(super) struct FlattenReport {

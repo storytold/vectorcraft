@@ -475,7 +475,7 @@ fn exports_and_print_warn_about_symbols_without_room_for_their_size() {
         let mut told = |room: (usize, usize)| {
             let out = with_sized_room(room, || s.execute(command, &json!({"format": format})).unwrap());
             let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
-            warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("too many different sizes of symbols"))).count()
+            warnings.iter().filter(|w| *w == crate::cmd::rasterfx::UNSIZED_SYMBOLS).count()
         };
         assert_eq!((told((0, usize::MAX)), told((usize::MAX, usize::MAX))), (1, 0), "{command} {format}");
     }
