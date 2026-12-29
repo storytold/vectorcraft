@@ -190,6 +190,12 @@ fn color_in(value: &Value) -> Option<[f32; 3]> {
     Some([r, g, b].map(|v| f32::from(v) / 255.0))
 }
 
+/// Whether `id` is a flag option offered by `row`.
+fn is_flag_id(row: Option<&Param>, id: &str) -> bool {
+    matches!(id, "true" | "false")
+        && row.is_some_and(|row| matches!(&row.kind, ParamKind::Radio { options, .. } if options.iter().any(|(option, _)| option == id)))
+}
+
 /// The dialog value of the JSON `value` of the row `row` (`None` for a key no row has).
 fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
     match row.map(|p| &p.kind) {
@@ -204,7 +210,11 @@ fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
             _ => None,
         },
         // A pair of radio buttons over a flag (Relative / Absolute): the ids are "true" and "false".
-        Some(ParamKind::Radio { .. }) if value.is_boolean() => value.as_bool().map(|b| FieldValue::Text(b.to_string())),
+        Some(ParamKind::Radio { .. }) if value.is_boolean() => {
+            let flag = value.as_bool()?;
+            let id = if flag { "true" } else { "false" };
+            Some(if is_flag_id(row, id) { FieldValue::Text(id.into()) } else { FieldValue::Bool(flag) })
+        }
         // Use the renderer's mode for each spelling, including Normal for unknown names and the effect's default for
         // a legacy value that is not text.
         Some(ParamKind::Blend { default, .. }) => value
@@ -224,9 +234,7 @@ pub(crate) fn json_value(row: Option<&Param>, value: &FieldValue) -> Value {
     match value {
         FieldValue::Number(x) => typed_number(*x),
         FieldValue::Color([r, g, b]) => json!(format!("#{:02x}{:02x}{:02x}", encode(*r), encode(*g), encode(*b))),
-        FieldValue::Text(id) if matches!(id.as_str(), "true" | "false") && row.is_some_and(|p| matches!(p.kind, ParamKind::Radio { .. })) => {
-            json!(id == "true")
-        }
+        FieldValue::Text(id) if is_flag_id(row, id) => json!(id == "true"),
         FieldValue::Json(json) => json.clone(),
         other => serde_json::to_value(other).unwrap_or_default(),
     }
@@ -243,13 +251,11 @@ pub fn fields_of(params: &[Param], json: &Map<String, Value>) -> DialogFields {
     fields
 }
 
-/// The values of `json` whose rows in `params` take values of another type: those [`fields_of`] leaves out, and the
-/// text of a flag, which [`json_of`] would write as the flag. A `null` stands for no value and isn't one of them.
+/// The non-null values that [`fields_of`] leaves out, plus text matching a flag option on its own radio row.
+/// [`json_of`] would write that text as a boolean. Other values carried through by [`fields_of`] stay in the fields.
 pub(crate) fn unread_of(params: &[Param], json: &Map<String, Value>) -> Map<String, Value> {
     let read = fields_of(params, json);
-    let is_flag_text = |key: &str, value: &Value| {
-        matches!(value.as_str(), Some("true" | "false")) && params.iter().any(|p| p.key == key && matches!(p.kind, ParamKind::Radio { .. }))
-    };
+    let is_flag_text = |key: &str, value: &Value| value.as_str().is_some_and(|id| is_flag_id(params.iter().find(|p| p.key == key), id));
     let is_unread = |key: &str, value: &Value| !value.is_null() && (!read.contains(key) || is_flag_text(key, value));
     json.iter().filter(|(key, value)| is_unread(key, value)).map(|(key, value)| (key.clone(), value.clone())).collect()
 }
@@ -639,16 +645,19 @@ mod plugin_field_tests {
         assert_eq!(Value::Object(json_of(&params, &fields_of(&params, &json))), json!({"size": 3, "relative": false, "other": "x"}));
     }
 
-    /// [`unread_of`] gives the values of another type than their row takes, without those that read and a `null`.
+    /// [`unread_of`] reports a value the row drops or converts. A non-flag radio row carries flag-like text through.
     #[test]
     fn unread_values_are_those_of_another_type_than_their_row_takes() {
         let flag = || ParamKind::radio(vec![("true".into(), Label::from("On")), ("false".into(), Label::from("Off"))], None);
         let range = || ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear);
-        let rows = [("size", range()), ("depth", range()), ("width", range()), ("lossless", flag()), ("relative", flag())];
+        let preserve =
+            ParamKind::radio(vec![("appearance".into(), Label::from("Appearance")), ("editability".into(), Label::from("Editability"))], None);
+        let rows = [("size", range()), ("depth", range()), ("width", range()), ("lossless", flag()), ("relative", flag()), ("preserve", preserve)];
         let params = rows.map(|(key, kind)| Param::new(key, key, kind));
-        let json = json!({"size": "bad", "depth": null, "width": 3, "lossless": "false", "relative": false, "other": "x"});
+        let json = json!({"size": "bad", "depth": null, "width": 3, "lossless": "false", "relative": false, "preserve": "false", "other": "x"});
         let Value::Object(json) = json else { panic!("an object") };
         assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false"}));
+        assert_eq!(json_of(&params, &fields_of(&params, &json))["preserve"], "false");
     }
 
     #[test]

@@ -1465,7 +1465,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
 }
 
 /// The preview of the page and boxes `s` shows, or why the page can't be read. The links of a file to place are
-/// found from the folder it was read from, also after `path` names another file.
+/// resolved from the path it was read from, also after `path` names another file.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> PagePreview {
     let use_default = s.preview_uses_default();
     let text_as = s.preview_text_as();

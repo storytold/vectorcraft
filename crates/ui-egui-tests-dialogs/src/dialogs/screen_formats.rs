@@ -180,19 +180,45 @@ mod tests {
         assert_eq!(fields(&panel)["settings"]["dxf"]["includeImages"], true);
         assert_eq!(scale(&panel), [json!("5mm"), json!(5)]);
 
-        panel.click_role("Scale", Role::SPIN_BUTTON);
-        panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("2");
-        panel.key(Key::Tab, Modifiers::NONE);
-        panel.frame();
+        let edit_scale = |panel: &mut Panel| {
+            panel.click_role("Scale", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("2");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+        };
+        edit_scale(&mut panel);
         assert_eq!(scale(&panel), [json!(2), json!(5)]);
         let refusal = fileio::dxf::options(&fields(&panel)["settings"]["dxf"]).unwrap_err();
         assert!(refusal.contains("DXF options"), "{refusal}");
+
+        set(&panel, "settings", json!({"dxf": {"scale": "5mm", "unit": 5}}));
+        panel.frame();
+        panel.click_role("Unit", Role::COMBO_BOX);
+        panel.click_role("Inches", Role::LIST_BOX_OPTION);
+        panel.frame();
+        assert_eq!(scale(&panel), [json!("5mm"), json!("Inches")]);
 
         set(&panel, "settings", json!({"dxf": {"scale": null, "unit": null}}));
         panel.frame();
         assert_eq!(panel.value_role("Unit", Role::COMBO_BOX).as_deref(), Some("Millimeters"));
         assert_eq!(scale(&panel), [Value::Null, Value::Null]);
+        edit_scale(&mut panel);
+        assert_eq!(scale(&panel), [json!(2), Value::Null]);
+    }
+
+    /// The text of a flag stays text while another option changes, and a choice in its own row writes the flag.
+    #[test]
+    fn the_text_of_a_flag_stays_until_its_own_row_changes() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"webp": {"lossless": "false"}}));
+        show_settings(&mut panel, "webp", &[]);
+        panel.click_role("Embed ICC Profile", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["webp"]["lossless"], "false");
+        panel.click_role("Lossy", Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["webp"]["lossless"], false);
     }
 
     /// The preset of a drawing sets its options, and an option changed shows Custom, as DXF Options do.
