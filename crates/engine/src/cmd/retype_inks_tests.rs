@@ -382,6 +382,54 @@ fn reading_gives_letters_in_the_area_room_before_earlier_context() {
     assert_eq!(read.pieces.iter().map(|pc| &pc.path).collect::<Vec<_>>(), [&straight, &later]);
 }
 
+#[test]
+fn cutting_gives_a_centered_part_room_before_an_earlier_group_at_the_edge() {
+    let mut s = session();
+    let across = touching::tests::touching("do", 36.0);
+    let b = across.bounding_box();
+    let centered = Affine::translate((2.0 * b.width(), 0.0)) * across.clone();
+    let area = Rect::new(b.center().x + 1.0, b.y0 - 1.0, centered.bounding_box().x1 + 1.0, b.y1 + 1.0);
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let piece = |group, path| inks::pieces_of(n, None, group, std::iter::once(path), &Appearance::default());
+    let mut others = piece(0, across);
+    others.extend(piece(1, centered));
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: Some(area) };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = |others, room| inks::read(&search, others, inks::Near::left(&[], &[]), room, faces).unwrap();
+    let mut room = touching::Room::new(0);
+    room.parts = 1;
+    let limited = read(others.clone(), room);
+    assert_eq!((limited.limited, limited.split_letters.len(), limited.from), (true, 2, vec![1, 1]));
+    let full = read(others, touching::Room::new(0));
+    assert_eq!((full.limited, full.split_letters.len(), full.from), (false, 4, vec![0, 1, 1]));
+}
+
+#[test]
+fn unread_shapes_across_an_area_edge_do_not_outvote_nearby_lettering() {
+    let mut s = session();
+    let straight = letter_at(&mut s, "I", 36.0, (300.0, 300.0));
+    let context = letter_at(&mut s, "T", 36.0, (350.0, 300.0));
+    let area = straight.bounding_box().inflate(3.0, 3.0);
+    let zigzag = BezPath::from_svg("M0 0H9V4.5H1.5V3H0Z M0 6H9V12H6V9H0Z").unwrap();
+    let mut paths = vec![straight.clone(), context];
+    paths.extend([0.0, 5.0, 10.0].map(|dy| Affine::translate((area.x0 - 8.0, area.y0 + dy)) * zigzag.clone()));
+    let paths = inks::in_area(paths, area);
+    assert_eq!(paths.len(), 5);
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let others = inks::pieces_of(n, None, 0, paths.into_iter(), &Appearance::default());
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: 0.0, area: Some(area) };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = inks::read(&search, others, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap();
+    assert_eq!(read.from, [0]);
+    assert_eq!(read.pieces[0].path, straight);
+}
+
 /// The middle of the part that the d and the o join in lies outside the area. They tell that the I is a letter,
 /// and only the d is listed, when the area reaches past its middle.
 #[test]

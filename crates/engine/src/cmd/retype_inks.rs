@@ -550,6 +550,43 @@ pub(super) fn read_for_list(
     read_in(s, others, near, cuts, faces, matched_in_all)
 }
 
+/// Gives centered parts the first cuts while keeping the same piece numbers and matched neighbors in both passes.
+fn cut_in_area(
+    s: &touching::Search,
+    area: Option<Rect>,
+    room: &mut touching::Room,
+    near: &mut Near,
+    faces: Vec<Arc<FontFace>>,
+) -> Result<(Vec<touching::Touching>, bool)> {
+    let centered = |pc: &Piece| is_centered_in(pc, area);
+    let needs_priority = area.is_some()
+        && s.pieces
+            .iter()
+            .zip(s.fitted)
+            .filter(|(pc, fit)| pc.image.is_some() && !pc.keeps_outline && fit.is_empty())
+            .map(|(pc, _)| pc)
+            .skip_while(|pc| centered(pc))
+            .any(centered);
+    if !needs_priority {
+        return touching::read_with_near(s, room, Some(near), || faces);
+    }
+
+    // The outline flag skips cutting without hiding a matched neighbor.
+    let mut pieces = s.pieces.to_vec();
+    for pc in &mut pieces {
+        pc.keeps_outline |= !centered(pc);
+    }
+    let inside = touching::Search { pieces: &pieces, ..*s };
+    let (mut read, limited) = touching::read_with_near(&inside, room, Some(near), || faces.clone())?;
+    for (pc, original) in pieces.iter_mut().zip(s.pieces) {
+        pc.keeps_outline = original.keeps_outline || centered(original);
+    }
+    let outside = touching::Search { pieces: &pieces, ..*s };
+    let (more, cut) = touching::read_with_near(&outside, room, Some(near), || faces)?;
+    read.extend(more);
+    Ok((read, limited || cut))
+}
+
 /// [`read`], the letters matched whole as `matched` does.
 fn read_in(
     s: &Search,
@@ -590,7 +627,7 @@ fn read_in(
     }
     let fitted: Vec<touching::Fitted> = found.iter().map(|parts| touching::fitted(parts)).collect();
     let search = touching::Search { db: s.db, d: s.d, pieces: &others, fitted: &fitted, script: s.script, tolerance: s.tolerance };
-    let (apart, cut) = touching::read_with_near(&search, &mut cuts, Some(&mut near), || faces)?;
+    let (apart, cut) = cut_in_area(&search, s.area, &mut cuts, &mut near, faces)?;
     limited |= cut;
     // Letters outside the area stay until [`settled`] has judged their group by them.
     let separated = touching::separated(others, apart, None);
@@ -810,6 +847,7 @@ impl Tally {
 ///
 /// `listed` tells which of `others` the result can hold. What lies in any other stays. The listed letters
 /// that show lettering by themselves keep their group, whatever is read of the others.
+/// Unread shapes across the area's edge do not count in the nearby-letter vote.
 fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed: &[bool]) -> Result<(Vec<bool>, HashSet<usize>)> {
     let is_read = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| !is_combining_mark(m.ch)));
     let first_read = |i: usize| s.read.get(i).copied().unwrap_or(false);
@@ -838,14 +876,16 @@ fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed:
         }
     }
     let is_character = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| m.ch.is_alphanumeric()));
-    // The listed letters of each group, and all of its letters.
+    // Each group has a tally for listed letters and one that also considers nearby letters.
     let mut groups: HashMap<Group, (Tally, Tally)> = HashMap::new();
     for (i, pc) in others.iter().enumerate().filter(|(i, _)| kept.get(*i) == Some(&true)) {
         let (own, all) = groups.entry((pc.image, pc.other)).or_default();
         let (read, lettering) = (is_read(i), is_character(i) && !is_solid_shape(&pc.path));
-        all.add(read, lettering);
         if listed.get(i) == Some(&true) {
             own.add(read, lettering);
+        }
+        if read || !s.area.is_some_and(|area| super::lies_across(pc.path.bounding_box(), area)) {
+            all.add(read, lettering);
         }
     }
     for (pc, kept) in others.iter().zip(&mut kept) {
