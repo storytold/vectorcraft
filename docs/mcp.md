@@ -3422,7 +3422,8 @@ differ in it; no property gives the height of a strikethrough, and some browsers
 characters that Character Alignment takes off the baseline. All but `dy` are CSS, which SVG Tiny 1.2 doesn't have, so
 `profile: "tiny12"` leaves them out, with a warning. Import ignores the thickness and distance of lines. It reads
 `font-feature-settings` back as OpenType features, Proportional Metrics and East Asian glyph forms, and as All Caps for
-characters that are all capitals. Type has one setting for `liga` and `clig`, so a `clig` setting without a `liga` one is
+characters that are all capitals. A `kern` of 0 there, or `font-kerning: none`, is manual kerning of 0.
+Type has one setting for `liga` and `clig`, so a `clig` setting without a `liga` one is
 read only for type in an installed font that has no `liga`. Import ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
 valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A declaration with a `var()` that turns out
 not to be valid once the variable is known still overrides the earlier ones, and the type has the settings it inherits.
@@ -3448,7 +3449,8 @@ sets whose names are blank, have white space at either end, hold characters XML 
 out, each with a warning. Only the first 256 text variables and the first 1,000 data sets are written, and variable
 data larger than 8 MiB or holding more than 2,000,000 XML nodes is left out (the limits `variable.loadLibrary`
 reads), each with a warning. With `outlineText`, the bound type is written as outlines, so its text variables open
-unbound (with a warning). `document.open` reads the variable data of an SVG back (unless the SVG reopens from
+unbound (with a warning). Type that an effect moves once keeps its binding; type that effects draw more than once is
+several objects, and its text variables open unbound (with a warning). `document.open` reads the variable data of an SVG back (unless the SVG reopens from
 Preserve Editing): its text variables and data sets, no active data set, and each text variable bound to the type
 object its `docRef` names; the art stays as the file draws it. Variables of other kinds are left out with one warning
 that names each kind once, in the order it first comes, with its count: ``variables that aren't text were left out:

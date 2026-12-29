@@ -21,6 +21,9 @@ const MAX_CLIP_NEST: usize = 16;
 /// The warning for images whose pixels can't be read ([`Importer::with_pixels_checked`]).
 const UNREADABLE_PIXELS: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
 
+/// The warning for images that the renderer draws at no size ([`Importer::past_decode_limit`]).
+const TOO_LARGE_TO_DRAW: &str = "images can't be shown: they are too large to draw";
+
 /// Points per inch.
 pub(crate) const PT_PER_IN: f64 = 72.0;
 
@@ -1427,22 +1430,41 @@ impl Importer {
     }
 
     /// Checks the pixels of the hidden images and of those filters hold that no visible image shows,
-    /// within what the visible images left of the budget, and warns if they can't be read. Called once
-    /// the art is imported.
+    /// within what the visible images left of the budget, and warns if they can't be read or are too
+    /// large to draw. Called once the art is imported.
     pub(super) fn check_hidden_images(&mut self) {
-        // The one warning is all a check can give.
-        if self.error.is_some() || self.warnings.iter().any(|w| w == UNREADABLE_PIXELS) {
+        if self.error.is_some() {
             return;
         }
-        let warnings = self.warnings.len();
+        // Once there is a warning about pixels, reading more of them gives nothing new.
+        let mut unreadable = self.warnings.iter().any(|w| w == UNREADABLE_PIXELS);
         for (key, (blob, size)) in std::mem::take(&mut self.hidden_images) {
-            if !self.doc.images.contains_key(&key) {
-                self.with_pixels_checked(blob, false, size);
+            if self.doc.images.contains_key(&key) {
+                continue;
             }
-            if self.warnings.len() > warnings {
-                return;
+            if unreadable {
+                self.past_decode_limit(&blob, size);
+                continue;
             }
+            let warnings = self.warnings.len();
+            self.with_pixels_checked(blob, false, size);
+            unreadable = self.warnings.iter().skip(warnings).any(|w| w == UNREADABLE_PIXELS);
         }
+    }
+
+    /// Whether `blob`, an image of `width` × `height` pixels, is too large to decode, told from its
+    /// header. The renderer draws most such images at a reduced size
+    /// ([`vectorcraft_render::reduced_size`]); warns about one that it does not draw.
+    fn past_decode_limit(&mut self, blob: &ImageBlob, (width, height): (u32, u32)) -> bool {
+        let pixels = u64::from(width) * u64::from(height);
+        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
+        if pixels.saturating_mul(16) <= vectorcraft_doc::MAX_RASTER_ALLOC || !blob.exceeds_decode_limit() {
+            return false;
+        }
+        if vectorcraft_render::reduced_size(&blob.bytes).is_none() {
+            self.warn(TOO_LARGE_TO_DRAW.into());
+        }
+        true
     }
 
     /// Reads the pixels of `blob`: to check them, unless the import converted them already, and to
@@ -1465,16 +1487,15 @@ impl Importer {
 
     /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
     /// only linked images that need a preview are checked. An image too large to decode is neither
-    /// checked nor counted.
+    /// checked nor counted ([`Self::past_decode_limit`]).
     fn with_pixels_checked(&mut self, blob: ImageBlob, preview: bool, (width, height): (u32, u32)) -> ImageBlob {
+        if self.past_decode_limit(&blob, (width, height)) {
+            return blob;
+        }
         let pixels = u64::from(width) * u64::from(height);
         let checked = self.checked.saturating_add(pixels.saturating_mul(4));
         let counted = checked <= vectorcraft_doc::MAX_RASTER_ALLOC;
         if !counted && (!preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE) {
-            return blob;
-        }
-        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
-        if pixels.saturating_mul(16) > vectorcraft_doc::MAX_RASTER_ALLOC && blob.exceeds_decode_limit() {
             return blob;
         }
         if counted {
@@ -1669,7 +1690,8 @@ mod tests {
     }
 
     /// An image whose samples are too large to decode uses up none of the allowance, though its
-    /// pixels fit it as RGBA: a small damaged image after it is still checked.
+    /// pixels fit it as RGBA: a small damaged image after it is still checked. One that the renderer
+    /// reads a row at a time gives no warning, and one that it can't draw does, once.
     #[test]
     fn an_image_too_large_to_decode_is_not_counted_as_checked() {
         use vectorcraft_doc::MAX_RASTER_ALLOC;
@@ -1679,15 +1701,30 @@ mod tests {
         deep[16..20].copy_from_slice(&w.to_be_bytes());
         deep[20..24].copy_from_slice(&h.to_be_bytes());
         deep[24..26].copy_from_slice(&[16, 6]);
-        let deep = ImageBlob::new("image/png", deep);
-        assert!(deep.exceeds_decode_limit());
-        for linked in [false, true] {
+        // An empty chunk of pixels: the renderer reads the rows of a PNG that isn't interlaced.
+        deep.extend(*b"\0\0\0\0IDAT\0\0\0\0");
+        let mut interlaced = deep.clone();
+        interlaced[28] = 1;
+        for (bytes, warnings) in [(deep, vec![]), (interlaced, vec![TOO_LARGE_TO_DRAW])] {
+            let image = ImageBlob::new("image/png", bytes);
+            assert!(image.exceeds_decode_limit());
+            for linked in [false, true] {
+                let mut im = importer();
+                for _ in 0..2 {
+                    let kept = im.with_pixels_checked(image.clone(), linked, (w, h));
+                    assert_eq!((kept.bytes, im.checked), (image.bytes.clone(), 0), "linked {linked}");
+                    assert_eq!(im.warnings, warnings, "linked {linked}");
+                }
+                im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
+                assert_eq!((im.warnings.last().map(String::as_str), im.checked), (Some(UNREADABLE_PIXELS), 24), "linked {linked}");
+            }
+            // The other images take the whole allowance, and one of them is damaged.
             let mut im = importer();
-            let kept = im.with_pixels_checked(deep.clone(), linked, (w, h));
-            assert_eq!((kept.bytes, im.checked), (deep.bytes.clone(), 0), "linked {linked}");
-            assert!(im.warnings.is_empty(), "{:?}", im.warnings);
-            im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
-            assert_eq!((im.warnings.len(), im.checked), (1, 24), "linked {linked}");
+            im.checked = MAX_RASTER_ALLOC;
+            im.warnings.push(UNREADABLE_PIXELS.into());
+            im.hidden_images.insert("a".into(), (image, (w, h)));
+            im.check_hidden_images();
+            assert_eq!(im.warnings[1..], warnings, "hidden");
         }
     }
 
