@@ -1054,9 +1054,9 @@ fn no_focal(e: &GeomEdit) -> Parsed<()> {
     }
 }
 
-/// Is `p` applying a swatch (whose gradient placement belongs to the art it was saved from)?
-fn applies_swatch(p: &Value) -> bool {
-    super::paint::names_swatch(p)
+/// Does the gradient fit the target, keeping the source's direction, aspect and relative focal point?
+pub(super) fn fits_as_swatch(p: &Value) -> bool {
+    super::paint::names_swatch(p) || p["fitGradient"] == true
 }
 
 /// The angle at which gradient swatch `g` fits an object: its `angle`, or the direction of its
@@ -1079,7 +1079,7 @@ fn swatch_fit_angle(g: &GradientPaint) -> f64 {
 /// those bounds and keeps its vector direction, aspect, and focal point's relative position in
 /// the ellipse.
 pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Paint {
-    place_as(paint, p, applies_swatch(p), bounds)
+    place_as(paint, p, fits_as_swatch(p), bounds)
 }
 
 /// [`place_paint`] for a paint that a swatch gives (`swatch`), or one that is not a swatch.
@@ -2165,7 +2165,7 @@ pub(crate) fn place_run_paint(paint: &Paint, p: &Value, xf: Affine, bounds: Rect
     }
     if let (Paint::Gradient(src), Paint::Gradient(g)) = (paint, &mut out)
         && (src.geom.is_some() || src.freeform.is_some())
-        && !applies_swatch(p)
+        && !fits_as_swatch(p)
         && let Some(inv) = invert(xf)
     {
         g.transform(inv);
@@ -2224,7 +2224,7 @@ pub(super) fn paint_placement_finite(paint: &Paint) -> bool {
 pub(crate) fn places_on_run(paint: &Paint, p: &Value, xf: Affine) -> bool {
     let placed = match paint {
         Paint::Pattern { .. } => super::paint::names_pattern(p),
-        Paint::Gradient(g) => (g.geom.is_some() || g.freeform.is_some()) && !applies_swatch(p),
+        Paint::Gradient(g) => (g.geom.is_some() || g.freeform.is_some()) && !fits_as_swatch(p),
         _ => false,
     };
     if !placed {

@@ -150,7 +150,8 @@ impl PanelDrag {
     }
 
     /// Returns the params that `paint.setFill` and `paint.setStroke` take for a drop in `destination`.
-    /// A named process swatch applies by name in its own document and uses its captured color in another document.
+    /// Named process and gradient swatches apply by name in their own document and carry their captured paint to
+    /// another document. A gradient fits its destination instead of carrying the source document's coordinates.
     /// A Registration tint row uses its Registration link and tint in another document.
     /// Returns `None` if the drag carries no paint, is a color group (which has no params), or contains swatch rows
     /// from before File › Revert in their own document.
@@ -165,10 +166,16 @@ impl PanelDrag {
         let destination = destination.map(|d| d.0);
         if let Some(rows) = rows
             && destination.is_some_and(|uid| uid != rows.document)
-            && paint.is_registration()
-            && rows.grabbed != vectorcraft_color::swatch::REGISTRATION
         {
-            return Some(crate::panels::paint_params(paint));
+            if paint.is_registration() && rows.grabbed != vectorcraft_color::swatch::REGISTRATION {
+                return Some(crate::panels::paint_params(paint));
+            }
+            if matches!(paint, Paint::Gradient(_)) {
+                let mut params = unlinked_params(paint).unwrap_or_else(|| crate::panels::paint_params(paint));
+                params["fitGradient"] = json!(true);
+                params["keepModel"] = json!(true);
+                return Some(params);
+            }
         }
         if let Some((source, _)) = source
             && destination.is_some_and(|uid| uid != *source)
