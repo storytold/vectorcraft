@@ -4,7 +4,8 @@
 //! A pane's picture is one encode of the whole image. The slice files are encoded on a job, one after the other, and
 //! the pane gets their size when the last one is done. Until then it shows the size it had, and a pane that has shown
 //! none waits. New encodes of the panes drop the measurements in progress: a job stops after the file it encodes.
-//! Where jobs run on the interface thread (the web), each pass encodes one file.
+//! Where jobs run on the interface thread (the web), each frame encodes one file, also when
+//! egui runs its pass again.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -36,6 +37,8 @@ pub(super) struct SliceSizes {
     measuring: VecDeque<Measuring>,
     /// The jobs that encode them, one at a time.
     lane: crate::background::Lane,
+    /// The frame ([`frame_of`]) in which the last step started.
+    stepped: Option<u64>,
 }
 
 /// The files of one pane.
@@ -152,15 +155,22 @@ fn note_shown(app: &mut VectorcraftApp, variant: &WebVariant) {
 }
 
 /// Drops measurements for hidden panes, takes the result of the running step, gives its pane the size when that was
-/// the last step, and starts the next one.
+/// the last step, and starts the next one. Where jobs run inline, a further pass of the frame leaves the next step to
+/// the next frame.
 pub(super) fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, host: &WindowDialogs) {
-    let measuring = &mut app.web_export.slice_sizes.measuring;
-    if measuring.is_empty() {
+    let inline = app.jobs().runs_inline();
+    let sizes = &mut app.web_export.slice_sizes;
+    if sizes.measuring.is_empty() {
         return;
     }
     let visible = super::visible_panes(host);
-    measuring.retain(|m| m.variant.index < visible);
-    let Some(mut m) = measuring.pop_front() else { return };
+    sizes.measuring.retain(|m| m.variant.index < visible);
+    let Some(mut m) = sizes.measuring.pop_front() else { return };
+    if inline && sizes.stepped == Some(frame_of(ctx)) {
+        sizes.measuring.push_front(m);
+        ctx.request_repaint();
+        return;
+    }
     let arrived = match m.step.as_ref().map(Receiver::try_recv) {
         None => Ok(0),
         Some(Ok(size)) => size,
@@ -190,12 +200,19 @@ pub(super) fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, host: &Windo
     start(app, ctx);
 }
 
+/// The main window's frame that runs now. All passes of a frame have the same number.
+fn frame_of(ctx: &egui::Context) -> u64 {
+    ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT)
+}
+
 /// Starts the next step of the pane whose turn it is.
 fn start(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(mut m) = app.web_export.slice_sizes.measuring.pop_front() else { return };
     let (step, next) = encode_from(app, ctx, &m.files, m.next);
     (m.step, m.next) = (Some(step), next);
-    app.web_export.slice_sizes.measuring.push_front(m);
+    let sizes = &mut app.web_export.slice_sizes;
+    sizes.measuring.push_front(m);
+    sizes.stepped = Some(frame_of(ctx));
 }
 
 #[cfg(test)]

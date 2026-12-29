@@ -150,6 +150,37 @@ fn a_pass_encodes_one_slice_file_where_jobs_run_inline() {
     assert_eq!(app.web_export.slice_sizes.shown.map(|size| size.is_some()), [true; 3], "every pane has its size");
 }
 
+/// egui can run the window's pass again within a frame. Where jobs run on the interface thread, the second pass
+/// encodes no further slice file, and the next frame goes on.
+#[test]
+fn a_frame_of_two_passes_encodes_one_slice_file_where_jobs_run_inline() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-slice-sizes-two-passes");
+    let mut app = opened(&dir, Arc::new(InlineJobs), json!({"format": "png24"}));
+    for _ in 0..4 {
+        if app.web_export.slice_sizes.measuring.is_empty() {
+            frame(&mut app);
+        }
+    }
+    let encoded = |app: &VectorcraftApp| app.web_export.slice_sizes.measuring.iter().map(|m| m.next).collect::<Vec<_>>();
+    assert_eq!(encoded(&app), [1], "the frame that asks for the size encodes the first file");
+    let ctx = app.ui_ctx.clone().expect("the app has a window");
+    let dialogs = app.dialogs().expect("the dialog is open");
+    let mut passes = 0;
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        passes += 1;
+        if passes == 1 {
+            ui.ctx().request_discard("the window lays out again");
+        }
+        dialogs.with(|h| h.run(ui));
+        crate::dialogs::host::pump(&mut app, ui.ctx());
+    });
+    out.textures_delta.clear();
+    assert_eq!((passes, encoded(&app)), (2, vec![2]));
+    settle(&mut app);
+    assert!(app.web_export.slice_sizes.measuring.is_empty());
+    assert_eq!(shown(&app), Some(saved(&mut app)));
+}
+
 /// Selected Slices follows the document's selection while the dialog is open. The pane shows zero bytes when no
 /// selected slice produces an image. HTML output can save a page without images.
 #[test]
