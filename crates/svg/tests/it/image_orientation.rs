@@ -208,6 +208,112 @@ fn an_upright_jpeg_keeps_its_bytes() {
     }
 }
 
+/// A 16 × 8 PNG and a lossless WebP, red on the left half, with an EXIF block giving Orientation
+/// `orientation`.
+fn png_and_webp(orientation: u16) -> [Vec<u8>; 2] {
+    use image::ImageEncoder as _;
+    let rgb = image::RgbImage::from_fn(16, 8, |x, _| image::Rgb(if x < 8 { [220, 0, 0] } else { [255, 255, 255] }));
+    let (mut png, mut webp) = (Vec::new(), Vec::new());
+    let mut enc = image::codecs::png::PngEncoder::new(&mut png);
+    enc.set_exif_metadata(exif_block(orientation)).unwrap();
+    enc.write_image(rgb.as_raw(), 16, 8, image::ExtendedColorType::Rgb8).unwrap();
+    let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+    enc.set_exif_metadata(exif_block(orientation)).unwrap();
+    enc.write_image(rgb.as_raw(), 16, 8, image::ExtendedColorType::Rgb8).unwrap();
+    [png, webp]
+}
+
+/// `png` with its `eXIf` chunk moved after its pixels, before the `IEND` chunk.
+fn exif_after_pixels(png: &[u8]) -> Vec<u8> {
+    let kind = png.windows(4).position(|w| w == b"eXIf").unwrap();
+    let len = u32::from_be_bytes(png[kind - 4..kind].try_into().unwrap()) as usize;
+    let (start, end, iend) = (kind - 4, kind + 4 + len + 4, png.len() - 12);
+    [&png[..start], &png[end..iend], &png[start..end], &png[iend..]].concat()
+}
+
+/// An image a document holds with an orientation is exported as the canvas draws it, by its stored
+/// pixels, in a file that viewers and import don't turn: a JPEG, a PNG and a WebP with only the tag
+/// changed, and a TIFF as PNG.
+#[test]
+fn an_image_stored_with_an_orientation_exports_as_the_canvas_draws_it() {
+    let [png, webp] = png_and_webp(6);
+    // Dark on the left half.
+    let gray: Vec<u8> = (0..16 * 8).map(|i| if i % 16 < 8 { 0 } else { 255 }).collect();
+    for (mime, file, written) in [
+        ("image/jpeg", jpeg(Some(6)), "image/jpeg"),
+        ("image/png", png, "image/png"),
+        ("image/webp", webp, "image/webp"),
+        ("image/tiff", tiff(16, 8, 1, &gray, 6), "image/png"),
+    ] {
+        let mut d = Document::new(200.0, 120.0);
+        d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new(mime, file));
+        let im = ImageObject {
+            key: "photo".into(),
+            width: 16,
+            height: 8,
+            xf: craft_geom::Affine::translate((10.0, 20.0)) * craft_geom::Affine::scale(5.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), usize::MAX, node).unwrap();
+        let out = vectorcraft_svg::export(&d, &Default::default());
+        let (back, _) = import_with_report(&out).unwrap();
+        let [(_, im)] = images(&back)[..] else { panic!("{mime}: one image") };
+        assert_eq!((im.width, im.height), (16, 8), "{mime}");
+        assert!(near(placed(im), Rect::new(10.0, 20.0, 90.0, 60.0)), "{mime}: {:?}", placed(im));
+        let px = pixels(&back, im);
+        assert!(px.get_pixel(3, 4)[1] < 80 && px.get_pixel(12, 4)[1] > 200, "{mime}: the left half stays on the left");
+        assert!(out.contains(&format!("data:{written};base64,")), "{mime}");
+        if mime == "image/jpeg" {
+            assert_eq!(*back.images[&im.key].bytes, jpeg(Some(1)), "only the tag changes");
+        }
+    }
+}
+
+/// Taking the orientation out of a file changes only its tag, and a PNG chunk's checksum with it; a
+/// file without one that turns it, and one cut off in its EXIF data, give nothing.
+#[test]
+fn a_file_without_its_orientation_keeps_every_other_byte() {
+    use vectorcraft_doc::decode::without_orientation;
+    for (turned, upright) in png_and_webp(6).into_iter().zip(png_and_webp(1)) {
+        assert_eq!(without_orientation(&turned), Some(upright.clone()));
+        assert_eq!(without_orientation(&upright), None);
+        let exif = turned.windows(8).position(|w| w == [b'I', b'I', 0x2a, 0, 8, 0, 0, 0]).unwrap();
+        assert_eq!(without_orientation(&turned[..exif + 20]), None, "cut off");
+        // Bytes past the end of the image aren't its metadata.
+        let chunk = &turned[exif - 8..];
+        assert_eq!(without_orientation(&[&upright[..], chunk].concat()), None, "past the end");
+    }
+    let [late, upright] = [6, 1].map(|o| exif_after_pixels(&png_and_webp(o)[0]));
+    assert_eq!(without_orientation(&late), Some(upright), "a chunk after the pixels");
+    let gray = [0, 0, 255, 255, 0, 0, 255, 255];
+    assert_eq!(without_orientation(&tiff(4, 2, 1, &gray, 6)), Some(tiff(4, 2, 1, &gray, 1)));
+    // An Orientation of type BYTE (1) for SHORT (3), which import turns by too.
+    let of_bytes = |orientation| {
+        let mut file = tiff(4, 2, 1, &gray, orientation);
+        let tag = file.windows(4).position(|w| w == [0x12, 1, 3, 0]).unwrap();
+        file[tag + 2] = 1;
+        file
+    };
+    assert!(vectorcraft_doc::cmyk::exif_orientation(&of_bytes(6)).is_some());
+    assert_eq!(without_orientation(&of_bytes(6)), Some(of_bytes(1)));
+    for orientation in 2..=8 {
+        assert_eq!(without_orientation(&jpeg(Some(orientation))), Some(jpeg(Some(1))), "{orientation}");
+    }
+    // A fill byte may come before a marker.
+    let filled = |orientation| {
+        let mut file = jpeg(Some(orientation));
+        file.insert(2, 0xff);
+        file
+    };
+    assert_eq!(without_orientation(&filled(6)), Some(filled(1)));
+    assert_eq!(without_orientation(&jpeg(Some(1))), None);
+    assert_eq!(without_orientation(&jpeg(None)), None);
+    assert_eq!(without_orientation(&jpeg(Some(6))[..20]), None);
+}
+
 /// A TIFF whose Orientation tag is 6 shows upright, linked, as an `image/tiff` data URL and as a
 /// data URL without a type.
 #[test]

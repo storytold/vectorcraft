@@ -57,10 +57,12 @@ fn encoded_srgb(b: &ImageBlob, (width, height, mut data): (u32, u32, Vec<u8>)) -
 }
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats as
-/// PNG.
+/// PNG. Viewers turn an image by its EXIF orientation, which the canvas does not, so a file with one
+/// is written without it ([`vectorcraft_doc::decode::without_orientation`]).
 fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
     if matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml") {
-        return Cow::Borrowed(b);
+        let untagged = vectorcraft_doc::decode::without_orientation(&b.bytes);
+        return untagged.map_or(Cow::Borrowed(b), |bytes| Cow::Owned(ImageBlob::new(b.mime.clone(), bytes)));
     }
     #[cfg(test)]
     web_image_tests::CONVERTED.set(web_image_tests::CONVERTED.get() + 1);
@@ -616,11 +618,11 @@ impl Writer<'_> {
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        // SVG Source only names its images, so none is converted for it.
+        if self.opts.editor_markers {
+            return Some(self.blob_href(blob));
+        }
         if blob.is_cmyk() {
-            // SVG Source only names its images, so none is converted for it.
-            if self.opts.editor_markers {
-                return Some(self.blob_href(blob));
-            }
             match cmyk_web_image(blob, embedded) {
                 Ok(Some(image)) => {
                     self.warn(CMYK_IMAGES);

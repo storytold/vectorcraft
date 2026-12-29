@@ -1623,6 +1623,38 @@ fn an_image_colored_with_a_fill_is_written_in_that_color() {
     }
 }
 
+/// An image with an EXIF orientation is written with its pixels as stored, as the canvas draws it,
+/// in its own colors as when a fill colors it.
+#[test]
+fn an_image_with_an_orientation_is_written_as_stored() {
+    use image::ImageEncoder as _;
+    // A little-endian EXIF block with one entry: Orientation 6, a quarter turn.
+    let exif = [b"II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+    let mut file = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut file);
+    enc.set_exif_metadata(exif).unwrap();
+    enc.write_image(&[[0, 0, 0, 255], [255, 255, 255, 255]].concat(), 2, 1, image::ExtendedColorType::Rgba8).unwrap();
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let plain = image_node(&mut d, file.clone(), 2, 1, Affine::translate((20.0, 20.0)));
+        for n in [plain.clone(), colored(plain, red(), true)] {
+            add(&mut d, n);
+        }
+        let (ops, _) = scene_for(&d, d.artboards[0].rect, kind).run();
+        let images: Vec<_> = ops
+            .iter()
+            .filter_map(|o| match o {
+                crate::scene::Op::Image { image, xf, .. } => Some((image.width, image.height, image.rgba.clone(), *xf)),
+                _ => None,
+            })
+            .collect();
+        let at = Affine::translate((20.0, 20.0));
+        let own = [[0, 0, 0, 255], [255, 255, 255, 255]].concat();
+        let tinted = [[255, 0, 0, 255], [255, 255, 255, 255]].concat();
+        assert_eq!(images, [(2, 1, own, at), (2, 1, tinted, at)], "{kind:?}");
+    }
+}
+
 /// An opaque image in a CMYK color is tinted in its inks before they are converted: its mid gray
 /// has the color of a fill of about half of each ink.
 #[test]
