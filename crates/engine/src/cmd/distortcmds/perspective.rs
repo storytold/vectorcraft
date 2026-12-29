@@ -786,7 +786,12 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(b)) => from + b,
         (None, None) => return Err(bad(C, "give offset or by")),
     };
-    let objects = crate::cmd::object::choice(p, C, "objects", &["none", "move", "copy"])?.unwrap_or("none");
+    // A saved step with a value of another type moves the plane alone, as when it was recorded.
+    let objects = if crate::cmd::is_reading_saved_step() && !p["objects"].is_string() {
+        "none"
+    } else {
+        crate::cmd::object::choice(p, C, "objects", &["none", "move", "copy"])?.unwrap_or("none")
+    };
     let mut g = PerspectiveGrid { inferred: None, ..old.clone() };
     g.set_offset(plane, to);
     g.validate().map_err(|e| bad(C, e))?;
