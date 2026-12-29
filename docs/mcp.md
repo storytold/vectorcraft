@@ -26908,8 +26908,9 @@ one object each otherwise. The limits on letters that touch (64 parts to cut, 2,
 pieces) hold for the letters of images and of outlines together, the images first. In an outline, each separate piece of ink
 that needs cuts is one of the 64 parts, so 33 outlines with two such pieces each go past the limit. A command looks for united letters in
 outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all.
-All turned readings together get the same total budgets again. `truncated` is set when a limit leaves an outline unread,
-including when an eligible outline cannot be tried because no split part or piece slot remains.
+All turned readings together get the same total path element and contour budgets again. They share the 64 parts to cut
+with the level reading, and each turn tried takes parts of its own, so a few turned outlines can use them up.
+`truncated` is set when a limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
 These rules are VectorCraft's own.
 
 Create Outlines on a stroked letter whose glyph has contours that overlap gives the outside of the glyph. `type.retype` and
@@ -28560,7 +28561,7 @@ on an open path that are not drawn because they fall before the path's start can
 ## Retype tracking
 
 `type.retype {fonts?, tolerance?, installed?}` turns selected outlined text back into point text when its shapes are glyphs of a font the app
-has. A line of three or more matched glyphs gets the spacing that most of its gaps share as its tracking, in 1/1000 em. A line with a near match (see `tolerance`) stays untracked when untracked type draws all of it, and a gap beside a near match is a word space only when that fits it better by more than the tolerance. Retype
+has. A line of three or more matched glyphs gets the spacing that most of its gaps share as its tracking, in 1/1000 em. A line with a near match (see `tolerance`) stays untracked when untracked type draws all of it, and a gap beside a near match is a word space only when that fits it better by more than the tolerance. A spacing that needs word spaces the line does not have untracked is used for such a line only when more than half of its gaps are left without a space; otherwise the line splits where untracked type stops drawing it. Retype
 tries the value rounded to a whole number first when it is within 0.05 of one, then the value as measured. The font's
 advances and pair kerning are left out of the measure, and word spaces are counted after the tracking. The tracking is
 kept when the tracked type draws the whole line in place, or more of it from its start than untracked type does. When

@@ -24,7 +24,7 @@ use craft_pathops as po;
 use kurbo::{Affine, BezPath, PathEl, PathSeg, Shape};
 use vectorcraft_doc::{Appearance, NodeId};
 use vectorcraft_text::FontFace;
-use vectorcraft_text::retype::{GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, RetypeIndex, is_plain, near_key, shape_key};
+use vectorcraft_text::retype::{GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, NearKey, RetypeIndex, is_plain, near_key, shape_key};
 
 use super::super::Result;
 use super::image::{self, grouped, reading_order};
@@ -181,11 +181,12 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
     #[cfg(test)]
     super::reading_starts();
     let mut level_budget = ShapeBudget::new();
+    let mut indexes = GlyphIndexes::default();
     if s.tolerance.is_nan() || s.tolerance <= 0.0 || room.pieces == 0 || room.parts == 0 {
-        return read_level(s, room, any_paint, &mut level_budget, faces);
+        return read_level(s, room, any_paint, &mut level_budget, &mut indexes, faces);
     }
     let faces = LazyCell::new(faces);
-    let (mut out, mut limited) = read_level(s, room, any_paint, &mut level_budget, || faces.to_vec())?;
+    let (mut out, mut limited) = read_level(s, room, any_paint, &mut level_budget, &mut indexes, || faces.to_vec())?;
     // Only the readings kept take places of the command's pieces.
     let left = room.pieces;
     let level: HashSet<usize> = out.iter().map(|u| u.piece).collect();
@@ -208,7 +209,8 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
         }
         let fitted: Vec<touching::Fitted> = vec![vec![]; pieces.len()];
         room.pieces = MAX_PIECES;
-        let reading = read_level(&Search { pieces: &pieces, fitted: &fitted, ..*s }, room, any_paint, &mut budget, || faces.to_vec());
+        let search = Search { pieces: &pieces, fitted: &fitted, ..*s };
+        let reading = read_level(&search, room, any_paint, &mut budget, &mut indexes, || faces.to_vec());
         room.pieces = left;
         let (read, cut) = reading?;
         short |= cut;
@@ -221,7 +223,10 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
     skipped.retain(|piece| !closest.contains_key(piece));
     short |= !skipped.is_empty();
     tried.extend(skipped);
-    // With `any_paint` the limit may have left fonts out that a shape read has too.
+    // A limit of the level reading does not count once the turned readings read every shape it left. With
+    // `any_paint` a limit may have left fonts out that a shape read has too.
+    let unread = |piece: usize| !level.contains(&piece) && !closest.contains_key(&piece);
+    limited &= any_paint || closest.is_empty() || eligible_shapes(s, any_paint).any(|(piece, _)| unread(piece));
     limited |= short && (any_paint || tried.iter().any(|piece| !closest.contains_key(piece)));
     let mut turned: Vec<United> = closest.into_values().collect();
     turned.sort_by_key(|u| u.piece);
@@ -334,6 +339,7 @@ fn read_level(
     room: &mut Room,
     any_paint: bool,
     budget: &mut ShapeBudget,
+    indexes: &mut GlyphIndexes,
     faces: impl FnOnce() -> Vec<Arc<FontFace>>,
 ) -> Result<(Vec<United>, bool)> {
     // A letter cut from its neighbor is never exactly a glyph.
@@ -349,7 +355,7 @@ fn read_level(
         return Ok((vec![], limited));
     }
     let faces = faces();
-    let (whole, complete) = whole_glyphs(&Search { pieces: &ink, fitted: &[], ..*s }, &shapes, &faces)?;
+    let (whole, complete) = whole_glyphs(&Search { pieces: &ink, fitted: &[], ..*s }, &shapes, &faces, indexes)?;
     limited |= !complete;
     let shapes: Vec<Joined> = shapes.into_iter().filter(|shape| whole.get(shape.ink.clone()).is_some_and(can_read)).collect();
     // Only the ink of the shapes that can still read is cut.
@@ -510,9 +516,36 @@ fn can_read(ink: &[Whole]) -> bool {
     ink.iter().any(|w| !w.fits) && ink.iter().all(|w| !w.unknown && (!w.fits || !w.upright.is_empty()))
 }
 
+/// The indexes [`GlyphIndexes`] keeps, each of [`MAX_FACES`] fonts at most.
+const KEPT_INDEXES: usize = 4;
+
+/// The glyphs that whole pieces of ink are compared with. A turn leaves the keys of a shape about as they
+/// are, so the readings of one shape at several turns share them.
+#[derive(Default)]
+struct GlyphIndexes {
+    exact: BTreeSet<u64>,
+    near: Vec<NearKey>,
+    /// The indexes of the first groups of fonts, built when they are first read.
+    first: Vec<RetypeIndex>,
+}
+
+impl GlyphIndexes {
+    /// Drops the indexes unless they hold the glyphs that shapes with the keys `exact` and `near` could match.
+    fn look_for(&mut self, exact: BTreeSet<u64>, near: Vec<NearKey>) {
+        let held = exact.is_subset(&self.exact) && near.iter().all(|key| touching::add_near_key(&mut self.near, *key, 0, None));
+        if !held {
+            *self = Self { exact, near, first: vec![] };
+        }
+    }
+
+    fn build(&self, s: &Search, faces: &[Arc<FontFace>]) -> RetypeIndex {
+        RetypeIndex::build_near_in(s.db, faces.to_vec(), &self.exact, &self.near, s.script)
+    }
+}
+
 /// What each of `s.pieces`, the ink of `shapes`, is as one glyph in `faces`, and whether no limit left
-/// any of them unknown.
-fn whole_glyphs(s: &Search, shapes: &[Joined], faces: &[Arc<FontFace>]) -> Result<(Vec<Whole>, bool)> {
+/// any of them unknown. `indexes` holds the glyphs of the first fonts for the next reading of the same shapes.
+fn whole_glyphs(s: &Search, shapes: &[Joined], faces: &[Arc<FontFace>], indexes: &mut GlyphIndexes) -> Result<(Vec<Whole>, bool)> {
     let mut out = vec![Whole::default(); s.pieces.len()];
     let exact_keys: BTreeSet<u64> = s.pieces.iter().filter_map(|pc| shape_key(&pc.path)).collect();
     let mut keys = vec![];
@@ -520,19 +553,34 @@ fn whole_glyphs(s: &Search, shapes: &[Joined], faces: &[Arc<FontFace>]) -> Resul
         whole.unknown = near_key(&pc.path).is_some_and(|key| !touching::add_near_key(&mut keys, key, MAX_NEAR_KEYS, None));
     }
     let tolerance = s.tolerance.max(image::DEFAULT_TOLERANCE);
-    for group in faces.chunks(MAX_FACES) {
-        let index = RetypeIndex::build_near_in(s.db, group.to_vec(), &exact_keys, &keys, s.script);
+    indexes.look_for(exact_keys, keys);
+    for (n, group) in faces.chunks(MAX_FACES).enumerate() {
+        if n < KEPT_INDEXES && n == indexes.first.len() {
+            let index = indexes.build(s, group);
+            indexes.first.push(index);
+        }
+        let built;
+        let index = match indexes.first.get(n) {
+            Some(index) => index,
+            None => {
+                built = indexes.build(s, group);
+                &built
+            }
+        };
+        let work = index.near_work_left();
         for (pc, whole) in s.pieces.iter().zip(&mut out) {
             vectorcraft_doc::cancel::check()?;
-            let mut found = candidates(&[&index], &pc.path, true, false, Some(false), 0.0);
+            let mut found = candidates(&[index], &pc.path, true, false, Some(false), 0.0);
             if !whole.unknown && !index.near_work_is_spent() {
-                found.extend(traced_candidates(&[&index], &pc.path, tolerance));
+                found.extend(traced_candidates(&[index], &pc.path, tolerance));
             }
             whole.fits |= !found.is_empty();
             whole.upright.extend(touching::upright(&found, 0.0).filter(|m| m.residual <= s.tolerance));
             // The comparison that spends the last of the work may have stopped early.
             whole.unknown |= index.near_work_is_spent();
         }
+        // Each reading has the whole allowance.
+        index.give_back_near_work(work.saturating_sub(index.near_work_left()));
     }
     for whole in &mut out {
         whole.upright.sort_by(|a, b| a.residual.total_cmp(&b.residual));

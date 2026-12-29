@@ -871,7 +871,7 @@ fn exact_glyphs_of_another_size_are_another_line_even_with_a_tolerance() {
 #[test]
 fn evenly_tracked_near_matched_glyphs_are_one_tracked_line() {
     // Tracking of -200 takes back all of a space's advance: any number of spaces fits a gap about as well as none.
-    for (text, tracking) in [("Raster", -40.0), ("Raster", 90.0), ("Raster", -200.0), ("Two words", 60.0)] {
+    for (text, tracking) in [("Raster", -40.0), ("Raster", 90.0), ("Raster", -200.0), ("Two words", 60.0), ("Two words", -100.0)] {
         let mut s = session();
         let p = json!({"x": 40, "y": 100, "text": text, "size": 40, "font": "Source Sans 3", "style": "Regular"});
         let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
@@ -1218,16 +1218,16 @@ fn spaced_letters_keep_their_spaces_when_type_draws_them() {
 
 #[test]
 fn a_near_glyph_moved_by_more_than_the_tolerance_ends_the_line() {
-    // The m (one path) of simplified outlines moved along the baseline by `shift` of the font
+    // The last letter (one path) of simplified outlines moved along the baseline by `shift` of the font
     // size (40), retyped with a tolerance of 0.03: it may sit 1% + 3% of the size from where the
     // type draws it.
-    let run = |shift: f64| {
+    let run = |text: &str, shift: f64| {
         let mut s = session();
-        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Tim", "size": 40}));
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": text, "size": 40}));
         simplify_every_path(&mut s, 0.05);
-        let m = *children_of(&s, g).last().unwrap();
+        let last = *children_of(&s, g).last().unwrap();
         s.edit("test", |d, _| {
-            let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
+            let data = d.node_mut(NodeId(last)).unwrap().path_data_mut().unwrap();
             *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * shift, 0.0)) * data.to_bezpath()));
             Ok(())
         })
@@ -1235,11 +1235,13 @@ fn a_near_glyph_moved_by_more_than_the_tolerance_ends_the_line() {
         s.execute("select.set", &json!({"ids": [g]})).unwrap();
         let r = s.execute("type.retype", &json!({"tolerance": 0.03})).unwrap();
         let texts: Vec<String> = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_owned()).collect();
-        assert_eq!(texts.concat(), "Tim", "{r}");
+        assert_eq!(texts.concat(), text, "the gap before the moved letter adds no spaces: {r}");
         texts.len()
     };
-    assert_eq!(run(0.02), 1, "within the tolerance: one line");
-    assert!(run(0.06) > 1, "past it: the line splits where the m was moved");
+    assert_eq!(run("Tim", 0.02), 1, "within the tolerance: one line");
+    for text in ["Tim", "Raster"] {
+        assert!(run(text, 0.06) > 1, "past it: {text} splits where its last letter was moved");
+    }
 }
 
 /// The bounding box of shape `id` (a path, or a compound path's paths), in document space.

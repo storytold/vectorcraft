@@ -636,7 +636,9 @@ impl Line {
     /// -1000..10000, and when its tracking is negative and the line does not paint the same as one
     /// object ([`paints_as_one`]: its glyphs may overlap). A near-matched glyph lies within the tolerance of
     /// where the font draws it, so a line with one stays untracked whenever untracked type draws all of it, and
-    /// a gap in it is read as spaces only by [`Line::space_margin`]. Each of the nine layouts at most takes
+    /// a gap in it is read as spaces only by [`Line::space_margin`]. A tracked reading of such a line that puts
+    /// spaces where the line has none is kept only when more than half of its gaps hold no space
+    /// ([`adds_spaces_widely`]). Each of the nine layouts at most takes
     /// its characters, spaces included, from `budget` before it runs; without enough left, the
     /// line stays as it is, or becomes the best tracked reading laid out before the budget ran out.
     fn tracked(self, system_layout: bool, budget: &mut usize) -> Line {
@@ -800,8 +802,9 @@ impl Line {
                 }
                 tracked.text.push(m.ch);
             }
+            // A near-matched glyph out of its place is not explained by spaces in most of the gaps.
             // A reading the budget cannot lay out is skipped; the next may be shorter.
-            if !take(&tracked.text) {
+            if (near && adds_spaces_widely(&plain_gaps, &gaps)) || !take(&tracked.text) {
                 continue;
             }
             // When both draw the whole line (gaps as wide as whole spaces), the tracked reading is
@@ -840,6 +843,13 @@ fn paints_once(opacity: f32, blend: vectorcraft_color::BlendMode, appearance: &A
         && blend == vectorcraft_color::BlendMode::Normal
         && matches!(appearance.fill_paint(), vectorcraft_color::Paint::None | vectorcraft_color::Paint::Solid { .. })
         && matches!(appearance.stroke_paint(), vectorcraft_color::Paint::None)
+}
+
+/// Does a reading with `tracked` spaces in each gap put spaces in a gap where `plain` has none, and leave
+/// no more than half of the gaps without spaces? Then few of its gaps show its tracking alone.
+fn adds_spaces_widely(plain: &[usize], tracked: &[usize]) -> bool {
+    let joined = tracked.iter().filter(|spaces| **spaces == 0).count();
+    2 * joined <= tracked.len() && plain.iter().zip(tracked).any(|(plain, tracked)| *plain == 0 && *tracked > 0)
 }
 
 /// The tracking Retype sets, in 1/1000 em.

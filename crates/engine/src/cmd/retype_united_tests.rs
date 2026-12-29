@@ -93,6 +93,24 @@ fn a_turned_shape_reads_at_its_turn() {
 }
 
 #[test]
+fn readings_of_a_shape_at_other_turns_share_the_glyph_indexes() {
+    let (d, ids) = document(1);
+    let mut indexes = super::GlyphIndexes::default();
+    // Whether the shape is a glyph, and the comparisons its index has left for the next reading.
+    let mut read_at = |ch: char, turn: f64| {
+        let pieces = [outline(ids[0], Affine::rotate(turn) * glyph(ch, 36.0))];
+        let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[], script: None, tolerance: TOLERANCE };
+        let (whole, _) = super::whole_glyphs(&search, &[Joined { piece: 0, ink: 0..1 }], &[sans()], &mut indexes).unwrap();
+        (whole[0].fits, indexes.first[0].near_work_left(), indexes.first[0].take_near_work(1))
+    };
+    let (fits, all, _) = read_at('d', 0.0);
+    assert!(fits);
+    // The index of the level reading is the one with a comparison less.
+    assert_eq!(read_at('d', 0.5), (true, all - 1, 1));
+    assert_eq!(read_at('H', 0.5), (true, all, 1), "other shapes need other glyphs");
+}
+
+#[test]
 fn later_turns_use_the_remaining_shape_budget() {
     let (d, ids) = document(1);
     let path = Affine::rotate(0.5) * touching("do", 36.0);
@@ -399,7 +417,7 @@ fn an_exact_glyph_with_many_contours_anchors_united_letters() {
     let pieces: Vec<Piece> = ink.into_iter().map(|path| outline(ids[0], path)).collect();
     let search = Search { db: &db, d: &d, pieces: &pieces, fitted: &[], script: None, tolerance: TOLERANCE };
     let joined = [super::Joined { piece: 0, ink: 0..2 }];
-    let (whole, complete) = super::whole_glyphs(&search, &joined, std::slice::from_ref(&face)).unwrap();
+    let (whole, complete) = super::whole_glyphs(&search, &joined, std::slice::from_ref(&face), &mut super::GlyphIndexes::default()).unwrap();
     assert!(complete && super::can_read(&whole));
     assert!(!whole[0].fits && whole[1].fits);
     assert!(whole[1].upright.iter().any(|m| m.ch == 'X' && m.exact));

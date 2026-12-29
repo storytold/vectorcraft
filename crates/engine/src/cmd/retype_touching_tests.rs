@@ -96,9 +96,16 @@ fn an_outline_that_crosses_its_columns_too_often_is_not_measured() {
             path.line_to((if k % 2 == 1 { 800.0 } else { 0.0 }, 100.0 * k as f64 / lines as f64));
         }
         path.close_path();
-        column_ink(&path, Rect::new(0.0, 0.0, 800.0, 100.0)).map(|ink| ink.len())
+        path
     };
-    assert_eq!([zigzag(200), zigzag(300)], [Some(1024), None]);
+    let measured = |lines: usize| column_ink(&zigzag(lines), Rect::new(0.0, 0.0, 800.0, 100.0)).map(|ink| ink.len());
+    assert_eq!([measured(200), measured(300)], [Some(1024), None]);
+    // The rest of an outline past the limit is not read.
+    let path = zigzag(3000);
+    let mut read = 0;
+    let ink = super::ink_from(path.iter().inspect(|_| read += 1), 100.0, 0.0, 800.0 / 1024.0, 1024.0);
+    assert_eq!(ink, None);
+    assert!(read < 300, "{read} of {} elements read", path.elements().len());
 }
 
 #[test]
