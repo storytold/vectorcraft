@@ -37,6 +37,7 @@ mod meshwarp;
 mod movedstroke;
 mod objectfx;
 mod outlinetype;
+mod overprintblend;
 mod paintedbrush;
 mod paintedlook;
 pub(crate) mod placed_document;

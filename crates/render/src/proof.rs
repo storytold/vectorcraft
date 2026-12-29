@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use vectorcraft_brush::serde_json::{Map, Value};
 use vectorcraft_color::cms::{self, Cms, CmykLut, PROCESS_PLATES, ProofLut, lab};
 pub use vectorcraft_color::cms::{Intent, ProofSetup, ProofTarget};
-use vectorcraft_color::{BlendMode, Color, Paint, Swatch, SwatchGroup};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint, Swatch, SwatchGroup};
 pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plate_names, plates, spot_color};
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, node_blends_on_spot_ink, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
@@ -1167,15 +1167,67 @@ struct How<'a> {
     /// Whether the nodes being prepared are in a blend that can hold a brushed stroke
     /// ([`blends_brushed_stroke`], [`Self::keep_brush_paints`]).
     in_brushed_blend: Cell<bool>,
+    /// The groups around the node being prepared, with the node itself.
+    around: Cell<Around>,
     /// Whether the nodes are art made while drawing, whose type keeps its paints for its color
     /// glyphs: the document does not hold them.
     generated: bool,
 }
 
+/// What an overprint in a node meets below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Around {
+    /// The node, or a group around it, has a blend mode of its own.
+    blends: bool,
+    /// The node, or a group around it, is isolated: the art below that group is out of reach.
+    isolated: bool,
+}
+
+impl Around {
+    /// For the paints of `n` and for its members, in what is around `n`.
+    fn with(self, n: &Node) -> Self {
+        Self { blends: self.blends || n.blend != BlendMode::Normal, isolated: self.isolated || n.isolate }
+    }
+}
+
+/// Whether `n`, an object in Multiply or Color Burn, only holds paths, type and groups of them, all in the
+/// Normal blend mode and some with overprints: drawn alone, its overprints darken inside it only.
+fn overprints_alone(n: &Node) -> bool {
+    matches!(n.blend, BlendMode::Multiply | BlendMode::ColorBurn) && holds_plain_art(n) && (n.has_overprint() || character_overprints(n))
+}
+
+/// Whether what `n` paints is in the Normal blend mode, and is of paths, type and groups without brushes.
+fn holds_plain_art(n: &Node) -> bool {
+    let plain = |ap: &vectorcraft_doc::Appearance| {
+        ap.items.iter().all(|i| i.blend() == BlendMode::Normal && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+    };
+    let kind = match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Text(t) => t.type_path_paint.as_deref().is_none_or(plain),
+        NodeKind::Group { children, .. } => children.iter().all(|c| c.blend == BlendMode::Normal && holds_plain_art(c)),
+        _ => false,
+    };
+    kind && plain(&n.appearance)
+}
+
+/// Whether type in `n` has an overprinting character fill or stroke.
+fn character_overprints(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+        || n.children().is_some_and(|c| c.iter().any(|c| character_overprints(c)))
+}
+
 impl<'a> How<'a> {
     /// What separates art made in the colors of `doc` for the visible plates of `plates`.
     fn separating(doc: &'a Document, discard_white: &'a DiscardWhite, plates: (&'a Cms, &'a ProofSetup, &'a [String])) -> Self {
-        Self { doc, discard_white, plates: Some(plates), three_d: OnceCell::new(), in_brushed_blend: Cell::new(false), generated: true }
+        Self {
+            doc,
+            discard_white,
+            plates: Some(plates),
+            three_d: OnceCell::new(),
+            in_brushed_blend: Cell::new(false),
+            around: Cell::default(),
+            generated: true,
+        }
     }
 }
 
@@ -1227,6 +1279,57 @@ impl How<'_> {
         matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(white))
     }
 
+    /// In a blend mode, leave out the overprinting paints of `a` that put no ink on the visible plates, as
+    /// printed separations do ([`Self::apply`] has darkened the others). Darken leaves the art below such a
+    /// paint as it is, but in a group that blends, that art would then blend with itself. In an isolated
+    /// group the paint covers what is below it there, on the plates too.
+    fn clear_inkless_overprints(&self, a: &mut Arc<Node>) {
+        let Some((c, proof, visible)) = self.plates else { return };
+        if self.around.get() != (Around { blends: true, isolated: false }) {
+            return;
+        }
+        let none = |ink: vectorcraft_doc::inks::Inks| visible.iter().all(|plate| ink.on_plate(plate) <= 0.0);
+        let inkless = |p: &Paint| match p {
+            Paint::Solid { color, swatch, tint } => none(stop_inks(self.doc, c, color, swatch.as_deref().map(|s| (s, *tint)), None, proof.intent)),
+            Paint::Gradient(g) => match g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
+                Some(f) => f.points.iter().all(|pt| none(stop_inks(self.doc, c, &pt.color, None, None, proof.intent))),
+                None => {
+                    let stop = |s: &GradientStop| stop_inks(self.doc, c, &s.color, s.swatch.as_deref().map(|n| (n, s.tint)), s.plates, proof.intent);
+                    !g.gradient.stops.is_empty() && g.gradient.stops.iter().all(|s| none(stop(s)))
+                }
+            },
+            _ => false,
+        };
+        let n = Arc::make_mut(a);
+        let frame = match &mut n.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref_mut(),
+            _ => None,
+        };
+        for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|ap| &mut ap.items)) {
+            // The art of a brush has inks of its own.
+            let brushed = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+            if item.darkened() && !brushed && inkless(item.paint()) {
+                *item.paint_mut() = Paint::None;
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            for style in t.runs.iter_mut().map(|r| &mut r.style) {
+                if style.overprint_fill && !self.discard_white.discards(&style.fill) && inkless(&style.fill) {
+                    style.fill = Paint::None;
+                }
+                if style.overprint_stroke && !self.discard_white.discards(&style.stroke) && inkless(&style.stroke) {
+                    style.stroke = Paint::None;
+                }
+            }
+        }
+    }
+
+    /// Whether the visible inks show as one picture, which blends in display colors: Overprint Preview,
+    /// and Separations Preview of several plates.
+    fn shows_composite(&self) -> bool {
+        self.plates.is_none_or(|(.., visible)| visible.len() != 1)
+    }
+
     /// Change the fills, strokes and other colors of node `a`, which holds no members. Character
     /// fills and strokes that Discard White Overprint knocks out stop overprinting, judged on
     /// their own colors before Separations Preview maps them to the visible plates; the renderer
@@ -1235,6 +1338,7 @@ impl How<'_> {
         // First: an overprint whose mode becomes Normal darkens as any other.
         self.blend_on_spot_plates(a);
         darken_overprints(a, self.discard_white, &self.doc.images);
+        self.clear_inkless_overprints(a);
         // A transparent Bitmap's cutoff and the filters that redraw the art from its tones use the
         // source paint, before mapping it to visible plates.
         // Keep the overprint blend that has just been prepared along with that paint.
@@ -1363,12 +1467,16 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())),
         three_d: OnceCell::from(Cow::Owned(three_d)),
         in_brushed_blend: Cell::new(false),
+        around: Cell::default(),
         generated: false,
     };
     let none = (vec![], vec![]);
     let (layers, art, placed) = earlier.as_ref().map_or((&none, &none, &none), |k| (&k.layers, &k.art, &k.placed));
     let made_layers = prepare_list(&doc.layers, &layers.0, &layers.1, &how);
+    // An instance of any symbol can have a blend mode.
+    how.around.set(Around { blends: true, isolated: false });
     let made_art = prepare_list(&symbol_art, &art.0, &art.1, &how);
+    how.around.set(Around::default());
     // The renderer prepares the art of the other placed files with their own documents.
     let (placed_keys, placed_art): (Vec<String>, Vec<Arc<Node>>) = doc.replaced_placed_art().into_iter().unzip();
     let made_placed = prepare_list(&placed_art, &placed.0, &placed.1, &how);
@@ -1493,10 +1601,20 @@ fn mark_kept_stains(n: &Arc<Node>) -> Option<Arc<Node>> {
 /// changed and its members prepared.
 fn prepare_own(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &How) -> Arc<Node> {
     let brushed_blend = how.plates.is_some() && blends_brushed_stroke(n);
+    let around = how.around.replace(how.around.get().with(n));
+    let made = prepare_within(n, earlier, how, brushed_blend);
+    how.around.set(around);
+    made
+}
+
+/// [`prepare_own`] with `n` in what `how` has around it.
+fn prepare_within(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &How, brushed_blend: bool) -> Arc<Node> {
     let members = n.children().map(|ch| {
         // The strokes of a blend that held no brushed stroke did not keep their paints, and the
-        // members of an object that kept its own colors were not separated.
-        let earlier = earlier.filter(|(was, _)| (!brushed_blend || blends_brushed_stroke(was)) && !how.keeps_colors(was));
+        // members of an object that kept its own colors were not separated. The members of a group that
+        // changes to or from the Normal blend mode, or isolation, are made again too.
+        let same_group = |was: &Node| Around::default().with(was) == Around::default().with(n);
+        let earlier = earlier.filter(|(was, _)| (!brushed_blend || blends_brushed_stroke(was)) && !how.keeps_colors(was) && same_group(was));
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();
         let outer = how.in_brushed_blend.replace(how.in_brushed_blend.get() || brushed_blend);
         let members = prepare_list(ch, was, made, how);
@@ -1518,6 +1636,11 @@ fn prepare_own(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &H
     how.apply(&mut a);
     if let (Some(m), Some(ch)) = (members, Arc::make_mut(&mut a).children_mut()) {
         *ch = m;
+    }
+    // A picture in display colors can't leave out a paint on some plates only. Multiply and Color Burn leave
+    // the inks that an object lacks as they are, so drawn alone it doesn't blend the art below with itself.
+    if how.shows_composite() && !how.around.get().isolated && overprints_alone(n) {
+        Arc::make_mut(&mut a).isolate = true;
     }
     a
 }

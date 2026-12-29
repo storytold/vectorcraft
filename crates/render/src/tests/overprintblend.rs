@@ -1,0 +1,156 @@
+//! Overprinting art in a blend mode in Separations Preview and Overprint Preview. A plate that gets no ink from
+//! a paint keeps what is below it, as on printed plates.
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeId, NodeKind, Symbol};
+
+use crate::{Arc, RenderOptions, Renderer, proof};
+
+const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+/// The blend modes besides Normal that Separations Preview and printed plates blend each plate in.
+const MODES: [BlendMode; 11] = [
+    BlendMode::Multiply,
+    BlendMode::Screen,
+    BlendMode::Overlay,
+    BlendMode::Darken,
+    BlendMode::Lighten,
+    BlendMode::ColorDodge,
+    BlendMode::ColorBurn,
+    BlendMode::HardLight,
+    BlendMode::SoftLight,
+    BlendMode::Difference,
+    BlendMode::Exclusion,
+];
+
+fn red_ink(tint: f32) -> Paint {
+    Paint::Solid { color: RED, swatch: Some("Red Ink".into()), tint }
+}
+
+fn yellow() -> Paint {
+    Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0))
+}
+
+fn square(fill: Paint, overprint: bool) -> Node {
+    let mut n = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+    n.appearance.fill_mut().unwrap().overprint = overprint;
+    n
+}
+
+/// `n` with the blend mode `blend`.
+fn blended(mut n: Node, blend: BlendMode) -> Node {
+    n.blend = blend;
+    n
+}
+
+/// `art` on a CMYK page of 50% black and 60% of the spot color "Red Ink".
+fn over_inks(art: Node) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    d.color_mode = ColorMode::Cmyk;
+    d.swatches.push(Swatch { name: "Red Ink".into(), paint: Paint::solid(RED), global: true, spot: true });
+    let layer = d.layers[0].id;
+    for mut n in [square(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.5)), false), square(red_ink(0.6), true), art] {
+        n.id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    d
+}
+
+/// The yellow, black and Red Ink in the middle of `d`, in percent.
+fn inks_in(r: &mut Renderer, d: &Document) -> [f64; 3] {
+    ["Yellow", "Black", "Red Ink"]
+        .map(|plate| proof::sample_plate(r, d, &proof::ProofSetup::default(), plate, Point::new(50.0, 50.0)).unwrap().round())
+}
+
+fn inks(d: &Document) -> [f64; 3] {
+    inks_in(&mut Renderer::new(), d)
+}
+
+/// #16206: the yellow has no black and none of the spot ink.
+#[test]
+fn an_overprinting_object_leaves_the_inks_it_lacks_in_every_blend_mode() {
+    for mode in MODES {
+        let [_, black, red] = inks(&over_inks(blended(square(yellow(), true), mode)));
+        assert_eq!([black, red], [50.0, 60.0], "{mode:?}");
+        let [_, black, _] = inks(&over_inks(blended(square(red_ink(0.9), true), mode)));
+        assert_eq!(black, 50.0, "a spot color, {mode:?}");
+    }
+}
+
+/// An ink that the object has blends as before: 80% black over 50%.
+#[test]
+fn an_overprinting_object_blends_the_inks_it_has() {
+    let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.8));
+    for (mode, want) in [(BlendMode::Multiply, 90.0), (BlendMode::Screen, 40.0), (BlendMode::Lighten, 50.0)] {
+        assert_eq!(inks(&over_inks(blended(square(black(), true), mode))), [0.0, want, 60.0], "{mode:?}");
+    }
+    // Without the overprint, Multiply leaves the inks the black lacks and Screen takes them away.
+    assert_eq!(inks(&over_inks(blended(square(black(), false), BlendMode::Multiply))), [0.0, 90.0, 60.0]);
+    assert_eq!(inks(&over_inks(blended(square(black(), false), BlendMode::Screen))), [0.0, 40.0, 0.0]);
+}
+
+/// The object with the blend mode can be a group around the overprinting art or a symbol instance, or be in a
+/// symbol or a half opaque group itself.
+#[test]
+fn overprinting_art_in_a_blended_group_or_symbol_leaves_the_inks_it_lacks() {
+    let group = |n: Node| Node::group(NodeId(901), vec![Arc::new(n)]);
+    let multiply = |n: Node| blended(n, BlendMode::Multiply);
+    let instance = || Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    let of_symbol = |instance: Node, art: Node| {
+        let mut d = over_inks(instance);
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+        d
+    };
+    let mut half = group(multiply(square(yellow(), true)));
+    half.opacity = 0.5;
+    let docs = [
+        ("a group", over_inks(multiply(group(square(yellow(), true)))), 100.0),
+        ("a group in a group", over_inks(multiply(group(group(square(yellow(), true))))), 100.0),
+        ("a half opaque group", over_inks(half), 50.0),
+        ("an instance", of_symbol(multiply(instance()), square(yellow(), true)), 100.0),
+        ("a symbol", of_symbol(instance(), multiply(square(yellow(), true))), 100.0),
+    ];
+    for (what, d, yellow) in docs {
+        assert_eq!(inks(&d), [yellow, 50.0, 60.0], "{what}");
+    }
+}
+
+/// An isolated group starts from nothing, so the paint covers what is below it in the group, on the plates too.
+#[test]
+fn an_isolated_group_still_blends_as_one_picture() {
+    let isolated = |mode| {
+        let mut n = blended(Node::group(NodeId(901), vec![Arc::new(square(yellow(), true))]), mode);
+        n.isolate = true;
+        inks(&over_inks(n))
+    };
+    assert_eq!(isolated(BlendMode::Multiply), [100.0, 50.0, 60.0]);
+    assert_eq!(isolated(BlendMode::Screen), [0.0, 0.0, 0.0]);
+}
+
+/// The preview keeps the art it prepared between frames. The member of the group is the same object throughout.
+#[test]
+fn a_kept_preview_follows_the_blend_mode_of_a_group() {
+    let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(square(yellow(), true))]));
+    let mut r = Renderer::new();
+    for (mode, yellow) in [(BlendMode::Normal, 100.0), (BlendMode::Screen, 0.0), (BlendMode::Normal, 100.0), (BlendMode::Multiply, 100.0)] {
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        Arc::make_mut(layer.children_mut().unwrap().last_mut().unwrap()).blend = mode;
+        assert_eq!(inks_in(&mut r, &d), [yellow, 50.0, 60.0], "{mode:?}");
+    }
+}
+
+/// Overprint Preview, and Separations Preview of all plates, show an overprinting object in Multiply as they show it
+/// without the overprint: Multiply leaves the inks below too.
+#[test]
+fn the_combined_previews_do_not_darken_below_an_overprinting_object_in_multiply() {
+    let proof =
+        proof::ProofSetup { separations: Some(["Cyan", "Magenta", "Yellow", "Black", "Red Ink"].map(String::from).to_vec()), ..Default::default() };
+    let overprint = RenderOptions { background: Some([255; 4]), overprint_preview: true, ..Default::default() };
+    let separations = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+    for (what, opts) in [("Overprint Preview", overprint), ("Separations Preview", separations)] {
+        let pixel = |art: Node| Renderer::new().render(&over_inks(art), 100, 100, Affine::IDENTITY, &opts).pixel(50, 50);
+        let multiplied = |overprint| pixel(blended(square(yellow(), overprint), BlendMode::Multiply));
+        assert_eq!(multiplied(true), multiplied(false), "{what}");
+        assert_ne!(multiplied(true), pixel(square(Paint::None, false)), "{what}: the yellow shows");
+    }
+}
