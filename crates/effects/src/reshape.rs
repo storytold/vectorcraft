@@ -924,7 +924,9 @@ fn printed_own_effects(n: &Node, transfer: RowTransfer<'_>, reserve: ReserveArtw
     let mut evaluated = evaluate_row_art(n, transfer)?;
     let _marked = MarkedStrokes::enter();
     let _type_shapes = TypeOnOnePath::in_members_of(n);
-    if outlines_own_type(n) && !outline_printed_type(&mut evaluated, transfer) {
+    // A 3D effect builds the letters alone.
+    let frames = if builds_solid(n) { MarkedFrames::LeftOut } else { MarkedFrames::Members };
+    if outlines_own_type(n) && !outline_printed_type(&mut evaluated, transfer, frames) {
         return None;
     }
     drop(later);
@@ -946,9 +948,10 @@ fn outlines_own_type(n: &Node) -> bool {
 /// the outlines that print's outliner makes of it. The outliner checks the drawing depth and charges the
 /// outlines and the inline graphics before it makes them. The paint of clipping type is outlined apart
 /// from its region ([`try_separate_type_clip_reserving`]). Clipping type that paints nothing stays for
-/// [`outline_nested_text`], as its region holds no inline graphics. Returns `false` when print refuses
-/// the art.
-fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
+/// [`outline_nested_text`], as its region holds no inline graphics. The type frames that only Crop
+/// Marks draw become art as `frames` says for `n`, by the rule of the canvas
+/// ([`MarkedFrames::in_members_of`]). Returns `false` when print refuses the art.
+fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>, frames: MarkedFrames) -> bool {
     let Some((_, reserve, _)) = transfer.print else { return true };
     if !reserve(0) {
         return false;
@@ -957,11 +960,12 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return true;
     }
-    let _frames = takes_type_shapes(n).then(MarkedFramesLeftOut::enter);
+    let (frames, _left_out) = frames.in_members_of(n, false);
     let member = RowTransfer { level: transfer.level + 1, ..transfer };
     if n.clipping_path().is_some_and(|c| c.visible && matches!(c.kind, NodeKind::Text(_)) && crate::clip::clip_paints(c)) {
         let charge = |nodes| reserve(nodes).then_some(()).ok_or(());
-        let outline = |c: &mut Arc<Node>| outline_printed_member(c, member).then_some(()).ok_or(());
+        // The split gives the frame of the clipping type apart from its characters ([`Node::clip_paint`]).
+        let outline = |c: &mut Arc<Node>| outline_printed_member(c, member, frames).then_some(()).ok_or(());
         let Ok(separated) = try_separate_type_clip_reserving(n, charge, outline) else { return false };
         if let Some(separated) = separated {
             *n = separated;
@@ -972,19 +976,19 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
         return true;
     }
     let clip = n.clipping_path_index();
-    n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)).all(|(_, c)| outline_printed_member(c, member))
+    n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)).all(|(_, c)| outline_printed_member(c, member, frames))
 }
 
 /// [`outline_printed_type`] for `c`, a member of the art at the drawing level of `transfer`. Type becomes
-/// the art that [`as_art`] makes of print's outlines, so its own effects run before those of the live
-/// object. Symbol instances inside inline graphics become their placed art. Hidden members keep their
+/// the art that [`printed_type_art`] makes, so its own effects run before those of the live object.
+/// Symbol instances inside inline graphics become their placed art. Hidden members keep their
 /// geometry. Artwork past the drawing depth becomes an empty group.
-fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool {
+fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>, frames: MarkedFrames) -> bool {
     let Some((_, reserve, outline)) = transfer.print else { return true };
     if !c.visible {
-        return outline_hidden_type(c, transfer.doc, reserve);
+        return outline_hidden_type(c, transfer.doc, reserve, frames);
     }
-    let NodeKind::Text(t) = &c.kind else {
+    if !matches!(c.kind, NodeKind::Text(_)) {
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) && inline_graphics_held() > 0 {
             let Some(mut art) = outline(c, transfer.level, transfer.slice_levels, false) else {
                 *c = Arc::new(Node::group(c.id, vec![]));
@@ -1000,43 +1004,97 @@ fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool 
             return true;
         }
         let _later = later_effects_of(c);
-        return outline_printed_type(Arc::make_mut(c), transfer);
-    };
-    let has_graphics = t.runs.iter().any(|r| r.inline.is_some());
-    // as_art gives the outlines the type's effects, opacity mask and perspective.
-    let mut plain = unprojected(c).unwrap_or_else(|| Node::clone(c));
-    plain.appearance.effects.clear();
-    plain.extras_mut().mask = None;
-    let Some(mut outlines) = outline(&plain, transfer.level, transfer.slice_levels, false) else {
-        *c = Arc::new(Node::group(c.id, vec![]));
-        return reserve(0);
-    };
-    if has_graphics {
-        let _later = later_effects_of(c);
-        let _frame = InlineFrame::enter();
-        if !printed_graphics_as_drawn(&mut outlines, c.id, transfer) {
-            return false;
-        }
+        return outline_printed_type(Arc::make_mut(c), transfer, frames);
     }
-    let Some(mut art) = as_art(transfer.doc, c, Some(&outlines)) else { return reserve(0) };
+    let mut art = match printed_type_art(c, transfer, frames) {
+        PrintedType::Art(art) => Arc::unwrap_or_clone(art),
+        PrintedType::TooDeep => {
+            *c = Arc::new(Node::group(c.id, vec![]));
+            return reserve(0);
+        }
+        PrintedType::Stays => return reserve(0),
+        PrintedType::Refused => return false,
+    };
     art.take_shape_mode(c);
     {
         // The art of an object in an Intertwine group is raised where the object is.
         let mut extras = art.extras_mut();
         (extras.intertwine, extras.intertwine_tiers) = (c.extras().intertwine.clone(), c.extras().intertwine_tiers.clone());
     }
+    *c = Arc::new(art);
+    true
+}
+
+/// What print makes of type in the art of a live object ([`printed_type_art`]).
+enum PrintedType {
+    /// Its art, charged.
+    Art(Arc<Node>),
+    /// Print draws nothing of it, as it is past the drawing depth.
+    TooDeep,
+    /// It has no art of its own and stays type.
+    Stays,
+    /// Print refuses it.
+    Refused,
+}
+
+/// The art that type `c` draws in print with its own effects, and the frame of it that only Crop Marks
+/// draw as `frames` says ([`framed_type_art`]). The characters are print's outlines
+/// ([`printed_characters_art`]).
+fn printed_type_art(c: &Node, transfer: RowTransfer<'_>, frames: MarkedFrames) -> PrintedType {
+    let Some((_, reserve, _)) = transfer.print else { return PrintedType::Stays };
+    let Some(mut group) = framed_type_group(transfer.doc, c, frames) else { return printed_characters_art(c, transfer) };
+    let mut charged = 0;
+    if let Some(text) = group.children_mut().and_then(|pieces| pieces.get_mut(1)) {
+        // The effects of the type are on the group.
+        let _later = later_effects_of(c);
+        match printed_characters_art(text, transfer) {
+            PrintedType::Art(mut art) => {
+                Arc::make_mut(&mut art).take_shape_mode(text);
+                *text = art;
+                charged = text.count_with_masks();
+            }
+            PrintedType::Stays => {}
+            left_out => return left_out,
+        }
+    }
+    let art = framed_group_art(transfer.doc, group, frames);
+    // The type's opacity mask was charged with the type.
+    let mask = c.count_with_masks().saturating_sub(1);
+    let growth = art.count_with_masks().saturating_sub(mask).saturating_sub(charged);
+    if reserve(growth) { PrintedType::Art(Arc::new(art)) } else { PrintedType::Refused }
+}
+
+/// The art that [`as_art`] makes of print's outlines of type `c`.
+fn printed_characters_art(c: &Node, transfer: RowTransfer<'_>) -> PrintedType {
+    let Some((_, reserve, outline)) = transfer.print else { return PrintedType::Stays };
+    let NodeKind::Text(t) = &c.kind else { return PrintedType::Stays };
+    let has_graphics = t.runs.iter().any(|r| r.inline.is_some());
+    // as_art gives the outlines the type's effects, opacity mask and perspective.
+    let mut plain = unprojected(c).unwrap_or_else(|| Node::clone(c));
+    plain.appearance.effects.clear();
+    plain.extras_mut().mask = None;
+    let Some(mut outlines) = outline(&plain, transfer.level, transfer.slice_levels, false) else { return PrintedType::TooDeep };
+    if has_graphics {
+        let _later = later_effects_of(c);
+        let _frame = InlineFrame::enter();
+        if !printed_graphics_as_drawn(&mut outlines, c.id, transfer) {
+            return PrintedType::Refused;
+        }
+    }
+    let Some(art) = as_art(transfer.doc, c, Some(&outlines)) else { return PrintedType::Stays };
     // The type's opacity mask was charged with the type.
     let mask = c.count_with_masks().saturating_sub(1);
     let growth = art.count_with_masks().saturating_sub(mask).saturating_sub(outlines.count_with_masks());
-    *c = Arc::new(art);
-    reserve(growth)
+    if reserve(growth) { PrintedType::Art(Arc::new(art)) } else { PrintedType::Refused }
 }
 
-/// Keep hidden geometry for effect bounds. Outline type without placing its inline graphics.
-fn outline_hidden_type(c: &mut Arc<Node>, doc: Option<&Document>, reserve: ReserveArtwork<'_>) -> bool {
+/// Keep hidden geometry for effect bounds, that of the type frames that only Crop Marks draw as `frames`
+/// says too. Outline type without placing its inline graphics.
+fn outline_hidden_type(c: &mut Arc<Node>, doc: Option<&Document>, reserve: ReserveArtwork<'_>, frames: MarkedFrames) -> bool {
     match c.kind {
         NodeKind::Text(_) => {
-            let Some(mut art) = as_art(doc, c, outline_text(c).as_ref()) else { return reserve(0) };
+            let art = framed_hidden_type(doc, c, frames).or_else(|| as_art(doc, c, outline_text(c).as_ref()));
+            let Some(mut art) = art else { return reserve(0) };
             art.take_shape_mode(c);
             {
                 let mut extras = art.extras_mut();
@@ -1049,11 +1107,24 @@ fn outline_hidden_type(c: &mut Arc<Node>, doc: Option<&Document>, reserve: Reser
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let clip = c.clipping_path_index();
+            let (frames, _left_out) = frames.in_members_of(c, false);
             let members = Arc::make_mut(c).children_mut().into_iter().flatten().enumerate();
-            members.filter(|(i, _)| clip != Some(*i)).all(|(_, child)| outline_hidden_type(child, doc, reserve))
+            members.filter(|(i, _)| clip != Some(*i)).all(|(_, child)| outline_hidden_type(child, doc, reserve, frames))
         }
         _ => true,
     }
+}
+
+/// [`framed_type_art`] of hidden type `n`, whose characters are outlined without its inline graphics.
+fn framed_hidden_type(doc: Option<&Document>, n: &Node, frames: MarkedFrames) -> Option<Node> {
+    let mut group = framed_type_group(doc, n, frames)?;
+    if let Some(text) = group.children_mut().and_then(|pieces| pieces.get_mut(1))
+        && let Some(mut art) = as_art(doc, text, outline_text(text).as_ref())
+    {
+        art.take_shape_mode(text);
+        *text = Arc::new(art);
+    }
+    Some(framed_group_art(doc, group, frames))
 }
 
 /// Evaluate live art at the inline depth where it draws, then outline the type in the evaluated art and
@@ -1065,7 +1136,7 @@ fn outline_live_inline_art(art: &mut Node, transfer: RowTransfer<'_>) -> bool {
         }
         let Some(evaluated) = evaluate_row_art(art, transfer) else { return false };
         *art = evaluated;
-        if !outline_printed_type(art, transfer) {
+        if !outline_printed_type(art, transfer, MarkedFrames::Members) {
             return false;
         }
     }
@@ -1614,6 +1685,9 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
     // A clip group's clipping path takes none, whatever its kind.
     let clip = n.clipping_path_index();
     let _later = later_effects_of(n);
+    // The live objects in `n` are evaluated apart from it, and `n` still takes the shapes in their art.
+    let (frames, _left_out) = MarkedFrames::Members.in_members_of(n, false);
+    let _carried = (frames == MarkedFrames::Carried).then(CarriedFrames::enter);
     let child = RowTransfer { level: transfer.level + 1, ..transfer };
     let added = n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip).all(|(_, c)| {
         let child = child.enter(c);
@@ -5946,35 +6020,60 @@ enum MarkedFrames {
     LeftOut,
     /// A member of the art beside the characters ([`marked_frame_art`]).
     Members,
-    /// The marks that a copy of the characters carries ([`carried_frame_art`]), which are no shape of
+    /// The marks that a copy of the characters carries ([`framed_group_art`]), which are no shape of
     /// the objects around it.
     Carried,
 }
 
-/// Do the members of `n`, art that print outlines ([`outline_printed_type`]), supply shapes, so that
-/// unpainted type frames and Crop Marks in it are left out: under [`PathShapes`], a Pathfinder or 3D
-/// effect, or a fill or stroke of its own?
-fn takes_type_shapes(n: &Node) -> bool {
-    PathShapes::on() || crate::group::has_pathfinder(n) || crate::group::has_own_paint(n) || crate::has_solid(n) || crate::has_revolve(n)
+impl MarkedFrames {
+    /// What becomes of the frames in the members of `n`, art that is made as `self` says. Where members
+    /// supply shapes, their unpainted type frames and Crop Marks are left out throughout the subtree,
+    /// while the guard lives. This applies in a clipping path (`clipping`), under [`PathShapes`] and
+    /// under a Pathfinder or 3D effect. An object with a fill or stroke of its own paints the shapes of
+    /// its members and draws the members too, so its art has them as [`MarkedFrames::Carried`].
+    fn in_members_of(self, n: &Node, clipping: bool) -> (Self, Option<MarkedFramesLeftOut>) {
+        let takes_shapes = clipping || PathShapes::on() || crate::group::has_pathfinder(n) || crate::has_solid(n) || crate::has_revolve(n);
+        let paints = crate::group::has_own_paint(n);
+        let frames = match self {
+            _ if takes_shapes => Self::LeftOut,
+            Self::Members if paints || CARRIED_FRAMES.get() => Self::Carried,
+            frames => frames,
+        };
+        let left_out = takes_shapes || (paints && frames == Self::LeftOut);
+        (frames, left_out.then(MarkedFramesLeftOut::enter))
+    }
 }
 
-/// [`outline_nested_text_in`]. Where members supply shapes, their unpainted type frames and Crop Marks
-/// are left out throughout the subtree. This applies in a clipping path, under [`PathShapes`]
-/// and under a Pathfinder or 3D effect. An object with a fill or stroke of its own paints the shapes of
-/// its members and draws the members too, so its art has them as [`MarkedFrames::Carried`].
+std::thread_local! {
+    /// Is the art made on this thread in an object with a fill or stroke of its own ([`CarriedFrames`])?
+    static CARRIED_FRAMES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, the art made on this thread has the type frames that only Crop Marks draw as
+/// [`MarkedFrames::Carried`] in place of [`MarkedFrames::Members`]: the art is of a live object in a
+/// group or layer that paints the shapes of its members.
+struct CarriedFrames(bool);
+
+impl CarriedFrames {
+    fn enter() -> Self {
+        Self(CARRIED_FRAMES.replace(true))
+    }
+}
+
+impl Drop for CarriedFrames {
+    fn drop(&mut self) {
+        CARRIED_FRAMES.set(self.0);
+    }
+}
+
+/// [`outline_nested_text_in`], with the type frames that only Crop Marks draw as
+/// [`MarkedFrames::in_members_of`] says.
 /// With `keep_images`, type whose own effects place an image of it
 /// ([`places_own_image`]), or whose inline graphics hold an object that does ([`inlines_place_images`]),
 /// stays live outside clipping paths and groups with color adjustments, provided its painted fills and
 /// strokes have no visible geometry or raster effects.
 fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_images, frames): (bool, MarkedFrames)) {
-    let takes_shapes = clipping || PathShapes::on() || crate::group::has_pathfinder(n) || crate::has_solid(n) || crate::has_revolve(n);
-    let paints = crate::group::has_own_paint(n);
-    let frames = match frames {
-        _ if takes_shapes => MarkedFrames::LeftOut,
-        MarkedFrames::Members if paints => MarkedFrames::Carried,
-        frames => frames,
-    };
-    let _frames = (takes_shapes || paints && frames == MarkedFrames::LeftOut).then(MarkedFramesLeftOut::enter);
+    let (frames, _left_out) = frames.in_members_of(n, clipping);
     let _type_shapes = TypeOnOnePath::in_members_of(n);
     if !clipping {
         paint_type_clip(doc, n);
@@ -6220,11 +6319,38 @@ pub(crate) fn marked_frame_art(doc: Option<&Document>, n: &Node, outline: bool) 
 /// The art of type `n` with the frame that only Crop Marks draw, as `frames` has it. `None` for type
 /// without such a frame and where `frames` leaves it out.
 fn framed_type_art(doc: Option<&Document>, n: &Node, frames: MarkedFrames) -> Option<Node> {
-    match frames {
-        MarkedFrames::LeftOut => None,
-        MarkedFrames::Members => marked_frame_art(doc, n, true),
-        MarkedFrames::Carried => carried_frame_art(doc, n),
+    framed_type_group(doc, n, frames).map(|group| framed_group_art(doc, group, frames))
+}
+
+/// Groups the frame and characters of [`framed_type_art`] before the group's effects apply.
+/// With [`MarkedFrames::Carried`], returns `None` for a painted frame or for type without an ID.
+/// A repeat makes copies of the type without IDs, so those copies cannot carry marks.
+fn framed_type_group(doc: Option<&Document>, n: &Node, frames: MarkedFrames) -> Option<Node> {
+    let has_frame = match frames {
+        MarkedFrames::LeftOut => false,
+        MarkedFrames::Members => true,
+        MarkedFrames::Carried => n.id != NodeId(0) && !has_painted_type_frame(n),
+    };
+    if has_frame { marked_frame_group(doc, n, true) } else { None }
+}
+
+/// `group`, that of [`framed_type_group`], as the art that its effects make, with the characters as
+/// outlines. For [`MarkedFrames::Carried`] the frame becomes the marks that the characters carry
+/// ([`crate::marks::with_frame_marks`]): it follows the Transform effects on the art, and is no part of
+/// its shapes or bounds.
+fn framed_group_art(doc: Option<&Document>, mut group: Node, frames: MarkedFrames) -> Node {
+    if frames == MarkedFrames::Carried
+        && let Some(pieces) = group.children_mut()
+        && let [frame, text] = pieces.as_slice()
+    {
+        let carried = crate::marks::with_frame_marks(Node::clone(text), Arc::clone(frame));
+        *pieces = vec![Arc::new(carried)];
     }
+    if let Some(art) = crate::evaluate_container(doc, &group) {
+        return art;
+    }
+    outline_nested_text(doc, &mut group, false);
+    group
 }
 
 /// The frame and the characters of [`marked_frame_art`] in their group, before the effects of the
@@ -6244,25 +6370,6 @@ fn marked_frame_group(doc: Option<&Document>, n: &Node, outline: bool) -> Option
         extras.intertwine = None;
         extras.intertwine_tiers.clear();
     }
-    Some(group)
-}
-
-/// [`marked_frame_art`] with the characters as outlines and the frame as the marks that they carry
-/// ([`crate::marks::with_frame_marks`]): the frame follows the Transform effects on the art, and is no
-/// part of its shapes or bounds. `None` also for type in the art of a live object, which has no id to
-/// tell the marks by.
-fn carried_frame_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if n.id == NodeId(0) || has_painted_type_frame(n) {
-        return None;
-    }
-    let mut group = marked_frame_group(doc, n, true)?;
-    let mut pieces = std::mem::take(group.children_mut()?).into_iter();
-    let (frame, text) = (pieces.next()?, pieces.next()?);
-    group.children_mut()?.push(Arc::new(crate::marks::with_frame_marks(Arc::unwrap_or_clone(text), frame)));
-    if let Some(art) = crate::evaluate_container(doc, &group) {
-        return Some(art);
-    }
-    outline_nested_text(doc, &mut group, false);
     Some(group)
 }
 
@@ -15787,7 +15894,7 @@ mod row_effect_transfer_tests {
         let instance = InstanceEffectTransfer::new(&symbols);
         let transfer = instance.print_transfer(&|_| true, &|_, _, _, _| None);
         let mut art = evaluate_row_art(&live, transfer).unwrap();
-        assert!(outline_printed_type(&mut art, transfer));
+        assert!(outline_printed_type(&mut art, transfer, MarkedFrames::Members));
         let mut kept = false;
         art.walk(&mut |n| {
             if let NodeKind::Compound { children, .. } = &n.kind {
@@ -15795,6 +15902,44 @@ mod row_effect_transfer_tests {
             }
         });
         assert!(kept, "the compound path keeps its hidden contour");
+    }
+
+    /// Hidden area type keeps the frame that only Crop Marks draw for the bounds of effects, beside its
+    /// outlines, or as the marks they carry in a group with its own fill. Under a Pathfinder effect it
+    /// keeps none.
+    #[test]
+    fn print_outlining_keeps_the_marked_frame_of_hidden_type() {
+        let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+        let mut text = TextObject::point(Point::ZERO, "H", vectorcraft_doc::CharStyle::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)) };
+        text.type_path_paint = Some(Box::new(Appearance { effects: vec![effect(crate::marks::CROP_MARKS)], ..Default::default() }));
+        let mut hidden = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        hidden.visible = false;
+        let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        let filled = Appearance::basic(black, vectorcraft_doc::color::Paint::None, 0.0);
+        let pathfinder = Appearance { effects: vec![effect("pathfinder.add")], ..Default::default() };
+        let doc = Document::new(100.0, 100.0);
+        let symbols = doc.symbol_boxes().quick();
+        let instance = InstanceEffectTransfer::new(&symbols);
+        let transfer = instance.print_transfer(&|_| true, &|_, _, _, _| None);
+        // The frames in the art, and the copies that carry one.
+        for (what, look, want) in [("plain", Appearance::default(), (1, 0)), ("filled", filled, (1, 1)), ("Pathfinder", pathfinder, (0, 0))] {
+            let mut art = Node::group(NodeId(3), vec![Arc::new(hidden.clone())]);
+            art.appearance = look.into();
+            assert!(outline_printed_type(&mut art, transfer, MarkedFrames::Members));
+            assert!(!art.children().unwrap()[0].visible, "{what}: the type stays hidden");
+            let (mut frames, mut carried, mut letters) = (0, 0, 0);
+            art.walk(&mut |n| {
+                carried += usize::from(crate::is_marked_copy(n));
+                if n.path_data().is_some() {
+                    let marked = crate::has_crop_marks(n);
+                    frames += usize::from(marked);
+                    letters += usize::from(!marked);
+                }
+            });
+            assert_eq!((frames, carried), want, "{what}");
+            assert!(letters > 0, "{what}: the letters keep their shapes");
+        }
     }
 
     #[test]
@@ -15821,7 +15966,7 @@ mod row_effect_transfer_tests {
         };
         let transfer = instance.print_transfer(&|_| true, &outline);
         let mut art = evaluate_row_art(&live, transfer).unwrap();
-        assert!(outline_printed_type(&mut art, transfer));
+        assert!(outline_printed_type(&mut art, transfer, MarkedFrames::Members));
         let (mut kept_path, mut kept_type) = (false, false);
         art.walk(&mut |n| {
             if !n.visible {
