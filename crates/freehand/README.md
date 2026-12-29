@@ -220,6 +220,16 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
   images open, but the place of the pictures was not checked.
+* **The box of a placed image.** The four numbers after the transform are the left, the bottom, the
+  width and the height, in points before the transform (`Image::size` has the last two). For a color or
+  gray picture that is the whole picture at the resolution of its file. For a black-and-white (1-bit)
+  picture it can be the bounds of the black dots, without the white border around them. In the drawings
+  checked it was the bounds for the TIFF files of FreeHand 9 and MX, and the whole picture for those of
+  FreeHand 10. The record does not say which one it is, so `vectorcraft-import` compares the size of the
+  box in pixels with both. The box of one picture was as high as its dots and 7 pixels wider. The
+  dots began and ended on the first bit of a byte, and the box is taken to reach the end of the last
+  byte. A box that fits neither, or a file without a resolution, holds the whole picture. A linked picture
+  always fills its box whole.
 * **Paint of clipping shapes.** The first child of a `ClipGroup` has a style of its own. In version 8,
   9, 10 and MX drawings with a fill or a stroke there, the art inside leaves gaps that only that
   fill covers. The preview picture stored in a version 8 drawing shows both the fill and the whole

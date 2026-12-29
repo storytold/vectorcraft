@@ -51,8 +51,7 @@ pub(super) struct FlattenReport {
     /// Whether the images of the object that is walked now are taken from `live_raster` already, with
     /// those of one of `live_groups` around it.
     pub reserved: bool,
-    /// The `live_groups` whose other images did not fit: their members keep those raster effects.
-    pub members_left: BTreeSet<NodeId>,
+    pub members_left: MembersLeft,
     /// The symbols whose art takes the place of a recolored instance around the object that is staged now,
     /// outermost first ([`super::recolored_instance`]).
     pub recolored_symbols: Vec<String>,
@@ -86,6 +85,17 @@ pub(super) struct FlattenReport {
     pub blends_lost: BlendLosses,
     prepared_masks: HashMap<MaskContext, PreparedMask>,
     mask_order: VecDeque<MaskContext>,
+}
+
+/// The objects whose members' images the export has no room for.
+#[derive(Default)]
+pub(in crate::cmd) struct MembersLeft {
+    /// The [`FlattenReport::live_groups`] whose other images did not fit: their members keep those raster
+    /// effects.
+    pub unmade: BTreeSet<NodeId>,
+    /// The live objects whose turned images did not fit: their members lose their raster effects
+    /// ([`super::strip_member_images`]).
+    pub stripped: BTreeSet<NodeId>,
 }
 
 type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
@@ -470,8 +480,9 @@ impl FlattenReport {
 
     /// Give the reductions, lost images and staging fallbacks recorded since `checkpoint` on pieces
     /// the flattening made to `original`, a document object (the innermost one, as the walk returns
-    /// from it). A reduction on a piece with the id of `original` but no name takes its name. So do
-    /// the symbol instances that the reductions note, when `original` is not in the art of one.
+    /// from it). A reduction on a piece with the id of `original` but no name takes its name. The
+    /// symbol instances that the reductions note also become `original`, when it is not in the art
+    /// of one.
     pub fn attribute_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
@@ -527,12 +538,12 @@ impl FlattenReport {
             0 => {}
             1 => warnings.push(
                 "One object holds more turned images than the export can make, so its Transform effects move the art \
-                 and the images stay unturned."
+                 and its images are left out or stay unturned."
                     .into(),
             ),
             _ => warnings.push(format!(
                 "{count} objects hold more turned images than the export can make, so their Transform effects move the art \
-                 and the images stay unturned."
+                 and their images are left out or stay unturned."
             )),
         }
         warnings

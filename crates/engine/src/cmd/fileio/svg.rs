@@ -470,14 +470,14 @@ fn encode_flattening(
     Ok(enc)
 }
 
-/// The warning for raster effects that prepared `doc` still has on the members of live objects, or of the
-/// groups `left` in place of some ([`LostImages::members_left`]), in the art over `regions` that an SVG
+/// The warning for raster effects that prepared `doc` still has on the members of live objects, or that
+/// the objects of `left` have or lost ([`LostImages::members_left`]), in the art over `regions` that an SVG
 /// with options `opts` writes ([`warning_art`]). An empty region list means the whole document.
 fn member_effects_warning(
     doc: &Document,
     regions: &[craft_geom::Rect],
     opts: &ExportOptions,
-    left: &std::collections::BTreeSet<vectorcraft_doc::NodeId>,
+    left: &crate::cmd::rasterfx::MembersLeft,
 ) -> Option<&'static str> {
     use crate::cmd::rasterfx::{MEMBER_EFFECTS_LOST, holds_member_effects};
     use vectorcraft_render::effects::stroke::without_lobe_fallback;
