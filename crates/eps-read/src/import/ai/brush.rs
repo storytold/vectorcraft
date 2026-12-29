@@ -1637,8 +1637,8 @@ fn guides_dropped(s: &ArtSettings, art: Option<&Node>) -> bool {
     s[10] != 0.0 && art.is_some_and(|a| !guides_fit(s, a.geometric_bounds().map_or(0.0, |b| b.width())))
 }
 
-/// The note for the Art brushes [`settings_unread`] counts for settings other than the
-/// `FoldAdjustment` and the colorization.
+/// The note for the Art brushes [`settings_unread`] counts for settings without a note of their own:
+/// all but a `FoldAdjustment` of 0 beside settings that are read, and a colorization of the newer form.
 pub(super) fn art_settings_unread_note(n: usize) -> String {
     format!("Art brushes came in without the settings VectorCraft can't read yet ({n})")
 }

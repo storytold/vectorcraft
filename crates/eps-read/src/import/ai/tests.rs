@@ -27030,6 +27030,8 @@ fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
     let note = |numbers: &str, corner: &str| read_note(&format!("2 / Post art/ {corner}/ / / / 0 0/ 0 1 /  {numbers}"));
     let noted = Some("Pattern brushes came in without the settings VectorCraft can't read yet (1)".to_string());
     assert_eq!(read_note("2 / Post art/ / / / / 3 2/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field that isn't known");
+    assert_eq!(read_note("2 / Post art/ / / / / 0 x/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field that isn't numbers");
+    assert_eq!(read_note("2 / Post art/ / / / / 0.0  0/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), None, "a plain field written another way");
     assert_eq!(read_note("1 / Post art/ / / / / 0 1 /  1 0 0.5 0 1 0 0 0"), None, "the older form doesn't have that field");
     assert_eq!(read_note("2 / Post art/ / / / / 0 0/ 0 1 / 3/  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field past the newer form's");
     for numbers in [
@@ -27082,6 +27084,7 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
         "1 1 1 0 1 0 0 1 1 1 0 1 1 1 1",
         "3 1 1 0 1 0 0 0 1 1 0 0 0 0 1",
         "1 1 1 0 1 0 0 0 1 1 0 1 3 1 1",
+        "1 1 1 0 1 0 0 0 1 1 0 1 -1 1 1",
         "1 1 1 0.5 1 0 0 0 1 1 0 0 0 0 0",
     ] {
         assert_eq!(newer("Post art", numbers), noted, "{numbers}");
@@ -27092,10 +27095,11 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
     for numbers in ["1 1 1 0 1 0 0 0 1 1 0 0 0 0 1", "1 0 2 0 1 1 1 0 1 1 0 1 1 1 1", "1 1 1 0 1 0 0 0 1 1 0 0 3 1 1"] {
         assert!(newer("Post art", numbers).is_empty(), "{numbers}");
     }
-    for extra in ["3 2/ 0 1", "0 0/ 0 1 / 3"] {
-        let params = format!("2 / Post art/ / / / / {extra} /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1");
-        assert_eq!(notes(&params), noted, "{extra}: a field that isn't known");
+    let with_field = |extra: &str| notes(&format!("2 / Post art/ / / / / {extra} /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"));
+    for extra in ["3 2/ 0 1", "0 x/ 0 1", "0/ 0 1", "0 0/ 0 1 / 3"] {
+        assert_eq!(with_field(extra), noted, "{extra}: a field that isn't known");
     }
+    assert!(with_field("0.0  0/ 0 1").is_empty(), "a plain field written another way");
     for numbers in ["1 0 1 0 1 0 0 0", "1 1 0.5 0 1 0 0 0", "3 1 1 0 1 0 0 0"] {
         assert_eq!(older(numbers), noted, "{numbers}: the older form");
     }
