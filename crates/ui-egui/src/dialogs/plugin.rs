@@ -72,13 +72,22 @@ pub const KIND: &str = "plugin";
 /// Object › Plug-ins' disabled row while no filter plug-in is installed.
 pub const NO_FILTERS: &str = "No filter plug-ins installed";
 
-/// Menu path `path` (English, `›`-separated) with each segment put through `tr`, except the
-/// segments after Object › Plug-ins or Effect › Plug-ins: those are a plug-in's name and its items,
-/// already in the UI language from the plug-in's translations.
-pub(crate) fn translate_path<'a>(path: &'a str, tr: impl Fn(&'a str) -> &'a str) -> String {
+/// Counts the app's menu titles in the path of a plug-in or script entry, whether or not it is
+/// still installed. Names after Object › Plug-ins, Effect › Plug-ins, or File › Scripts are the
+/// plug-in's or script's own names.
+pub(crate) fn app_titles(parts: &[&str]) -> usize {
+    match parts {
+        ["Object" | "Effect", "Plug-ins", ..] | ["File", "Scripts", ..] => 2,
+        _ => parts.len(),
+    }
+}
+
+/// Translates the app's titles in a menu path. `own_names` marks the path of a plug-in or script
+/// entry, whether or not it is still installed. See [`app_titles`].
+pub(crate) fn translate_path<'a>(path: &'a str, own_names: bool, tr: impl Fn(&'a str) -> &'a str) -> String {
     let parts: Vec<&str> = path.split(" › ").collect();
-    let plugin = matches!(parts.as_slice(), ["Object" | "Effect", "Plug-ins", _, ..]);
-    parts.iter().enumerate().map(|(i, s)| if plugin && i >= 2 { s } else { tr(s) }).collect::<Vec<_>>().join(" › ")
+    let titles = if own_names { app_titles(&parts) } else { parts.len() };
+    parts.iter().enumerate().map(|(i, s)| if i < titles { tr(s) } else { s }).collect::<Vec<_>>().join(" › ")
 }
 
 /// Effect › Plug-ins' label for live effect `e`: its plug-in's name in the UI language, with an
@@ -103,13 +112,12 @@ pub(crate) fn item_label_in(key: &str, code: &str) -> Option<&'static str> {
 /// segment after Object › Plug-ins or Effect › Plug-ins, named in language `code`; `group` as it
 /// is for an item without a submenu.
 pub(crate) fn item_group_in(key: &str, group: &str, code: &str) -> String {
-    let mut parts: Vec<String> = group.split(" › ").map(str::to_string).collect();
-    if parts.get(1).is_some_and(|p| p == "Plug-ins")
-        && let (Some(plugin), Some(submenu)) = (item_plugin(key), parts.get_mut(2))
-    {
-        *submenu = plugin.manifest().shown_name(code);
+    // The submenu's name can have ` › ` in it: it is all the text after the app's titles.
+    let parts: Vec<&str> = group.splitn(3, " › ").collect();
+    match (parts.as_slice(), item_plugin(key)) {
+        ([top, "Plug-ins", _], Some(plugin)) => format!("{top} › Plug-ins › {}", plugin.manifest().shown_name(code)),
+        _ => group.to_string(),
     }
-    parts.join(" › ")
 }
 
 /// The plug-in of item `key` (`plugin:<filter id>` or `effect:<effect id>`), if it is installed.

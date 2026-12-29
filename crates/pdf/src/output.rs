@@ -31,6 +31,8 @@
 //!   CMYK destination (see [`crate::pdfx`]). In PDF/X-3 and PDF/X-4, CMYK colors in the profile
 //!   of a CMYK output intent are DeviceCMYK, and so are all CMYK colors with `none`, unless
 //!   colors are converted to a CMYK destination of another profile ([`ColorOut::device_cmyk`]).
+//!   Beside them, grays are black ink in DeviceCMYK, not tagged, and gray images without a profile
+//!   of their own are DeviceGray ([`crate::gray_images`]).
 //!   A CMYK image that keeps
 //!   its numbers is tagged with the CMYK profile it carries, if any, with `all` and
 //!   `taggedSource`, and in PDF/A, PDF/X-3 and PDF/X-4 unless `profiles` is `destination`
@@ -459,10 +461,16 @@ impl ColorOut {
 
     /// CMYK colors are written as DeviceCMYK although colors are tagged, in PDF/X-3 and PDF/X-4
     /// with a CMYK output intent: its profile is the one they are in, or `profiles` is `none` and
-    /// there is no CMYK destination of another profile. RGB and gray colors stay tagged, and
-    /// so does a CMYK image that carries another profile, except with `none`.
+    /// there is no CMYK destination of another profile. RGB colors stay tagged, and so does a CMYK
+    /// image that carries another profile, except with `none`. Grays are black ink alone.
     pub(crate) fn device_cmyk(&self) -> bool {
         self.device_icc.is_some()
+    }
+
+    /// Images of RGB colors stay RGB where every pixel is grey: beside DeviceCMYK colors, grey ones print
+    /// with black ink alone ([`crate::gray_images`]), and an RGB black beside them does not.
+    pub(crate) fn keeps_neutral_rgb(&self) -> bool {
+        self.device_cmyk()
     }
 
     /// Transparency blends in CMYK: converting to CMYK, or (without conversion) in a CMYK

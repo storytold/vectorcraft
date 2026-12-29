@@ -976,6 +976,30 @@ fn only_pieces_that_show_through_take_knockout_masks() {
     assert!(knockouts(&colorized) > 0);
 }
 
+/// The black of the masks between warp pieces hides what is below it, also in a CMYK document whose
+/// inks show black as a dark gray.
+#[test]
+fn the_masks_between_warp_pieces_are_black_in_a_cmyk_document() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, with_active};
+    let settings = ColorSettings { bpc: false, ..ColorSettings::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        assert_ne!(Color::BLACK.separated().to_hex(), "#000000", "setup: the inks show a dark gray");
+        let mut d = warped(&|p| p, false);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 9.0, 9.0));
+        let after = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0));
+        d.insert(d.default_layer(), 1, after).unwrap();
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        // The art after them is drawn in inks again.
+        assert!(svg.contains(&format!("fill=\"{}\"", Color::gray(0.5).separated().to_hex())), "{svg}");
+        let masks: Vec<&str> = svg.split("<mask id=\"knockout").skip(1).map(|m| m.split_once("</mask>").unwrap().0).collect();
+        assert!(!masks.is_empty(), "{svg}");
+        for mask in masks {
+            assert!(mask.contains("#000000") && !mask.contains(&Color::BLACK.separated().to_hex()), "{mask}");
+        }
+    });
+}
+
 /// A warp piece can keep its clipping triangle above its image.
 #[test]
 fn warp_pieces_with_the_triangle_on_top_keep_their_alpha_and_share_the_image() {
