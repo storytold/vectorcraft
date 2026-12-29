@@ -2298,11 +2298,15 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
 /// blend ([`lerp_anchors`]) is used when the alignment left the keys' own anchors alone (`linear`),
 /// where it is exact and reproduces the keys, and when either key has a true corner, where it
 /// rounds the corner, and when the two keys are the same curve shifted by a constant, where the
-/// plain blend reproduces it exactly. Otherwise the arc-length Hermite ([`lerp_hermite`]) follows
-/// the curves and keeps an arc blended to a line from curling.
+/// plain blend reproduces it exactly. A single-point key ([`point_of`]) also takes the plain
+/// blend: every anchor of it is the same point, so the plain blend maps the other key to its
+/// exact scaled copy, while the Hermite has no length in the point to scale a handle by and would
+/// halve it. Otherwise the arc-length Hermite ([`lerp_hermite`]) follows the curves and keeps an
+/// arc blended to a line from curling.
 fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, linear: bool) -> SubPath {
     let corner = (0..a.anchors.len()).any(|i| turns_at(a, i)) || (0..b.anchors.len()).any(|i| turns_at(b, i));
-    if linear || corner || same_curve_shifted(a, b) { lerp_anchors(a, b, t) } else { lerp_hermite(a, b, t) }
+    let point = point_of(a).is_some() || point_of(b).is_some();
+    if linear || corner || point || same_curve_shifted(a, b) { lerp_anchors(a, b, t) } else { lerp_hermite(a, b, t) }
 }
 
 /// Start `sp` at anchor `i`: a closed subpath turns round to it, an open one clicked at its last
@@ -14440,6 +14444,51 @@ mod tests {
         let line = PathData::single(SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(110.0, 0.0)], false));
         let sp = &PathPair::new(&point, &line, (None, None)).at(0.5).subpaths[0];
         assert!(!sp.closed && sp.anchors.len() == 2, "{sp:?}");
+    }
+
+    /// A circle blended to a single point steps as an exact scaled copy of itself: a point key has
+    /// no length to scale a Hermite handle by, so the plain control-point blend maps every anchor,
+    /// handles included, to `(1 - t)·anchor + t·point`.
+    #[test]
+    fn a_circle_blended_to_a_point_steps_as_an_exact_scaled_copy() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let k = 0.5522847498307936;
+        let r = 50.0;
+        let kr = k * r;
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let circle = PathData::single(SubPath::new(
+            vec![
+                anc((r, 0.0), (r - kr, 0.0), (r, kr)),
+                anc((0.0, r), (0.0, r - kr), (-kr, r)),
+                anc((-r, 0.0), (-r + kr, 0.0), (-r, -kr)),
+                anc((0.0, -r), (0.0, -r + kr), (kr, -r)),
+            ],
+            true,
+        ));
+        let point = at((140.0, 0.0));
+        let dot = PathData::single(SubPath::polyline(&[point], false));
+        let pair = PathPair::new(&circle, &dot, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &pair.at(t).subpaths[0];
+            assert!(sp.closed && sp.anchors.len() == circle.subpaths[0].anchors.len(), "the step at {t} keeps the circle's anchors: {sp:?}");
+            for (got, key) in sp.anchors.iter().zip(&circle.subpaths[0].anchors) {
+                for (got, want) in [(got.p, key.p.lerp(point, t)), (got.h_in, key.h_in.lerp(point, t)), (got.h_out, key.h_out.lerp(point, t))] {
+                    assert!((got - want).hypot() <= 1e-9, "the step at {t} is not the scaled circle: {got:?} vs {want:?}");
+                }
+            }
+        }
+        // The reverse pairing grows the point key to the circle's anchors; the plain blend maps them
+        // onto the same scaled copy, so neither direction can regress on its own.
+        let back = PathPair::new(&dot, &circle, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &back.at(t).subpaths[0];
+            assert!(sp.closed && sp.anchors.len() == circle.subpaths[0].anchors.len(), "the step at {t} keeps the circle's anchors: {sp:?}");
+            for (got, key) in sp.anchors.iter().zip(&circle.subpaths[0].anchors) {
+                for (got, want) in [(got.p, point.lerp(key.p, t)), (got.h_in, point.lerp(key.h_in, t)), (got.h_out, point.lerp(key.h_out, t))] {
+                    assert!((got - want).hypot() <= 1e-9, "the step at {t} is not the scaled circle: {got:?} vs {want:?}");
+                }
+            }
+        }
     }
 
     /// A start past the first subpath's anchors starts a later subpath, of a path, of a compound
