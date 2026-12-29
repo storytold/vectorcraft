@@ -93,6 +93,7 @@ fn what_is_selected_together_moves_together() {
     drag(&mut s, (200.0, 200.0), (210.0, 220.0));
     near(anchor(&s, ids[0], 1).p, (210.0, 120.0));
     near(anchor(&s, ids[2], 1).p, (210.0, 220.0));
+    assert_eq!(counts(&s, ids), counts(&map().0, ids), "no shape gets an anchor");
 }
 
 /// The end of a line on a square's edge drags the edge to it with a new anchor there. That is one undo step, and the next
@@ -212,6 +213,9 @@ fn an_end_next_to_a_corner_takes_that_corner() {
     }
 }
 
+/// Draws a shape.
+type Draw<'a> = &'a dyn Fn(&mut Session);
+
 /// The closing edge of a square, one in a group, one of a compound path, one of a live rectangle and one of a rectangle
 /// with Live Corners each get an anchor.
 #[test]
@@ -219,7 +223,7 @@ fn an_edge_of_every_kind_of_path_gets_an_anchor() {
     let rectangle = |s: &mut Session, radius: u32| {
         run(s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100, "radius": radius}));
     };
-    let hosts: [(&str, &dyn Fn(&mut Session)); _] = [
+    let hosts: [(&str, Draw<'_>); _] = [
         ("closing edge", &|s| {
             square(s);
         }),
@@ -287,11 +291,14 @@ fn a_new_anchor_does_not_bend_the_curve() {
     }
 }
 
+/// Moves something in the document.
+type Way = fn(&mut Session);
+
 /// The end of a line on an edge stays in its middle when the edge moves in a drag and with an arrow key, and when one of
 /// its corners is dragged. The edge gets no anchor, and the line joins no selection.
 #[test]
 fn an_end_on_an_edge_that_moves_keeps_its_place() {
-    let ways: [(fn(&mut Session), (f64, f64)); _] = [
+    let ways: [(Way, (f64, f64)); _] = [
         (|s| drag(s, (200.0, 120.0), (220.0, 120.0)), (220.0, 150.0)),
         (
             |s| {
@@ -466,6 +473,7 @@ fn an_anchor_follows_the_edge_it_lies_on_once() {
     let with = json!([{"id": id, "onEdges": on_edges}, {"id": id, "onEdges": on_edges, "select": false}]);
     run(&mut s, "path.moveAnchors", json!({"dx": 10, "dy": 0, "with": with}));
     near(anchor(&s, id, 0).p, (210.0, 150.0));
+    assert_eq!(counts(&s, [host, id]), [4, 2]);
 }
 
 /// A follower stays on the stationary side of a rectangle a tenth of a point wide.
@@ -479,6 +487,7 @@ fn a_follower_stays_on_its_side_of_a_thin_rectangle() {
     run(&mut s, "path.moveAnchors", json!({"dx": 10, "dy": 0, "with": with}));
     near(anchor(&s, host, 1).p, (110.1, 100.0));
     near(anchor(&s, id, 0).p, (100.0, 150.0));
+    assert_eq!(counts(&s, [host, id]), [4, 2]);
 }
 
 /// Followers before, between, and after two cuts keep their places on straight and curved pieces.
@@ -573,6 +582,7 @@ fn a_dragged_point_does_not_snap_to_the_edge_it_pulls() {
     }
     near(anchor(&s, id, 0).p, to);
     near(anchor(&s, host, 1).p, to);
+    assert_eq!(counts(&s, [host, id]), [4, 2]);
 }
 
 /// Bad `splits` and `onEdges` are refused, and nothing changes.

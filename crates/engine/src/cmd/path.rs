@@ -675,10 +675,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     // The paths whose curved segments hold their anchors.
     let holding_anchors: Vec<NodeId> = sel.anchors.iter().filter(|(id, set)| selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id).collect();
     // They change as the selected anchors do.
+    let listed: BTreeSet<NodeId> = sel.objects.iter().copied().collect();
+    sel.objects.extend(apart.keys().filter(|id| !listed.contains(*id)));
     for (id, set) in &apart {
-        if !sel.objects.contains(id) {
-            sel.objects.push(*id);
-        }
         sel.anchors.entry(*id).or_default().extend(set);
     }
     let whole = sel.whole();

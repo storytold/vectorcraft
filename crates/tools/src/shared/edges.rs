@@ -201,6 +201,12 @@ struct Host {
     curve: CubicBez,
 }
 
+/// Moving anchors with their places.
+type Tips = Vec<(Point, Tip)>;
+
+/// Changing edges with the boxes round them ([`around`]).
+type Hosts = Vec<(Rect, Host)>;
+
 /// The box round the edge `c`, as far out as a point on it can be.
 fn around(c: &CubicBez) -> Rect {
     Rect::from_points(c.p0, c.p3).union(Rect::from_points(c.p1, c.p2)).inflate(MAX_REACH, MAX_REACH)
@@ -213,7 +219,7 @@ fn curve(path: &PathData, (si, seg): SegmentRef) -> Option<CubicBez> {
 
 /// The segments of path `id` beside the anchors `set`, and those beside the ends of the curves `bent`: a curve that
 /// bends turns the other handle of a smooth anchor at its end.
-fn changed(id: NodeId, path: &PathData, set: &BTreeSet<AnchorRef>, bent: Option<&BTreeSet<SegmentRef>>) -> Vec<(Rect, Host)> {
+fn changed(id: NodeId, path: &PathData, set: &BTreeSet<AnchorRef>, bent: Option<&BTreeSet<SegmentRef>>) -> Hosts {
     let ends = bent.map(|bent| held_ends(path, bent)).unwrap_or_default();
     let mut segments: BTreeSet<SegmentRef> = BTreeSet::new();
     for &(si, ai) in set.iter().chain(&ends) {
@@ -250,7 +256,7 @@ impl Search<'_, '_> {
 
     /// The moving anchors that can lie on other edges, with the places `picked` of the ones selected themselves, and the
     /// edges that the move changes. Of the shapes that move whole, only the ends of open paths add anchors to edges.
-    fn moved(&self, picked: &PointIndex<()>) -> (Vec<(Point, Tip)>, Vec<(Rect, Host)>) {
+    fn moved(&self, picked: &PointIndex<()>) -> (Tips, Hosts) {
         let (mut tips, mut hosts) = (vec![], vec![]);
         let none = BTreeSet::new();
         let ids: BTreeSet<NodeId> = self.taken.keys().chain(self.bent.keys()).copied().collect();
@@ -287,7 +293,7 @@ impl Search<'_, '_> {
     }
 
     /// The edges that `tips` lie on, except those of their own subpaths and those that move or bend already.
-    fn splits(&self, tips: Vec<(Point, Tip)>) -> BTreeMap<NodeId, Vec<Split>> {
+    fn splits(&self, tips: Tips) -> BTreeMap<NodeId, Vec<Split>> {
         let mut found: BTreeMap<NodeId, Vec<Split>> = BTreeMap::new();
         if tips.is_empty() {
             return found;
@@ -352,7 +358,7 @@ impl Search<'_, '_> {
     }
 
     /// Records the anchors on the first edges and returns the edges beside those anchors.
-    fn first_resting(&self, edges: &Boxes<Host>, found: &mut Resting) -> Vec<(Rect, Host)> {
+    fn first_resting(&self, edges: &Boxes<Host>, found: &mut Resting) -> Hosts {
         let mut hosts = vec![];
         walk_sharing(self.cx, |id, path| {
             if !self.can_change(id) {
@@ -381,7 +387,7 @@ impl Search<'_, '_> {
     }
 
     /// Finds the anchors on changing edges, then searches the edges beside newly found anchors.
-    fn resting(&self, hosts: Vec<(Rect, Host)>) -> Resting {
+    fn resting(&self, hosts: Hosts) -> Resting {
         let mut found = Resting::new();
         if hosts.is_empty() {
             return found;
@@ -467,7 +473,7 @@ pub(super) fn beside_move(cx: &ToolContext, moving: &SharedAnchors, bent: &BTree
 }
 
 /// Adds the edges affected by the splits and finds the existing corners that move in place of new anchors.
-fn split_hosts(cx: &ToolContext, splits: &BTreeMap<NodeId, Vec<Split>>, hosts: &mut Vec<(Rect, Host)>) -> SharedAnchors {
+fn split_hosts(cx: &ToolContext, splits: &BTreeMap<NodeId, Vec<Split>>, hosts: &mut Hosts) -> SharedAnchors {
     let mut corners = SharedAnchors::new();
     for (&id, on_path) in splits {
         let Some(path) = drawn::path(cx.doc, id) else { continue };
