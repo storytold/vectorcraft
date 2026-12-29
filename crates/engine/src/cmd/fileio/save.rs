@@ -275,8 +275,14 @@ fn checked(cmd: &str, f: &str) -> Result<&'static Format> {
 }
 
 /// Resolve a save of the active document from `{path?, format?, options?, useRememberedOptions?}` (see the commands'
-/// params docs).
+/// params docs). While `s` plays saved steps, the params are read as those of a saved step, also when the app plans the
+/// save itself.
 pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
+    crate::cmd::reading_saved_step(s.replaying(), || read_save_plan(s, mode, p))
+}
+
+/// [`save_plan`] once the readers know whether `p` is a saved step.
+fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let cmd = mode.command();
     let st = s.doc()?;
     let source = st.confirmed_doc();

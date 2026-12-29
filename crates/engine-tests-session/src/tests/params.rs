@@ -2045,6 +2045,24 @@ fn a_save_after_a_saved_step_with_a_wrong_switch_works() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The app plans a save without a command. It reads the params as those of a saved step while the session plays one:
+/// Save as Template then takes another format, or a value of another type, as the native template.
+#[test]
+fn a_save_planned_during_a_replay_reads_a_saved_step() {
+    use crate::cmd::fileio::{SaveMode, save_plan};
+    let (mut s, _) = square();
+    for format in [json!("pdf"), json!(5), Value::Null] {
+        let params = json!({ "format": format });
+        let refused = save_plan(&s, SaveMode::Template, &params).map(|plan| plan.format.id).unwrap_err().to_string();
+        assert!(refused.contains("`format` must be"), "{format}: {refused}");
+        let outer = s.set_replaying(true);
+        let planned = save_plan(&s, SaveMode::Template, &params).map(|plan| plan.format.id);
+        s.set_replaying(outer);
+        assert_eq!(planned.unwrap(), "template", "{format}");
+        assert!(save_plan(&s, SaveMode::Template, &params).is_err(), "{format}: a new save is refused again");
+    }
+}
+
 /// An EPS save of the selected objects only is refused, with the editable file's own reason when it is asked for.
 #[test]
 fn an_eps_save_refuses_selected_only() {
