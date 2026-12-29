@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, Effect, NineSliceMap, Node, NodeId, NodeKind, Symbol, charge_symbol_art};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, NineSliceMap, Node, NodeId, NodeKind, Symbol, charge_symbol_art};
 use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit};
 
 use super::copies::copied_anchor_limit;
@@ -145,16 +145,16 @@ impl ShapedSymbols {
         let mut found = Self::default();
         let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
         for s in &doc.symbols {
-            vectorcraft_doc::swatches::walk_with_masks(&s.art, &mut |n| {
+            walk_drawn(&s.art, true, false, true, &mut |n, _| {
                 if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                     shown_by.entry(symbol).or_default().push(&s.name);
                 }
             });
             // The effects in opacity masks stay live in the definition, which leaves them to the instance.
             let (mut shaped, mut sized) = (false, false);
-            s.art.walk(&mut |n| {
+            walk_drawn(&s.art, true, false, false, &mut |n, in_blend| {
                 if !is_type(n) {
-                    let (any, with_lengths) = shaping_effects(n);
+                    let (any, with_lengths) = shaping_effects(&with_drawn_rows(n, in_blend));
                     (shaped, sized) = (shaped || any, sized || with_lengths);
                 }
             });
@@ -207,6 +207,37 @@ fn scales_evenly(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     let near = 1e-9 * a.abs().max(1.0);
     a > 0.0 && (a - d).abs() < near && b.abs() < near && c.abs() < near
+}
+
+/// Calls `f` for `n` and what is in it, the art of enabled opacity masks too with `masks`, as far as the
+/// canvas draws it: not for template layers and hidden objects, but for those that the steps of a blend can
+/// show (`in_blend`, which `f` also gets). A clipping path counts, and so does `n` when it is the `root` of
+/// a symbol's or mask's art. So do objects at 0% opacity, which can cut their shape out of a knockout group.
+fn walk_drawn<'a>(n: &'a Node, root: bool, in_blend: bool, masks: bool, f: &mut dyn FnMut(&'a Node, bool)) {
+    let hidden = !root && !n.visible && !n.is_clipping_path();
+    if (hidden && !in_blend) || n.is_template() {
+        return;
+    }
+    f(n, in_blend);
+    if let Some(m) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) {
+        walk_drawn(&m.art, true, false, masks, f);
+    }
+    let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+    n.children().into_iter().flatten().for_each(|c| walk_drawn(c, false, in_blend, masks, f));
+}
+
+/// `n` without its fills and strokes that draw nothing: those that are hidden, and those without a paint or
+/// a width, which the steps of a blend (`in_blend`) can still show. The art of a symbol instance takes the
+/// effects of its rows whatever their paint.
+fn with_drawn_rows(n: &Node, in_blend: bool) -> Cow<'_, Node> {
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let draws = |i: &AppearanceItem| i.visible() && (instance || in_blend || vectorcraft_effects::draws(i));
+    if n.appearance.items.iter().all(|i| i.effects().is_empty() || draws(i)) {
+        return Cow::Borrowed(n);
+    }
+    let mut n = n.clone();
+    n.appearance.items.retain(draws);
+    Cow::Owned(n)
 }
 
 /// Has `n` itself an effect that changes its shape, on a fill or stroke too, and has one of them a

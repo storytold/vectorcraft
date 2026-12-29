@@ -415,6 +415,44 @@ fn an_effect_that_keeps_the_shape_keeps_an_instance() {
     assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
     let back = read_back(&shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 0})), Affine::scale(4.0)));
     assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+
+    // Neither does an effect of what draws nothing. The same effect on what draws makes the instance art.
+    let kept = |change: &dyn Fn(&mut Document, &mut Node)| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 0})), turned);
+        let mut art = (*doc.symbols[0].art).clone();
+        change(&mut doc, &mut art);
+        doc.symbols[0].art = Arc::new(art);
+        matches!(read_back(&doc).layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. })
+    };
+    let offset = || fx("path.offsetPath", serde_json::json!({"offset": 3}));
+    let stroked = |change: &dyn Fn(&mut StrokeLayer)| {
+        kept(&|_, art| {
+            let mut stroke = StrokeLayer { effects: vec![offset()], ..StrokeLayer::new(solid(SKY), 1.0) };
+            change(&mut stroke);
+            let path = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            path.appearance.effects.clear();
+            path.appearance.items.retain(|i| i.is_fill());
+            path.appearance.items.push(AppearanceItem::Stroke(stroke));
+        })
+    };
+    assert!(stroked(&|s| s.visible = false), "a hidden stroke");
+    assert!(stroked(&|s| s.paint = Paint::None), "a stroke without a paint");
+    assert!(stroked(&|s| s.width = 0.0), "a stroke without a width");
+    assert!(!stroked(&|_| {}), "a stroke that draws");
+    let member = |change: &dyn Fn(&mut Node)| {
+        kept(&|doc, art| {
+            let mut beside = square(doc, Rect::new(-4.0, -4.0, 4.0, 4.0), SKY);
+            beside.appearance.effects = vec![offset()];
+            change(&mut beside);
+            let members = art.children_mut().unwrap();
+            Arc::make_mut(&mut members[0]).appearance.effects.clear();
+            members.push(Arc::new(beside));
+        })
+    };
+    assert!(member(&|n| n.visible = false), "a hidden object");
+    assert!(!member(&|_| {}), "an object that draws");
+    // At 0% opacity it can still cut its shape out of a knockout group.
+    assert!(!member(&|n| n.opacity = 0.0), "an object at 0% opacity");
 }
 
 /// So have those in a symbol with 9-slice guides, also when the instance places it at its natural size,
