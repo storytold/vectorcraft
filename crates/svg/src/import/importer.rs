@@ -7,8 +7,8 @@ use super::{
     ImageBlob, ImageObject, Importer, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
     StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
-use crate::SvgError;
 use crate::export::KnockoutMark;
+use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
 use std::collections::HashSet;
@@ -868,7 +868,7 @@ impl Importer {
             Err(_) if self.filter_budget.is_comparing() => return vec![],
             Err(past) => {
                 self.warn(past.warning());
-                if past == Past::Xml {
+                if past != Past::Files {
                     return vec![];
                 }
                 None
@@ -1508,8 +1508,9 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        if self.nested_svg_images >= crate::MAX_NESTED_SVG_IMAGES {
-            self.error = Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES));
+        let most = chunks::count(crate::MAX_NESTED_SVG_IMAGES);
+        if self.nested_svg_images >= most {
+            self.error = Some(SvgError::TooManyImages(most));
             return None;
         }
         self.nested_svg_images += 1;
@@ -1711,7 +1712,13 @@ mod tests {
         let res = im.svg_image(&tree, Affine::IDENTITY);
         assert!(res.is_none());
         assert!(matches!(im.error, Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES))));
-        assert_eq!(im.error.unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        assert_eq!(im.error.take().unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::chunks::with_at_least(2, || crate::chunks::reading("<svg/>", || im.svg_image(&tree, Affine::IDENTITY)));
+            assert!(im.error.is_none(), "{:?}", im.error);
+            assert_eq!(im.nested_svg_images, crate::MAX_NESTED_SVG_IMAGES + 1);
+        }
     }
 
     /// A pattern gets its name from the names kept for the patterns made so far. The document's list
