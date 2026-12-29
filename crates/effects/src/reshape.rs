@@ -2852,9 +2852,7 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 }
                 return art;
             }
-            let Some(mut art) = symbols.document().place_symbol_art_reserving(symbol, &art, *xf, |most| {
-                vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
-            }) else {
+            let Some(mut art) = place_as_written(symbols.document(), symbol, &art, *xf, || source_count) else {
                 INLINES_DROPPED.set(true);
                 return None;
             };
@@ -4068,16 +4066,28 @@ fn sharing_generation<T>(live: bool, f: impl FnOnce() -> T) -> T {
     if live { vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, f) } else { f() }
 }
 
+/// `art`, the art of the symbol of `d` named `symbol`, placed by `xf` through the symbol's 9-slice
+/// guides, whose cells are clipped only for a writer that clips ([`crate::bake::clips_slices`]). The
+/// caller charges the `charged` objects of the art, and the pieces that the guides add are reserved
+/// here. `None` when the placement limit refuses those.
+fn place_as_written(d: &Document, symbol: &str, art: &Node, xf: Affine, charged: impl FnOnce() -> usize) -> Option<Node> {
+    let reserve = |most: u64| {
+        let most = usize::try_from(most).unwrap_or(usize::MAX);
+        vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(charged()))
+    };
+    if crate::bake::clips_slices() {
+        d.place_symbol_art_reserving(symbol, art, xf, reserve)
+    } else {
+        d.place_symbol_art_unclipped_reserving(symbol, art, xf, reserve)
+    }
+}
+
 /// `art`, the art of the symbol named `symbol`, as an instance placed by `xf` shows it, through the
 /// symbol's 9-slice guides in `symbols`. The canvas draws it whatever its visibility, as the instance's
 /// own applies. `None` when the placement limit refuses what the guides cut it into.
 fn placed_art_of(symbols: Option<&Document>, symbol: &str, art: &Node, xf: Affine) -> Option<Node> {
     let mut placed = match symbols {
-        // The caller charges the art itself, and 9-slice guides can cut it into more.
-        Some(d) => d.place_symbol_art_reserving(symbol, art, xf, |most| {
-            let most = usize::try_from(most).unwrap_or(usize::MAX);
-            vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(art.count_with_masks()))
-        })?,
+        Some(d) => place_as_written(d, symbol, art, xf, || art.count_with_masks())?,
         None => {
             let mut placed = art.clone();
             placed.transform(xf, false);
@@ -8384,18 +8394,22 @@ fn own_transform_copies(n: &Node) -> u64 {
 
 /// How many objects [`own_effects_art`] makes at first of symbol instance `n`, found without making
 /// them: the art of its symbol in `doc` as the instance places it, through the symbol's 9-slice guides
-/// when it has them ([`vectorcraft_doc::NineSliceMap::most_placed`]), for each copy that `n`'s own
-/// Transform effects make, before the limits on copies. They copy art of several objects, and art whose
-/// copies carry raster effects ([`copied_raster_at`]), whole ([`copies_whole`]); of other art, only an
-/// image or symbol instance is one more object in each copy. `None` when `doc` has no such symbol, and
-/// when an effect around the art could not reach every object in it ([`holds_placed_mask`]).
+/// when it has them, as [`place_as_written`] places it, for each copy that `n`'s own Transform effects
+/// make, before the limits on copies. They copy art of several objects, and art whose copies carry
+/// raster effects ([`copied_raster_at`]), whole ([`copies_whole`]); of other art, only an image or
+/// symbol instance is one more object in each copy. `None` when `doc` has no such symbol, and when an
+/// effect around the art could not reach every object in it ([`holds_placed_mask`]).
 pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
     let art = &doc.symbols.iter().find(|s| s.name == *symbol)?.art;
     if holds_placed_mask(art) {
         return None;
     }
-    let placed = doc.symbol_slice_map(symbol, *xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(art, doc));
+    let placed = match doc.symbol_slice_map(symbol, *xf) {
+        Some(map) if crate::bake::clips_slices() => map.most_placed(art, doc),
+        Some(map) => map.most_placed_unclipped(art, doc),
+        None => art.count_with_masks() as u64,
+    };
     Some(copied_art_nodes(n, art, placed))
 }
 
@@ -15088,11 +15102,11 @@ mod inline_frame_tests {
 
     /// The pieces that 9-slice guides cut an instance in an inline graphic into are reserved before
     /// the art is cut, so a graphic whose art fits in the placement limit but whose pieces do not is
-    /// left out.
+    /// left out. For a writer that does not clip, each object of the art stays one piece.
     #[test]
     fn nine_slice_pieces_in_an_inline_graphic_are_reserved_before_they_are_made() {
         use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
-        for (guides, limit, graphics) in [(false, 500, 1), (true, 500, 0), (true, 65_536, 1)] {
+        for (guides, clips, limit, graphics) in [(false, true, 500, 1), (true, true, 500, 0), (true, true, 65_536, 1), (true, false, 500, 1)] {
             let mut doc = Document::new(100.0, 100.0);
             // The guides cut a square with a gradient into nine clip groups.
             let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
@@ -15112,11 +15126,13 @@ mod inline_frame_tests {
             text.runs.push(TextRun::inline(InlineArt::new("Holder"), CharStyle::default()));
             let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
             let (mut left, mut placed) = (limit, 0);
+            let outlined = || outline_art(Some(&doc), &n, None).unwrap();
             vectorcraft_doc::live::with_placement_work(&mut left, || {
-                each_inline(&outline_art(Some(&doc), &n, None).unwrap(), &mut |_| placed += 1);
+                let art = if clips { outlined() } else { crate::without_slice_clips(outlined) };
+                each_inline(&art, &mut |_| placed += 1);
                 ((), 0)
             });
-            assert_eq!(placed, graphics, "guides: {guides}, limit: {limit}, {left} left");
+            assert_eq!(placed, graphics, "guides: {guides}, clips: {clips}, limit: {limit}, {left} left");
         }
     }
 

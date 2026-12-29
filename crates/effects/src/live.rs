@@ -50,7 +50,7 @@ pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Opti
 
 /// [`outline_object_within`], which clips the cells of 9-slice guides or, without `clip_slices`,
 /// places each object once by them ([`Document::place_symbol_art_unclipped`]).
-fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
+pub(crate) fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
     match &n.kind {
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
@@ -66,7 +66,9 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Opt
                         return None;
                     }
                     let art = shown();
-                    if doc.symbol_slice_map(symbol, *xf).is_some_and(|map| !fits(map.most_placed(&art, doc))) {
+                    if let Some(map) = doc.symbol_slice_map(symbol, *xf)
+                        && !fits(if clip_slices { map.most_placed(&art, doc) } else { map.most_placed_unclipped(&art, doc) })
+                    {
                         return None;
                     }
                     Some(art)
@@ -81,11 +83,10 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Opt
             let reserve = |most: u64| {
                 fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count() as u64) as usize)
             };
-            let unclipped = if clip_slices { None } else { doc.symbol_slice_map(symbol, *xf) };
-            let placed = match unclipped {
-                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve),
-                Some(map) if reserve(map.most_placed_unclipped(&art, doc)) => doc.place_symbol_art_unclipped(symbol, &art, *xf),
-                Some(_) => None,
+            let placed = if clip_slices || doc.symbol_slice_map(symbol, *xf).is_none() {
+                doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve)
+            } else {
+                doc.place_symbol_art_unclipped_reserving(symbol, &art, *xf, reserve)
             };
             // Art past the most that the guides may make, or that `fits` turns down now, is not placed either.
             let Some(mut art) = placed else {
