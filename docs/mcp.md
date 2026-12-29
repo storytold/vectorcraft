@@ -12420,7 +12420,8 @@ a group around it is isolated: there it covers what is below it in the group. A 
 that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
 not for brushed strokes, pattern paints, colorized images, 3D objects and placed files, nor for a symbol that is also
 drawn in an isolated group. Several plates together and Overprint Preview show it for Multiply and Color Burn on paths, type
-and groups of them without effects or brushes. The faces
+and groups of them without effects or brushes,
+but with several plates not in a symbol that is also drawn in an isolated group. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape
