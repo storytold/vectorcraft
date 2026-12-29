@@ -110,12 +110,13 @@ impl PlacedImage {
         let ppi = d.raster_effects_ppi;
         let mut places = Vec::with_capacity(maps.len());
         for map in maps {
-            let mut place = d.reid(&art);
+            let mut place = d.reid_drawn(art.clone());
             if scale_pixels(&mut place, map.determinant().abs().sqrt(), ppi).is_none() {
                 crate::note_incomplete_effect();
                 return None;
             }
             crate::placed::place_drawn(&mut place, *map);
+            d.release_moved_connector_ends(&mut place);
             places.push(Arc::new(place));
         }
         let mut placed = if places.len() == 1 {

@@ -34,7 +34,7 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, choice, ensure_stayed_on_drawing_area, keep_aligned_in_with,
+    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, choice, ensure_stayed_on_drawing_area, keep_aligned_in_with, keep_pixel_aligned,
     keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit,
     transform_node, transform_patterns,
 };
@@ -458,8 +458,11 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         let mut items = Vec::with_capacity(xfs.len());
         for (id, xf) in &xfs {
             let mut c = d.reid_with_connectors(&n);
-            transform_node(&mut c, *xf, sc, true);
+            // Pixel-aligned shapes snap after the check of the connector ends: a connector follows the snap.
+            let sc = sc.for_edit();
+            c.transform(*xf, sc);
             d.release_moved_connector_ends(&mut c);
+            keep_pixel_aligned(&mut c, sc);
             items.push((*id, vec![c]));
         }
         let out: Vec<NodeId> = items.iter().flat_map(|(_, c)| c.iter().map(|n| n.id)).collect();

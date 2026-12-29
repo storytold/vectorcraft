@@ -1319,4 +1319,36 @@ mod tests {
         assert_eq!(beside[1], made);
         assert_eq!(drawn(&beside[2]), (outlines(&[&mask, &high]), Some(0), false, true));
     }
+
+    /// The members of a Shaper group that stay on both sides of something made are copied together: a
+    /// connector above it is attached to the copy of the member below it.
+    #[test]
+    fn a_connector_that_stays_is_attached_to_the_members_that_stay() {
+        use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+
+        let mut d = Document::new(400.0, 400.0);
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let mut square = |x: f64| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look.clone());
+        let [source, low, mid, high, made] = [0.0, 20.0, 40.0, 60.0, 80.0].map(&mut square);
+        let across = craft_geom::Vec2::new(1.0, 0.0);
+        let line = Route::Straight.path(Point::new(30.0, 5.0), Point::new(60.0, 5.0), across, -across);
+        let mut wire = Node::path(d.alloc_id(), line, look);
+        let end = |object: NodeId, port: Port| Some(Binding { object, port });
+        wire.extras_mut().connector =
+            Some(Connector { route: Route::Straight, start: end(low.id, Port::Right), end: end(high.id, Port::Left), keep_copied_route: false });
+        let mid_id = mid.id;
+        let originals = [low.id, high.id];
+        let mut shaper = Node::group(d.alloc_id(), [source, low, mid, wire, high].map(Arc::new).to_vec());
+        shaper.extras_mut().shaper = Some(Box::default());
+        let unit = shaper.id;
+        let layer = d.default_layer();
+        d.insert(layer, usize::MAX, shaper).unwrap();
+
+        let contents = unit_contents(&mut d, unit, vec![(mid_id, Some(vec![made.clone()]))]);
+        let [low, between, wire, high] = contents.as_slice() else { panic!("three members and what was made: {contents:?}") };
+        assert_eq!(*between, made);
+        assert!(!originals.contains(&low.id) && !originals.contains(&high.id), "{:?} and {:?} are copies", low.id, high.id);
+        let connector = wire.extras().connector.expect("a connector");
+        assert_eq!([connector.start, connector.end], [end(low.id, Port::Right), end(high.id, Port::Left)]);
+    }
 }

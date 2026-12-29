@@ -174,6 +174,31 @@ fn replacement_scaled_to_bounds_keeps_the_curved_connector_handles() {
     }
 }
 
+/// The squares are pixel-aligned and the connector is not. The move of the copy is no whole number of
+/// points, so the squares snap, and the connector follows them.
+#[test]
+fn a_replacement_that_snaps_to_the_pixel_grid_keeps_its_connector_attached() {
+    let mut s = session();
+    let target = square(&mut s, 440.4, 310.4);
+    let [a, b, wire] = linked_objects(&mut s);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b, wire]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [target, group]})).unwrap();
+    let replaced = ids_of(&s.execute("addon.arrange.replace", &json!({})).unwrap());
+    assert_eq!(replaced.len(), 1);
+
+    let found = attachments(&s, replaced[0]);
+    let [[Some(start), Some(end)]] = found[..] else { panic!("one connector with both ends attached: {found:?}") };
+    let doc = &s.doc().unwrap().doc;
+    for (copy, original) in [(start, a), (end, b)] {
+        let left = |id: NodeId| doc.node(id).unwrap().geometric_bounds().unwrap().x0;
+        let moved = left(copy) - left(original);
+        assert!((moved - moved.round()).abs() < 1e-6, "{copy:?} moved {moved} and is on the pixel grid");
+    }
+}
+
 #[test]
 fn object_expand_keeps_each_grid_connector_attached_to_its_own_squares() {
     let mut s = session();
@@ -258,6 +283,72 @@ fn the_connector_in_each_copy_of_expanded_brush_art_is_attached_in_that_copy() {
     let expanded = ids_of(&s.execute("object.expandBrush", &json!({"ids": [line]})).unwrap());
     assert_eq!(expanded.len(), 1);
     assert_each_has_its_own(&attachments(&s, expanded[0]));
+}
+
+/// Outline Stroke of a scatter brush on art that effects make into separate objects: a path and a compound
+/// shape under a Transform effect that scales strokes, and a path whose Rasterize image is copied.
+#[test]
+fn outlined_brush_art_stays_attached_where_effects_make_separate_objects() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let halved = || effect("distort.transform", json!({"scaleH": 50, "scaleV": 50, "strokes": true}));
+    let image = effect("rasterize", json!({"background": "white", "addAround": 20, "useDocumentResolution": false, "resolution": 72}));
+    let copied = effect("distort.transform", json!({"moveH": 700, "copies": 1}));
+    for (compound, effects) in [(false, vec![halved()]), (true, vec![halved()]), (false, vec![image, copied])] {
+        let mut s = session();
+        let ids = linked_objects(&mut s);
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Scattered", "ids": ids})).unwrap();
+        let line = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 600, "height": 600})).unwrap();
+        let mut brushed = NodeId(line["id"].as_u64().unwrap());
+        s.execute("brush.apply", &json!({"name": "Scattered", "ids": [brushed]})).unwrap();
+        let look = s.doc().unwrap().doc.node(brushed).unwrap().appearance.clone();
+        if compound {
+            let inside = square(&mut s, 100.0, 100.0);
+            s.execute("select.set", &json!({"ids": [brushed, inside]})).unwrap();
+            let shape = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+            brushed = NodeId(shape["id"].as_u64().unwrap());
+        }
+        s.edit("Effects", |d, sel| {
+            let node = d.node_mut(brushed).unwrap();
+            node.appearance = look;
+            node.appearance.effects = effects;
+            sel.set([brushed]);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.path.outlineStroke", &json!({})).unwrap();
+        let open = s.doc().unwrap();
+        let outlined = open.selection.in_paint_order(&open.doc);
+        assert_eq!(outlined.len(), 1, "compound {compound}");
+        assert_each_has_its_own(&attachments(&s, outlined[0]));
+    }
+}
+
+/// The columns and the markers of a graph are copies of a design: each has its connector attached.
+#[test]
+fn the_connector_in_each_copy_of_a_graph_design_is_attached_in_that_copy() {
+    for (kind, command) in [("column", "graph.column"), ("line", "graph.marker")] {
+        let mut s = session();
+        let ids = linked_objects(&mut s);
+        s.execute("graph.design", &json!({"new": "Links", "ids": ids})).unwrap();
+        let data = json!({"type": kind, "x": 100, "y": 100, "width": 300, "height": 200, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"});
+        let graph = NodeId(s.execute("graph.create", &data).unwrap()["id"].as_u64().unwrap());
+        s.execute(command, &json!({"id": graph, "seriesIndexes": [0], "design": "Links"})).unwrap();
+        assert_each_has_its_own(&attachments(&s, graph));
+    }
+}
+
+/// Expand of an envelope that bends the squares away from the ends of their connector leaves both ends
+/// attached to nothing.
+#[test]
+fn a_connector_bent_off_its_ports_is_loose_after_the_envelope_is_expanded() {
+    let mut s = session();
+    let ids = linked_objects(&mut s);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 40})).unwrap();
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let found = attachments(&s, NodeId(envelope["id"].as_u64().unwrap()));
+    assert_eq!(found, [[None, None]]);
 }
 
 /// Expand Appearance of two turned instances of one symbol: each connector is attached to the squares
@@ -369,7 +460,8 @@ fn expanded_blend_connectors_attach_to_the_squares_in_their_own_step_or_key() {
         assert_eq!(found.len(), 2, "one connector in the step and one in the key: {found:?}");
         assert_each_has_its_own(&found);
         let (_, ends) = attached(&s, step.id);
-        assert!(ends.iter().all(|id| doc.parent_of(*id) == Some(step.id) && doc.node(*id).unwrap().path_data().is_some()));
+        assert_eq!(ends.map(|id| doc.parent_of(id)), [Some(step.id); 2]);
+        assert_eq!(ends.map(|id| doc.node(id).unwrap().path_data().is_some()), [true; 2]);
         assert_eq!(attached(&s, key.id).1, [ids[0], ids[1]]);
     }
 }

@@ -405,7 +405,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         calls: &[".reid(_)"],
-        within: &["crates/addons/src/", "crates/engine/src/cmd/", "crates/flatten/src/", "crates/graph/src/"],
+        within: &["crates/addons/src/", "crates/effects/src/", "crates/engine/src/cmd/", "crates/flatten/src/", "crates/graph/src/"],
         tests: false,
         instead: "`Document::reid_with_connectors` for one object, `Document::reid_connector_parts` for objects copied together or `Document::reid_drawn` for art that is drawn",
         reason: "it detaches the connectors in the copy from the objects copied with them",
@@ -453,9 +453,11 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/expand.rs", function: "expand_pieces", why: "it copies the art of one path" },
-    Keep { file: "crates/flatten/src/outline.rs", function: "outline_reshaped", why: "it copies the art of one path" },
-    Keep { file: "crates/flatten/src/outline.rs", function: "outline_beside_images", why: "it copies the art of one path" },
-    Keep { file: "crates/flatten/src/outline.rs", function: "try_outline_compound_shape", why: "it copies the outline of a compound shape" },
+    Keep {
+        file: "crates/flatten/src/outline.rs",
+        function: "outline_beside_images",
+        why: "it copies the art of one path whose strokes stay strokes",
+    },
     Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
     Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
     Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },
@@ -1228,7 +1230,14 @@ mod tests {
             found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
         };
         let copy = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
-        for path in ["crates/engine/src/cmd/edit.rs", "crates/flatten/src/expand.rs", "crates/graph/src/markers.rs", "crates/addons/src/lib.rs"] {
+        let copying = [
+            "crates/engine/src/cmd/edit.rs",
+            "crates/effects/src/placed_image.rs",
+            "crates/flatten/src/expand.rs",
+            "crates/graph/src/markers.rs",
+            "crates/addons/src/lib.rs",
+        ];
+        for path in copying {
             assert_eq!(told(path, copy), [(2, ".reid(_)")], "{path}");
         }
         assert_eq!(told("crates/doc/src/document_guides.rs", copy), [(0, ""); 0], "the shared methods are in this crate");
