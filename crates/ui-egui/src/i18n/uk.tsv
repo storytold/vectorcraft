@@ -805,6 +805,12 @@ font-technology	Variable	Варіативні
 	Edit Path	Редагувати контур
 	Mask	Маска
 	Crop Marks	Мітки обрізання
+page-box	Art	Ілюстрація
+page-box	Bleed	Виліт
+page-box	Bounding Box	Обмежувальна рамка
+page-box	Crop	Обрізання
+page-box	Media	Носій
+page-box	Trim	Обрізний формат
 	Crop To	Обрізати до
 	Crystallize Tool	Інструмент «Кристалізація»
 	CSS Properties	Властивості CSS

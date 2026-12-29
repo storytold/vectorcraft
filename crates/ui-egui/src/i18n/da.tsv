@@ -5580,6 +5580,12 @@ digits	Malayalam	Malayalam
 	Live curve fitting	Kurvetilpasning undervejs
 	The document has no colour swatches.	Dokumentet har ingen farveprøver.
 	Style Name:	Typografinavn:
+page-box	Art	Grafik
+page-box	Bleed	Beskæring
+page-box	Bounding Box	Afgrænsningsboks
+page-box	Crop	Synligt sideområde
+page-box	Media	Medie
+page-box	Trim	Færdigt format
 	Crop To	Beskær til
 	e.g. 1-3, 5	f.eks. 1-3, 5
 	First Page	Første side

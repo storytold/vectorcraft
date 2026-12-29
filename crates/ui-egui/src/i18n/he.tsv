@@ -3349,6 +3349,12 @@ swatch	Copper	נחושת
 	Crop Image	חיתוך תמונה
 	Crop Marks	סימני חיתוך
 @msg	crop rectangle doesn't overlap the image	מלבן החיתוך אינו חופף לתמונה
+page-box	Art	גרפיקה
+page-box	Bleed	גלישת דפוס
+page-box	Bounding Box	תיבה תוחמת
+page-box	Crop	חיתוך
+page-box	Media	מדיה
+page-box	Trim	גודל סופי
 	Crop To	חיתוך אל
 @msg	cropTo is not a crop box	cropTo אינו תיבת חיתוך
 	Cross	צלב

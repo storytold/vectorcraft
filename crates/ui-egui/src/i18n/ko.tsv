@@ -1581,6 +1581,12 @@ antiAlias	Sharp	날카롭게
 	Create Text	텍스트 만들기
 	Created	만든 날짜
 	Created:	만든 날짜:
+page-box	Art	아트워크
+page-box	Bleed	도련
+page-box	Bounding Box	경계 상자
+page-box	Crop	자르기
+page-box	Media	미디어
+page-box	Trim	재단
 	Crop To	자르기 대상
 	Crystallize Tool	결정화 도구
 	Current Brush	현재 브러시

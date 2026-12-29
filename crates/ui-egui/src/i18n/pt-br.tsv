@@ -732,6 +732,12 @@ antiAlias	Sharp	Nítido
 	Edit Path	Editar caminho
 	Mask	Máscara
 	Crop Marks	Marcas de corte
+page-box	Art	Arte
+page-box	Bleed	Sangria
+page-box	Bounding Box	Caixa delimitadora
+page-box	Crop	Recorte
+page-box	Media	Mídia
+page-box	Trim	Aparo
 	Crop To	Recortar para
 	Crystallize Tool	Ferramenta Cristalizar
 	Current Brush	Pincel atual

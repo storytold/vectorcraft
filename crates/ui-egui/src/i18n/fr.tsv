@@ -810,6 +810,12 @@ font-technology	Variable	Variables
 	Edit Path	Modifier le tracé
 	Mask	Masque
 	Crop Marks	Traits de coupe
+page-box	Art	Illustration
+page-box	Bleed	Fond perdu
+page-box	Bounding Box	Boîte englobante
+page-box	Crop	Recadrage
+page-box	Media	Support
+page-box	Trim	Rognage
 	Crop To	Recadrer selon
 	Crystallize Tool	Outil Cristallisation
 	CSS Properties	Propriétés CSS

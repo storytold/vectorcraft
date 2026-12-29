@@ -791,6 +791,12 @@ font-technology	Variable	Variabla
 	Edit Path	Redigera bana
 	Mask	Maskera
 	Crop Marks	Skärmärken
+page-box	Art	Grafik
+page-box	Bleed	Utfall
+page-box	Bounding Box	Avgränsningsram
+page-box	Crop	Beskärning
+page-box	Media	Media
+page-box	Trim	Renskuret format
 	Crop To	Beskär till
 	Crystallize Tool	Kristalliseringsverktyg
 	CSS Properties	CSS-egenskaper

@@ -3449,6 +3449,12 @@ digits	Malayalam	Malayalam
 	Live curve fitting	Penyesuaian kurva langsung
 	The document has no colour swatches.	Dokumen tidak memiliki swatch warna.
 	Style Name:	Nama gaya:
+page-box	Art	Karya seni
+page-box	Bleed	Bleed
+page-box	Bounding Box	Kotak pembatas
+page-box	Crop	Area pangkas
+page-box	Media	Media
+page-box	Trim	Ukuran jadi
 	Crop To	Pangkas ke
 	e.g. 1-3, 5	mis. 1-3, 5
 	First Page	Halaman pertama

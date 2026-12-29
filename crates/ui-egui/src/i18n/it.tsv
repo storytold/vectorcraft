@@ -811,6 +811,12 @@ font-technology	Variable	Variabili
 	Edit Path	Modifica tracciato
 	Mask	Maschera
 	Crop Marks	Segni di ritaglio
+page-box	Art	Grafica
+page-box	Bleed	Abbondanza
+page-box	Bounding Box	Riquadro di delimitazione
+page-box	Crop	Ritaglio
+page-box	Media	Supporto
+page-box	Trim	Rifilo
 	Crop To	Ritaglia in base a
 	Crystallize Tool	Strumento Cristallizza
 	CSS Properties	Proprietà CSS

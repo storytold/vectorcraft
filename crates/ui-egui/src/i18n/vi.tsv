@@ -369,9 +369,9 @@ font-technology	Variable	Biến thiên
 	Black and White Logo	Logo đen trắng
 	Black Intensity	Cường độ đen
 	BLANK DOCUMENT PRESETS	THIẾT LẬP SẴN TÀI LIỆU TRẮNG
-	Bleed	Vùng chảy màu
-	Bleed:	Vùng chảy màu:
-	Bleeds	Vùng chảy màu
+	Bleed	Tràn lề
+	Bleed:	Tràn lề:
+	Bleeds	Tràn lề
 	Blend	Hòa trộn
 	Blend Front to Back	Hòa trộn từ trước ra sau
 	Blend Horizontally	Hòa trộn theo chiều ngang
@@ -935,6 +935,12 @@ font-technology	Variable	Biến thiên
 	Apply Color Mask	Áp dụng mặt nạ màu
 	Edit Path	Sửa đường dẫn
 	Crop Marks	Dấu cắt xén
+page-box	Art	Tác phẩm
+page-box	Bleed	Tràn lề
+page-box	Bounding Box	Hộp giới hạn
+page-box	Crop	Cắt xén
+page-box	Media	Khổ giấy
+page-box	Trim	Khổ thành phẩm
 	Crop To	Cắt xén đến
 	Crosshatch	Lưới đan
 	Crosshatch…	Lưới đan…
@@ -2463,7 +2469,7 @@ digits	Hindi	Hindi
 	Inches	Inch
 	Include Artboard Fill	Bao gồm màu tô bảng vẽ
 	Include Blacks with CMY:	Bao gồm đen với CMY:
-	Include Bleed	Bao gồm vùng chảy tràn
+	Include Bleed	Bao gồm vùng tràn lề
 	Include Cmy Blacks	Bao gồm đen CMY
 	Include CMYK PostScript in RGB Files	Bao gồm PostScript CMYK trong tệp RGB
 	Include Document Thumbnails	Bao gồm hình thu nhỏ tài liệu
@@ -2773,7 +2779,7 @@ digits	Hindi	Hindi
 	Maintain Envelope Shape	Giữ hình dạng Envelope
 	Make	Tạo
 	Make a theme on Create and save it.	Tạo một bộ màu trong mục Tạo rồi lưu lại.
-	Make all bleed settings the same	Đồng nhất tất cả cài đặt chảy tràn
+	Make all bleed settings the same	Đồng nhất tất cả cài đặt tràn lề
 	Make and Expand	Tạo và mở rộng
 	Make Clipping Mask	Tạo mặt nạ cắt
 	Make Compound Path	Tạo đường dẫn phức
@@ -2785,7 +2791,7 @@ digits	Hindi	Hindi
 	Make Pixel Perfect	Căn pixel hoàn hảo
 	Make Sides Equal	Làm các cạnh bằng nhau
 	Make Text Dynamic	Tạo văn bản động
-	Make the bleed values differ	Đặt các giá trị chảy tràn khác nhau
+	Make the bleed values differ	Đặt các giá trị tràn lề khác nhau
 	Make Visibility Dynamic	Tạo hiển thị động
 	Make with Mesh…	Tạo với lưới…
 	Make with Top Object	Tạo với đối tượng trên cùng
@@ -2799,8 +2805,8 @@ digits	Hindi	Hindi
 	Use System Defaults for Edit Original	Dùng mặc định hệ thống cho Chỉnh sửa bản gốc
 	Marker…	Ký hiệu đánh dấu…
 	Marks	Dấu in
-	Marks and Bleed	Dấu in và chảy tràn
-	Marks and Bleeds	Dấu in và chảy tràn
+	Marks and Bleed	Dấu in và tràn lề
+	Marks and Bleeds	Dấu in và tràn lề
 	Mask	Mặt nạ
 	Match User Interface Brightness	Khớp độ sáng giao diện người dùng
 	Materials…	Vật liệu…
@@ -5181,7 +5187,7 @@ mark-style	Japanese	Kiểu Nhật
 	Use Black Point Compensation	Dùng bù điểm đen
 	Use Compression	Dùng nén
 	Include Editing Data for Other Apps	Bao gồm dữ liệu chỉnh sửa cho ứng dụng khác
-	Use document bleed settings	Dùng cài đặt bleed của tài liệu
+	Use document bleed settings	Dùng cài đặt tràn lề của tài liệu
 	Use Even-Odd Fill Rule	Dùng quy tắc tô chẵn-lẻ
 	Use Japanese Crop Marks	Dùng dấu cắt kiểu Nhật
 	Use Library Item	Dùng mục thư viện
@@ -6294,8 +6300,8 @@ liquify-list-end	{0}, {1}	{0} và {1}
 @msgplural	{n} image couldn't be decoded and shows as a crossed box|{n} images couldn't be decoded and show as crossed boxes	{n} hình ảnh không thể giải mã: chúng hiển thị dưới dạng khung có dấu gạch chéo
 @msgplural	{n} linked image changed on disk: Update Links shows the new version|{n} linked images changed on disk: Update Links shows the new versions	{n} ảnh liên kết đã thay đổi trên đĩa: Cập nhật liên kết hiển thị phiên bản mới
 @msgplural	Updated {n} linked file changed on disk|Updated {n} linked files changed on disk	Đã cập nhật {n} tệp liên kết đã thay đổi trên đĩa
-@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	tài liệu đặt bleed mà tệp PDF/X này bỏ qua: hãy bật "Dùng cài đặt bleed của tài liệu"
-@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} đối tượng chạm mép xén nhưng dừng trước bleed
+@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	tài liệu đặt tràn lề mà tệp PDF/X này bỏ qua: hãy bật "Dùng cài đặt tràn lề của tài liệu"
+@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} đối tượng chạm mép xén nhưng dừng trước phần tràn lề
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	Đã xuất {what} với {n} ghi chú: {first}
 @msgplural	{n} font file is now in {folder}|{n} font files are now in {folder}	{n} tệp phông chữ hiện ở trong {folder}
 @msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	{n} tệp phông chữ hiện ở trong {folder}; {failed} không thể thêm: {reason}
