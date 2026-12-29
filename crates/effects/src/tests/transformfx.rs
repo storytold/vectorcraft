@@ -872,6 +872,8 @@ fn copies_above_stacks_each_copy_on_top_of_the_previous() {
     let exp_paths = leaves(&expanded);
     assert_eq!(exp_paths.len(), 5);
     assert_eq!(exp_paths[0].geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 100.0, 100.0));
+    let exp_widths: Vec<f64> = exp_paths.iter().map(|p| p.geometric_bounds().unwrap().width()).collect();
+    assert_eq!(exp_widths, widths, "expanded copy order matches live copy order");
 }
 
 #[test]
