@@ -855,6 +855,13 @@ fn a_clip_by_members_too_complex_to_combine_keeps_a_region() {
     assert_eq!(crate::try_whole_effects(|| clip_outline(&clip).is_some()), Err(crate::IncompleteEffect));
     assert_eq!(crate::try_whole_effects(|| crate::clips_partly(&clip)), Ok(true));
 
+    // In a group that clips by the union of its members, the overlap is combined for its own effect.
+    let mut inner = clip.clone();
+    inner.appearance.effects.push(fx("distort.transform", json!({"moveH": 30})));
+    let around = Node::group(NodeId(10), vec![Arc::new(inner)]);
+    assert!(!around.clips_by_overlap());
+    assert!(crate::clips_partly(&around));
+
     // 40 bars of each kind are in the square.
     clip.children_mut().unwrap().push(member(3, square));
     assert!(!crate::clips_partly(&clip));
