@@ -74,6 +74,7 @@ pub use envelope::{
     envelope_margin_lengths, envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size,
     warp_grid,
 };
+pub use expand::affine_near_axes;
 pub use expand::max_generated;
 #[cfg(feature = "generated-limit")]
 pub use expand::with_max_generated;

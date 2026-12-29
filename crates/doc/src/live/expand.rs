@@ -278,9 +278,14 @@ impl<'a> From<Outliner<'a>> for Hooks<'a> {
 
 /// The affine map that best matches `f` near `p` (finite differences with step `eps`).
 pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
+    affine_near_axes(f, p, eps, eps)
+}
+
+/// The affine approximation of `f` at `p` with a step for each axis.
+pub fn affine_near_axes(f: &dyn Fn(Point) -> Point, p: Point, dx: f64, dy: f64) -> Affine {
     let o = f(p);
-    let ex = (f(p + Vec2::new(eps, 0.0)) - f(p - Vec2::new(eps, 0.0))) / (2.0 * eps);
-    let ey = (f(p + Vec2::new(0.0, eps)) - f(p - Vec2::new(0.0, eps))) / (2.0 * eps);
+    let ex = (f(p + Vec2::new(dx, 0.0)) - f(p - Vec2::new(dx, 0.0))) / (2.0 * dx);
+    let ey = (f(p + Vec2::new(0.0, dy)) - f(p - Vec2::new(0.0, dy))) / (2.0 * dy);
     let lin = Affine::new([ex.x, ex.y, ey.x, ey.y, 0.0, 0.0]);
     Affine::translate(o.to_vec2()) * lin * Affine::translate(-p.to_vec2())
 }

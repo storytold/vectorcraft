@@ -2818,7 +2818,8 @@ impl Session {
         }
         let before_press = self.options_before_press_set();
         let sets_pressed = self.press_taken_by(self.tool.id());
-        self.tool.set_option(key, v);
+        let drawing = self.active.and_then(|i| self.docs.get(i)).map(|st| (&*st.doc, &st.selection));
+        self.tool.set_option_on(key, v, drawing);
         self.note_stop_pick(key, self.tool.id() == "eyedropper");
         if key == "freeformPoint" && self.tool.id() == "eyedropper" {
             self.note_freeform_point_pick(v);
@@ -2885,12 +2886,16 @@ impl Session {
         // kind puts the shape's other numbers back to that kind's, and those given with it are its.
         let first = |k: &str| k == "queue" || k == "kind";
         let ordered = || values.iter().filter(|(k, _)| first(k)).chain(values.iter().filter(|(k, _)| !first(k)));
+        let drawing = self.active.and_then(|i| self.docs.get(i)).map(|st| (&*st.doc, &st.selection));
+        let set_options = |tool: &mut dyn Tool, use_document: bool| {
+            for (k, v) in ordered() {
+                tool.set_option_on(k, v, drawing.filter(|_| use_document));
+            }
+        };
         let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
         let mut other = (!active).then(|| self.make_tool(id.unwrap_or_default()));
         let t = other.as_deref_mut().unwrap_or(self.tool.as_mut());
-        for (k, v) in ordered() {
-            t.set_option(k, v);
-        }
+        set_options(t, active);
         Self::store_tool_settings(&mut self.prefs, t, preserve_dimension_measurement);
         let mut out = t.options();
         if let Some(other) = other {
@@ -2903,9 +2908,7 @@ impl Session {
             // active tool.
             if let Some(lender) = self.lender.as_deref_mut() {
                 if lender.id() == other.id() {
-                    for (k, v) in ordered() {
-                        lender.set_option(k, v);
-                    }
+                    set_options(lender, true);
                 }
                 Self::restore_tool_settings(&self.prefs, lender);
                 if let Some(style) = lender_dimension_style {

@@ -41,10 +41,9 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
     })
 }
 
-/// Apply a point map to every anchor and handle of `n` and its descendants. Gradients (pinned
-/// first if unplaced) follow the map's affine approximation at their centre; objects without
-/// editable points (text, images, symbols, meshes, live objects) get the approximation at the
-/// centre of what they draw, with the art of symbol instances from `symbols` ([`bounds_as_whole`]).
+/// Map every anchor and handle of `n` and its descendants. Gradients are pinned first if needed
+/// and mapped by an affine approximation at their center. Objects without editable points use
+/// the approximation at the center of the art they draw, including symbol art from `symbols`.
 /// Live shapes become plain paths.
 pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point, symbols: &SymbolBoxes) {
     warp_node(n, f, None, Some(symbols));
@@ -327,12 +326,22 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
         }
         _ => {
             if let Some(b) = bounds {
-                n.transform(near(b.center()), Scaling::default().for_edit());
+                let a = if h.is_some() { near(b.center()) } else { affine_in_box(f, b) };
+                n.transform(a, Scaling::default().for_edit());
             }
             return;
         }
     }
     n.appearance.warp_gradients(&near);
+}
+
+fn affine_in_box(f: &dyn Fn(Point) -> Point, bounds: Rect) -> craft_geom::Affine {
+    // Keep samples inside each nonzero axis and avoid division by zero on a flat box.
+    let step = |size: f64| {
+        let half = size * 0.5;
+        if half > 0.0 { (size * 0.05).max(0.5).min(half) } else { 0.5 }
+    };
+    vectorcraft_doc::live::affine_near_axes(f, bounds.center(), step(bounds.width()), step(bounds.height()))
 }
 
 /// Apply a point map to every anchor and handle of `path`.
@@ -547,6 +556,39 @@ mod tests {
                 assert_eq!(room, left, "nothing is measured one by one");
             }
         }
+    }
+
+    #[test]
+    fn nested_repeats_share_the_remaining_measurement_room() {
+        use std::cell::Cell;
+        use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+        let mut d = Document::new(400.0, 200.0);
+        let art = shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0));
+        let art = Arc::new(Node::path(d.alloc_id(), art, Appearance::default_art()));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+        let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 50.0)) };
+        let instance = Node::new(d.alloc_id(), instance);
+        let mut mirror = |source, angle, center| {
+            Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { source: vec![Arc::new(source)], kind: RepeatKind::Mirror { angle, center } }))
+        };
+        let inner = mirror(instance, 90.0, Point::new(150.0, 50.0));
+        let outer = mirror(inner, 0.0, Point::new(150.0, 100.0));
+
+        // The two outer copies cost six. The four left cover only one inner repeat.
+        let mut room = 10;
+        let visits = [Cell::new(0), Cell::new(0)];
+        let left_out = |n: &Node| {
+            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                let half = usize::from((*xf * Point::ZERO).y > 100.0);
+                visits[half].set(visits[half].get() + 1);
+            }
+            false
+        };
+        assert!(bounds_drawn(&outer, &d.symbol_boxes(), &left_out, &mut room).is_some());
+        // The first inner repeat visits both copies. The second visits only its stored instance.
+        assert_eq!(visits.map(Cell::into_inner), [2, 1]);
+        assert_eq!(room, 0);
     }
 
     #[test]
