@@ -1,5 +1,6 @@
 //! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
-//! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
+//! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution,
+//! and once when images that the file shows lose a blend mode.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -50,7 +51,10 @@ pub(super) struct FlattenReport {
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
+    /// The images that lose a blend mode, for [`Which::Pixel`], whose writer tells which of them it writes.
     pub blends_lost: BlendLosses,
+    /// The objects whose images lose a blend mode, for [`Which::All`].
+    blend_sources: Vec<Source>,
     prepared_masks: HashMap<MaskContext, PreparedMask>,
     mask_order: VecDeque<MaskContext>,
     /// Whether the image of an object made from the fills and strokes of another one loses a blend mode,
@@ -65,6 +69,13 @@ struct PreparedMask {
     _source: Weak<Node>,
     art: Option<Arc<Node>>,
     losses: (u64, u64, u64),
+    /// The symbol instance that the mask was prepared in.
+    instance: Option<NodeId>,
+    /// Whether images in the mask lose a blend mode ([`FlattenReport::blend_sources`]).
+    loses_blends: bool,
+    /// Those of them made for pieces of the flattening's own, which [`FlattenReport::attribute_since`]
+    /// gives to the object around each use of the mask.
+    blend_pieces: Vec<Source>,
 }
 
 #[derive(Default)]
@@ -134,13 +145,19 @@ pub(super) struct Definition {
     pub key: (bool, String),
 }
 
-struct Reduction {
+/// The object that an image was made for.
+#[derive(Clone)]
+struct Source {
     id: NodeId,
-    name: Option<String>,
     /// `None` for an image in the layers.
     definition: Option<Definition>,
     /// The symbol instance that the image was made for, when the object is in the art of its symbol.
     instance: Option<NodeId>,
+}
+
+struct Reduction {
+    source: Source,
+    name: Option<String>,
     requested_ppi: f64,
     achieved_ppi: f64,
     /// The image size limit met, for the user.
@@ -189,6 +206,7 @@ impl FlattenReport {
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
             blends_lost: Default::default(),
+            blend_sources: vec![],
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
             split_losses: HashMap::new(),
@@ -198,28 +216,29 @@ impl FlattenReport {
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`: as
     /// [`Self::in_mask`] when it is one of `mask_definitions`. Keep decode losses under the source IDs,
     /// since a copy can lose an image that the source does not. The source definition reports
-    /// resolution reductions.
+    /// resolution reductions and lost blend modes.
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
         let definition = Definition { staged: self.staging, key: (pattern, name.to_owned()) };
         let around = self.definition.replace(definition);
-        let made = if self.mask_definitions.contains(name) { self.without_reductions(|report| report.in_mask(make)) } else { make(self) };
+        let made = if self.mask_definitions.contains(name) { self.without_sources(|report| report.in_mask(make)) } else { make(self) };
         self.definition = around;
         made
     }
 
-    /// Run `make` without recording the resolution reductions it finds.
-    pub fn without_reductions<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
-        let reductions = self.reductions.len();
+    /// Run `make` without recording the resolution reductions and the lost blend modes it finds.
+    pub fn without_sources<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let (reductions, blends) = (self.reductions.len(), self.blend_sources.len());
         let made = make(self);
         self.reductions.truncate(reductions);
+        self.blend_sources.truncate(blends);
         made
     }
 
     /// Run `make` on the art of the symbol that instance `instance` shows, made for that instance alone.
-    /// The members of the art keep their ids, which are not those of objects in the layers, so its
-    /// reductions note the instance: the outermost one, when the art shows other symbols.
+    /// The members of the art keep their ids, which are not those of objects in the layers, so the
+    /// sources it records note the instance: the outermost one, when the art shows other symbols.
     pub fn in_instance<T>(&mut self, instance: NodeId, make: impl FnOnce(&mut Self) -> T) -> T {
         let around = self.instance;
         self.instance = around.or(Some(instance));
@@ -228,11 +247,13 @@ impl FlattenReport {
         made
     }
 
-    /// Keep the reductions that `shows` returns `true` for, given the object, or the symbol instance
-    /// that its image was made for ([`Self::in_instance`]), and the symbol or pattern that it is in,
-    /// `None` for an object in the layers.
-    pub fn keep_reductions(&mut self, shows: impl Fn(NodeId, Option<&Definition>) -> bool) {
-        self.reductions.retain(|reduction| shows(reduction.instance.unwrap_or(reduction.id), reduction.definition.as_ref()));
+    /// Keep the reductions and lost blend modes that `shows` returns `true` for, given the object, or the
+    /// symbol instance that its image was made for ([`Self::in_instance`]), and the symbol or pattern
+    /// that it is in, `None` for an object in the layers.
+    pub fn keep_shown(&mut self, shows: impl Fn(NodeId, Option<&Definition>) -> bool) {
+        let shown = |source: &Source| shows(source.instance.unwrap_or(source.id), source.definition.as_ref());
+        self.reductions.retain(|reduction| shown(&reduction.source));
+        self.blend_sources.retain(shown);
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
@@ -249,7 +270,9 @@ impl FlattenReport {
     }
 
     /// Reuse the result when several separated paint parts draw the same mask. Each pass uses
-    /// fixed definitions. A result with new warnings or changed generation budget stays per use.
+    /// fixed definitions. A result with new reductions or lost images, or with a changed generation
+    /// budget, stays per use. One that loses blend modes is shared within one symbol instance, or
+    /// outside all of them.
     pub fn prepare_mask(&mut self, mask: &OpacityMask, make: impl FnOnce(&mut Self) -> Option<Node>) -> Option<Arc<Node>> {
         let with_visibility = |art| Arc::new(Node { visible: mask.art.visible, ..art });
         if vectorcraft_doc::live::copy_room_limited() {
@@ -257,23 +280,37 @@ impl FlattenReport {
         }
         let work = super::effects::raster_staging_work();
         let key = (mask.id(), self.groups_live, self.keeps_live, self.art_left, work);
-        if let Some(prepared) = self.prepared_masks.get(&key) {
+        if let Some(prepared) = self.prepared_masks.get(&key).filter(|prepared| !prepared.loses_blends || prepared.instance == self.instance) {
             super::effects::replay_raster_staging_losses(prepared.losses);
+            self.blend_sources.extend_from_slice(&prepared.blend_pieces);
             return prepared.art.clone();
         }
-        let before = (self.checkpoint(), self.art_left, work);
+        let before = (self.reductions.len(), self.lost.len(), self.art_left, work);
+        let blends = self.blend_sources.len();
         let losses = super::effects::raster_staging_losses();
         let art = self.in_mask(make).map(with_visibility);
-        if before == (self.checkpoint(), self.art_left, super::effects::raster_staging_work()) && !vectorcraft_doc::cancel::is_cancelled() {
-            if self.mask_order.len() == 256
+        let after = (self.reductions.len(), self.lost.len(), self.art_left, super::effects::raster_staging_work());
+        if before == after && !vectorcraft_doc::cancel::is_cancelled() {
+            // A mask prepared for another instance makes way for this one, in its place in the order.
+            let known = self.prepared_masks.contains_key(&key);
+            if !known
+                && self.mask_order.len() == 256
                 && let Some(oldest) = self.mask_order.pop_front()
             {
                 self.prepared_masks.remove(&oldest);
             }
             let after = super::effects::raster_staging_losses();
             let losses = (after.0.saturating_sub(losses.0), after.1.saturating_sub(losses.1), after.2.saturating_sub(losses.2));
-            self.prepared_masks.insert(key, PreparedMask { _source: Arc::downgrade(&mask.art), art: art.clone(), losses });
-            self.mask_order.push_back(key);
+            let made = self.blend_sources.get(blends..).unwrap_or_default();
+            let (loses_blends, first_new_id) = (!made.is_empty(), self.first_new_id);
+            let is_piece = |source: &&Source| source.id.0 >= first_new_id || source.instance.is_some_and(|id| id.0 >= first_new_id);
+            let blend_pieces = made.iter().filter(is_piece).cloned().collect();
+            let instance = self.instance;
+            let prepared = PreparedMask { _source: Arc::downgrade(&mask.art), art: art.clone(), losses, instance, loses_blends, blend_pieces };
+            self.prepared_masks.insert(key, prepared);
+            if !known {
+                self.mask_order.push_back(key);
+            }
         }
         art
     }
@@ -297,7 +334,7 @@ impl FlattenReport {
         let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
         if track_blends && inputs.iter().any(|key| self.blends_lost.contains_key(key)) {
             for image in images {
-                self.record_blend_loss(doc, image);
+                self.record_blend_loss(doc, source, image);
             }
         }
         let Some(report) = &mut self.svg_previews else { return };
@@ -329,7 +366,22 @@ impl FlattenReport {
         }
     }
 
-    pub fn record_blend_loss(&mut self, doc: &Document, image: &Node) {
+    /// The source of an image made for `id` where the flattening is now.
+    fn source(&self, id: NodeId) -> Source {
+        Source { id, definition: self.definition.clone(), instance: self.instance }
+    }
+
+    /// Note that the images in `image` (made in `doc` for `original`) lose a blend mode.
+    pub fn record_blend_loss(&mut self, doc: &Document, original: &Node, image: &Node) {
+        if self.which == Which::All {
+            let mut holds_image = false;
+            image.walk(&mut |n| holds_image |= matches!(n.kind, NodeKind::Image(_)));
+            if holds_image {
+                let source = self.source(original.id);
+                self.blend_sources.push(source);
+            }
+            return;
+        }
         image.walk(&mut |n| {
             if let NodeKind::Image(im) = &n.kind
                 && let Some(blob) = doc.image_blob(im)
@@ -367,9 +419,8 @@ impl FlattenReport {
             let achieved_ppi = 72.0 / a.hypot(b);
             let requested_ppi = super::image_scale(doc, original) * 72.0;
             if achieved_ppi + 1e-6 < requested_ppi {
-                let (id, name) = (original.id, original.name.clone());
-                let (definition, instance) = (self.definition.clone(), self.instance);
-                self.reductions.push(Reduction { id, name, definition, instance, requested_ppi, achieved_ppi, limit: limit_met(image) });
+                let (source, name) = (self.source(original.id), original.name.clone());
+                self.reductions.push(Reduction { source, name, requested_ppi, achieved_ppi, limit: limit_met(image) });
             }
         }
     }
@@ -383,28 +434,39 @@ impl FlattenReport {
         }
     }
 
-    /// How many reductions and objects with lost images are recorded.
-    pub fn checkpoint(&self) -> (usize, usize) {
-        (self.reductions.len(), self.lost.len())
+    /// How many reductions, objects with lost images and lost blend modes are recorded.
+    pub fn checkpoint(&self) -> (usize, usize, usize) {
+        (self.reductions.len(), self.lost.len(), self.blend_sources.len())
     }
 
-    /// Give the reductions and lost images recorded since `checkpoint` on pieces the flattening
-    /// made to `original`, a document object (the innermost one, as the walk returns from it). A
-    /// reduction on a piece with the id of `original` but no name takes its name. So do the symbol
-    /// instances that the reductions note, when `original` is not in the art of one.
-    pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
+    /// Give the reductions, lost images and lost blend modes recorded since `checkpoint` on pieces the
+    /// flattening made to `original`, a document object (the innermost one, as the walk returns from
+    /// it). A reduction on a piece with the id of `original` but no name takes its name. The symbol
+    /// instances that the reductions and lost blend modes note become `original` too, when it is not in
+    /// the art of one.
+    pub fn attribute_since(&mut self, (reductions, lost, blends): (usize, usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
             return;
         }
         let around_instances = self.instance.is_none();
-        for reduction in self.reductions.iter_mut().skip(reductions) {
-            if around_instances && reduction.instance.is_some_and(|id| id.0 >= first_new_id) {
-                reduction.instance = Some(original.id);
+        let attribute_instance = |source: &mut Source| {
+            if around_instances && source.instance.is_some_and(|id| id.0 >= first_new_id) {
+                source.instance = Some(original.id);
             }
-            if reduction.id.0 >= first_new_id || (reduction.id == original.id && reduction.name.is_none()) {
-                reduction.id = original.id;
+        };
+        for reduction in self.reductions.iter_mut().skip(reductions) {
+            attribute_instance(&mut reduction.source);
+            let id = &mut reduction.source.id;
+            if id.0 >= first_new_id || (*id == original.id && reduction.name.is_none()) {
+                *id = original.id;
                 reduction.name.clone_from(&original.name);
+            }
+        }
+        for source in self.blend_sources.iter_mut().skip(blends) {
+            attribute_instance(source);
+            if source.id.0 >= first_new_id {
+                source.id = original.id;
             }
         }
         for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| id.0 >= first_new_id) {
@@ -417,7 +479,7 @@ impl FlattenReport {
     pub fn warnings(self) -> Vec<String> {
         let mut lowest: Vec<Reduction> = vec![];
         for reduction in self.reductions {
-            if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id) {
+            if let Some(existing) = lowest.iter_mut().find(|r| r.source.id == reduction.source.id) {
                 if reduction.share() < existing.share() {
                     *existing = reduction;
                 }
@@ -429,14 +491,15 @@ impl FlattenReport {
             .into_iter()
             .map(|r| {
                 // The id and the name are one value of the message, so a catalog can match it.
+                let id = r.source.id.0;
                 let object = match r.name {
-                    Some(name) => format!("{} ({name})", r.id.0),
-                    None => r.id.0.to_string(),
+                    Some(name) => format!("{id} ({name})"),
+                    None => id.to_string(),
                 };
                 let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
             })
-            .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
+            .chain((!self.blend_sources.is_empty()).then(|| super::BLENDS_LOST.to_string()))
             .collect()
     }
 }
@@ -596,7 +659,7 @@ mod tests {
         let mut report = FlattenReport::new(Which::All, &doc);
 
         report.record(&doc, &generated, &image(36.0));
-        report.attribute_since((0, 0), original);
+        report.attribute_since((0, 0, 0), original);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
@@ -616,7 +679,7 @@ mod tests {
 
         report.record(&doc, &other, &image(150.0));
         report.record(&doc, &Node::group(id, vec![]), &image(72.0));
-        report.attribute_since((0, 0), &original);
+        report.attribute_since((0, 0, 0), &original);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
@@ -635,15 +698,49 @@ mod tests {
         let generated = NodeId(doc.peek_next_id());
         report.in_instance(generated, |report| {
             report.in_instance(NodeId(generated.0 + 1), |report| report.record(&doc, &member, &image(36.0)));
-            report.attribute_since((0, 0), &member);
+            report.attribute_since((0, 0, 0), &member);
         });
-        report.attribute_since((0, 0), &object);
+        report.attribute_since((0, 0, 0), &object);
 
-        report.keep_reductions(|id, definition| id == object.id && definition.is_none());
+        report.keep_shown(|id, definition| id == object.id && definition.is_none());
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains(&format!("object {}:", member.id.0)), "{warnings:?}");
+    }
+
+    /// An image for a piece of a shared mask counts for each object that uses the mask, and the mask is
+    /// prepared again in a symbol instance.
+    #[test]
+    fn a_shared_mask_that_loses_a_blend_mode_counts_for_each_object() {
+        let mut doc = Document::new(100.0, 100.0);
+        let [first, second] = [(); 2].map(|()| Node::group(doc.alloc_id(), vec![]));
+        let mask = OpacityMask::new(Node::group(doc.alloc_id(), vec![]), true);
+        let piece = Node::group(NodeId(doc.peek_next_id()), vec![]);
+        let mut report = FlattenReport::new(Which::All, &doc);
+
+        let start = report.checkpoint();
+        report.prepare_mask(&mask, |report| {
+            report.record_blend_loss(&doc, &piece, &image(72.0));
+            Some(Node::group(NodeId(900), vec![]))
+        });
+        report.attribute_since(start, &first);
+        let start = report.checkpoint();
+        report.prepare_mask(&mask, |_| panic!("the mask is shared outside symbol instances"));
+        report.attribute_since(start, &second);
+        let mut prepared = 0;
+        report.in_instance(first.id, |report| {
+            for _ in 0..2 {
+                report.prepare_mask(&mask, |_| {
+                    prepared += 1;
+                    None
+                });
+            }
+        });
+        assert_eq!(prepared, 1, "the uses in one instance share the mask");
+
+        report.keep_shown(|id, _| id == second.id);
+        assert_eq!(report.warnings(), [super::super::BLENDS_LOST]);
     }
 
     #[test]

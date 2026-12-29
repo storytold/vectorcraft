@@ -687,6 +687,87 @@ fn pdf_resolution_cap_names_only_the_strips_inside_the_clipping_path() {
     }
 }
 
+/// A clipping path's pattern counts on the artboard where the visible path paints.
+#[test]
+fn pdf_resolution_cap_names_the_pattern_of_a_clipping_path_only_when_the_path_is_visible() {
+    use vectorcraft_doc::PatternDef;
+
+    for (visible, by, artboard, shown) in [(true, 0, 0, true), (false, 0, 0, false), (true, 200, 0, false), (true, 200, 1, true)] {
+        let mut d = two_wide_artboards();
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+        let id = strip.id;
+        let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Strip", vec![Arc::new(strip)]) });
+        let mut clip = rect(&mut d, tile, Color::BLACK);
+        let paint = Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+        clip.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        clip.visible = visible;
+        if by != 0 {
+            clip.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveV": by}), visible: true }];
+        }
+        let member = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        add(&mut d, group);
+        assert_eq!(capped_objects(&d, &[artboard], [id]), [shown], "a clipping path moved by {by} pt, visible {visible}, on artboard {artboard}");
+    }
+}
+
+/// An object that a Transform effect moves from one artboard to another shows on the second one only.
+#[test]
+fn pdf_resolution_cap_names_a_moved_object_only_on_the_artboard_it_moves_to() {
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true };
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveV": 200}), visible: true };
+    for (what, own, around) in [
+        ("moved and blurred", vec![moved.clone(), hard_blur()], None),
+        ("moved as an image", vec![rasterize, moved.clone()], None),
+        ("in a moved group", vec![hard_blur()], Some(moved)),
+    ] {
+        let mut d = two_wide_artboards();
+        let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+        strip.appearance.effects = own;
+        let id = strip.id;
+        let mut outer = id;
+        if let Some(moved) = around {
+            strip = with(Node::group(d.alloc_id(), vec![Arc::new(strip)]), moved);
+            outer = strip.id;
+        }
+        add(&mut d, strip);
+        // Each artboard shows an object of its own.
+        for y in [60.0, 260.0] {
+            let beside = rect(&mut d, Rect::new(20.0, y, 40.0, y + 20.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        // The image of a member can be named by the group that moves it.
+        let named = [0, 1].map(|artboard| capped_objects(&d, &[artboard], [id, outer]).contains(&true));
+        assert_eq!(named, [false, true], "{what}");
+    }
+}
+
+/// A clip group shows its members where its effects put the clipping path, if any of it remains.
+#[test]
+fn pdf_resolution_cap_names_the_members_of_a_clip_group_only_inside_its_moved_clipping_path() {
+    for (y, effect, params, shown) in [
+        (20.0, "distort.transform", json!({"moveV": 0}), [true, false]),
+        (20.0, "distort.transform", json!({"moveV": 200}), [false, false]),
+        (220.0, "distort.transform", json!({"moveV": 200}), [false, true]),
+        (20.0, "path.offsetPath", json!({"offset": -60}), [false, false]),
+    ] {
+        let mut d = two_wide_artboards();
+        let mut clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 100.0), Color::BLACK);
+        clip.appearance.effects = vec![Effect { id: effect.into(), params: params.clone(), visible: true }];
+        let strip = with(rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK), hard_blur());
+        let id = strip.id;
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(strip)], clip: true });
+        add(&mut d, group);
+        for y in [60.0, 260.0] {
+            let beside = rect(&mut d, Rect::new(20.0, y, 40.0, y + 20.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        let named = [0, 1].map(|artboard| capped_objects(&d, &[artboard], [id]) == [true]);
+        assert_eq!(named, shown, "a strip at {y} pt and a clipping path with {effect} {params}");
+    }
+}
+
 /// What draws the symbol of a placed file ([`placed_strip_is_named`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PlacedUse {

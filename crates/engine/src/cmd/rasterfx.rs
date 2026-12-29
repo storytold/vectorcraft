@@ -1990,7 +1990,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
             && faces
             && (mixes_blends(n) || loses_inner_glow(n))
         {
-            report.record_blend_loss(out, art);
+            report.record_blend_loss(out, n, art);
         }
         return Some(prepared.unwrap_or(g));
     }
@@ -2031,7 +2031,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         // An image with a blend mode of its own keeps it ([`replace_with_image`]).
         v.blend = row_blend(n).filter(|_| image.blend == BlendMode::Normal).unwrap_or(v.blend);
         if report.split_losses.remove(&n.id).unwrap_or_else(|| image_loses_blend(n) || members_lose_blend(out, n)) {
-            report.record_blend_loss(out, &image);
+            report.record_blend_loss(out, n, &image);
         }
         replace_with_image(v, image)
     };
@@ -2241,7 +2241,7 @@ fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenR
     let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
     report.record_lost(n, undecoded);
     if members_lose_blend(out, n) {
-        report.record_blend_loss(out, &image);
+        report.record_blend_loss(out, n, &image);
     }
     // The placements share one image: its resolution is the first one's.
     let first = match &image.kind {
@@ -2250,7 +2250,7 @@ fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenR
     };
     report.record(out, n, first);
     if image_loses_blend(n) {
-        report.record_blend_loss(out, &image);
+        report.record_blend_loss(out, n, &image);
     }
     vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
         if let NodeKind::Image(im) = &n.kind
@@ -2371,7 +2371,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
     }
 
     /// The art `art` of the definition `name`, prepared by `make`. Only the `first` definition of a name
-    /// is drawn, so the others report no resolution reductions.
+    /// is drawn, so the others report no resolution reductions and no lost blend modes.
     fn prepared(
         out: &mut Document,
         report: &mut FlattenReport,
@@ -2380,7 +2380,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         make: Prepare,
     ) -> Option<Node> {
         let mut made = |report: &mut FlattenReport| report.in_definition(pattern, name, |report| make(out, art, report));
-        if *first { made(report) } else { report.without_reductions(made) }
+        if *first { made(report) } else { report.without_sources(made) }
     }
 
     let (mut symbol_names, mut pattern_names) = (HashSet::new(), HashSet::new());
@@ -2631,13 +2631,13 @@ pub fn export_pdf_with_report(
     export_pdf_noting(doc, opts).map(|(r, _)| r)
 }
 
-/// Keep in `report` the resolution reductions of the images that the pages of a PDF with `opts` show:
-/// those of objects on the pages, and those in the symbols and patterns that the pages of `written`
-/// use. `written` is `doc` with its raster effects as images. An image that staging made for a symbol
-/// or pattern can be drawn into another image, so it counts when the pages of `doc` use that symbol or
-/// pattern. An image made for a symbol instance that has raster effects of its own counts when the pages
-/// show the instance. An object that is not in the trees of `doc` counts wherever it is.
-fn keep_written_reductions(
+/// Keep in `report` the resolution reductions and lost blend modes of the images that the pages of a PDF
+/// with `opts` show: those of objects on the pages, and those in the symbols and patterns that the pages
+/// of `written` use. `written` is `doc` with its raster effects as images. An image that staging made for
+/// a symbol or pattern can be drawn into another image, so it counts when the pages of `doc` use that
+/// symbol or pattern. An image made for a symbol instance that has raster effects of its own counts when
+/// the pages show the instance. An object that is not in the trees of `doc` counts wherever it is.
+fn keep_shown_warnings(
     report: &mut FlattenReport,
     doc: &Document,
     written: &Document,
@@ -2660,7 +2660,7 @@ fn keep_written_reductions(
     let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
     let (in_layers, on_pages) = (OnceCell::new(), OnceCell::new());
     let shown_ids = || &drawn_ids(art_before()) | &drawn_ids(art_after());
-    report.keep_reductions(|id, definition| match definition {
+    report.keep_shown(|id, definition| match definition {
         Some(made) if made.staged => used_before.get_or_init(|| drawn_definitions(art_before())).contains(&made.key),
         Some(made) => used_after.get_or_init(|| drawn_definitions(art_after())).contains(&made.key),
         None => !in_layers.get_or_init(|| ids_with_masks(doc)).contains(&id) || on_pages.get_or_init(shown_ids).contains(&id),
@@ -2683,7 +2683,7 @@ pub(super) fn export_pdf_noting(
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let written = flat.as_ref().unwrap_or(doc);
     let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
-    keep_written_reductions(&mut report, doc, written, opts)?;
+    keep_shown_warnings(&mut report, doc, written, opts)?;
     exported.warnings.extend(report.warnings());
     let warning = effects::stroke::STROKE_OUTLINE_LOBES;
     if fallback && !exported.warnings.iter().any(|w| w == warning) {

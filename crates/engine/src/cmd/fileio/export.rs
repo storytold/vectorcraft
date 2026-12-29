@@ -368,8 +368,34 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     Some(Arc::new(copy))
 }
 
-/// [`resource_reference_art`] without the disabled opacity masks in it, and without the hidden objects
-/// in the art of the others. The root of a mask's art shows also when it is hidden.
+/// `node` with an empty hidden group in place of each hidden clipping path in its ordinary groups and
+/// layers. Such a path clips and draws nothing. `None` when it holds none.
+fn without_hidden_clips(node: &Node) -> Option<Node> {
+    if !matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+        return None;
+    }
+    let clip = node.clipping_path().filter(|clip| !clip.visible).and(node.clipping_path_index());
+    let mut out: Option<Node> = None;
+    for (i, child) in node.children()?.iter().enumerate() {
+        let changed = if clip == Some(i) {
+            let mut empty = Node::group(child.id, vec![]);
+            empty.visible = false;
+            Some(empty)
+        } else {
+            without_hidden_clips(child)
+        };
+        if let Some(changed) = changed
+            && let Some(slot) = out.get_or_insert_with(|| node.clone()).children_mut().and_then(|children| children.get_mut(i))
+        {
+            *slot = Arc::new(changed);
+        }
+    }
+    out
+}
+
+/// [`resource_reference_art`] without the disabled opacity masks and the hidden clipping paths in it,
+/// and without the hidden objects in the art of the other masks. The root of a mask's art shows also
+/// when it is hidden.
 fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
     fn has_mask(n: &Node) -> bool {
         n.extras().mask.is_some() || n.children().is_some_and(|ch| ch.iter().any(|c| has_mask(c)))
@@ -391,12 +417,17 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
         n.children_mut().into_iter().flatten().for_each(show_masks);
     }
     let mut shown = resource_reference_art(node, hidden)?;
+    if hidden != HiddenArtwork::Included
+        && let Some(changed) = without_hidden_clips(&shown)
+    {
+        shown = Arc::new(changed);
+    }
     show_masks(&mut shown);
     Some(shown)
 }
 
 /// `doc` with the art over `regions` that `hidden` lets the file hold. An empty region list includes
-/// the whole document. Clipping paths stay with their groups, and disabled opacity masks come off.
+/// the whole document. Visible clipping paths stay with their groups, and disabled opacity masks come off.
 /// The symbols and patterns keep the art that the file can show.
 pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> Document {
     let shown = |art: &[Arc<Node>]| -> Vec<Arc<Node>> { art.iter().filter_map(|n| shown_node(n, hidden)).collect() };
@@ -1287,17 +1318,24 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
     if prepare_raster_effects { raster_art_over_any(doc, regions) } else { Cow::Owned(art_over_any(doc, regions)) }
 }
 
-/// The parts of `regions` in the box of the clipping path `clip`. `None` when its stored shape does not
-/// give that box: for type, a group or a live object, and for a path with effects, which can reshape it.
+/// The parts of `regions` in the box of the clipping path `clip`, where its effects draw it. An empty
+/// list means the clip excludes all of `regions`. `None` for type, a group or a live object.
 fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Option<Vec<craft_geom::Rect>> {
-    let mut plain = true;
+    let (mut paths, mut plain) = (true, true);
     clip.walk(&mut |n| {
         let look = &n.appearance;
-        plain &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-            && look.effects.is_empty()
-            && look.items.iter().all(|i| i.effects().is_empty());
+        paths &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        plain &= look.effects.is_empty() && look.items.iter().all(|i| i.effects().is_empty());
     });
-    let shape = clip.visual_bounds_with(symbols).filter(|_| plain)?;
+    if !paths {
+        return None;
+    }
+    let shape = if plain {
+        clip.visual_bounds_with(symbols)
+    } else {
+        vectorcraft_render::effects::clip_outline(clip).map(|(outline, _)| kurbo::Shape::bounding_box(&outline))
+    };
+    let Some(shape) = shape else { return Some(vec![]) };
     let meets = |r: &&craft_geom::Rect| shape.x0 <= r.x1 && r.x0 <= shape.x1 && shape.y0 <= r.y1 && r.y0 <= shape.y1;
     Some(regions.iter().filter(meets).map(|r| r.intersect(shape)).collect())
 }
@@ -1324,7 +1362,16 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             }
             ArtboardCrop::Artwork | ArtboardCrop::Shown => false,
         };
+        if matches!(crop, ArtboardCrop::Shown) && reshaped(n) {
+            return renderer.effect_bounds(symbols, n).is_none_or(brushed) || painted();
+        }
         n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared()
+    }
+    /// Whether geometry effects can draw `n` elsewhere than its own bounds. A clip group without effects of
+    /// its own keeps the region that its clipping path gives, and its members are looked at one by one.
+    fn reshaped(n: &Node) -> bool {
+        use vectorcraft_render::effects::{has_geometry, needs_reshaping};
+        if n.clips() { has_geometry(&n.appearance.effects) } else { needs_reshaping(n) }
     }
     fn kept(
         n: &Arc<Node>,
@@ -1333,6 +1380,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         renderer: &mut vectorcraft_render::Renderer,
         crop: ArtboardCrop,
     ) -> Option<Arc<Node>> {
+        if matches!(crop, ArtboardCrop::Shown) && regions.is_empty() {
+            return None;
+        }
         // Preserve the members that feed a container's own paint or effects, even if a member
         // alone would miss the artboard. A layer without its own paint keeps its name when empty.
         // The leading members that `Node::editing_children` passes over (a Shaper group's source
@@ -1351,8 +1401,13 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             // A clip group shows its members inside its clipping path only.
             let inside = clip.and_then(|at| clipped_regions(children.get(at)?, symbols, regions));
             // The paint of a clipping path can reach past it, as a brush stroke does, and is masked too.
-            let painted =
-                clip.and_then(|at| children.get(at)).is_some_and(|path| path.appearance.items.iter().any(vectorcraft_render::effects::paints));
+            let painted = clip.and_then(|at| children.get_mut(at)).is_some_and(|path| {
+                if path.visible && !reaches(path, symbols, regions, renderer, crop) {
+                    // Zero opacity keeps the clipping geometry and excludes the path's paint.
+                    Arc::make_mut(path).opacity = 0.0;
+                }
+                path.visible && (path.opacity > 0.0 || path.opacity.is_nan()) && path.appearance.items.iter().any(vectorcraft_render::effects::paints)
+            });
             let masked = if painted { regions } else { inside.as_deref().unwrap_or(regions) };
             let regions = inside.as_deref().unwrap_or(regions);
             *children = children
@@ -1400,7 +1455,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
 
 /// A Transform effect moves the mask of its object along, so the mask art of an object that it brings
 /// onto the artboard counts although it lies beside the artboard itself. The mask of a clip group shows
-/// past the clipping path where that path paints, and only inside it otherwise.
+/// past the clipping path when the path paints on the artboard, and only inside it otherwise.
 #[test]
 fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths() {
     use craft_geom::{Rect, shapes};
@@ -1425,10 +1480,19 @@ fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths()
     moved.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": -180}), visible: true }];
     assert!(mask_counts(doc, moved, 205.0), "the mask of an object that an effect moves onto the artboard");
 
-    for (paint, counts) in [(Paint::solid(Color::BLACK), true), (Paint::None, false)] {
+    for (paint, visible, by, counts) in [
+        (Paint::solid(Color::BLACK), true, 0, true),
+        (Paint::None, true, 0, false),
+        (Paint::solid(Color::BLACK), false, 0, false),
+        (Paint::solid(Color::BLACK), true, 200, false),
+    ] {
         let mut doc = Document::new(100.0, 100.0);
-        let what = format!("a clipping path with {paint:?}");
-        let clip = square(&mut doc, 10.0, Appearance::basic(paint, Paint::None, 0.0));
+        let what = format!("a clipping path with {paint:?}, visible {visible}, moved by {by} pt");
+        let mut clip = square(&mut doc, 10.0, Appearance::basic(paint, Paint::None, 0.0));
+        clip.visible = visible;
+        if by != 0 {
+            clip.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true }];
+        }
         let member = square(&mut doc, 12.0, black());
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
         assert_eq!(mask_counts(doc, group, 60.0), counts, "{what}");
