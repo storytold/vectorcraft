@@ -2598,6 +2598,9 @@ and recoloring edits resolve the same paint kind and rank in each frame. Frames 
 are skipped; without alignment, literal indexes require that row in every frame. Width profile and weight-step
 commands use the active or top stroke and reject explicit `item` and `aligned` parameters. During opacity-mask editing, implicit transparency
 controls address the masked object. Defaults-only appearance sampling leaves selected frames unchanged.
+With `fitGradient: true`, `paint.setFill` and `paint.setStroke` fit an explicit gradient to each target and remember
+its direction, aspect and relative focal point for new artwork. This option uses the default object span.
+
 An opacity-only `paint.setFill` or `paint.setStroke` reports only the paths with a row that takes the opacity as
 `objects`; paths without that row are skipped, and a request with no such path is refused.
 For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient once across the targeted type paths'

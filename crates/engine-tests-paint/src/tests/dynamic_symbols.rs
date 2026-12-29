@@ -1479,6 +1479,25 @@ fn the_fill_and_stroke_proxies_show_the_picked_object() {
     assert_eq!(proxy_colors(&mut s), (Some("#0000ff".into()), None));
 }
 
+#[test]
+fn a_fitted_gradient_uses_the_picked_symbol_parts_bounds() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let d = &s.doc().unwrap().doc;
+    let instance = d.node(inst).unwrap();
+    let vectorcraft_doc::NodeKind::SymbolInstance { symbol, .. } = &instance.kind else { panic!("expected a symbol instance") };
+    let art = &d.symbol(symbol).unwrap().art;
+    let center = vectorcraft_doc::symbol_overrides::part(art, &[1]).unwrap().geometric_bounds().unwrap().center();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("paint.setFill", &json!({"fitGradient": true, "gradient": {"kind": "radial", "start": [400, 500], "end": [400, 510], "aspect": 65}}))
+        .unwrap();
+    let picked = node(&s, inst);
+    let Some(Paint::Gradient(g)) = &picked.extras().symbol_overrides[0].fill else { panic!("expected a gradient fill override") };
+    let geom = g.geom.unwrap();
+    assert!(geom.start.distance(center) < 1e-9, "{geom:?}");
+    assert!((geom.aspect - 0.65).abs() < 1e-9 && (geom.angle_deg() + 90.0).abs() < 1e-9, "{geom:?}");
+}
+
 /// With an object of a dynamic symbol instance picked and the Live Paint Bucket active, the stroke
 /// weight commands step the weight the bucket paints with and leave the instance as it is.
 #[test]
