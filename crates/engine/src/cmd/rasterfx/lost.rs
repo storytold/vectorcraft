@@ -1,6 +1,6 @@
 //! The images that raster effects were drawn as images without, as they failed to decode or the
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
-//! misses one of them.
+//! misses one of them. Also the images of raster effects that lose a blend mode.
 
 use std::collections::HashSet;
 
@@ -9,12 +9,12 @@ use vectorcraft_doc::{Document, ImageBlob, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::FlattenReport;
-use super::{Result, UNDECODED, Which, imaged};
+use super::{BlendLosses, Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::HiddenArtwork;
 use crate::cmd::fonts::{PrintedImage, exported_art};
 
-/// The images left out while the raster effects of the document were rendered: those that
-/// [`vectorcraft_render::decode_failures`] counts.
+/// The images left out while the raster effects of the document were rendered, those that
+/// [`vectorcraft_render::decode_failures`] counts, and the images of effects that lose a blend mode.
 #[derive(Default)]
 pub(in crate::cmd) struct LostImages {
     /// Whether any image was left out.
@@ -26,6 +26,8 @@ pub(in crate::cmd) struct LostImages {
     by_object: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     staged_images: Vec<ImageBlob>,
+    /// The images of effects that lose a blend mode.
+    pub blends_lost: BlendLosses,
 }
 
 impl LostImages {
@@ -37,6 +39,7 @@ impl LostImages {
             which: Some(report.which),
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
+            blends_lost: report.blends_lost.clone(),
         }
     }
 
@@ -148,7 +151,7 @@ mod tests {
         doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
         let piece = NodeId(doc.peek_next_id());
         for (which, count) in [(Which::Pixel { cmyk: false, filters: true }, 0), (Which::All, 1)] {
-            let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
+            let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], ..Default::default() };
             let mut warnings = vec![];
             lost.note_over(&doc, None, HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings.len(), count, "{warnings:?}");
@@ -185,7 +188,7 @@ mod tests {
     /// The warnings of an export of `doc` that lost an image in a piece the flattening made.
     fn noted(doc: &Document, which: Which, omit_masks: bool) -> Vec<String> {
         let piece = NodeId(doc.peek_next_id());
-        let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
+        let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], ..Default::default() };
         let mut warnings = vec![];
         lost.note_over(doc, None, HiddenArtwork::Omitted, omit_masks, &mut warnings);
         warnings
@@ -216,7 +219,7 @@ mod tests {
                     doc.node_mut(id).unwrap().appearance.effects.push(radial());
                 }
                 for which in [TINY, Which::Pixel { cmyk: false, filters: true }, Which::All] {
-                    let lost = LostImages { any: true, which: Some(which), by_object: vec![(id, DecodeFailures::default())], staged_images: vec![] };
+                    let lost = LostImages { any: true, which: Some(which), by_object: vec![(id, DecodeFailures::default())], ..Default::default() };
                     for board in 0..2 {
                         let mut warnings = vec![];
                         lost.note_over(&doc, Some(&[doc.artboards[board].rect]), HiddenArtwork::Omitted, false, &mut warnings);

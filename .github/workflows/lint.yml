@@ -51,3 +51,4 @@ jobs:
         **/fixtures/**
         crates/*/fuzz/fuzz_targets/**
         crates/plugins/example-panel/**
+        packaging/stage-rustc.rs

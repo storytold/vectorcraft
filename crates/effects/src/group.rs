@@ -4283,7 +4283,8 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// row makes hidden paint, as [`evaluate_container_rows`] says.
 /// Returns `None` if the rows exceed the generation budget or a Transform effect copies the container.
 pub fn evaluate_container_with_paint_budget(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    evaluate_container_carrying(doc, n, None, paints_when_shown, true).map(|(art, _)| art)
+    // The rows left out are dropped, so a stroke of no weight whose effects draw is one to keep.
+    evaluate_container_carrying(doc, n, None, |i| paints_when_shown(i) || draws(i), true).map(|(art, _)| art)
 }
 
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at

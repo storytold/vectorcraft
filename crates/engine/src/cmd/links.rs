@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -6237,6 +6237,9 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     drop(doc);
+    // Placed documents whose art a fill or stroke of a group around them would paint.
+    let mut left: Vec<NodeId> = vec![];
+    let mut painted_over = false;
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
@@ -6265,6 +6268,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                         store_image(d, &img.key, img.blob, false);
                     }
                 }
+                // A placed document in a clipping path keeps its frame as the clipping region.
+                let reshaped: Vec<_> = documents.iter().copied().filter(|id| !d.stored_in_clipping_path(*id)).collect();
+                let limit = vectorcraft_doc::live::max_generated();
+                let kept = vectorcraft_flatten::own_paint::before_leaving(d, &reshaped, limit)?;
+                painted_over = vectorcraft_flatten::own_paint::before_stored_targets(d, &reshaped, limit);
+                (left, documents) = documents.iter().partition(|id| kept.contains(*id));
+                if !left.is_empty() && documents.is_empty() && done.is_empty() {
+                    return Err(EngineError::Other(super::expand::LEFT_AS_THEY_ARE.into()));
+                }
                 documents.iter().try_for_each(|id| super::place::document::expand(d, *id, &mut warnings, C))?;
                 super::intertwine::check_placed(d, &documents, C)
             })
@@ -6273,6 +6285,13 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     done.extend(documents);
     warnings.extend(profile_notes.warnings());
     let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
+    if !left.is_empty() {
+        warnings.push(super::expand::LEFT_AS_THEY_ARE.into());
+        out["leftLive"] = json!(ids_json(&left));
+    }
+    if painted_over {
+        warnings.push(vectorcraft_flatten::own_paint::PAINTED_OVER.into());
+    }
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
