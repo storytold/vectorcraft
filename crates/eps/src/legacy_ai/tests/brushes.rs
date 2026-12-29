@@ -6,7 +6,7 @@ use vectorcraft_doc::pattern::{PatternDef, RepeatKind, TileType, pattern_paint};
 use vectorcraft_doc::{Document, Node, NodeKind, RepeatSpec, Symbol};
 
 use super::{Affine, Arc, DEEP_ART, LegacyAiOptions, MAX_NEST, Paint, Rect, STROKES, Writer, export_legacy_ai, red, shape, shapes, write};
-use crate::brush_samples::{brushed, place, put, with_nibs};
+use crate::brush_samples::{brushed, place, placed, put, with_nibs};
 
 /// The live objects that [`live`] makes.
 const LIVE: [&str; 3] = ["envelope", "blend", "repeat"];
@@ -120,6 +120,113 @@ fn the_symbols_in_brush_art_count_as_their_own_art() {
         assert!(!w.warnings.iter().any(|w| w == DEEP_ART), "{what}");
         // The room is what is left once the art of the symbols is written.
         assert_eq!(room - w.brush_room >= 200, !outlined, "{what}");
+    }
+}
+
+/// Instance of the symbol `name` where its art is.
+fn instance(name: &str) -> Node {
+    Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+}
+
+/// An envelope that bends `content` and the pattern tiles in it.
+fn bent(content: Vec<Arc<Node>>) -> Node {
+    let envelope = NodeKind::Envelope {
+        content,
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        fidelity: 100.0,
+        editing: false,
+        options: vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+        frame: Box::new(Affine::IDENTITY),
+    };
+    Node::new(vectorcraft_doc::NodeId(0), envelope)
+}
+
+/// Brush art for `doc` that holds red squares as `case` says. A placed file in it has the key `key`.
+fn stamp(doc: &mut Document, case: &str, key: &str) -> Node {
+    let area = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let square = shape(doc, shapes::rectangle(area), red(), Paint::None);
+    let both = |other: Node| vec![Arc::new(square.clone()), Arc::new(other)];
+    doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(square.clone()) });
+    match case {
+        "symbol" => instance("Square"),
+        "hidden symbol" => {
+            let mut hidden = instance("Square");
+            hidden.visible = false;
+            Node::group(vectorcraft_doc::NodeId(0), both(hidden))
+        }
+        "bent symbol" => bent(both(instance("Square"))),
+        "file" => placed(doc, with_nibs(&[]), vec![square], key),
+        "file in a symbol" => {
+            let file = placed(doc, with_nibs(&[]), vec![square], key);
+            doc.symbols.push(Symbol { dynamic: false, name: "File".into(), art: Arc::new(file) });
+            instance("File")
+        }
+        "symbol in a file" => {
+            let mut source = with_nibs(&[]);
+            source.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(square) });
+            let file = placed(doc, source, vec![instance("Square")], key);
+            // Also on the page, as the symbols of a file that only a brush holds are out of reach.
+            put(doc, file.clone());
+            file
+        }
+        "tile" | "bent tile" => {
+            let art = if case == "tile" { both(instance("Square")) } else { vec![Arc::new(square)] };
+            doc.patterns.push(PatternDef { tile: area, ..PatternDef::new("Squares", art) });
+            let filled = shape(doc, shapes::rectangle(area), pattern_paint("Squares"), Paint::None);
+            if case == "tile" { filled } else { bent(vec![Arc::new(filled)]) }
+        }
+        other => panic!("no brush art {other}"),
+    }
+}
+
+/// The filled paths in the version 7 file of `doc`: whether each is on a visible layer and whether its
+/// fill overprints, every pair once.
+fn fill_overprints(doc: &Document) -> Vec<(bool, bool)> {
+    let out = export_legacy_ai(doc, &LegacyAiOptions::default()).unwrap();
+    let mut found = vec![];
+    for layer in &crate::import(&out.bytes).unwrap().document.layers {
+        layer.walk(&mut |n: &Node| {
+            if matches!(n.kind, NodeKind::Path { clipping: false, .. })
+                && let Some(fill) = n.appearance.fill().filter(|f| !f.paint.is_none())
+            {
+                found.push((layer.visible, fill.overprint));
+            }
+        });
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The art of an overprinting stroke's brush overprints also where a symbol or a placed file holds it,
+/// one in the other too, and where a hidden symbol in it is written on the hidden layer. A stroke that
+/// knocks out, or in a blending mode, leaves the art as it is, and so do the tiles of a pattern in the
+/// art, whose symbols are written as their other objects are.
+#[test]
+fn the_symbols_and_placed_files_in_brush_art_overprint_with_their_stroke() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_color::BlendMode;
+    let following = ["symbol", "hidden symbol", "bent symbol", "file", "file in a symbol", "symbol in a file"];
+    let cases = following.map(|case| (case, true)).into_iter().chain([("tile", false), ("bent tile", false)]);
+    for (case, follows) in cases {
+        for (overprint, blend) in [(true, BlendMode::Normal), (false, BlendMode::Normal), (true, BlendMode::Multiply)] {
+            let mut doc = with_nibs(&[]);
+            let art = stamp(&mut doc, case, &format!("legacy-ai-stamps-{case}-{overprint}-{blend:?}"));
+            let scatter = Scatter { art, spacing: (50.0, 50.0), colorization: Colorization::None, ..Default::default() };
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(scatter) }]);
+            let mut node = brushed(&mut doc, "Stamps", 20.0);
+            let stroke = node.appearance.stroke_mut().unwrap();
+            (stroke.overprint, stroke.blend) = (overprint, blend);
+            put(&mut doc, node);
+            let marked = follows && overprint && blend == BlendMode::Normal;
+            let expected = match case {
+                "hidden symbol" => vec![(false, marked), (true, marked)],
+                // The file's placement on the page, below the stroke, knocks out.
+                "symbol in a file" if marked => vec![(true, false), (true, true)],
+                _ => vec![(true, marked)],
+            };
+            assert_eq!(fill_overprints(&doc), expected, "{case}, overprint {overprint}, {blend:?}");
+        }
     }
 }
 
