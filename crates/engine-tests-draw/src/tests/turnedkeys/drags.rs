@@ -105,25 +105,41 @@ fn a_queued_drag_of_a_key_that_a_patch_turns_goes_by_where_the_key_is_drawn() {
 }
 
 /// A preview that no tool sent keeps the coordinates its caller gave, those of the stored key, when a
-/// command turns the key: the same transform without `drawn` gives the same result.
+/// command turns the key: the same transform without `drawn` gives the same result. The command runs
+/// inside a panel's own interaction, and beneath a tool's drag whose preview the caller replaced.
 #[test]
 fn a_callers_preview_of_a_key_that_a_command_turns_goes_by_the_stored_key() {
-    let mut s = session();
-    let (bar, blend) = bar_square_to_the_page(&mut s);
-    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
-    let stretch = json!({"matrix": [2, 0, 0, 1, -250, 0]});
-    let turn = json!({"id": blend.0, "orientation": "path"});
-    s.begin_interaction("Panel").unwrap();
-    s.preview("object.transform", &stretch).unwrap();
-    s.execute("object.blend.options", &turn).unwrap();
-    let previewed = drawn(&s, bar);
+    for dragging in [false, true] {
+        let what = if dragging { "in a drag" } else { "in a panel's interaction" };
+        let mut s = session();
+        let (bar, blend) = bar_square_to_the_page(&mut s);
+        let stretch = json!({"matrix": [2, 0, 0, 1, -250, 0]});
+        let turn = json!({"id": blend.0, "orientation": "path"});
+        if dragging {
+            drag(&mut s, bar, "scale", (270.0, 260.0), (300.0, 260.0));
+        } else {
+            s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+            s.begin_interaction("Panel").unwrap();
+        }
+        s.preview("object.transform", &stretch).unwrap();
+        s.execute("object.blend.options", &turn).unwrap();
+        assert_eq!(previewed(&s, "object.transform").get("drawn"), None, "{what}: the caller gave no `drawn`");
+        let shown = drawn(&s, bar);
 
-    s.cancel_interaction().unwrap();
-    let turned = drawn(&s, bar);
-    s.execute("object.transform", &stretch).unwrap();
-    assert_at(&previewed, &drawn(&s, bar), "the preview after the command");
-    // The stored stretch runs along the key, which is drawn upright.
-    assert_at(&[previewed[1]], &[turned[1] + craft_geom::Vec2::new(0.0, 30.0)], "the drawn bottom edge");
+        s.cancel_interaction().unwrap();
+        if !dragging {
+            // The command was a part of the panel's interaction, so the cancel took it back.
+            let square = [(220.0, 240.0), (280.0, 240.0), (280.0, 260.0), (220.0, 260.0)].map(|(x, y)| Point::new(x, y));
+            assert_at(&drawn(&s, bar), &square, "the cancel takes back the panel's command");
+            s.execute("object.blend.options", &turn).unwrap();
+        }
+        let turned = drawn(&s, bar);
+        assert_at(&turned[1..3], &[Point::new(260.0, 280.0), Point::new(240.0, 280.0)], &format!("{what}: the turned key"));
+        s.execute("object.transform", &stretch).unwrap();
+        assert_at(&shown, &drawn(&s, bar), &format!("{what}: the preview after the command"));
+        // The stored stretch runs along the key, which is drawn upright.
+        assert_at(&[shown[1]], &[turned[1] + craft_geom::Vec2::new(0.0, 30.0)], &format!("{what}: the drawn bottom edge"));
+    }
 }
 
 /// A command that turns the key back during a drag leaves the drag on the key as it is drawn then.
