@@ -16587,12 +16587,17 @@ two open ones. `subpaths: [i, j]` needs `ids`, and without them is an error. It 
 Every path in `ids` must have an open subpath, while Join with a selection skips closed paths.
 A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
 the IDs of the paths themselves.
+Join and Average & Join (`path.averageJoin`) keep the first of the open paths they join, with its ID and appearance. When one of the others is
+the clipping path of a group or a layer, or is in a compound path or group that is one, they keep that one instead, and the
+group or layer goes on clipping. When one clipping path is inside another, they keep the path in the inner one. Joining
+paths of different clipping paths, neither inside the other, is refused with
+`the paths to join are in different clipping paths`.
 A joined path of three or more anchors whose own two ends lie on one another (less than 0.000001 pt apart) is closed in the
 same undo step, with one anchor there: two paths that meet at both ends become one closed path. It stays open when `ends` is
 given, or, without `ids`, when ends of both are direct-selected, unless all four are.
 For the Pen's join (drawing on from one open path, a click on another's end makes them one path), the Pen passes
-`drawing: true`. With two `ids` and `subpaths`, this refits current gradient swatches already fitted to the first path
-onto the joined path. `drawing` is a boolean that defaults to `false`. `path.averageJoin {to: "corner"|"smooth", ids?}`
+`drawing: true`. With two `ids` and `subpaths`, this refits current gradient swatches already fitted to the path
+that is kept onto the joined path. `drawing` is a boolean that defaults to `false`. `path.averageJoin {to: "corner"|"smooth", ids?}`
 (Average & Join, Cmd+Alt+Shift+J) moves two ends to their midpoint and joins them there, the joined anchor a corner or a smooth point, in one
 undo step: without `ids`, two direct-selected anchors, which must be open path ends; with `ids`, or with no anchor direct-selected, the nearest ends of the two open paths in `ids` or the
 selection (both ends of one, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless `ids` is left out and the ends are direct-selected. Anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
@@ -17076,7 +17081,8 @@ both scrubbed, and trims and joins those. Only when it finds none does it join t
 whose path it can remove: not one on a clipping path that the first path is not in. With more than 64 open subpaths among the
 paths it works on, also ones the scrub does not touch, it does not look for crossings and only joins ends. When the first end is on a clipping path, the
 other path is added to that one. It does not trim a crossing of a clipping path with a path outside it. When nothing is left
-to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere.
+to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere. A compound
+path whose only member was joined to another path is removed with it.
 
 `path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
 corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot

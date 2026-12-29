@@ -113,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             ["Object", "Path"],
             Some("Cmd+J"),
-            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
+            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the path that is kept), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected; when one of the others is the clipping path of a group or layer, or is in it, that one is kept instead; paths of different clipping paths, neither inside the other, are an error), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
             has_selected_path,
             join
         ),
@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average & Join…",
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
-            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
+            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them; path.join says which path is kept → the joined path stays selected",
             has_selected_path,
             average_join
         ),
@@ -2748,8 +2748,10 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
         if ids.len() == 2
             && let Some((sa, sb)) = subpaths
         {
-            let (a, b) = (ids[0], ids[1]);
             let st = s.doc()?;
+            let mut pair = [(ids[0], sa), (ids[1], sb)];
+            let ends = keep_first(&st.doc, &mut pair, |sub| sub.0, C)?.of_ends(ends);
+            let [(a, sa), (b, sb)] = pair;
             let pa = st.doc.node(a).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(a))?;
             let pb = st.doc.node(b).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(b))?.transformed(into_frame(&st.doc, a, b));
             let spa = named_open_subpath(pa, a, sa)?;
@@ -2834,13 +2836,14 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // An explicit `ends` names the ends to join: the direct selection only decides when it is absent.
-    let direct_ends = if ends.is_some() { vec![] } else { selected_join_ends(s.doc()?) };
+    let mut direct_ends = if ends.is_some() { vec![] } else { selected_join_ends(s.doc()?) };
 
     // More than two selected ends can't name one join: refuse it instead of joining everything.
     // A single end (left selected by the Pen) falls through to joining the selected paths.
     if direct_ends.len() > 2 {
         return Err(bad(C, "select exactly two path ends to join"));
     }
+    keep_first(&s.doc()?.doc, &mut direct_ends, |end| end.0, C)?;
 
     if direct_ends.len() == 1 && direct_ends[0].2 == "both" {
         let (id, si, _) = direct_ends[0];
@@ -2958,9 +2961,50 @@ fn subpaths_to_join(doc: &Document, paths: &[NodeId], subpaths: Option<(usize, u
     Ok(named)
 }
 
+/// Whether [`keep_first`] left the first of the subpaths to join in its place or put another before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    First,
+    Later,
+}
+
+impl Kept {
+    /// The `ends` asked for of two subpaths, as [`join_two`] takes them, in the order the two have now.
+    /// [`join_two`] puts the end to join last in the first subpath and first in the second one, so a
+    /// subpath that changed places is reversed exactly when it was not before.
+    fn of_ends(self, ends: Option<(bool, bool)>) -> Option<(bool, bool)> {
+        match self {
+            Self::First => ends,
+            Self::Later => ends.map(|(rx, ry)| (!ry, !rx)),
+        }
+    }
+}
+
+/// Puts the subpath whose path the join has to keep before the others: a join keeps the first path and
+/// removes the rest, and a clipping path has to stay in its group or layer
+/// ([`Document::join_takes_clipping_path`]). `subs` keep their order otherwise, and `id` names the path of
+/// one. Of two clipping paths, one inside the other, the path in the inner one is kept: it is in both.
+/// Joining paths of two clipping paths, neither inside the other, is an error.
+fn keep_first<T>(doc: &Document, subs: &mut [T], id: impl Fn(&T) -> NodeId, cmd: &str) -> Result<Kept> {
+    let Some(mut kept) = subs.first().map(&id) else { return Ok(Kept::First) };
+    let mut at = 0;
+    for (i, sub) in subs.iter().enumerate() {
+        if doc.join_takes_clipping_path(kept, id(sub)) {
+            (at, kept) = (i, id(sub));
+        }
+    }
+    if subs.iter().any(|sub| doc.join_takes_clipping_path(kept, id(sub))) {
+        return Err(bad(cmd, "the paths to join are in different clipping paths"));
+    }
+    if let Some(moved) = subs.get_mut(..=at) {
+        moved.rotate_right(1);
+    }
+    Ok(if at == 0 { Kept::First } else { Kept::Later })
+}
+
 /// Join the open subpaths `open_subs` as one undo step: close a single one, join two at the `ends`
 /// asked for (as [`join_two`] takes them), else the nearest ends first until one is left.
-fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Option<(bool, bool)>, join_kind: JoinKind) -> Result<Value> {
+fn join_open_subpaths(s: &mut Session, mut open_subs: Vec<(NodeId, usize)>, ends: Option<(bool, bool)>, join_kind: JoinKind) -> Result<Value> {
     if open_subs.len() > MAX_JOINED_SUBPATHS {
         return Err(bad("path.join", too_many_to_join()));
     }
@@ -2976,6 +3020,7 @@ fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Op
         })?;
         return ok();
     }
+    let ends = keep_first(&s.doc()?.doc, &mut open_subs, |sub| sub.0, "path.join")?.of_ends(ends);
     if let Some((rx, ry)) = ends {
         let (a, b) = (open_subs[0], open_subs[1]);
         join_edit(s, &[a.0, b.0], |d, sel| {
@@ -3141,6 +3186,17 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
     })
 }
 
+/// Remove path `id`, whose last subpath was joined to another path, and its compound path when `id` was
+/// the only member.
+pub(super) fn remove_joined(d: &mut Document, id: NodeId) -> Result<()> {
+    let holder = compound_or_self(d, id);
+    d.remove(id)?;
+    if holder != id && d.node(holder).and_then(Node::children).is_some_and(|members| members.is_empty()) {
+        d.remove(holder)?;
+    }
+    Ok(())
+}
+
 /// Join path `b` into path `a` along the specified subpaths and orientations.
 fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
     let pb = d.node(b).and_then(|n| n.path_data()).cloned().ok_or(EngineError::NoNode(b))?;
@@ -3174,13 +3230,7 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
         *sub = x;
     }
     if pb.subpaths.len() <= 1 {
-        let parent = d.parent_of(b).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
-        d.remove(b)?;
-        if let Some(parent) = parent
-            && d.node(parent).is_some_and(|n| n.children().is_some_and(|children| children.is_empty()))
-        {
-            d.remove(parent)?;
-        }
+        remove_joined(d, b)?;
     } else {
         let pb_mut = path_mut(d, b)?;
         if sb < pb_mut.subpaths.len() {
@@ -3418,7 +3468,9 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "`to` must be \"corner\" or \"smooth\"")),
     };
     let ends = average_join_ends(s, p, C)?;
-    let ([a, b], named) = ends.ok_or_else(|| bad(C, "select two open path ends, or two open paths, to average and join"))?;
+    let (mut ends, named) = ends.ok_or_else(|| bad(C, "select two open path ends, or two open paths, to average and join"))?;
+    keep_first(&s.doc()?.doc, &mut ends, |end| end.0, C)?;
+    let [a, b] = ends;
     // The first end must come last in its subpath, the second first (as `ends` takes them in Join).
     let r = (a.2 == 0, b.2 != 0);
     join_step(s, "Average & Join", &[a.0, b.0], |d, sel| {
@@ -4484,6 +4536,49 @@ fn select_cut_ends(sel: &mut Selection, picked: &[(NodeId, (usize, usize))]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The path a join keeps comes first, and the others keep their order: a path in the inner of two nested
+    /// clipping paths before one in the outer, and either before other art. Two paths of one clipping path
+    /// stay as they are, and paths of two separate clipping paths are refused, also after other art.
+    #[test]
+    fn a_join_puts_the_path_it_keeps_first() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let path = |id: u64| {
+            let sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false);
+            Node::path(NodeId(id), PathData::single(sp), Default::default())
+        };
+        let marked = |mut n: Node| {
+            n.set_clipping_path(true);
+            n
+        };
+        let clip = |id: u64, members: Vec<Node>| {
+            let mut group = Node::group(NodeId(id), members.into_iter().map(std::sync::Arc::new).collect());
+            group.set_clips(true);
+            group
+        };
+        // 201 and 202 are in the clipping group of 210, and 203 clips a clip group inside that group.
+        let inner = clip(204, vec![path(205), marked(path(203))]);
+        let outer = marked(Node::group(NodeId(206), [path(201), path(202), inner].map(std::sync::Arc::new).to_vec()));
+        for n in [path(200), clip(210, vec![path(207), outer]), clip(211, vec![path(208), marked(path(209))])] {
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        for (ids, kept, want) in [
+            (vec![200, 207], Kept::First, vec![200, 207]),
+            (vec![201, 202], Kept::First, vec![201, 202]),
+            (vec![202, 201], Kept::First, vec![202, 201]),
+            (vec![203, 201], Kept::First, vec![203, 201]),
+            (vec![201, 203], Kept::Later, vec![203, 201]),
+            (vec![200, 207, 201, 203, 202], Kept::Later, vec![203, 200, 207, 201, 202]),
+        ] {
+            let mut subs = ids.clone();
+            assert_eq!(keep_first(&doc, &mut subs, |id| NodeId(*id), "path.join").unwrap(), kept, "{ids:?}");
+            assert_eq!(subs, want, "{ids:?}");
+        }
+        for mut subs in [vec![203, 209], vec![200, 201, 209], vec![200, 209, 203]] {
+            assert!(keep_first(&doc, &mut subs, |id| NodeId(*id), "path.join").is_err(), "{subs:?}");
+        }
+    }
 
     #[test]
     fn repeat_neighbors_keeps_explicit_stored_coordinates() {
