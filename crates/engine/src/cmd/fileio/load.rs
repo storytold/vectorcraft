@@ -1156,10 +1156,8 @@ fn rebind_frame(
             }
             // The chosen subsets come before the fallbacks.
             kept.truncate(MAX_FILE_FONTS);
-            if unchanged {
-                if kept.len() == active.len() && kept.iter().all(|font| active.contains(font)) {
-                    kept.sort_by_key(|font| active.iter().position(|f| f == font));
-                }
+            if unchanged && kept.len() == active.len() && kept.iter().all(|font| active.contains(font)) {
+                kept.sort_by_key(|font| active.iter().position(|f| f == font));
             }
             let mut file_fonts = FileFonts::new(kept, &text);
             if source == ThreadSource::Edit {
