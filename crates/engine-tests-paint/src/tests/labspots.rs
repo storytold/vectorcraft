@@ -114,6 +114,83 @@ fn spot_colors_options_switch_lab_spots_between_lab_and_cmyk() {
     assert!(s.execute("swatch.spotOptions", &json!({"useLab": "yes"})).is_err());
 }
 
+/// Libraries of colors on screen hold a Lab spot color as the document shows it; the native format
+/// keeps its Lab values.
+#[test]
+fn saved_libraries_hold_a_lab_spot_as_the_spot_colors_option_shows_it() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, _) = lab_ink();
+    // A green that the working CMYK space can't hold.
+    const GREEN: Color = Color::Lab { l: 87.0, a: -86.0, b: 83.0 };
+    run(&mut s, "swatch.edit", json!({"name": "Lab Ink", "color": {"l": 87, "a": -86, "b": 83}}));
+    let cmyk = cmyk_of(GREEN);
+    assert_ne!(GREEN.to_rgba8(1.0), cmyk.to_rgba8(1.0), "the two show different colors");
+    for (use_lab, shown) in [(true, GREEN), (false, cmyk)] {
+        run(&mut s, "swatch.spotOptions", json!({ "useLab": use_lab }));
+        let save = |s: &mut Session, format: &str| {
+            let r = run(s, "swatch.library.save", json!({"format": format, "names": ["Lab Ink"]}));
+            r["data"].as_str().unwrap().to_string()
+        };
+        let [r, g, b, _] = shown.to_rgba8(1.0);
+        let css = save(&mut s, "css");
+        assert!(css.contains(&format!("  --lab-ink: #{r:02x}{g:02x}{b:02x};")), "Lab values {use_lab}: {css}");
+        for (format, want) in [("gpl", Color::rgb8(r, g, b)), ("vcswatches", GREEN)] {
+            let lib = vectorcraft_color::palette_io::read(&save(&mut s, format), "Saved").unwrap();
+            let got = lib.swatch("Lab Ink").unwrap().paint.color().unwrap();
+            assert_eq!((got.model(), got.to_rgba8(1.0)), (want.model(), want.to_rgba8(1.0)), "{format}, Lab values {use_lab}");
+        }
+        let ase = run(&mut s, "swatch.library.save", json!({"format": "ase", "names": ["Lab Ink"]}));
+        let bytes = vectorcraft_format::base64_decode(ase["dataBase64"].as_str().unwrap()).unwrap();
+        let lib = vectorcraft_color::palette_io::read_bytes(&bytes, "Saved").unwrap();
+        let ink = lib.swatch("Lab Ink").unwrap();
+        assert!(ink.spot, "ASE, Lab values {use_lab}");
+        let got = ink.paint.color().unwrap();
+        let (Color::Lab { l, a, b }, Color::Lab { l: want_l, a: want_a, b: want_b }) = (got, GREEN) else {
+            panic!("ASE, Lab values {use_lab}: {got:?}");
+        };
+        assert!([l - want_l, a - want_a, b - want_b].iter().all(|delta| delta.abs() < 0.01), "ASE, Lab values {use_lab}: {got:?}");
+    }
+}
+
+/// The colors of a saved library and of CSS rules are those of their own document's profiles, also
+/// right after a command in another session whose document has none.
+#[test]
+fn saved_libraries_and_css_rules_use_the_documents_own_profiles() {
+    // The commands make each document's profiles active in the whole process.
+    if !crate::tests::in_own_process("tests::labspots::saved_libraries_and_css_rules_use_the_documents_own_profiles") {
+        return;
+    }
+    let save = |s: &mut Session| {
+        let r = run(s, "swatch.library.save", json!({"format": "css", "names": ["Press"], "name": "Kit"}));
+        r["data"].as_str().unwrap().to_string()
+    };
+    let css = |s: &mut Session| {
+        let r = run(s, "css.generate", json!({}));
+        r["css"].as_str().unwrap().to_string()
+    };
+    let [mut own, mut other] = [Some(cms::FOGRA51_CMYK), None].map(|profile| {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Press", "color": {"c": 90, "m": 20, "y": 60, "k": 10}, "spot": true}));
+        if let Some(profile) = profile {
+            run(&mut s, "edit.assignProfile", json!({ "cmyk": profile }));
+        }
+        let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}));
+        run(&mut s, "paint.setFill", json!({"ids": [rect["id"]], "swatch": "Press"}));
+        s
+    });
+    run(&mut own, "swatch.list", json!({}));
+    let want_library = save(&mut own);
+    let want_css = css(&mut own);
+    assert!(want_css.contains("background-color:"), "{want_css}");
+    run(&mut other, "swatch.list", json!({}));
+    assert_eq!(save(&mut own), want_library, "library after the other session's command");
+    run(&mut other, "swatch.list", json!({}));
+    assert_eq!(css(&mut own), want_css, "CSS rules after the other session's command");
+    run(&mut other, "swatch.list", json!({}));
+    assert_ne!(save(&mut other), want_library, "the profiles show different library colors");
+    assert_ne!(css(&mut other), want_css, "the profiles show different fill colors");
+}
+
 #[test]
 fn colour_values_parse_lab() {
     let mut s = session();

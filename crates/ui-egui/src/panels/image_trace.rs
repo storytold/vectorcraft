@@ -51,8 +51,13 @@ use crate::preset_keys::PresetKeys;
 pub(crate) mod rows;
 use rows::{RowsData, RowsHost, RowsOutput, Sampler};
 
-pub(crate) const MODES: [(&str, &str); 4] =
-    [("blackAndWhite", "Black and White"), ("grayscale", "Grayscale"), ("color", "Color"), ("logo", "Flat Logo")];
+/// Tracing modes as (`mode` param id, English label).
+pub(crate) const MODES: [(&str, &str); 4] = [
+    ("blackAndWhite", tl_later!("Black and White")),
+    ("grayscale", tl_later!("Grayscale")),
+    ("color", tl_later!("Color")),
+    ("logo", tl_later!("Flat Logo")),
+];
 
 /// Color mode's palettes (`palette` param ids), in panel order.
 pub(crate) const PALETTES: [&str; 4] = ["limited", "fullTone", "automatic", "documentLibrary"];
