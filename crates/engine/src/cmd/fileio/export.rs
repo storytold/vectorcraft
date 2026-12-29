@@ -14,7 +14,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use crate::DocState;
 
-use super::super::clipboard::resources::{cut_to_layers, names_art_resources, retain_art_symbols_and_patterns};
+use super::super::clipboard::resources::{ArtUsers, cut_to_layers, retain_art_symbols_and_patterns};
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
@@ -931,11 +931,8 @@ pub(crate) fn writes_blend_loss(
             vectorcraft_render::drawn_bounds_with(symbols, n).is_none_or(|bounds| regions.iter().any(|region| bounds.overlaps(region.abs())))
         })
     };
-    let resources_hold_lost = OnceCell::new();
-    let may_use_lost = |node: &Node| {
-        let resource_art = || prepared.symbols.iter().map(|s| &s.art).chain(prepared.patterns.iter().flat_map(|p| &p.art));
-        *resources_hold_lost.get_or_init(|| resource_art().any(|art| holds_lost(art))) && names_art_resources(node)
-    };
+    let users = OnceCell::new();
+    let may_use_lost = |node: &Node| users.get_or_init(|| ArtUsers::of(prepared, holds_lost)).includes(node);
     let mut left = MAX_GENERATED;
     let mut expand = |node: &Node| {
         if !regions.is_empty()

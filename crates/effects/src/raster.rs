@@ -1100,7 +1100,7 @@ impl ImageDraws {
 }
 
 /// The number of image placements made by a Transform effect that moves or copies the image.
-fn transform_image_places(p: &Value, seed: u64) -> Option<usize> {
+pub(crate) fn transform_image_places(p: &Value, seed: u64) -> Option<usize> {
     let (map, copies) = crate::distort::transform_map(Rect::ZERO, p, seed);
     (copies > 0 || map != Affine::IDENTITY).then_some(copies + 1)
 }
@@ -1119,11 +1119,8 @@ fn image_steps(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<Vec
             return Some(if crate::is_raster(&e.id) { ImageStep::Paint } else { ImageStep::Other });
         }
         let p = merged_params(&e.id, &e.params);
-        if !flag(&p, "objects", true) {
-            return None;
-        }
         if moves_art.binary_search(&i).is_ok() {
-            return Some(ImageStep::Other);
+            return flag(&p, "objects", true).then_some(ImageStep::Other);
         }
         transform_image_places(&p, seed).map(ImageStep::Move)
     };

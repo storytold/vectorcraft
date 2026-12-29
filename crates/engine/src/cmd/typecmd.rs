@@ -1244,6 +1244,8 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
             }
             let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
             ap.pin_gradients(tb);
+            // Past the limit on copies, the fills and strokes share the path that strokes follow.
+            let one_path = one_path || !vectorcraft_render::effects::take_row_copies(&all, &[&ap.items]);
             let rows = if one_path { vec![(all.stroke(), ap.items.as_slice())] } else { all.rows(&ap.items) };
             let piece = |(path, items): (&kurbo::BezPath, &[AppearanceItem])| {
                 let ap = Appearance { items: items.to_vec(), ..Default::default() };

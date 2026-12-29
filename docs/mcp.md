@@ -22440,10 +22440,13 @@ Transform effects copy the art instead of an image, and the Rasterize after them
 As many of the later images as the limits allow stay nested. The images that objects in the art of a symbol instance
 place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
 the instance, those in an inline graphic count with the images around its type, and those in the file of a placed
-document count with the images around the placed document. There too, as many of the later images as fit are placed. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
-does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
-the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a
-Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the outline of the art in the
+document count with the images around the placed document. There too, as many of the later images as fit are placed.
+When the copied art can't be painted as one path, as with both a fill and a stroke, each copy is an object of its own
+in that image, and the later Transform effects place the image the same way. With Transform Patterns or Scale Strokes
+& Effects on, Rasterize makes one image of all the copies. The number of anchors in its art does not limit how often
+an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from the origin. Copies of the art
+stop there too, and at 2,000,000 anchors in all; the rest are left out. After a Rasterize with a transparent background,
+Feather, Inner Glow and `clippingMask` follow the outline of the art in the
 places of the images. That outline takes the original's place first and stops at 2,000,000 anchors or about 8,000,000
 drawn lines. Feather and `clippingMask` clip away the images past it, and Inner Glow leaves them drawn without a glow.
 The first place is always in it, also when its outline alone passes those limits. Places that overlap are followed as

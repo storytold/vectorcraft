@@ -1412,17 +1412,25 @@ fn simulated_character_outlines_respect_nested_envelope_inline_depth() {
 }
 
 /// The inline graphics of type in a blend with Offset Path draw as deep as those of the same type in a
-/// plain group, and no deeper.
+/// plain group, and no deeper. So do those of type in the pieces of a clipping path that paint.
 #[test]
 fn simulated_character_outlines_respect_inline_depth_in_a_blend_with_effects() {
     use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
 
-    let draws_chip = |parents: usize, blended: bool| {
+    fn clipped_by_pieces(doc: &mut Document) -> Node {
+        let letters = text(doc, false, &["Chip"]);
+        let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(letters)]);
+        pieces.extras_mut().clip_pieces = true;
+        let art = patch(doc, "Clipped", Color::WHITE, Rect::new(0.0, 0.0, 60.0, 40.0));
+        Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(pieces), Arc::new(art)], clip: true })
+    }
+    let draws_chip = |parents: usize, blended: bool, clips: bool| {
         let mut doc = Document::new(300.0, 100.0);
         let chip = patch(&mut doc, "Blend chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
         define(&mut doc, "Chip", chip);
-        let keys = vec![Arc::new(text(&mut doc, false, &["Chip"])), Arc::new(text(&mut doc, false, &["Chip"]))];
+        let mut key = || if clips { clipped_by_pieces(&mut doc) } else { text(&mut doc, false, &["Chip"]) };
+        let keys = vec![Arc::new(key()), Arc::new(key())];
         let mut member = if blended {
             let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
             Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec })
@@ -1442,13 +1450,15 @@ fn simulated_character_outlines_respect_inline_depth_in_a_blend_with_effects() {
         named(&doc.layers[0], "Blend chip").is_some()
     };
     with_deep_stack(|| {
-        let mut seen = [false; 2];
-        for parents in MAX_DRAWN_DEPTH - 9..MAX_DRAWN_DEPTH - 2 {
-            let drawn = draws_chip(parents, false);
-            assert_eq!(draws_chip(parents, true), drawn, "{parents} instances around");
-            seen[usize::from(drawn)] = true;
+        for clips in [false, true] {
+            let mut seen = [false; 2];
+            for parents in MAX_DRAWN_DEPTH - 12..MAX_DRAWN_DEPTH - 2 {
+                let drawn = draws_chip(parents, false, clips);
+                assert_eq!(draws_chip(parents, true, clips), drawn, "{parents} instances around, in a clipping path: {clips}");
+                seen[usize::from(drawn)] = true;
+            }
+            assert_eq!(seen, [true; 2], "the depths reach both sides of the limit, in a clipping path: {clips}");
         }
-        assert_eq!(seen, [true; 2], "the depths reach both sides of the limit");
     });
 }
 
