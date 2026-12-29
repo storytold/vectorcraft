@@ -7350,7 +7350,8 @@ mod tests {
         let paint = |x: f64, y: f64| [(shapes::rectangle(Rect::new(x - 5.0, y - 5.0, x + 5.0, y + 5.0)), FillRule::NonZero)];
         // The middle of the curve is at (-13.75, 117.5).
         assert!(!filled_path_overlaps(&path, FillRule::NonZero, 0.5, &paint(-13.75, 117.5)));
-        assert!(filled_path_overlaps(&path, FillRule::NonZero, 0.5, &paint(50.0, 50.0)));
+        // A corner of this paint is 0.2 from the straight line, outside the fill and inside the band.
+        assert!(filled_path_overlaps(&path, FillRule::NonZero, 0.5, &paint(45.0, 55.28)));
     }
 
     /// The flat art does not take the place of an image that stays. When the other objects have no place

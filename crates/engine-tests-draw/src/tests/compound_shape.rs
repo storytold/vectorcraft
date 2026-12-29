@@ -665,6 +665,10 @@ fn lines_that_add_no_area_are_reported() {
     fn line_of(s: &mut Session) -> NodeId {
         NodeId(run(s, "shape.line", json!({"x1": 20, "y1": 50, "x2": 180, "y2": 50}))["id"].as_u64().unwrap())
     }
+    fn line_with_end_handles_of(s: &mut Session) -> NodeId {
+        let anchors = json!([{"x": 20, "y": 50, "in": [20, 190]}, {"x": 80, "y": 50, "out": [80, 190]}]);
+        NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap())
+    }
     fn vee_of(s: &mut Session) -> NodeId {
         let anchors = json!([{"x": 20, "y": 50}, {"x": 100, "y": 150}, {"x": 180, "y": 50}]);
         NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap())
@@ -697,7 +701,8 @@ fn lines_that_add_no_area_are_reported() {
     type Build = fn(&mut Session) -> NodeId;
     // (case, mode, the other member, whether it goes behind the 100 pt square, warned, area drawn)
     type Case = (&'static str, &'static str, Build, bool, bool, Option<f64>);
-    let cases: [Case; 13] = [
+    let cases: [Case; _] = [
+        ("a line with handles past its ends", "add", line_with_end_handles_of, false, true, Some(10_000.0)),
         ("an open evenodd square traced twice", "add", twice_around_of, false, true, Some(10_000.0)),
         ("two open evenodd squares on one another", "add", two_open_squares_of, false, true, Some(10_000.0)),
         ("an open evenodd square on the same closed square", "add", open_over_closed_of, false, true, Some(10_000.0)),

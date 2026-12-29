@@ -5464,6 +5464,21 @@ mod candidate_tests {
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::swatches::swatch_scans;
 
+    /// A fill-only open page path draws the frame it lies on also when one of the two has handles past
+    /// its ends, which its fill does not draw.
+    #[test]
+    fn handles_past_the_ends_of_a_filled_frame_do_not_tell_it_from_its_drawing() {
+        let corner = [(0.0, 0.0), (90.0, 0.0), (90.0, 90.0)].map(craft_geom::Point::from);
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let path = |sp: craft_geom::SubPath| Node::path(NodeId(1), PathData::single(sp), look());
+        let frame = craft_geom::SubPath::polyline(&corner, false);
+        let mut drawing = frame.clone();
+        drawing.anchors[0].h_in = craft_geom::Point::new(-80.0, 90.0);
+        drawing.anchors[2].h_out = craft_geom::Point::new(10.0, 180.0);
+        let mut work = FrameWork { left: MAX_FRAME_WORK, skipped: false };
+        assert!(draws_frame(&path(drawing), &path(frame), 0.5, &mut work));
+    }
+
     /// Ten letters of 8 points with their baseline at `y`, which need five outlines.
     fn words(y: f64) -> Vec<Arc<Node>> {
         let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
