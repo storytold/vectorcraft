@@ -1365,9 +1365,11 @@ impl Files {
     }
 
     /// What data URL `url` decodes to, as usvg decodes it, in what is left of
-    /// [`MAX_DATA_URL_BYTES`]: decoding stops where it would go past, the image left out, noted.
+    /// [`MAX_DATA_URL_BYTES`]: decoding stops where it would go past, the image left out, noted. Tabs and
+    /// line breaks mean nothing in it, also in the percent escapes, where `data_url` doesn't skip them.
     fn decode(&self, url: &str) -> Decoded {
-        let Ok(parsed) = data_url::DataUrl::process(url) else { return self.no_image() };
+        let url = vectorcraft_effects::dataurl::with_whole_escapes(url);
+        let Ok(parsed) = data_url::DataUrl::process(&url) else { return self.no_image() };
         let spent = self.data_bytes.load(Ordering::Relaxed);
         let room = MAX_DATA_URL_BYTES.saturating_sub(spent);
         let mut body = Vec::new();
@@ -2559,6 +2561,25 @@ mod tests {
         assert!(shown.iter().all(|b| Arc::ptr_eq(b, &shown[0]) && **b == png));
         assert_eq!(files.data_bytes.load(Ordering::Relaxed), png.len() as u64);
         assert!(files.left_out().is_empty(), "{:?}", files.left_out());
+    }
+
+    /// Tabs and line breaks in a data URL are skipped, also those inside a percent escape, in the data and
+    /// in the base64 of it.
+    #[test]
+    fn breaks_inside_the_escapes_of_a_data_url_are_skipped() {
+        let png = png();
+        let escaped = |split: &str| png.iter().map(|b| format!("%{split}{b:02X}")).collect::<String>();
+        let halves = png.iter().map(|b| format!("%{:X}&#13;{:X}", b >> 4, b & 15)).collect::<String>();
+        let base64 = crate::base64_encode(&png).replacen('A', "%4&#9;1", 1);
+        for href in [
+            format!("data:image/png,{}", escaped("")),
+            format!("data:image/png,{}", escaped("&#9;")),
+            format!("data:image/png,{halves}"),
+            format!("data:image/png;base64,{base64}"),
+        ] {
+            let (_, shown) = read_keyed(&doc(&format!(r#"<image href="{href}" width="1" height="1"/>"#)), 0);
+            assert_eq!(shown.iter().map(|b| b.as_slice()).collect::<Vec<_>>(), [png.as_slice()], "{href}");
+        }
     }
 
     /// The data URLs inside an SVG image get keys too: each is decoded once, together with the

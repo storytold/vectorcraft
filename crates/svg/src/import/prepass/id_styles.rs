@@ -200,11 +200,16 @@ pub(super) fn preserve_within(
         warnings.push("the style sheet is too large to match against every element: attribute selectors may not apply to linked objects".into());
         return Ok(());
     }
+    // The declarations added before to the elements written so far, by where those start: the elements that an
+    // entity repeats share them.
+    let mut taken: HashMap<usize, String> = HashMap::new();
     for node in xml.descendants().filter(XNode::is_element) {
         let mut declarations = String::new();
         // The clip path that marks a group takes the place of its own: `none`, which may be `!important`.
         // So do the `display` that shows an undisplayed object and the properties in `replaced`.
-        let writes = |what: &str| edits.styles.get(&node.id()).is_some_and(|(_, _, written)| written.contains(what));
+        let start = node.range().start;
+        let added = taken.get(&start).or_else(|| edits.styles.get(&start).map(|added| &added.declarations));
+        let writes = |what: &str| added.is_some_and(|added| added.contains(what));
         let replaces = |name: &'static str| edits.replaced.contains(&(node.id(), name));
         let (is_marked, is_shown) = (writes(UNCLIPPED) || replaces("clip-path") || replaces("mask"), writes(SHOWN));
         let is_kept = |declaration: &simplecss::Declaration<'_>| {
@@ -222,16 +227,17 @@ pub(super) fn preserve_within(
             }
         }
         if declarations.is_empty() && !((is_marked || is_shown) && style.contains("important")) {
+            edits.compare(node, "", "");
             continue;
         }
         for declaration in simplecss::DeclarationTokenizer::from(style).filter(is_kept) {
             append(&mut declarations, &declaration, remaining)?;
         }
-        if let Some((_, _, previous)) = edits.styles.remove(&node.id()) {
-            declarations.push_str(previous.strip_prefix(';').unwrap_or(&previous));
-        }
+        edits.compare(node, "", &declarations);
+        let added = taken.entry(start).or_insert_with(|| edits.styles.remove(&start).map(|added| added.declarations).unwrap_or_default());
+        declarations.push_str(added.strip_prefix(';').unwrap_or(added));
         if let Some(attribute) = node.attributes().find(|a| a.name() == "style" && a.namespace().is_none()) {
-            edits.list.push((attribute.range_value(), declarations));
+            edits.set_value(attribute, &declarations);
         } else {
             edits.style(svg, node, &declarations);
         }

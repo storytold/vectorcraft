@@ -801,6 +801,10 @@ The rule follows the locals of one function, also into the text of `format!("{no
 
 `path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.
 
+### `data:` URLs in SVG
+
+`data-link` reads the code of `crates/svg` and `crates/effects` that ships. It reports `starts_with`, `strip_prefix` and `eq_ignore_ascii_case` with a literal that starts with `data:`. Letter case, spaces before the scheme, tabs and line breaks don't matter in a URL, so ask `vectorcraft_effects::dataurl::is_data_url`. The rule does not find a literal behind a constant. When the program wrote the URL itself, write `// test-lint: allow data-link <reason>` on the line above it.
+
 ### Settings of a file that cannot be used
 
 A document opens without a value that this version cannot read, and a warning says what is missing. `vectorcraft_doc::lost` counts such values, and `vectorcraft_format::load_file` gives the warnings in `depth_notes`.

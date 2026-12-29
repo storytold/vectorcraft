@@ -815,7 +815,7 @@ fn replaced<'s>(
 
 /// Write the attributes that `edits` puts in the value of an entity in the quotes that don't end it: a `"`
 /// would end one in double quotes. Their values hold no quote ([`xml_escape`]).
-fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
+pub(super) fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
     let values = depth::in_double_quotes(svg);
     if values.is_empty() {
         return;
