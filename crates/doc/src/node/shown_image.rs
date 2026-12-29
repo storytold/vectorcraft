@@ -138,9 +138,10 @@ fn has_visible_effects(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible)
 }
 
-/// The box that the clipping path of `n` shows, moved by `xf`. `None` without a clipping path, and for
-/// one of type, with a symbol instance or with effects, whose region is not its own box.
-fn clip_box(n: &Node, xf: Affine) -> Option<Rect> {
+/// The box that the clipping path of `n` shows, moved by `xf`. `None` without a clipping path, for one of
+/// type, with a symbol instance or with effects, whose region is not its own box, and once `objects`
+/// passes [`MAX_OBJECTS`]. Each object of the path adds to `objects` twice: for this look and for its box.
+fn clip_box(n: &Node, xf: Affine, objects: &mut usize) -> Option<Rect> {
     use std::ops::ControlFlow::{Break, Continue};
     let path = n.clipping_path()?;
     let unknown = |n: &Node| {
@@ -148,7 +149,11 @@ fn clip_box(n: &Node, xf: Affine) -> Option<Rect> {
             || has_visible_effects(n)
             || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
     };
-    if path.try_walk(&mut |n| if unknown(n) { Break(()) } else { Continue(()) }).is_break() {
+    let mut look = |n: &Node| {
+        *objects += 2;
+        if *objects > MAX_OBJECTS || unknown(n) { Break(()) } else { Continue(()) }
+    };
+    if path.try_walk(&mut look).is_break() {
         return None;
     }
     // An empty clipping path shows nothing.
@@ -238,11 +243,15 @@ impl Search {
         }
     }
 
-    /// Does a visible member of `n` show an image? Its clipping path does not.
+    /// Does a visible member of `n` show an image? Its clipping path does not, but the objects in it count
+    /// toward the limit.
     fn members_show(&mut self, n: &Node, place: Option<Place<'_>>, shown: Option<Rect>, depth: usize) -> bool {
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
         let index = n.clipping_path_index();
-        let shown = clip_box(n, xf).map(|inner| shown.map_or(inner, |outer| inner.intersect(outer))).or(shown);
+        let shown = clip_box(n, xf, &mut self.objects).map(|inner| shown.map_or(inner, |outer| inner.intersect(outer))).or(shown);
+        if self.objects > MAX_OBJECTS {
+            return true;
+        }
         n.editing_children()
             .iter()
             .enumerate()

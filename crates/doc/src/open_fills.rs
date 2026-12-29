@@ -1815,6 +1815,21 @@ mod tests {
         d
     }
 
+    /// The search for an image counts the objects of a clipping path toward its limit at each place: art
+    /// without an image passes it with 300 instances of a clipping path of 500 paths, and not with 100.
+    #[test]
+    fn the_objects_of_clipping_paths_count_toward_the_search_for_an_image() {
+        let closed = |id| Node::path(NodeId(id), PathData::new(vec![triangle(0.0, true)]), filled());
+        let paths = (100..600).map(|id| Arc::new(closed(id))).collect();
+        let area = Node::new(NodeId(31), NodeKind::Compound { children: paths, rule: craft_geom::FillRule::NonZero });
+        let clip = Node::new(NodeId(30), NodeKind::Group { children: vec![Arc::new(area), Arc::new(closed(32))], clip: true });
+        let d = with_symbols(Document::new(100.0, 100.0), vec![("Mark", clip)]);
+        for (instances, past) in [(100, false), (300, true)] {
+            let members = (0..instances).map(|i| Arc::new(instance(1000 + i, "Mark", Affine::IDENTITY))).collect();
+            assert_eq!(Node::group(NodeId(10), members).shows_image_in(Some(&d)).shows, past, "{instances} instances");
+        }
+    }
+
     /// A blend with a 3D effect and a Pathfinder effect, of a closed path, an open one and `member`.
     fn solid_blend(member: Node) -> Node {
         let mut children = closed_and_open();
