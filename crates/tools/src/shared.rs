@@ -1204,7 +1204,7 @@ pub(crate) fn take_along(cx: &ToolContext) -> TakenAlong {
         changing.add(*id);
         changing.anchors.entry(*id).or_default().extend(set.keys().copied());
     }
-    for (id, set) in &ties.joined {
+    for (id, set) in ties.corners.iter().chain(&ties.joined) {
         changing.add(*id);
         changing.anchors.entry(*id).or_default().extend(set);
     }

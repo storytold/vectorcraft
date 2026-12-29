@@ -335,6 +335,10 @@ fn an_end_on_a_curve_that_bends_keeps_its_place() {
             click(s, (200.0, 100.0), Mods::default());
             drag(s, (240.0, 130.0), (270.0, 110.0));
         },
+        |s| {
+            click(s, (222.5, 124.0625), Mods::default());
+            nudge(s, 20.0);
+        },
     ];
     for (i, way) in ways.into_iter().enumerate() {
         let (mut s, [host, id]) = curve_and_line();
@@ -342,6 +346,8 @@ fn an_end_on_a_curve_that_bends_keeps_its_place() {
         let middle = path(&s, host).subpaths[0].segment(1).eval(0.5);
         assert!(middle.distance(Point::new(230.0, 150.0)) > 5.0, "way {i}: the curve bends");
         near(anchor(&s, id, 0).p, middle.into());
+        near(anchor(&s, host, 1).p, (200.0, 100.0));
+        near(anchor(&s, host, 2).p, (200.0, 200.0));
         assert_eq!(counts(&s, [host, id]), [4, 2], "way {i}");
         let again = replayed(&s);
         assert_eq!([host, id].map(|id| path(&again, id)), [host, id].map(|id| path(&s, id)), "way {i}");
@@ -581,6 +587,9 @@ fn bad_lists_of_edges_are_refused() {
         (json!({"splits": [[0, 1, 200, "150"]]}), "`splits` must be an array"),
         (json!({"splits": [[0, 9, 200, 150]]}), "with[0]: no such segment"),
         (json!({"splits": [[0, 1, 205, 150]]}), "is not on segment 1"),
+        (json!({"splits": [[0, 1, 1e200, 150]]}), "is not on segment 1"),
+        (json!({"splits": [[0, 1, 200, 150]], "select": 3}), "select"),
+        (json!({"splits": [[0, 1, 200, 150]], "outline": 3}), "outline"),
         (json!({"onEdges": 3}), "`onEdges` must be an array"),
         (json!({"onEdges": [[0, 9, host, 0, 1]]}), "with[0]: no such anchor in `onEdges`"),
         (json!({"onEdges": [[0, 1, host, 0, 9]]}), "with[0]: no such edge in `onEdges`"),
@@ -637,10 +646,66 @@ fn a_move_the_pixel_grid_takes_back_changes_no_edge() {
     let top = json!([[0, 0], [0, 1]]);
     run(&mut s, "select.anchors", json!({"id": selected, "anchors": top, "mode": "set"}));
     let (before, undo) = (document(&s), undo_len(&s));
-    // The point is next to a corner, which takes its place.
-    let with = json!([{"id": joined, "anchors": top, "splits": [[0, 0, 200.01, 100]]}]);
-    run(&mut s, "path.moveAnchors", json!({"dx": 0, "dy": 0.2, "with": with}));
-    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+    // The first point is next to a corner, which takes its place, and the second one gets an anchor.
+    for x in [200.01, 250.0] {
+        let selection = s.doc().unwrap().selection.clone();
+        let with = json!([{"id": joined, "anchors": top, "splits": [[0, 0, x, 100]]}]);
+        run(&mut s, "path.moveAnchors", json!({"dx": 0, "dy": 0.2, "with": with}));
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{x}");
+        assert_eq!(s.doc().unwrap().selection, selection, "{x}");
+    }
+}
+
+/// A preview leaves out a point that is off its edge, there and in the journal, and the other points move.
+#[test]
+fn a_preview_skips_a_split_off_its_edge() {
+    let (mut s, [host, id]) = square_and_line();
+    run(&mut s, "select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"}));
+    let with = json!([{"id": host, "splits": [[0, 1, 205, 150], [0, 1, 200, 150], [0, 9, 200, 150]]}]);
+    s.begin_interaction("Move").unwrap();
+    s.preview("path.moveAnchors", &json!({"dx": 10, "dy": 0, "with": with})).unwrap();
+    s.commit_interaction().unwrap();
+    near(anchor(&s, id, 0).p, (210.0, 150.0));
+    near(anchor(&s, host, 2).p, (210.0, 150.0));
+    assert_eq!(counts(&s, [host]), [5]);
+    assert_eq!(document(&replayed(&s)), document(&s));
+}
+
+/// A follower on a path whose own Live Corner the move straightens still goes along with its edge.
+#[test]
+fn a_follower_is_found_after_the_move_straightens_a_corner_of_its_path() {
+    let mut s = session();
+    let live = line(&mut s, &[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (300.0, 200.0)]);
+    run(&mut s, "object.setLiveShape", json!({"id": live, "radius": 10, "corners": [1]}));
+    let host = line(&mut s, &[(250.0, 200.0), (350.0, 200.0)]);
+    let items = json!([{"id": live, "anchors": [[0, 1], [0, 2]]}, {"id": host, "anchors": [[0, 0], [0, 1]]}]);
+    run(&mut s, "select.anchorsMany", json!({"items": items}));
+    let with = json!([{"id": live, "onEdges": [[0, 4, host, 0, 0]], "select": false}]);
+    run(&mut s, "path.moveAnchors", json!({"dx": -50, "dy": 50, "with": with}));
+    assert_eq!(counts(&s, [live]), [4]);
+    near(anchor(&s, live, 2).p, (200.0, 200.0));
+    near(anchor(&s, live, 3).p, (250.0, 250.0));
+}
+
+/// A point next to a corner takes the corner along and does not snap to the corner's other edge.
+#[test]
+fn a_dragged_point_does_not_snap_to_the_edges_of_the_corner_it_pulls() {
+    let mut s = session();
+    let host = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 300, "y": 180}, {"x": 100, "y": 260}]));
+    // A hundredth of a point from the corner, on the edge before it.
+    let from = (299.9907, 179.9963);
+    let id = line(&mut s, &[from, (360.0, 40.0)]);
+    ready(&mut s);
+    let guided = ViewInfo { smart_guides: true, ..view() };
+    // 2 pt from where the edge after the corner was.
+    let to = (240.74, 205.86);
+    for (kind, (x, y)) in [(PointerKind::Down, from), (PointerKind::Drag, (270.0, 190.0)), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+        s.pointer(&PointerEvent::new(kind, x, y), guided).unwrap();
+    }
+    near(anchor(&s, id, 0).p, to);
+    assert_eq!(counts(&s, [host]), [3]);
+    let corner = anchor(&s, host, 1).p;
+    assert!(corner.distance(Point::from(to)) < 0.02, "{corner:?}");
 }
 
 /// Two followers on one live path still move when the first shift changes the second's index.

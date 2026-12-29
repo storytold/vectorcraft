@@ -425,6 +425,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// `path.moveAnchors`: the selected anchors move, with the anchors and edges that `with` lists, in one undo step.
 pub(crate) fn move_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     move_with_edges(s, p, None, false, "Move")
 }

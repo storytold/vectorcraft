@@ -37,6 +37,9 @@ fn reach(c: &CubicBez) -> f64 {
 
 /// The place of `p` on the edge `c`. None away from the edge, and at an end of it or past one.
 pub fn place_on_edge(c: &CubicBez, p: Point) -> Option<EdgePlace> {
+    if !around(c).contains(p) {
+        return None;
+    }
     let reach = reach(c);
     let (at, t) = nearest_on_edge(c, p)?;
     if at.distance(p) > reach || at.distance(c.p0) <= COINCIDENCE || at.distance(c.p3) <= COINCIDENCE {
@@ -116,7 +119,9 @@ pub(super) fn edge_entries(anchors: &BTreeMap<AnchorRef, BTreeSet<EdgeRef>>) -> 
 pub(crate) struct Ties {
     /// The edges of each path that get an anchor, which moves too.
     splits: BTreeMap<NodeId, Vec<Split>>,
-    /// The other paths' anchors that move with an existing corner.
+    /// The existing anchors at the ends of `splits` that move in place of new ones.
+    pub(super) corners: SharedAnchors,
+    /// The other paths' anchors that move with `corners`.
     pub(super) joined: SharedAnchors,
     /// The anchors that keep their places on edges that change.
     pub(super) resting: Resting,
@@ -458,7 +463,7 @@ pub(super) fn beside_move(cx: &ToolContext, moving: &SharedAnchors, bent: &BTree
     super::join(&mut taken, &corners);
     super::join(&mut taken, &joined);
     let search = Search { taken: &taken, ..search };
-    Ties { resting: search.resting(hosts), splits, joined }
+    Ties { resting: search.resting(hosts), splits, corners, joined }
 }
 
 /// Adds the edges affected by the splits and finds the existing corners that move in place of new anchors.
@@ -531,12 +536,14 @@ mod tests {
             assert_eq!(place_on_edge(&c, off), None, "0.2 pt off at {degrees}");
         }
         assert_eq!(place_on_edge(&c, c.p0), None);
+        assert_eq!([1e200, f64::MAX].map(|x| place_on_edge(&c, Point::new(x, x))), [None; 2], "far away");
         let line = CubicBez::new((0.0, 0.0), (0.0, 0.0), (100.0, 0.0), (100.0, 0.0));
         assert_eq!(place_on_edge(&line, Point::new(-0.01, 0.0)), None, "past the first end");
         let place = place_on_edge(&line, Point::new(25.0, 0.0)).unwrap();
         assert!(line.eval(place.t).distance(Point::new(25.0, 0.0)) < 1e-9, "{place:?}");
         let ends = [0.01, 99.99].map(|x| place_on_edge(&line, Point::new(x, 0.0)).and_then(|place| place.at_end));
         assert_eq!(ends, [Some(false), Some(true)]);
+        assert_eq!([1e200, f64::MAX].map(|x| place_on_edge(&line, Point::new(x, 0.0))), [None; 2], "far away");
     }
 
     /// An edge with handles along it is found by its curve, whose parameter does not run evenly.

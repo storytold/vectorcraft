@@ -363,7 +363,8 @@ fn art_operand(command: &str, key: &str) -> bool {
     }
 }
 
-/// The JSON pointers and values of the step's single object and layer operands, and of the neighbors it lists.
+/// The JSON pointers and values of the step's single object and layer operands, of the neighbors it lists, and of the
+/// paths whose edges those lie on.
 fn operand_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item = (String, u64)> + 'a {
     let plain = OPERAND_KEYS
         .into_iter()
@@ -376,7 +377,20 @@ fn operand_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item
     let neighbors = params.get(NEIGHBOR_LIST_KEY).filter(|_| names_document_art(command, params));
     let neighbors = neighbors.and_then(Value::as_array).into_iter().flatten().enumerate();
     let neighbors = neighbors.filter_map(|(i, item)| Some((format!("/{NEIGHBOR_LIST_KEY}/{i}/id"), item.get("id")?.as_u64()?)));
-    plain.chain(objects).chain(neighbors)
+    plain.chain(objects).chain(neighbors).chain(edge_places(command, params))
+}
+
+/// The JSON pointers and values of the paths whose edges the step's neighbors lie on: the third entry of each list in
+/// `onEdges`.
+fn edge_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item = (String, u64)> + 'a {
+    let keys = ["with", NEIGHBOR_LIST_KEY].into_iter().filter(move |_| names_document_art(command, params));
+    keys.flat_map(move |key| {
+        let items = params.get(key).and_then(Value::as_array).into_iter().flatten().enumerate();
+        items.flat_map(move |(i, item)| {
+            let entries = item.get("onEdges").and_then(Value::as_array).into_iter().flatten().enumerate();
+            entries.filter_map(move |(j, entry)| Some((format!("/{key}/{i}/onEdges/{j}/2"), entry.get(2)?.as_u64()?)))
+        })
+    })
 }
 
 /// Marks each of `steps`, the entries of `journal` that an action records with their numbers, that

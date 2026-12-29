@@ -16755,7 +16755,8 @@ An anchor whose handles are no longer in line becomes a corner. Listed anchors a
 or beside `anchors`. Each entry names an anchor of the item's path and the path ID, subpath and segment of an edge
 the anchor lies on, between its ends. List anchors at an end of the segment in `anchors`. An anchor in `onEdges` keeps
 its place at the same curve parameter when the named edge changes, and anchors
-listed on its own segments follow in turn. If an anchor names several edges, it follows the nearest edge that moves.
+listed on its own segments follow in turn. An anchor a little off the edge keeps that offset, and one that the edit
+moves itself stays where the edit puts it. If an anchor names several edges, it follows the nearest edge that moves.
 An entry is refused if its anchor or edge is missing or the anchor is off the named edge. With `drawn: true`, both
 are measured where they appear on the canvas. During a drag, an edge that becomes unavailable or no longer meets
 the anchor is skipped.
@@ -16769,7 +16770,8 @@ Outline view, the repeat also moves points that a clipping mask hides in the oth
 `splits: [[subpath, segment, x, y], ...]` gives segments of the path an anchor at (x, y), which moves with the others, in the
 same undo step. (x, y) must be on the segment: no farther from it than 1/5000 of the length of its ends and handles in a
 row, from 0.002 to 0.25 pt. An end of the segment that is as near moves instead of a new anchor, and so does a new anchor
-of the same segment. The curve keeps its shape within that distance. A move that changes nothing adds no anchor.
+of the same segment. A point past an end is not on the segment. The curve keeps its shape within that distance. A move that changes nothing adds no anchor.
+During a drag, a point that is no longer on its segment is skipped.
 `onEdges` in an item works as in `follow`, for the segments that the move changes. With `splits` or `onEdges`, `anchors` can be left out.
 A bad `with` is refused in the same way. A path locked or hidden during a
 drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors, segments or whole

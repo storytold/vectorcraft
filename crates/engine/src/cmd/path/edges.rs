@@ -58,7 +58,8 @@ pub(super) fn read_items(s: &Session, p: &Value, key: &str, cmd: &str, previewin
     let listed = read_listed(s, p, (key, cmd), previewing, |w, path, i| {
         let mut raw = w.clone();
         let on_edges = listed_on_edges(s, &mut raw, path, (key, i), cmd, (drawn, previewing))?;
-        Ok(Item { raw, splits: listed_splits(w, path, (key, i), cmd)?, on_edges })
+        let splits = listed_splits(&s.doc()?.doc, &mut raw, path, (key, i), cmd, (drawn, previewing))?;
+        Ok(Item { raw, splits, on_edges })
     })?;
     Ok(listed.items)
 }
@@ -76,21 +77,39 @@ fn preview_params(s: &mut Session, p: &Value, key: &str, items: &[(NodeId, Item)
     Some(q)
 }
 
-/// The `splits` of an item for `path`.
-fn listed_splits(w: &Value, path: &PathData, (key, i): Entry<'_>, cmd: &str) -> Result<Vec<Split>> {
+/// The `splits` of an item for `path`, with those off their segments left out during a preview.
+fn listed_splits(
+    doc: &Document,
+    w: &mut Value,
+    path: &PathData,
+    (key, i): Entry<'_>,
+    cmd: &str,
+    (drawn, previewing): (bool, bool),
+) -> Result<Vec<Split>> {
     let Some(list) = given(w, "splits") else { return Ok(vec![]) };
     let wrong = || bad(cmd, format!("{key}[{i}]: `splits` must be an array of [subpath, segment, x, y] entries"));
-    let read = |entry: &Value| {
+    let list = list.as_array().ok_or_else(wrong)?;
+    let id = NodeId(w.get("id").and_then(Value::as_u64).ok_or_else(wrong)?);
+    let mut splits = Vec::new();
+    let mut kept = Vec::new();
+    for entry in list {
         let Some([subpath, segment, x, y]) = entry.as_array().map(Vec::as_slice) else { return Err(wrong()) };
         let index = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(wrong);
         let number = |v: &Value| v.as_f64().filter(|v| v.is_finite()).ok_or_else(wrong);
-        let segment = (index(subpath)?, index(segment)?);
-        if path.subpaths.get(segment.0).is_none_or(|sp| segment.1 >= sp.segment_count()) {
+        let split = Split { segment: (index(subpath)?, index(segment)?), at: Point::new(number(x)?, number(y)?) };
+        if previewing && split.place(doc, id, drawn, cmd).is_err() {
+            continue;
+        }
+        if path.subpaths.get(split.segment.0).is_none_or(|sp| split.segment.1 >= sp.segment_count()) {
             return Err(bad(cmd, format!("{key}[{i}]: no such segment")));
         }
-        Ok(Split { segment, at: Point::new(number(x)?, number(y)?) })
-    };
-    list.as_array().ok_or_else(wrong)?.iter().map(read).collect()
+        splits.push(split);
+        kept.push(entry.clone());
+    }
+    if kept.len() < list.len() {
+        w["splits"] = Value::Array(kept);
+    }
+    Ok(splits)
 }
 
 /// The `onEdges` of an item for `path`, with stale edges left out during a preview.
@@ -509,6 +528,8 @@ struct Rest {
 struct Resting {
     drawn: bool,
     anchors: Vec<Rest>,
+    /// The Live Corner layouts of their paths before the change.
+    sources: BTreeMap<NodeId, Sources>,
 }
 
 /// The number of anchors in subpath `si` of path `id`.
@@ -553,7 +574,22 @@ impl Resting {
             rest.holds.sort_by(|a, b| a.off.total_cmp(&b.off).then_with(|| (a.id, a.segment).cmp(&(b.id, b.segment))));
             rest.holds.dedup_by_key(|hold| (hold.id, hold.segment));
         }
-        Self { drawn, anchors }
+        let paths: BTreeSet<NodeId> = anchors.iter().map(|rest| rest.id).collect();
+        let sources = paths.into_iter().filter_map(|id| Some((id, live_sources(doc, id)?))).collect();
+        Self { drawn, anchors, sources }
+    }
+
+    /// Numbers the anchors as they are after a change that cut Live Corners anew. One whose corner is gone is left out.
+    fn renumber(&mut self, doc: &Document) {
+        let recut = |(id, before): (NodeId, Sources)| Some((id, Recut { before, after: live_sources(doc, id)? }));
+        let recuts: BTreeMap<NodeId, Recut> = std::mem::take(&mut self.sources).into_iter().filter_map(recut).collect();
+        self.anchors.retain_mut(|rest| {
+            let Some(recut) = recuts.get(&rest.id).filter(|recut| recut.before != recut.after) else { return true };
+            let Some(r) = recut.anchor(rest.anchor) else { return false };
+            rest.anchor = r;
+            rest.count = count_of(doc, rest.id, r.0).unwrap_or(rest.count);
+            true
+        });
     }
 
     /// How far `rest` has to go from where it was to keep its place on the first of its edges that changed.
@@ -579,6 +615,7 @@ impl Resting {
     fn follow(mut self, s: &mut Session, label: &str) -> Result<()> {
         let doc = &s.doc()?.doc;
         let drawn = self.drawn;
+        self.renumber(doc);
         self.anchors.retain(|rest| {
             let stays = place_of(doc, rest.id, rest.anchor, drawn).is_some_and(|p| p.distance(rest.at) <= EPS);
             stays && count_of(doc, rest.id, rest.anchor.0) == Some(rest.count)
