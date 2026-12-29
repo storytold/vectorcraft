@@ -197,21 +197,26 @@ fn an_image_of_a_stack_drawn_alone_is_all_of_it() {
 fn layers_clipped_by_the_same_path_share_their_pixels() {
     let red = Color::rgb(1.0, 0.0, 0.0);
     let blue = Color::rgb(0.0, 0.0, 1.0);
-    let mut d = stacked(64, &[(red, 0), (blue, 1)]);
-    let layer = d.layers[0].id;
-    let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
-    let images: Vec<Arc<Node>> = children[1..].to_vec();
-    for (i, image) in images.into_iter().enumerate() {
-        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(2.0, 2.0, 14.0, 14.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
-        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-            *clipping = true;
+    for mask_on_top in [false, true] {
+        let mut d = stacked(64, &[(red, 0), (blue, 1)]);
+        let layer = d.layers[0].id;
+        let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+        let images: Vec<Arc<Node>> = children[1..].to_vec();
+        for (i, image) in images.into_iter().enumerate() {
+            let mut clip =
+                Node::path(d.alloc_id(), shapes::rectangle(Rect::new(2.0, 2.0, 14.0, 14.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            let clip = Arc::new(clip);
+            let children = if mask_on_top { vec![image.clone(), clip] } else { vec![clip, image.clone()] };
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            d.remove(image.id).unwrap();
+            d.insert(Some(layer), i + 1, group).unwrap();
         }
-        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), image.clone()], clip: true });
-        d.remove(image.id).unwrap();
-        d.insert(Some(layer), i + 1, group).unwrap();
+        let got = mean(&d, 1.0, &RenderOptions::default());
+        assert!(close(got, [127.5, 0.0, 127.5], 4.0), "mask on top {mask_on_top}: inside the clip, half red and half blue: {got:?}");
     }
-    let got = mean(&d, 1.0, &RenderOptions::default());
-    assert!(close(got, [127.5, 0.0, 127.5], 4.0), "inside the clip, half red and half blue: {got:?}");
 }
 
 /// On the ink planes a CMYK export draws, each layer of a stack covers its pixels on every plane,
@@ -240,6 +245,38 @@ fn stacked_layers_share_their_pixels_on_every_ink_plane() {
     assert!(m <= 4.0 && yellow <= 4.0, "{what}: the gray band shows on the CMY plane");
     assert!((c - 127.5).abs() <= 4.0, "{what}: cyan covers half of each pixel");
     assert!((k - 63.75).abs() <= 4.0, "{what}: half black covers the other half");
+}
+
+/// A stack of CMYK images that show through the profile they embed is worked out again when the
+/// document's color mode changes: an RGB document shows them through it, a CMYK one doesn't.
+#[test]
+fn a_stack_of_cmyk_images_follows_the_documents_color_mode() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::ColorMode;
+    let inks = vectorcraft_doc::cmyk::Inks::new(64, 64, [0, 255, 0, 0].repeat(64 * 64)).unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+    let doc = |embedded: bool| {
+        let mut d = stacked(64, &[(Color::rgb(1.0, 0.0, 0.0), 0), (Color::rgb(0.0, 0.0, 1.0), 1)]);
+        for key in ["ink0", "ink1"] {
+            d.images.insert(key.into(), blob.clone());
+        }
+        let ids: Vec<NodeId> = d.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).map(|n| n.id).collect();
+        assert_eq!(ids.len(), 2);
+        for id in ids {
+            d.node_mut(id).unwrap().extras_mut().embedded_profile = embedded;
+        }
+        d
+    };
+    let opts = RenderOptions::default();
+    let mut d = doc(true);
+    let through_its_own = mean(&d, 1.0, &opts);
+    assert_ne!(through_its_own, mean(&doc(false), 1.0, &opts), "the profiles differ");
+    d.color_mode = ColorMode::Cmyk;
+    let mut r = Renderer::new();
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    d.color_mode = ColorMode::Rgb;
+    assert_eq!(mean_by(&mut r, &d, 1.0, &opts), through_its_own);
 }
 
 /// A warm frame looks up the pixels of each image of a large stack at most once, shrunk (each
@@ -310,6 +347,82 @@ fn stacks_past_the_frames_budget_are_made_in_the_next_frame() {
     assert!(close(got, [127.5, 252.5, 127.5], 4.0), "yellow and cyan share each pixel in one frame: {got:?}");
 }
 
+/// A frame that draws only the stacks made ([`Renderer::set_made_stacks_only`]) spends nothing and
+/// leaves out the images of a stack whose pixels are not made, enlarged or shrunk. With them made,
+/// it draws what any other frame draws.
+#[test]
+fn a_frame_of_made_stacks_only_makes_none() {
+    let opts = RenderOptions::default();
+    for (px, blue) in [(1.0, 0.71), (16.0, 0.73)] {
+        let d = stacked(64, &[(Color::rgb(0.9, 0.12, blue), 0), (Color::rgb(0.1, 0.22, blue), 1)]);
+        let mut r = Renderer::new();
+        r.set_made_stacks_only(true);
+        r.set_stack_spent(7);
+        let left_out = mean_by(&mut r, &d, px, &opts);
+        assert_eq!((r.stats.stacks_deferred, r.stack_work()), (2, 7), "{px} px/pt");
+        assert!(close(left_out, GRAY.map(f64::from), 1.0), "{px} px/pt: neither image is drawn: {left_out:?}");
+
+        r.set_made_stacks_only(false);
+        let made = mean_by(&mut r, &d, px, &opts);
+        assert!(r.stack_work() > 7, "{px} px/pt: the stack is made");
+        r.set_made_stacks_only(true);
+        let again = mean_by(&mut r, &d, px, &opts);
+        assert_eq!((r.stats.stacks_deferred, r.stack_work()), (0, 7), "{px} px/pt");
+        assert_eq!(again, made, "{px} px/pt");
+    }
+}
+
+/// A frame that draws only the stacks made goes through the images of a large stack once, not once
+/// for each of them, when only the last is still to be decoded.
+#[test]
+fn a_frame_of_made_stacks_only_looks_for_a_stack_once() {
+    const N: usize = 48;
+    let colors: Vec<Color> = (0..N).map(|i| Color::rgb(0.15 + 0.5 * (i as f32 / N as f32), 0.55, 0.85 - 0.5 * (i as f32 / N as f32))).collect();
+    // Pixels of their own for each image, so each is decoded on its own.
+    let d = stacked_by(68, &colors, |i, x, y| (x * 5 + y * 3) % N as u32 == i as u32);
+    let mut others = d.clone();
+    let last = d.layers[0].children().and_then(|c| c.last()).map(|n| n.id).unwrap();
+    others.remove(last).unwrap();
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    let _ = mean_by(&mut r, &others, 1.0, &opts);
+    r.stack_member_keys = 0;
+    r.set_made_stacks_only(true);
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    assert_eq!(r.stats.stacks_deferred, N, "every image is left out");
+    assert_eq!(r.stack_member_keys, N, "each image is looked up once, the last one not decoded");
+}
+
+/// With one plate shown in its ink's color, a guide in a blended group is drawn again by renderers
+/// of their own to find where it shows. They make no stack that a frame of made stacks only left
+/// out.
+#[test]
+fn a_frame_of_made_stacks_only_makes_none_for_the_guides_on_a_plate() {
+    let mut d = stacked(64, &[(Color::cmyk(0.77, 0.0, 0.0, 0.0), 0), (Color::cmyk(0.33, 0.0, 0.0, 0.0), 1)]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(2.5, 2.5, 13.5, 13.5)), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(guide)]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 3, group).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), overprint_preview: true, color_single_plate: true, guide: ([0; 3], false), ..Default::default() };
+    let mut r = Renderer::new();
+    r.set_made_stacks_only(true);
+    for frame in 1..=2 {
+        let _ = mean_by(&mut r, &d, 1.0, &opts);
+        assert_eq!(r.stats.stacks_deferred, 2, "frame {frame}: the stack is not made");
+    }
+    r.set_made_stacks_only(false);
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    r.set_made_stacks_only(true);
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    assert_eq!(r.stats.stacks_deferred, 0, "the stack is made");
+}
+
 /// On the ink planes, the K plane's stacks past the frame's budget are counted too, and a renderer
 /// with no budget (a CMYK export) makes them on both planes.
 #[test]
@@ -375,6 +488,25 @@ fn a_frame_checks_the_stacks_kept_once() {
     let _ = mean_by(&mut r, &d, 1.0, &opts);
     let checks = r.stack_validations.get();
     assert!(checks <= 1, "{checks} checks for {N} images");
+}
+
+#[test]
+fn clipped_image_fast_path_respects_hidden_objects() {
+    use std::sync::Arc;
+    let mut d = stacked_by(16, &[Color::BLACK], |_, _, _| true);
+    let image = d.layers[0].children().unwrap().last().unwrap().clone();
+    let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 16.0, 16.0)), Appearance::default());
+    mask.set_clipping_path(true);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![image.clone(), Arc::new(mask)], clip: true });
+    *d.node_mut(d.layers[0].id).unwrap().children_mut().unwrap() = vec![Arc::new(group)];
+    for hidden in [false, true] {
+        let mut opts = RenderOptions::default();
+        if hidden {
+            opts.hidden.insert(image.id);
+        }
+        let r = Renderer::new().render(&d, 16, 16, Affine::IDENTITY, &opts);
+        assert_eq!(r.pixel(8, 8)[3] > 128, !hidden);
+    }
 }
 
 /// An opaque colorized image over another on its grid covers the image below, its white pixels painting paper, so no red from the image below shows, shrunk or not.
@@ -482,4 +614,103 @@ fn opaque_tint_mips_match_a_stack_with_a_clear_member() {
             }
         }
     });
+}
+
+/// A black and a cyan layer sharing a checkerboard of single pixels, exported shrunk from a CMYK
+/// document drawn by ink planes, come out the color the same layers export as in an RGB document
+/// (#10546): the inks that share each output pixel side by side are shown before they are averaged,
+/// not converted from their average, which comes out lighter.
+#[test]
+fn cmyk_exports_show_fine_black_and_cyan_as_an_rgb_document_does() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let rgb = stacked(64, &[(black, 0), (cyan, 1)]);
+    let mut cmyk = rgb.clone();
+    cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let export = RenderOptions { background: Some([255; 4]), skip_templates: true, precise: true, supersample: true, ..Default::default() };
+    let page = Rect::new(0.0, 0.0, 16.0, 16.0);
+    for px in [0.25, 1.0] {
+        let want = mean_of(&Renderer::new().render_region_with(&rgb, page, px, &export));
+        let got = mean_of(&Renderer::new().render_region_with(&cmyk, page, px, &export));
+        assert!(close(got, want, 4.0), "{px} px/pt: CMYK {got:?}, RGB {want:?}");
+    }
+}
+
+/// A CMYK PSD's layers are drawn at the merged image's supersampling, also where a layer, being
+/// smaller, could afford finer: the layer then shows the colors the merged image shows. The
+/// export is 8,200 pixels wide, so three times is the most the 32,768-pixel side allows, and its
+/// image, 0.23 pixels a pixel, would take five.
+#[test]
+fn a_cmyk_psd_draws_its_layers_at_the_merged_images_supersampling() {
+    use crate::encode::jpeg::ColorModel;
+    use crate::encode::psd::PsdOptions;
+    let mut d = Document::new(8_200.0, 4.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.images.insert("k".into(), ImageBlob::new("image/tiff", bilevel_tiff(16, 16, |x, y| (x + y) % 2 == 0)));
+    let im = ImageObject {
+        key: "k".into(),
+        width: 16,
+        height: 16,
+        xf: Affine::translate((0.3, 0.45)) * Affine::scale(0.23),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 0, n).unwrap();
+    let o = encode::RasterExportOptions {
+        ppi: 72.0,
+        psd: PsdOptions { color_model: ColorModel::Cmyk, embed_icc: false, ..PsdOptions::default() },
+        ..Default::default()
+    };
+    crate::renderer::SUPERSAMPLED_BY.with(|v| v.borrow_mut().clear());
+    let file = Renderer::new().export_region(&d, Rect::new(0.0, 0.0, 8_200.0, 4.0), encode::RasterFormat::Psd, &o).unwrap();
+    let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
+    assert!(psd.iter_layers().any(|l| !l.record.rect.is_empty()), "a layer with pixels");
+    let factors = crate::renderer::SUPERSAMPLED_BY.with(|v| v.take());
+    assert!(factors.len() >= 4 && factors.iter().all(|k| *k == 3), "the merged image's colors and inks, then the layer's: {factors:?}");
+}
+
+/// A CMYK PSD layer of a partly transparent black image finer than its pixels keeps solid black
+/// ink wherever it paints: the layer's alpha and its inks are drawn at the same supersampling, so
+/// dividing one by the other gives the image's own K100. The image is uneven and off the pixel
+/// grid, so the two would differ pixel by pixel at different supersampling.
+#[test]
+fn a_cmyk_psd_layer_of_fine_black_keeps_its_black_ink() {
+    use crate::encode::jpeg::ColorModel;
+    use crate::encode::psd::PsdOptions;
+    let mut d = Document::new(16.0, 16.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let black = |x: u32, y: u32| (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)) % 7 < 3;
+    d.images.insert("k".into(), ImageBlob::new("image/tiff", bilevel_tiff(64, 64, black)));
+    let im = ImageObject {
+        key: "k".into(),
+        width: 64,
+        height: 64,
+        xf: Affine::translate((0.3, 0.45)) * Affine::scale(0.23),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 0, n).unwrap();
+    for ppi in [18.0, 36.0] {
+        let o = encode::RasterExportOptions {
+            ppi,
+            psd: PsdOptions { color_model: ColorModel::Cmyk, embed_icc: false, ..PsdOptions::default() },
+            ..Default::default()
+        };
+        let file = Renderer::new().export_region(&d, Rect::new(0.0, 0.0, 16.0, 16.0), encode::RasterFormat::Psd, &o).unwrap();
+        let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
+        let layer = psd.iter_layers().find(|l| !l.record.rect.is_empty()).expect("a layer with pixels");
+        let (alpha, k) = (layer.channel_bytes(-1).unwrap(), layer.channel_bytes(3).unwrap());
+        assert!(alpha.iter().any(|a| (1..255).contains(a)), "{ppi} ppi: partly transparent, alpha {alpha:?}");
+        // Inverted: 0 is solid ink.
+        let painted: Vec<u8> = alpha.iter().zip(&k).filter(|(a, _)| **a > 0).map(|(_, k)| 255 - k).collect();
+        assert!(!painted.is_empty() && painted.iter().all(|k| *k >= 250), "{ppi} ppi: black ink where it paints, got {painted:?}");
+    }
 }

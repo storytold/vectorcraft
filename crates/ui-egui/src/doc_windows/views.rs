@@ -9,14 +9,12 @@
 //! [`Views`].
 
 use std::collections::HashMap;
+pub(crate) use vectorcraft_ui_dialogs::doc_windows::views::Win;
 
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 use crate::state::View;
-
-/// A window: an open document's index and its view's number (1 for a document's first view).
-pub(crate) type Win = (usize, u32);
 
 /// A view of an open document other than the one [`VectorcraftApp::views`] holds for it.
 #[derive(Clone, Debug)]
@@ -184,7 +182,8 @@ pub(crate) fn new_window(app: &mut VectorcraftApp) -> Result<Value, String> {
     let Some((i, n)) = current(app) else { return Err("no document open".into()) };
     let (Some(u), Some(view)) = (uid(app, i), app.views.get(i).copied()) else { return Err("no document open".into()) };
     let number = numbers(app, i).last().copied().unwrap_or(n) + 1;
-    let floats = super::floats(app, (i, n));
+    // While the Application Frame is off, the main window's pass gives it a window ([`super::float_docked`]).
+    let floats = super::floats(app, (i, n)) && !crate::application_frame::see_through(app);
     app.canvas.windows.views.others.push(OtherView { uid: u, number, view: view.copy_for_window() });
     show_window(app, (i, number));
     if floats {
@@ -221,6 +220,7 @@ pub(crate) fn close_window(app: &mut VectorcraftApp, (i, n): Win) -> Result<Valu
         app.ui.tab_document = None;
     }
     let left = numbers(app, i);
+    crate::application_frame::view_closed(app, u, n, if let [only] = left[..] { Some(only) } else { None });
     if let [only] = left[..] {
         app.canvas.windows.views.shown.remove(&u);
         for w in app.ui.floating.iter_mut().filter(|w| w.uid == u && w.view == only) {

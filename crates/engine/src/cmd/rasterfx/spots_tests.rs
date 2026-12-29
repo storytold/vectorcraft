@@ -1,0 +1,755 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use craft_image_codecs::{ChannelLayout, SampleType};
+use serde_json::json;
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::overprint::DiscardWhite;
+use vectorcraft_doc::separated::{InkPlate, Separated};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
+    PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
+};
+use vectorcraft_flatten::spots::{FlattenedSpots, Spots, coverage, uncolor};
+
+fn document() -> Document {
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    (*s.doc().unwrap().doc).clone()
+}
+
+fn square(paint: Paint) -> Node {
+    let appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint))], ..Default::default() };
+    Node::path(NodeId(100), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), appearance)
+}
+
+fn ink() -> Paint {
+    Paint::Solid { color: Color::rgb(0.8, 0.0, 0.4), swatch: Some("Ink".into()), tint: 1.0 }
+}
+
+fn pattern() -> Paint {
+    Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }
+}
+
+fn coverage_at(d: &Document, art: Node) -> u8 {
+    let mut d = d.clone();
+    d.layers = vec![Arc::new(art)];
+    let pixels = vectorcraft_render::Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0, true).pixels;
+    coverage(&pixels)[20 * 40 + 20]
+}
+
+#[test]
+fn a_spot_text_frame_uses_process_colors_when_its_paints_blend_channels() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Text", "area": {"width": 40, "height": 40}})).unwrap();
+    let mut art = s.doc().unwrap().doc.node(NodeId(id["id"].as_u64().unwrap())).unwrap().clone();
+    let set_frame = |art: &mut Node, spot| {
+        let NodeKind::Text(t) = &mut art.kind else { panic!("expected area text") };
+        t.type_path_paint = Some(Box::new(Appearance {
+            items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))), AppearanceItem::Fill(spot)],
+            ..Default::default()
+        }));
+        assert!(art.type_path_shape().is_some());
+    };
+    let d = document();
+    let mut spot = FillLayer::new(ink());
+    set_frame(&mut art, spot.clone());
+    assert!(Spots::of(&d, &art).unwrap().inks().any(|name| name == "Ink"));
+    spot.blend = BlendMode::Screen;
+    set_frame(&mut art, spot);
+    assert!(Spots::of(&d, &art).is_none(), "Screen blends the frame's spot and process fills");
+}
+
+fn check_text_frame_effect(effect: Effect, on_fill: bool) {
+    let d = document();
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(5.0, 10.0, 19.0, 30.0)) };
+    let mut frame = Appearance::basic(ink(), Paint::None, 0.0);
+    if on_fill {
+        frame.items[0].effects_mut().push(effect);
+    } else {
+        frame.effects.push(effect);
+    }
+    text.type_path_paint = Some(Box::new(frame));
+    let art = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+    let spots = Spots::of(&d, &art).expect("the frame's spot ink can be separated");
+
+    // The sample at (20, 20) is outside the frame but covered by its effect.
+    let (process, process_art) = spots.process(&d, &art);
+    assert!(coverage_at(&process, process_art) > 0, "the frame effect draws in the process image");
+    let (plate, plate_art) = spots.plate(&d, &art, "Ink");
+    assert_eq!(coverage_at(&plate, plate_art), 0, "the frame effect adds no spot ink");
+}
+
+/// The process colors of a mesh piece between CMYK corners and corners in a spot ink are the CMYK
+/// corners' inks alone, by their share of the piece.
+#[test]
+fn a_mesh_piece_beside_a_spot_corner_keeps_its_process_inks() {
+    use vectorcraft_doc::live::{GradientMesh, MeshAppearance, mesh_quad_nodes};
+    let mut d = document();
+    let mut mesh =
+        GradientMesh::for_path(&shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), 1, 1, Color::cmyk(1.0, 0.2, 0.0, 0.0), MeshAppearance::Flat, 0.0)
+            .unwrap();
+    for r in 0..=1 {
+        let i = mesh.idx(r, 0);
+        mesh.points[i].set_paint(&ink());
+    }
+    let pieces = vectorcraft_doc::with_mesh_inks(|name| name == "Ink", || mesh_quad_nodes(&mesh, 4));
+    assert_eq!(pieces.len(), 16);
+    let art = Node::new(d.alloc_id(), NodeKind::Group { children: pieces.into_iter().map(Arc::new).collect(), clip: false });
+    let (_, process) = Spots::of(&d, &art).unwrap().process(&d, &art);
+    let children = process.children().unwrap();
+    assert_eq!(children.len(), 16);
+    for (i, piece) in children.iter().enumerate() {
+        let Some(Paint::Solid { color: Color::Cmyk { c, m, y, k }, .. }) = piece.appearance.fill().map(|f| &f.paint) else {
+            panic!("piece {i}: {:?}", piece.appearance.items)
+        };
+        let share = ((i % 4) as f32 + 0.5) / 4.0;
+        for (got, want) in [(*c, share), (*m, 0.2 * share), (*y, 0.0), (*k, 0.0)] {
+            assert!((got - want).abs() < 1e-5, "piece {i}: {got}, not {want}");
+        }
+    }
+}
+
+#[test]
+fn a_text_frame_shadow_stays_in_process_colors() {
+    check_text_frame_effect(
+        Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"mode": "normal", "color": "#000000", "opacity": 100, "x": 7, "y": 0, "blur": 1}),
+            visible: true,
+        },
+        false,
+    );
+}
+
+#[test]
+fn a_text_frame_fill_glow_stays_in_process_colors() {
+    check_text_frame_effect(
+        Effect { id: "stylize.outerGlow".into(), params: json!({"mode": "normal", "color": "#000000", "opacity": 100, "blur": 5}), visible: true },
+        true,
+    );
+}
+
+/// Characters overprint on the plate of a spot ink they have none of and, when they have no process
+/// ink, in the process colors, except paper white under Discard White Overprint.
+#[test]
+fn overprinting_characters_keep_the_colors_below_them_in_separations() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    for (discard, fill, on_plate, on_process) in
+        [(true, black, true, false), (true, white.clone(), false, false), (false, white, true, true), (true, ink(), false, true)]
+    {
+        d.setup.discard_white_overprint = discard;
+        let style = CharStyle { fill, overprint_fill: true, ..Default::default() };
+        let text = Node::new(NodeId(101), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Text", style))));
+        let art = Node::group(NodeId(102), vec![Arc::new(square(ink())), Arc::new(text)]);
+        assert!(!Spots::of(&d, &art).unwrap().overprints(), "only separations show overprints");
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        assert!(found.overprints());
+        for ((out, art), kept) in [(found.plate(&d, &art, "Ink"), on_plate), (found.process(&d, &art), on_process)] {
+            let NodeKind::Text(t) = &art.children().unwrap()[1].kind else { panic!("type") };
+            assert_eq!(t.runs.len(), 1);
+            assert_eq!(t.runs[0].style.overprint_fill, kept);
+            assert!(!out.setup.discard_white_overprint, "the white of an absent ink overprints");
+        }
+    }
+}
+
+/// Whether the fill of the art that instance `n` of `d` shows overprints.
+fn shown_overprint(d: &Document, n: &Node) -> bool {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { panic!("an instance") };
+    let art = vectorcraft_doc::symbol_overrides::instance_art(&d.symbol(symbol).unwrap().art, n);
+    let AppearanceItem::Fill(fill) = &art.appearance.items[0] else { panic!("a fill") };
+    fill.overprint
+}
+
+/// An instance that repaints its symbol's overprinting art, with an override or a stain, overprints
+/// as its own paint does. An instance without paints of its own keeps the overprints of the symbol.
+#[test]
+fn repainted_symbol_instances_overprint_as_their_own_paint_does() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    // The stain's opacity, or `None` for an override; then what the plate and the process colors keep.
+    for (source, paint, stain, right) in [
+        (black.clone(), white.clone(), None, [false, false]),
+        (white.clone(), black.clone(), None, [true, false]),
+        (black.clone(), ink(), None, [false, true]),
+        (black.clone(), white.clone(), Some(1.0), [false, false]),
+        (white.clone(), black.clone(), Some(1.0), [true, false]),
+        (black.clone(), white.clone(), Some(0.5), [true, false]),
+        (black.clone(), ink(), Some(0.5), [false, false]),
+        (black.clone(), ink(), Some(1.0), [false, true]),
+    ] {
+        let mut art = square(source.clone());
+        *art.appearance.items[0].overprint_mut() = true;
+        d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: true }];
+        let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut repainted = instance(101);
+        if let Some(opacity) = stain {
+            let mut fill = FillLayer::new(paint.clone());
+            fill.opacity = opacity;
+            repainted.appearance.items.push(AppearanceItem::Fill(fill));
+        } else {
+            repainted.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(paint.clone()), ..Default::default() });
+        }
+        let members = vec![Arc::new(square(ink())), Arc::new(repainted), Arc::new(instance(102))];
+        let art = Node::group(NodeId(103), members);
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        // Black has process ink, and the white overprint is discarded.
+        let plain = [source == black, false];
+        for (i, (out, art)) in [found.plate(&d, &art, "Ink"), found.process(&d, &art)].into_iter().enumerate() {
+            let members = art.children().unwrap();
+            let what = format!("{paint:?} on {source:?}, stain {stain:?}, image {i}");
+            assert_eq!(shown_overprint(&out, &members[1]), right[i], "{what}");
+            assert_eq!(shown_overprint(&out, &members[2]), plain[i], "{what}: the symbol's own paint");
+        }
+    }
+}
+
+/// A hidden instance needs no copy of its symbol, nor does one whose paints a Repeater replaces with
+/// the color each copy samples.
+#[test]
+fn instances_that_do_not_show_their_own_paints_keep_their_symbol() {
+    use vectorcraft_doc::repeater::{BackdropMode, RepeaterGrid};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let mut mark = square(Paint::solid(Color::BLACK));
+    *mark.appearance.items[0].overprint_mut() = true;
+    d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false }];
+    let mut shown = Node::new(NodeId(101), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    shown.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::WHITE))));
+    let mut hidden = shown.clone();
+    hidden.visible = false;
+    let repeated = |colorizer| {
+        let mut grid = RepeaterGrid::for_source(Rect::new(0.0, 0.0, 40.0, 40.0));
+        grid.backdrop.colorizer = colorizer;
+        let source = vec![Arc::new(shown.clone()), Arc::new(square(Paint::None))];
+        Node::new(NodeId(102), NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
+    };
+    let members = [square(ink()), shown.clone(), hidden, repeated(BackdropMode::None), repeated(BackdropMode::BackdropContent)];
+    let art = Node::group(NodeId(103), members.into_iter().map(Arc::new).collect());
+    let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+    let (_, art) = found.plate(&d, &art, "Ink");
+    let members = art.children().unwrap();
+    let keeps = |n: &Node| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Mark");
+    let source = |n: &Node| if let NodeKind::Repeat(spec) = &n.kind { keeps(&spec.source[0]) } else { panic!("a repeat") };
+    assert!(!keeps(&members[1]), "the shown instance takes a copy");
+    assert!(keeps(&members[2]), "the hidden instance");
+    assert!(!source(&members[3]), "a Repeater that keeps the colors");
+    assert!(source(&members[4]), "a Repeater that samples colors");
+}
+
+/// A stain reaches the instances inside the symbol that have a stain of their own.
+#[test]
+fn a_stain_around_a_stained_instance_decides_its_overprint() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let mut mark = square(Paint::solid(Color::BLACK));
+    *mark.appearance.items[0].overprint_mut() = true;
+    let stained = |id, symbol: &str, paint: Paint| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint)));
+        n
+    };
+    let nested = stained(101, "Mark", Paint::solid(Color::BLACK));
+    d.symbols = vec![
+        Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false },
+        Symbol { name: "Nest".into(), art: Arc::new(nested), dynamic: false },
+    ];
+    for (paint, kept) in [(Paint::solid(Color::WHITE), false), (Paint::solid(Color::BLACK), true)] {
+        let art = Node::group(NodeId(103), vec![Arc::new(square(ink())), Arc::new(stained(102, "Nest", paint))]);
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        let (out, art) = found.plate(&d, &art, "Ink");
+        let NodeKind::SymbolInstance { symbol, .. } = &art.children().unwrap()[1].kind else { panic!("an instance") };
+        assert_eq!(shown_overprint(&out, &out.symbol(symbol).unwrap().art), kept);
+    }
+}
+
+#[test]
+fn override_patterns_discover_and_recolor_their_inks() {
+    let mut d = document();
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(ink()))]));
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(square(Paint::solid(Color::WHITE))), dynamic: true });
+    for stroke in [false, true] {
+        let mut instance = Node::new(NodeId(101), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides.push(SymbolOverride {
+            fill: (!stroke).then(pattern),
+            stroke: stroke.then(pattern),
+            ..Default::default()
+        });
+        let found = Spots::of(&d, &instance).expect("the override's pattern holds the only ink");
+        assert!(found.inks().any(|name| name == "Ink"));
+        let (plate, _) = found.plate(&d, &instance, "Ink");
+        let (process, _) = found.process(&d, &instance);
+        assert!(coverage_at(&plate, (*plate.patterns[0].art[0]).clone()) > 200);
+        assert_eq!(coverage_at(&process, (*process.patterns[0].art[0]).clone()), 0);
+        // A forbidden effect in the override's resource must reject the whole spot path.
+        Arc::make_mut(&mut d.patterns[0].art[0]).appearance.effects.push(Effect {
+            id: "blur.gaussian".into(),
+            params: json!({"linear": true}),
+            visible: true,
+        });
+        assert!(Spots::of(&d, &instance).is_none());
+        Arc::make_mut(&mut d.patterns[0].art[0]).appearance.effects.clear();
+    }
+    // Processing a plain override must still discover the definition's ink.
+    Arc::make_mut(&mut d.symbols[0].art).appearance.items[0] = AppearanceItem::Fill(FillLayer::new(ink()));
+    let mut instance = Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::WHITE)), ..Default::default() });
+    assert!(Spots::of(&d, &instance).is_some());
+}
+
+fn check_mask_resources(nested: bool, resource: &str) {
+    let d = document();
+    let mut mask = square(Paint::solid(Color::WHITE));
+    match resource {
+        "pattern" => mask.appearance.items[0] = AppearanceItem::Fill(FillLayer::new(pattern())),
+        "brush" => {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::WHITE), 5.0);
+            stroke.brush = Some("Scatter".into());
+            mask.appearance.items.push(AppearanceItem::Stroke(stroke));
+        }
+        _ => mask.extras_mut().colorize = Some(Box::new(pattern())),
+    }
+    if nested {
+        let mut outer = square(Paint::solid(Color::WHITE));
+        outer.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        mask = outer;
+    }
+    let mut art = square(ink());
+    assert!(Spots::of(&d, &art).is_some());
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(square(Paint::solid(Color::WHITE)), true)));
+    assert!(Spots::of(&d, &art).is_some(), "a plain mask keeps the ink");
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    assert!(Spots::of(&d, &art).is_none(), "{nested} {resource}: unsafe masks fall back");
+}
+
+#[test]
+fn brushed_masks_fall_back_to_process_colors() {
+    check_mask_resources(false, "brush");
+    check_mask_resources(true, "brush");
+}
+
+#[test]
+fn nested_pattern_masks_fall_back_to_process_colors() {
+    check_mask_resources(true, "pattern");
+    check_mask_resources(false, "pattern");
+    check_mask_resources(true, "colorize");
+}
+
+#[test]
+fn only_blends_compatible_with_white_plate_replacement_keep_inks() {
+    let d = document();
+    for mode in BlendMode::ALL {
+        let allowed = matches!(mode, BlendMode::Normal | BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn);
+        for level in ["node", "fill", "override", "glow"] {
+            let mut art = square(ink());
+            match level {
+                "node" => art.blend = mode,
+                "fill" => {
+                    let AppearanceItem::Fill(fill) = &mut art.appearance.items[0] else { panic!("a fill") };
+                    fill.blend = mode;
+                }
+                "override" => {
+                    art.kind = NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY };
+                    art.extras_mut().symbol_overrides.push(SymbolOverride { blend: Some(mode), ..Default::default() });
+                }
+                _ => art.appearance.effects.push(Effect { id: "stylize.outerGlow".into(), params: json!({"mode": mode.label()}), visible: true }),
+            }
+            assert_eq!(Spots::of(&d, &art).is_some(), allowed, "{mode:?} {level}");
+        }
+    }
+}
+
+/// A mode that mixes inks or changes the ink below needs every ink of the art on a plate of its own,
+/// also in a symbol the art shows.
+#[test]
+fn a_blend_that_changes_ink_needs_a_plate_for_every_ink() {
+    let mut d = document();
+    let gold = Paint::Solid { color: Color::rgb(0.7, 0.5, 0.2), swatch: Some("Gold".into()), tint: 1.0 };
+    d.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: gold.clone(), global: true, spot: true });
+    let mut above = square(gold);
+    above.blend = BlendMode::Exclusion;
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(above), dynamic: false });
+    let mark = Node::new(NodeId(101), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let art = Node::group(NodeId(102), vec![Arc::new(square(ink())), Arc::new(mark)]);
+    let kept = |names: &[&str]| Spots::for_plates(&d, &art, Some(&names.iter().map(|n| (*n).to_string()).collect()));
+    assert!(kept(&[]).is_none());
+    assert!(kept(&["Ink"]).is_none(), "Gold prints as process");
+    let found = kept(&["Gold", "Ink"]).unwrap();
+    let modes = |(d, _): (Document, Node)| d.symbols.iter().find(|s| s.name == "Mark").unwrap().art.blend;
+    assert_eq!(modes(found.plate(&d, &art, "Ink")), BlendMode::Normal);
+    assert_eq!(modes(found.process(&d, &art)), BlendMode::Exclusion);
+}
+
+/// Art whose inks can't be told apart counts as spot art when only a definition it draws, or a
+/// file placed in it, is painted in a spot ink that isn't converted.
+#[test]
+fn flattened_art_finds_the_spot_inks_of_what_it_draws() {
+    let mut d = document();
+    let all = BTreeSet::new();
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(Paint::solid(Color::WHITE)))]));
+    let mut mixing = square(Paint::solid(Color::BLACK));
+    mixing.blend = BlendMode::Screen;
+    let art = Node::group(NodeId(107), vec![Arc::new(mixing), Arc::new(square(pattern()))]);
+    assert!(matches!(FlattenedSpots::of(&d, &art, &all), FlattenedSpots::None), "a tile in process colors");
+    Arc::make_mut(&mut d.patterns[0].art[0]).appearance.items[0] = AppearanceItem::Fill(FillLayer::new(ink()));
+    assert!(matches!(FlattenedSpots::of(&d, &art, &all), FlattenedSpots::Mixed), "a tile in a spot ink");
+    assert!(matches!(FlattenedSpots::of(&d, &art, &["Ink".to_owned()].into()), FlattenedSpots::None), "a converted ink");
+
+    let dir = crate::tests_links::Folder::new("spots-of-placed-files");
+    for (name, spot) in [("spot.vectorcraft", true), ("process.vectorcraft", false)] {
+        let mut file = crate::tests_links::session();
+        file.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": spot})).unwrap();
+        file.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+        file.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+        crate::tests_links::save(&mut file, &dir.file(name));
+        let mut s = crate::tests_links::session();
+        let id = crate::tests_links::place(&mut s, &dir.file(name));
+        let host = &s.doc().unwrap().doc;
+        let found = FlattenedSpots::of(host, host.node(id).unwrap(), &all);
+        assert!(if spot { matches!(found, FlattenedSpots::Mixed) } else { matches!(found, FlattenedSpots::None) }, "{name}");
+    }
+}
+
+/// Flattened art keeps as many spot inks as one color space of the files holds beside the four
+/// process inks.
+#[test]
+fn flattened_art_keeps_as_many_inks_as_a_color_space_holds() {
+    let mut d = document();
+    for (count, keeps) in [(28, true), (29, false)] {
+        let members = (0..count).map(|i| {
+            let name = format!("Ink {i}");
+            if d.swatch(&name).is_none() {
+                d.swatches.push(vectorcraft_color::Swatch { name: name.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+            }
+            Arc::new(square(Paint::Solid { color: Color::BLACK, swatch: Some(name), tint: 1.0 }))
+        });
+        let art = Node::group(NodeId(107), members.collect());
+        let found = FlattenedSpots::of(&d, &art, &BTreeSet::new());
+        assert!(if keeps { matches!(found, FlattenedSpots::Kept(_)) } else { matches!(found, FlattenedSpots::Mixed) }, "{count} inks");
+    }
+}
+
+/// The art of two placed files that define the same spot ink blends on one plate: two half-opaque
+/// squares, the upper one multiplied, leave a quarter of the paper there.
+#[test]
+fn placed_files_that_define_the_same_ink_blend_on_one_plate() {
+    let dir = crate::tests_links::Folder::new("one-ink-of-two-files");
+    for (color, one_ink) in [("#cc0066", true), ("#0066cc", false)] {
+        let mut s = crate::tests_links::session();
+        let mut placed = vec![];
+        for (name, color, side) in [("first", "#cc0066", 40), ("second", color, 30)] {
+            let mut file = crate::tests_links::session();
+            file.execute("swatch.new", &json!({"name": "Ink", "color": color, "spot": true})).unwrap();
+            file.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": side, "height": side})).unwrap();
+            file.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+            let path = dir.file(&format!("{name}-{one_ink}.vectorcraft"));
+            crate::tests_links::save(&mut file, &path);
+            let id = crate::tests_links::place(&mut s, &path);
+            let NodeKind::PlacedDocument(p) = s.doc().unwrap().doc.node(id).unwrap().kind.clone() else { panic!("a placed document") };
+            placed.push(*p);
+        }
+        let mut d = (*s.doc().unwrap().doc).clone();
+        d.separate_placed_swatches();
+        d.mount_placed_resources(placed);
+        let names: Vec<String> = d.private_placed_swatches().iter().filter(|(_, w)| w.name == "Ink").map(|(key, _)| key.clone()).collect();
+        assert_eq!(names.len(), 2, "each file's art names its own swatch");
+        let mut art: Vec<Node> =
+            names.iter().map(|name| square(Paint::Solid { color: Color::BLACK, swatch: Some(name.clone()), tint: 1.0 })).collect();
+        art.iter_mut().for_each(|n| n.opacity = 0.5);
+        art[1].blend = BlendMode::Multiply;
+        let art = Node::group(NodeId(107), art.into_iter().map(Arc::new).collect());
+        let FlattenedSpots::Kept(found) = FlattenedSpots::of(&d, &art, &BTreeSet::new()) else { panic!("{color}: art in spot inks alone") };
+        let covers: Vec<u8> = found
+            .inks()
+            .map(|ink| {
+                let (plate, art) = found.plate(&d, &art, ink);
+                coverage_at(&plate, art)
+            })
+            .collect();
+        let want: &[u8] = if one_ink { &[191] } else { &[128, 128] };
+        assert!(covers.len() == want.len() && covers.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 2), "{color}: {covers:?}, not {want:?}");
+        let (process, process_art) = found.process(&d, &art);
+        assert_eq!(coverage_at(&process, process_art), 0, "{color}: no process ink");
+
+        // A tint that overprints the first file's ink replaces it when it is the same ink.
+        let tint = |name: &String, tint| square(Paint::Solid { color: Color::BLACK, swatch: Some(name.clone()), tint });
+        let (solid, mut over) = (tint(&names[0], 1.0), tint(&names[1], 0.3));
+        *over.appearance.items[0].overprint_mut() = true;
+        let art = Node::group(NodeId(107), vec![Arc::new(solid), Arc::new(over)]);
+        let found = FlattenedSpots::of(&d, &art, &BTreeSet::new()).overprinting(Some(DiscardWhite::of(&d)));
+        let FlattenedSpots::Kept(found) = found else { panic!("{color}: art in spot inks alone") };
+        let (_, plate) = found.plate(&d, &art, found.inks().next().unwrap());
+        assert_eq!(plate.children().unwrap()[1].appearance.items[0].overprint(), !one_ink, "{color}: the tint over the first ink");
+    }
+}
+
+/// The colors around the hue wheel between two colors are no mixes of their inks, so a gradient that
+/// goes through them from a spot ink leaves it. A freeform gradient ignores the method, and a hard
+/// edge between two colors goes through none.
+#[test]
+fn a_spot_gradient_around_the_hue_wheel_leaves_its_ink() {
+    let d = document();
+    let linked = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(0.0, Color::rgb(0.8, 0.0, 0.4)) };
+    let blue = GradientStop::new(1.0, Color::rgb(0.0, 0.2, 0.9));
+    let clear = GradientStop { offset: 1.0, opacity: 0.0, ..linked.clone() };
+    let art = |kind, method, last: &GradientStop| {
+        let gradient = Gradient { method, ..Gradient::new(kind, vec![linked.clone(), last.clone()]) };
+        square(Paint::Gradient(Box::new(GradientPaint::new(gradient))))
+    };
+    let (linear, hue) = (GradientKind::Linear, GradientMethod::HueClockwise);
+    let all = BTreeSet::new();
+    let mixed = art(linear, hue, &blue);
+    assert!(matches!(FlattenedSpots::of(&d, &mixed, &all), FlattenedSpots::Mixed));
+    assert!(Spots::of(&d, &mixed).is_none(), "raster effects");
+    assert!(matches!(FlattenedSpots::of(&d, &mixed, &["Ink".to_owned()].into()), FlattenedSpots::None), "a converted ink");
+    let edge = GradientStop { offset: 0.0, ..blue.clone() };
+    for (kind, method, last) in
+        [(linear, GradientMethod::Classic, &blue), (linear, hue, &clear), (linear, hue, &edge), (GradientKind::Freeform, hue, &blue)]
+    {
+        let art = art(kind, method, last);
+        assert!(matches!(FlattenedSpots::of(&d, &art, &all), FlattenedSpots::Kept(_)), "{kind:?} {method:?}");
+        assert!(Spots::of(&d, &art).is_some(), "{kind:?} {method:?}: raster effects");
+    }
+}
+
+#[test]
+fn a_hue_gradient_between_black_ink_tints_keeps_its_plate() {
+    let mut d = document();
+    d.swatch_mut("Ink").unwrap().paint = Paint::solid(Color::BLACK);
+    let stop = |offset, color, tint| GradientStop { swatch: Some("Ink".into()), tint, ..GradientStop::new(offset, color) };
+    let gradient = Gradient {
+        method: GradientMethod::HueCounterclockwise,
+        ..Gradient::new(GradientKind::Linear, vec![stop(0.0, Color::WHITE, 0.0), stop(1.0, Color::BLACK, 1.0)])
+    };
+    let art = square(Paint::Gradient(Box::new(GradientPaint::new(gradient))));
+    assert!(matches!(FlattenedSpots::of(&d, &art, &BTreeSet::new()), FlattenedSpots::Kept(_)));
+    let (plate, plate_art) = Spots::of(&d, &art).unwrap().plate(&d, &art, "Ink");
+    assert!((110..145).contains(&coverage_at(&plate, plate_art)));
+}
+
+/// An image that shows separated image `blob` over the whole document.
+fn separated_image(d: &mut Document, blob: ImageBlob) -> Node {
+    d.images.insert("Plates".into(), blob);
+    let image =
+        ImageObject { key: "Plates".into(), width: 1, height: 1, xf: Affine::scale(40.0), link: None, placement: Default::default(), pixels: None };
+    Node::new(NodeId(108), NodeKind::Image(Box::new(image)))
+}
+
+fn plates(ink: u8) -> ImageBlob {
+    let plate = |name: &str, cmyk, amount| InkPlate { name: name.into(), cmyk, data: vec![amount] };
+    let plates = vec![
+        plate("Cyan", [0.0; 4], 51),
+        plate("Ink", [0.0, 1.0, 0.0, 0.0], ink),
+        // It has no swatch, so it prints in black.
+        plate("Unknown", [0.0, 0.0, 0.0, 1.0], 102),
+    ];
+    ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap()
+}
+
+/// The images of raster effects show such an image in its composite colors, whether or not other art
+/// is painted in the ink of its spot plate.
+#[test]
+fn raster_effects_show_separated_images_in_their_composite_colors() {
+    let mut d = document();
+    let image = separated_image(&mut d, plates(128));
+    assert!(Spots::of(&d, &image).is_none());
+    let art = Node::group(NodeId(110), vec![Arc::new(square(ink())), Arc::new(image.clone())]);
+    let found = Spots::of(&d, &art).unwrap();
+    let (_, process) = found.process(&d, &art);
+    assert_eq!(*process.children().unwrap()[1], image);
+    let (plate, plate_art) = found.plate(&d, &art, "Ink");
+    assert_eq!(coverage_at(&plate, (*plate_art.children().unwrap()[1]).clone()), 0, "no ink on the plate");
+}
+
+/// Flattening keeps the spot plate of an image on its ink, out of the process inks.
+#[test]
+fn flattened_images_keep_their_spot_plates() {
+    let mut d = document();
+    let all = BTreeSet::new();
+    let art = separated_image(&mut d, plates(128));
+    let FlattenedSpots::Kept(found) = FlattenedSpots::of(&d, &art, &all) else { panic!("the plate's ink is kept") };
+    assert_eq!(found.inks().collect::<Vec<_>>(), ["Ink"]);
+    let (plate, plate_art) = found.plate(&d, &art, "Ink");
+    assert!(coverage_at(&plate, plate_art).abs_diff(128) <= 2);
+    let (process, process_art) = found.process(&d, &art);
+    let NodeKind::Image(im) = &process_art.kind else { panic!("an image") };
+    assert_eq!(process.image_blob(im).unwrap().cmyk().unwrap().data, [51, 0, 0, 102]);
+
+    assert!(matches!(FlattenedSpots::of(&d, &art, &["Ink".to_owned()].into()), FlattenedSpots::None), "a converted ink");
+    let mut screen = art.clone();
+    screen.blend = BlendMode::Screen;
+    assert!(matches!(FlattenedSpots::of(&d, &screen, &all), FlattenedSpots::Mixed), "Screen mixes the inks");
+    // An ink that is converted prints in the color of its swatch.
+    let color = Color::cmyk(0.0, 0.0, 0.6, 0.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Unknown".into(), paint: Paint::solid(color), global: true, spot: true });
+    let FlattenedSpots::Kept(found) = FlattenedSpots::of(&d, &art, &["Unknown".to_owned()].into()) else { panic!("Ink is kept") };
+    let (process, process_art) = found.process(&d, &art);
+    let NodeKind::Image(im) = &process_art.kind else { panic!("an image") };
+    assert_eq!(process.image_blob(im).unwrap().cmyk().unwrap().data, [51, 0, 61, 0]);
+
+    d.swatches.pop();
+    let blank = separated_image(&mut d, plates(0));
+    assert!(matches!(FlattenedSpots::of(&d, &blank, &all), FlattenedSpots::None), "a plate without ink");
+}
+
+#[test]
+fn an_image_without_the_requested_ink_is_whitened_without_replacing_the_cached_plates() {
+    let mut d = document();
+    let mut art = separated_image(&mut d, plates(128));
+    let other = plates(64);
+    let cached = other.separated().unwrap();
+    let inks = vec!["Absent".into()];
+    let (symbols, patterns) = (BTreeSet::new(), BTreeSet::new());
+    let found = Spots { inks, shared: BTreeMap::new(), symbols, patterns, needs_plates: false, overprints: None, image_plates: true };
+    let (_, process_art) = found.process(&d, &art);
+    assert_eq!(process_art, art);
+    assert!(Arc::ptr_eq(&cached, &other.separated().unwrap()));
+
+    let mut images = BTreeMap::new();
+    uncolor(&d, &mut art, Some("Absent"), &mut images);
+    let NodeKind::Image(im) = &art.kind else { panic!("an image") };
+    assert_eq!(images[&im.key].rgba(), Some((1, 1, vec![255; 4])));
+    assert!(Arc::ptr_eq(&cached, &other.separated().unwrap()));
+}
+
+/// An image whose spot plates can't be read prints its composite colors, in process inks.
+#[test]
+fn an_image_with_damaged_spot_plates_goes_into_process_inks() {
+    use tiff::{decoder::Decoder, tags::Tag};
+    let blob = plates(128);
+    let mut decoder = Decoder::new(std::io::Cursor::new(blob.bytes.as_slice())).unwrap();
+    decoder.next_image().unwrap();
+    let [offset, length] = [Tag::StripOffsets, Tag::StripByteCounts].map(|tag| decoder.get_tag_u64_vec(tag).unwrap()[0] as usize);
+    let mut bytes = (*blob.bytes).clone();
+    bytes[offset..offset + length].fill(0);
+    let mut d = document();
+    let art = separated_image(&mut d, ImageBlob::new("image/tiff", bytes));
+    assert!(matches!(FlattenedSpots::of(&d, &art, &BTreeSet::new()), FlattenedSpots::Mixed));
+    // Art in another ink keeps it when the ink of the damaged plate is converted.
+    d.swatches.push(vectorcraft_color::Swatch { name: "Other".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+    let other = square(Paint::Solid { color: Color::BLACK, swatch: Some("Other".into()), tint: 1.0 });
+    let both = Node::group(NodeId(111), vec![Arc::new(other), Arc::new(art)]);
+    assert!(matches!(FlattenedSpots::of(&d, &both, &["Ink".to_owned()].into()), FlattenedSpots::Kept(_)));
+}
+
+/// The art of a symbol that flows with text is on the plate of its own ink.
+#[test]
+fn symbols_in_text_keep_their_ink() {
+    let mut d = document();
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(square(ink())), dynamic: false });
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.runs = vec![TextRun::inline(InlineArt::new("Mark"), CharStyle::default())];
+    let art = Node::new(NodeId(109), NodeKind::Text(Box::new(text)));
+    let found = Spots::of(&d, &art).expect("the symbol's ink");
+    let (plate, _) = found.plate(&d, &art, "Ink");
+    assert!(coverage_at(&plate, (*plate.symbols[0].art).clone()) > 240);
+    let (process, _) = found.process(&d, &art);
+    assert_eq!(coverage_at(&process, (*process.symbols[0].art).clone()), 0);
+    // Recoloring the symbol would change an opacity mask that shows it.
+    let mut masked = square(ink());
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    assert!(Spots::of(&d, &masked).is_none());
+}
+
+fn pixels(rgba: [u8; 4]) -> ImageBlob {
+    let img = craft_image_codecs::Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, rgba.to_vec()).unwrap();
+    ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap())
+}
+
+#[test]
+fn inactive_image_colorization_does_not_put_preview_pixels_on_a_plate() {
+    for carried in [false, true] {
+        for paint in [ink(), pattern()] {
+            let mut d = document();
+            let mut blob = pixels([200, 60, 60, 128]);
+            blob.proxy = Some(blob.bytes.clone());
+            let mut image = Node::new(
+                NodeId(103),
+                NodeKind::Image(Box::new(ImageObject {
+                    key: "Preview".into(),
+                    width: 1,
+                    height: 1,
+                    xf: Affine::scale(40.0),
+                    link: None,
+                    placement: Default::default(),
+                    pixels: carried.then(|| Arc::new(blob.clone())),
+                })),
+            );
+            if !carried {
+                d.images.insert("Preview".into(), blob);
+            }
+            image.extras_mut().colorize = Some(Box::new(paint));
+            let art = Node::group(NodeId(104), vec![Arc::new(square(ink())), Arc::new(image.clone())]);
+            let spots = Spots::of(&d, &art).unwrap();
+            let (_, process) = spots.process(&d, &art);
+            assert!(process.children().unwrap()[1].extras().colorize.is_some());
+            assert!(coverage_at(&d, image) > 0, "the original preview is still colored");
+            let (plate, art) = spots.plate(&d, &art, "Ink");
+            let image = &art.children().unwrap()[1];
+            assert!(image.extras().colorize.is_none(), "the inactive paint is removed");
+            let NodeKind::Image(im) = &image.kind else { panic!("an image") };
+            let (_, _, rgba) = plate.image_blob(im).unwrap().rgba().unwrap();
+            assert_eq!(rgba[3], 128, "whitening keeps alpha");
+            assert_eq!(rgba[..3], [255; 3]);
+            let cover = coverage_at(&plate, art);
+            assert!(cover > 100 && cover < 150, "the preview only knocks out ink: {cover}");
+        }
+    }
+}
+
+#[test]
+fn image_whitening_keeps_active_colorization_and_handles_unchanged_or_bad_pixels() {
+    let mut d = document();
+    let mut gray = pixels([0, 0, 0, 255]);
+    // An embedded image accepts colorization even when encoded with RGB channels.
+    gray.proxy = None;
+    d.images.insert("Active".into(), gray);
+    d.images.insert("Colored".into(), pixels([200, 60, 60, 128]));
+    d.images.insert("White".into(), pixels([255; 4]));
+    d.images.insert("Bad".into(), ImageBlob::png(vec![0]));
+    for key in ["Active", "Colored", "White", "Bad", "Missing"] {
+        let mut n = Node::new(
+            NodeId(105),
+            NodeKind::Image(Box::new(ImageObject {
+                key: key.into(),
+                width: 1,
+                height: 1,
+                xf: Affine::scale(40.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        if key == "Active" {
+            n.extras_mut().colorize = Some(Box::new(ink()));
+        }
+        let art = Node::group(NodeId(106), vec![Arc::new(square(ink())), Arc::new(n.clone()), Arc::new(n)]);
+        let found = Spots::of(&d, &art).unwrap();
+        let (plate, art) = found.plate(&d, &art, "Ink");
+        if key == "Active" {
+            assert!(art.children().unwrap()[1].extras().colorize.is_some());
+            assert!(coverage_at(&plate, art) > 240, "active colorization keeps its ink");
+        } else if key == "Colored" {
+            let NodeKind::Image(first) = &art.children().unwrap()[1].kind else { panic!("an image") };
+            let NodeKind::Image(second) = &art.children().unwrap()[2].kind else { panic!("an image") };
+            assert_eq!(first.key, second.key, "repeated pixels share their white image");
+            assert_eq!(plate.images.len(), d.images.len() + 1);
+            let (_, _, rgba) = plate.image_blob(first).unwrap().rgba().unwrap();
+            assert_eq!(rgba, [255, 255, 255, 128]);
+        } else {
+            let NodeKind::Image(im) = &art.children().unwrap()[1].kind else { panic!("an image") };
+            assert_eq!(im.key, key, "unchanged or unreadable pixels keep their key");
+            assert_eq!(plate.images.len(), d.images.len(), "no unusable cache entry");
+        }
+    }
+}

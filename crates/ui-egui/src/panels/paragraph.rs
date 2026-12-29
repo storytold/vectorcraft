@@ -34,6 +34,7 @@ use vectorcraft_doc::{
 };
 
 use super::character::{Metric, Shared, apply_text_event, doc_unit, edited_doc, paragraph_target, text_style};
+use super::option_rows;
 use crate::VectorcraftApp;
 
 pub const ALIGNMENTS: [(Justify, &str, &str, &str); 7] = [
@@ -833,15 +834,44 @@ fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Mojikumi Set menu's entry for the selected paragraphs: a built-in set, or one of the
+/// document's `custom` sets after them. None when the paragraphs differ, and for a set the document
+/// does not have, which a pasted paragraph can keep under the name of one it has.
+fn current_mojikumi_entry(app: &VectorcraftApp, custom: &[vectorcraft_doc::MojikumiSet]) -> Option<usize> {
+    let builtin = mojikumi_sets();
+    shared_para(app, |p| match &p.mojikumi_set {
+        Some(set) => custom.iter().position(|own| own == set.as_ref()).map(|i| builtin.len() + i),
+        None => builtin.iter().position(|set| set.1 == p.mojikumi),
+    })
+    .flatten()
+}
+
+/// The Mojikumi Set menu's label of the document's own set `name`: the name, marked as custom when a
+/// built-in set's label reads the same in any case.
+pub(crate) fn custom_mojikumi_label(name: &str) -> String {
+    let same = |label: &str| label.to_lowercase() == name.to_lowercase();
+    if mojikumi_sets().iter().any(|set| same(set.0)) { crate::i18n::fmt(tl!("{name} (custom)"), &[("name", name)]) } else { name.to_owned() }
+}
+
 /// Japanese composition: how punctuation is spaced (JLREQ 3.1), with the East Asian options. Blank while the paragraphs' sets differ.
 fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let sets = mojikumi_sets();
-    let entries: Vec<Entry<u32>> = sets.iter().enumerate().map(|(i, s)| Entry::new(i as u32, s.0)).collect();
-    let current = shared_para(app, |p| p.mojikumi).and_then(|m| sets.iter().position(|s| s.1 == m)).map(|i| i as u32);
-    if let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current)
-        && let Some((_, _, key)) = sets.get(i as usize)
-    {
+    let builtin = mojikumi_sets();
+    let custom = app.session.active().map(|st| st.doc.mojikumi_sets.clone()).unwrap_or_default();
+    let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, set)| Entry::new(i as u32, set.0)).collect();
+    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, custom_mojikumi_label(&set.name))));
+    let settings = entries.len() as u32;
+    // A step over the closed field skips the dialog's row: it sets no value.
+    entries.push(Entry::new(settings, tl!("Mojikumi Settings…")).stepped(false));
+    let current = current_mojikumi_entry(app, &custom).map(|i| i as u32);
+    let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current) else { return };
+    if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"mojikumi": key}));
+    } else if let Some(set) = (i as usize).checked_sub(builtin.len()).and_then(|i| custom.get(i)) {
+        // A built-in set's value chooses that set; in another case it chooses the document's own.
+        let name = if builtin.iter().any(|own| own.2 == set.name) { set.name.to_uppercase() } else { set.name.clone() };
+        format(app, json!({"mojikumi": name}));
+    } else if i == settings {
+        crate::menus::invoke(app, crate::dialogs::mojikumi_sets::COMMAND, json!({}));
     }
 }
 
@@ -907,8 +937,8 @@ fn kinsoku_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Maps the toolkit's different English names to the translations already in the app catalogs.
-fn localized_control_words() -> WordRows {
+/// The app catalog translations that replace the toolkit's Paragraph control words.
+pub(crate) fn control_word_overrides(lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, &'static str)> {
     [
         ("paragraph.left", ALIGNMENTS[0].2),
         ("paragraph.center", ALIGNMENTS[1].2),
@@ -921,14 +951,17 @@ fn localized_control_words() -> WordRows {
         ("paragraph.spaceAfter", "Space After Paragraph"),
     ]
     .into_iter()
-    .filter_map(|(id, source)| {
-        let translated = tl!(source);
-        if translated == source {
-            return None;
-        }
-        ParagraphWords::word(id).map(|word| (word, translated))
+    .filter_map(move |(id, source)| {
+        let translated = crate::i18n::tr(lang, source);
+        (translated != source).then_some((id, translated))
     })
-    .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
+}
+
+/// Builds the Paragraph panel's word overlay from the app catalog.
+fn localized_control_words() -> WordRows {
+    control_word_overrides(crate::i18n::current())
+        .filter_map(|(id, translated)| ParagraphWords::word(id).map(|word| (word, translated)))
+        .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
 }
 
 /// Whether [`show`] draws only the empty state: no type is selected.
@@ -1018,11 +1051,14 @@ fn composers() -> [(&'static str, Composer); 6] {
     ]
 }
 
-/// The Paragraph panel menu's rows; [`menu_states`] names them, and the chords come from the commands' catalogue entries.
+/// The Paragraph panel menu's rows; [`menu_states`] names them, except the ones of [`option_rows`], which the command
+/// catalog names. The chords come from the commands' catalogue entries.
 pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     let cmd = |r: CommandRef| PanelRow::Command(r);
     let mut rows = vec![
         cmd(show_ref()),
+        option_rows::row(option_rows::EAST_ASIAN),
+        option_rows::row(option_rows::INDIC),
         PanelRow::Separator,
         cmd(toggle_ref("romanHangingPunctuation")),
         cmd(CommandRef::new("ui.justification")),
@@ -1148,15 +1184,18 @@ fn set_kinsoku_type(app: &mut VectorcraftApp, key: &str) {
 }
 
 /// The Mojikumi Set menu's entries, translated: each one's label, its set and its `mojikumi` value
-/// for `text.setFormat`. The five predefined sets come first, then Line-end Punctuation Half Width,
+/// for `text.setFormat`. The eight predefined sets come first, then Line-end Punctuation Half Width,
 /// the set new type gets.
-fn mojikumi_sets() -> [(&'static str, Mojikumi, &'static str); 6] {
+pub(crate) fn mojikumi_sets() -> [(&'static str, Mojikumi, &'static str); 9] {
     [
         (tl!("None"), Mojikumi::None, "none"),
         (tl!("YakumonoHankaku"), Mojikumi::YakumonoHankaku, "yakumonoHankaku"),
         (tl!("GyomatsuYakumonoHankaku"), Mojikumi::GyomatsuYakumonoHankaku, "gyomatsuYakumonoHankaku"),
         (tl!("GyomatsuYakumonoZenkaku"), Mojikumi::GyomatsuYakumonoZenkaku, "gyomatsuYakumonoZenkaku"),
         (tl!("YakumonoZenkaku"), Mojikumi::YakumonoZenkaku, "yakumonoZenkaku"),
+        (tl!("GyomatsuYakumonoZenkakuOrHankaku"), Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, "gyomatsuYakumonoZenkakuOrHankaku"),
+        (tl!("TsumeGumi"), Mojikumi::TsumeGumi, "tsumeGumi"),
+        (tl!("BetaGumi"), Mojikumi::BetaGumi, "betaGumi"),
         (tl!("Line-end Punctuation Half Width"), Mojikumi::LineEndHalf, "lineEndHalf"),
     ]
 }

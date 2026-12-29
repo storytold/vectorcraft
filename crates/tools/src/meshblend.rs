@@ -23,11 +23,12 @@
 use craft_geom::Point;
 use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
+use vectorcraft_doc::hit::{HitOptions, hit_test, hit_test_visible, hits_without_own_effects};
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::drawn::on_canvas;
-use crate::meshedit::{EditPoints, MeshEdit, MeshGrab, drawn_grid, grid_of};
+use crate::meshedit::{EditPoints, MeshEdit, MeshGrab, drawn_grid, grid_of, may_have_grid, moved_grid_at};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -41,8 +42,23 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 }
 
 fn hit_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
-    let h = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())?;
+    let h = hit_test(cx.doc, p, cx.hit_options())?;
     Some((h.top_object(cx.isolation), h.leaf))
+}
+
+/// The object a Mesh tool click at `p` acts on, as [`hit_top`] gives it: a selected mesh or envelope on
+/// whose grid `p` lies counts there when effects of its own draw it elsewhere ([`moved_grid_at`]).
+fn mesh_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
+    let hit = hit_top(cx, p);
+    let moved = moved_grid_at(cx.doc, cx.selection, p, cx.hit_options(), hit.map(|(_, leaf)| leaf), may_have_grid);
+    moved.map(|id| (id, id)).or(hit)
+}
+
+/// Do effects of its own draw mesh or envelope `id` at `p`, off its grid? A click there has no place on
+/// the grid for a line, so the Mesh tool selects the object (with Shift, adds it to the selection),
+/// which shows the grid.
+fn drawn_off_grid(cx: &ToolContext, id: NodeId, p: Point) -> bool {
+    cx.doc.node(id).is_some_and(may_have_grid) && hits_without_own_effects(cx.doc, id, p, cx.hit_options()) == Some(false)
 }
 
 /// The dialog the Blend tool's double-click, Alt-click and toolbar button open.
@@ -456,8 +472,21 @@ impl MeshTool {
         v
     }
 
-    fn grab_at(&self, cx: &ToolContext, p: Point) -> Option<crate::meshedit::MeshGrab> {
-        self.edit.hit(cx, &Self::meshes(cx), p)
+    /// The point or handle under `p` among `meshes` ([`Self::meshes`]). The points of an unselected mesh
+    /// that effects of its own reshape count only where the mesh is the object drawn under `p`: away from
+    /// there nothing shows them.
+    fn grab_at(&self, cx: &ToolContext, meshes: &[NodeId], p: Point) -> Option<MeshGrab> {
+        // Object Selection by Path Only does not keep the points inside a mesh from being picked.
+        let opt = HitOptions { path_only: false, ..cx.hit_options() };
+        // Found once for all the meshes with a point there. A locked object in front covers them too, but
+        // in isolation mode the art outside the isolated object does not.
+        let drawn_at = if cx.isolation.is_some() { hit_test } else { hit_test_visible };
+        let drawn = std::cell::OnceCell::new();
+        self.edit.hit_shown(cx, meshes, p, &|id| {
+            cx.selection.contains(id)
+                || hits_without_own_effects(cx.doc, id, p, opt).is_none()
+                || *drawn.get_or_init(|| drawn_at(cx.doc, p, opt).map(|h| h.leaf)) == Some(id)
+        })
     }
 
     /// An arrow key's nudge of the picked points.
@@ -475,7 +504,7 @@ impl Tool for MeshTool {
         match ev.kind {
             PointerKind::Down => {
                 let meshes = Self::meshes(cx);
-                if let Some(g) = self.edit.hit(cx, &meshes, p) {
+                if let Some(g) = self.grab_at(cx, &meshes, p) {
                     if ev.mods.alt && g.handle.is_none() {
                         self.edit.unfocus();
                         return vec![Action::Exec("object.mesh.deletePoint".into(), json!({"id": g.id.0, "index": g.index}))];
@@ -500,6 +529,7 @@ impl Tool for MeshTool {
                             dragged.push(g.id);
                         }
                         if dragged.len() != cx.selection.objects.len() || dragged.iter().any(|id| !cx.selection.contains(*id)) {
+                            self.edit.set_joins_selection(false);
                             let ids: Vec<_> = dragged.into_iter().map(|id| id.0).collect();
                             out.push(Action::Exec("select.set".into(), json!({"ids": ids})));
                         }
@@ -508,7 +538,14 @@ impl Tool for MeshTool {
                     return out;
                 }
                 self.edit.unfocus();
-                let Some((top, leaf)) = hit_top(cx, p) else { return vec![] };
+                let Some((top, leaf)) = mesh_top(cx, p) else { return vec![] };
+                if drawn_off_grid(cx, leaf, p) {
+                    if cx.selection.contains(leaf) {
+                        return vec![];
+                    }
+                    let select = if ev.mods.shift { "select.add" } else { "select.set" };
+                    return vec![Action::Exec(select.into(), json!({"ids": [leaf.0]}))];
+                }
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;
                 for id in [leaf, top] {
@@ -539,7 +576,7 @@ impl Tool for MeshTool {
                 if let Some(slide) = self.slide.take() {
                     // A refused press may have come during an earlier slide, which the release commits.
                     if slide.refused {
-                        return self.edit.release(cx).unwrap_or_default();
+                        return self.edit.release().unwrap_or_default();
                     }
                     if slide.started && slide.renumbered(cx) {
                         return self.edit.cancel().unwrap_or_default();
@@ -548,14 +585,14 @@ impl Tool for MeshTool {
                         let id = slide.grab.id;
                         let had_picks = self.edit.picks(id);
                         let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
-                        out.extend(self.edit.release(cx).unwrap_or_default());
+                        out.extend(self.edit.release().unwrap_or_default());
                         if had_picks && !self.edit.picks(id) && cx.selection.contains(id) {
                             out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
                         }
                         return out;
                     }
                 }
-                self.edit.release(cx).unwrap_or_default()
+                self.edit.release().unwrap_or_default()
             }
             _ => vec![],
         }
@@ -577,7 +614,7 @@ impl Tool for MeshTool {
         out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, mods: Mods) -> Cursor {
-        match self.grab_at(cx, p) {
+        match self.grab_at(cx, &Self::meshes(cx), p) {
             Some(g) if mods.alt && g.handle.is_none() => Cursor::PenDelete,
             Some(_) => Cursor::Move,
             None => Cursor::MeshAdd,
@@ -591,6 +628,12 @@ impl Tool for MeshTool {
     }
     fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
         self.edit.keep(picked);
+    }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.edit.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.edit.set_joins_selection(join);
     }
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {
@@ -629,10 +672,10 @@ impl Tool for MeshTool {
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         self.nudge(cx, key, Mods::default()).is_some()
     }
-    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+    fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.slide = None;
         self.edit.unfocus();
-        self.edit.release(cx).unwrap_or_default()
+        self.edit.release().unwrap_or_default()
     }
 }
 
@@ -993,7 +1036,9 @@ mod tests {
             let layer = d.layers[0].id;
             let (group, blend) = (d.alloc_id(), d.alloc_id());
             let mut leaf = |r| Arc::new(Node::path(d.alloc_id(), rectangle(r), Appearance::default_art()));
-            let mask = leaf(Rect::new(0.0, 300.0, 100.0, 400.0));
+            let mut mask = leaf(Rect::new(0.0, 300.0, 100.0, 400.0));
+            // A stroke of the mask would be drawn over the art and take the clicks on it.
+            Arc::make_mut(&mut mask).appearance = Appearance::default().into();
             let art = leaf(Rect::new(50.0, 350.0, 100.0, 400.0));
             let other = leaf(Rect::new(200.0, 350.0, 250.0, 400.0));
             let node = if internal {
@@ -1077,7 +1122,9 @@ mod tests {
         let layer = d.layers[0].id;
         let (group, blend) = (d.alloc_id(), d.alloc_id());
         let mut leaf = |rect| Arc::new(Node::path(d.alloc_id(), rectangle(rect), Appearance::default_art()));
-        let mask = leaf(Rect::new(0.0, 290.0, 100.0, 400.0));
+        let mut mask = leaf(Rect::new(0.0, 290.0, 100.0, 400.0));
+        // A stroke of the mask would be drawn over the art and take the clicks on it.
+        Arc::make_mut(&mut mask).appearance = Appearance::default().into();
         let keys = vec![leaf(Rect::new(-2.0, 300.0, 20.0, 350.0)), leaf(Rect::new(45.0, 300.0, 85.0, 350.0))];
         let art = Arc::new(Node::new(blend, NodeKind::Blend { children: keys, spec: Default::default() }));
         d.insert(Some(layer), 1, Node::new(group, NodeKind::Group { children: vec![mask, art], clip: true })).unwrap();

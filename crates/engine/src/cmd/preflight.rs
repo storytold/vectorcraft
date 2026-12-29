@@ -148,7 +148,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
             };
             if let Some(code) = code {
                 let mut f = finding("links", code, owner, &doc);
-                f["sourceId"] = json!(source.0);
+                f["sourceId"] = json!(doc.variant_source(source).unwrap_or(source).0);
                 findings.push(f);
             } else if checks.pending.contains(&source) {
                 links_unchecked += 1;
@@ -257,7 +257,8 @@ fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &L
     #[cfg(test)]
     CMYK_EXPORTS.with(|n| n.set(n.get() + 1));
     let p = json!({ "preserveEditing": false, "artboards": artboards });
-    match super::fileio::pdf::encode("document.exportPdf", &st.doc.without_edit_modes(), &p) {
+    let base = super::links::LinkBase::of(st);
+    match super::fileio::pdf::encode_with_base("document.exportPdf", &st.doc.without_edit_modes(), &p, base) {
         Ok((_, notes)) => {
             let warning = notes.into_iter().map(|n| n.text).find(|t| t.starts_with(vectorcraft_pdf::CMYK_DOCUMENT));
             if let Some(key) = key {

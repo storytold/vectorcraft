@@ -134,6 +134,12 @@ fn saves_exports_and_captures_go_only_into_the_write_root() {
         json!({"command": "file.package", "params": {"folder": s(&base.join("outside/pkg"))}}),
         "outside the write root",
     );
+    refused(
+        &mut server,
+        "run_command",
+        json!({"command": "cut.exportPdfs", "params": {"folder": s(&base.join("outside")), "name": "job"}}),
+        "outside the write root",
+    );
     // Folders the app writes on its own later: only inside the roots.
     refused(
         &mut server,

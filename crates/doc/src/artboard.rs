@@ -48,6 +48,17 @@ pub struct Artboard {
     pub guide_label: Option<LayerColor>,
 }
 
+impl Artboard {
+    /// The sRGB paper the canvas displays, with this artboard's color multiplied into the base paper.
+    pub fn canvas_paper_rgb(&self, paper: [u8; 3]) -> [u8; 3] {
+        let Some(color) = self.color else { return paper };
+        let [r, g, b, _] = color.to_rgba8(1.0);
+        let [pr, pg, pb] = paper;
+        let multiply = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+        [multiply(r, pr), multiply(g, pg), multiply(b, pb)]
+    }
+}
+
 /// A file's guide label: a preset index outside [`super::LAYER_COLORS`] reads as no label.
 fn label_within_palette<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LayerColor>, D::Error> {
     Ok(Option::<LayerColor>::deserialize(d)?.filter(|c| !matches!(c, LayerColor::Preset(i) if usize::from(*i) >= super::LAYER_COLORS.len())))
@@ -135,7 +146,8 @@ impl super::Document {
         let src = self.artboards.get(i)?.rect;
         let r = src + side.offset(src);
         let limit = self.coord_limit();
-        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit);
+        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
+            && (!self.artboard_fits_drawing_area(src) || self.artboard_fits_drawing_area(r));
         let clear = self.artboards.iter().all(|a| !(r.x0 < a.rect.x1 && a.rect.x0 < r.x1 && r.y0 < a.rect.y1 && a.rect.y0 < r.y1));
         (in_canvas && clear).then_some(r)
     }

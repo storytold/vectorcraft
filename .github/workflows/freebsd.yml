@@ -36,11 +36,14 @@ jobs:
       # on the runner's swap file.
       host-build: true
       # Cargo runs four compiles at a time (the shared workflow's build-jobs). The wrapper runs
-      # each compile of vectorcraft-engine and vectorcraft-ui-egui alone: one of their unit-test
-      # compiles takes up to 14 GB of the runner's 16 GB. Such a compile builds its codegen units
-      # on all four job slots.
+      # each compile of vectorcraft-engine, the vectorcraft-engine-tests crates,
+      # vectorcraft-ui-egui and the vectorcraft-ui-egui-tests crates alone: one of their unit-test
+      # compiles takes up to 14 GB of the runner's 16 GB. Such a compile builds its codegen units on
+      # all four job slots.
       # The test step passes the same --config, so it reuses the build. With --no-fail-fast, the
       # nightly, release and manual runs go on after a failed test and list every failure; a pull
       # request's run stops at the first one.
       cargo-build-extra-args: --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'
       cargo-test-extra-args: ${{ github.event_name != 'pull_request' && '--no-fail-fast' || '' }} --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block

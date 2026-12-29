@@ -1,14 +1,39 @@
 use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::Symbol;
+use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
 
-use super::super::super::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, solid_art_in, validate_three_d_at_in, validate_three_d_in};
+use super::super::super::{
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, solid_art_in, validate_three_d_at_in, validate_three_d_in,
+};
 use super::*;
 use crate::CLASSIC_REVOLVE;
+
+#[path = "tests_map_runs.rs"]
+mod runs;
 
 const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
 const GREEN: Color = Color::Rgb { r: 0.0, g: 1.0, b: 0.0 };
 const BLUE: Color = Color::Rgb { r: 0.0, g: 0.0, b: 1.0 };
+
+#[test]
+fn a_collapsed_cells_window_keeps_the_lap_on_its_shared_edge() {
+    let [a, b, c, d, e] = [(10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)].map(Point::from);
+    let cell = MapCell { surface: 0, page: vec![a, b, c, a], uv: vec![a, b, c, a] };
+    let page = [c, d, e, a];
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 0, uv: &page, page: &page, outline: None, highlighted: false });
+    let [alone, _] = edges.reach(face, 0.75);
+    // The shared edge runs from c to the second copy of a and moves right by 0.375 + 0.5.
+    for window in [[a, b, c], [c, b, a]] {
+        let past = window_past(&window, &cell, &alone.past);
+        let grown = lap::lapped(&window, &past).unwrap();
+        let right = grown.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!((right - 10.875).abs() < 1e-9, "{grown:?}");
+    }
+}
 
 fn square(id: u64, r: Rect, c: Color) -> Node {
     Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
@@ -99,8 +124,7 @@ fn the_surfaces_are_the_caps_then_each_wall_then_each_bevel() {
     let mut round = Node::path(NodeId(7), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
     round.appearance.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &json!({})).unwrap());
     assert_eq!(kinds(&round), vec![front, back, SurfaceKind::Wall]);
-    // Revolve (Classic) has its side, and Rotate (Classic) takes no maps.
-    assert_eq!(kinds(&object(CLASSIC_REVOLVE, json!({}))), vec![SurfaceKind::Side]);
+    // Rotate (Classic) takes no maps.
     assert_eq!(map_surfaces_at(Some(&document()), &object(CLASSIC_ROTATE, json!({})), None, 0), None);
     // Seen straight on, only the front cap is turned toward the viewer.
     let seen: Vec<bool> = surfaces(&solid).iter().map(|s| s.visible).collect();
@@ -224,7 +248,7 @@ fn art_on_a_facet_with_a_curved_edge_is_clipped_to_that_edge() {
         place: Affine::IDENTITY,
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
-    let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
+    let out = cell_art(NodeId(1), &[art], (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut copies).unwrap();
     let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
     let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
@@ -272,10 +296,40 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
         place: Affine::IDENTITY,
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
-    let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
+    let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut copies).unwrap();
     let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
     let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
+
+    // A facet that has its cell's corners and a hole leaves the art out of the hole.
+    let hole = [(4.0, 4.0), (4.0, 6.0), (6.0, 6.0), (6.0, 4.0)].map(Point::from).to_vec();
+    let pierced = Facet { contours: vec![cell.page.clone(), hole], outline: None, ..facet.clone() };
+    let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &Default::default()), &pierced, &|c| c, &mut budget, &mut copies).unwrap();
+    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
+    assert!((area - 96.0).abs() < 1e-6, "{area} drawn");
+
+    // The projective cell maps normalized u to x = 8u / (1 + u). The outline reaches x = 5.
+    let page = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 8.0)].map(Point::from);
+    let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(Point::from);
+    let neighbor = [(-8.0, 0.0), (0.0, 0.0), (0.0, 8.0), (-8.0, 8.0)].map(Point::from);
+    let outline = PathData::from_bezpath(&BezPath::from_svg("M0 0H5V3L0 8Z").unwrap());
+    let face = lap::Face { surface: 0, page: &page, uv: &uv, outline: Some(&outline), highlighted: false };
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 1, page: &neighbor, uv: &neighbor, outline: None, highlighted: false });
+    // Half the seam is 0.875. Growing for that lap crosses the map's horizon.
+    let reaching = edges.reach(face, 1.75);
+    assert_eq!(reaching[0].most(), 0.875);
+    let facet = Facet { contours: vec![page.to_vec()], outline: Some(outline), ..facet };
+    let cell = MapCell { surface: 0, page: page.to_vec(), uv: uv.to_vec() };
+    let mut art = art;
+    for opacity in [1.0, 0.5] {
+        art.opacity = opacity;
+        let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &reaching), &facet, &|c| c, &mut MapBudget::default(), &mut 0).unwrap();
+        assert_eq!(out.len(), 1);
+        let right = out[0].path_data().unwrap().bounds().unwrap().x1;
+        assert!((right - 5.0).abs() < 1e-6, "{opacity}: {right}");
+    }
 }
 
 #[test]
@@ -319,7 +373,135 @@ fn the_bounds_tests_of_contours_away_from_a_cell_count_as_cuts() {
         place: Affine::IDENTITY,
     };
     let mut budget = MapBudget { cuts: MAX_SURFACE_CUTS - 10, ..MapBudget::default() };
-    assert!(cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut 0).is_none());
+    assert!(cell_art(NodeId(1), &[art], (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut 0).is_none());
+}
+
+#[test]
+fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
+    use craft_geom::kurbo::{ParamCurve, Shape};
+
+    let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
+    let facet = Facet {
+        contours: vec![quad.clone()],
+        depth: 0.0,
+        brightness: 1.0,
+        illumination: [1.0; 3],
+        normal: [0.0, 0.0, 1.0],
+        rgb_gradient: None,
+        highlight: None,
+        outline: None,
+        side: true,
+        away: false,
+        end: None,
+        plane: None,
+        surface: None,
+        membrane: None,
+        cell: None,
+    };
+    let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
+    let bounds = Rect::new(-2.0, -2.0, 12.0, 12.0);
+    let hole = Rect::new(-1.0, 3.0, 11.0, 7.0);
+    let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from).to_vec();
+    let art = [Unrolled {
+        polygons: vec![corners(bounds), corners(hole)],
+        boxes: vec![bounds, hole],
+        bounds,
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }];
+    for (start, cleared, rule) in [(MAX_SURFACE_CUTS - 1, false, FillRule::EvenOdd), (0, true, FillRule::NonZero)] {
+        let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
+        let before = crate::graphics_work();
+        let drawn = cell_art(NodeId(1), &art, (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut 0).unwrap();
+        assert_eq!(crate::graphics_work() - before, if cleared { 8 * 8 } else { 0 });
+        assert_eq!(drawn.len(), 1);
+        let NodeKind::Path { rule: actual, .. } = &drawn[0].kind else { panic!("expected a path") };
+        assert_eq!(*actual, rule);
+        let path = drawn[0].path_data().unwrap().to_bezpath();
+        let bridges = path.segments().any(|s| (s.start().y.min(s.end().y) <= 3.0) && (s.start().y.max(s.end().y) >= 7.0));
+        assert_eq!(bridges, !cleared, "{path:?}");
+        // Both cut contours wind the same way. Clearing replaces them with two filled bands.
+        let signed_area = if cleared { 60.0 } else { 140.0 };
+        assert!((path.area().abs() - signed_area).abs() < 1e-6, "{path:?}");
+        // Two clipped rectangles have four points each.
+        assert_eq!(budget.clear_work, if cleared { 8 * 8 } else { start });
+        assert_eq!(budget.cuts, 2 + 8);
+    }
+
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
+    let neighbor = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
+    let partial = PathData::from_bezpath(&Rect::new(10.0, 0.0, 20.0, 2.0).to_path(0.1));
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 0, uv: &neighbor, page: &neighbor, outline: Some(&partial), highlighted: false });
+    let reaching = edges.reach(face, 0.75);
+    let rim = lap::with_strips(None, &cell.page, &reaching[0]).unwrap();
+    let steps = (8 + anchors(&rim)).pow(2);
+    for (start, swept) in [(MAX_SURFACE_CUTS - steps + 1, false), (MAX_SURFACE_CUTS - steps, true)] {
+        let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
+        let before = crate::graphics_work();
+        let drawn = cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).unwrap();
+        // Without the cut to the shared span, the part is cut to the cell again and cleared.
+        let charged = if swept { steps } else { 8 * 8 };
+        assert_eq!(budget.clear_work, start + charged);
+        assert_eq!(crate::graphics_work() - before, charged as u64);
+        assert_eq!(budget.cuts, 2 + 8 + if swept { 0 } else { 8 });
+        let path = drawn[0].path_data().unwrap().to_bezpath();
+        let covers = |x: f64, y: f64| path.winding(Point::new(x, y)) != 0;
+        assert_eq!(covers(10.1, 1.0), swept, "{path:?}");
+        assert!(covers(9.9, 1.0) && covers(9.9, 9.0), "{path:?}");
+        assert!(!covers(9.9, 5.0) && !covers(10.1, 9.0), "{path:?}");
+    }
+    // The points cut again count against the limit on cuts.
+    let mut budget = MapBudget { cuts: MAX_SURFACE_CUTS - (2 + 8), clear_work: MAX_SURFACE_CUTS, ..MapBudget::default() };
+    assert!(cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).is_none());
+}
+
+#[test]
+fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
+    let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
+    let outline = BezPath::from_svg("M0 0H10V10H0Z").unwrap();
+    let facet = Facet {
+        contours: vec![quad.clone()],
+        depth: 0.0,
+        brightness: 1.0,
+        illumination: [1.0; 3],
+        normal: [0.0, 0.0, 1.0],
+        rgb_gradient: None,
+        highlight: None,
+        outline: Some(PathData::from_bezpath(&outline)),
+        side: true,
+        away: false,
+        end: None,
+        plane: None,
+        surface: None,
+        membrane: None,
+        cell: None,
+    };
+    let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
+    let polygons: Vec<Vec<Point>> = [[(1.0, 4.0), (9.0, 4.0), (9.0, 6.0), (1.0, 6.0)], [(4.0, 1.0), (6.0, 1.0), (6.0, 9.0), (4.0, 9.0)]]
+        .map(|p| p.map(Point::from).to_vec())
+        .into();
+    let cut_points = polygons.iter().map(Vec::len).sum::<usize>();
+    let art = [Unrolled {
+        boxes: polygons.iter().map(|p| box_of(p).unwrap()).collect(),
+        polygons,
+        bounds: Rect::new(1.0, 1.0, 9.0, 9.0),
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }];
+    let draw = |budget: &mut MapBudget| cell_art(NodeId(1), &art, (&cell, &Default::default()), &facet, &|c| c, budget, &mut 0);
+    let out = draw(&mut MapBudget::default()).unwrap();
+    let drawn: usize = out.iter().filter_map(|n| n.path_data()).map(anchors).sum();
+    assert!(drawn > cut_points);
+    let mut budget = MapBudget { points: MAX_SURFACE_POINTS - cut_points, ..MapBudget::default() };
+    assert!(draw(&mut budget).is_none());
 }
 
 #[test]
@@ -439,6 +621,93 @@ fn a_map_past_the_surfaces_draws_nothing_and_a_missing_symbol_is_left_out() {
     assert_eq!(missing(&d, &json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]})), None);
 }
 
+/// Only an effect that draws a symbol of the document on a face the viewer sees counts, on the object,
+/// on its fill or on its type path.
+#[test]
+fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Empty".into(), art: Arc::new(Node::group(NodeId(0), vec![])) });
+    let map = |surface: usize, symbol: &str| json!([{"surface": surface, "symbol": symbol}]);
+    let front = || object(CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark")}));
+    let cases = [
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark")}), true),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(2, "Mark")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(99, "Mark")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Gone")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Empty")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark"), "surface": "wireframe"}), false),
+        (CLASSIC_REVOLVE, json!({"mapArt": map(1, "Mark")}), true),
+        (CLASSIC_REVOLVE, json!({"mapArt": map(99, "Mark")}), false),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark"}]}), true),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Gone"}]}), false),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark"}], "render": {"mode": "wireframe"}}), false),
+    ];
+    for (id, params, drawn) in cases {
+        let n = object(id, params);
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+    }
+    let blank = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Blank", vec![Arc::new(blank)]));
+    let pattern = Paint::Pattern { pattern: "Blank".into(), xf: Affine::IDENTITY };
+    let stops = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, RED) });
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    let graphics = json!([{"symbol": "Mark"}]);
+    let classic = [CLASSIC_EXTRUDE, CLASSIC_REVOLVE].map(|id| (id, json!({"mapArt": map(1, "Mark")}), false));
+    let modern = [crate::EXTRUDE, crate::INFLATE, crate::ROTATE, crate::REVOLVE].into_iter().flat_map(|id| {
+        [
+            (id, json!({"graphics": graphics, "shade": false}), true),
+            (id, json!({"graphics": graphics, "shade": true, "material": {"roughness": 0.5}}), false),
+            (id, json!({"graphics": graphics, "shade": true, "lightColor": "#ff0000"}), id == crate::REVOLVE),
+        ]
+    });
+    for (id, params, gradient_draws) in classic.into_iter().chain(modern) {
+        let mut n = object(id, params);
+        n.appearance.set_fill(pattern.clone());
+        assert!(crate::draws_mapped_symbols(&d, &n), "{id} with a blank pattern, {}", n.appearance.effects[0].params);
+        n.appearance.set_fill(gradient.clone());
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), gradient_draws, "{id} with a clear gradient, {}", n.appearance.effects[0].params);
+    }
+    for (x, drawn) in [(52.0, true), (60.0, false)] {
+        let cases = [
+            (CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_EXTRUDE, json!({"rotationY": 180, "mapArt": [{"surface": 2, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_REVOLVE, json!({"angle": 180, "rotationY": 180, "mapRuns": true, "mapArt": [{"surface": 4, "symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"rotationY": 180, "graphics": [{"symbol": "Mark", "x": x, "face": "back"}]})),
+            (crate::INFLATE, json!({"volume": 0, "graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::ROTATE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+        ];
+        for (id, params) in cases {
+            let n = object(id, params);
+            assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+            assert_eq!(crate::shown_graphic_symbols(&d, &n), ["Mark"]);
+        }
+    }
+    let mut hidden = front();
+    hidden.appearance.effects[0].visible = false;
+    assert!(!crate::draws_mapped_symbols(&d, &hidden), "a hidden effect");
+    let mut clear = front();
+    clear.appearance.fill_mut().unwrap().opacity = 0.0;
+    assert!(!crate::draws_mapped_symbols(&d, &clear), "a clear fill");
+    let mut on_fill = front();
+    let effects = std::mem::take(&mut on_fill.appearance.effects);
+    on_fill.appearance.fill_mut().unwrap().effects = effects.clone();
+    assert!(crate::draws_mapped_symbols(&d, &on_fill), "the effect on the fill");
+    let mut frame = Appearance::basic(Paint::solid(GREEN), Paint::None, 0.0);
+    frame.effects = effects;
+    let mut text = vectorcraft_doc::TextObject::point(Point::new(0.0, 0.0), "", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    text.type_path_paint = Some(Box::new(frame));
+    let mut text = Node::new(NodeId(8), NodeKind::Text(Box::new(text)));
+    assert!(crate::draws_mapped_symbols(&d, &text), "the effect on the type path");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type fixture") };
+    t.type_path_paint.as_mut().unwrap().effects.clear();
+    for (surface, drawn) in [(1, true), (2, false), (99, false)] {
+        text.appearance.effects = object(CLASSIC_EXTRUDE, json!({"mapArt": map(surface, "Mark")})).appearance.effects.clone();
+        assert_eq!(crate::draws_mapped_symbols(&d, &text), drawn, "the effect on the type with a painted path, surface {surface}");
+    }
+}
+
 #[test]
 fn the_points_drawn_on_earlier_surfaces_leave_the_next_symbol_its_own_allowance() {
     let d = document();
@@ -474,7 +743,7 @@ fn art_past_the_paint_copies_allowance_leaves_the_allowance_to_later_art() {
     let draw = |copies: &mut usize, budget: &mut MapBudget| {
         let mapped = crate::solids::classic::Mapped { art: &art, layout: &layout, budget, copies };
         let blend = vectorcraft_doc::color::BlendMode::Normal;
-        crate::solids::classic::surface(&n, &facets, &gray, (1.0, blend), &p, Some(mapped), false).0
+        crate::solids::classic::surface(&n, &facets, &gray, (1.0, blend), &p, Some(mapped)).0
     };
     let (mut copies, mut budget) = (0, MapBudget::default());
     assert!(!filled(&draw(&mut copies, &mut budget), RED).is_empty());
@@ -511,6 +780,60 @@ fn revolve_classic_wraps_its_map_around_the_side() {
     // A map of another surface draws nothing.
     n.appearance.effects[0].params["mapArt"] = json!([{"surface": 2, "symbol": "Corner"}]);
     assert!(filled(&crate::revolve_art_in(Some(&d), &n).unwrap(), RED).is_empty());
+}
+
+/// Symbol "Ring" of one red path filled under `rule`: a 40 × 40 square around a 24 × 24 hole. The
+/// inner contour runs against the outer one under Non-zero. Under Even-odd both are one contour
+/// that runs the same way round twice, so the hole is where the path overlaps itself.
+fn ring(rule: FillRule) -> Symbol {
+    let d = match rule {
+        FillRule::NonZero => "M0 0L40 0L40 40L0 40Z M8 8L8 32L32 32L32 8Z",
+        FillRule::EvenOdd => "M0 0L40 0L40 40L0 40L0 0L8 8L32 8L32 32L8 32L8 8Z",
+    };
+    let path = PathData::from_bezpath(&BezPath::from_svg(d).unwrap());
+    let mut art = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+    if let NodeKind::Path { rule: r, .. } = &mut art.kind {
+        *r = rule;
+    }
+    Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(art) }
+}
+
+/// The parts of [`ring`] mapped onto a revolved side that narrows toward its middle, so its faces
+/// are cut across as well as down, with or without the faces themselves.
+fn ring_on_a_waist(rule: FillRule, invisible: bool) -> Vec<PathData> {
+    let profile = BezPath::from_svg("M100 0C93 30 90 40 90 50C90 60 93 70 100 100").unwrap();
+    let mut n = Node::path(NodeId(7), PathData::from_bezpath(&profile), Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.5, 0.5, 0.5)), 1.0));
+    let mut view =
+        json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "offset": 40, "mapArt": [{"surface": 1, "symbol": "Ring"}]});
+    view[MAP_INVISIBLE] = json!(invisible);
+    n.appearance.effects.push(crate::new_effect(CLASSIC_REVOLVE, &view).unwrap());
+    let mut d = Document::new(1000.0, 1000.0);
+    d.symbols.push(ring(rule));
+    filled(&crate::revolve_art_in(Some(&d), &n).unwrap(), RED)
+}
+
+#[test]
+fn mapped_art_without_its_faces_overlaps_less() {
+    let area = |invisible: bool| {
+        let drawn = ring_on_a_waist(FillRule::NonZero, invisible);
+        drawn.iter().map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum::<f64>()
+    };
+    let (over_faces, alone) = (area(false), area(true));
+    assert!(alone > 0.0 && over_faces > alone + 1.0, "{over_faces} {alone}");
+}
+
+#[test]
+fn no_edge_of_a_mapped_ring_crosses_its_hole() {
+    use craft_geom::kurbo::ParamCurve;
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let drawn = ring_on_a_waist(rule, false);
+        assert!(drawn.len() > 8, "the ring falls on many faces: {}", drawn.len());
+        let hole = Rect::from_center_size(bounds_of(&drawn).center(), (12.0, 12.0));
+        let inside = |s: craft_geom::PathSeg| (0..=40).any(|k| hole.contains(s.eval(f64::from(k) / 40.0)));
+        for path in &drawn {
+            assert!(!path.to_bezpath().segments().any(inside), "{rule:?}: {path:?}");
+        }
+    }
 }
 
 #[test]
@@ -562,9 +885,12 @@ fn a_revolved_group_past_its_shared_limits_lists_no_surface() {
         g
     };
     let d = document();
-    assert_eq!(map_surfaces_at(Some(&d), &group(2), None, 0).map(|s| s.len()), Some(1));
-    // 4,000 of them together are past the anchors the members share.
-    assert!(map_surfaces_at(Some(&d), &group(4000), None, 0).is_none());
+    // Four straight parts each.
+    assert_eq!(map_surfaces_at(Some(&d), &group(2), None, 0).map(|s| s.len()), Some(8));
+    // The 20,000 anchors exceed the shared profile limit.
+    let past = group(4000);
+    assert!(map_surfaces_at(Some(&d), &past, None, 0).is_none());
+    assert_eq!(map_surfaces_at_checked(Some(&d), &past, None, 0).unwrap().unwrap_err(), "Revolve profile is too complex");
 }
 
 #[test]
@@ -589,6 +915,420 @@ fn an_extruded_group_past_the_faces_of_one_object_lists_no_surface() {
     assert!(map_surfaces_at(Some(&d), &group(2), None, 0).is_some());
     // 200 of them together have more faces than one object draws.
     assert!(map_surfaces_at(Some(&d), &group(200), None, 0).is_none());
+}
+
+fn meshes(n: &Node) -> Vec<crate::SolidMesh> {
+    crate::three_d_meshes_in(Some(&document()), n).unwrap()
+}
+
+/// The number of the mapped surface each mesh carries.
+fn mapped_surfaces(meshes: &[crate::SolidMesh]) -> Vec<Option<usize>> {
+    meshes.iter().map(|m| m.graphics.as_ref().and_then(|g| g.map.as_ref()).map(|m| m.surface)).collect()
+}
+
+/// The maps of the "Corner" symbol on `surfaces`.
+fn corners_on(surfaces: &[usize]) -> Value {
+    surfaces.iter().map(|k| json!({"surface": k, "symbol": "Corner"})).collect()
+}
+
+/// The front, the back, a wall and a bevel with a map are each a mesh of their own after the rest of
+/// the solid, with the art drawn where the canvas maps it: the back's mirrored in the art's plane.
+#[test]
+fn each_mapped_surface_is_a_mesh_of_its_own() {
+    let d = document();
+    let triangles = |list: &[crate::SolidMesh]| list.iter().map(|m| m.mesh.triangles.len()).sum::<usize>();
+    let n = object(CLASSIC_EXTRUDE, json!({"bevel": "classic", "mapArt": corners_on(&[7, 1, 3, 2])}));
+    let split = meshes(&n);
+    assert_eq!(mapped_surfaces(&split), [None, Some(1), Some(2), Some(3), Some(7)]);
+    // Without a document the solid is one mesh, of the same triangles.
+    let whole = crate::three_d_meshes(&n).unwrap();
+    assert_eq!((mapped_surfaces(&whole), triangles(&whole)), (vec![None], triangles(&split)));
+    let front = |n: &Node, k: usize| meshes(n)[k].graphics.clone().unwrap();
+    let art = |g: &super::super::MeshGraphics| {
+        let art = super::super::mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(1), g).unwrap().unwrap();
+        (bounds_of(&[filled(&art, RED), filled(&art, BLUE), filled(&art, GREEN)].concat()), handedness(&art))
+    };
+    // A plain solid: each cap is 100 × 100, and each wall 100 × 50, measured from its corner.
+    let map = |k: usize| json!([{"surface": k, "symbol": "Corner", "x": 10}]);
+    for (surface, face, bounds, middle, mirrored) in [
+        (1, PlanarFace::Front, Rect::new(0.0, 0.0, 100.0, 100.0), Point::new(60.0, 50.0), false),
+        (2, PlanarFace::Back, Rect::new(0.0, 0.0, 100.0, 100.0), Point::new(40.0, 50.0), true),
+        (4, PlanarFace::Side, Rect::new(0.0, 0.0, 100.0, 50.0), Point::new(60.0, 25.0), false),
+    ] {
+        let g = front(&object(CLASSIC_EXTRUDE, json!({"mapArt": map(surface)})), 1);
+        assert_eq!((g.face, g.unrolled), (face, face == PlanarFace::Side));
+        assert!(close(g.art_bounds().unwrap(), bounds), "{surface}: {:?}", g.art_bounds());
+        let (drawn, turn) = art(&g);
+        assert!(close(drawn, Rect::from_center_size(middle, (30.0, 30.0))), "{surface}: {drawn:?}");
+        assert_eq!(turn < 0.0, mirrored, "{surface}");
+    }
+    // Without the caps the walls come first.
+    let hollow = meshes(&object(CLASSIC_EXTRUDE, json!({"cap": false, "mapArt": corners_on(&[1])})));
+    assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
+}
+
+/// The walls of a mapped ring share the full painted outline, including the hole. The caps take
+/// their paint in the plane of the art.
+#[test]
+fn the_unrolled_walls_of_a_ring_share_its_outline() {
+    let all: Vec<_> = (1..=10).collect();
+    let mut n = object(CLASSIC_EXTRUDE, json!({"cap": true, "mapArt": corners_on(&all)}));
+    let outline = craft_geom::BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L30 70L70 70L70 30Z").unwrap();
+    *n.path_data_mut().unwrap() = PathData::from_bezpath(&outline);
+    n.appearance.set_fill(Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY });
+
+    let mut walls = 0;
+    let mut caps = 0;
+    let mut shared = None;
+    for mesh in meshes(&n) {
+        let Some(graphics) = mesh.graphics else { continue };
+        let paint = mesh.paint.unwrap();
+        if graphics.unrolled {
+            let area = paint.area.unwrap();
+            let path = area.path_data().unwrap();
+            assert_eq!(path.bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+            assert_eq!(path.to_bezpath().elements().iter().filter(|el| matches!(el, craft_geom::PathEl::MoveTo(_))).count(), 2);
+            assert!(std::sync::Arc::ptr_eq(&area, shared.get_or_insert_with(|| area.clone())));
+            walls += 1;
+        } else {
+            assert!(matches!(graphics.face, PlanarFace::Front | PlanarFace::Back));
+            assert!(paint.area.is_none());
+            caps += 1;
+        }
+    }
+    assert_eq!((walls, caps), (8, 2));
+}
+
+/// The triangles that a bevel's facets take are counted without dividing them, with room for all of
+/// them, for some and for none, and the paint is laid out on that many.
+#[test]
+fn the_triangles_of_a_divided_bevel_are_counted_as_they_are_added() {
+    let mut n = object(CLASSIC_EXTRUDE, json!({"bevel": "classic", "bevelHeight": 10, "mapArt": corners_on(&[7])}));
+    n.appearance.set_fill(Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY });
+    let split = meshes(&n);
+    let part = split.iter().find(|m| m.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
+    for (room, divides) in [(65_536, true), (7, true), (0, false)] {
+        let (mut spent, mut left) = (room, room);
+        crate::spend_mapped(part, &mut spent);
+        let facets = crate::mapped_facets(part, &part.paint.as_ref().unwrap().art, &mut left);
+        assert_eq!((facets.is_some(), spent < room), (divides, divides), "{room}");
+        let triangles = facets.as_ref().map_or(part.mesh.triangles.len(), |(triangles, _, _)| triangles.len());
+        assert_eq!(triangles - part.mesh.triangles.len(), room - spent, "{room}");
+        assert_eq!(spent, left, "{room}");
+        if let Some((_, on, art)) = facets {
+            assert_eq!((on.len(), art.len()), (3 * triangles, 3 * triangles));
+        }
+    }
+}
+
+/// How far, at most, the triangles of the mapped surfaces in `meshes` hold their middles from where the
+/// canvas places the same point of the surface: by the maps of the cells of `facets`.
+fn strays(meshes: &[crate::SolidMesh], facets: &[Facet]) -> f64 {
+    let cells: Vec<_> = facets.iter().filter_map(|f| f.cell.as_deref()).flat_map(|c| regions(c).into_iter().map(|r| (c.surface + 1, r))).collect();
+    let (mut most, mut found) = (0.0f64, 0);
+    for m in meshes {
+        let Some((g, map)) = m.graphics.as_ref().and_then(|g| Some((g, g.map.as_ref()?))) else { continue };
+        for t in &m.mesh.triangles {
+            let [a, b, c] = t.map(|i| (m.mesh.positions[i as usize], g.art[i as usize].to_vec2()));
+            let flat = ((a.1 + b.1 + c.1) / 3.0).to_point();
+            let on = |surface: usize, window: &[Point]| surface == map.surface && beyond(window, flat, &|_, _| true) <= 1e-9;
+            let Some((_, (_, mapper))) = cells.iter().find(|(surface, (window, _))| on(*surface, window)) else { continue };
+            let page = m.projection.unwrap().project([0, 1, 2].map(|k| (a.0[k] + b.0[k] + c.0[k]) / 3.0));
+            most = most.max(page.distance(mapper.at(flat)));
+            found += 1;
+        }
+    }
+    assert!(found > 0);
+    most
+}
+
+/// [`crate::divide_mapped`] for `meshes`, all of them with a picture whose places are twice the points
+/// of the surface.
+fn divided(mut meshes: Vec<crate::SolidMesh>) -> Vec<crate::SolidMesh> {
+    let twice = |m: &crate::SolidMesh| m.graphics.as_ref().map(|g| g.art.iter().map(|p| [p.x * 2.0, p.y * 2.0]).collect::<Vec<_>>());
+    let mut places: Vec<_> = meshes.iter().map(twice).collect();
+    crate::divide_mapped(&mut meshes, places.iter_mut().map(Option::as_mut));
+    for (m, places) in meshes.iter().zip(places) {
+        let Some(expected) = twice(m) else { continue };
+        let places = places.unwrap();
+        assert!(m.mesh.is_consistent() && places.len() == m.mesh.positions.len() && places.len() == expected.len());
+        assert!(places.iter().flatten().zip(expected.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+    meshes
+}
+
+/// The opposite edges of a bevel's facet differ in length. The art on it lies in the file where the
+/// canvas draws it, at any turn and perspective, once its facet is divided. A wall's facet and one of
+/// Revolve's side, a cone here, keep their triangles, which match the canvas as they are.
+#[test]
+fn art_on_a_bevel_is_exported_where_the_canvas_draws_it() {
+    let params = |n: &Node| crate::merged_params(&n.appearance.effects[0].id, &n.appearance.effects[0].params);
+    let count = |list: &[crate::SolidMesh]| list.iter().map(|m| m.mesh.triangles.len()).collect::<Vec<_>>();
+    let turned = json!({"rotationX": 20, "rotationY": -15, "rotationZ": 10, "perspectiveAngle": 60});
+    for view in [json!({}), turned] {
+        let with = |more: Value| {
+            let mut p = view.clone();
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            p
+        };
+        let n = object(CLASSIC_EXTRUDE, with(json!({"bevel": "classic", "bevelHeight": 10, "mapArt": corners_on(&[3, 7, 8, 9, 10])})));
+        let (p, path) = (params(&n), n.path_data().unwrap());
+        let (options, view) = (crate::solids::classic_extrude_options(&p), crate::solids::view_options(&p));
+        let facets = vectorcraft_three_d::extrude(path, FillRule::NonZero, path.bounds().unwrap(), options, view).unwrap();
+        let whole = meshes(&n);
+        assert!(strays(&whole, &facets) > 1.0);
+        let cut = divided(whole.clone());
+        assert!(strays(&cut, &facets) < 0.4, "{} away", strays(&cut, &facets));
+        assert_eq!(count(&whole)[1..], [2; 5]);
+        assert_eq!(count(&cut)[..2], count(&whole)[..2], "the plain part and the wall");
+        assert_eq!(count(&cut)[2..].iter().filter(|n| **n > 2).count(), 4, "the four bevels");
+    }
+    let mut slope = BezPath::new();
+    slope.move_to((20.0, 0.0));
+    slope.line_to((60.0, 100.0));
+    let mut n = object(CLASSIC_REVOLVE, json!({"rotationX": 20, "offset": 10, "mapArt": corners_on(&[1])}));
+    n.kind = Node::path(NodeId(7), PathData::from_bezpath(&slope), Appearance::default()).kind;
+    let (p, path) = (params(&n), n.path_data().unwrap());
+    let options = vectorcraft_three_d::Revolve { map_surface: true, ..crate::revolve_options(&p) };
+    let facets = vectorcraft_three_d::revolve_facets(path, path.bounds().unwrap(), options).unwrap();
+    let whole = meshes(&n);
+    assert!(strays(&whole, &facets) < 1e-6);
+    assert_eq!(count(&divided(whole.clone())), count(&whole));
+}
+
+/// A facet with parallel edges of 100 pt and 60 pt is divided into cells that cover it, face the same
+/// way and cut its slanted edges into equal lengths, within the triangles left for it. A facet with
+/// equal edges or a corner off the plane of the others keeps its two triangles, and so does any facet
+/// when none are left.
+#[test]
+fn an_uneven_facet_is_divided_within_the_triangles_left() {
+    use crate::solids::map_cells;
+    // The facet, 50 pt high with its far edge between the two given places, and the points of the
+    // surface its corners show.
+    let facet = |far: [f64; 2]| {
+        let (at, flat) = ([[0.0, 0.0], [100.0, 0.0], [far[1], 50.0], [far[0], 50.0]], [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)]);
+        let (mut mesh, mut art) = (vectorcraft_three_d::Mesh::default(), vec![]);
+        for half in [[0, 1, 2], [0, 2, 3]] {
+            let base = mesh.positions.len() as u32;
+            for i in half {
+                mesh.positions.push([at[i][0], at[i][1], 0.0]);
+                mesh.normals.push([0.0, 0.0, 1.0]);
+                mesh.uvs.push([0.5; 2]);
+                art.push(Point::from(flat[i]));
+            }
+            mesh.triangles.push([base, base + 1, base + 2]);
+            mesh.parts.push(vectorcraft_three_d::MeshPart::FrontBevel);
+        }
+        let places = vec![[0.5; 2]; art.len()];
+        (mesh, art, places)
+    };
+    let area = |mesh: &vectorcraft_three_d::Mesh| {
+        let part = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| Point::new(mesh.positions[i as usize][0], mesh.positions[i as usize][1]));
+            (b - a).cross(c - a) / 2.0
+        };
+        assert!(mesh.triangles.iter().all(|t| part(t) > 0.0), "a triangle faces away");
+        mesh.triangles.iter().map(part).sum::<f64>()
+    };
+    let (mesh, art, places) = facet([0.0, 60.0]);
+    let mut before = usize::MAX;
+    for room in [1000, 20, 2] {
+        let mut spare = room;
+        let (cut, points, _) = map_cells::divided(&mesh, &art, &places, &mut spare).unwrap();
+        let count = cut.triangles.len();
+        assert!(cut.is_consistent() && points.len() == cut.positions.len());
+        assert!(count > 2 && count < before, "{count} triangles with {room} to add");
+        assert_eq!(room - spare, count - 2);
+        assert!((area(&cut) - 4000.0).abs() < 1e-6);
+        let rows = count as f64 / 2.0;
+        assert!(cut.positions.iter().map(|p| p[1] * rows / 50.0).all(|row| (row - row.round()).abs() < 1e-6));
+        before = count;
+    }
+    assert!(map_cells::divided(&mesh, &art, &places, &mut 0).is_none());
+    // Rounding in the mesh does not count as a bend.
+    for (off, bends) in [(5.0, true), (0.1, true), (1e-6, false)] {
+        let mut bent = mesh.clone();
+        bent.positions[5][2] = off;
+        assert_eq!(map_cells::divided(&bent, &art, &places, &mut 1000).is_none(), bends, "a corner {off} pt off the plane of the others");
+    }
+    let (even, art, places) = facet([0.0, 100.0]);
+    assert!(map_cells::divided(&even, &art, &places, &mut 1000).is_none());
+}
+
+/// The numbers run on from one solid of the object to the next.
+#[test]
+fn the_meshes_of_a_group_count_their_surfaces_together() {
+    let member = |id: u64, x: f64| Arc::new(square(id, Rect::new(x, 0.0, x + 100.0, 100.0), BLUE));
+    let mut g = Node::group(NodeId(7), vec![member(8, 0.0), member(9, 200.0)]);
+    let view = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "mapArt": corners_on(&[7])});
+    g.appearance.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &view).unwrap());
+    let list = meshes(&g);
+    // The front of the second member, after the six surfaces of the first.
+    assert_eq!(mapped_surfaces(&list), [None, None, Some(7)]);
+    assert!(close(list[2].graphics.as_ref().unwrap().art_bounds().unwrap(), Rect::new(200.0, 0.0, 300.0, 100.0)));
+}
+
+/// With Invisible Geometry the meshes are the mapped surfaces alone, in a clear color and without a
+/// paint on a wall; without art to draw nothing is left to export. Wireframe draws no mapped art, and
+/// a symbol the document does not have maps none.
+#[test]
+fn invisible_geometry_exports_the_mapped_surfaces_alone() {
+    let solid = |extra: Value| {
+        let mut p = json!({"mapArt": corners_on(&[1, 3])});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        object(CLASSIC_EXTRUDE, p)
+    };
+    let shown = meshes(&solid(json!({})));
+    assert_eq!(mapped_surfaces(&shown), [None, Some(1), Some(3)]);
+    assert_eq!(shown.iter().map(|m| m.color[3]).collect::<Vec<_>>(), [1.0; 3]);
+    let bare = meshes(&solid(json!({"mapInvisible": true})));
+    assert_eq!(mapped_surfaces(&bare), [Some(1), Some(3)]);
+    assert_eq!(bare.iter().map(|m| (m.color[3], m.graphics.as_ref().unwrap().object)).collect::<Vec<_>>(), [(0.0, 1.0); 2]);
+    // A wall in a gradient takes none of it.
+    let mut n = solid(json!({"mapInvisible": true}));
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.paint = Paint::Gradient(Box::new(vectorcraft_doc::color::GradientPaint::new(vectorcraft_doc::color::Gradient::default())));
+    }
+    assert_eq!(meshes(&n).iter().map(|m| m.paint.is_some()).collect::<Vec<_>>(), [true, false]);
+    let past = solid(json!({"mapInvisible": true, "mapArt": corners_on(&[40])}));
+    let refused = crate::three_d_meshes_in(Some(&document()), &past).unwrap_err();
+    assert!(refused.contains("Invisible Geometry"), "{refused}");
+    let missing = json!([{"surface": 1, "symbol": "Gone"}]);
+    for plain in [json!({"surface": "wireframe"}), json!({"surface": "wireframe", "mapInvisible": true}), json!({"mapArt": missing})] {
+        assert_eq!(mapped_surfaces(&meshes(&solid(plain.clone()))), [None], "{plain}");
+    }
+}
+
+/// With Invisible Geometry, a surface whose art lies past it, or whose symbol paints nothing, is not
+/// written, and an object left with no surface is refused.
+#[test]
+fn invisible_geometry_refuses_maps_without_art_on_their_surface() {
+    let mut d = document();
+    let clear = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Clear".into(), art: Arc::new(clear) });
+    // A red square with no opacity in its fill, and one whose two equal contours cancel each other.
+    let mut faint = square(0, Rect::new(0.0, 0.0, 10.0, 10.0), RED);
+    if let Some(AppearanceItem::Fill(f)) = faint.appearance.items.first_mut() {
+        f.opacity = 0.0;
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Faint".into(), art: Arc::new(faint) });
+    let mut twice = square(0, Rect::new(0.0, 0.0, 10.0, 10.0), RED);
+    if let NodeKind::Path { path, rule, .. } = &mut twice.kind {
+        *path = PathData::from_bezpath(&BezPath::from_svg("M0 0L10 0L10 10L0 10Z M0 0L10 0L10 10L0 10Z").unwrap());
+        *rule = FillRule::EvenOdd;
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Twice".into(), art: Arc::new(twice) });
+    // Patterns whose tile holds a square without a paint, one with a gradient that is clear all
+    // over, a hidden one, and a group of a hidden one. And three that draw: a gradient with one
+    // clear end, a brush, whose art draws under a clear gradient, and a square of the pattern
+    // itself, which draws gray inside itself.
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let tile = |paint: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let fade = |end: f32| {
+        let stops = [(0.0, 0.0), (1.0, end)].map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, RED) });
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))))
+    };
+    let hidden = Node { visible: false, ..tile(Paint::solid(RED)) };
+    let line = Appearance::basic(Paint::None, fade(0.0), 1.0);
+    let mut brushed = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), line);
+    if let Some(AppearanceItem::Stroke(s)) = brushed.appearance.items.iter_mut().find(|i| !i.is_fill()) {
+        s.brush = Some("Leaves".into());
+    }
+    let tiles = [
+        ("Brushed", brushed),
+        ("Blank", tile(Paint::None)),
+        ("Veiled", tile(fade(0.0))),
+        ("Hidden", hidden.clone()),
+        ("Tucked", Node::group(NodeId(0), vec![Arc::new(hidden)])),
+        ("Fading", tile(fade(1.0))),
+        ("Nested", tile(pattern("Nested"))),
+    ];
+    for (name, tile) in tiles {
+        d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(tile)]));
+        let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(pattern(name), Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let exported = |id: &str, maps: Value| crate::three_d_meshes_in(Some(&d), &object(id, json!({"mapInvisible": true, "mapArt": maps})));
+    for id in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        let unseen = ["Clear", "Faint", "Twice", "Blank", "Veiled", "Hidden", "Tucked"].map(|symbol| json!({"surface": 1, "symbol": symbol}));
+        for map in [json!({"surface": 1, "symbol": "Mark", "x": 5000})].into_iter().chain(unseen) {
+            let refused = exported(id, json!([map])).unwrap_err();
+            assert!(refused.contains("Invisible Geometry"), "{id} {map}: {refused}");
+        }
+        for symbol in ["Mark", "Fading", "Brushed", "Nested"] {
+            assert_eq!(mapped_surfaces(&exported(id, json!([{"surface": 1, "symbol": symbol}])).unwrap()), [Some(1)], "{id} {symbol}");
+        }
+    }
+    let maps = json!([{"surface": 1, "symbol": "Mark", "x": 5000}, {"surface": 2, "symbol": "Mark"}]);
+    assert_eq!(mapped_surfaces(&exported(CLASSIC_EXTRUDE, maps).unwrap()), [Some(2)]);
+}
+
+/// With Invisible Geometry, art that lies in a hole of a cap shows nowhere, so the cap is not
+/// written until the art reaches past the hole's edge.
+#[test]
+fn invisible_geometry_leaves_out_a_cap_whose_art_lies_in_its_hole() {
+    let holed = "M0 0L100 0L100 100L0 100Z M40 40L40 60L60 60L60 40Z";
+    let exported = |x: f64| {
+        let mut n = object(CLASSIC_EXTRUDE, json!({"mapInvisible": true, "mapArt": [{"surface": 1, "symbol": "Mark", "x": x}]}));
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            *path = PathData::from_bezpath(&BezPath::from_svg(holed).unwrap());
+        }
+        crate::three_d_meshes_in(Some(&document()), &n)
+    };
+    // The hole reaches 10 pt from the center of the cap, and the art 5 pt from its own.
+    let refused = exported(0.0).unwrap_err();
+    assert!(refused.contains("Invisible Geometry"), "{refused}");
+    assert_eq!(mapped_surfaces(&exported(8.0).unwrap()), [Some(1)]);
+}
+
+/// The opacity of the fill applies to a face and the art mapped onto it together.
+#[test]
+fn a_mapped_surface_takes_the_opacity_of_its_fill() {
+    let mut n = object(CLASSIC_EXTRUDE, json!({"mapArt": corners_on(&[1, 3])}));
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.opacity = 0.5;
+    }
+    let list = meshes(&n);
+    let opacities: Vec<_> = list.iter().filter_map(|m| m.graphics.as_ref().map(|g| (m.color[3], g.opacity, g.object))).collect();
+    assert_eq!(opacities, [(0.5, 1.0, 0.5); 2]);
+}
+
+/// Revolve (Classic) maps its one surface, its side; in a group that of the longest member, and
+/// Invisible Geometry leaves the other members out.
+#[test]
+fn a_revolved_side_exports_its_map() {
+    let line = |id: u64, x: f64, height: f64| {
+        let mut b = BezPath::new();
+        b.move_to((x, 0.0));
+        b.line_to((x, height));
+        let paint = Paint::solid(Color::rgb(0.5, 0.5, 0.5));
+        Arc::new(Node::path(NodeId(id), PathData::from_bezpath(&b), Appearance::basic(Paint::None, paint, 1.0)))
+    };
+    let revolved = |n: &Node, surface: usize, invisible: bool| {
+        let mut n = n.clone();
+        let view = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "offset": 40, "mapInvisible": invisible,
+            "mapArt": corners_on(&[surface])});
+        n.appearance.effects.push(crate::new_effect(CLASSIC_REVOLVE, &view).unwrap());
+        n
+    };
+    let group = Node::group(NodeId(7), vec![line(9, 140.0, 30.0), line(8, 100.0, 100.0)]);
+    for n in [&*line(8, 100.0, 100.0), &group] {
+        let shown = meshes(&revolved(n, 1, false));
+        let on: Vec<_> = shown.iter().filter_map(|m| m.graphics.as_ref()).collect();
+        assert_eq!(on.len(), 1);
+        assert_eq!((on[0].face, on[0].unrolled, on[0].center), (PlanarFace::Front, true, Point::ZERO));
+        // The side of the 100 pt line, about its middle.
+        let across = on[0].art_bounds().unwrap();
+        assert!((across.y0 + 50.0).abs() < 1e-6 && (across.y1 - 50.0).abs() < 1e-6, "{across:?}");
+        let bare = meshes(&revolved(n, 1, true));
+        assert_eq!(mapped_surfaces(&bare), [Some(1)]);
+        assert_eq!(bare[0].color[3], 0.0);
+        // A map of another surface draws nothing.
+        let unmapped = mapped_surfaces(&meshes(&revolved(n, 2, false)));
+        assert_eq!((unmapped.is_empty(), unmapped.iter().flatten().count()), (false, 0));
+        assert!(crate::three_d_meshes_in(Some(&document()), &revolved(n, 2, true)).is_err());
+    }
+    assert!(meshes(&revolved(&group, 1, false)).len() > 1, "the other member's surface");
 }
 
 #[test]
@@ -652,10 +1392,10 @@ fn a_mapped_symbol_past_the_limits_of_a_graphics_art_is_refused() {
     assert!(e.contains("too complex"), "{e}");
 }
 
-#[test]
-fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
+/// [`document`] with symbols "Loop", a large circle, and "Loops", 400 of them: a few curves each,
+/// but many straight pieces once they are cut.
+fn looped() -> Document {
     let mut d = document();
-    // Large circles: a few curves each, but many straight pieces once they are cut.
     let loops = |name: &str, count: usize| {
         let mut b = BezPath::new();
         for k in 0..count {
@@ -668,6 +1408,134 @@ fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
     };
     d.symbols.push(loops("Loop", 1));
     d.symbols.push(loops("Loops", 400));
+    d
+}
+
+/// Art past the limits of a wall or of Revolve's side leaves the exported solid without mapped art.
+/// A cap takes curves that a wall cuts into too many pieces.
+#[test]
+fn meshes_leave_out_mapped_art_past_its_limits() {
+    let mut d = looped();
+    // Over a third of the straight sides one 3D effect's graphics may draw.
+    let mut b = BezPath::new();
+    b.move_to((0.0, 0.0));
+    for i in 1..=MAX_ELEMENTS * 3 / 8 {
+        b.line_to((i as f64 * 0.001, (i % 2) as f64));
+    }
+    b.close_path();
+    // Triangles with fewer corners than the limit, and more path elements once their closes count.
+    let mut triangles = BezPath::new();
+    for i in 0..MAX_ELEMENTS / 5 + 1000 {
+        let x = i as f64 * 0.001;
+        triangles.move_to((x, 0.0));
+        triangles.line_to((x + 0.001, 0.0));
+        triangles.line_to((x, 1.0));
+        triangles.close_path();
+    }
+    for (name, b) in [("Third", b), ("Triangles", triangles)] {
+        let art = Node::path(NodeId(0), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let mapped = |id: &str, maps: Value| mapped_surfaces(&crate::three_d_meshes_in(Some(&d), &object(id, json!({"mapArt": maps}))).unwrap());
+    let thirds = |surfaces: &[usize]| surfaces.iter().map(|k| json!({"surface": k, "symbol": "Third"})).collect::<Value>();
+    // The caps have a limit apart from the walls', and a map past the object's surfaces counts in
+    // neither.
+    assert_eq!(mapped(CLASSIC_EXTRUDE, thirds(&[1, 2, 3, 4, 40])), [None, Some(1), Some(2), Some(3), Some(4)]);
+    assert_eq!(mapped(CLASSIC_EXTRUDE, thirds(&[3, 4, 5])), [None]);
+    let surfaces = |id: &str, surface: usize, symbol: &str| mapped(id, json!([{"surface": surface, "symbol": symbol}]));
+    for (id, surface) in [(CLASSIC_EXTRUDE, 3), (CLASSIC_REVOLVE, 1)] {
+        assert_eq!(surfaces(id, surface, "Loop").iter().flatten().count(), 1, "{id}");
+        assert_eq!(surfaces(id, surface, "Loops"), [None], "{id}");
+        assert_eq!(surfaces(id, surface, "Triangles"), [None], "{id}");
+    }
+    assert_eq!(surfaces(CLASSIC_EXTRUDE, 1, "Loops"), [None, Some(1)]);
+}
+
+/// [`document`] with symbol "Full", a zigzag that takes as many path elements, and points once it is
+/// cut, as the maps of one object may draw, and "Over", which takes one more of each.
+fn zigzags() -> Document {
+    let mut d = document();
+    let zigzag = |name: &str, corners: usize| {
+        let mut b = BezPath::new();
+        b.move_to((0.0, 0.0));
+        for i in 1..corners {
+            b.line_to((i as f64 * 0.0001, (i % 2) as f64));
+        }
+        let art = Node::path(NodeId(0), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+        Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }
+    };
+    // What a zigzag takes past its corners, measured on a short one.
+    d.symbols.push(zigzag("Short", 10));
+    let taken = |name: &str, d: &Document| {
+        let pieces = SymbolArt::new(Some(d)).pieces(name).unwrap().unwrap();
+        let mut points = 0;
+        for piece in pieces.iter() {
+            assert!(straight_pieces(&piece.path.to_bezpath(), &mut points).is_some());
+        }
+        pieces.iter().map(|p| super::super::drawn_elements(&p.path, 1)).sum::<usize>().max(points)
+    };
+    let more = taken("Short", &d) - 10;
+    d.symbols.push(zigzag("Full", MAX_ELEMENTS - more));
+    d.symbols.push(zigzag("Over", MAX_ELEMENTS - more + 1));
+    assert_eq!(taken("Full", &d), MAX_ELEMENTS);
+    d
+}
+
+/// The numbers of the mapped surfaces an export of `nodes` writes, and whether it left mapped art out.
+fn exported(d: &Document, nodes: &[Node]) -> Result<(Vec<Option<usize>>, bool), String> {
+    crate::three_d_meshes_to_export(d, nodes).map(|(meshes, left_out)| (mapped_surfaces(&meshes), left_out))
+}
+
+/// An export reports mapped art that it leaves out past the limits, on a cap, a wall or Revolve's
+/// side, and for any of its objects. Art at the limit is written, and a map that draws nothing on the
+/// canvas, because its symbol or its surface is missing, is not reported.
+#[test]
+fn an_export_reports_mapped_art_left_out_past_its_limits() {
+    let d = zigzags();
+    let map = |id: &str, surface: usize, symbol: &str| object(id, json!({"mapArt": [{"surface": surface, "symbol": symbol}]}));
+    for (id, surface) in [(CLASSIC_EXTRUDE, 1), (CLASSIC_EXTRUDE, 3), (CLASSIC_REVOLVE, 1)] {
+        let (surfaces, left_out) = exported(&d, &[map(id, surface, "Full")]).unwrap();
+        assert_eq!((surfaces.into_iter().flatten().collect::<Vec<_>>(), left_out), (vec![surface], false), "{id} {surface}");
+        assert_eq!(exported(&d, &[map(id, surface, "Over")]), Ok((vec![None], true)), "{id} {surface}");
+        assert_eq!(exported(&d, &[map(id, surface, "Gone")]), Ok((vec![None], false)), "{id} {surface}");
+        assert_eq!(exported(&d, &[map(id, 40, "Over")]), Ok((vec![None], false)), "{id} {surface}");
+    }
+    let (over, mark) = (map(CLASSIC_EXTRUDE, 1, "Over"), map(CLASSIC_EXTRUDE, 1, "Mark"));
+    assert_eq!(exported(&d, &[over.clone(), mark.clone()]), Ok((vec![None, None, Some(1)], true)));
+    assert_eq!(exported(&d, &[mark, over.clone()]), Ok((vec![None, Some(1), None], true)));
+    assert_eq!(exported(&d, &[over.clone(), over]), Ok((vec![None, None], true)));
+}
+
+/// With Invisible Geometry, mapped art past the limits takes its surfaces with it: the faces it hides
+/// are not written in its place, and an object with nothing else to write is refused for that reason.
+#[test]
+fn invisible_geometry_writes_no_faces_for_mapped_art_past_its_limits() {
+    let d = zigzags();
+    let hidden = |symbol: &str, surface: usize| json!({"mapInvisible": true, "mapArt": [{"surface": surface, "symbol": symbol}]});
+    for id in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        let refused = exported(&d, &[object(id, hidden("Over", 1))]).unwrap_err();
+        assert!(refused.contains("past the drawing limits"), "{id}: {refused}");
+    }
+    // A fill whose art is past the limits is left out beside one whose art is written.
+    let mut n = object(CLASSIC_EXTRUDE, hidden("Mark", 1));
+    n.appearance.effects.clear();
+    n.appearance.items = ["Over", "Mark"]
+        .map(|symbol| {
+            let mut f = FillLayer::new(Paint::solid(BLUE));
+            f.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &hidden(symbol, 1)).unwrap());
+            AppearanceItem::Fill(f)
+        })
+        .to_vec();
+    assert_eq!(exported(&d, &[n]), Ok((vec![Some(1)], true)));
+    // The reason an object is refused is its own, whatever an earlier one left out.
+    let over = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Over"}]}));
+    let refused = exported(&d, &[over, object(CLASSIC_EXTRUDE, hidden("Mark", 40))]).unwrap_err();
+    assert!(refused.contains("no mapped art draws"), "{refused}");
+}
+
+#[test]
+fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
+    let d = looped();
     let check = |id: &str, surface: usize, symbol: &str| {
         let p = crate::merged_params(id, &json!({"mapArt": [{"surface": surface, "symbol": symbol}]}));
         validate_three_d_in(Some(&d), &object(id, json!({})), id, &p)
@@ -698,10 +1566,11 @@ fn maps_are_set_cleared_and_renamed_with_their_symbols() {
     let loaded = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 1, "symbol": "Corner"}, {"surface": 0, "symbol": "Mark"}, 3]});
     assert_eq!(surface_maps(&loaded), vec![map(1, "Mark")]);
     // Renaming a symbol renames it in the maps of the effects that take them.
-    let mut n = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+    let n = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
     assert_eq!(super::super::graphic_symbols(&n), vec!["Mark".to_string()]);
-    assert!(super::super::rename_graphic_symbol(&mut n, "Mark", "Logo"));
-    assert_eq!(surface_maps(&n.appearance.effects[0].params)[0].symbol, "Logo");
+    let renamed = super::super::with_symbol_renamed(&n, "Mark", "Logo", None).unwrap();
+    assert_eq!(surface_maps(&renamed.appearance.effects[0].params)[0].symbol, "Logo");
+    assert!(super::super::with_symbol_renamed(&n, "Corner", "Logo", None).is_none(), "nothing in the object names it");
     // Scale to Fit fills the surface: each side by its own scale when the art is square to it.
     assert_eq!(map(1, "Mark").fitting_scales(Rect::new(0.0, 0.0, 10.0, 10.0), (100.0, 50.0)), Some((1000.0, 500.0)));
     let turned = SurfaceMap { rotation: 90.0, ..map(1, "Mark") };

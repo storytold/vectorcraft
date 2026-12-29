@@ -11,6 +11,12 @@ pub(crate) struct MeshPickSnapshot {
     pub(crate) cleared: Option<MeshPointSelection>,
 }
 
+/// Error returned when a transformation would move an on-canvas object completely outside the drawing area.
+pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outside the drawing area";
+
+/// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
+pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -36,17 +42,39 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
+    /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
+    /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
+    /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.
+    pub(crate) resumed_rollbacks: u64,
+    /// How often previews had been taken back ([`Interaction::taken_back`]) when the interaction was kept, or
+    /// [`Interaction::NOT_KEPT`]. A file read for a layer or group that only a preview has made shares it
+    /// ([`crate::cmd::place::PlaceJob`]), to tell whether that layer or group stayed.
+    pub(crate) kept_rollbacks: Arc<std::sync::atomic::AtomicU64>,
     /// The baseline document's [`crate::DocState::revision`]. Replacing or editing the baseline advances it to the
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The `object.setBounds` request that the matrix in [`Interaction::preview`] was found for. On another baseline
+    /// the request is applied again, since the same matrix gives art of another size other bounds.
+    pub(crate) preview_request: Option<(String, Value)>,
+    /// The art drawn or changed by the current stroke preview.
+    pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
     pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
+    /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
+    /// caller's preview can be the latest.
+    pub(crate) tool_preview: bool,
+    /// The drag lost all its targets. Release can still close the interaction.
+    pub(crate) tool_targets_lost: bool,
+    /// The drag's baseline before its first outside edit.
+    pub(crate) tool_start_doc: Option<Arc<Document>>,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// Counts each replacement of the preview, which drops `preview_commands`.
+    pub(crate) preview_run: u64,
     /// Indices of buffered screen exports that finished writing to disk.
     pub(crate) screen_exports_written: BTreeSet<usize>,
     /// A direct command changed the drawing preview's selection.
@@ -93,15 +121,21 @@ pub struct Interaction {
     /// Conversion of new-art paints waits until a color-mode preview is accepted.
     pub(crate) deferred_color_mode: Option<crate::cmd::colormgmt::DeferredColorMode>,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    /// The stroke weight of new art before the weight steps made in this interaction, and the weight they give it
+    /// (`stroke.weightUp`). A command run directly or in a previewed batch gives it at once, and another preview when it
+    /// is committed. The undo step keeps both.
+    pub(crate) new_art_weight: Option<(f64, f64)>,
     /// A preview ran while the active tool painted with the chosen fill or stroke
     /// ([`crate::Session::tool_paints`]): the next preview and a cancel put back the new-art paints
     /// from before the interaction, whichever tool is active then.
     pub(crate) tool_paints: bool,
     /// Per-document state restored on cancel (current layer, highlighted Layers panel rows,
-    /// isolation).
+    /// character settings for new type, isolation).
     pub active_layer: Option<NodeId>,
     pub layer_rows: Vec<NodeId>,
     pub variables_highlight: Option<String>,
+    /// [`crate::DocState::new_type_attrs`], which each preview starts from as well.
+    pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     pub isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// The perspective transform the previews make (`perspective.transform` params): Transform
@@ -111,11 +145,23 @@ pub struct Interaction {
     /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
     /// holds this point. An inference made during the interaction starts a new hold and clears it.
     pub(crate) plane_placed: Option<[f64; 3]>,
+    /// The last Repeater made, changed or released by a preview or a command run directly in this
+    /// interaction, or else the session's last Repeater once another command in it (a scale)
+    /// changed it. Its settings are available within the interaction and are remembered for the
+    /// session on commit ([`crate::Prefs::repeater_last_settings`]).
+    pub(crate) repeater_last: Option<crate::cmd::repeater::last::LastRepeater>,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
-    /// The bounding box of `selection` in `doc`, measured once for a move drag
-    /// ([`crate::Session::move_drag_box`]): each step offsets it by the drag's move.
+    /// Whether the last preview made a copy. One that failed, or that asked for a copy and changed
+    /// nothing, made none.
+    pub(crate) preview_copied: bool,
+    /// Whether this interaction has shown a copy: a preview made one, and it was the last of its batch
+    /// where [`crate::Session::pointer_samples`] fed one.
+    pub(crate) copy_shown: bool,
+    /// The bounding box of `selection` in `doc` for a move drag ([`crate::Session::move_drag_box`]).
+    /// It is measured once for the starting document and again when a command or a patch replaces
+    /// that document. Each step offsets it by the drag's move.
     pub(crate) move_box: std::sync::OnceLock<Option<vectorcraft_doc::OrientedBox>>,
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
@@ -135,13 +181,96 @@ pub struct Interaction {
     /// An edit of the Type tool's text moved its place into the document without the preview
     /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
     pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
+    /// A preview rejected with an error (e.g. moving off the drawing area): committing the
+    /// interaction fails with the same error so the user is alerted, instead of silently dropping
+    /// the drag.
+    pub rejected: Option<String>,
 }
 
 /// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.
 pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
+    /// [`Interaction::kept_rollbacks`] of an interaction in progress, canceled or dropped.
+    pub(crate) const NOT_KEPT: u64 = u64::MAX;
+
+    /// Notes that the interaction, taken from its document, is not kept. A rollback can bring back one that a step it
+    /// takes back had kept.
+    pub(crate) fn note_not_kept(&self) {
+        self.kept_rollbacks.store(Self::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `rollbacks`, its document's [`crate::DocState::rollbacks`], without the advances that left this interaction's
+    /// preview on show as it was.
+    pub(crate) fn taken_back(&self, rollbacks: u64) -> u64 {
+        rollbacks.saturating_sub(self.resumed_rollbacks)
+    }
+
+    /// Sends the coordinates of the tool's preview as the canvas's (`drawn`) when the baseline that replaced the one it
+    /// was made for draws an object it edits away from where it is stored. The tool gives the points the user sees, and
+    /// leaves `drawn` out while both places are the same.
+    pub(crate) fn keep_preview_on_canvas(&mut self) {
+        if self.tool_preview {
+            for (cmd, params) in self.preview.iter_mut().chain(&mut self.preview_request) {
+                crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+            }
+        }
+    }
+
+    /// The command and params that apply the preview again on another baseline, and whether to report pixel alignment
+    /// for them. A request ([`Interaction::preview_request`]) decides that itself.
+    pub(crate) fn preview_to_repeat(&self) -> Option<((String, Value), bool)> {
+        let preview = self.preview.as_ref()?;
+        Some(match &self.preview_request {
+            Some(request) => (request.clone(), false),
+            None => (preview.clone(), self.preview_warn_on_snap),
+        })
+    }
+
+    /// Whether what is on show follows the active tool's drag: its preview is the latest, or the drag it began has none.
+    pub(crate) fn follows_tool(&self) -> bool {
+        self.tool_preview || (self.tool && self.preview.is_none())
+    }
+
+    /// Whether the preview on show is of character settings for new type.
+    pub(crate) fn previews_new_type(&self) -> bool {
+        self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)
+    }
+
+    /// How many times `text.newTypeStyle` ran in the interaction beside its preview. A batch is never
+    /// one of these commands, as it ends the interaction first.
+    fn new_type_choices(&self) -> usize {
+        self.preview_commands.iter().filter(|(id, _)| id == crate::cmd::newtype::ID).count()
+    }
+
+    /// Takes out the settings for new type chosen or previewed since `start`, the start of a canceled
+    /// undo group or scope → the settings to show. A preview from before `start` that is still the
+    /// interaction's stays.
+    pub(crate) fn cancel_new_type(&mut self, start: &NewTypeStart) -> Arc<serde_json::Map<String, Value>> {
+        let open = start.open.as_ref().filter(|open| open.id == self.id);
+        // A later preview drops the choices made before it.
+        let same = open.filter(|open| open.run == self.preview_run);
+        let kept = same.map_or(0, |open| open.choices);
+        // The places of the commands stay, as `screen_exports_written` counts them.
+        for (_, p) in self.preview_commands.iter_mut().filter(|(id, _)| id == crate::cmd::newtype::ID).skip(kept) {
+            *p = serde_json::json!({});
+        }
+        let blank = |(id, p): &(String, Value)| id == crate::cmd::newtype::ID && crate::cmd::newtype::only_reads(p);
+        while self.preview_commands.last().is_some_and(blank) && self.new_type_choices() > kept {
+            self.preview_commands.pop();
+        }
+        self.new_type_attrs.clone_from(open.map_or(&start.chosen, |open| &open.before));
+        if let Some(open) = same {
+            return open.shown.clone();
+        }
+        if self.previews_new_type() {
+            self.preview = None;
+        }
+        start.chosen.clone()
+    }
+
     pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_run += 1;
         self.preview_commands.clear();
         self.screen_exports_written.clear();
         self.preview_selection_changed = false;
@@ -186,16 +315,23 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// [`crate::DocState::rollbacks`] when the command began, before the preview was set aside.
+    pub(crate) rollbacks: u64,
     /// Stamps for objects set aside with the preview, restored only with that preview.
     pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
+    /// [`crate::DocState::new_type_attrs`] as a preview showed them when the command began.
+    pub(crate) new_type_shown: Arc<serde_json::Map<String, Value>>,
     /// The row on show with `shown`, restored when an outside command preserves the baseline row.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// New art had the weight that steps of the preview gave it ([`Interaction::new_art_weight`]): the command runs with
+    /// the one from before them, and the preview on show again gives it back.
+    pub(crate) weight_set_aside: bool,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
     /// The journal's length before the command's selection steps and the command's own entries, or `None` once the
@@ -207,6 +343,57 @@ pub(crate) struct HeldInteraction {
     pub(crate) refused: bool,
 }
 
+/// The character settings for new type when an undo group or scope began.
+#[derive(Clone, Debug)]
+pub(crate) struct NewTypeStart {
+    /// Those chosen, without what the interaction in progress previewed or a command run in it chose.
+    pub(crate) chosen: Arc<serde_json::Map<String, Value>>,
+    /// The interaction in progress, if any.
+    open: Option<NewTypeInteraction>,
+}
+
+/// The interaction in progress when an undo group or scope began ([`NewTypeStart`]).
+#[derive(Clone, Debug)]
+struct NewTypeInteraction {
+    /// [`Interaction::id`].
+    id: u64,
+    /// [`Interaction::preview_run`].
+    run: u64,
+    /// How many of the interaction's commands had chosen settings.
+    choices: usize,
+    /// [`Interaction::new_type_attrs`].
+    before: Arc<serde_json::Map<String, Value>>,
+    /// The settings on show.
+    shown: Arc<serde_json::Map<String, Value>>,
+}
+
+impl NewTypeStart {
+    /// The settings of `st`, whose interaction can be `held`, set aside for the command that begins
+    /// the group.
+    pub(crate) fn of(st: &crate::DocState, held: Option<&HeldInteraction>) -> Self {
+        // Once the command has chosen others, the preview set aside no longer shows what it would show.
+        let held = held.filter(|h| h.uid == st.uid && h.state.new_type_attrs == st.new_type_attrs).map(|h| (&h.interaction, &h.new_type_shown));
+        let open = st.interaction.as_ref().map(|it| (it, &st.new_type_attrs)).or(held);
+        let open = open.map(|(it, shown)| (it, NewTypeInteraction::of(it, shown)));
+        let chosen = match &open {
+            Some((it, open)) if open.choices > 0 || it.previews_new_type() => &it.new_type_attrs,
+            _ => &st.new_type_attrs,
+        };
+        NewTypeStart { chosen: chosen.clone(), open: open.map(|(_, open)| open) }
+    }
+
+    /// Whether interaction `it` was in progress already.
+    pub(crate) fn began_in(&self, it: &Interaction) -> bool {
+        self.open.as_ref().is_some_and(|open| open.id == it.id)
+    }
+}
+
+impl NewTypeInteraction {
+    fn of(it: &Interaction, shown: &Arc<serde_json::Map<String, Value>>) -> Self {
+        NewTypeInteraction { id: it.id, run: it.preview_run, choices: it.new_type_choices(), before: it.new_type_attrs.clone(), shown: shown.clone() }
+    }
+}
+
 /// The per-document state an interaction puts back when it is canceled, besides the document and
 /// the selection.
 #[derive(Debug, PartialEq)]
@@ -214,6 +401,7 @@ pub(crate) struct ViewState {
     pub(crate) active_layer: Option<NodeId>,
     pub(crate) layer_rows: Vec<NodeId>,
     pub(crate) variables_highlight: Option<String>,
+    pub(crate) new_type_attrs: Arc<serde_json::Map<String, Value>>,
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
 }
@@ -224,6 +412,7 @@ impl ViewState {
             active_layer: st.active_layer,
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
+            new_type_attrs: st.new_type_attrs.clone(),
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
         }
@@ -240,12 +429,25 @@ impl ViewState {
         if now.variables_highlight != self.variables_highlight {
             it.variables_highlight = now.variables_highlight;
         }
+        if now.new_type_attrs != self.new_type_attrs {
+            it.new_type_attrs = now.new_type_attrs;
+        }
         if now.isolation_changes != self.isolation_changes {
             it.isolation_changes = now.isolation_changes;
         }
         if now.isolation != self.isolation {
             it.isolation = now.isolation;
         }
+    }
+
+    /// Puts the settings for new type that a preview showed back on show, unless a command changed
+    /// them from `self`'s. False when it did and the preview showed others, which has to run again.
+    pub(crate) fn show_new_type(&self, st: &mut crate::DocState, shown: Arc<serde_json::Map<String, Value>>) -> bool {
+        if st.new_type_attrs != self.new_type_attrs {
+            return shown == self.new_type_attrs;
+        }
+        st.new_type_attrs = shown;
+        true
     }
 }
 
@@ -326,6 +528,8 @@ pub struct UndoGroup {
     /// the group. Cancellation restores it when it drops the group's journal entries, matching journal
     /// playback.
     pub(crate) transform_again: crate::history::RepeatBaseline,
+    /// The character settings for new type when the group began, which a cancel puts back.
+    pub(crate) new_type: NewTypeStart,
 }
 
 /// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
@@ -370,14 +574,61 @@ pub(crate) enum BatchUndoStep {
     Selection,
 }
 
-/// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
+/// What a running `command.batch` keeps for its steps, for paint inheritance and remembered paints, or for an error to
+/// bring back ([`Session::batch_stash`]).
 #[derive(Debug, Default)]
 pub(crate) struct BatchStash {
-    /// The documents its steps closed or replaced (Revert).
+    /// A step since the last paint note (or batch start) neither chose nor kept the defaults.
+    pub(crate) ordinary: bool,
+    /// A character edit is keeping these paints until a successful step runs without noting paints.
+    pub(crate) characters_edited: bool,
+    /// The current step noted a new-art paint choice or kept it during a character edit.
+    pub(crate) noted: bool,
+    pub(crate) chosen: Option<Option<crate::cmd::newart::NewArtSource>>,
+    /// The documents open when it started ([`crate::DocState::uid`]).
+    pub(crate) open: Vec<u64>,
+    /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
+    /// The documents of `open` that library items were opened in and that had no file of their own when it started
+    /// ([`crate::cmd::library::Libraries::opened`]).
+    pub(crate) item_docs: Vec<u64>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+    /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
+    /// Otherwise only the last paint of the batch does, as it ends.
+    pub(crate) remembers_each_paint: bool,
+}
+
+impl BatchStash {
+    /// The stash of a batch that starts with `docs` open.
+    pub(crate) fn of(docs: &[crate::DocState]) -> Self {
+        Self { open: docs.iter().map(|st| st.uid).collect(), ..Self::default() }
+    }
+
+    /// Keeps `st`, which a step closed or replaced. An error does not bring back a document the batch opened itself, so
+    /// that one is let go: an `action.batch` step can open and close thousands of files.
+    pub(crate) fn keep(&mut self, st: crate::DocState) {
+        if self.open.contains(&st.uid) {
+            self.docs.push(st);
+        }
+    }
+
+    /// Adds what a batch that ran as a step of this one kept. What its last step noted of the paint defaults is what
+    /// the step of this one noted.
+    pub(crate) fn include(&mut self, step: Self) {
+        self.noted = step.noted;
+        self.characters_edited = step.characters_edited;
+        if step.chosen.is_some() {
+            self.chosen = step.chosen;
+        }
+        for st in step.docs {
+            self.keep(st);
+        }
+        if self.journal.is_none() {
+            self.journal = step.journal;
+        }
+    }
 }
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
@@ -390,8 +641,14 @@ pub struct UndoScope {
     pub(crate) id: Arc<()>,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
+    /// The character settings for new type when the scope began, which canceling it puts back.
+    pub(crate) new_type: NewTypeStart,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
+    /// [`Session::appearance_item_writes`] when the scope began, if the interaction in progress had moved that row. A
+    /// canceled joined scope keeps what the interaction changed by then, so the row goes back to where it was moved
+    /// unless one was chosen since.
+    pub(crate) preview_moved_row: Option<u64>,
     /// Enclosing step metadata, restored when a joined scope is canceled.
     pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
     pub(crate) row_remaps: u64,
@@ -426,4 +683,19 @@ pub struct UndoScope {
     /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
     /// else none: an Undo and Redo in the scope changes it.
     pub(crate) step_selections: Vec<Arc<Selection>>,
+    /// The rest of the paint state when the scope began, which [`Session::end_undo_scope_dropping_unchanged`]
+    /// compares.
+    pub(crate) remembered_paints: RememberedPaints,
+}
+
+/// The session's paint state besides [`crate::Session::paint`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RememberedPaints {
+    pub(crate) fill_active: bool,
+    pub(crate) last_solid: vectorcraft_color::Color,
+    pub(crate) last_gradient: vectorcraft_color::GradientPaint,
+    pub(crate) recent_colors: Vec<vectorcraft_color::Color>,
+    pub(crate) pending_paint: Option<vectorcraft_color::Paint>,
+    /// The selected gradient stop, midpoint and freeform point.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
 }

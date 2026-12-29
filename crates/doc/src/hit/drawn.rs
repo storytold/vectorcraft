@@ -75,6 +75,13 @@ pub fn drawn_transforms(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -
     paths.into_iter().filter_map(moved).filter(|(_, m)| *m != Affine::IDENTITY).collect()
 }
 
+/// Whether the canvas draws object `id` of `doc` where it is stored, but for rounding: no blend moves or
+/// turns it. A single point of a turned object can still be drawn where it is stored.
+pub fn drawn_as_stored(doc: &Document, id: NodeId) -> bool {
+    let m = super::drawn_transform(doc, id).as_coeffs();
+    m.into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(c, i)| (c - i).abs() < 1e-9)
+}
+
 /// `doc` with the objects `ids` where the blends that hold them draw them ([`super::drawn_transform`]),
 /// for what measures a selection as the canvas shows it. `doc` itself when no blend moves one. An
 /// object inside another of `ids` goes with that one, and the keys of a blend in `ids` stay as
@@ -94,6 +101,22 @@ pub fn drawn_document(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> 
         }
     }
     Cow::Owned(out)
+}
+
+/// `ids` in the order given, less those inside another of them: the objects to measure together in
+/// their [`drawn_document`]. A key of a blend in `ids` stays as stored there, and the blend's bounds
+/// hold it where it is drawn.
+pub fn outermost(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    if ids.len() < 2 {
+        return ids.to_vec();
+    }
+    let listed: HashSet<NodeId> = ids.iter().copied().collect();
+    let paths = doc.index_paths(ids.iter().copied());
+    let inside_another = |id: &NodeId| {
+        let ancestors = paths.get(id).and_then(|path| doc.ancestry_at(path)).unwrap_or_default();
+        ancestors.iter().take_while(|ancestor| *ancestor != id).any(|ancestor| listed.contains(ancestor))
+    };
+    ids.iter().copied().filter(|id| !inside_another(id)).collect()
 }
 
 /// A blend's key as the blend drew it before an edit of what the key holds.

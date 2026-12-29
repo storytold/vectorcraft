@@ -83,6 +83,58 @@ fn path(d: &mut Document, p: PathData, fill: Paint, stroke: Paint, width: f64) -
     Node::path(d.alloc_id(), p, Appearance::basic(fill, stroke, width))
 }
 
+/// A document prepared for export that places a file `key` with one line, of which baking made `baked`
+/// lines.
+pub(crate) fn with_placed_file(key: &str, baked: Option<usize>) -> Document {
+    let lines = |n: usize| {
+        let line = |i: usize| {
+            let y = 1.0 + i as f64 * 0.05;
+            let bp = craft_geom::BezPath::from_svg(&format!("M10 {y} L60 {y}")).unwrap();
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+            Arc::new(Node::path(vectorcraft_doc::NodeId(0), PathData::from_bezpath(&bp), look))
+        };
+        Node::group(vectorcraft_doc::NodeId(0), (0..n).map(line).collect())
+    };
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("lines.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    let read = (Document::new(100.0, 100.0), lines(1), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+    let d = doc_with(|d| {
+        d.images.insert(p.key.clone(), blob);
+        vec![Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))]
+    });
+    let mut d = d.with_placed_art().into_owned();
+    if let Some(n) = baked {
+        d.bake_placed_art(key, lines(n));
+    }
+    d
+}
+
+/// A placed file whose baked art makes more objects than an expansion may is written as the file has
+/// it, with a warning.
+#[test]
+fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+    let written = |baked, room| {
+        let d = with_placed_file("dxf-baked-too-large", baked);
+        let out = vectorcraft_doc::live::with_generation_budget(room, || crate::scene::Scene::new(&d, &opts(&d)).run());
+        (kinds(&out), out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED))
+    };
+    let (own, warned) = written(None, 1_000);
+    assert!(!own.is_empty() && !warned);
+    let (all, warned) = written(Some(200), 1_000);
+    assert!(all.len() > own.len() && !warned);
+    assert_eq!(written(Some(200), 150), (own, true));
+}
+
 /// The options with the first artboard as the region, in points.
 fn opts(d: &Document) -> DxfOptions {
     DxfOptions { region: d.artboards[0].rect, unit: Unit::Points, ..DxfOptions::default() }
@@ -808,6 +860,35 @@ fn colours_map_to_the_index_palette_or_true_colour() {
     assert!(old.warnings.iter().any(|w| w.contains("true colour")));
 }
 
+/// A CMYK document draws a solid colour, a gradient's stops and the art of a pattern in the inks they
+/// separate into, and the drawing has the colours those show. An RGB document's have their own.
+#[test]
+fn colours_of_a_cmyk_document_are_those_its_inks_show() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let (gray, blue) = (Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0));
+    for mode in [vectorcraft_doc::ColorMode::Cmyk, vectorcraft_doc::ColorMode::Rgb] {
+        let stops = vec![GradientStop::new(0.0, gray), GradientStop::new(1.0, blue)];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let paints = [Paint::solid(gray), gradient, vectorcraft_doc::pattern::pattern_paint("tiles")];
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0));
+        let mut d = doc_with(|d| paints.into_iter().zip([10.0, 30.0, 50.0]).map(|(paint, x)| path(d, square(x), paint, Paint::None, 0.0)).collect());
+        let art = vec![Arc::new(path(&mut d, square(0.0), Paint::solid(blue), Paint::None, 0.0))];
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tiles", art));
+        d.color_mode = mode;
+        let shown = |c: Color| {
+            let c = if mode == vectorcraft_doc::ColorMode::Cmyk { c.separated() } else { c };
+            let [r, g, b, _] = c.to_rgba8(1.0);
+            [r, g, b]
+        };
+        let (gray, blue) = (shown(gray), shown(blue));
+        let mean = [0, 1, 2].map(|i| ((f64::from(gray[i]) + f64::from(blue[i])) / 2.0).round() as u8);
+        let want = [gray, mean, blue].map(|[r, g, b]| u32::from_be_bytes([0, r, g, b]).to_string());
+        let mut colours: Vec<String> = entities(&export(&d, &opts(&d)).unwrap()).iter().filter_map(|e| get(e, 420).map(str::to_string)).collect();
+        colours.dedup();
+        assert_eq!(colours, want, "{mode:?}");
+    }
+}
+
 #[test]
 fn units_scale_coordinates_and_set_insunits() {
     let d = shapes_doc();
@@ -969,6 +1050,30 @@ fn image_and_fill_doc(fill: Paint) -> Document {
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
 
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which is hatched as the fills of the other steps and the
+/// path are.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_hatched() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let d = doc_with(|d| {
+        let left = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        let clip = path(d, left.clone(), Paint::None, Paint::None, 0.0);
+        let member = path(d, left, Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let blue = Paint::solid(Color::rgb8(0, 0, 255));
+        let last = path(d, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), blue, Paint::None, 0.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        vec![Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec })]
+    });
+    let out = export(&d, &opts(&d)).unwrap();
+    let hatches = |color: &str| entities(&out).iter().filter(|e| kind(e) == "HATCH" && get(e, 420) == Some(color)).count();
+    assert_eq!((hatches("16711680"), hatches("255")), (2, 4), "the red members of the group and its step; three steps and the path");
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
+}
+
 #[test]
 fn fills_without_hatches_keep_their_outlines() {
     let d = shapes_doc();
@@ -1018,6 +1123,280 @@ fn fills_without_hatches_keep_their_outlines() {
     assert_eq!(off.bytes, on.bytes);
     assert_eq!(off.warnings, on.warnings);
     assert!(off.setting_notes.is_empty());
+}
+
+/// 800 diamonds, each around the one before, have more overlapping pairs of segments than one sweep
+/// takes. They are united a few at a time into the largest one.
+#[test]
+fn a_fill_with_very_many_overlaps_is_written_as_one_outline() {
+    use craft_geom::FillRule;
+
+    let mut bp = craft_geom::BezPath::new();
+    for i in 0..800 {
+        let r = 20.0 + 0.02 * f64::from(i);
+        bp.move_to((50.0 - r, 50.0));
+        bp.line_to((50.0, 50.0 - r));
+        bp.line_to((50.0 + r, 50.0));
+        bp.line_to((50.0, 50.0 + r));
+        bp.close_path();
+    }
+    let written = |bp: &craft_geom::BezPath, fill_rule| {
+        let d = filled_doc(bp, fill_rule);
+        let out = export(&d, &opts(&d)).unwrap();
+        let loops = entities(&out).iter().find(|e| kind(e) == "HATCH").and_then(|h| get(h, 91)?.trim().parse::<usize>().ok());
+        let outlines = kinds(&out).iter().filter(|k| *k == "LWPOLYLINE").count();
+        (outlines, loops, art_warnings(&out).contains(&crate::scene::UNRESOLVED_FILLS))
+    };
+    assert_eq!(written(&bp, FillRule::NonZero), (1, Some(1), false));
+    // The overlaps of an even-odd fill are part of its look: every outline stays, without a warning.
+    assert_eq!(written(&bp, FillRule::EvenOdd), (800, Some(800), false));
+    // A bar that turns the other way cancels the diamonds where it lies over them, so they can't be
+    // united in parts: every outline is written, with a warning.
+    for (i, p) in [(0.0, 45.0), (0.0, 55.0), (100.0, 55.0), (100.0, 45.0)].into_iter().enumerate() {
+        if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+    }
+    bp.close_path();
+    assert_eq!(written(&bp, FillRule::NonZero), (801, Some(801), true));
+    // Without hatches the warning is about the outlines alone.
+    let d = filled_doc(&bp, FillRule::NonZero);
+    for o in [DxfOptions { version: DxfVersion::R12, ..opts(&d) }, DxfOptions { include_hatches: false, ..opts(&d) }] {
+        let out = export(&d, &o).unwrap();
+        let warnings = art_warnings(&out);
+        assert!(warnings.contains(&crate::scene::UNRESOLVED_OUTLINES), "{:?}: {warnings:?}", o.version);
+        assert!(!warnings.contains(&crate::scene::UNRESOLVED_FILLS), "{:?}: {warnings:?}", o.version);
+    }
+}
+
+/// A black fill of `bp` by `fill_rule`, without a stroke.
+fn filled_doc(bp: &craft_geom::BezPath, fill_rule: craft_geom::FillRule) -> Document {
+    doc_with(|d| {
+        let mut n = path(d, PathData::from_bezpath(bp), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+        *rule = fill_rule;
+        vec![n]
+    })
+}
+
+/// The corners of each outline that a black fill of `bp` by `fill_rule` is written with in `version`,
+/// and of each loop of its hatch.
+fn outlines_and_loops(bp: &craft_geom::BezPath, fill_rule: craft_geom::FillRule, version: DxfVersion) -> (Vec<usize>, Vec<usize>) {
+    let d = filled_doc(bp, fill_rule);
+    let e = entities(&export(&d, &DxfOptions { version, ..opts(&d) }).unwrap());
+    let outlines = (0..e.len()).filter(|i| matches!(kind(&e[*i]), "LWPOLYLINE" | "POLYLINE")).map(|i| vertices(&e, i).len()).collect();
+    let loops = e.iter().filter(|o| kind(o) == "HATCH").flat_map(|h| all(h, 93)).map(|n| n as usize).collect();
+    (outlines, loops)
+}
+
+/// Two overlapping squares of one path are written as the outline of both, in R12 as in later
+/// versions. Those of an even-odd fill leave their overlap open, and each keeps its outline.
+#[test]
+fn overlapping_subpaths_of_a_non_zero_fill_have_one_outline_in_every_version() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.extend(shapes::rectangle(Rect::new(40.0, 40.0, 90.0, 90.0)).to_bezpath().elements().iter().copied());
+    assert_eq!(outlines_and_loops(&bp, NonZero, DxfVersion::R12), (vec![8], vec![]));
+    assert_eq!(outlines_and_loops(&bp, NonZero, DxfVersion::R2018), (vec![8], vec![8]));
+    assert_eq!(outlines_and_loops(&bp, EvenOdd, DxfVersion::R12), (vec![4, 4], vec![]));
+    assert_eq!(outlines_and_loops(&bp, EvenOdd, DxfVersion::R2018), (vec![4, 4], vec![4, 4]));
+}
+
+/// Two lines of one path enclose no area. R12, which has no fills, keeps both, also beside a square.
+#[test]
+fn r12_keeps_the_lines_of_a_fill_without_an_area() {
+    let mut bp = shapes::line(Point::new(10.0, 10.0), Point::new(60.0, 60.0)).to_bezpath();
+    bp.extend(shapes::line(Point::new(60.0, 10.0), Point::new(10.0, 60.0)).to_bezpath().elements().iter().copied());
+    let written = |bp: &craft_geom::BezPath| {
+        let d = filled_doc(bp, craft_geom::FillRule::NonZero);
+        kinds(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap())
+    };
+    assert_eq!(written(&bp), ["LINE", "LINE"]);
+    bp.extend(shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath().elements().iter().copied());
+    let square = ["POLYLINE", "VERTEX", "VERTEX", "VERTEX", "VERTEX", "SEQEND"];
+    assert_eq!(written(&bp), [&square[..], &["LINE", "LINE"]].concat());
+
+    // A corner drawn out and back, and a bar too thin to unite.
+    let mut thin = shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath();
+    thin.move_to((10.0, 10.0));
+    [(10.0, 60.0), (60.0, 60.0), (10.0, 60.0)].into_iter().for_each(|p| thin.line_to(p));
+    thin.close_path();
+    thin.extend(shapes::rectangle(Rect::new(20.0, 10.0, 20.005, 40.0)).to_bezpath().elements().iter().copied());
+    assert_eq!(written(&thin), [square, square, square].concat());
+
+    // Two alike squares that wind against each other cover nothing.
+    let mut canceled = shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath();
+    canceled.extend(canceled.reverse_subpaths());
+    assert_eq!(written(&canceled), Vec::<String>::new());
+}
+
+/// R12 writes the square's outline and the line outside it.
+#[test]
+fn r12_omits_a_thin_subpath_inside_the_united_fill() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.move_to((20.0, 30.0));
+    bp.line_to((40.0, 30.0));
+    bp.move_to((70.0, 30.0));
+    bp.line_to((90.0, 30.0));
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    assert_eq!(kinds(&out), ["POLYLINE", "VERTEX", "VERTEX", "VERTEX", "VERTEX", "SEQEND", "LINE"]);
+    let e = entities(&out);
+    let line = e.last().unwrap();
+    assert_eq!(all(line, 10), [70.0]);
+    assert_eq!(all(line, 11), [90.0]);
+}
+
+/// R12 keeps the line in the hole and omits the line in the filled ring.
+#[test]
+fn r12_keeps_a_thin_subpath_in_a_hole() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)).to_bezpath();
+    bp.extend(shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)).to_bezpath().reverse_subpaths());
+    bp.move_to((40.0, 50.0));
+    bp.line_to((60.0, 50.0));
+    bp.move_to((20.0, 20.0));
+    bp.line_to((20.0, 80.0));
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let lines: Vec<_> = e.iter().filter(|entity| kind(entity) == "LINE").collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(all(lines[0], 10), [40.0]);
+    assert_eq!(all(lines[0], 11), [60.0]);
+}
+
+/// `n` points around (50, 50), each `step` of a turn after the one before, at the distances
+/// `radii` in turn, as one closed subpath.
+fn around(n: u32, step: f64, radii: [f64; 2]) -> craft_geom::BezPath {
+    let mut bp = craft_geom::BezPath::new();
+    for (i, r) in (0..n).zip(radii.into_iter().cycle()) {
+        let p = Point::new(50.0, 50.0) + r * craft_geom::Vec2::from_angle(f64::from(i) * step * std::f64::consts::TAU + 0.2);
+        if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+    }
+    bp.close_path();
+    bp
+}
+
+/// A star drawn as one line of five strokes covers its middle twice. A non-zero fill of it is its
+/// outside with five tips and five inner corners; an even-odd fill keeps the line.
+#[test]
+fn a_non_zero_fill_that_crosses_itself_is_written_as_its_outside() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let star = around(5, 0.4, [40.0, 40.0]);
+    assert_eq!(outlines_and_loops(&star, NonZero, DxfVersion::R2018), (vec![10], vec![10]));
+    assert_eq!(outlines_and_loops(&star, NonZero, DxfVersion::R12), (vec![10], vec![]));
+    assert_eq!(outlines_and_loops(&star, EvenOdd, DxfVersion::R2018), (vec![5], vec![5]));
+}
+
+/// An open spiral that turns twice has one outline and one hatch loop.
+#[test]
+fn a_non_zero_fill_of_an_open_spiral_has_one_outline() {
+    use std::f64::consts::FRAC_PI_2;
+
+    use craft_geom::Vec2;
+
+    let center = Point::new(50.0, 50.0);
+    let sample = |i: i32| {
+        let radius = 20.0 + 2.0 * f64::from(i);
+        let angle = f64::from(i) * FRAC_PI_2;
+        let point = center + radius * Vec2::from_angle(angle);
+        let handle = (0.5523 * radius) * Vec2::from_angle(angle + FRAC_PI_2);
+        (point, handle)
+    };
+    let mut spiral = craft_geom::BezPath::new();
+    spiral.move_to(sample(0).0);
+    for i in 0..8 {
+        let (start, start_handle) = sample(i);
+        let (end, end_handle) = sample(i + 1);
+        spiral.curve_to(start + start_handle, end - end_handle, end);
+    }
+
+    let d = filled_doc(&spiral, craft_geom::FillRule::NonZero);
+    let r2018 = export(&d, &DxfOptions { version: DxfVersion::R2018, ..opts(&d) }).unwrap();
+    let e = entities(&r2018);
+    assert_eq!(e.len(), 2, "one outline and its hatch: {:?}", kinds(&r2018));
+    assert_eq!((kind(&e[1]), get(&e[1], 91)), ("HATCH", Some("1")));
+
+    let r12 = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    assert_eq!(kinds(&r12).iter().filter(|kind| !matches!(kind.as_str(), "VERTEX" | "SEQEND")).count(), 1);
+}
+
+/// One line that goes around a square three times fills it by either rule. A non-zero fill of it is
+/// written with the square once.
+#[test]
+fn a_non_zero_fill_that_goes_around_three_times_has_one_outline() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let mut square = craft_geom::BezPath::new();
+    square.move_to((10.0, 10.0));
+    let corners = [(60.0, 10.0), (60.0, 60.0), (10.0, 60.0), (10.0, 10.0)];
+    corners.into_iter().cycle().take(11).for_each(|p| square.line_to(p));
+    square.close_path();
+    assert_eq!(outlines_and_loops(&square, NonZero, DxfVersion::R2018), (vec![4], vec![4]));
+    assert_eq!(outlines_and_loops(&square, NonZero, DxfVersion::R12), (vec![4], vec![]));
+    assert_eq!(outlines_and_loops(&square, EvenOdd, DxfVersion::R2018), (vec![12], vec![12]));
+
+    // Around one square three times, then around one at its corner three times the other way.
+    let mut squares = craft_geom::BezPath::new();
+    squares.move_to((50.0, 50.0));
+    let one = [(50.0, 10.0), (10.0, 10.0), (10.0, 50.0), (50.0, 50.0)];
+    let other = [(90.0, 50.0), (90.0, 90.0), (50.0, 90.0), (50.0, 50.0)];
+    [one, one, one, other, other, other].into_iter().flatten().for_each(|p| squares.line_to(p));
+    squares.close_path();
+    for version in [DxfVersion::R12, DxfVersion::R2018] {
+        // The corner that they share is one of each.
+        let (outlines, _) = outlines_and_loops(&squares, NonZero, version);
+        assert_eq!(outlines.iter().sum::<usize>(), 8, "{version:?}: {outlines:?}");
+    }
+}
+
+/// A single subpath that goes around a bar twice keeps its original outline with a warning
+/// when the union's cleanup drops the bar.
+#[test]
+fn a_non_zero_fill_too_thin_to_unite_keeps_its_outline_with_a_warning() {
+    let mut bp = craft_geom::BezPath::new();
+    bp.move_to((10.0, 10.0));
+    let corners = [(40.0, 10.0), (40.0, 10.005), (10.0, 10.005), (10.0, 10.0)];
+    corners.into_iter().cycle().take(7).for_each(|p| bp.line_to(p));
+    bp.close_path();
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    for (version, warning) in [(DxfVersion::R12, crate::scene::UNRESOLVED_OUTLINES), (DxfVersion::R2018, crate::scene::UNRESOLVED_FILLS)] {
+        let out = export(&d, &DxfOptions { version, ..opts(&d) }).unwrap();
+        assert!(art_warnings(&out).contains(&warning), "{version:?}: {:?}", out.warnings);
+        assert_eq!(vertices(&entities(&out), 0).len(), 8, "{version:?}");
+    }
+}
+
+/// A single subpath with about 4.5 million pairs of overlapping edge boxes exceeds the area
+/// probe's limit of 4,194,304 pairs. The fill keeps its original outline with a warning.
+#[test]
+fn a_non_zero_fill_too_complex_to_probe_keeps_its_outline_with_a_warning() {
+    let bp = around(3001, 1500.0 / 3001.0, [40.0, 40.0]);
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R2018, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let outlines: Vec<_> = (0..e.len()).filter(|&i| kind(&e[i]) == "LWPOLYLINE").map(|i| vertices(&e, i).len()).collect();
+    assert_eq!(outlines, [3001]);
+    assert!(art_warnings(&out).contains(&crate::scene::UNRESOLVED_FILLS));
+}
+
+/// The outline of a star turns as often as a line that goes around twice, and has no overlap. Its
+/// corners are written as they were drawn, in their order.
+#[test]
+fn a_non_zero_fill_without_an_overlap_keeps_its_line() {
+    let star = around(10, 0.1, [15.0, 40.0]);
+    let drawn: Vec<Point> = star.elements().iter().filter_map(craft_geom::PathEl::end_point).collect();
+    assert_eq!(drawn.len(), 10);
+    let d = filled_doc(&star, craft_geom::FillRule::NonZero);
+    for version in [DxfVersion::R12, DxfVersion::R2018] {
+        let e = entities(&export(&d, &DxfOptions { version, ..opts(&d) }).unwrap());
+        let written = vertices(&e, 0);
+        assert_eq!(written.len(), drawn.len(), "{version:?}");
+        for (p, (x, y, _)) in drawn.iter().zip(written) {
+            // y runs up from the bottom of the artboard, which is 100 high.
+            assert!(p.distance(Point::new(x, 100.0 - y)) < 1e-4, "{version:?}: {p:?} is written at {x}, {y}");
+        }
+    }
 }
 
 #[test]
@@ -1186,6 +1565,433 @@ fn dashes_become_linetypes_and_opacity_transparency() {
     assert!(old.warnings.iter().any(|w| w.contains("transparency")));
 }
 
+/// Before 2004 DXF has no transparency: objects, groups, layers, fills and strokes at 0% opacity,
+/// which draw nothing, are left out without a warning, not written opaque. The layer stays.
+#[test]
+fn art_at_no_opacity_is_left_out_before_dxf_2004() {
+    let line = |d: &mut Document| path(d, shapes::line(Point::new(0.0, 50.0), Point::new(100.0, 50.0)), Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let square = |d: &mut Document| {
+        path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 1.0)
+    };
+    let alone = doc_with(|d| vec![line(d)]);
+    let mut d = doc_with(|d| {
+        let mut faded = square(d);
+        faded.opacity = 0.0;
+        faded.blend = vectorcraft_color::BlendMode::Multiply;
+        let inner = square(d);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+        group.opacity = 0.0;
+        let mut clear_items = square(d);
+        clear_items.appearance.fill_mut().unwrap().opacity = 0.0;
+        clear_items.appearance.stroke_mut().unwrap().opacity = 0.0;
+        vec![line(d), faded, group, clear_items]
+    });
+    let layer = d.add_layer(Some("Clear"));
+    let on_layer = square(&mut d);
+    d.insert(Some(layer), 0, on_layer).unwrap();
+    // The look and the clipping of a layer whose art is left out give no warning.
+    let clear = d.node_mut(layer).unwrap();
+    clear.opacity = 0.0;
+    clear.blend = vectorcraft_color::BlendMode::Multiply;
+    if let NodeKind::Layer { clip, .. } = &mut clear.kind {
+        *clip = true;
+    }
+    for version in [DxfVersion::R12, DxfVersion::R13, DxfVersion::R14, DxfVersion::R2000] {
+        for group_blocks in [false, true] {
+            let run = |d: &Document| export(d, &DxfOptions { version, group_blocks, colors: ColorDepth::Aci256, ..opts(d) }).unwrap();
+            let (out, only) = (run(&d), run(&alone));
+            assert_eq!(kinds(&out), kinds(&only), "{version:?}, blocks {group_blocks}");
+            assert_eq!(out.warnings, only.warnings, "{version:?}, blocks {group_blocks}");
+            assert_eq!(table(&out, "LAYER").len(), table(&only, "LAYER").len() + 1, "{version:?}: the clear layer");
+        }
+    }
+}
+
+/// From 2004 images keep their opacity and their layer's, as fills do, 0% included. Before, an image
+/// at 0% opacity is left out with its file, and a partly transparent one is written opaque with a
+/// warning.
+#[test]
+fn images_keep_their_opacity_from_dxf_2004() {
+    let all_kinds = ["LWPOLYLINE", "HATCH", "IMAGE"];
+    for (layer, object, alpha) in [(1.0, 1.0, None), (1.0, 0.5, Some(128)), (0.5, 0.5, Some(64)), (1.0, 0.0, Some(0)), (0.0, 1.0, Some(0))] {
+        let mut d = image_and_fill_doc(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let ids: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+        for id in ids {
+            d.node_mut(id).unwrap().opacity = object;
+        }
+        let id = d.layers[0].id;
+        d.node_mut(id).unwrap().opacity = layer;
+        let run = |version| export(&d, &DxfOptions { version, colors: ColorDepth::Aci256, ..opts(&d) }).unwrap();
+        let written = alpha.map(|a| (0x0200_0000 | a).to_string());
+        for version in [DxfVersion::R2004, DxfVersion::R2018] {
+            let out = run(version);
+            assert_eq!((kinds(&out), out.images.len()), (all_kinds.map(String::from).to_vec(), 1), "{version:?}, {layer} × {object}");
+            for e in entities(&out) {
+                assert_eq!(get(&e, 440), written.as_deref(), "{version:?}, {layer} × {object}: {e:?}");
+            }
+            assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
+        }
+        for version in [DxfVersion::R14, DxfVersion::R2000] {
+            let old = run(version);
+            let shown = alpha != Some(0);
+            assert_eq!(old.images.len(), usize::from(shown), "{version:?}, {layer} × {object}");
+            assert_eq!(kinds(&old).iter().any(|k| k == "IMAGE"), shown, "{version:?}, {layer} × {object}");
+            assert!(shown || entities(&old).is_empty(), "{:?}", kinds(&old));
+            assert!(entities(&old).iter().all(|e| get(e, 440).is_none()), "{:?}", entities(&old));
+            let warned = art_warnings(&old).iter().any(|w| w.contains("transparency"));
+            assert_eq!(warned, shown && alpha.is_some(), "{version:?}, {layer} × {object}: {:?}", old.warnings);
+        }
+    }
+}
+
+/// An image alone gives the transparency warning before 2004, and only when it is written.
+#[test]
+fn a_transparent_image_warns_before_dxf_2004() {
+    let mut d = image_and_fill_doc(Paint::None);
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().opacity = 0.5;
+    let run = |version, include_images| export(&d, &DxfOptions { version, include_images, colors: ColorDepth::Aci256, ..opts(&d) }).unwrap();
+    let warned = |o: &DxfOutput| o.warnings.iter().any(|w| w.contains("transparency"));
+    let old = run(DxfVersion::R2000, true);
+    assert_eq!(kinds(&old), ["IMAGE"]);
+    assert!(warned(&old), "{:?}", old.warnings);
+    assert!(!warned(&run(DxfVersion::R2000, false)), "left out by Include Placed Images");
+    assert!(!warned(&run(DxfVersion::R12, true)), "R12 has no images");
+}
+
+/// A gradient is written as one colour, without its stops' opacity: one whose every stop is at 0%
+/// opacity is left out, and one with a stop above that is written.
+#[test]
+fn a_gradient_with_only_clear_stops_is_left_out() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    for last in [0.0, 1.0] {
+        let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, 0.0), stop(1.0, last)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), paint.clone(), paint, 1.0)]);
+        let out = export(&d, &opts(&d)).unwrap();
+        assert_eq!(entities(&out).is_empty(), last == 0.0, "{:?}", kinds(&out));
+        assert_eq!(art_warnings(&out).is_empty(), last == 0.0, "{:?}", out.warnings);
+    }
+}
+
+/// A blending mode, clipping mask or raster effect is reported only for art that was written. Fills
+/// and strokes at 0% opacity are written, with that opacity, only from 2004; a gradient with only
+/// clear stops never is.
+#[test]
+fn the_look_of_art_that_is_left_out_gives_no_warning() {
+    use vectorcraft_color::{BlendMode, Gradient, GradientKind, GradientPaint, GradientStop};
+    let square = |d: &mut Document, fill, stroke| path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, stroke, 1.0);
+    // One object, and one in a clipping group, each blended.
+    let blended = |d: &mut Document, mut n: Node| {
+        n.blend = BlendMode::Multiply;
+        let (clip, mut inner) = (square(d, Paint::None, Paint::None), n.clone());
+        inner.id = d.alloc_id();
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(inner)], clip: true });
+        group.blend = BlendMode::Multiply;
+        vec![n, group]
+    };
+    let clear_items = doc_with(|d| {
+        let mut n = square(d, Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+        n.appearance.fill_mut().unwrap().opacity = 0.0;
+        n.appearance.stroke_mut().unwrap().opacity = 0.0;
+        blended(d, n)
+    });
+    let clear_gradients = doc_with(|d| {
+        let stop = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0), stop(1.0)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let n = square(d, paint.clone(), paint);
+        blended(d, n)
+    });
+    let clear_blurred_fill = doc_with(|d| {
+        let mut n = square(d, Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        fill.opacity = 0.0;
+        vec![n]
+    });
+    for (version, items_written) in [(DxfVersion::R12, false), (DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+        for group_blocks in [false, true] {
+            let run = |d: &Document| export(d, &DxfOptions { version, group_blocks, ..opts(d) }).unwrap();
+            for (name, d, written) in [("items", &clear_items, items_written), ("gradients", &clear_gradients, false)] {
+                let what = format!("{name}, {version:?}, blocks {group_blocks}");
+                let out = run(d);
+                assert_eq!(entities(&out).is_empty(), !written, "{what}: {:?}", kinds(&out));
+                for loss in ["blending modes", "clipping masks"] {
+                    assert_eq!(out.warnings.iter().any(|w| w.contains(loss)), written, "{what}, {loss}: {:?}", out.warnings);
+                }
+            }
+            let out = run(&clear_blurred_fill);
+            assert!(!out.warnings.iter().any(|w| w.contains("raster effects")), "{version:?}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// The art of a brush draws under a gradient with only clear stops: it is written, or with Maximize
+/// Editability the line that stands for it, and the blur of its stroke is reported. A stroke with no
+/// brush, or with one that draws with the stroke's paint, is clear.
+#[test]
+fn brush_art_under_a_clear_gradient_is_written() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, art) in [(Some("Leaves"), true), (Some("3 pt. Round"), false), (None, false)] {
+        for filled in [false, true] {
+            let d = doc_with(|d| {
+                let fill = if filled { Paint::solid(Color::BLACK) } else { Paint::None };
+                let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill, paint.clone(), 1.0);
+                let stroke = n.appearance.stroke_mut().unwrap();
+                stroke.brush = brush.map(Into::into);
+                stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+                vec![n]
+            });
+            for (preserve, lines) in [(Preserve::Appearance, false), (Preserve::Editability, true)] {
+                let what = format!("{brush:?}, filled {filled}, lines {lines}");
+                let out = export(&d, &DxfOptions { preserve, alter_paths: false, ..opts(&d) }).unwrap();
+                assert_eq!(entities(&out).is_empty(), !art && !filled, "{what}: {:?}", kinds(&out));
+                let warned = |loss: &str| out.warnings.iter().any(|w| w.contains(loss));
+                assert_eq!(warned("raster effects"), art, "{what}: {:?}", out.warnings);
+                assert_eq!(warned("arrowheads and brushes are left out"), art && lines, "{what}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
+/// The blur of a brushed stroke isn't reported when the path is too short for the brush's first
+/// copy, so that the stroke draws nothing.
+#[test]
+fn the_blur_of_a_brush_that_places_no_copy_gives_no_warning() {
+    for (side, art) in [(60.0, true), (1.0, false)] {
+        let d = doc_with(|d| {
+            let (fill, stroke) = (Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+            let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side)), fill, stroke, 1.0);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = Some("Leaves".into());
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let out = export(&d, &opts(&d)).unwrap();
+        assert!(!entities(&out).is_empty(), "side {side}: the fill is written");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), art, "side {side}: {:?}", out.warnings);
+    }
+}
+
+/// The shadow of a group can reach the artboard from art on both sides of it, so it is reported
+/// though the art is cropped off the drawing. The shadow of objects or fills at 0% opacity isn't,
+/// except from 2004 on, when a file holds that art and its opacity.
+#[test]
+fn the_shadow_of_art_cropped_off_the_drawing_gives_a_warning() {
+    for (object, fill) in [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0)] {
+        let d = doc_with(|d| {
+            let sides = [-35.0, 205.0].map(|x| {
+                let mut n = path(d, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                n.opacity = object;
+                n.appearance.fill_mut().unwrap().opacity = fill;
+                Arc::new(n)
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        for (version, holds_clear) in [(DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+            let what = format!("{version:?}, object {object}, fill {fill}");
+            let out = export(&d, &DxfOptions { version, crop: true, ..opts(&d) }).unwrap();
+            assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+            let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+            assert_eq!(warned, holds_clear || object * fill > 0.0, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// Images just off both sides of the region, whose brushed strokes leave them room to reach it though
+/// no brush art is painted on an image, are left out as art farther off is: the shadow of their group
+/// is reported, unless they are at 0% opacity in a version without transparency.
+#[test]
+fn the_shadow_of_images_near_the_region_gives_a_warning() {
+    for opacity in [0.0, 1.0] {
+        let mut d = Document::new(200.0, 100.0);
+        let placed = image_and_fill_doc(Paint::None);
+        let sides = [-27.0, 207.0].map(|x| {
+            let mut im = placed.layers[0].children().unwrap()[1].as_ref().clone();
+            if let NodeKind::Image(im) = &mut im.kind {
+                im.xf = Affine::translate((x, 40.0)) * Affine::scale(5.0);
+            }
+            im.id = d.alloc_id();
+            im.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            im.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            im.opacity = opacity;
+            Arc::new(im)
+        });
+        d.images = placed.images;
+        let mut group = Node::group(d.alloc_id(), sides.to_vec());
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        for (version, holds_clear) in [(DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+            let what = format!("{version:?}, opacity {opacity}");
+            let out = export(&d, &DxfOptions { version, crop: true, preserve: Preserve::Appearance, ..opts(&d) }).unwrap();
+            assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+            let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+            assert_eq!(warned, holds_clear || opacity > 0.0, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// The shadow of a group of brushed paths is reported when they are close enough to the artboard for
+/// their brush art to be tried, and none of it reaches it: the art of a round nib, and the fill of a
+/// path too short for its brush's first copy. A clear fill on such a path draws nothing.
+#[test]
+fn the_shadow_of_brushed_art_cropped_off_the_drawing_gives_a_warning() {
+    for (brush, side, fill, draws) in [("3 pt. Round", 30.0, 0.0, true), ("Leaves", 1.0, 1.0, true), ("Leaves", 1.0, 0.0, false)] {
+        let d = doc_with(|d| {
+            let sides = [-5.0 - side, 205.0].map(|x| {
+                let (black, square) = (Paint::solid(Color::BLACK), shapes::rectangle(Rect::new(x, 40.0, x + side, 40.0 + side)));
+                let mut n = path(d, square, black.clone(), black, 1.0);
+                n.appearance.fill_mut().unwrap().opacity = fill;
+                n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+                Arc::new(n)
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        let what = format!("{brush}, side {side}, fill {fill}");
+        let out = export(&d, &DxfOptions { version: DxfVersion::R2000, crop: true, ..opts(&d) }).unwrap();
+        assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), draws, "{what}: {:?}", out.warnings);
+    }
+}
+
+/// The steps of a blend with hidden keys draw, so the shadow of such blends cropped off the drawing
+/// is reported.
+#[test]
+fn the_shadow_of_blend_steps_cropped_off_the_drawing_gives_a_warning() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    for opacity in [0.0, 1.0] {
+        let d = doc_with(|d| {
+            let sides = [-35.0, 205.0].map(|x| {
+                let keys = [(); 2].map(|()| {
+                    let mut key = path(d, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    (key.visible, key.opacity) = (false, opacity);
+                    Arc::new(key)
+                });
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+                Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec }))
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        let out = export(&d, &DxfOptions { version: DxfVersion::R2000, crop: true, ..opts(&d) }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "keys at {opacity}: {:?}", out.warnings);
+    }
+}
+
+/// A blend step that draws two strokes for one, as its keys' alignments differ, is one line where
+/// every stroke is written as a line, inside another live object, in a symbol that one holds and
+/// under an effect too.
+#[test]
+fn a_blend_step_with_stroke_edges_is_one_line() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, StrokeAlign};
+    let lines = |stroke_edges: bool, nested: bool, in_symbol: bool, moved: bool| {
+        let d = doc_with(|d| {
+            let keys = [(20.0, 4.0, StrokeAlign::Inside), (150.0, 8.0, StrokeAlign::Outside)].map(|(x, width, align)| {
+                let square = shapes::rectangle(Rect::new(x, 30.0, x + 30.0, 60.0));
+                let mut key = path(d, square, Paint::None, Paint::solid(Color::BLACK), width);
+                key.appearance.stroke_mut().unwrap().align = align;
+                Arc::new(key)
+            });
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), stroke_edges, ..Default::default() });
+            let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+            if moved {
+                blend.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 10}), visible: true });
+            }
+            if in_symbol {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Steps".into(), art: Arc::new(blend) });
+                blend = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Steps".into(), xf: Affine::IDENTITY });
+            }
+            if !nested {
+                return vec![blend];
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(blend)] })]
+        });
+        kinds(&export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap())
+    };
+    for (nested, in_symbol, moved) in
+        [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, true, true)]
+    {
+        let what = format!("nested {nested}, in a symbol {in_symbol}, moved {moved}");
+        let off = lines(false, nested, in_symbol, moved);
+        assert_eq!(off.len(), 5, "two keys and three steps, {what}: {off:?}");
+        assert_eq!(lines(true, nested, in_symbol, moved), off, "{what}");
+    }
+}
+
+/// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
+#[test]
+fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    let written = |stroke: Paint, width: f64| {
+        let mut d = text_doc("Plan A", 20.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            for run in &mut t.runs {
+                (run.style.fill, run.style.stroke, run.style.stroke_width) = (fill.clone(), stroke.clone(), width);
+            }
+        }
+        entities(&export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap())
+    };
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let e = written(blue.clone(), 1.0);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!((kind(&e[0]), get(&e[0], 420)), ("TEXT", Some("255")), "blue");
+    assert!(written(blue, 0.0).is_empty(), "a stroke without a weight paints nothing");
+    assert!(written(Paint::None, 1.0).is_empty(), "nothing paints");
+}
+
+/// A brushed stroke without a paint writes no brush art, on a path and on type. With a paint the art
+/// is written.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter, store};
+    let (magenta, blue) = (Paint::solid(Color::rgb8(255, 0, 255)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(magenta, Paint::None, 0.0));
+    let brushes = [
+        ("Scatter", BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() })),
+        ("Art", BrushKind::Art(ArtBrush { art, colorization: vectorcraft_brush::Colorization::None, ..Default::default() })),
+    ];
+    for (brush, kind) in brushes {
+        for object in ["path", "type"] {
+            for painted in [false, true] {
+                let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                let mut d = if object == "path" {
+                    doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), blue.clone(), stroke, 2.0)])
+                } else {
+                    let mut d = text_doc("H", 40.0);
+                    let id = d.layers[0].children().unwrap()[0].id;
+                    d.node_mut(id).unwrap().appearance = Appearance::basic(blue.clone(), stroke, 2.0).into();
+                    d
+                };
+                let id = d.layers[0].children().unwrap()[0].id;
+                d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some(brush.into());
+                store(&mut d, &[Brush { name: brush.into(), kind: kind.clone() }]);
+                // The color's group code and its values for magenta and blue: an index, or 24 bits.
+                for (version, colors, code, magenta, blue) in
+                    [(DxfVersion::R2000, ColorDepth::Aci8, 62, "6", "5"), (DxfVersion::R2018, ColorDepth::True, 420, "16711935", "255")]
+                {
+                    let out = entities(&export(&d, &DxfOptions { version, colors, ..opts(&d) }).unwrap());
+                    let name = format!("{brush} brush, {object}, painted: {painted}, {version:?}");
+                    assert!(out.iter().any(|e| get(e, code) == Some(blue)), "{name}: {out:?}");
+                    assert_eq!(out.iter().any(|e| get(e, code) == Some(magenta)), painted, "{name}: {out:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn alter_paths_writes_strokes_as_filled_outlines() {
     let fill = ["LWPOLYLINE", "HATCH"];
@@ -1305,6 +2111,12 @@ fn text_doc(text: &str, size: f64) -> Document {
     })
 }
 
+/// How high a capital of type of style `st` is drawn: the height of the outline of its `H`.
+pub(crate) fn capital_height(st: &CharStyle) -> f64 {
+    let n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "H", st.clone()))));
+    vectorcraft_effects::outline_text(&n).and_then(|o| o.geometric_bounds()).expect("the outline of an H").height()
+}
+
 #[test]
 fn type_is_text_or_outlines() {
     let d = text_doc("Plan A", 20.0);
@@ -1312,7 +2124,8 @@ fn type_is_text_or_outlines() {
     let e = entities(&editable);
     assert_eq!(e.len(), 1);
     assert_eq!((kind(&e[0]), get(&e[0], 1)), ("TEXT", Some("Plan A")));
-    assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "the cap height of 20 pt type");
+    let capitals = capital_height(&CharStyle { size: 20.0, ..CharStyle::default() });
+    assert!((all(&e[0], 40)[0] - capitals).abs() < 0.01 * 20.0, "the height of the capitals of 20 pt type, {capitals}: {:?}", all(&e[0], 40));
     assert_eq!((all(&e[0], 10)[0], all(&e[0], 20)[0]), (10.0, 50.0), "the baseline start, y up");
     let family = CharStyle::default().font_family;
     let style = table(&editable, "STYLE").into_iter().find(|o| get(o, 3) == Some(&*format!("{family}.ttf"))).unwrap();
@@ -1324,6 +2137,74 @@ fn type_is_text_or_outlines() {
         assert!(k.iter().all(|k| matches!(k.as_str(), "HATCH" | "LWPOLYLINE" | "SPLINE")), "{k:?}");
         assert_eq!(k.first().map(String::as_str), Some("SPLINE"), "a glyph's outline before its hatch");
     }
+}
+
+/// 100 pt type of an `H` whose crossbar ends inside its stems, crossed by a bar that runs against it,
+/// with `fill` and a 1 pt stroke.
+fn crossed_type_doc(fill: Paint) -> Document {
+    let stroke = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let style = CharStyle { size: 100.0, fill, stroke, stroke_width: 1.0, ..CharStyle::default() };
+    doc_with(|d| {
+        let t = vectorcraft_text::test_fonts::crossed_type(Point::new(10.0, 80.0), false, style).unwrap();
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    })
+}
+
+/// The hatch of stroked type fills the spot that two contours of a letter cover under a letter that
+/// runs against it, and is open where one contour does.
+#[test]
+fn the_hatch_of_stroked_type_follows_the_contours_of_its_font() {
+    let d = crossed_type_doc(Paint::solid(Color::BLACK));
+    let e = entities(&export(&d, &opts(&d)).unwrap());
+    // The fill's hatch comes before anything the stroke writes.
+    let hatch = e.iter().find(|o| kind(o) == "HATCH").unwrap();
+    // The first point is the hatch's elevation.
+    let mut points = all(hatch, 10).into_iter().zip(all(hatch, 20)).skip(1).map(|(x, y)| Point::new(x, y));
+    let mut area = craft_geom::BezPath::new();
+    for count in all(hatch, 93) {
+        area.move_to(points.next().unwrap());
+        points.by_ref().take(count as usize - 1).for_each(|p| area.line_to(p));
+        area.close_path();
+    }
+    assert_eq!(points.next(), None);
+    let shown = |x: f64| area.winding(Point::new(x, 55.0)) % 2 != 0;
+    // The end of the crossbar in the left stem, and the crossbar beside the stem.
+    assert_eq!((shown(29.0), shown(35.0)), (true, false));
+}
+
+/// R12 writes the fill of stroked type as the lines around the area that the hatch of later versions
+/// fills.
+#[test]
+fn r12_draws_the_fill_of_stroked_type_around_its_area() {
+    let filled = crossed_type_doc(Paint::solid(Color::BLACK));
+    // The fill is written before the stroke.
+    let e = entities(&export(&filled, &opts(&filled)).unwrap());
+    let fill = e.iter().position(|o| kind(o) == "HATCH").unwrap();
+    let later: Vec<_> = (0..fill).map(|i| vertices(&e, i)).collect();
+    let e = entities(&export(&filled, &DxfOptions { version: DxfVersion::R12, ..opts(&filled) }).unwrap());
+    let starts: Vec<usize> = (0..e.len()).filter(|i| kind(&e[*i]) == "POLYLINE").collect();
+    let r12: Vec<_> = starts.iter().take(later.len()).map(|i| vertices(&e, *i)).collect();
+    assert!(later.len() > 1, "the bar cuts the letter: {later:?}");
+    assert_eq!(r12, later);
+}
+
+/// Type written as outlines has the art of its inline graphics.
+#[test]
+fn outlined_type_has_its_inline_graphics() {
+    let hatches = |graphic: bool| {
+        let mut d = doc_with(|d| {
+            let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan", style.clone());
+            if graphic {
+                t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "mark".into(), art: Arc::new(art) });
+        kinds(&export(&d, &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!(hatches(true), hatches(false) + 1);
 }
 
 /// A list paragraph's bullet is a TEXT entity of its own where it is drawn, and the paragraph's
@@ -1419,8 +2300,9 @@ fn shrunk_area_type_is_text_at_the_size_it_draws_at() {
     let out = export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap();
     let e = entities(&out);
     assert!(!e.is_empty() && e.iter().all(|e| kind(e) == "TEXT"), "{:?}", kinds(&out));
+    let capitals = 20.0 * fit * cap_height(&CharStyle::default());
     for e in &e {
-        assert!((all(e, 40)[0] - 14.0 * fit).abs() < 1e-6, "the cap height of {} pt type: {:?}", 20.0 * fit, all(e, 40));
+        assert!((all(e, 40)[0] - capitals).abs() < 1e-6, "the cap height of {} pt type, {capitals}: {:?}", 20.0 * fit, all(e, 40));
     }
 }
 
@@ -1450,6 +2332,76 @@ fn a_font_height_reference_is_written_as_the_size_drawn() {
     let editable = export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap();
     let e = entities(&editable);
     assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "{:?}", all(&e[0], 40));
+}
+
+/// A family that no computer has, for type whose font is missing.
+pub(crate) const MISSING_FAMILY: &str = "Missingcapstest Sans";
+
+/// A font that gives no cap height, or one that a font size can't measure (2.5 em), is written
+/// with capitals 0.7 of its size high. So is a font that is missing: the font that stands in for
+/// it, whose capitals are not 0.7 of its size high, is not measured.
+#[test]
+fn type_without_a_cap_height_to_measure_is_text_seven_tenths_of_its_size_high() {
+    use vectorcraft_text::test_fonts::{HEIGHT_OUTSIDE_FAMILY, HEIGHTLESS_FAMILY, height_font, height_outside_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(false).unwrap());
+    vectorcraft_text::FontDb::global().add_font(height_outside_font().unwrap());
+    let stand_in = capital_height(&CharStyle { size: 20.0, font_family: MISSING_FAMILY.into(), ..CharStyle::default() });
+    assert!((stand_in - 14.0).abs() > 0.1, "the stand-in's capitals at 20 pt: {stand_in}");
+    for family in [HEIGHTLESS_FAMILY, HEIGHT_OUTSIDE_FAMILY, MISSING_FAMILY] {
+        let mut d = text_doc("Plan A", 20.0);
+        let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            t.runs[0].style.font_family = family.into();
+        }
+        let editable = export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap();
+        let e = entities(&editable);
+        assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "{family}: {:?}", all(&e[0], 40));
+    }
+}
+
+/// `text` at 20 pt in the font `bytes` of family `family` and style `style`, which the document
+/// carries and nothing installs.
+fn carried_font_doc(text: &str, family: &str, style: &str, bytes: Vec<u8>) -> Document {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts};
+    let mut d = doc_with(|d| {
+        let st = CharStyle { size: 20.0, font_family: family.into(), font_style: style.into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 50.0), text, st);
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: style.into(), key: "carried".into() }], text)));
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    });
+    d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, bytes));
+    assert!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d).is_empty());
+    d
+}
+
+/// Type in a font the document carries is as high as that font's capitals, not as those of the
+/// installed font its name would find: a carried font without a cap height, named as another style
+/// of an installed family, is written 0.7 of its size high; one with a cap height, at that height.
+#[test]
+fn type_in_a_carried_font_is_text_as_high_as_its_own_capitals() {
+    use vectorcraft_doc::FontHeightReference::CapHeight;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let height = |d: &Document| {
+        let editable = export(d, &DxfOptions { preserve: Preserve::Editability, ..opts(d) }).unwrap();
+        let e = entities(&editable);
+        assert_eq!(kind(&e[0]), "TEXT");
+        all(&e[0], 40)[0]
+    };
+    let default = CharStyle::default();
+    let stand_in = 20.0 * cap_height(&default);
+    assert!((stand_in - 14.0).abs() > 0.1, "the installed family's capitals at 20 pt: {stand_in}");
+
+    let info = FileFontInfo { family: default.font_family.clone(), style: "Carried Poster".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'H', outline: Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+    let heightless = carried_font_doc("H", &info.family, &info.style, build_file_font(&info, &[glyph]).unwrap());
+    assert!((height(&heightless) - 14.0).abs() < 1e-6, "no cap height: {}, the installed family's {stand_in}", height(&heightless));
+
+    let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").to_vec();
+    let capped = carried_font_doc("Plan A", "Carried Capstest Sans", "Regular", bytes);
+    let blob = &capped.images["carried"];
+    let own = 20.0 * FontDb::global().keep_file_font(blob).and_then(|f| f.font_height(CapHeight, false)).unwrap();
+    assert!((own - 14.0).abs() > 0.1 && (own - stand_in).abs() > 0.1, "a cap height of its own: {own}");
+    assert!((height(&capped) - own).abs() < 1e-6, "{} for capitals {own} high", height(&capped));
 }
 
 #[test]
@@ -1502,6 +2454,32 @@ fn images_link_png_or_jpeg_files() {
     assert!(r12.warnings.iter().any(|w| w.contains("no images")));
 }
 
+/// An image in an embedded RGB profile is written with the colors it shows, in sRGB.
+#[test]
+fn an_image_with_a_profile_is_written_in_srgb() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 255].repeat(4);
+    let img = Image::from_u8(2, 2, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc));
+    let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+    assert_ne!(shown, numbers);
+    let png = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap();
+    let mut d = doc_with(|d| {
+        let (link, placement) = (None, Default::default());
+        let im = ImageObject { key: "raster-1".into(), width: 2, height: 2, xf: Affine::scale(5.0), link, placement, pixels: None };
+        vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]
+    });
+    let original = ImageBlob::new("image/png", png);
+    let original_name = format!("{}.png", original.content_key());
+    d.images.insert("raster-1".into(), original);
+    let out = export(&d, &opts(&d)).unwrap();
+    assert_eq!(out.images.len(), 1);
+    assert_ne!(out.images[0].name, original_name, "an SVG can link the original PNG beside this drawing");
+    let written = craft_image_codecs::decode(&out.images[0].bytes).unwrap();
+    assert_eq!((written.to_rgba8(), written.icc), (shown, None));
+}
+
 #[test]
 fn images_without_pixels_are_left_out_with_one_note() {
     // One image has no data in the document, and the other image's data is empty.
@@ -1547,6 +2525,545 @@ fn crop_keeps_an_instance_whose_art_reaches_the_region() {
     let o = DxfOptions { crop: true, ..opts(&d) };
     // The red fill: its outline and its hatch.
     assert_eq!(kinds(&export(&d, &o).unwrap()), ["LWPOLYLINE", "HATCH"]);
+}
+
+/// Type left of the region whose character stroke's miter spike reaches onto it is written as
+/// outlines, alone and in a group and a symbol. As a clipping path, its stroke is written without
+/// the art it clips. Without the stroke, and as a text entity, which has no stroke, the type is
+/// left out.
+#[test]
+fn crop_keeps_type_whose_miter_spike_reaches_the_region() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mitered_cases = ["type", "group", "symbol", "clip group"].map(|what| (what, true));
+    for (what, mitered) in mitered_cases.into_iter().chain(["type", "group", "symbol"].map(|what| (what, false))) {
+        let stroke = if mitered { red.clone() } else { Paint::None };
+        let style = CharStyle { fill: red.clone(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let mut d = Document::new(200.0, 100.0);
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let n = match what {
+            "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+            "clip group" => {
+                let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+                let member = path(&mut d, shapes::rectangle(Rect::new(-80.0, 0.0, 150.0, 100.0)), green, Paint::None, 0.0);
+                Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(text), Arc::new(member)], clip: true })
+            }
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        // Alter Paths writes the 8 pt stroke, too wide for a lineweight, as its outline.
+        let outlined = DxfOptions { crop: true, alter_paths: true, ..opts(&d) };
+        let out = export(&d, &outlined).unwrap();
+        let right = entities(&out).iter().flat_map(|e| all(e, 10)).reduce(f64::max);
+        assert_eq!(right.is_some_and(|x| x > 10.0), mitered, "{what}: {right:?}");
+        assert_eq!(right.is_some(), mitered, "{what}: {right:?}");
+
+        if what == "clip group" {
+            assert!(right.is_some_and(|x| x < 20.0), "{right:?}");
+            assert!(entities(&out).iter().filter_map(|e| get(e, 420)).all(|c| c.trim() == "16711680"));
+            assert!(!out.warnings.iter().any(|w| w.contains("clipping masks")), "{:?}", out.warnings);
+            continue;
+        }
+
+        let editable = DxfOptions { preserve: Preserve::Editability, ..opts(&d) };
+        assert_eq!(kinds(&export(&d, &editable).unwrap()), ["TEXT"], "{what}");
+        let cropped = kinds(&export(&d, &DxfOptions { crop: true, ..editable }).unwrap());
+        assert!(cropped.is_empty(), "{what}: {cropped:?}");
+    }
+}
+
+/// Area type whose frame is right of the region, and whose negative left indent sets its characters
+/// on it, is written as a text entity and as outlines.
+#[test]
+fn crop_keeps_area_type_whose_glyphs_hang_past_its_frame_onto_the_region() {
+    let mut d = text_doc("Plan A", 20.0);
+    let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
+    for (indent, written) in [(-60.0, true), (0.0, false)] {
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+            t.para.left_indent = indent;
+            t.cached_bounds = None;
+        }
+        for preserve in [Preserve::Editability, Preserve::Appearance] {
+            let out = export(&d, &DxfOptions { preserve, crop: true, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), written, "{preserve:?}, indent {indent}");
+        }
+    }
+}
+
+/// Area type whose frame is right of the region and whose glyphs reach onto it clips a rectangle. The
+/// note about clipping masks is given when the rectangle is written, and not when it is off the
+/// region and left out.
+#[test]
+fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
+    for (left, written) in [(150.0, true), (220.0, false)] {
+        let mut d = text_doc("Plan A", 20.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut text = d.remove(id).unwrap();
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut text).kind {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+            t.para.left_indent = -60.0;
+            t.cached_bounds = None;
+        }
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let member = path(&mut d, shapes::rectangle(Rect::new(left, 10.0, 290.0, 60.0)), red, Paint::None, 0.0);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![text, Arc::new(member)], clip: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let red_entities = entities(&out).iter().filter(|e| get(e, 420).is_some_and(|c| c.trim() == "16711680")).count();
+        assert!(!entities(&out).is_empty(), "the glyphs' fill, from {left}");
+        assert_eq!(red_entities > 0, written, "from {left}: {:?}", kinds(&out));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "from {left}: {:?}", out.warnings);
+    }
+}
+
+/// Make layer `id` of `d` clip by its first member.
+fn clip_layer(d: &mut Document, id: vectorcraft_doc::NodeId) {
+    let Some(NodeKind::Layer { clip, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("a layer") };
+    *clip = true;
+}
+
+/// A layer's clipping path clips a rectangle that crosses the region, in a sublayer of a locked
+/// sublayer. Cropped, the rectangle is written, with the notes about the clipping mask and the
+/// layer's blending mode, when the clipping path is on the region. When the path is left of the
+/// region, neither the rectangle nor a note is written, and the drawing has the same DXF layers.
+/// Without the crop the rectangle is written either way.
+#[test]
+fn crop_leaves_out_what_a_layer_clips_off_the_region() {
+    let layers = |out: &DxfOutput| -> Vec<(String, String)> {
+        table(out, "LAYER").iter().map(|o| (get(o, 2).unwrap().to_string(), get(o, 70).unwrap().trim().to_string())).collect()
+    };
+    for (left, on) in [(10.0, true), (-60.0, false)] {
+        let mut d = Document::new(200.0, 100.0);
+        let layer = d.layers[0].id;
+        let clip = path(&mut d, shapes::rectangle(Rect::new(left, 40.0, left + 50.0, 60.0)), Paint::None, Paint::None, 0.0);
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let member = path(&mut d, shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red, Paint::None, 0.0);
+        let sublayer = |d: &mut Document, name: &str, parent| {
+            let n = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+            d.insert(Some(parent), usize::MAX, n).unwrap()
+        };
+        d.insert(Some(layer), 0, clip).unwrap();
+        let cuts = sublayer(&mut d, "Cuts", layer);
+        let lines = sublayer(&mut d, "Lines", cuts);
+        d.insert(Some(lines), 0, member).unwrap();
+        d.node_mut(cuts).unwrap().locked = true;
+        d.node_mut(layer).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        clip_layer(&mut d, layer);
+
+        let whole = export(&d, &DxfOptions { crop: false, ..opts(&d) }).unwrap();
+        assert_eq!(kinds(&whole), ["LWPOLYLINE", "HATCH"], "clip from {left}, not cropped");
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        assert_eq!(!entities(&out).is_empty(), on, "clip from {left}: {:?}", kinds(&out));
+        for note in ["clipping masks", "blending modes"] {
+            assert_eq!(out.warnings.iter().any(|w| w.contains(note)), on, "clip from {left}, {note}: {:?}", out.warnings);
+        }
+        let expected = [("0", "0"), ("Layer 1", "0"), ("Cuts", "4"), ("Lines", "4")].map(|(name, flags)| (name.to_string(), flags.to_string()));
+        assert_eq!(layers(&out), expected, "clip from {left}");
+    }
+}
+
+/// A clipping layer holds groups with a layer in each: one that crosses the region, one that is
+/// hidden, one off the region, and a clip group that clips by a layer. The drawing has the same DXF
+/// layers, without that of the hidden group, of the group off the region or of the clipping path,
+/// whether the clipping layer's path is on the region or left of it, where no art is written.
+#[test]
+fn layers_in_groups_that_a_layer_clips_off_the_region_are_kept() {
+    for (left, on) in [(10.0, true), (-60.0, false)] {
+        let mut d = Document::new(200.0, 100.0);
+        let square = |d: &mut Document, x: f64| {
+            let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 100.0, 60.0)), red, Paint::None, 0.0))
+        };
+        let layer = |d: &mut Document, name: &str, x: f64| {
+            let mut n = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+            n.children_mut().unwrap().push(square(d, x));
+            Arc::new(n)
+        };
+        let clip = path(&mut d, shapes::rectangle(Rect::new(left, 40.0, left + 50.0, 60.0)), Paint::None, Paint::None, 0.0);
+        let cuts = layer(&mut d, "Cuts", -50.0);
+        let crossing = Node::group(d.alloc_id(), vec![cuts]);
+        let unseen = layer(&mut d, "Unseen", -50.0);
+        let mut hidden = Node::group(d.alloc_id(), vec![unseen]);
+        hidden.visible = false;
+        let far = layer(&mut d, "Far", 400.0);
+        let outside = Node::group(d.alloc_id(), vec![far]);
+        let (mask, inner) = (layer(&mut d, "Mask", -50.0), layer(&mut d, "Inner", -50.0));
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, inner], clip: true });
+        let top = d.layers[0].id;
+        for n in [clip, crossing, hidden, outside, clipped] {
+            d.insert(Some(top), usize::MAX, n).unwrap();
+        }
+        clip_layer(&mut d, top);
+
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let names: Vec<String> = table(&out, "LAYER").iter().map(|o| get(o, 2).unwrap().to_string()).collect();
+        assert_eq!(names, ["0", "Layer 1", "Cuts", "Inner"], "clip from {left}");
+        assert_eq!(!entities(&out).is_empty(), on, "clip from {left}: {:?}", kinds(&out));
+    }
+}
+
+/// A clipping path with a 10 pt blue stroke clips a red rectangle that crosses the region, in a
+/// layer and in a group. When the path ends 3 pt left of the region, so that only its stroke reaches
+/// it, a cropped drawing holds the stroke, without the rectangle and the note about clipping masks.
+/// It holds all of them when the path reaches the region, and so does a drawing that is not cropped.
+#[test]
+fn crop_leaves_out_what_a_path_clips_when_only_its_stroke_reaches_the_region() {
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    for (right, reaches) in [(-3.0, false), (10.0, true)] {
+        for layer in [true, false] {
+            let mut d = doc_with(|d| {
+                let clip = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), Paint::None, blue.clone(), 10.0);
+                let member = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red.clone(), Paint::None, 0.0);
+                if layer {
+                    vec![clip, member]
+                } else {
+                    vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+                }
+            });
+            if layer {
+                let id = d.layers[0].id;
+                clip_layer(&mut d, id);
+            }
+            for (crop, group_blocks) in [(true, false), (true, true), (false, false)] {
+                let out = export(&d, &DxfOptions { crop, group_blocks, ..opts(&d) }).unwrap();
+                let case = format!("path to {right}, layer={layer}, crop={crop}, blocks={group_blocks}");
+                let written = reaches || !crop;
+                assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "{case}: {:?}", out.warnings);
+                // A group written as a block has its entities there.
+                if layer || !group_blocks {
+                    let colors: Vec<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+                    assert!(colors.iter().any(|c| c == "255"), "{case}: {colors:?}");
+                    assert_eq!(colors.iter().any(|c| c == "16711680"), written, "{case}: {colors:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A clip group whose clipping path is a group of two rectangles, clipping by their overlap, holds a
+/// rectangle on the region. When the two do not overlap they clip to nothing, and the rectangle is
+/// left out without the note about clipping masks, whether the drawing is cropped or not.
+#[test]
+fn what_a_path_without_an_outline_clips_is_left_out() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let d = doc_with(|d| {
+            let parts =
+                [10.0, second].map(|x| Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, Paint::None, 0.0)));
+            let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+            clip.extras_mut().clip_intersect = true;
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), overlap, "second from {second}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, overlap, "second from {second}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// An open clipping path of three points on the region clips a rectangle. With the points on one
+/// line the path encloses no area, and the rectangle is left out without the note about clipping
+/// masks, whether the drawing is cropped or not. With a bend it is written.
+#[test]
+fn what_a_straight_clipping_path_clips_is_left_out() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (middle, bent) in [(50.0, false), (80.0, true)] {
+        let d = doc_with(|d| {
+            let mut line = craft_geom::BezPath::new();
+            line.move_to((10.0, 40.0));
+            line.line_to((50.0, middle));
+            line.line_to((90.0, 60.0));
+            let clip = path(d, PathData::from_bezpath(&line), Paint::None, Paint::None, 0.0);
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), bent, "middle at {middle}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, bent, "middle at {middle}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A clipping path of two alike rectangles on the region clips a rectangle. By the even-odd rule the
+/// two cancel one another, and the rectangle is left out without the note about clipping masks,
+/// whether the drawing is cropped or not. By the nonzero rule it is written.
+#[test]
+fn what_contours_that_cancel_one_another_clip_is_left_out() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (fill_rule, written) in [(NonZero, true), (EvenOdd, false)] {
+        let d = doc_with(|d| {
+            let rectangle = shapes::rectangle(Rect::new(10.0, 40.0, 90.0, 60.0)).subpaths;
+            let mut clip = path(d, PathData::new([rectangle.clone(), rectangle].concat()), Paint::None, Paint::None, 0.0);
+            let NodeKind::Path { rule, .. } = &mut clip.kind else { panic!("a path") };
+            *rule = fill_rule;
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), written, "{fill_rule:?}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, written, "{fill_rule:?}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A green path on the region, with a fill and a stroke, clips a red rectangle. The path is written
+/// either way, and the note about clipping masks is given only when the rectangle is written too.
+#[test]
+fn a_painted_clip_on_the_region_gives_the_clipping_note_only_with_clipped_art() {
+    for (left, written) in [(30.0, true), (220.0, false)] {
+        let d = doc_with(|d| {
+            let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+            let clip = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), green(), green(), 2.0);
+            let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            let member = path(d, shapes::rectangle(Rect::new(left, 10.0, left + 60.0, 60.0)), red, Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for group_blocks in [false, true] {
+            let out = export(&d, &DxfOptions { crop: true, group_blocks, ..opts(&d) }).unwrap();
+            let what = format!("from {left}, blocks {group_blocks}");
+            assert!(!entities(&out).is_empty(), "{what}: the clipping path's paint");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// Area type whose glyphs are outside the region is written when its brush art reaches the region,
+/// both alone and as a symbol's art.
+#[test]
+fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
+    let mut d = text_doc("Plan A", 20.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 40.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let n = d.node_mut(id).unwrap();
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.xf = Affine::IDENTITY;
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(260.0, 10.0, 350.0, 60.0)) };
+        t.para.left_indent = -50.0;
+        t.cached_bounds = None;
+    }
+    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0).into();
+    for brushed in [true, false] {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+        for what in ["type", "symbol"] {
+            let mut d = d.clone();
+            if what == "symbol" {
+                let art = d.remove(id).unwrap();
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art });
+                let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            }
+            let out = export(&d, &DxfOptions { preserve: Preserve::Appearance, crop: true, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), brushed, "{what}, brushed={brushed}");
+        }
+    }
+}
+
+/// Area type right of the region with an inline graphic wider than the region: where a left indent
+/// sets only the graphic on the region, no text entity is written, since text entities leave it out,
+/// also with characters on both sides of the region. Characters on the region are written, and
+/// outlined type is, as it has the graphic's art.
+#[test]
+fn crop_leaves_out_text_entities_whose_inline_graphic_alone_reaches_the_region() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+    let mut d = text_doc("Plan A", 20.0);
+    let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 260.0, 20.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+    let mark = InlineArt { bounds: d.symbol_art_bounds("Mark"), ..InlineArt::new("Mark") };
+    let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
+    // Where the line starts, and whether characters stand before the graphic as well as after it.
+    for (start, before, written) in [(100.0, false, false), (-100.0, false, true), (-80.0, true, false)] {
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
+        t.xf = Affine::IDENTITY;
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 500.0, 60.0)) };
+        t.para.left_indent = start - 210.0;
+        t.cached_bounds = None;
+        let words = t.runs.iter().find(|r| r.inline.is_none()).cloned().unwrap();
+        t.runs = vec![TextRun::inline(mark.clone(), words.style.clone()), words.clone()];
+        if before {
+            t.runs.insert(0, words);
+        }
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let graphic = layout.inlines[0].bounds;
+        assert!(graphic.x0 < 200.0 && graphic.x1 > 0.0, "the graphic is on the region: {graphic:?}");
+        assert_eq!(layout.glyph_inks().any(|g| g.x0 < 200.0 && g.x1 > 0.0), written, "the characters, from {start}");
+        assert_eq!(layout.glyph_inks().any(|g| g.x1 <= 0.0), before, "characters left of the region, from {start}");
+        // The box saved with the type holds the graphic too.
+        for cached in [None, Some(layout.bounds)] {
+            if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+                t.cached_bounds = cached;
+            }
+            for (preserve, written) in [(Preserve::Editability, written), (Preserve::Appearance, true)] {
+                let out = export(&d, &DxfOptions { preserve, crop: true, ..opts(&d) }).unwrap();
+                assert_eq!(!entities(&out).is_empty(), written, "{preserve:?}, from {start}, {cached:?}");
+            }
+        }
+    }
+}
+
+/// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
+/// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
+/// symbol's art. So is a path 40 pt left of the region whose nib is 100 pt wide, alone and as a
+/// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
+/// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
+/// brush art. As the clipping path of a clip group or layer it is written the same way, without the
+/// art it clips, which shows inside it alone, off the region. An image with that stroke, which paints
+/// no brush art on it, is left out. An object left out gives no note about its blending mode.
+#[test]
+fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
+    let cases = [
+        ("path", -7.0, true, true),
+        ("group", -7.0, true, true),
+        ("compound path", -7.0, true, true),
+        ("symbol", -7.0, true, true),
+        ("clip group", -7.0, true, true),
+        ("clip layer", -7.0, true, true),
+        ("wide path", -40.0, true, true),
+        ("wide symbol", -40.0, true, true),
+        ("unbrushed path", -7.0, false, false),
+        ("short path", -15.0, true, false),
+        ("short group", -15.0, true, false),
+        ("short symbol", -15.0, true, false),
+        ("short instance", -15.0, true, false),
+        ("short clip group", -15.0, true, false),
+        ("short clip layer", -15.0, true, false),
+        ("image", -7.0, true, false),
+        ("distorted image", -7.0, true, false),
+    ];
+    for (what, right, brushed, written) in cases {
+        let mut d = Document::new(200.0, 100.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = if what.starts_with("wide") { 100.0 } else { 20.0 };
+        vectorcraft_brush::store(&mut d, &lib);
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let mut n = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue, red, 1.0);
+        n.blend = vectorcraft_color::BlendMode::Multiply;
+        if brushed {
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        }
+        let n = match what {
+            "group" | "short group" => {
+                let blend = n.blend;
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                g.blend = blend;
+                g
+            }
+            "compound path" => {
+                let (blend, appearance) = (n.blend, n.appearance.clone());
+                let rule = craft_geom::FillRule::NonZero;
+                let mut c = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(n)], rule });
+                (c.blend, c.appearance) = (blend, appearance);
+                c
+            }
+            "symbol" | "wide symbol" | "short symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
+            }
+            // The instance blends, and its art does not.
+            "short instance" => {
+                let blend = std::mem::take(&mut n.blend);
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                let mut i = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+                i.blend = blend;
+                i
+            }
+            // The path clips a green rectangle that crosses the region.
+            "clip group" | "short clip group" | "clip layer" | "short clip layer" => {
+                let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+                let member = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, 150.0, 60.0)), green, Paint::None, 0.0);
+                if what.ends_with("layer") {
+                    // The layer clips by the path, and the rectangle goes above it.
+                    let layer = d.layers[0].id;
+                    d.insert(Some(layer), 0, n).unwrap();
+                    clip_layer(&mut d, layer);
+                    member
+                } else {
+                    Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
+                }
+            }
+            // An image with the path's fill and stroke, which paint nothing on it.
+            "image" | "distorted image" => {
+                let placed = image_and_fill_doc(Paint::None);
+                let mut im = placed.layers[0].children().unwrap()[1].as_ref().clone();
+                d.images = placed.images;
+                if let NodeKind::Image(im) = &mut im.kind {
+                    im.xf = Affine::translate((right - 20.0, 40.0)) * Affine::scale(5.0);
+                }
+                if what == "distorted image" {
+                    let q = [(right - 18.0, 40.0), (right - 2.0, 40.0), (right, 50.0), (right - 20.0, 50.0)].map(|(x, y)| Point::new(x, y));
+                    im.set_image_corners(q).unwrap();
+                }
+                (im.id, im.blend, im.appearance) = (d.alloc_id(), n.blend, n.appearance.clone());
+                im
+            }
+            _ => n,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        if what.ends_with("image") {
+            assert_eq!(kinds(&export(&d, &opts(&d)).unwrap()), ["IMAGE"], "{what}, not cropped");
+        }
+
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let colors: std::collections::BTreeSet<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+        assert_eq!(colors.iter().map(String::as_str).collect::<Vec<_>>(), if written { vec!["16711680"] } else { vec![] }, "{what}");
+        assert_eq!(!entities(&out).is_empty(), written, "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("blending modes")), written, "{what}: {:?}", out.warnings);
+        // No clipped art is written, so nothing is written unclipped.
+        assert!(!out.warnings.iter().any(|w| w.contains("clipping masks")), "{what}: {:?}", out.warnings);
+
+        // A group written as a block is an INSERT, and one that writes nothing gives no note.
+        let blocks = export(&d, &DxfOptions { crop: true, group_blocks: true, ..opts(&d) }).unwrap();
+        assert_eq!(!entities(&blocks).is_empty(), written, "{what}, as a block");
+        assert_eq!(blocks.warnings.iter().any(|w| w.contains("blending modes")), written, "{what}, as a block: {:?}", blocks.warnings);
+
+        let editable = export(&d, &DxfOptions { crop: true, preserve: Preserve::Editability, ..opts(&d) }).unwrap();
+        assert!(entities(&editable).is_empty(), "{what}: {:?}", kinds(&editable));
+    }
+}
+
+/// An open path that Document Setup leaves unfilled is written as plain lines when nothing else paints
+/// it. Left of the region it is left out, even where the brush of a stroke at 0% opacity has room to
+/// reach the region.
+#[test]
+fn crop_leaves_out_an_unpainted_open_path_whose_clear_brush_could_reach_the_region() {
+    let mut d = Document::new(200.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let open = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M-27 40 L-7 40 L-7 60").unwrap());
+    let mut n = path(&mut d, open, blue, red, 1.0);
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.opacity) = (Some("3 pt. Round".into()), 0.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    for crop in [false, true] {
+        let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+        assert_eq!(entities(&out).is_empty(), crop, "crop={crop}: {:?}", kinds(&out));
+    }
 }
 
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
@@ -2011,6 +3528,68 @@ fn review10_clip_frame_background_matches_separate_art() {
     }
 }
 
+/// A marked clipping path above the art it clips exports its fill below that art and its stroke
+/// over it, as one below the art does.
+#[test]
+fn a_clipping_path_above_its_art_exports_the_same() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let mut above = doc_with(|d| {
+        let clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(red, blue, 2.0));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 90.0, 90.0)), Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        vec![group]
+    });
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    let mut below = above.clone();
+    below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    let of = |d: &Document| entities(&export(d, &opts(d)).unwrap());
+    assert!(!of(&below).is_empty());
+    assert_eq!(of(&above), of(&below));
+}
+
+/// A marked clipping path with a blue stroke lies above the red rectangle it clips, in a layer and in
+/// a group. The rectangle crosses the region. When only the stroke of the path reaches the region, a
+/// cropped drawing holds the stroke, without the rectangle and the note about clipping masks. It holds
+/// all of them when the path reaches the region. A clipping path below the rectangle gives the same.
+#[test]
+fn crop_tests_a_clipping_path_above_its_art() {
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    for (right, reaches) in [(-3.0, false), (10.0, true)] {
+        for layer in [true, false] {
+            let case = format!("path to {right}, layer={layer}");
+            let mut above = doc_with(|d| {
+                let clip = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), Paint::None, blue.clone(), 10.0);
+                let member = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red.clone(), Paint::None, 0.0);
+                if layer {
+                    vec![clip, member]
+                } else {
+                    vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+                }
+            });
+            if layer {
+                let id = above.layers[0].id;
+                clip_layer(&mut above, id);
+            }
+            above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+            let top = &above.layers[0];
+            let holder = if layer { top } else { &top.children().unwrap()[0] };
+            assert_eq!(holder.clipping_path_index(), Some(1), "{case}");
+            let mut below = above.clone();
+            below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+
+            let out = export(&above, &DxfOptions { crop: true, ..opts(&above) }).unwrap();
+            let colors: Vec<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+            assert!(colors.iter().any(|c| c == "255"), "{case}: {colors:?}");
+            assert_eq!(colors.iter().any(|c| c == "16711680"), reaches, "{case}: {colors:?}");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), reaches, "{case}: {:?}", out.warnings);
+            let same = export(&below, &DxfOptions { crop: true, ..opts(&below) }).unwrap();
+            assert_eq!((entities(&out), &out.warnings), (entities(&same), &same.warnings), "{case}");
+        }
+    }
+}
+
 /// Editable ordinary area text exports its frame once, including when the characters are empty.
 #[test]
 fn review11_editable_text_keeps_frame() {
@@ -2158,4 +3737,48 @@ fn editable_dxf_reports_lobes_on_a_turn_covered_by_an_arrowhead() {
     let o = DxfOptions { version: DxfVersion::R12, preserve: Preserve::Editability, alter_paths: false, ..opts(&d) };
     let out = with_trim_inner_lobes(true, || export(&d, &o)).unwrap();
     assert!(out.warnings.iter().any(|w| w.contains("paint the inner lobes")), "{:?}", out.warnings);
+}
+
+/// The file of a CMYK image has the colors a fill of its inks has. An object that shows through
+/// the image's own profile has a file of its own, and so has a drawing with another profile, whose
+/// file would replace this one's in the same folder.
+#[test]
+fn cmyk_images_have_the_colors_the_canvas_shows() {
+    use vectorcraft_color::cms;
+    let fogra = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, [0, 204, 51, 0].repeat(4)).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&fogra)).unwrap();
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        let mut d = doc_with(|d| {
+            [false, true]
+                .map(|embedded| {
+                    let im = ImageObject {
+                        key: "pic".into(),
+                        width: 2,
+                        height: 2,
+                        xf: Affine::scale(20.0),
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+                    n.extras_mut().embedded_profile = embedded;
+                    n
+                })
+                .into()
+        });
+        d.images.insert("pic".into(), blob);
+        let out = export(&d, &opts(&d)).unwrap();
+        assert_eq!(out.images.len(), 2);
+        assert_ne!(out.images[0].name, out.images[1].name);
+        let [own, others] = [1, 0].map(|i| craft_image_codecs::decode(&out.images[i].bytes).unwrap().to_rgba8());
+        let fill = Color::cmyk(0.0, 0.8, 0.2, 0.0).to_rgba8(1.0);
+        let near = |a: &[u8]| a.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(near(&others[..4]), "{:?}, not {fill:?}", &others[..4]);
+        assert!(!near(&own[..4]), "{:?}", &own[..4]);
+        let other = cms::with_active(cms::for_document(None, Some(cms::FOGRA51_CMYK)), || export(&d, &opts(&d)).unwrap());
+        assert_ne!(other.images[0].name, out.images[0].name);
+        // The same export again gives the same names.
+        assert_eq!(export(&d, &opts(&d)).unwrap().images[0].name, out.images[0].name);
+    });
 }

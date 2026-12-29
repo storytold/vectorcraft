@@ -1,6 +1,6 @@
 //! Object literals with computed names, shorthand properties and methods, the `name` and
-//! `length` of functions, and `Object.setPrototypeOf` and `Object.assign`, proxies included,
-//! with [`Options::es2015`].
+//! `length` of functions, `Object.setPrototypeOf` and `Object.assign`, proxies included, and
+//! `Object.is`, with [`Options::es2015`].
 
 use proptest::prelude::*;
 
@@ -775,6 +775,81 @@ fn without_the_option_there_is_no_assign() {
     for options in [Options::default(), Options { e4x: true, ..Options::default() }] {
         let mut realm = Realm::with_options(options, Limits::default());
         assert_eq!(realm.run("typeof Object.assign"), Ok(JsValue::String("undefined".into())));
+    }
+}
+
+// ---- Object.is ----
+
+/// `Object.is(a, b)` gives `expected`, itself a boolean, in either order of the arguments.
+fn object_is(a: &str, b: &str, expected: bool) {
+    for (x, y) in [(a, b), (b, a)] {
+        let src = format!("Object.is({x}, {y})");
+        assert_eq!(es().run(&src), Ok(JsValue::Bool(expected)), "{src}");
+    }
+}
+
+#[test]
+fn object_is_tells_the_zeros_apart_and_finds_nan_the_same_as_nan() {
+    object_is("NaN", "NaN", true);
+    object_is("NaN", "0 / 0", true);
+    object_is("NaN", "undefined", false);
+    object_is("0", "0", true);
+    object_is("-0", "-0", true);
+    object_is("0", "-0", false);
+    object_is("1", "1", true);
+    object_is("1", "-1", false);
+    object_is("Infinity", "Infinity", true);
+    object_is("Infinity", "-Infinity", false);
+}
+
+#[test]
+fn object_is_compares_strings_by_contents_and_objects_by_identity() {
+    object_is("'ab'", "'a' + 'b'", true);
+    object_is("'ab'", "'aB'", false);
+    object_is("''", "''", true);
+    object_is("{}", "{}", false);
+    object_is("[]", "[]", false);
+    object_is("Object", "Object", true);
+    object_is("Symbol.iterator", "Symbol.iterator", true);
+    object_is("Symbol('s')", "Symbol('s')", false);
+    // A proxy is not its target.
+    truth("var t = {}; var p = new Proxy(t, {}); Object.is(t, t) && Object.is(p, p) && !Object.is(p, t)");
+}
+
+#[test]
+fn object_is_does_not_convert_its_arguments() {
+    object_is("true", "true", true);
+    object_is("true", "false", false);
+    object_is("null", "null", true);
+    object_is("null", "undefined", false);
+    object_is("1", "'1'", false);
+    object_is("1", "true", false);
+    object_is("'a'", "new String('a')", false);
+    truth("var called = 0; var o = { valueOf() { called++; return 1; } }; Object.is(o, 1) === false && called === 0");
+}
+
+#[test]
+fn object_is_reads_a_missing_argument_as_undefined() {
+    truth("Object.is() === true && Object.is(undefined) === true && Object.is(null) === false && Object.is(0) === false");
+    // It reads two arguments and no `this` value.
+    truth("var is = Object.is; is(1, 1, 2) === true && is.call(null, 'a', 'b') === false");
+}
+
+#[test]
+fn object_is_has_the_length_and_name_of_a_built_in() {
+    truth(&name_is("Object.is", "is"));
+    truth(
+        "var d = Object.getOwnPropertyDescriptor(Object, 'is'); \
+         d.writable && !d.enumerable && d.configurable && Object.is.length === 2",
+    );
+    throws("new Object.is(1, 1)", "TypeError");
+}
+
+#[test]
+fn without_the_option_there_is_no_object_is() {
+    for options in [Options::default(), Options { e4x: true, ..Options::default() }] {
+        let mut realm = Realm::with_options(options, Limits::default());
+        assert_eq!(realm.run("typeof Object.is"), Ok(JsValue::String("undefined".into())));
     }
 }
 

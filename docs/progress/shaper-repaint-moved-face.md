@@ -1,0 +1,1 @@
+Repainting a merged face of a Shaper Group after one of its original shapes moved keeps the opacity and blend mode of the shape the merge started in. A face with several stored edits shows the new paint. Faces hidden or joined by the move keep their own edits.

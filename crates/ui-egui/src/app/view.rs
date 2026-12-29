@@ -4,7 +4,6 @@ use serde_json::Value;
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::doc::CanvasKind;
-use vectorcraft_tools::drawn::shown_selection;
 
 use super::{VectorcraftApp, View, ViewInfo, panels};
 use crate::state::ViewMove;
@@ -29,8 +28,8 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
 /// 100 % at the device zoom that shows a document inch in `print` screen points
 /// ([`crate::state::print_ppi`]; one document point per screen point when `None`) on a display of
 /// `native_ppp` pixels per point.
-pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32, canvas: CanvasKind) -> ZoomScheme {
-    crate::state::canvas_zoom_scheme(canvas).with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
+pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32, canvas: CanvasKind, large: bool) -> ZoomScheme {
+    crate::state::canvas_zoom_scheme_for(canvas, large).with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
 }
 
 /// Whether view command `command` fits the view to the window (`Some(true)`), sets a zoom
@@ -41,6 +40,50 @@ pub(crate) fn fits_window(command: ViewCommands) -> Option<bool> {
         ViewCommands::RotateClockwise | ViewCommands::RotateCounterclockwise | ViewCommands::ResetRotation => None,
         _ => Some(false),
     }
+}
+
+/// Fits `cv` to show all art and artboards in window `win`:
+/// - Uses the full document bounds (`art_bounds` union artboards) whenever they fit inside the
+///   viewport at `scheme`'s minimum zoom (so off-area art that can fit in the window, e.g. at
+///   `x = 9,000`, is included).
+/// - Otherwise uses the artboards and the art ([`vectorcraft_doc::Document::on_canvas_art_bounds`])
+///   that meet the drawing area, each in full, so that an artboard or art far away (e.g.
+///   `x = 1,400,000`) does not leave the view on blank pasteboard. With nothing on the drawing area,
+///   the first artboard is shown.
+pub(crate) fn fit_all_in_window(app: &mut VectorcraftApp, win: crate::doc_windows::Win, cv: &mut CanvasView, ppp: f32, scheme: &ZoomScheme) -> bool {
+    let margin = craft_geom::Vec2::new(30.0, 30.0);
+    let full_rect = app.session.documents().get(win.0).and_then(|st| {
+        let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
+        craft_geom::union_opt(st.doc.art_bounds(), boards)
+    });
+    let infinite = app.session.documents().get(win.0).is_some_and(|st| st.doc.canvas.is_infinite());
+    if let Some(full) = full_rect {
+        let mut trial = *cv;
+        craft::behavior::canvas::zoom::fit_rect(&mut trial, full, full.size(), ppp, margin, scheme);
+        if infinite {
+            *cv = trial;
+            return true;
+        }
+        let screen = trial.rect.expand(1.0);
+        let corners = [
+            craft_geom::Point::new(full.x0, full.y0),
+            craft_geom::Point::new(full.x1, full.y0),
+            craft_geom::Point::new(full.x1, full.y1),
+            craft_geom::Point::new(full.x0, full.y1),
+        ];
+        if corners.iter().all(|&p| screen.contains(trial.to_screen(p))) {
+            *cv = trial;
+            return true;
+        }
+    }
+    let bounded = app.session.documents().get(win.0).and_then(|st| {
+        craft_geom::union_opt(st.doc.on_canvas_art_bounds(), st.doc.on_canvas_artboard_bounds()).or_else(|| st.doc.artboards.first().map(|a| a.rect))
+    });
+    if let Some(rect) = bounded {
+        craft::behavior::canvas::zoom::fit_rect(cv, rect, rect.size(), ppp, margin, scheme);
+        return true;
+    }
+    false
 }
 
 impl VectorcraftApp {
@@ -249,6 +292,7 @@ impl VectorcraftApp {
     pub(crate) fn settle_window_ppi(&mut self, w: crate::doc_windows::Win, keep: bool) {
         let on = self.session.prefs.display_print_size;
         let now = self.window_ppi(w);
+        let is_large = self.session.documents().get(w.0).is_some_and(|d| d.doc.is_large_canvas());
         let reading = crate::doc_windows::screen_ppi(self, w).unwrap_or(self.services.screen_ppi);
         let canvas = self.canvas_of(Some(w));
         let Some(v) = crate::doc_windows::view_mut(self, w) else { return };
@@ -282,7 +326,7 @@ impl VectorcraftApp {
             v.shown_ppi.get_or_insert(now);
             return;
         };
-        let fitted = v.fit_zoom == Some(v.zoom);
+        let fitted = v.fit_zoom.is_some_and(|zoom| v.has_zoom(zoom));
         let before = match v.shown_ppi {
             _ if fitted && v.fit_unread => None,
             Some(crate::ScreenPpi::Read(before)) => Some(before),
@@ -294,7 +338,7 @@ impl VectorcraftApp {
             && before != after
             && let (Some(b), Some(a)) = (crate::state::print_ppi(on, before), crate::state::print_ppi(on, after))
         {
-            v.zoom = canvas.clamp_zoom(v.zoom * a / b);
+            v.zoom = canvas.clamp_zoom_for(v.zoom * a / b, is_large);
         }
         v.shown_ppi = Some(now);
     }
@@ -383,7 +427,21 @@ impl VectorcraftApp {
         };
         let (scaling, ppp) = (self.ui_scaling(), ctx.pixels_per_point());
         self.before_view_command(win, command);
-        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), self.canvas_of(Some(win)));
+        let canvas = self.canvas_of(Some(win));
+        let large = !canvas.is_infinite() && self.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), canvas, large);
+        if command == ViewCommands::FitOnScreen {
+            let Some(before) = self.view().copied() else { return };
+            let mut cv = before.canvas(scaling, before.rect);
+            if fit_all_in_window(self, win, &mut cv, ppp, &scheme) {
+                if let Some(v) = self.view_mut() {
+                    v.set_canvas(&cv, scaling);
+                }
+                self.after_view_command(win, command);
+                self.ease_view(before);
+            }
+            return;
+        }
         let target = crate::canvas::view_target(self, win, &scheme);
         let Some(v) = self.view_mut() else { return };
         let before = *v;
@@ -415,11 +473,24 @@ impl VectorcraftApp {
         }
     }
 
-    pub fn view_info(&self) -> ViewInfo {
+    /// [`Self::view_info`] with the zoom and the screen of `view`, the canvas's view in a pass whose zoom or pan the
+    /// active view does not have yet.
+    pub(crate) fn view_info_on(&self, view: &CanvasView) -> ViewInfo {
         ViewInfo {
-            // The tools measure their tolerances and widgets in the interface's points.
-            zoom: self.view().map_or(1.0, |v| v.zoom / f64::from(self.ui_scaling())),
+            zoom: view.zoom,
+            screen: Some(self.screen_frame_of(view)),
+            ruler_ticks: crate::canvas::rulers::video_ticks(self, view.zoom),
+            ..self.view_info()
+        }
+    }
+
+    pub fn view_info(&self) -> ViewInfo {
+        // The tools measure their tolerances and widgets in the interface's points.
+        let zoom = self.view().map_or(1.0, |v| v.zoom / f64::from(self.ui_scaling()));
+        ViewInfo {
+            zoom,
             outline: self.outline_view(),
+            show_artboards: self.ui.view.artboards,
             smart_guides: self.ui.view.smart_guides,
             guides: self.ui.view.guides_shown(),
             hide_templates: !self.ui.view.templates,
@@ -435,6 +506,7 @@ impl VectorcraftApp {
             shape_widgets: self.ui.view.shape_widgets,
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
+            ruler_ticks: crate::canvas::rulers::video_ticks(self, zoom),
             precise: self.precise_cursors(),
             // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
             // handle.
@@ -471,29 +543,47 @@ impl VectorcraftApp {
 }
 
 impl VectorcraftApp {
-    /// The selection's bounding box, rotated with rotated objects, around what the canvas shows
-    /// ([`Session::shown_box`]); with
+    /// The selection's bounding box, rotated with rotated objects unless Keep Bounding Box Square to
+    /// the Page is on, around what the canvas shows ([`Session::shown_box`]); with
     /// anchors selected with Direct Selection, the box around them and any whole objects, square to the page, which
     /// `object.setBounds` then edits (#1824). The canvas and the Rotate field read it every
     /// frame: it is measured once per revision.
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
         let st = self.session.active()?;
         let measure = self.session.bounds_measure();
-        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        let measured_for = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        let key = (measured_for, self.session.prefs.bounding_box_stays_square);
         if let Some((k, b)) = self.canvas.selection_box
             && k == key
         {
             return b;
         }
-        let anchors = (!st.selection.anchors.is_empty())
-            .then(|| vectorcraft_effects::preview::anchor_bounds_with(&st.selection, &shown_selection(&st.doc, &st.selection), measure))
-            .flatten();
-        let b = match anchors {
+        let b = match vectorcraft_effects::preview::drawn_anchor_bounds_with(&st.selection, &st.doc, measure) {
             Some(r) => Some(vectorcraft_doc::OrientedBox::aligned(r)),
             None => self.session.shown_box(&st.selection.objects),
         };
         self.canvas.selection_box = Some((key, b));
         b
+    }
+
+    /// The angle the selected objects keep after a rotation, which the Rotate fields show and set: that
+    /// of [`Self::selection_box`], also while Keep Bounding Box Square to the Page draws the box square
+    /// to the page.
+    pub(crate) fn selection_angle(&mut self) -> f64 {
+        if !self.session.prefs.bounding_box_stays_square {
+            return self.selection_box().map_or(0.0, |b| b.angle);
+        }
+        let Some(st) = self.session.active() else { return 0.0 };
+        let key = (st.uid, st.revision);
+        if let Some((k, angle)) = self.canvas.selection_angle
+            && k == key
+        {
+            return angle;
+        }
+        let shown = vectorcraft_doc::hit::drawn_document(&st.doc, st.selection.objects.iter().copied());
+        let angle = st.selection.box_angle(&shown);
+        self.canvas.selection_angle = Some((key, angle));
+        angle
     }
 
     /// The selection's page-aligned box for X, Y, W and H and the Info panel. Its reference
@@ -521,7 +611,13 @@ impl VectorcraftApp {
     /// square to the page: measured once per revision, as the canvas reads it every frame (a traced
     /// photo selects a group of hundreds of thousands of paths).
     pub fn selection_bounds(&mut self) -> Option<craft_geom::Rect> {
-        let st = self.session.active()?;
+        self.selection_bounds_of(self.session.active_index()?)
+    }
+
+    /// [`Self::selection_bounds`] for the document at `index`. The canvas keeps the last one measured; a pane of a
+    /// document that is not current brings its own ([`crate::canvas::marks::PaneMemos`]).
+    pub(crate) fn selection_bounds_of(&mut self, index: usize) -> Option<craft_geom::Rect> {
+        let st = self.session.documents().get(index)?;
         let key = (st.uid, st.revision);
         if let Some((k, b)) = self.canvas.selection_bounds
             && k == key

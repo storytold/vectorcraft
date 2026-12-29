@@ -117,7 +117,7 @@
 pub(crate) mod edit_tab;
 #[cfg(test)]
 pub(crate) mod fixture;
-mod prominent;
+use vectorcraft_ui_dialogs::recolor::prominent;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -154,7 +154,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Model;
 use vectorcraft_color::harmony::{self, Harmony, move_on_wheel};
-use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method};
+use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method, unrounded};
 use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
@@ -190,7 +190,8 @@ const REDUCED: &str = "__reduced";
 const RESTART: &str = "__restartHistory";
 
 const CMD: &str = "recolor.apply";
-const PRESETS: [&str; 5] = ["Custom", "1 Color Job", "2 Color Job", "3 Color Job", "Color Library"];
+const PRESETS: [&str; 5] =
+    [tl_later!("Custom"), tl_later!("1 Color Job"), tl_later!("2 Color Job"), tl_later!("3 Color Job"), tl_later!("Color Library")];
 /// The color modes of the sliders under the rows; a row whose new color is a spot color of the
 /// library also has Tint.
 const SLIDER_MODES: [ColorPanelMode; 4] =
@@ -199,7 +200,7 @@ const SLIDER_MODES: [ColorPanelMode; 4] =
 const TRACK_STOPS: usize = 7;
 /// The `sliderMode` of the Edit tab's Global Adjust sliders, and the menu's name for it.
 const GLOBAL: &str = "global";
-const GLOBAL_ADJUST: &str = "Global Adjust";
+const GLOBAL_ADJUST: &str = tl_later!("Global Adjust");
 /// The `globalAdjust` field's keys (and `recolor.apply`'s), in the order of the sliders.
 const ADJUSTS: [&str; 4] = ["saturation", "brightness", "temperature", "luminosity"];
 /// The slider values last shown: `{row, key, mode, v}` (HSB keeps its hue at no saturation).
@@ -1071,7 +1072,7 @@ const THEME_DONE: &str = "__themePicked";
 /// When the picks of the Color Theme Picker changed, give the rows that aren't excluded and hold
 /// current colors or were added on the Edit tab the palette of the art picked (`recolor.pickTheme`, as many colors as those
 /// rows), in row order; with fewer colors than rows, the colors repeat. Picks that touch no art
-/// leave the rows as they are.
+/// leave the rows as they are. Template layers that View > Hide Template hides are not read.
 fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     let picks = d.fields.get(THEME_PICKS).cloned().unwrap_or(Value::Null);
     if !picks.as_array().is_some_and(|a| !a.is_empty()) || d.fields.get(THEME_DONE) == Some(&picks) {
@@ -1085,7 +1086,8 @@ fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     }
     // The art as it is, not as the preview shows it; the preview runs again afterwards.
     cancel_preview(app);
-    let colors = match app.session.execute("recolor.pickTheme", &json!({"picks": picks, "colors": active.len().min(64)})) {
+    let params = json!({"picks": picks, "colors": active.len().min(64), "hideTemplates": !app.ui.view.templates});
+    let colors = match app.session.execute("recolor.pickTheme", &params) {
         Ok(r) => {
             if r["clipWorkLimited"].as_bool() == Some(true) {
                 app.status(crate::i18n::msg(tl!("Color theme is incomplete because the clipping work limit was reached")));
@@ -1506,7 +1508,7 @@ impl Steps {
             };
         }
         // The rows hold no slider edit or drag, and the selection keeps to them.
-        for k in [COMPS, DRAG, CHANNEL_GESTURE, CHANNEL_CANCEL] {
+        for k in [COMPS, DRAG, DRAGGED, CHANNEL_GESTURE, CHANNEL_CANCEL] {
             d.fields.remove(k);
         }
         let n = rows(d).len();
@@ -1634,8 +1636,13 @@ impl Work {
         let d = &mut self.fields;
         if let Some(before) = filed.edited {
             let mut rs = rows(d);
+            // Rows read from the art again since the drag's move are not the drag's.
+            let dragged = d.fields.get(DRAGGED).and_then(Value::as_array) == Some(&rs);
             snap(app, d, &mut rs);
             keep_tints(&before, &mut rs);
+            if dragged {
+                d.fields.insert(DRAGGED.into(), Value::Array(rs.clone()));
+            }
             d.fields.insert("rows".into(), Value::Array(rs));
         }
         sync_weights(app, d);
@@ -1688,6 +1695,7 @@ fn pick_library(app: &mut VectorcraftApp, opening: Arc<()>) {
                 }
             });
         }
+        crate::panels::library_panel::show_load_notes(app, &r);
         Ok(r)
     });
 }
@@ -1771,11 +1779,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 return;
             }
             // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB
-            // keeps the model of the row's new colour (CMYK in a CMYK document); inks or Lab values the picker's
-            // fields answered stay as they are, in their own model.
-            let picked = crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]);
+            // keeps the model of the row's new colour (CMYK in a CMYK document, through its CMYK profile); inks or
+            // Lab values the picker's fields answered stay as they are, in their own model.
             let was = rows(&d.fields).get(row).and_then(to_color);
-            let in_model = exact.unwrap_or_else(|| was.map_or(picked, |was| keep_model(was, picked)));
+            let in_model = exact.unwrap_or_else(|| in_row_model(was, [c.r, c.g, c.b]));
             // A colour picked from a global or spot swatch is that swatch, in its own colour model; one
             // picked from another swatch takes the row's swatch away.
             match d.picked_swatch.take().filter(|(r, _)| *r == row) {
@@ -2238,6 +2245,8 @@ impl StackDialog for RecolorDialog {
         Some(Value::Object(self.fields.fields.iter().filter(|(k, _)| !k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())).collect()))
     }
 
+    super::batch::sets_all_or_none!(fields);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         self.set_field(field, value)
     }
@@ -2320,25 +2329,26 @@ fn toggle_field(ui: &mut Ui, d: &mut Fields, key: &str, label: &'static str, ico
     }
 }
 
+/// The Assign and Edit tabs; a pick writes `tab`.
+fn tab_row(ui: &mut Ui, d: &mut Fields) {
+    let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
+    let tabs = [0usize, 1];
+    let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
+    let shown = usize::from(d.str("tab") == "edit");
+    let strip = TabStrip::new(tl!(TITLE))
+        .kind(TabKind::Text)
+        .shown(shown)
+        .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
+    if let Some(k) = crate::tab_picks::picked_tab(strip, Some(&shown)) {
+        d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
+    }
+}
+
 /// The toolbar: the Assign and Edit tabs, the Color Theme Picker, Undo Changes and Redo Changes
 /// (`can` says whether each has a step), Show Color Groups and the preset menu.
 fn toolbar(ui: &mut Ui, d: &mut Fields, feed: &Feed, filed: &mut Filed, (can_undo, can_redo): (bool, bool)) {
     Row::new().show(ui, |ui, _| {
-        let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
-        let tabs = [0usize, 1];
-        let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
-        let shown = usize::from(d.str("tab") == "edit");
-        let strip = TabStrip::new(tl!(TITLE))
-            .kind(TabKind::Text)
-            .shown(shown)
-            .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
-        for event in strip.response.events {
-            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                && let Some(&k) = keys.last()
-            {
-                d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
-            }
-        }
+        tab_row(ui, d);
         toggle_field(ui, d, THEME_PICKER, tl!("Color Theme Picker"), "pipette", true);
         if IconButton::new(IconId::new("undo-2")).label(tl!("Undo Changes")).enabled(can_undo).show(ui).clicked() {
             filed.step = Some(true);
@@ -2347,7 +2357,7 @@ fn toolbar(ui: &mut Ui, d: &mut Fields, feed: &Feed, filed: &mut Filed, (can_und
             filed.step = Some(false);
         }
         toggle_field(ui, d, GROUP_STORAGE, tl!("Show Color Groups"), "library", true);
-        let presets: Vec<Entry<usize>> = PRESETS.iter().enumerate().map(|(i, p)| Entry::new(i, Label::from(*p))).collect();
+        let presets: Vec<Entry<usize>> = PRESETS.iter().enumerate().map(|(i, p)| Entry::new(i, tl!(*p))).collect();
         if let Some(&i) = Select::new(tl!("Preset:"), Bind::given(preset_of(d)), &presets).show(ui).events.committed() {
             set_preset(d, i, feed.first_library.as_deref());
         }
@@ -2380,6 +2390,32 @@ fn set_preset(d: &mut Fields, i: usize, first_library: Option<&str>) {
 /// `c` as the hex field's value.
 fn hex_rgba(c: &Color) -> Rgba {
     Rgba::from_hex(&c.to_hex()).unwrap_or(Rgba::rgb(0, 0, 0))
+}
+
+/// The color that shows as display sRGB `shown`, in the color model of `was`, the new color of its row (RGB for a row
+/// without one). A CMYK row takes the inks of the active CMYK profile, which the row shows its inks through.
+fn in_row_model(was: Option<Color>, shown: [f32; 3]) -> Color {
+    let profiles = vectorcraft_color::cms::active();
+    if was.is_some_and(|was| was.model() == Model::Cmyk) {
+        let [c, m, y, k] = profiles.srgb_to_cmyk(shown.map(|v| v.clamp(0.0, 1.0)), profiles.settings().intent);
+        return Color::Cmyk { c, m, y, k };
+    }
+    let picked = crate::screen_color::sampled(&profiles, shown);
+    was.map_or(picked, |was| keep_model(was, picked))
+}
+
+/// The new color of a row that has `was` once the hex field holds `typed`, a display color: in the row's color model, and
+/// `was` itself while the field shows it as `typed`.
+fn typed_hex(was: Color, typed: Rgba) -> Color {
+    let Rgba([red, green, blue, _]) = typed;
+    let shown = [red, green, blue].map(|v| f32::from(v) / 255.0);
+    if hex_rgba(&was) == typed {
+        was
+    } else if was.model() == Model::Cmyk {
+        in_row_model(Some(was), shown)
+    } else {
+        was.showing(shown)
+    }
 }
 
 /// The colors side by side across `rect`, each an equal part of it.
@@ -2524,9 +2560,8 @@ fn assign_tab(
             RowEdit::Hex(i, c) => {
                 if let Some(r) = rows.get_mut(i) {
                     // The field shows and takes display colors, and the row keeps its color model.
-                    let Rgba([red, green, blue, _]) = c;
                     let to = to_color(r).unwrap_or_default();
-                    set_to(r, &to.showing([red, green, blue].map(|v| f32::from(v) / 255.0)));
+                    set_to(r, &typed_hex(to, c));
                     changed = true;
                 }
             }
@@ -2611,7 +2646,7 @@ fn assign_tab(
     let row = first_selected(d, rows);
     changed |= sliders(ui, feed, d, rows, row);
     Row::new().show(ui, |ui, _| {
-        let methods: Vec<Entry<usize>> = Method::ALL.iter().enumerate().map(|(i, m)| Entry::new(i, Label::from(m.label()))).collect();
+        let methods: Vec<Entry<usize>> = Method::ALL.iter().enumerate().map(|(i, m)| Entry::new(i, tl!(m.label()))).collect();
         let method = Method::parse(&d.str("method")).unwrap_or_default();
         let at = Method::ALL.iter().position(|m| m.id() == method.id()).unwrap_or(0);
         if let Some(&i) = Select::new(tl!("Method:"), Bind::given(at), &methods).show(ui).events.committed()
@@ -2771,11 +2806,12 @@ fn channels(mode: ColorPanelMode) -> &'static [(&'static str, f64, f64, ChannelU
     }
 }
 
-/// `c`'s values in `mode` (HSB °/%/% and RGB 0 to 255 of the working RGB, CMYK %, Lab L*a*b*).
+/// `c`'s values in `mode` (HSB °/%/% and RGB 0 to 255 of the working RGB, CMYK % through the color settings, Lab
+/// L*a*b*).
 fn values_in(mode: ColorPanelMode, c: &Color) -> Vec<f32> {
     match mode {
         ColorPanelMode::RgbSliders => working_rgb(c).iter().map(|v| (v * 255.0).clamp(0.0, 255.0)).collect(),
-        ColorPanelMode::CmykSliders => c.to_cmyk().iter().map(|v| v * 100.0).collect(),
+        ColorPanelMode::CmykSliders => c.inks().iter().map(|v| v * 100.0).collect(),
         ColorPanelMode::LabSliders => {
             let l = c.to_lab();
             vec![l.l, l.a, l.b]
@@ -2915,7 +2951,8 @@ fn link_rewritten(app: &VectorcraftApp, links: &RowLinks, w: &vectorcraft_color:
 /// The names of the color group's global swatches that OK's rewrite (`groupColors` of
 /// [`apply_params`]) gives a color other than their own, as `recolor.apply` reads it: each color
 /// takes the Global Adjust and, with Limit to Library, the library's nearest color (`palette`);
-/// `"keep"` and a removed color give none. Art whose row picked such a swatch links nothing.
+/// `"keep"`, the key of the swatch's own color and a removed color give none. Art whose row picked
+/// such a swatch links nothing.
 fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vectorcraft_color::recolor::Palette>) -> Vec<String> {
     let p = apply_params(d);
     let (Some(group), Some(colors)) = (p["group"].as_str(), p["groupColors"].as_array()) else { return Vec::new() };
@@ -2928,7 +2965,7 @@ fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vecto
         .zip(colors)
         .filter(|((w, own), v)| {
             let new = color_value(v).filter(|_| v.as_str() != Some("keep")).map(|c| adjust.apply(c));
-            let new = new.map(|c| palette.map_or(c, |pl| pl.nearest(c)));
+            let new = new.map(|c| unrounded(palette.map_or(c, |pl| pl.nearest(c)), *own));
             w.global && !w.is_reserved() && new.is_some_and(|c| doc.linked_color(c, w.spot) != doc.linked_color(*own, w.spot))
         })
         .map(|((w, _), _)| w.name.clone())
@@ -3081,14 +3118,14 @@ impl SliderTarget {
 fn mode_menu(ui: &mut Ui, d: &mut Fields, target: &SliderTarget, global: bool) {
     let mut modes: Vec<(&'static str, &'static str)> = SLIDER_MODES.iter().map(|m| (mode_id(*m), mode_label(*m))).collect();
     if target.spot.is_some() {
-        modes.push(("tint", "Tint"));
+        modes.push(("tint", tl_later!("Tint")));
     }
     if global {
         modes.push((GLOBAL, GLOBAL_ADJUST));
     }
     let current = if global && d.str("sliderMode") == GLOBAL { GLOBAL } else { target.mode(d).map_or("tint", mode_id) };
     let at = modes.iter().position(|(id, _)| *id == current).unwrap_or(0);
-    let entries: Vec<Entry<usize>> = modes.iter().enumerate().map(|(i, (_, label))| Entry::new(i, Label::from(*label))).collect();
+    let entries: Vec<Entry<usize>> = modes.iter().enumerate().map(|(i, (_, label))| Entry::new(i, tl!(*label))).collect();
     let chosen = Select::new(tl!("Color Mode:"), Bind::given(at), &entries).enabled(target.color.is_some() || global).show(ui);
     if let Some((id, _)) = chosen.events.committed().and_then(|i| modes.get(*i)) {
         d.fields.insert("sliderMode".into(), json!(id));
@@ -3411,6 +3448,8 @@ fn move_color(rows: &mut [Value], i: usize, hsb: [f32; 3], linked: bool) {
 
 /// The rows when a drag on the Edit tab's wheel started.
 const DRAG: &str = "__drag";
+/// The rows as that drag's last move left them, limited to the library.
+const DRAGGED: &str = "__dragged";
 
 /// The field of the Edit tab's wheel tools: `add` (Add Color) or `remove` (Remove Color).
 const WHEEL_TOOL: &str = "wheelTool";
@@ -3435,7 +3474,7 @@ fn added_color(base: Option<Color>, h: f32, t: f32, segmented: bool, radius: Dis
         DiscRadius::Brightness => [h, s, t],
         _ => [h, t, v],
     };
-    Color::from_display_rgb_in(hsb_to_rgb(hsb), base.map_or(Model::Rgb, |b| b.model()))
+    base.unwrap_or(Color::BLACK).changed_to(hsb_to_rgb(hsb))
 }
 
 /// Add new color `c` as a row with no current colors, marked `added`, after the others. Returns
@@ -3676,7 +3715,7 @@ fn apply_rule(rows: &mut [Value], rule: Harmony, base: usize, b: Color, active: 
     let order = std::iter::once(base).chain(active.iter().copied().filter(|i| *i != base));
     for (n, i) in order.enumerate() {
         let old = to_color(&rows[i]).unwrap_or(b);
-        let c = keep_model(old, colors[n % colors.len()]);
+        let c = colors[n % colors.len()].in_model_separated(old.model());
         if key(&c) != rows[i]["to"] {
             set_to(&mut rows[i], &c);
         }
@@ -3688,6 +3727,19 @@ mod tests {
     use super::fixture::Recolor;
     use super::*;
     use vectorcraft_engine::Session;
+
+    include!("../tests/support/dialogs/recolor/tests.rs");
+
+    /// In a row too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+    #[test]
+    fn the_more_tabs_menu_opens_the_edit_tab() {
+        let fields = std::rc::Rc::new(RefCell::new(Fields::new(json!({"tab": "assign"}))));
+        let drawn = std::rc::Rc::clone(&fields);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| tab_row(ui, &mut drawn.borrow_mut()));
+        panel.pick_hidden_tab("Edit");
+        assert_eq!(fields.borrow().str("tab"), "edit");
+    }
 
     fn real_key(rc: &mut Recolor, key: egui::Key) {
         for pressed in [true, false] {
@@ -4069,33 +4121,18 @@ mod tests {
         ]
     }
 
-    /// An app with a new `width` by 100 document.
-    fn app(width: u32) -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": width, "height": 100})).unwrap();
-        app
-    }
-
-    /// Recolor Artwork opened on `app` with `params`.
-    fn opened(app: VectorcraftApp, params: Value) -> Recolor {
-        let rc = Recolor::new(app);
-        rc.app().run("ui.recolorDialog", params).unwrap();
-        rc
-    }
-
-    fn two_red_drawings() -> (Recolor, u64, u64) {
+    /// A refused batch leaves out a choice that the dialog did not have yet.
+    #[test]
+    fn a_refused_batch_adds_no_slider_mode() {
         let mut app = app(120);
-        let opening = square(&mut app, 10.0, "#ff0000");
-        app.run("select.set", json!({"ids": [opening]})).unwrap();
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        let other = square(&mut app, 60.0, "#ff0000");
-        app.run("select.set", json!({"ids": [other]})).unwrap();
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        let mut rc = opened(app, json!({}));
-        rc.set("method", json!(Method::Exact.id())).unwrap();
-        rc.frame();
-        rc.set("rows", json!([{"from": ["rgb 255 0 0"], "to": "rgb 0 255 0"}])).unwrap();
-        (rc, opening, other)
+        square(&mut app, 10.0, "#ff0000");
+        app.run("select.all", json!({})).unwrap();
+        let rc = opened(app, json!({}));
+        let before = rc.fields().fields;
+        assert!(!before.contains_key("sliderMode"));
+        let batch = [("sliderMode", json!("cmyk")), ("noSuchField", json!(1))];
+        rc.with_dialog(|_, dialog| crate::dialogs::batch::refused(dialog, &batch)).unwrap();
+        assert_eq!(rc.fields().fields, before);
     }
 
     #[test]
@@ -4111,6 +4148,18 @@ mod tests {
         let selected = rc.fields().str("limitTo");
         assert!(!selected.is_empty(), "Other Library selects the imported library");
         assert!(swatchlib::limit_palette(&rc.app().session, &selected).is_some());
+    }
+
+    #[test]
+    fn other_library_shows_the_import_notes_of_the_document_it_loads() {
+        let (mut rc, _, _) = two_red_drawings();
+        let picker = crate::tests::picks::scripted(&mut rc.app());
+        rc.settled().click_label("Other Library…").frame();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="10" height="10"/><foreignObject width="50" height="50"><p xmlns="http://www.w3.org/1999/xhtml">Hi</p></foreignObject></svg>"##;
+        picker.answer_contents(&[("Kit.svg", svg)]);
+        crate::file_asks::poll(&mut rc.app());
+        let note = "1 object with HTML content (foreignObject) was left out";
+        assert_eq!(rc.app().ui.status, crate::io::opened_with_notes(1, note));
     }
 
     #[test]
@@ -4142,26 +4191,6 @@ mod tests {
         assert_eq!(fill_hex(&rc, opening), "#ff0000");
         rc.confirm().unwrap();
         assert_eq!(fill_hex(&rc, opening), "#00ff00");
-    }
-
-    #[test]
-    fn recolor_cancel_leaves_the_other_drawings_pending_edit() {
-        let (mut rc, opening, other) = two_red_drawings();
-        rc.frame();
-        assert_eq!(fill_hex(&rc, opening), "#00ff00");
-        {
-            let mut app = rc.app();
-            app.run("document.activate", json!({"index": 1})).unwrap();
-            app.session.begin_interaction("Other edit").unwrap();
-            app.session.preview("paint.setFill", &json!({"ids": [other], "color": "#0000ff"})).unwrap();
-        }
-        rc.cancel();
-
-        assert!(rc.app().session.in_interaction(), "Cancel preserves the other drawing's pending edit");
-        assert_eq!(fill_hex(&rc, other), "#0000ff");
-        rc.app().session.commit_interaction().unwrap();
-        rc.app().run("document.activate", json!({"index": 0})).unwrap();
-        assert_eq!(fill_hex(&rc, opening), "#ff0000");
     }
 
     #[test]
@@ -4543,6 +4572,22 @@ mod tests {
         assert_eq!([&r[0]["to"], &r[1]["to"], &r[2]["to"]], ["rgb 255 0 0", "rgb 0 255 0", "rgb 0 0 255"]);
     }
 
+    /// The CMYK sliders and a harmony rule on a CMYK row give an RGB color the inks of the color settings; a CMYK color
+    /// shows its own.
+    #[test]
+    fn rgb_colors_take_the_inks_of_the_color_settings() {
+        let shown = |c: Color| values_in(ColorPanelMode::CmykSliders, &c);
+        let green = Color::rgb(0.0, 1.0, 0.0);
+        assert_ne!(green.separated(), keep_model(Color::cmyk(0.0, 0.0, 0.0, 1.0), green), "not by the profile-free formula");
+        assert_eq!(shown(green), green.inks().map(|v| v * 100.0));
+        assert_eq!(shown(Color::cmyk(0.5, 0.25, 0.0, 1.0)), [50.0, 25.0, 0.0, 100.0]);
+        let mut r = rows();
+        r[1]["to"] = json!("cmyk 0 0 0 100");
+        apply_rule(&mut r, Harmony::Triad, 0, Color::rgb(1.0, 0.0, 0.0), &[0, 1, 2]);
+        assert_eq!(r[1]["to"], key(&green.separated()));
+        assert_eq!(r[2]["to"], "rgb 0 0 255");
+    }
+
     /// The base color is the row marked `base`, else the first row shown; Set As Base Color moves the
     /// mark, and does nothing for the base row already or a row the Edit tab doesn't show.
     #[test]
@@ -4593,6 +4638,7 @@ mod tests {
         assert_eq!((t[0][TIE].clone(), t[2][FOLLOWS].clone()), (json!(1), json!(1)), "its follower follows the row merged into: {t:?}");
         let before = r.clone();
         let mut shuffled: Vec<Value> = r.iter().map(without_marks).collect();
+        assert_eq!(shuffled.len(), 4);
         assert!(shuffled.iter().all(|x| x.get(BASE).is_none()));
         keep_marks(&before, &mut shuffled);
         assert_eq!(shuffled, before);
@@ -4602,7 +4648,10 @@ mod tests {
         let mut d = Fields::new(json!({}));
         d.fields.insert("rows".into(), json!(before));
         d.fields.insert("__art".into(), json!(true));
-        assert!(apply_params(&d)["map"].as_array().unwrap().iter().all(|x| x.get(BASE).is_none()));
+        let applied = apply_params(&d);
+        let map = applied["map"].as_array().unwrap();
+        assert_eq!(map.len(), 4);
+        assert!(map.iter().all(|x| x.get(BASE).is_none()));
     }
 
     /// A color added on a marker's line moves with that marker when the colors are unlinked; it
@@ -5097,6 +5146,46 @@ mod tests {
         }
     }
 
+    /// In a CMYK drawing with an assigned CMYK profile, a color picked in a row's Color Picker and one typed in its hex
+    /// field become that profile's inks for it: the row then shows the color as given. The hex the row shows already
+    /// leaves its inks alone.
+    #[test]
+    fn a_cmyk_row_takes_the_inks_of_its_drawings_profile() {
+        use craft::color_ui::ui::ColorPickerDialog;
+        use vectorcraft_color::cms;
+
+        if !crate::testing::in_own_process("dialogs::recolor::tests::a_cmyk_row_takes_the_inks_of_its_drawings_profile") {
+            return;
+        }
+        let mut app = app(100);
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+        square(&mut app, 10.0, "#808080");
+        app.run("select.all", json!({})).unwrap();
+        let mut rc = opened(app, json!({"colors": [{"c": 0, "m": 60, "y": 20, "k": 10}]}));
+        rc.set("method", json!(Method::Exact.id())).unwrap();
+        rc.settled();
+        let opened_on = to_color(&rc.rows()[0]).expect("a new color");
+        assert_eq!(typed_hex(opened_on, hex_rgba(&opened_on)), opened_on, "the hex the field shows keeps the inks");
+
+        let shows = |rc: &Recolor, want: [u8; 3], how: &str| {
+            let to = to_color(&rc.rows()[0]).expect("a new color");
+            assert!(matches!(to, Color::Cmyk { .. }), "{how}: {to:?}");
+            let [r, g, b, _] = to.to_rgba8(1.0);
+            let off = [r.abs_diff(want[0]), g.abs_diff(want[1]), b.abs_diff(want[2])];
+            assert!(off.iter().max() <= Some(&3), "{how}: {to:?} shows {:?}, not {want:?}", [r, g, b]);
+        };
+        rc.type_into("Color 1", "8a9a78").settled();
+        shows(&rc, [0x8a, 0x9a, 0x78], "typed");
+
+        rc.double_click(&format!("{} 1", tl!("New"))).frame();
+        let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().expect("a double-click opens the Color Picker");
+        rc.host(|host, ctx| host.set_json_field(ctx, id, "color", json!("#b08a80"))).unwrap().unwrap();
+        rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+        rc.frame().frame();
+        shows(&rc, [0xb0, 0x8a, 0x80], "picked");
+    }
+
     /// An excluded row keeps its picked spot swatch and tint, but `recolor.apply` skips its art, so
     /// the row offers no Tint slider.
     #[test]
@@ -5568,21 +5657,6 @@ mod tests {
         }
     }
 
-    /// A 15 pt square at (`x`, 10) filled with `fill`, without a stroke.
-    fn square(app: &mut VectorcraftApp, x: f64, fill: &str) -> u64 {
-        let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 15, "height": 15})).unwrap()["id"].as_u64().unwrap();
-        app.run("paint.setFill", json!({"ids": [id], "color": fill})).unwrap();
-        app.run("paint.setStroke", json!({"ids": [id], "none": true})).unwrap();
-        id
-    }
-
-    /// The fill of object `id`, as hex.
-    fn fill_hex(rc: &Recolor, id: u64) -> String {
-        let app = rc.app();
-        let doc = &app.session.doc().unwrap().doc;
-        doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill().and_then(|f| f.paint.color()).unwrap().to_hex()
-    }
-
     /// Red and blue squares selected, and green and yellow squares beside them; Recolor Artwork
     /// open on the selection with the Exact method, one frame drawn.
     fn theme_setup() -> (Recolor, [u64; 2]) {
@@ -5635,6 +5709,40 @@ mod tests {
         rc.confirm().unwrap();
         assert_eq!(fills(&rc), ("#ff0000".into(), "#0000ff".into()), "the excluded row kept red");
         assert_eq!(undo_len(&rc.app()), undo, "the art is unchanged: no undo step");
+    }
+
+    /// The Color Theme Picker reads the art of a template layer while the view shows template
+    /// layers, and the art under it while View > Hide Template hides them.
+    #[test]
+    fn theme_picks_follow_hide_template() {
+        for (shown, color) in [(true, "rgb 255 0 255"), (false, "rgb 0 255 0")] {
+            let mut app = app(300);
+            let art = [square(&mut app, 10.0, "#ff0000"), square(&mut app, 40.0, "#0000ff")];
+            square(&mut app, 100.0, "#00ff00");
+            app.session
+                .edit("test", |d, _| {
+                    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 10.0, 115.0, 25.0));
+                    let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 1.0));
+                    let look = vectorcraft_doc::Appearance::basic(fill, vectorcraft_color::Paint::None, 0.0);
+                    let magenta = vectorcraft_doc::Node::path(d.alloc_id(), square, look);
+                    let mut layer = vectorcraft_doc::Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+                    if let vectorcraft_doc::NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                        *template = true;
+                        children.push(Arc::new(magenta));
+                    }
+                    d.insert(None, usize::MAX, layer)?;
+                    Ok(())
+                })
+                .unwrap();
+            app.ui.view.templates = shown;
+            app.run("select.set", json!({"ids": art})).unwrap();
+            let mut rc = opened(app, json!({}));
+            rc.set("method", json!(Method::Exact.id())).unwrap();
+            rc.frame();
+            rc.set(THEME_PICKS, json!([{"at": [107, 17]}])).unwrap();
+            rc.frame();
+            assert_eq!(new_colors(&rc), [json!(color), json!(color)], "template layers shown: {shown}");
+        }
     }
 
     /// The Color Theme Picker gives its colors only to the rows that hold current colors: a row
@@ -6838,22 +6946,5 @@ mod tests {
         rc.set(GROUP_STORAGE, json!(false)).unwrap();
         rc.settled();
         assert!(rc.by_label(tl!("Color Groups")).is_none(), "and hides with `groupStorage`");
-    }
-
-    /// `ui.recolorDialog` opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
-    #[test]
-    fn params_text_names_the_dialog_key_ui_inspect_lists() {
-        const COMMAND: &str = "ui.recolorDialog";
-        let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
-        let mut app = app(120);
-        let red = square(&mut app, 10.0, "#ff0000");
-        app.run("select.set", json!({"ids": [red]})).unwrap();
-        let rc = opened(app, json!({}));
-        let app = rc.app();
-        let ctx = app.ui_ctx.clone().unwrap();
-        let ui = crate::control::inspect(&app, &ctx);
-        let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
-        assert_eq!(key, KIND);
-        assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
     }
 }

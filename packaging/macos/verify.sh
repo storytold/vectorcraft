@@ -186,6 +186,7 @@ for app_bundle in "$WORK/dmg"/*.app; do
     echo "error: $(basename "$app_bundle") has no executables in Contents/MacOS" >&2
     exit 1
   fi
+  bash "$ROOT/packaging/macos/scripting.sh" check "$app_bundle"
 done
 if [[ "$app_found" = 0 ]]; then
   echo "error: $(basename "$DMG") has no .app bundle" >&2

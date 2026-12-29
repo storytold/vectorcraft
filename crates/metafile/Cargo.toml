@@ -15,12 +15,18 @@ vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
+# CMYK images in the colors the canvas shows.
+vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
-craft-metafile = { workspace = true, features = ["write"] }
+craft-metafile = { workspace = true, features = ["clip-ops", "write"] }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
 
 [dev-dependencies]
+# The tests set how much memory is free (`source::with_free`).
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine).
-vectorcraft-text = { workspace = true, features = ["bundled-fonts"] }
+vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+# A file on disk for the reader to open. Already in Cargo.lock.
+tempfile = "3"

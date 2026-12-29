@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile, normalize_profile_start};
+use vectorcraft_doc::{Document, EmptyInstances, Node, NodeId, NodeKind, PuppetPin, SymbolBoxes, WidthProfile, normalize_profile_start};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
-use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
+use vectorcraft_tools::distort::perspective::{self as persp, DrawnRun, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
-    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, runs_round, smooth_closed_start, stroke_owner,
-    warp_from_rest, warp_node_with,
+    PinSet, arap, bounds_in_perspective, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
+    smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
 };
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Warp",
             [],
             None,
-            "{id?|ids? (default: selection), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt, rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is)",
+            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt, rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is)",
             has_doc,
             puppet_warp
         ),
@@ -148,17 +148,25 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attach to Active Plane",
             [],
             None,
-            "{ids?|id?, plane?: left|right|ground (default: the active plane)} project the objects onto the plane, keeping each one's proportions, its bounds' top-left corner and which way is up and right; an object already on that plane stays where it is",
+            "{ids?|id? (one that is hidden, locked or on a locked artboard is refused), onLockedArtboard?: bool (default false; allows a named object on a locked artboard if it and its ancestors are visible and unlocked), plane?: left|right|ground (default: the active plane)} project the objects onto the plane, keeping each one's proportions, its bounds' top-left corner and which way is up and right; an object already on that plane stays where it is; fails when it would take part of an object, or a corner of the box of one that moves as a whole (an image, placed document, gradient mesh, envelope, repeat or Intertwine group), past the plane's horizon",
             has_doc,
             attach
         ),
-        cmd!("perspective.release", "Release with Perspective", [], None, "{ids?|id?} detach from the grid (geometry unchanged)", has_doc, release),
+        cmd!(
+            "perspective.release",
+            "Release with Perspective",
+            [],
+            None,
+            "{ids?|id? (one that is hidden, locked or on a locked artboard is refused)} detach from the grid (geometry unchanged)",
+            has_doc,
+            release
+        ),
         cmd!(
             "perspective.move",
             "Move in Perspective",
             [],
             None,
-            "{ids?|id?, from: [x,y], to: [x,y], plane?, copy?: bool (move copies, as Alt-dragging does), perpendicular?: bool (move along the plane's normal instead, as pressing 5 while dragging does), snap?: bool (default: View › Perspective Grid › Snap to Grid), constrain?: bool (default false; constrain each in-plane move to its plane's nearest axis or 45° diagonal)} slide objects within their own planes (unattached objects attach to `plane`/the active plane first); snapping pulls the nearer edge of the first plane's joint bounds toward a gridline within a quarter cell while preserving the constrained direction, and moves every object on that plane, at any depth, by the same plane offset; Transform Again repeats it",
+            "{ids?|id? (default: the selection. Leave out objects past their plane's horizon only if another selected object has bounds on its plane or is outside perspective. An empty group in perspective does not count. Without copy, a named one that is hidden, locked or on a locked artboard is refused), onLockedArtboard?: bool (default false; allows a named object on a locked artboard if it and its ancestors are visible and unlocked), from: [x,y], to: [x,y], plane?: left|right|ground|none (defaults to the active plane, with no fallback attachment when the plane is `none`), copy?: bool (move copies, as Alt-dragging does), perpendicular?: bool (move along the plane's normal instead, as pressing 5 while dragging does), snap?: bool (default: View › Perspective Grid › Snap to Grid), constrain?: bool (default false; constrain each in-plane move to its plane's nearest axis or 45° diagonal), skipPastHorizon?: bool (apply the horizon rule when neither ids nor id is given. Default true. A saved step without it skips this filter.)} slide objects within their own planes (unattached objects attach to `plane`/the active plane first); snapping pulls the nearer edge of the first plane's joint bounds toward a gridline within a quarter cell while preserving the constrained direction, and moves every object on that plane, at any depth, by the same plane offset; fails past the plane's horizon as perspective.attach does; Transform Again repeats it → {ids, skipped?: [{id, reason}] (the selected objects left as they are), warning?}",
             has_doc,
             persp_move
         ),
@@ -167,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw in Perspective",
             [],
             None,
-            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane (snapping its corners to gridlines within a quarter cell)",
+            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane: with `at`, at its size in plane units from there; without it, keeping the top-left and bottom-right corners of its box in place, or the two ends of a shape.line or shape.arc (snapping them to gridlines within a quarter cell; corners that would snap to the same gridline keep their distance, and so do the ends of a line on its longer axis); a level or upright line starts where it was drawn (or on the gridlines it snaps to) and lies along the plane's axis, unless that would shrink it to a point or put it beyond the horizon; an arc with a rotation that snapping would flatten moves onto the gridlines whole; a line or an arc that joins an open path (its `join`) is an error",
             has_doc,
             persp_draw
         ),
@@ -176,7 +184,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform in Perspective",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?} transform objects within their own planes (Perspective Selection tool handles; unattached objects attach to `plane`/the active plane first); Transform Again repeats it → {ids}",
+            "{ids?|id? (default: the selection. Leave out objects past their plane's horizon only if another selected object has bounds on its plane or is outside perspective. An empty group in perspective does not count. Without copy, a named one that is hidden, locked or on a locked artboard is refused), matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?: left|right|ground|none (defaults to the active plane, with no fallback attachment when the plane is `none`), onePlane?: bool (transform only the objects on the plane of the first object in perspective with measurable bounds on its plane, or every target if none has measurable bounds; default: on without ids and id for a matrix that does more than move, otherwise off; a saved step without it transforms them all), skipPastHorizon?: bool (as perspective.move's)} transform objects within their own planes (Perspective Selection tool handles; unattached objects that `onePlane` does not leave out attach to `plane`/the active plane first); fails past the plane's horizon as perspective.attach does; Transform Again repeats it → {ids, skipped?: [{id, reason}] (the selected objects left as they are), warning?}",
             has_doc,
             persp_transform
         ),
@@ -185,7 +193,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Nudge in Perspective",
             [],
             None,
-            "{dx, dy: arrow direction (-1, 0 or 1), big?: bool (×10), fine?: bool (÷10; with big, one increment), copy?: bool} move the selection in perspective by the keyboard increment (Snap to Grid doesn't apply), as the arrow keys do with the Perspective Selection tool → {ids}",
+            "{dx, dy: arrow direction (-1, 0 or 1), big?: bool (×10), fine?: bool (÷10; with big, one increment), copy?: bool, wholeCompounds?: bool (a selected member in perspective moves the whole compound path also when that path is not in perspective, and the first object in paint order, not in the selection, gives the plane the step is measured on; default false: the member moves alone; a saved step without it plays as true), skipPastHorizon?: bool (as perspective.move's)} move the selection in perspective, less its objects that reach past their plane's horizon, by the keyboard increment (Snap to Grid doesn't apply), as the arrow keys do with the Perspective Selection tool → {ids, skipped?: [{id, reason}] (the selected objects left as they are), warning?}; an error when none of the objects it moves has bounds on a plane",
             has_selection,
             persp_nudge
         ),
@@ -194,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Plane",
             [],
             None,
-            "{plane?: left|right|ground (default: the active plane), offset?: pt (where along its normal; 0 is its place in the grid's definition) | by?: pt, objects?: none|move|copy (default none: the objects on the plane stay; move: they move with it, as Shift-dragging a plane widget does; copy: copies of them do, as Alt-dragging does)} → {plane, offset, ids}",
+            "{plane?: left|right|ground (default: the active plane), offset?: pt (where along its normal; 0 is its place in the grid's definition) | by?: pt, objects?: none|move|copy (default none: the objects on the plane stay; move: they move with it, as Shift-dragging a plane widget does; copy: copies of them do, as Alt-dragging does; fails when an object would go past the plane's horizon, as perspective.attach does)} → {plane, offset, ids}",
             has_doc,
             plane_move
         ),
@@ -212,7 +220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Text",
             [],
             None,
-            "{id? (default: the selected type)} Object › Perspective › Edit Text: show type in perspective flat where it is drawn, in isolation mode, to edit it (text.* commands, the Type tool); exiting isolation (object.exitIsolation, Esc) projects it again; refused while an opacity mask is edited → {id}",
+            "{id? (default: the selected type; type that is hidden, locked or on a locked artboard is refused)} Object › Perspective › Edit Text: show type in perspective flat where it is drawn, in isolation mode, to edit it (text.* commands, the Type tool); exiting isolation (object.exitIsolation, Esc) projects it again; refused while an opacity mask is edited → {id}",
             super::maskedit::outside_mask_editing,
             edit_text
         ),
@@ -493,6 +501,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         let runs_round = runs_round(d, owner);
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
+        let activates_brush_profile = st.brush.is_some() && !st.brush_uses_width_profile;
         let half = st.width / 2.0;
         let fresh = st.profile.is_none();
         if fresh {
@@ -599,8 +608,10 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         if prof.points.iter().any(|p| !p.1.is_finite() || !p.2.is_finite()) {
             return Err(bad(C, "width factors must be finite"));
         }
+        let changed = !same_points(Some(&prof), before.as_ref());
         st.profile = Some(prof);
-        Ok(usize::from(!same_points(st.profile.as_ref(), before.as_ref())))
+        st.brush_uses_width_profile = true;
+        Ok(usize::from(changed || activates_brush_profile))
     })?;
     Ok(json!({ "index": pos }))
 }
@@ -630,7 +641,11 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
             WidthProfile::snap_seam(&mut prof.points);
         }
         st.profile = Some(prof);
-        Ok(usize::from(st.profile != before))
+        let changed = st.profile != before;
+        if changed {
+            st.brush_uses_width_profile = true;
+        }
+        Ok(usize::from(changed))
     })?;
     Ok(json!({ "index": pos }))
 }
@@ -690,10 +705,13 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
             prof.points.clear();
         }
         if prof.points.is_empty() {
-            st.profile = None;
-            st.profile_start = 0.0;
+            st.set_width_profile(None);
         }
-        Ok(usize::from(st.profile != before))
+        let changed = st.profile != before;
+        if changed && st.profile.is_some() {
+            st.brush_uses_width_profile = true;
+        }
+        Ok(usize::from(changed))
     })?;
     ok()
 }
@@ -727,10 +745,7 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         let index = super::typepath::item(s, p, &type_paths, false, C)?;
         super::typepath::edit(s, &type_paths, "Width Profile", |ap, _, _| {
             if let Some(st) = ap.stroke_at_mut(index) {
-                st.profile = profile.clone();
-                if st.profile.is_none() {
-                    st.profile_start = 0.0;
-                }
+                st.set_width_profile(profile.clone());
             }
             Ok(())
         })?;
@@ -740,12 +755,16 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ids: Vec<NodeId> = targets(s, p)?.into_iter().map(|id| stroke_owner(doc, id)).collect();
     ids.sort_unstable();
     ids.dedup();
-    // When every stroke has the profile already (and uniform strokes already have zero offset), or
-    // there is no stroke, the document and its undo history stay as they are.
-    if ids.iter().all(|id| {
-        doc.node(*id)
-            .is_some_and(|n| n.appearance.stroke().is_none_or(|st| st.profile == profile && (profile.is_some() || st.profile_start_norm() == 0.0)))
-    }) {
+    let changes_profile = |st: &vectorcraft_doc::StrokeLayer| {
+        st.profile != profile
+            || if profile.is_some() {
+                st.brush.is_some() && !st.brush_uses_width_profile
+            } else {
+                st.brush_uses_width_profile || st.profile_start != 0.0
+            }
+    };
+    // When every stroke already has the requested profile and size source, there is no edit.
+    if ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.appearance.stroke().is_none_or(|st| !changes_profile(st)))) {
         return ok();
     }
     s.edit("Width Profile", |d, sel| {
@@ -753,13 +772,9 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(st) = n.appearance.stroke_mut()
-                && (st.profile != profile || (profile.is_none() && st.profile_start_norm() != 0.0))
+                && changes_profile(st)
             {
-                let had_profile = st.profile.is_some();
-                st.profile = profile.clone();
-                if !had_profile || st.profile.is_none() {
-                    st.profile_start = 0.0;
-                }
+                st.set_width_profile(profile.clone());
                 changed.push(*id);
             }
         }
@@ -789,10 +804,11 @@ fn width_profile_set_start(s: &mut Session, p: &Value) -> Result<Value> {
         if st.profile.is_none() {
             return Err(bad(C, "stroke has no width profile"));
         }
-        if st.profile_start_norm() == start {
+        if st.profile_start_norm() == start && (st.brush.is_none() || st.brush_uses_width_profile) {
             return Ok(0);
         }
         st.profile_start = start;
+        st.brush_uses_width_profile = true;
         Ok(1)
     })?;
     Ok(json!({ "start": start }))
@@ -815,14 +831,15 @@ fn samples_of(p: &Value, key: &str) -> Option<Vec<Sample>> {
 
 /// What a liquify stroke may reach: the paths it can edit, each with the box no dab outside
 /// changes it ([`reach_bounds`]), and the objects it leaves as they are (type, symbols, images,
-/// graphs, meshes, and envelopes, repeats and blends with their contents), each with its bounds
-/// and what it is. Hidden and locked objects, the art on a locked artboard, and guides are
-/// neither.
+/// graphs, meshes, and envelopes, repeats and blends with their contents), each with the box of
+/// its art ([`EmptyInstances::drawn_box`]) and what it is. Hidden and locked objects, the art on a
+/// locked artboard, guides, and instances of a symbol that is missing or draws nothing are neither.
 #[derive(Default)]
 struct Targets {
     paths: Vec<(NodeId, Rect)>,
     blocked: Vec<(NodeId, Rect, &'static str)>,
-    /// Every object listed (selected roots may hold each other).
+    /// Every object measured (selected roots may hold each other, or be parts of one object that
+    /// is left alone).
     seen: std::collections::HashSet<NodeId>,
 }
 
@@ -847,8 +864,9 @@ impl Targets {
     fn of(d: &Document, roots: &[NodeId]) -> Self {
         let mut t = Self::default();
         let locks = d.locked_artboards();
+        let mut symbols = EmptyInstances::new(d, &[]);
         if roots.is_empty() {
-            d.layers.iter().for_each(|l| t.visit(l, &locks));
+            d.layers.iter().for_each(|l| t.visit(l, &locks, &mut symbols));
             return t;
         }
         let editable = |id| d.is_editable_with(&locks, id);
@@ -859,27 +877,27 @@ impl Targets {
             }
             // Inside a graph, an envelope, a repeat or a blend: that object is what is left alone.
             match chain.iter().filter_map(|a| d.node(*a)).find_map(|a| Some((a, not_liquified(a)?))) {
-                Some((a, what)) => t.block(a, what),
-                None => t.visit(n, &locks),
+                Some((a, what)) => t.block(a, what, &mut symbols),
+                None => t.visit(n, &locks, &mut symbols),
             }
         }
         t
     }
 
-    fn block(&mut self, n: &Node, what: &'static str) {
-        if let Some(b) = n.geometric_bounds()
-            && self.seen.insert(n.id)
+    fn block(&mut self, n: &Node, what: &'static str, symbols: &mut EmptyInstances) {
+        if self.seen.insert(n.id)
+            && let Some(b) = symbols.drawn_box(n)
         {
             self.blocked.push((n.id, b, what));
         }
     }
 
-    fn visit(&mut self, n: &Node, locks: &vectorcraft_doc::LockedArtboards) {
+    fn visit(&mut self, n: &Node, locks: &vectorcraft_doc::LockedArtboards, symbols: &mut EmptyInstances) {
         if !n.visible || n.locked {
             return;
         }
         if let Some(what) = not_liquified(n) {
-            return self.block(n, what);
+            return self.block(n, what, symbols);
         }
         match &n.kind {
             NodeKind::Path { guide: false, path, .. } => {
@@ -890,7 +908,7 @@ impl Targets {
                 }
             }
             // The objects of a layer on a locked artboard, members and all, are left out.
-            _ => n.children().into_iter().flatten().filter(|c| !(n.is_layer() && locks.holds(c))).for_each(|c| self.visit(c, locks)),
+            _ => n.children().into_iter().flatten().filter(|c| !(n.is_layer() && locks.holds(c))).for_each(|c| self.visit(c, locks, symbols)),
         }
     }
 }
@@ -1062,10 +1080,12 @@ fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- puppet warp ----------
 
-/// The objects a Puppet Warp command works on: `id`/`ids`, else `default`.
+/// The objects a Puppet Warp command works on: `id`/`ids`, each once in the order first listed, else
+/// `default`.
 fn puppet_ids(p: &Value, default: impl FnOnce() -> Result<Vec<NodeId>>) -> Result<Vec<NodeId>> {
-    let ids = match named_ids(p)? {
-        Some(v) => v,
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<NodeId> = match named_ids(p)? {
+        Some(v) => v.into_iter().filter(|id| seen.insert(*id)).collect(),
         None => default()?,
     };
     if ids.is_empty() {

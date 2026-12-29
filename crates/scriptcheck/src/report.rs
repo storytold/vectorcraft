@@ -15,6 +15,12 @@ pub(crate) const UNCLOSED_BRACKET: &str = "unclosedBracket";
 pub(crate) const UNEXPECTED_BRACKET: &str = "unexpectedBracket";
 pub(crate) const NEWER_SYNTAX: &str = "newerSyntax";
 pub(crate) const UNKNOWN_DIRECTIVE: &str = "unknownDirective";
+/// A directive with a value that a run does not take.
+pub(crate) const REFUSED_DIRECTIVE: &str = "refusedDirective";
+/// A `#targetengine` or `#engine` line in an included file, or after code or an `#include` line.
+pub(crate) const MISPLACED_ENGINE: &str = "misplacedEngine";
+/// A `#targetengine` or `#engine` line after another line of either kind.
+pub(crate) const REPEATED_ENGINE: &str = "repeatedEngine";
 pub(crate) const NOT_UTF8: &str = "notUtf8";
 pub(crate) const MIXED_LINE_ENDINGS: &str = "mixedLineEndings";
 pub(crate) const TOO_DEEP: &str = "tooDeep";
@@ -30,6 +36,9 @@ pub const PROBLEMS: &[&str] = &[
     UNEXPECTED_BRACKET,
     NEWER_SYNTAX,
     UNKNOWN_DIRECTIVE,
+    REFUSED_DIRECTIVE,
+    MISPLACED_ENGINE,
+    REPEATED_ENGINE,
     NOT_UTF8,
     MIXED_LINE_ENDINGS,
     TOO_DEEP,
@@ -54,7 +63,8 @@ macro_rules! outside {
 
         /// Every id in [`Report::outside`], in the order the report lists them: files written, moved or
         /// deleted; files opened in other apps; network connections; native code; messages to other apps;
-        /// environment variables; code the checker can't read; the reference app's preferences changed.
+        /// environment variables; code the checker can't read; the reference app's preferences changed, which
+        /// hold its saved perspective grid presets.
         pub const OUTSIDE: &[&str] = &[$($id),*];
     };
 }
@@ -228,8 +238,8 @@ pub struct Problem {
     pub code: &'static str,
     pub line: Option<usize>,
     pub file: Option<String>,
-    /// The text concerned, as written (an unknown directive, a construct of later syntax, a
-    /// bracket).
+    /// The text concerned, as written (an unknown directive, a whole preprocessor line that a run
+    /// ends at, a construct of later syntax, a bracket).
     pub detail: Option<String>,
 }
 

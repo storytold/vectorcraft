@@ -21,7 +21,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ColorMode, NodeKind};
 use vectorcraft_engine::cmd::{selected_root_ids, selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
-use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
+use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use crate::VectorcraftApp;
@@ -143,7 +143,7 @@ fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Show
 fn tool_shown(id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
     let tool = vectorcraft_tools::catalog::tool_info(id.strip_prefix(TOOL)?)?;
     let run = CommandRef::with_params("tool.select", json!({ "tool": tool.id }));
-    Some(Shown { id: format!("{TOOL}{}", tool.id), label: crate::i18n::tr(lang, tool.label).to_string(), run, enabled: true })
+    Some(Shown { id: format!("{TOOL}{}", tool.id), label: crate::i18n::tool_name(lang, tool).into_owned(), run, enabled: true })
 }
 
 /// The tools the Tools submenu of Add to Quick Actions lists, under the headings of the Add Tool… menu of a toolbar
@@ -248,6 +248,9 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("livePaint.expand", Without::Fails, has_live_paint),
     ("text.setStyle", Without::Fails, |app| has_selected_roots(app) && has_selected_text(app)),
     ("type.smartPunctuation", Without::Runs, has_selected_text),
+    ("type.bold", Without::Runs, has_text_style),
+    ("type.italic", Without::Runs, has_text_style),
+    ("type.highlightFontSize", Without::Runs, has_text_style),
     ("text.insertInline", Without::Fails, |app| {
         crate::panels::character::text_editing(app).is_some()
             && app.session.active().is_some_and(|st| vectorcraft_engine::cmd::current_symbol(&st.doc).is_some())
@@ -315,11 +318,12 @@ fn has_trace_target(app: &VectorcraftApp) -> bool {
 /// Whether Live Paint › Make takes every selected object and has something to make: one Live Paint group selected alone
 /// is made already.
 fn can_make_live_paint(app: &VectorcraftApp) -> bool {
+    let roots = selected_root_ids(&app.session);
     app.session.active().is_some_and(|st| {
-        let nodes: Vec<_> = selected_root_ids(&app.session).into_iter().filter_map(|id| st.doc.node(id)).collect();
+        let nodes: Vec<_> = roots.iter().filter_map(|id| st.doc.node(*id)).collect();
         let made_already = matches!(nodes.as_slice(), [only] if is_live_paint(only));
-        !made_already && nodes.iter().all(|n| live_paint_takes(n)) && nodes.into_iter().any(has_live_paint_outline)
-    })
+        !made_already && nodes.into_iter().all(live_paint_takes)
+    }) && super::shows_live_paint_outline(app, &roots)
 }
 
 /// Whether Live Paint › Release and Expand find a Live Paint group: one inside another selected object does not count.
@@ -350,6 +354,11 @@ fn has_paint_copy_target(app: &VectorcraftApp) -> bool {
 /// Whether the selection holds type.
 fn has_selected_text(app: &VectorcraftApp) -> bool {
     crate::panels::character::first_selected_text(app).is_some()
+}
+
+/// Whether type is selected or edited: with none, Bold, Italic and Other… (Size) set new type.
+fn has_text_style(app: &VectorcraftApp) -> bool {
+    crate::panels::character::text_style(app).is_some()
 }
 
 /// Whether Add to Quick Actions can add a command of the More Quick Actions menu.
@@ -915,16 +924,18 @@ fn list(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// Reads the saved Quick Actions: for each kind of [`KINDS`], its commands as text, each once, at most
 /// [`MAX_ACTIONS`]. A kind, a list or a command that does not read is left out, so the rest of the preferences still
 /// read. A list whose entries all fail to read is left out too, so its kind shows the default Quick Actions. An empty
-/// list is kept: the user removed every button of its kind.
+/// list is kept: the user removed every button of its kind. The snapping presets' read-only Custom row, which could be
+/// added before, is dropped, and a list that held only that row stays as an empty one.
 pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
     let v = <Value as serde::Deserialize>::deserialize(d)?;
     let mut out = BTreeMap::new();
     for (kind, list) in v.as_object().into_iter().flatten() {
         let (Some(kind), Some(list)) = (KINDS.into_iter().find(|k| k == kind), list.as_array()) else { continue };
         let mut seen = HashSet::new();
-        let ids: Vec<String> =
+        let mut ids: Vec<String> =
             list.iter().filter_map(Value::as_str).filter(|id| !id.is_empty() && seen.insert(*id)).take(MAX_ACTIONS).map(str::to_string).collect();
         if list.is_empty() || !ids.is_empty() {
+            ids.retain(|id| !items::names_custom_preset(id));
             out.insert(kind.to_string(), ids);
         }
     }

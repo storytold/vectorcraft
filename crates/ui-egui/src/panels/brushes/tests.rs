@@ -7,13 +7,15 @@ use craft::ui::display::Picture;
 use craft::ui::list::{List, ListRow, ThumbAspect};
 use craft::ui::testing::layout::in_region;
 use craft::ui::testing::{Fixture, Target, pointer};
-use egui::{Modifiers, PointerButton, Pos2, vec2};
+use egui::{Key, Modifiers, PointerButton, Pos2, vec2};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
 use super::*;
 use crate::dialogs::{brush_options, new_brush};
 use crate::i18n::LangExt as _;
+use crate::tests::panel_harness::Panel;
+use crate::tests::picks::{answer_dialog, open_dialogs};
 
 /// Where the panel sits in the trial's window, 236 pt wide as in the dock, and the drag source under it.
 const PANEL: Rect = Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 236.0, y: 1000.0 } };
@@ -331,13 +333,13 @@ fn delete_button(t: &mut Trial, modifiers: Modifiers) {
 
 fn assert_delete_dialog(t: &Trial, message: &str) {
     assert_eq!(t.dialog_key().as_deref(), Some(crate::dialogs::brush_delete::KIND), "Delete Brush asks first");
-    let (said, used) = crate::dialogs::brush_delete::open_question(&t.app()).expect("the Delete Brush question");
+    let (said, used) = crate::dialogs::brush_delete::open_question(&*t.app()).expect("the Delete Brush question");
     assert_eq!(said, message);
     assert_eq!(used, message == IN_USE);
 }
 
 /// The Delete Brush question when a stroke uses one of the brushes.
-const IN_USE: &str = "Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?";
+const IN_USE: &str = "Strokes use one or more of these brushes. Expand those strokes or take the brushes off them, and delete the brushes?";
 
 /// Deleting several unused brushes asks one question about the selection, with no count in it.
 #[test]
@@ -349,7 +351,7 @@ fn deleting_five_brushes_uses_one_selection_question() {
     let polish = crate::i18n::Lang::from_code("pl").unwrap();
     crate::i18n::set_current(polish);
     delete(&mut t.app(), &five, false);
-    let message = crate::dialogs::brush_delete::open_question(&t.app()).map(|q| q.0);
+    let message = crate::dialogs::brush_delete::open_question(&*t.app()).map(|q| q.0);
     crate::i18n::set_current(previous);
     assert_eq!(message, Some("Usunąć zaznaczone pędzle?".to_string()));
 }
@@ -576,6 +578,80 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
     t.gesture(round.center(), dots.center(), PointerButton::Primary, Modifiers::NONE);
     assert_eq!(brushes(&t.app()).0, list);
     assert_eq!(undo(&t), steps);
+}
+
+/// A brush dropped on New Brush is duplicated in either view as one undo step, with no New Brush dialog; the brush
+/// selected in the panel stays selected. A dragged brush that is one of several selected brings the others, copied in
+/// the order the panel shows them.
+#[test]
+fn a_brush_dropped_on_new_brush_is_duplicated() {
+    let selected = |panel: &Panel| {
+        let app = panel.app();
+        let (list, current) = brushes(&app);
+        targets(&app, &list, current.as_deref())
+    };
+    let with = |before: &[String], added: &[&str]| -> Vec<String> {
+        before.iter().map(String::as_str).chain(added.iter().copied()).map(str::to_string).collect()
+    };
+    for list in [true, false] {
+        // Dots, while Charcoal is the brush selected.
+        let mut panel = clicked(list, "Charcoal");
+        let before = names(&panel.app());
+        let steps = undo_count(&panel.app());
+        panel.drag("Dots", "New Brush", Modifiers::NONE);
+        assert_eq!(names(&panel.app()), with(&before, &["Dots copy"]), "list view: {list}");
+        assert_eq!(undo_count(&panel.app()), steps + 1, "list view: {list}: one undo step");
+        assert!(open_dialogs(&panel.app()).is_empty(), "list view: {list}: New Brush does not open");
+        assert_eq!(selected(&panel), ["Charcoal"], "list view: {list}: the selected brush stays selected");
+
+        // Charcoal and Dots, both selected: the panel shows scatter brushes before art brushes.
+        let mut panel = clicked(list, "Charcoal");
+        panel.click_with("Dots", Modifiers::COMMAND);
+        assert_eq!(selected(&panel), ["Charcoal", "Dots"]);
+        let steps = undo_count(&panel.app());
+        panel.drag("Charcoal", "New Brush", Modifiers::NONE);
+        assert_eq!(names(&panel.app()), with(&before, &["Dots copy", "Charcoal copy"]), "list view: {list}: both, in panel order");
+        assert_eq!(undo_count(&panel.app()), steps + 1, "list view: {list}: one undo step for both");
+
+        // Dots stays selected while the panel hides scatter brushes, and is copied too.
+        let mut panel = clicked(list, "Charcoal");
+        panel.click_with("Dots", Modifiers::COMMAND);
+        panel.app().ui.brushes_view.hidden = vec!["scatter".into()];
+        panel.frame();
+        assert!(!panel.shows("Dots"), "list view: {list}: the panel hides Dots");
+        panel.drag("Charcoal", "New Brush", Modifiers::NONE);
+        assert_eq!(names(&panel.app()), with(&before, &["Dots copy", "Charcoal copy"]), "list view: {list}: a hidden type is copied");
+    }
+}
+
+/// A brush held over New Brush while another document becomes active, or while the brush is deleted, is not
+/// duplicated.
+#[test]
+fn a_brush_no_longer_in_the_panel_is_not_duplicated_on_new_brush() {
+    use craft::ui::runtime::drag;
+
+    let hold = |panel: &mut Panel| {
+        let (from, to) = (panel.rect("Dots").center(), panel.rect("New Brush").center());
+        panel.drag_hold_between(from, to);
+        assert!(drag::mark(panel.ctx()).is_some(), "New Brush takes a brush of the document shown");
+    };
+    // The new document has a brush named Dots too.
+    let mut panel = clicked(true, "Charcoal");
+    hold(&mut panel);
+    panel.app().run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    panel.frame();
+    let before = names(&panel.app());
+    assert!(before.contains(&"Dots".into()), "{before:?}");
+    assert!(drag::mark(panel.ctx()).is_none(), "New Brush refuses a brush of another document");
+    panel.release();
+    assert_eq!(names(&panel.app()), before);
+
+    let mut panel = clicked(true, "Charcoal");
+    hold(&mut panel);
+    panel.app().run("brush.delete", json!({"name": "Dots"})).unwrap();
+    let before = names(&panel.app());
+    panel.release();
+    assert_eq!(names(&panel.app()), before);
 }
 
 /// Opaque pixels of brush definition `def`'s 80 × 40 pt preview with the resources of `doc`,
@@ -911,6 +987,129 @@ fn rows_of_two_brushes_with_one_name_show_the_first() {
     assert!(rows((st.uid, st.reverts), &raw, &first, &["art".into()]).is_empty(), "hiding the first type must not show its duplicate");
 }
 
+/// The panel on a new document, in List View with `list`, else in Thumbnail View, with the brush `name` clicked.
+fn clicked(list: bool, name: &str) -> Panel {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.ui.brushes_view.list = list;
+    let mut panel = Panel::new(app, show);
+    panel.click(name);
+    panel
+}
+
+/// In List View F2 renames a brush in its row as one undo step, and it stays the current brush.
+#[test]
+fn f2_in_list_view_renames_the_brush_in_its_row() {
+    let mut panel = clicked(true, "Charcoal");
+    let steps = undo_count(&panel.app());
+    panel.key(Key::F2, Modifiers::NONE);
+    panel.type_text("Soot");
+    assert!(panel.shows_value("Soot"), "the rename field is open in the row");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    let all = names(&app);
+    assert!(all.contains(&"Soot".into()) && !all.contains(&"Charcoal".into()), "{all:?}");
+    assert_eq!(undo_count(&app), steps + 1);
+    assert_eq!(brushes(&app).1.as_deref(), Some("Soot"));
+    assert!(open_dialogs(&app).is_empty(), "no dialog opens");
+}
+
+/// Renaming a brush of a multi-selection, in its row or in Brush Options, keeps every brush selected, the renamed one by
+/// its new name. That holds for the current brush too.
+#[test]
+fn a_renamed_brush_stays_in_the_multi_selection() {
+    let selected = |panel: &Panel| {
+        let app = panel.app();
+        let (list, current) = brushes(&app);
+        targets(&app, &list, current.as_deref())
+    };
+    for list in [true, false] {
+        let mut panel = clicked(list, "Charcoal");
+        panel.click_with("Dots", Modifiers::COMMAND);
+        assert_eq!(selected(&panel), ["Charcoal", "Dots"]);
+        panel.key(Key::F2, Modifiers::NONE);
+        if list {
+            panel.type_text("Specks");
+            panel.key(Key::Enter, Modifiers::NONE);
+        } else {
+            answer_with_name(&mut panel.app(), "Specks");
+        }
+        panel.frame();
+        assert_eq!(selected(&panel), ["Charcoal", "Specks"], "list view: {list}");
+
+        assert_eq!(brushes(&panel.app()).1.as_deref(), Some("Charcoal"));
+        panel.app().run("ui.brushOptions", json!({"name": "Charcoal"})).unwrap();
+        answer_with_name(&mut panel.app(), "Soot");
+        panel.frame();
+        assert_eq!(selected(&panel), ["Soot", "Specks"], "list view: {list}: the current brush is renamed");
+    }
+}
+
+/// OK on the open Brush Options with the name `name`.
+fn answer_with_name(app: &mut VectorcraftApp, name: &str) {
+    let open = open_dialogs(app);
+    assert_eq!(open.len(), 1, "one dialog is open");
+    assert_eq!(open[0].key.as_deref(), Some(brush_options::KIND));
+    answer_dialog(app, open[0].id, &[("name", json!(name))], true);
+}
+
+/// An empty name, the brush's own name and Escape keep the name and record no undo step. A name another brush has is
+/// refused with a message.
+#[test]
+fn a_rename_in_the_row_that_gives_no_new_name_changes_nothing() {
+    for (typed, key, refused) in
+        [(" ", Key::Enter, false), ("Charcoal", Key::Enter, false), ("Soot", Key::Escape, false), ("Confetti", Key::Enter, true)]
+    {
+        let mut panel = clicked(true, "Charcoal");
+        let before = names(&panel.app());
+        let steps = undo_count(&panel.app());
+        panel.app().ui.status.clear();
+        panel.key(Key::F2, Modifiers::NONE);
+        panel.type_text(typed);
+        assert!(panel.shows_value(typed), "{typed:?}: the rename field is open");
+        panel.key(key, Modifiers::NONE);
+        let app = panel.app();
+        assert_eq!(names(&app), before, "{typed:?}");
+        assert_eq!(undo_count(&app), steps, "{typed:?}");
+        assert_eq!(app.ui.status.contains("Confetti"), refused, "{typed:?}: {}", app.ui.status);
+    }
+}
+
+/// In Thumbnail View F2 opens the Brush Options of the brush with the keyboard cursor, past the rules between types,
+/// and no field in the tile. Its OK renames the brush.
+#[test]
+fn f2_in_thumbnail_view_opens_the_brush_options_of_the_brush_at_the_cursor() {
+    for (clicks, arrow, at_cursor) in [("Tapered Stroke", false, "Tapered Stroke"), ("6 pt. Flat", true, "10 pt. Oval")] {
+        let mut panel = clicked(false, clicks);
+        if arrow {
+            panel.key(Key::ArrowRight, Modifiers::NONE);
+        }
+        let steps = undo_count(&panel.app());
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(!panel.shows_role(at_cursor, Role::TEXT_INPUT) && !panel.shows_value(at_cursor), "no field opens in the tile of {at_cursor}");
+        let mut app = panel.app();
+        let open = open_dialogs(&app);
+        assert_eq!(open.last().and_then(|d| d.fields.as_ref()).map(|f| &f["name"]), Some(&json!(at_cursor)));
+        assert_eq!(undo_count(&app), steps, "opening the dialog records no undo step");
+        answer_with_name(&mut app, "Renamed");
+        let all = names(&app);
+        assert!(all.contains(&"Renamed".into()) && !all.contains(&at_cursor.into()), "{all:?}");
+        assert_eq!(undo_count(&app), steps + 1);
+    }
+}
+
+/// A rename open in a row does not move into the brush's tile when the view changes to Thumbnail View.
+#[test]
+fn a_rename_open_in_a_row_does_not_move_into_a_tile() {
+    let mut panel = clicked(true, "Charcoal");
+    panel.key(Key::F2, Modifiers::NONE);
+    panel.type_text("Draft");
+    assert!(panel.shows_value("Draft"), "the rename field is open in the row");
+    panel.app().ui.brushes_view.list = false;
+    panel.frame();
+    assert!(panel.shows("Charcoal") && !panel.shows_value("Draft"), "the tile holds no field");
+}
+
 /// A brush's menu acts on it alone, or on the multi-selection when the brush is one of several
 /// selected. A secondary click on a brush not selected selects it and makes it current without
 /// applying it to the selected art; Brush Options… opens its options; Delete Brush is off for the
@@ -1072,7 +1271,7 @@ fn brush_preview_retains_brushes_used_by_symbols() {
     let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
     let brush =
         Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art: instance, colorization: Colorization::None, ..Default::default() }) };
-    let mut dependency = vectorcraft_brush::defaults()[0].clone();
+    let mut dependency = vectorcraft_brush::find(&doc, "3 pt. Round").unwrap();
     dependency.name = "preview".into();
     vectorcraft_brush::store(&mut doc, &[dependency.clone(), brush.clone()]);
     let mut def = serde_json::to_value(&brush).unwrap();
@@ -1131,7 +1330,7 @@ fn brush_preview_samples_working_colors_in_rgb_and_cmyk_documents() {
                 let def = serde_json::to_value(brush).unwrap();
                 if mode == ColorMode::Rgb {
                     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
-                    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect), &request) else {
+                    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect, false), &request) else {
                         panic!("painted preview")
                     };
                     let actual = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2].to_srgba_unmultiplied();
@@ -1156,10 +1355,13 @@ fn brush_preview_keys_follow_resolved_document_profiles() {
     use vectorcraft_color::cms;
 
     let mut doc = Document::new(100.0, 100.0);
-    let def = serde_json::to_value(&vectorcraft_brush::defaults()[0]).unwrap();
+    let def = serde_json::to_value(vectorcraft_brush::find(&doc, "3 pt. Round").unwrap()).unwrap();
     let original = preview_key(&doc, &def, vec![]).0;
     doc.unknown.insert("unrelated".into(), json!(true));
     assert_eq!(preview_key(&doc, &def, vec![]).0, original);
+    let mut unfilled = doc.clone();
+    unfilled.setup.dont_fill_open_paths = true;
+    assert_ne!(preview_key(&unfilled, &def, vec![]).0, original, "Don't Fill Open Paths takes fills of a brush's art");
     doc.color_profiles.rgb = Some("Unavailable preview RGB profile".into());
     assert_eq!(preview_key(&doc, &def, vec![]).0, original, "an unavailable profile falls back to working RGB");
     doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
@@ -1203,4 +1405,121 @@ fn brush_preview_forces_generated_roots_and_preserves_hidden_descendants() {
     let hidden_group = definition(group);
     assert_eq!(pixels(&doc, &hidden_group).0, painted, "hidden group roots still paint their visible children");
     assert_eq!(sample_definition(&doc, &hidden_group, rect, rect.center(), 1.0), sample);
+}
+
+/// Clicking an already-selected Calligraphic brush and pausing never opens an inline rename field
+/// over the tile, so a subsequent double-click reliably opens Brush Options.
+#[test]
+fn selected_calligraphic_brush_never_opens_inline_rename_and_double_click_opens_options() {
+    let mut t = Trial::new();
+    // Click once to make "3 pt. Round" the sole selected brush, pause, click it again and wait
+    // past the multi-click interval (when slow-click rename used to open a TextField over the tile).
+    t.click("3 pt. Round", Modifiers::NONE);
+    t.fixture.advance(1.0);
+    t.fixture.settle();
+    t.click("3 pt. Round", Modifiers::NONE);
+    t.fixture.advance(1.0);
+    t.fixture.settle();
+    assert!(t.fixture.by_role(Role::TEXT_INPUT).is_empty(), "brush tiles must never open an inline rename field");
+    assert_eq!(t.dialog_key(), None);
+    // A double-click on the already-selected brush opens its Brush Options.
+    t.click("3 pt. Round", Modifiers::NONE);
+    t.click("3 pt. Round", Modifiers::NONE);
+    assert_eq!(t.dialog_key().as_deref(), Some(brush_options::KIND));
+    assert_eq!(t.dialog().unwrap().1["name"], json!("3 pt. Round"));
+    t.answer(false);
+    // And a double-click on another Calligraphic brush opens its Brush Options too.
+    t.fixture.advance(1.0);
+    t.fixture.settle();
+    t.click("6 pt. Flat", Modifiers::NONE);
+    t.click("6 pt. Flat", Modifiers::NONE);
+    assert_eq!(t.dialog_key().as_deref(), Some(brush_options::KIND));
+    assert_eq!(t.dialog().unwrap().1["name"], json!("6 pt. Flat"));
+}
+
+/// Calligraphic brushes preview their centred nib shape (scaled by size and rotated by angle,
+/// unlike an S-curve stroke) and panel tiles render at the enlarged thumbnail size.
+#[test]
+fn calligraphic_panel_previews_render_centred_nibs_and_larger_tiles() {
+    let render_nib = |def: &Value| {
+        let doc = nib_preview_doc(def, 64.0, 28.0).expect("a calligraphic nib preview");
+        vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, 64.0, 28.0), 2.0, false)
+    };
+    let ink_count = |img: &vectorcraft_render::Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
+    let small = json!({"name": "3 pt. Round", "type": "calligraphic", "angle": 0.0, "roundness": 100.0, "size": 3.0});
+    let large = json!({"name": "15 pt. Round", "type": "calligraphic", "angle": 0.0, "roundness": 100.0, "size": 15.0});
+    let flat = json!({"name": "6 pt. Flat", "type": "calligraphic", "angle": 45.0, "roundness": 15.0, "size": 6.0});
+    let (img_small, img_large, img_flat) = (render_nib(&small), render_nib(&large), render_nib(&flat));
+    let (n_small, n_large) = (ink_count(&img_small), ink_count(&img_large));
+    assert!(n_small > 0 && n_large > n_small * 10, "15 pt nib ({n_large} px) must be much larger than 3 pt nib ({n_small} px)");
+    // Centred nib leaves the outer left/right quarters clear (unlike a stroke sweeping across the tile).
+    let edge_ink = img_small
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let x = i % img_small.width as usize;
+            p[3] > 200 && (x < img_small.width as usize / 4 || x >= img_small.width as usize * 3 / 4)
+        })
+        .count();
+    assert_eq!(edge_ink, 0, "nib preview stays centred in the tile");
+    // 45° counter-clockwise flat nib leans `/` (more ink in top-right & bottom-left quadrants than top-left & bottom-right).
+    let (cx, cy) = (img_flat.width as usize / 2, img_flat.height as usize / 2);
+    let (mut slash, mut backslash) = (0usize, 0usize);
+    for (i, p) in img_flat.pixels.as_chunks::<4>().0.iter().enumerate() {
+        if p[3] <= 200 {
+            continue;
+        }
+        let (x, y) = (i % img_flat.width as usize, i / img_flat.width as usize);
+        if (x >= cx && y < cy) || (x < cx && y >= cy) {
+            slash += 1;
+        } else {
+            backslash += 1;
+        }
+    }
+    assert!(slash > backslash * 2, "45° flat nib must lean `/` (slash={slash}, backslash={backslash})");
+    // Panel tiles in Thumbnail View are enlarged (~100 × 46 pt).
+    let t = Trial::new();
+    let tile = t.target("3 pt. Round").rect;
+    assert!(tile.width() >= 90.0 && tile.height() >= 40.0, "expected larger brush preview tile, got {tile:?}");
+}
+
+/// Sampling an Art brush preview taller than the 28 pt reference height matches the painted
+/// thumbnail's ink coverage all the way to the visible edge of a wide stroke.
+#[test]
+fn brush_preview_sampler_matches_painted_art_edge_above_reference_height() {
+    use vectorcraft_brush::{ArtBrush, BrushKind, Colorization};
+
+    let doc = Document::new(100.0, 100.0);
+    let color = Color::rgb(0.9, 0.1, 0.2);
+    let art = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0)),
+        Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+    );
+    let brush = Brush { name: "Wide Band".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }) };
+    let def = serde_json::to_value(brush).unwrap();
+    // Taller than PREVIEW_HEIGHT (28 pt): pixel-space sampling shrinks the 20 pt band to ±10 px
+    // around center, whereas the scaled 28 pt display extends well past ±16 px from center.
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 80.0));
+    let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
+    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect, false), &request) else {
+        panic!("painted preview")
+    };
+    let [iw, ih] = image.size;
+    assert!(ih > 56, "preview must be well above the 28 pt reference height: {ih}");
+    let (cx, cy) = (iw / 2, ih / 2);
+    let top_ink = (0..cy).find(|&y| image.pixels[y * iw + cx].a() > 240).expect("opaque ink above center");
+    assert!(cy - top_ink > 16, "scaled 20 pt band extends well past ±10 px from center: top_ink={top_ink}, cy={cy}");
+    let sample_y = (top_ink + 2).min(cy.saturating_sub(15));
+    let at = Pos2::new(rect.left() + (cx as f32 + 0.5) / iw as f32 * rect.width(), rect.top() + (sample_y as f32 + 0.5) / ih as f32 * rect.height());
+    let painted = image.pixels[sample_y * iw + cx].to_srgba_unmultiplied();
+    assert!(painted[3] > 240, "chosen edge pixel must be opaque in painted image: {painted:?}");
+    let sampled = sample_definition(&doc, &def, rect, at, 1.0).expect("edge pixel visible in preview must sample ink");
+    let Color::Rgb { r, g, b } = sampled else { panic!("RGB sample") };
+    for (got, want) in [r, g, b].into_iter().zip([0.9_f32, 0.1, 0.2]) {
+        assert!((got - want).abs() < 0.02, "edge sample {sampled:?} should match brush art color");
+    }
 }
