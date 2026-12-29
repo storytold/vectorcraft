@@ -32,7 +32,7 @@ pub struct InkLayers {
     /// unless it is opaque.
     pub opacity: Option<Gradient>,
     /// Whether some colors look different than in the gradient: process colors with a spot ink in the
-    /// layer above, and two inks of a Perceptual gradient.
+    /// layer above, and the inks of a Perceptual gradient, which become tints.
     pub shifted: bool,
 }
 
@@ -259,8 +259,8 @@ pub fn ink_layers(d: &Document, g: &Gradient, apart: bool) -> Option<InkLayers> 
     let see_through = count > 1 && stops.iter().any(|m| m.opacity < 1.0);
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
-    let shifted =
-        (count > 1 && !g.method.is_classic()) || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
+    let shifted = (!names.is_empty() && !g.method.is_classic())
+        || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
     Some(InkLayers { layers: (0..count).map(layer).collect(), opacity, shifted })
 }
 

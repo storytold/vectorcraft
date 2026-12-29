@@ -790,12 +790,14 @@ fn an_expanded_gradient_prints_on_its_own_plates() {
             ),
         ];
         for (name, gradient) in gradients {
+            // A tint of an ink isn't quite the color a Perceptual gradient shows.
+            let tints = name.contains("Perceptual");
             for to in ["objects", "mesh"] {
                 let mut s = two_inks(mode);
                 square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
                 let what = format!("{mode}, {name}, {to}");
-                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to})), 4);
-                assert!(reply["warning"].is_null(), "{what}: {reply}");
+                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to})), if tints { 20 } else { 4 });
+                assert_eq!(reply["warning"].is_null(), !tints, "{what}: {reply}");
             }
         }
     }

@@ -15986,7 +15986,7 @@ multiplies over the lower one: the inks stay on their plates and show printed ov
 translucent stops these parts share an opacity mask. A solid shape between a spot ink and process colors is filled with a
 gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. A mesh point can't
 hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
-look a little different, with a warning. So do those between two spot inks of a Perceptual gradient. Spot colors in a freeform gradient, in a gradient mixed around the hue
+look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient. Spot colors in a freeform gradient, in a gradient mixed around the hue
 wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes
 the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. PDF/X-1a and EPS files flatten the
 multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
