@@ -24,6 +24,9 @@ use crate::{Result, Session};
 /// The most numbers (`-2`, `-3`…) tried after a timestamped name that is taken.
 const MAX_NUMBER: u32 = 999;
 
+/// The error of [`save_numbered`] for a document saved, not copied, when no name is left.
+const RESULT_NAMES_TAKEN: &str = "every numbered name for the result is taken";
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -115,11 +118,22 @@ fn save_numbered(
             continue;
         }
         params["path"] = json!(path);
-        if let Some(saved) = fileio::save_to_new_names(s, mode, &params, taken)? {
+        let mut saved = None;
+        if mode == SaveMode::Copy {
+            saved = fileio::save_to_new_names(s, mode, &params, taken)?;
+        } else {
+            // Run as a command of its own: the date it stamps joins its journal entry, not the entry
+            // of the command running.
+            s.execute_with(mode.command(), &params, |s, _, p| {
+                saved = fileio::save_to_new_names(s, mode, p, taken)?;
+                Ok(saved.clone().unwrap_or_default())
+            })?;
+        }
+        if let Some(saved) = saved {
             return Ok((path, saved));
         }
     }
-    Err(bad(mode.command(), "every numbered name for the copy is taken"))
+    Err(bad(mode.command(), if mode == SaveMode::Copy { "every numbered name for the copy is taken" } else { RESULT_NAMES_TAKEN }))
 }
 
 /// Checks whether the name is taken: by any directory entry, a link that leads nowhere included,

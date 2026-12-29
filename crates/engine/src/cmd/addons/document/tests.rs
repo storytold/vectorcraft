@@ -156,6 +156,24 @@ fn a_folder_made_at_an_artboards_name_moves_the_copy_to_the_next_number() {
     assert!(theirs.borrow().as_ref().unwrap().is_dir());
 }
 
+/// When every number is taken, the first one only after it was looked up once, the save is an error and
+/// the document is as it was: no file of its own, and still modified.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_that_finds_every_name_taken_leaves_the_document_as_it_was() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-all-taken");
+    let looked_up = std::cell::Cell::new(false);
+    let taken = |_: &str| looked_up.replace(true);
+    let mut s = boards();
+    let folder = dir.as_path().to_string_lossy();
+    let mode = crate::cmd::fileio::SaveMode::Save;
+    let error = super::save_numbered(&mut s, mode, [&folder, "late", "vectorcraft"], json!({"format": "vectorcraft"}), &taken).unwrap_err();
+    assert!(error.to_string().contains(super::RESULT_NAMES_TAKEN), "{error}");
+    let st = s.doc().unwrap();
+    assert_eq!((st.path.as_deref(), st.is_dirty()), (None, true));
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0, "nothing written");
+}
+
 /// A folder too big to list in full is refused rather than traced in part.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

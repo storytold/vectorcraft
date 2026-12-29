@@ -186,6 +186,29 @@ fn a_timestamped_copy_replaces_no_artboard_file() {
     assert!(!Path::new(main).exists(), "nothing is written under the first number");
 }
 
+/// An image that an SVG copy links to is named after its content: the one that is there takes no number
+/// from the next copy, which links to it too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_image_that_is_there_takes_no_name() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-linked");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let image = dir.join("a.png");
+    png(&image, true);
+    let mut s = session();
+    let data = vectorcraft_format::base64_encode(&std::fs::read(&image).unwrap());
+    s.execute("file.place", &json!({"name": "a.png", "dataBase64": data})).unwrap();
+    s.execute("document.save", &json!({"path": dir.join("poster.svg"), "format": "svg", "options": {"images": "link"}})).unwrap();
+    let p = json!({"folder": out, "time": TIME});
+    let first = stamp(&mut s, p.clone()).unwrap();
+    assert_eq!(first["linked"].as_array().unwrap().len(), 1, "{first}");
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    let second = stamp(&mut s, p).unwrap();
+    assert_eq!((&second["path"], &second["linked"]), (&first["path"], &first["linked"]));
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2, "the copy and its image");
+}
+
 #[test]
 fn a_file_held_by_a_script_for_writing_takes_a_name() {
     use vectorcraft_engine_base::file_access::{ScriptGate, ScriptScope, check_write_unguarded, with_script_gate};
@@ -1144,6 +1167,9 @@ fn batch_trace_folder_traces_and_saves_each_image() {
     // Again: the taken names are numbered, nothing is replaced.
     s.execute(C, &json!({"folder": src, "destinationFolder": out, "format": "svg"})).unwrap();
     assert!(out.join("logo-2.svg").exists() && out.join("mark-2.svg").exists());
+    // The journal holds the params as given: the dates of the saves are no part of them.
+    let (command, params) = s.journal.last().unwrap();
+    assert_eq!((command.as_str(), params), (C, &json!({"folder": src, "destinationFolder": out, "format": "svg"})));
     // Refused: no folders, an unknown preset or format, a folder without images.
     for bad in [
         json!({"destinationFolder": out}),

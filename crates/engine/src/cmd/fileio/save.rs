@@ -1975,7 +1975,8 @@ pub(crate) fn save_to_new_names(s: &mut Session, mode: SaveMode, p: &Value, take
     let none_written = left.len() == noted;
     // The checks before the first write refuse a folder or a read-only file that came late with
     // errors of their own.
-    if none_written && (late || left.iter().any(|path| taken(path))) {
+    let came_late = || !matches!(error, crate::EngineError::Cancelled) && left.iter().any(|path| taken(path));
+    if none_written && (late || came_late()) {
         return Ok(None);
     }
     Err(if late { bad(mode.command(), COPY_INCOMPLETE) } else { error })
