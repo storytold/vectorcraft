@@ -74,6 +74,37 @@ mod tests {
         assert!((b.width() - 30.0).abs() < 1e-3 && (b.height() - 40.0).abs() < 1e-3, "{b:?}");
     }
 
+    /// Paste and the imports refuse a `center` that is not two numbers, and neither the document nor the
+    /// clipboard changes. A saved step still uses the first two numbers, or the default.
+    #[test]
+    fn a_center_that_is_not_a_point_is_refused() {
+        let mut s = session();
+        let svg = |width: u32| format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="{width}" height="20"/></svg>"#);
+        s.execute("clipboard.importSvg", &json!({"svg": svg(10), "center": [50, 60]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        for center in [json!([1, 2, 3]), json!([1]), json!(["1", 2]), json!(null)] {
+            for (cmd, p) in [("edit.paste", json!({"center": center})), ("clipboard.importSvg", json!({"svg": svg(30), "center": center}))] {
+                let error = s.execute(cmd, &p).unwrap_err().to_string();
+                assert!(error.contains("`center` must be [x, y]") && error.contains(cmd), "{cmd} {center}: {error}");
+                assert_eq!(s.doc().unwrap().doc, before, "{cmd} {center}");
+            }
+        }
+        // The bounds of what a paste adds, which it selects.
+        let pasted = |s: &Session| {
+            let st = s.doc().unwrap();
+            st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap()
+        };
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        let b = pasted(&s);
+        assert!(b.width() < b.height() && (b.center().x - 50.0).abs() < 1e-6, "the first import is still there: {b:?}");
+        s.replay("edit.paste", &json!({"center": [80, 90, 3]})).unwrap();
+        let b = pasted(&s);
+        assert!((b.center().x - 80.0).abs() < 1e-6 && (b.center().y - 90.0).abs() < 1e-6, "{b:?}");
+        s.replay("edit.paste", &json!({"center": "here", "dx": 7, "dy": 0})).unwrap();
+        let b = pasted(&s);
+        assert!((b.center().x - 57.0).abs() < 1e-6 && (b.center().y - 60.0).abs() < 1e-6, "the default offset from where it was: {b:?}");
+    }
+
     #[test]
     fn pasted_type_gets_its_layout_bounds_cache() {
         // Reported from Illustrator: pasted type kept no layout bounds, so its box (and alignment)

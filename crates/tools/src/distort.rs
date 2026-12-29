@@ -20,7 +20,7 @@ mod width;
 use std::sync::Arc;
 
 use craft_geom::{Homography, Point, Rect};
-use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, Scaling, SymbolBoxes};
 
 use crate::Tool;
 
@@ -262,7 +262,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
         }
         _ => {
             if let Some(b) = bounds {
-                n.transform(near(b.center()), false);
+                n.transform(near(b.center()), Scaling::default().for_edit());
             }
             return;
         }
@@ -392,6 +392,30 @@ mod tests {
     use craft_geom::{Affine, PathData, shapes};
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
+
+    #[test]
+    fn warping_a_legacy_top_object_envelope_turns_its_contents() {
+        use vectorcraft_doc::EnvelopeKind;
+        use vectorcraft_doc::live::{EnvelopeMap, EnvelopeOptions};
+
+        let path = shapes::rectangle(Rect::new(10.0, 20.0, 80.0, 60.0));
+        let content = Arc::new(Node::path(vectorcraft_doc::NodeId(1), path.clone(), Appearance::default_art()));
+        let kind = NodeKind::Envelope {
+            content: vec![content],
+            kind: Box::new(EnvelopeKind::TopObject { path, corners: None, axes: None }),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions::NEW,
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let before = Node::new(vectorcraft_doc::NodeId(2), kind);
+        let mut turned = before.clone();
+        let turn = Affine::new([-1.0, 0.0, 0.0, -1.0, 90.0, 80.0]);
+        warp_node_with(&mut turned, &|p| turn * p);
+        let want = turn * EnvelopeMap::of(&before).unwrap().at(0.0, 0.0);
+        let got = EnvelopeMap::of(&turned).unwrap().at(0.0, 0.0);
+        assert!(got.distance(want) < 1e-6, "{got:?} should follow the corner to {want:?}");
+    }
 
     #[test]
     fn create_covers_all_distort_tools() {
