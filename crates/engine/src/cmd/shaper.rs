@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove from Shaper Group",
             [],
             None,
-            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id}",
+            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             release_source
         ),
@@ -1057,8 +1057,8 @@ pub(crate) fn wholly_outside(b: Rect, bounds: Rect) -> bool {
 pub(crate) enum Released {
     /// No shape lies outside.
     None,
-    /// The shapes outside were taken out of their groups.
-    Taken,
+    /// The shapes outside were taken out of their groups. `wrap_dropped`: objects lost text wrap options.
+    Taken { wrap_dropped: bool },
     /// The shapes outside stayed in their groups, for this reason.
     Refused(EngineError),
 }
@@ -1080,12 +1080,13 @@ pub(crate) fn release_outside(s: &mut Session, moved: &[(NodeId, NodeId, Rect)])
     }
     // Shapes the group can't be computed from without the ones taken out keep it as it is, and so
     // does a group that is the last source of a Template Repeater: the edit is rolled back, and the
-    // move stays a plain move.
-    if let Err(e) = take_out(s, &outside, false) {
-        return Ok(Released::Refused(e));
-    }
+    // move stays a plain move, with no text wrap options lost.
+    let wrap_dropped = match with_dropped(|| take_out(s, &outside, false)) {
+        Ok(((), dropped)) => dropped,
+        Err(e) => return Ok(Released::Refused(e)),
+    };
     if let Some(it) = &mut s.doc_mut()?.interaction {
         it.label = "Remove from Shaper Group".into();
     }
-    Ok(Released::Taken)
+    Ok(Released::Taken { wrap_dropped })
 }

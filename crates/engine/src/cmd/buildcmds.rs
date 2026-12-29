@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Live Paint"],
             None,
-            "{id?, ids?: [id…] (instead of id; a group that is hidden, locked or on a locked artboard is refused)} replace Live Paint groups with their original paths → {ids}",
+            "{id?, ids?: [id…] (instead of id; a group that is hidden, locked or on a locked artboard is refused)} replace Live Paint groups with their original paths → {ids, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_selection_or_ids,
             lp_release
         ),

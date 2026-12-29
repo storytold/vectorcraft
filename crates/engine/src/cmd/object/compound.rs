@@ -8,7 +8,7 @@ use vectorcraft_flatten::clipping::{check_clipping_path, mark_clipping_path, unp
 pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let Some(backmost) = ids.first().copied() else { return Err(EngineError::Other("nothing selected".into())) };
-    let id = s.edit("Make Compound Path", |d, sel| {
+    let make = |d: &mut Document| -> Result<NodeId> {
         d.node(backmost).ok_or(EngineError::NoNode(backmost))?;
         let mut units: Vec<Unit> = vec![];
         let mut backmost = None;
@@ -79,10 +79,18 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
         super::mark_replacement(d, &ids, &mut c);
         c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
-        sel.set([cid]);
         Ok(cid)
+    };
+    let (id, wrap_dropped) = with_dropped(|| {
+        s.edit("Make Compound Path", |d, sel| {
+            let cid = joining_with_wraps_fitted(d, &ids, make)?;
+            sel.set([cid]);
+            Ok(cid)
+        })
     })?;
-    Ok(json!({ "id": id.0 }))
+    let mut reply = json!({ "id": id.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Paths that Make Compound Path takes together, and the fill rule they were painted with.

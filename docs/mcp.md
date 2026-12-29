@@ -26191,10 +26191,11 @@ Area type counts an envelope, blend, Repeat, Repeater or Intertwine group as its
 by its own outline. When these outlines are too much work for the area type below them, the largest ones lose their
 text wrap options, as many as needed, and the edit goes ahead. This applies to objects that leave a live object, a
 compound path or a Shaper Group in the Layers panel (moved, copied, merged, collected in a new layer or released to layers), by
-`node.move`, `object.arrange.sendToCurrentLayer`, `object.group`, `object.clippingMask.make`, `shaper.releaseSource` or
+`node.move`, `object.arrange.sendToCurrentLayer`, `addon.arrange.match` with `stacking`, `object.group`,
+`object.clippingMask.make`, `object.compoundPath.make`, `shaper.releaseSource` or
 `object.transform` with `releaseOutside`. It also applies to the Release commands of envelopes, blends, Repeats, Intertwine groups,
-Mockups and compound paths, to `addon.cleanup.releaseAll`, to the Expand commands of envelopes, blends and Repeats, and to
-`object.expand`. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
+Mockups, compound paths and Live Paint groups, to `addon.cleanup.releaseAll`, to the Expand commands of envelopes, blends and Repeats,
+and to `object.expand`. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
 clip group does not count what it clips. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
 VectorCraft's own.
 

@@ -7,7 +7,7 @@ use super::{
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
 use crate::cmd::shaper::Released;
-use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
+use crate::cmd::textwrap_results::warn_dropped;
 use crate::session::EditValidation;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1278,33 +1278,28 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         s.begin_named_undo_group(None);
     }
     let mut r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
-    let mut wrap_dropped = false;
     let released = match &r {
-        Ok(_) if !moved.is_empty() => with_dropped(|| crate::cmd::shaper::release_outside(s, &moved)).map(|(released, dropped)| {
-            wrap_dropped = dropped;
-            released
-        }),
+        Ok(_) if !moved.is_empty() => crate::cmd::shaper::release_outside(s, &moved),
         _ => Ok(Released::None),
     };
     if grouped && let Some(st) = s.active_mut() {
         st.undo_group = None;
-        if matches!(released, Ok(Released::Taken))
+        if matches!(released, Ok(Released::Taken { .. }))
             && let Some(e) = st.history.undo.last_mut()
         {
             e.label = "Remove from Shaper Group".into();
         }
     }
-    if let Released::Refused(e) = released?
-        && let Ok(reply) = &mut r
-    {
-        let kept = format!("The shape stays in its Shaper Group: {e}");
-        reply["warning"] = match reply["warning"].as_str() {
-            Some(warning) => json!(format!("{warning} {kept}")),
-            None => json!(kept),
-        };
-    }
-    if let Ok(reply) = &mut r {
-        warn_dropped(reply, wrap_dropped);
+    match (released?, &mut r) {
+        (Released::Refused(e), Ok(reply)) => {
+            let kept = format!("The shape stays in its Shaper Group: {e}");
+            reply["warning"] = match reply["warning"].as_str() {
+                Some(warning) => json!(format!("{warning} {kept}")),
+                None => json!(kept),
+            };
+        }
+        (Released::Taken { wrap_dropped }, Ok(reply)) => warn_dropped(reply, wrap_dropped),
+        _ => {}
     }
     r
 }

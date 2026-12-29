@@ -1126,8 +1126,10 @@ mod tests {
             ("layer.move", true),
             ("node.move", false),
             ("layer.collectInNew", false),
+            ("layer.merge", false),
             ("object.arrange.sendToCurrentLayer", false),
             ("object.group", false),
+            ("object.clippingMask.make", false),
         ] {
             let name = format!("{command}, copy {copy}");
             let (mut s, t, _) = type_page();
@@ -1147,7 +1149,7 @@ mod tests {
             let steps = s.doc().unwrap().history.undo.len();
             // The other object and whether it is one that leaves the blend too.
             let (other, leaves) = match command {
-                "object.group" => (Some(outside), false),
+                "object.group" | "object.clippingMask.make" => (Some(outside), false),
                 "node.move" => (None, false),
                 _ => (Some(small), true),
             };
@@ -1156,6 +1158,7 @@ mod tests {
                 "layer.move" => json!({"ids": ids, "target": blend, "place": "above", "copy": copy}),
                 "node.move" => json!({"id": large, "parent": layer}),
                 "layer.collectInNew" => json!({ "ids": ids }),
+                "layer.merge" => json!({"ids": [small, large, layer]}),
                 _ => json!({}),
             };
             run(&mut s, "select.set", json!({ "ids": ids }));
@@ -1174,6 +1177,120 @@ mod tests {
         }
     }
 
+    /// Match Objects takes a group out of an Intertwine group, and Release to Layers takes out what the
+    /// group holds. What leaves loses the options it takes along when its outline is too much work for all
+    /// the area type below.
+    #[test]
+    fn match_objects_and_release_to_layers_drop_a_text_wrap_past_the_work_limit() {
+        use std::sync::Arc;
+
+        use vectorcraft_doc::Node;
+
+        for command in ["addon.arrange.match", "layer.releaseToLayers"] {
+            let (mut s, t, _) = type_page();
+            let (live, group, large) = s
+                .edit("Add", |d, _| {
+                    let [a, b, _, large] = costly_sources(d, [None; 4]);
+                    let large_id = large.id.0;
+                    let group = Node::group(d.alloc_id(), vec![Arc::new(large)]);
+                    let group_id = group.id.0;
+                    let mut live = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(a), Arc::new(b), Arc::new(group)] });
+                    live.extras_mut().wrap = Some(WRAP);
+                    let layer = d.default_layer();
+                    Ok((d.insert(layer, usize::MAX, live)?.0, group_id, large_id))
+                })
+                .unwrap();
+            let outside = square(&mut s);
+            crowd(&mut s, t);
+            let (moved, p) = if command == "addon.arrange.match" {
+                run(&mut s, "select.set", json!({"ids": [group, outside]}));
+                (group, json!({"source": "top", "stacking": true}))
+            } else {
+                (large, json!({ "id": group }))
+            };
+            let reply = run(&mut s, command, p);
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{command}: {reply}");
+            assert!(!s.doc().unwrap().doc.ancestry(NodeId(moved)).unwrap().contains(&NodeId(live)), "{command}");
+            assert_eq!([live, moved].map(|id| wrap_of(&s, id)), [Some(WRAP), None], "{command}");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.doc().unwrap().doc.ancestry(NodeId(large)).unwrap().contains(&NodeId(live)), "{command}: undone");
+        }
+    }
+
+    /// Make Compound Path with a key of a blend, or a group that is one, counts the outline of the key. The
+    /// compound path has no text wrap when that is too much work for all the area type below.
+    #[test]
+    fn a_compound_path_of_a_blend_key_loses_a_text_wrap_past_the_work_limit() {
+        use std::sync::Arc;
+
+        use vectorcraft_doc::Node;
+
+        for grouped in [false, true] {
+            let (mut s, t, _) = type_page();
+            let (blend, key) = s
+                .edit("Add", |d, _| {
+                    let [a, b, _, large] = costly_sources(d, [None; 4]);
+                    let key = if grouped { Node::group(d.alloc_id(), vec![Arc::new(large)]) } else { large };
+                    let key_id = key.id.0;
+                    let mut blend = blend_of(d, vec![a, b, key], 1);
+                    blend.extras_mut().wrap = Some(WRAP);
+                    let layer = d.default_layer();
+                    Ok((d.insert(layer, usize::MAX, blend)?.0, key_id))
+                })
+                .unwrap();
+            let outside = square(&mut s);
+            wrap_each(&mut s, &[(outside, Some(WRAP))]);
+            crowd(&mut s, t);
+            run(&mut s, "select.set", json!({"ids": [key, outside]}));
+            let reply = run(&mut s, "object.compoundPath.make", json!({}));
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "grouped {grouped}: {reply}");
+            let made = reply["id"].as_u64().unwrap();
+            assert_eq!([blend, made].map(|id| wrap_of(&s, id)), [Some(WRAP), None], "grouped {grouped}");
+            assert!(!s.doc().unwrap().doc.node(NodeId(made)).unwrap().holds_text_wrap(), "grouped {grouped}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!([blend, outside].map(|id| wrap_of(&s, id)), [Some(WRAP); 2], "grouped {grouped}: undone");
+        }
+    }
+
+    /// Type wraps around the faces and edges of a Live Paint group, and after Release around its paths. The
+    /// largest path has no text wrap when that is too much work for all the area type below, whether the
+    /// options were the group's or its own.
+    #[test]
+    fn a_released_live_paint_path_loses_a_text_wrap_past_the_work_limit() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::live_paint::{FACE_NAME, LIVE_PAINT_NAME, SOURCES_NAME};
+        use vectorcraft_doc::{Appearance, Node};
+
+        for (of_group, own) in [(Some(WRAP), None), (None, Some(OTHER))] {
+            let (mut s, t, _) = type_page();
+            let (group, small, large) = s
+                .edit("Add", |d, _| {
+                    let [small, _, _, large] = costly_sources(d, [own; 4]);
+                    let (small_id, large_id) = (small.id.0, large.id.0);
+                    let mut sources = Node::group(d.alloc_id(), vec![Arc::new(small), Arc::new(large)]);
+                    sources.name = Some(SOURCES_NAME.into());
+                    sources.visible = false;
+                    let mut face = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 450.0, 10.0, 460.0)), Appearance::default_art());
+                    face.name = Some(FACE_NAME.into());
+                    let mut group = Node::group(d.alloc_id(), vec![Arc::new(sources), Arc::new(face)]);
+                    group.name = Some(LIVE_PAINT_NAME.into());
+                    group.extras_mut().wrap = of_group;
+                    let layer = d.default_layer();
+                    Ok((d.insert(layer, usize::MAX, group)?.0, small_id, large_id))
+                })
+                .unwrap();
+            crowd(&mut s, t);
+            let reply = run(&mut s, "livePaint.release", json!({"ids": [group]}));
+            assert_eq!(reply["ids"], json!([small, large]));
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
+            assert_eq!([small, large].map(|id| wrap_of(&s, id)), [of_group.or(own), None]);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!([group, small, large].map(|id| wrap_of(&s, id)), [of_group, own, own], "undone");
+        }
+    }
+
     /// Release gives the options of a live object to the objects it gives back, or leaves those they
     /// have. The one whose outline is too much work for all the area type below loses them, and the
     /// release goes ahead with a warning.
@@ -1184,6 +1301,7 @@ mod tests {
             ("object.blend.make", "object.blend.release", [Some(WRAP); 4]),
             ("object.intertwine.make", "object.intertwine.release", [Some(WRAP); 4]),
             ("object.repeat.mirror", "object.repeat.release", [Some(WRAP); 4]),
+            ("object.envelope.makeWithWarp", "object.envelope.release", [Some(WRAP); 4]),
             ("object.compoundPath.make", "object.compoundPath.release", differing),
         ] {
             let (mut s, t, _) = type_page();
