@@ -105,6 +105,28 @@ fn miter(at: Point, t_in: Vec2, t_out: Vec2, side: f64, limit: f64) -> Option<[P
     Some([a, at + out * (side / half), b])
 }
 
+/// The miter spike at a joint of a path ([`StrokeLayer::miter_spikes`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MiterSpike {
+    pub(crate) at: Point,
+    pub(crate) t_in: Vec2,
+    pub(crate) t_out: Vec2,
+    /// The unit direction out of the turn, or `None` where the path does not turn.
+    pub(crate) out: Option<Vec2>,
+    /// How far the stroke reaches from the path.
+    pub(crate) side: f64,
+    pub(crate) limit: f64,
+}
+
+impl MiterSpike {
+    /// Its tip, or `None` where the path does not turn or the miter limit bevels it.
+    pub fn kept(&self) -> Option<Point> {
+        let half = ((1.0 + self.t_in.dot(self.t_out)) / 2.0).max(0.0).sqrt();
+        let out = self.out.filter(|_| half * self.limit >= 1.0)?;
+        Some(self.at + out * (self.side / half))
+    }
+}
+
 /// The bevel at a corner with tangents `t_in`, `t_out` of a stroke reaching `side` from its path:
 /// the outer corners of the two segments' strokes and the unit direction out of the turn, or
 /// `None` when the path doesn't turn there.
@@ -442,6 +464,31 @@ impl StrokeLayer {
             return None;
         }
         miter(a.end(), tangent(a, 1.0), tangent(b, 0.0), side, self.miter_limit).map(|[_, tip, _]| tip)
+    }
+
+    /// The miter spike at each joint of `bp`, those the limit bevels included. The ones it keeps have the
+    /// tips that [`Self::bounds_on`] measures.
+    pub(crate) fn miter_spikes(&self, bp: &BezPath) -> Vec<MiterSpike> {
+        let mut spikes = Vec::new();
+        if self.join != LineJoin::Miter {
+            return spikes;
+        }
+        for (r, closed) in subpaths(bp) {
+            let side = self.side_reach(closed);
+            if side <= 0.0 {
+                continue;
+            }
+            let segs = drawn(&bp.elements()[r]);
+            spikes.extend(joints(&segs, closed).map(|(at, t_in, t_out)| MiterSpike {
+                at,
+                t_in,
+                t_out,
+                out: bevel(at, t_in, t_out, side).map(|(_, out)| out),
+                side,
+                limit: self.miter_limit,
+            }));
+        }
+        spikes
     }
 
     /// [`Self::bounds_on`] with the miter spikes' tips taken from `tips`, the box of the tips of
