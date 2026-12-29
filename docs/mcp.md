@@ -4799,6 +4799,8 @@ point; each edit is one undo step). `connectPoints` extends the line ending or s
 line there) and selects `to`; with `line`, it extends that line at `from` instead (or starts a new line when
 `from` is not an end of the line), so another line at `from` stays as it is. `addPoint` with `line: true` joins
 the new point to the selected one on `lineIndex` when given, else on the line ending or starting there;
+without a selected point, `line: true` is an error (a saved step recorded before this check, with no
+`lineIndex`, adds the point without joining a line);
 `lineIndex` extends that line only when the selected point is one of its ends, else it starts a new line from
 the selected point. A point
 already on another line is shared, and lines are never merged. With

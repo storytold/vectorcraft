@@ -269,6 +269,9 @@ pub struct GradientTool {
     gesture: Option<Gesture>,
     /// A press on a freeform gradient's annotator.
     free: Option<freeform::Gesture>,
+    /// A point join held in an undo interaction until the next input distinguishes a click from
+    /// a double-click that opens the point's colour popover.
+    free_click: Option<Point>,
     /// The line Lines mode is drawing on a freeform gradient.
     pub(super) lines: freeform::Lines,
     /// Smart Guides for the vector being drawn or the handle being dragged, and for the pointer
@@ -848,23 +851,52 @@ impl Tool for GradientTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let mut out = vec![];
+        if let Some(at) = self.free_click {
+            let near = ev.pos.distance(at) <= cx.tol(freeform::POINT_HIT);
+            if ev.kind == PointerKind::DoubleClick && near {
+                self.free_click = None;
+                if let Some(a) = FreeformAnnotator::of(cx) {
+                    let mut actions = vec![Action::Cancel];
+                    actions.extend(freeform::double_click(cx, &a, ev.pos, &mut self.lines));
+                    return actions;
+                }
+                self.lines.close();
+                return vec![Action::Cancel];
+            }
+            if !near || matches!(ev.kind, PointerKind::Drag | PointerKind::TripleClick) {
+                self.free_click = None;
+                out.push(Action::Commit);
+            }
+        }
         // A freeform gradient: its points instead of the bar.
         match (ev.kind, &mut self.free) {
             (PointerKind::Down, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
                     self.lines.sync(a.owner(cx), &a.freeform.lines);
-                    let (out, g) = freeform::press(cx, &a, &self.lines, ev.pos);
+                    let (actions, g) = freeform::press(cx, &a, &self.lines, ev.pos);
                     self.free = Some(g);
+                    out.extend(actions);
                     return out;
                 }
             }
-            (PointerKind::Drag, Some(g)) => return freeform::drag(cx, g, ev.pos),
+            (PointerKind::Drag, Some(g)) => {
+                out.extend(freeform::drag(cx, g, ev.pos));
+                return out;
+            }
             (PointerKind::Up, Some(_)) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
                     self.lines.sync(a.owner(cx), &a.freeform.lines);
                 }
                 if let Some(g) = self.free.take() {
-                    return freeform::release(cx, g, &mut self.lines);
+                    let actions = freeform::release(cx, g, &mut self.lines);
+                    if self.free_click.is_none() && actions.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "paint.freeform.connectPoints"))
+                    {
+                        self.free_click = Some(ev.pos);
+                        out.push(Action::Begin("Gradient".into()));
+                    }
+                    out.extend(actions);
+                    return out;
                 }
             }
             (PointerKind::Move, None) => {
@@ -875,7 +907,8 @@ impl Tool for GradientTool {
             }
             (PointerKind::DoubleClick, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    return freeform::double_click(cx, &a, ev.pos);
+                    out.extend(freeform::double_click(cx, &a, ev.pos, &mut self.lines));
+                    return out;
                 }
             }
             _ => {}
@@ -883,7 +916,7 @@ impl Tool for GradientTool {
         if matches!(ev.kind, PointerKind::Move) {
             self.hover(cx, ev.pos);
         }
-        match ev.kind {
+        out.extend(match ev.kind {
             PointerKind::Down => self.press(cx, ev.pos, ev.mods),
             PointerKind::Drag => self.drag(cx, ev.pos, ev.mods),
             PointerKind::Up => self.release(cx, ev.pos),
@@ -894,7 +927,8 @@ impl Tool for GradientTool {
                 vec![Self::select_stop(i), Action::Dialog("gradientStop".into(), json!({ "index": i, "x": at.x, "y": at.y }))]
             }
             PointerKind::Move | PointerKind::TripleClick => vec![],
-        }
+        });
+        out
     }
 
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
@@ -913,12 +947,12 @@ impl Tool for GradientTool {
         }
         (self.gesture, self.free) = (None, None);
         self.snap.clear();
-        vec![]
+        if self.free_click.take().is_some() { vec![Action::Commit] } else { vec![] }
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.snap.clear();
-        vec![]
+        if self.free_click.take().is_some() { vec![Action::Commit] } else { vec![] }
     }
 
     fn history_moved(&mut self) {
@@ -938,8 +972,16 @@ impl Tool for GradientTool {
     /// point and line indices on: drop the press so its release connects nothing stale. The
     /// active line is checked against the gradient as well.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
-        if let Some(a) = FreeformAnnotator::of(cx) {
-            let owner = a.owner(cx);
+        // A proxy focus command changes cx.fill_active without changing the paint a held press
+        // captured. Check the original paint so that focus changes do not discard that press.
+        let stroke = self
+            .free
+            .as_ref()
+            .map(freeform::Gesture::stroke)
+            .or_else(|| self.lines.owner().map(freeform::LineOwner::stroke))
+            .unwrap_or(!cx.fill_active);
+        if let Some(a) = FreeformAnnotator::of_paint(cx, stroke) {
+            let owner = a.owner_on(cx, stroke);
             if self.free.as_ref().is_some_and(|g| !g.still_matches(&a, owner)) {
                 self.free = None;
             }
@@ -947,7 +989,7 @@ impl Tool for GradientTool {
         } else if self.free.is_some() {
             self.free = None;
         }
-        vec![]
+        if self.free_click.take().is_some() { vec![Action::Commit] } else { vec![] }
     }
 
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {

@@ -23,7 +23,7 @@ use crate::{Action, Cursor, Overlay, ToolContext, ToolKey};
 
 const LINE: [u8; 3] = [0x20, 0x20, 0x20];
 /// Hit radius of a point's chip and of a line, screen pixels.
-const POINT_HIT: f64 = 7.0;
+pub(super) const POINT_HIT: f64 = 7.0;
 const LINE_HIT: f64 = 4.0;
 /// Hit distance of the spread ring and its handle, screen pixels.
 const RING_HIT: f64 = 4.0;
@@ -45,7 +45,11 @@ pub(super) struct Annotator {
 
 impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
-        let stroke = !cx.fill_active;
+        Self::of_paint(cx, !cx.fill_active)
+    }
+
+    /// Resolve the selected paint regardless of which Fill/Stroke proxy has focus.
+    pub(super) fn of_paint(cx: &ToolContext, stroke: bool) -> Option<Self> {
         let (n, item) = super::gradient::annotatable_gradient_source(cx.doc, cx.selection, stroke, super::gradient::paint_item(cx))?;
         let (freeform, scale) = n.proxy_freeform(stroke, item)?;
         Some(Self { id: n.id, item, freeform, scale })
@@ -55,6 +59,10 @@ impl Annotator {
     /// line recorded on one paint is not taken for a line of another.
     pub(super) fn owner(&self, cx: &ToolContext) -> LineOwner {
         LineOwner { doc: cx.revision.0, id: self.id, item: self.item, stroke: !cx.fill_active }
+    }
+
+    pub(super) fn owner_on(&self, cx: &ToolContext, stroke: bool) -> LineOwner {
+        LineOwner { doc: cx.revision.0, id: self.id, item: self.item, stroke }
     }
 
     /// The point under `p` (the topmost chip where chips overlap).
@@ -186,6 +194,12 @@ pub(super) struct LineOwner {
     stroke: bool,
 }
 
+impl LineOwner {
+    pub(super) fn stroke(self) -> bool {
+        self.stroke
+    }
+}
+
 /// The Gradient tool's freeform state between gestures: the line Lines mode is drawing.
 #[derive(Debug, Default)]
 pub(super) struct Lines {
@@ -219,7 +233,7 @@ impl Lines {
         self.line_owner = None;
     }
 
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         self.open = false;
         self.clear_line();
         self.history_moved = false;
@@ -240,6 +254,10 @@ impl Lines {
     /// Is a line being drawn (open) or recorded as the active line?
     pub(super) fn active(&self) -> bool {
         self.open || self.line.is_some()
+    }
+
+    pub(super) fn owner(&self) -> Option<LineOwner> {
+        self.line_owner
     }
 
     /// Clear the active line when it belongs to another paint or the gradient's lines are not the
@@ -359,6 +377,12 @@ pub(super) struct Gesture {
     /// A dragged point is out of the object (releasing removes it); `left`: it has been.
     out: bool,
     left: bool,
+}
+
+impl Gesture {
+    pub(super) fn stroke(&self) -> bool {
+        self.stroke
+    }
 }
 
 impl Gesture {
@@ -732,7 +756,8 @@ pub(super) fn cancel(g: &Gesture) -> Vec<Action> {
 }
 
 /// Double-clicking a point opens its popover beside it.
-pub(super) fn double_click(cx: &ToolContext, a: &Annotator, p: Point) -> Vec<Action> {
+pub(super) fn double_click(cx: &ToolContext, a: &Annotator, p: Point, lines: &mut Lines) -> Vec<Action> {
+    lines.close();
     let Some(i) = a.point_at(cx, p) else { return vec![] };
     let at = a.freeform.points[i].at;
     let mut out = if cx.freeform_point != Some(i) { vec![select(Some(i))] } else { vec![] };

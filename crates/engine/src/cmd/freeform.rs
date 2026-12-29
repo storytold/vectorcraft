@@ -11,7 +11,10 @@ use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
-use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, index_opt, number_or, point_indices, point_param, switch_or};
+use super::{
+    CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, index_opt, is_reading_saved_step, number_or, point_indices, point_param,
+    switch_or,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -20,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Freeform Point",
             [],
             None,
-            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one), lineIndex?: line index to extend when `line` is true (starts a new line when the selected point is not an end of it; default: the line ending or starting at the selected point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one; without a selected point this is an error), lineIndex?: line index to extend when `line` is true (starts a new line when the selected point is not an end of it; default: the line ending or starting at the selected point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. A saved step with `line: true`, no `lineIndex` and no selected point adds the point without joining a line. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             add_point
         ),
@@ -464,18 +467,19 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
     let owner = point_owner(s, p, C, !stroke)?;
     let at = point_param(p, "at").ok_or_else(|| bad(C, "missing `at` [x, y]"))?;
-    let join = match p.get("line") {
-        None | Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => match s.freeform_point.filter(|(_, held)| *held == owner) {
-            Some((i, _)) => Some(i),
-            None => return Err(bad(C, "`line: true` needs a selected point")),
-        },
-        Some(_) => return Err(bad(C, "`line` must be true or false")),
-    };
     let line_index = index_opt(p, "lineIndex", C)?;
     if line_index.is_some() && p.get("line") != Some(&Value::Bool(true)) {
         return Err(bad(C, "`lineIndex` needs `line: true`"));
     }
+    let join = match p.get("line") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => match s.freeform_point.filter(|(_, held)| *held == owner) {
+            Some((i, _)) => Some(i),
+            None if line_index.is_none() && is_reading_saved_step() => None,
+            None => return Err(bad(C, "`line: true` needs a selected point")),
+        },
+        Some(_) => return Err(bad(C, "`line` must be true or false")),
+    };
     super::paint::check_keep_model(p, C)?;
     let given = given_color(s, p);
     let index = edit(s, p, C, |f, sp| {
