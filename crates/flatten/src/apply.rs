@@ -924,10 +924,12 @@ fn plan_keeping(
         let backdrop = !o.preserve_alpha;
         let in_knockout = |i: usize| own_layers(src, roots[i], None).into_iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout));
         let composites_plainly = || !g.iter().any(|&i| reads[i] || in_knockout(i));
+        // Whether the art below the objects shows through them, in a knockout group too.
+        let shows_below = || g.iter().all(|&i| !reads[i] && (!in_knockout(i) || knocks_out_by_alpha(&plain[i]).1));
         // The backdrop does not have all that is between the objects, nor every look around them. Flat
         // art that keeps its opacity shows those.
         let hides_look = || match &places {
-            Some(places) if o.in_layers && backdrop && !under.is_empty() && g.iter().any(|&i| see_through[i]) && composites_plainly() => {
+            Some(places) if o.in_layers && backdrop && !under.is_empty() && g.iter().any(|&i| see_through[i]) && shows_below() => {
                 places.hides_look_of(&g, &under)
             }
             _ => Ok(false),
@@ -987,14 +989,8 @@ fn plan_keeping(
         // The objects under the group show in the document, and art that is not flattened can lie over
         // them there. The flat art covers only what replaces the group.
         let stays = if o.in_layers { under.len() } else { stays };
-        // In a knockout group around both, the art of the group removes the objects under it.
-        let removed = |i: usize| {
-            let own = own_layers(src, roots[i], top).len();
-            let all = own_layers(src, roots[i], None);
-            let shared = all.iter().take(all.len().saturating_sub(own));
-            shared.fold(src.page_knockout, |knockout, a| a.knocks_out(knockout))
-        };
-        let under_shown = under.iter().copied().filter(|&i| drawn_under(i) && !(o.in_layers && removed(i)));
+        let by_alpha = g.iter().map(|&i| knocks_out_by_alpha(&plain[i])).fold((false, true), |(any, all), (a, b)| (any || a, all && b));
+        let under_shown = under.iter().copied().filter(|&i| drawn_under(i) && !(o.in_layers && removes(src, roots[i], top, by_alpha)));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
         // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
@@ -2173,6 +2169,33 @@ fn knocks_out_around(src: &Document, id: NodeId) -> bool {
     src.page_knockout || own_layers(src, id, None).iter().any(|a| matches!(a.knockout, Knockout::On))
 }
 
+/// Whether any of the elements that `n` is in a knockout group, and whether all of them, hide the art
+/// below them only as far as they paint ([`Node::knockout_shape`]).
+fn knocks_out_by_alpha(n: &Node) -> (bool, bool) {
+    let Some(children) = n.children().filter(|_| n.passes_knockout_through()) else {
+        return (n.knockout_shape, n.knockout_shape);
+    };
+    let elements = Node::knockout_elements(children);
+    let by_alpha = elements.iter().filter(|e| e.knockout_shape).count();
+    (by_alpha > 0, by_alpha > 0 && by_alpha == elements.len())
+}
+
+/// Whether the art of objects over object `id` of `src`, the topmost of which is `top`, removes it from
+/// under them: a knockout page or group is around them all. `by_alpha` tells whether any of those objects,
+/// and whether all, hide it only as far as they paint ([`knocks_out_by_alpha`]).
+fn removes(src: &Document, id: NodeId, top: Option<NodeId>, by_alpha: (bool, bool)) -> bool {
+    let own = own_layers(src, id, top).len();
+    let all = own_layers(src, id, None);
+    let shared: Vec<&Node> = all.iter().copied().take(all.len().saturating_sub(own)).collect();
+    if !shared.iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout)) {
+        return false;
+    }
+    // Elements of the page knock each other out in the flat art. The objects in another knockout group
+    // that stay are in a group apart there ([`in_containers`]).
+    let on_page = shared.iter().all(|a| a.passes_knockout_through());
+    if on_page { !by_alpha.0 } else { !by_alpha.1 }
+}
+
 /// An object that flattens on a knockout page or in a knockout group, and what it is in.
 struct Contained<'a> {
     /// The layers and groups around it that draw it apart from the art around them, outermost first, each
@@ -2649,12 +2672,17 @@ struct Staying {
     others: Option<Rect>,
 }
 
-/// Whether flat art covers the region that shapes `sources` of `b` cover: one of them `leaves`
-/// something in the output and does not stay (`kept`), or is `erasing` the fill of a clipping path.
+/// Whether flat art covers the region that shapes `sources` of `b` cover (ascending): one of them
+/// `leaves` something in the output and does not stay (`kept`), or is `erasing` the fill of a clipping
+/// path below it.
 fn replaces(b: &Builder<'_>, (kept, leaves, erasing): (&[bool], &[bool], &[bool]), sources: &[usize]) -> bool {
     let shown = |i: usize| !(clips_count() && b.hidden(i, sources));
-    let over_fill = || sources.iter().any(|&i| b.clip_fill[i] && leaves[i] && shown(i));
-    sources.iter().any(|&i| !kept[i] && shown(i) && (leaves[i] || (erasing[i] && over_fill())))
+    let mut over_fill = false;
+    sources.iter().any(|&i| {
+        let replaces = !kept[i] && (leaves[i] || (erasing[i] && over_fill)) && shown(i);
+        over_fill |= b.clip_fill[i] && leaves[i] && shown(i);
+        replaces
+    })
 }
 
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
@@ -6750,7 +6778,7 @@ pub fn apply_with_repeat_placement(
             rasterized += 1;
         }
         // Such objects knock out the art below them only as far as their opacity goes.
-        let shaped = f.roots.iter().all(|r| d.node(*r).is_some_and(|n| n.knockout_shape));
+        let shaped = f.roots.iter().all(|r| d.node(*r).is_some_and(|n| knocks_out_by_alpha(n).1));
         for (path, fill) in f.regions {
             let (line, wraps) = (fill.line, fill.wraps);
             let mut n = shape_node(d, path, None);
