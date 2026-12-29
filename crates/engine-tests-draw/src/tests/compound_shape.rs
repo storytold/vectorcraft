@@ -757,7 +757,7 @@ fn lines_that_add_no_area_are_reported() {
 }
 
 /// The document's art within 40 pt of its artboard, on white.
-fn drawn(s: &Session) -> vectorcraft_render::Rendered {
+fn picture(s: &Session) -> vectorcraft_render::Rendered {
     let area = craft_geom::Rect::new(-40.0, -40.0, 400.0, 300.0);
     vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 1.0, true)
 }
@@ -800,9 +800,9 @@ fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
                 run(&mut s, "effect.apply", effect);
             }
             assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], true, "{what}");
-            let before = drawn(&s);
+            let before = picture(&s);
             run(&mut s, command, json!({}));
-            let after = drawn(&s);
+            let after = picture(&s);
             let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
             assert!(off < 40, "{what}: {off} values differ");
             let out = selected(&s);
@@ -828,4 +828,12 @@ fn a_compound_shape_without_a_stroke_keeps_its_members() {
     assert!(s.execute("object.path.outlineStroke", &json!({})).is_err());
     assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], false);
     assert_eq!(node(&s, id), shape);
+    // Nor has one whose member is a compound shape with a stroke.
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    let other = square(&mut s, 120.0, "#00ff00");
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "select.set", json!({"ids": [id.0, other.0]}));
+    make(&mut s, "add");
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], false);
+    assert!(s.execute("object.path.outlineStroke", &json!({})).is_err());
 }

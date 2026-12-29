@@ -324,7 +324,7 @@ impl Expandable {
             e.stroke |= match &c.kind {
                 NodeKind::Text(t) => (own_stroke && whole.is_some()) || t.runs.iter().any(|r| r.style.has_stroke()),
                 // A compound path or shape strokes its area, and none of its members' strokes paint.
-                _ => own_stroke && (c.is_compound_shape() || (shape && !members.contains(&c.id))),
+                _ => own_stroke && !members.contains(&c.id) && (shape || c.is_compound_shape()),
             };
             if inside || members.contains(&c.id) {
                 return;

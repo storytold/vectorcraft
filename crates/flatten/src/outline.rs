@@ -604,8 +604,9 @@ pub fn compound_shape_path(d: &Document, n: &Node) -> Result<Node> {
 /// outlined ([`try_outline_strokes`]). `None` when it has no stroke to outline. A Pathfinder effect of its
 /// own works on the area before the strokes are outlined, as on the canvas.
 pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, path: &Node) -> Result<Option<Node>> {
-    if !vectorcraft_render::effects::has_pathfinder(n) {
-        return try_outline_strokes(d, brushes, path);
+    if !n.appearance.effects.iter().any(|e| e.visible && vectorcraft_render::effects::is_pathfinder(&e.id)) {
+        // An area of nothing draws nothing.
+        return if path.path_data().is_none_or(PathData::is_empty) { Ok(None) } else { try_outline_strokes(d, brushes, path) };
     }
     if !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
         return Ok(None);
