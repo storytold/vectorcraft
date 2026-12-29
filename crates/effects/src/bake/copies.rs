@@ -539,6 +539,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     // Each form is baked in the document as it was.
     let whole = Form::take_out(d, (baked, images), (first_id, &spent));
     let plain = {
+        let _keys = Flag::set(&KEYS_ALONE, keys_alone);
         let _masks = FreshMasks::enter();
         let baked = noting_images(d, |d| without_copies(|| bake(d)));
         Form::take_out(d, baked, (first_id, &spent))
