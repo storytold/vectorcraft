@@ -491,6 +491,12 @@ pub(super) struct Builder<'a> {
     pub(super) counts_wraps: bool,
     /// The wrap object being built, as in [`Self::wrap_object`].
     pub(super) in_wrap: Option<usize>,
+    /// The groups in the art that hold the fill of a clipping path that stays in the document.
+    pub(super) clip_fills: Option<&'a HashSet<*const Node>>,
+    /// Building one of [`Self::clip_fills`].
+    pub(super) in_clip_fill: bool,
+    /// Per shape, whether it is part of one of [`Self::clip_fills`].
+    pub(super) clip_fill: Vec<bool>,
     /// Building a CMYK document's art.
     pub(super) cmyk: bool,
     /// The pixels the art's effects run on.
@@ -522,6 +528,7 @@ impl Builder<'_> {
         self.clip_of.push(self.clip);
         self.wraps.push(self.in_wrap.is_some());
         self.wrap_object.push(self.in_wrap);
+        self.clip_fill.push(self.in_clip_fill);
         Some(self.shapes.len() - 1)
     }
 
@@ -909,10 +916,11 @@ impl Builder<'_> {
     }
 
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
-        let outer = self.in_wrap;
+        let (outer, in_clip_fill) = (self.in_wrap, self.in_clip_fill);
         self.in_wrap = outer.or((self.counts_wraps && is_wrap_object(n)).then_some(self.shapes.len()));
+        self.in_clip_fill |= self.clip_fills.is_some_and(|fills| fills.contains(&std::ptr::from_ref(n)));
         let elem = self.elem_of(n);
-        self.in_wrap = outer;
+        (self.in_wrap, self.in_clip_fill) = (outer, in_clip_fill);
         elem
     }
 
