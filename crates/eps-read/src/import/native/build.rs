@@ -8613,11 +8613,11 @@ mod candidate_tests {
         page
     }
 
-    /// The boxes of the paths in the object `id` of `doc`.
+    /// The boxes of the painted paths in the object `id` of `doc`.
     fn path_boxes(doc: &Document, id: NodeId) -> Vec<Rect> {
         let mut boxes = vec![];
         doc.node(id).unwrap().walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Path { .. }) {
+            if matches!(n.kind, NodeKind::Path { .. }) && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()) {
                 boxes.extend(n.geometric_bounds());
             }
         });
