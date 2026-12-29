@@ -279,6 +279,88 @@ fn two_spot_inks_overlap_in_the_given_inks() {
     assert!(matches!(added, Color::Cmyk { .. }) && apart(added.to_cmyk(), want) < 1.0 / 255.0, "{added:?} against {want:?}");
 }
 
+/// The tints of an ink with a source are those of the source, separated, in a gradient to white, to
+/// another tint and over another such ink. The gradient's ends keep the ink's own amounts.
+#[test]
+fn tints_with_a_source_are_mixed_from_it_and_separated() {
+    let own = Color::cmyk(0.85, 0.55, 0.0, 0.0);
+    let source = Color::rgb(0.08, 0.43, 0.82);
+    let with_source = |s: &mut GradientStop| s.tints = Some(TintSource { shown: s.color, ink: source });
+    let over = |v: f32| source.tinted(1.0 - v).to_rgb();
+    let mut white = two_swatches(own, Color::WHITE);
+    white.stops[1].swatch = None;
+    let mut tint = two_swatches(own, source.tinted(0.2));
+    tint.stops[1] = GradientStop { tint: 0.2, swatch: Some("First".into()), ..tint.stops[1].clone() };
+    let mut inks = two_swatches(own, own);
+    for g in [&mut white, &mut tint, &mut inks] {
+        with_source(&mut g.stops[0]);
+    }
+    with_source(&mut tint.stops[1]);
+    with_source(&mut inks.stops[1]);
+    let both = over(0.5).map(|v| v * v);
+    for (what, g, want) in [("white", &white, over(0.5)), ("a tint", &tint, over(0.4)), ("another ink", &inks, both)] {
+        let mixed = g.with_spot_mixes(|_| Some(own), SpotMix::Inks(&ink_amounts)).unwrap();
+        let got = mixed.sample_keep_model(0.5).0;
+        // Compared in the inks, which the test separates without a profile.
+        let [amounts, start, end] = [&got, &g.stops[0].color, &g.stops[1].color].map(ink_amounts);
+        let even: [f32; 4] = std::array::from_fn(|i| (start[i] + end[i]) / 2.0);
+        let [separated, linear] =
+            [ink_amounts(&Color::rgb(want[0], want[1], want[2])), even].map(|c| amounts.iter().zip(c).map(|(a, b)| (a - b).abs()).sum::<f32>());
+        assert!(separated < 0.8 * linear, "to {what}: {got:?} is {separated} from the source's mix and {linear} from the even one");
+        assert_eq!(mixed.stops[0].color, own, "to {what}");
+        let last = mixed.stops.last().unwrap().color;
+        assert!(apart(ink_amounts(&last), ink_amounts(&g.stops[1].color)) < 1e-6, "to {what}: {last:?}");
+        assert_eq!(g.with_spot_mixes(|_| None, SpotMix::Color), None, "to {what}, outside a CMYK document");
+        assert_eq!(g.with_spot_mixes(|_| None, SpotMix::Inks(&ink_amounts)), None, "to {what}, with swatches that are no spot inks");
+    }
+    // Another color takes the place of the ink's: its source doesn't count.
+    white.stops[0].color = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    assert_eq!(white.with_spot_mixes(|_| Some(own), SpotMix::Inks(&ink_amounts)), None);
+}
+
+/// A non-RGB source cannot supply the linked ink's tints.
+#[test]
+fn a_stop_uses_only_an_rgb_tint_source() {
+    let shown = Color::cmyk(0.8, 0.4, 0.0, 0.1);
+    let mut g = two_swatches(shown, Color::BLACK);
+    let stop = &mut g.stops[0];
+    for (ink, want) in [(Color::rgb(0.1, 0.4, 0.8), true), (shown, false), (Color::lab(50.0, 10.0, -20.0), false)] {
+        stop.tints = Some(TintSource { shown, ink });
+        assert_eq!(stop.tint_source(), want.then_some(ink));
+    }
+}
+
+/// Process plates mix in their own amounts between two sourced spot stops.
+#[test]
+fn sourced_spot_stops_mix_beside_their_process_plates() {
+    let mut g = two_swatches(Color::cmyk(0.0, 1.0, 0.0, 0.6), Color::cmyk(0.0, 0.5, 1.0, 0.0));
+    for (s, ink) in g.stops.iter_mut().zip([Color::rgb(1.0, 0.0, 0.5), Color::rgb(1.0, 0.5, 0.0)]) {
+        s.tints = Some(TintSource { shown: s.color, ink });
+    }
+    g.stops[0].plates = Some([0.0, 0.0, 0.0, 0.6]);
+    let ink = |name: &str| g.stops.iter().find(|s| s.swatch.as_deref() == Some(name)).map(|s| s.color);
+    let mixed = g.with_spot_mixes(ink, SpotMix::Inks(&ink_amounts)).unwrap();
+    let got = mixed.sample_keep_model(0.5).0;
+    let want = [0.0, 0.625, 0.5, 0.3];
+    assert!(apart(got.to_cmyk(), want) < 1.0 / 255.0, "{got:?}, expected {want:?}");
+}
+
+/// An ink with a source that only fades out keeps its color all the way.
+#[test]
+fn an_ink_with_a_source_that_fades_out_keeps_its_color() {
+    let own = Color::cmyk(0.85, 0.55, 0.0, 0.0);
+    let mut fade = two_swatches(own, own);
+    let ink = fade.stops[0].swatch.clone();
+    for s in &mut fade.stops {
+        s.swatch.clone_from(&ink);
+        s.tints = Some(TintSource { shown: s.color, ink: Color::rgb(0.08, 0.43, 0.82) });
+    }
+    fade.stops[1].opacity = 0.0;
+    assert!(!fade.mixes_inks());
+    assert_eq!(fade.with_spot_mixes(|_| Some(own), SpotMix::Inks(&ink_amounts)), None);
+    assert_eq!(fade.sample_keep_model(0.5), (own, 0.5));
+}
+
 #[test]
 fn only_two_spot_inks_side_by_side_in_a_classic_gradient_are_mixed() {
     let g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);

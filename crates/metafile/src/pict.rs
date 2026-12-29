@@ -145,19 +145,11 @@ impl Writer {
         let clean = if rule == FillRule::EvenOdd && inside {
             path.clone()
         } else {
-            let cut = PathData::from_bezpath(&self.cut.to_path(0.1));
-            match craft_pathops::try_boolean(
-                &PathData::from_bezpath(path),
-                rule,
-                &cut,
-                FillRule::NonZero,
-                craft_pathops::BoolOp::Intersect,
-                craft_pathops::DEFAULT_PRECISION,
-            ) {
-                Ok(p) => p.to_bezpath(),
+            match self.cut_to_frame(&PathData::from_bezpath(path), rule) {
+                Some(p) => p.to_bezpath(),
                 // Too complex to resolve: written as it is, filled even-odd, its coordinates kept
                 // within 16 bits.
-                Err(_) => {
+                None => {
                     self.lost.unresolved_fills |= rule == FillRule::NonZero;
                     let d = self.to_dev.transform_rect_bbox(b);
                     self.lost.uncut_fills |= [d.x0, d.y0, d.x1, d.y1].iter().any(|v| v.abs() > MAX_I16);
@@ -166,6 +158,21 @@ impl Writer {
             }
         };
         self.polygons(&clean, rgb);
+    }
+
+    /// The part of `path`, filled by `rule`, inside the frame, as figures that don't overlap. A
+    /// non-zero fill with too many overlaps to cut at once is united in parts first. `None` when it
+    /// is too complex for that too.
+    fn cut_to_frame(&self, path: &PathData, rule: FillRule) -> Option<PathData> {
+        let frame = PathData::from_bezpath(&self.cut.to_path(0.1));
+        let cut = |path: &PathData| {
+            let (op, precision) = (craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION);
+            craft_pathops::try_boolean(path, rule, &frame, FillRule::NonZero, op, precision).ok()
+        };
+        cut(path).or_else(|| {
+            let united = (rule == FillRule::NonZero).then(|| craft_pathops::try_normalize_in_parts(path, rule).ok()).flatten()?;
+            cut(&united)
+        })
     }
 
     /// A stroke's outline (`vectorcraft_effects::stroke::line_outline`, with its dashes, caps,

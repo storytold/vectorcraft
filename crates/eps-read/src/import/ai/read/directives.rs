@@ -545,7 +545,7 @@ impl<'a> Reader<'a> {
         if !name.trim().is_empty() && !self.custom_colors.iter().any(|n| n.name == name) {
             // A gradient or pattern defined after it does not take its swatch's name.
             self.global_names.reserve(&name);
-            self.custom_colors.push(super::Named { name, color, tint: 1.0, spot: true });
+            self.custom_colors.push(super::Named { name, color, rgb: None, tint: 1.0, spot: true });
         }
     }
 

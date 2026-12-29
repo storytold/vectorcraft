@@ -245,6 +245,60 @@ fn a_successful_font_list_read_clears_the_previous_read_error() {
     assert_eq!(families(&list), ["Zz Static"]);
 }
 
+/// The list changed and could not be read, and a download then reads it without another change.
+#[test]
+fn a_download_after_a_failed_refresh_brings_the_offers_up_to_date() {
+    use crate::font_downloads::tests::{one_file_family, with_craft_fonts};
+    let store = Fake::new(Access::On);
+    store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", 40)]));
+    let mut app = listed(&store, &[("Craft Only", "Regular")]);
+    store.fail_index("Can't read the font list");
+    app.font_downloads.list_changed();
+    step(&mut app);
+    assert_eq!(similar(&mut app)["error"], "Can't read the font list");
+
+    store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", 41)]));
+    ask(&mut app, "Craft Only", "Regular").unwrap();
+    step(&mut app);
+    assert_eq!(similar(&mut app)["error"], font_downloads::OFFER_CHANGED, "the file shown is not the one offered now");
+    assert!(installed(&store).is_empty());
+    assert!(app.similar_fonts.searched);
+
+    ask(&mut app, "Craft Only", "Regular").unwrap();
+    step(&mut app);
+    assert_eq!(installed(&store), [("Craft Only".to_string(), Caller::Agent)]);
+}
+
+#[test]
+fn a_download_that_fails_leaves_an_offer_that_replaced_its_own() {
+    use crate::font_downloads::tests::{one_file_family, with_craft_fonts};
+    let store = Fake::new(Access::On);
+    store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", 40)]));
+    store.fail("Craft Only", Error::Download { what: "font.ttf".into(), reasons: vec!["no route to host".into()] });
+    let gate = store.gated();
+    let mut app = listed(&store, &[("Craft Only", "Regular")]);
+    let first = app.similar_fonts.rows[0].offer.clone();
+    ask(&mut app, "Craft Only", "Regular").unwrap();
+    frame(&mut app);
+    app.font_downloads.join_list();
+    frame(&mut app);
+    gate.wait_for_an_install();
+
+    store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", 41)]));
+    app.font_downloads.list_changed();
+    frame(&mut app);
+    app.font_downloads.join_list();
+    frame(&mut app);
+    assert!(app.similar_fonts.rows[0].offer != first, "the row offers the new file while the old one downloads");
+
+    gate.go_on();
+    step(&mut app);
+    let list = similar(&mut app);
+    assert_eq!((&list["downloading"], &list["fonts"][0]["state"]), (&json!(false), &json!("offered")));
+    assert!(list["fonts"][0]["error"].is_null(), "{list}");
+    assert!(app.ui.status.contains("Craft Only Regular"), "the status bar says which download failed: {}", app.ui.status);
+}
+
 #[test]
 fn a_font_that_is_no_longer_installed_is_offered_again() {
     let store = Fake::new(Access::On);

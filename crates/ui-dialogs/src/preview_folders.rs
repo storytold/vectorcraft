@@ -110,7 +110,7 @@ fn new_folder(parent: &std::path::Path, prefix: &str) -> Result<String, String> 
     loop {
         let dir = parent.join(format!("{prefix}{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         match private_folder().create(&dir) {
-            Ok(()) => return Ok(dir.to_string_lossy().replace('\\', "/")),
+            Ok(()) => return Ok(crate::io::export::with_slashes(dir.to_string_lossy().into_owned())),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         }

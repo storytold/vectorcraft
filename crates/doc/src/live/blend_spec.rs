@@ -472,11 +472,18 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
 }
 
 /// Reading a native file keeps each valid pair of matches. Invalid pairs are skipped, and a
-/// value that is not a list gives no matches. Missing matches are worked out when drawn.
+/// value that is not a list gives no matches; [`crate::lost::counting`] counts a blend that loses
+/// some. Missing matches are worked out when drawn.
 fn lenient_matches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BlendPairMatches>, D::Error> {
-    let value = serde_json::Value::deserialize(d)?;
-    let serde_json::Value::Array(pairs) = value else { return Ok(vec![]) };
-    Ok(pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect())
+    let (saved, kept): (usize, Vec<BlendPairMatches>) = match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => return Ok(vec![]),
+        serde_json::Value::Array(pairs) => (pairs.len(), pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect()),
+        _ => (1, vec![]),
+    };
+    if kept.len() < saved {
+        crate::lost::count(|lost| lost.blends += 1);
+    }
+    Ok(kept)
 }
 
 /// Reading the preferences never fails over an unknown Create Spine value: it becomes Auto.

@@ -168,6 +168,10 @@ private editing data. VectorCraft:
   A spot or global process color that the file defines in RGB, with CMYK values beside them, takes its CMYK values in a CMYK
   document and its RGB values in an RGB one (#13740): its swatch, and the art, type, gradient stops, patterns, images and
   gradient meshes in it. One without CMYK values keeps its RGB values in both.
+  A tint of such a spot color in art, type, gradient stops and gradient mesh points is its RGB color mixed with white, and
+  so are the colors of its gradients to white, to another tint and over another such ink (#15996). The document keeps the
+  RGB color with the swatch for tints made after opening, and a saved file holds it. Tints of images and of global process
+  colors are scaled from the CMYK values.
   RGB in the PDF page's `ICCBased` spaces keeps the file's numbers in a `.ai` (the `uncalibrated_rgb`
   import option, on for editor documents, off for PDFs), so `.ai` files tagged with a non-sRGB RGB profile
   open with different, unconverted RGB colours than before.
@@ -253,7 +257,9 @@ private editing data. VectorCraft:
   then written once. Its hidden members are kept hidden beside the pieces, without the group's effects (with a warning when
   one of them moves or reshapes the pieces). A hidden member's own Pathfinder and geometry effects are applied, and so
   are those of the hidden members that its operations cut, down to eight levels; those nested deeper are kept as they are. The
-  hidden members of a group in the group are in a hidden copy of that group, and in symbols and patterns only hidden
+  hidden members of a group in the group are in a hidden copy of that group. The hidden sublayers of a layer that another
+  effect makes a group of, such as Vector Halftone, become hidden groups, without the settings that only layers have; template
+  layers in them stay layers. In symbols and patterns only hidden
   paths painted with colors and plain lines, within a pattern's tile, are kept, when they have no effects (a Drop Shadow
   or Gaussian Blur, for example), opacity mask or rounded live corners, and are not in a hidden group with effects, fills
   or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a

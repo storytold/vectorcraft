@@ -240,7 +240,7 @@ fn slash(img: &mut egui::ColorImage) {
 fn may_mix_inks(g: &GraphicStyle) -> bool {
     uses_brush(g)
         || g.appearance.items.iter().any(|i| match i.paint() {
-            Paint::Gradient(g) => g.gradient.links_two_inks(),
+            Paint::Gradient(g) => g.gradient.mixes_inks(),
             Paint::Pattern { .. } => true,
             _ => false,
         })
