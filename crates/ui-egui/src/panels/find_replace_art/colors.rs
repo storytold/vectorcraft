@@ -1,5 +1,5 @@
 //! The Find and Replace colors of a Color condition, beside each other with a button between them that exchanges them:
-//! each has a chip, a text field and an eyedropper. The one clicked or focused is the app's active color field
+//! each has a chip and an eyedropper. The one clicked or focused is the app's active color field
 //! ([`crate::color_fields`]), so the Swatch Strip and the Swatches panel give it their swatches. A click on the chip of
 //! the active color opens the Color Picker.
 
@@ -8,15 +8,13 @@ use craft::color_ui::ui::DropperButton;
 use craft::theme::{ControlSize, Srgba};
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Swatch;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Text;
 use craft::ui::layout::{CellAlign, RowAlign};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
-use craft::ui::runtime::focus;
 use craft::ui::style::{StyleCx, TypeRole};
-use craft::ui::text::TextField;
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::value::color_value;
@@ -27,20 +25,11 @@ use super::ConditionRow;
 use crate::color_fields::{self, AreaOf, ColorField, ColorPick};
 use crate::{VectorcraftApp, paint_preview};
 
-/// The width left over, also when it is less than a text field's own width.
-const REST: ColumnWidth = ColumnWidth::fill(1.).giving_way();
-
 /// The two colors beside each other, with the button that exchanges them between.
-const BESIDE: [ColumnWidth; 3] = [REST, ColumnWidth::Content, REST];
+const BESIDE: [ColumnWidth; 3] = [ColumnWidth::Content, ColumnWidth::Content, ColumnWidth::Content];
 
 /// The two colors and the button one under the other.
-const STACKED: [ColumnWidth; 1] = [REST];
-
-/// A chip, and the text field that takes the width left.
-const CHIP_LINE: [ColumnWidth; 2] = [ColumnWidth::Content, REST];
-
-/// [`CHIP_LINE`] with the chip at the end.
-const MIRRORED_LINE: [ColumnWidth; 2] = [REST, ColumnWidth::Content];
+const STACKED: [ColumnWidth; 1] = [ColumnWidth::Content];
 
 /// What the active color field is, as the panel shows it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -149,12 +138,12 @@ impl ConditionRow {
     }
 }
 
-/// Whether the two colors have room beside each other: each needs a chip and the theme's width of a small number field.
+/// Whether the two colors have room beside each other: each needs a chip and an eyedropper.
 fn fit_beside(ui: &Ui) -> bool {
     let env = Env::of(ui);
     let control = StyleCx::of_env(ui.ctx(), &env).control().height;
     let gap = env.tokens.tokens().space.gap.inline;
-    let side = control + gap + env.tokens.size.length.number.sm;
+    let side = 2. * control + gap;
     ui.available_width() >= 2. * side + control + 2. * gap
 }
 
@@ -162,7 +151,7 @@ fn fit_beside(ui: &Ui) -> bool {
 pub(super) fn show(ui: &mut Ui, row: &mut ConditionRow, live: Live, actions: &mut Vec<ColorAction>) {
     let beside = fit_beside(ui);
     let (columns, icon): (&'static [ColumnWidth], _) = if beside { (&BESIDE, "arrow-left-right") } else { (&STACKED, "arrow-up-down") };
-    Grid::new(columns).fill_width().cells(CellAlign::Top).id_salt(("fra-colors", row.id)).show(ui, |ui, _| {
+    Grid::new(columns).cells(CellAlign::Top).id_salt(("fra-colors", row.id)).show(ui, |ui, _| {
         side(ui, row, false, false, live, actions);
         let swap = IconButton::new(IconSpec::svg(IconId::new(icon)))
             .label(tl!("Swap Find and Replace Colors"))
@@ -176,29 +165,27 @@ pub(super) fn show(ui: &mut Ui, row: &mut ConditionRow, live: Live, actions: &mu
     });
 }
 
-/// One color: its caption, its chip and text field, and its eyedropper under the chip. `mirrored` puts the chip after the
-/// text field.
+/// One color: its caption, its chip and its eyedropper. `mirrored` puts the chip after the eyedropper.
 fn side(ui: &mut Ui, row: &mut ConditionRow, replace: bool, mirrored: bool, live: Live, actions: &mut Vec<ColorAction>) {
     let field = ColorField::FindReplaceArt { row: row.id, replace };
     let edge = if mirrored { RowAlign::End } else { RowAlign::Start };
     Stack::new().id_salt(("fra-color", row.id, replace)).show(ui, |ui, _| {
-        Row::new().fill_width().align(edge).show(ui, |ui, _| {
+        Row::new().align(edge).show(ui, |ui, _| {
             Text::new(if replace { tl!("Replace:") } else { tl!("Find:") }).role(TypeRole::Caption).show(ui);
         });
-        Grid::new(if mirrored { &MIRRORED_LINE } else { &CHIP_LINE }).fill_width().show(ui, |ui, _| {
+        Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+            let label = if replace { tl!("Take the Replace color from the art") } else { tl!("Take the Find color from the art") };
+            let on = live.sampling && live.active == Some(field);
             if mirrored {
-                text(ui, row, field, replace, actions);
+                if let Some(on) = DropperButton::new(label, Bind::given(on)).show(ui).edit.value() {
+                    actions.push(ColorAction::Sample(field, *on));
+                }
                 chip(ui, row, field, live, actions);
             } else {
                 chip(ui, row, field, live, actions);
-                text(ui, row, field, replace, actions);
-            }
-        });
-        Row::new().fill_width().align(edge).show(ui, |ui, _| {
-            let label = if replace { tl!("Take the Replace color from the art") } else { tl!("Take the Find color from the art") };
-            let on = live.sampling && live.active == Some(field);
-            if let Some(on) = DropperButton::new(label, Bind::given(on)).show(ui).edit.value() {
-                actions.push(ColorAction::Sample(field, *on));
+                if let Some(on) = DropperButton::new(label, Bind::given(on)).show(ui).edit.value() {
+                    actions.push(ColorAction::Sample(field, *on));
+                }
             }
         });
         if !ui.is_sizing_pass() {
@@ -224,30 +211,6 @@ fn chip(ui: &mut Ui, row: &ConditionRow, field: ColorField, live: Live, actions:
     if chip.clicked && active {
         actions.push(ColorAction::OpenPicker(field, paint.color()));
     } else if chip.clicked || chip.response.gained_focus() && !by_pointer {
-        actions.push(ColorAction::Activate(field));
-    }
-}
-
-fn text(ui: &mut Ui, row: &mut ConditionRow, field: ColorField, replace: bool, actions: &mut Vec<ColorAction>) {
-    let id = row.id;
-    let (value, pick) = if replace { (&mut row.replace_color, &mut row.replace_pick) } else { (&mut row.find_color, &mut row.find_pick) };
-    let before = value.clone();
-    let edit = TextField::new(if replace { tl!("Replace:") } else { tl!("Find:") }, Bind::bound(&mut *value))
-        .role(TypeRole::Caption)
-        .placeholder("#rrggbb or none")
-        .sizing(Sizing::FillWidth)
-        .id_salt(("fra-color-text", id, replace))
-        .show(ui);
-    // Typed values stand for their color alone. A swatch's name typed again, or brought back by Escape, names it still.
-    if *value != before && pick.as_ref().is_some_and(|pick| !pick.is_linked()) {
-        *pick = None;
-    }
-    // The field is activated as it takes the keyboard, and by a press in it later: Escape and a press elsewhere can end it
-    // while the text has the keyboard.
-    let focused = focus::is_focused(ui.ctx(), edit.response.id);
-    let had_focus = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or(edit.response.id.with("fra-focused"), false), focused));
-    let pressed = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| edit.response.rect.contains(at)));
-    if focused && (!had_focus || pressed) {
         actions.push(ColorAction::Activate(field));
     }
 }

@@ -389,7 +389,7 @@ fn without_an_active_field_the_strip_paints() {
 fn a_focused_chip_fills_the_active_field() {
     let mut panel = window(app());
     let before = art(&panel);
-    panel.click_role("Replace:", Role::TEXT_INPUT);
+    panel.click("Pick Replace Color");
     assert_eq!(active(&panel.app()), Some(REPLACE));
     // The strip comes before the Swatches panel, so this is its chip.
     panel.focus("Ink");
@@ -572,21 +572,23 @@ fn from_selection_keeps_a_swatch_link_and_tint() {
 }
 
 /// Find and Replace stand beside each other at the width of a docked panel and one under the other in a narrow one. Each
-/// chip stays on the line of its text field.
+/// chip stays on the line of its eyedropper, and no hex/text input fields are shown.
 #[test]
 fn the_colors_stand_beside_each_other_where_there_is_room() {
-    for (width, beside) in [(300.0, true), (200.0, false)] {
+    for (width, beside) in [(300.0, true), (120.0, false)] {
         let mut panel = Panel::showing(app(), find_replace_art::show);
         panel.room(vec2(width, 600.0));
         (0..4).for_each(|_| panel.frame());
+        assert!(!panel.shows_role("Find:", Role::TEXT_INPUT));
+        assert!(!panel.shows_role("Replace:", Role::TEXT_INPUT));
         let chip = |name: &str| panel.rects(name)[0];
         let (find, replace) = (chip("Pick Find Color"), chip("Pick Replace Color"));
         assert_eq!((find.center().y - replace.center().y).abs() < 1.0, beside, "{width}: {find} {replace}");
-        for (chip, field) in [(find, "Find:"), (replace, "Replace:")] {
-            let rects = panel.rects(field);
-            assert!(!rects.is_empty(), "{field}");
-            let on_line = rects.into_iter().any(|text| (text.center().y - chip.center().y).abs() < 1.0);
-            assert!(on_line, "{width}: {field}");
+        for (chip, dropper) in [(find, "Take the Find color from the art"), (replace, "Take the Replace color from the art")] {
+            let rects = panel.rects(dropper);
+            assert!(!rects.is_empty(), "{dropper}");
+            let on_line = rects.into_iter().any(|r| (r.center().y - chip.center().y).abs() < 1.0);
+            assert!(on_line, "{width}: {dropper}");
         }
     }
 }
