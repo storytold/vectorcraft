@@ -2366,7 +2366,13 @@ fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
         dash: None,
         profile: None,
         align: StrokeAlign::Center,
-        brush: Some((name.clone(), PathBrush::Calligraphic(super::brush::calligraphic(values, variation, codes)))),
+        brush: Some((
+            name.clone(),
+            PathBrush::Calligraphic {
+                settings: super::brush::calligraphic(values, variation, codes),
+                known_variations: codes.into_iter().all(|code| super::brush::variation(code).is_some()),
+            },
+        )),
         pattern: None,
         arrows: None,
     })

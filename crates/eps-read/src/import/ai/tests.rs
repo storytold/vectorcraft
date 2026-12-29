@@ -2689,7 +2689,7 @@ fn a_version_7_patterns_strings_are_read_with_their_escapes_undone() {
 #[test]
 fn a_version_7_patterns_layers_take_rgb_colors() {
     let square = "(2 2 m 9 2 L 9 9 L 2 9 L b) &\n";
-    let rgb = format!("(0 O 0 R 0 0 0 0 1 0 0 Xa 0 0 0 0 0 0 1 XA) @ {square}");
+    let rgb = format!("(0 O 0 R 0 0 0 0 1.2 -0.2 0 Xa 0 0 0 0 0 0 1 XA) @ {square}");
     let custom = format!("(0 O 0 R 0 0 1 0 \\(Sun\\) 0 0 Xx 0 0 1 0 \\(Sun\\) 0 0 XX) @ {square}");
     let process = format!("(0 O 0 R 0 1 0 0 \\(Rose\\) 0 0 Xk 0 1 0 0 \\(Rose\\) 0 0 XK) @ {square}");
     let s = pattern_read7(&pattern7("Colors", &format!("{rgb}{custom}{process}")), &pattern_layer7("Art", ""));
@@ -2721,6 +2721,16 @@ fn a_version_7_pattern_it_cant_read_whole_isnt_kept() {
         pattern7("P", "(0 0 0 k) @ _ &\n"),
         pattern7("P", "(0 0 0 1 X) @ _ &\n"),
         pattern7("P", "(0 0 \\(Ink\\) 0 1 Xx) @ _ &\n"),
+        pattern7("P", "(0 0 1 0 \\(Ink\\) 0 3 Xx) @ _ &\n"),
+        pattern7("P", &format!("(0 0 1 0 \\(Ink\\) 0 3 XX) @ {line}")),
+        pattern7("P", "(0 1 0 0 \\(Ink\\) 0 3 Xk) @ _ &\n"),
+        pattern7("P", &format!("(0 1 0 0 \\(Ink\\) 0 3 XK) @ {line}")),
+        pattern7("P", "(O 0 g) @ _ &\n"),
+        pattern7("P", "(\\(Bad\\) O 0 g) @ _ &\n"),
+        pattern7("P", "(2 O 0 g) @ _ &\n"),
+        pattern7("P", &format!("(R 0 G) @ {line}")),
+        pattern7("P", &format!("(\\(Bad\\) R 0 G) @ {line}")),
+        pattern7("P", &format!("(2 R 0 G) @ {line}")),
         pattern7("P", "(0 g) @\n"),
         pattern7("P", "(0 g) @ _\n"),
         pattern7("P", &long),
@@ -19660,15 +19670,18 @@ fn unread_effect(title: &str) -> String {
     )
 }
 
-/// The note that starts with `start` in the graphic styles read from `body` alone and from a file with
-/// `body` and an empty layer, which give the same styles.
+/// Checks that both reads agree on the message starting with `start` and on imported styles.
 fn style_note(body: &str, start: &str) -> (Vec<vectorcraft_doc::GraphicStyle>, Option<String>) {
     let library = graphic_styles(stream(body).as_bytes(), false, &[], ColorMode::Rgb, None, true, &mut Names::default());
     let file = read_ok(&format!("{body}{}", layer("")));
-    assert_eq!(library.styles.as_slice(), &*file.doc.graphic_styles);
-    let noted = |notes: &[String]| notes.iter().find(|n| n.starts_with(start)).cloned();
-    let note = noted(&library.notes);
-    assert_eq!(note, noted(&file.warnings));
+    if library.styles.is_empty() {
+        let defaults = Document::new_with_mode(200.0, 100.0, file.doc.color_mode);
+        assert_eq!(&*file.doc.graphic_styles, &*defaults.graphic_styles);
+    } else {
+        assert_eq!(library.styles.as_slice(), &*file.doc.graphic_styles);
+    }
+    let note = library.notes.iter().chain(&library.warning).find(|n| n.starts_with(start)).cloned();
+    assert_eq!(note.as_ref(), file.warnings.iter().find(|n| n.starts_with(start)));
     (library.styles, note)
 }
 
@@ -19713,6 +19726,22 @@ fn a_listed_style_that_is_not_read_at_all_is_named() {
     assert!(in_part.as_ref().is_some_and(|n| n.ends_with(": `Stacked` (a fill)")), "{in_part:?}");
 }
 
+/// Dropping an unresolved gradient fill preserves the paints on each side of the contents.
+#[test]
+fn a_listed_style_read_in_part_keeps_paints_on_each_side_of_contents() {
+    let missing = fill_filter("0 Bb\n2 (Absent) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
+    let conduit = "/BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n";
+    let style = stacked_style(&[fill_filter("0 0 0 0 0 0 1 Xa"), missing.clone(), fill_filter("0 0 0 0 1 0 0 Xa")]);
+    let body = style.replace(conduit, "").replace(missing.as_str(), &format!("{conduit}{missing}"))
+        + "%AI9_BeginArtStyleList\n(Stacked)\n%AI9_EndArtStyleList\n";
+    let (styles, note) = style_note(&body, crate::import::GRAPHIC_STYLES_IN_PART);
+    let [stacked] = styles.as_slice() else { panic!("{styles:?}") };
+    let ([below], [above]) = stacked.appearance.split_contents() else { panic!("{:?}", stacked.appearance) };
+    assert_eq!(below.paint().color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+    assert_eq!(above.paint().color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+    assert!(note.as_ref().is_some_and(|n| n.ends_with(": `Stacked` (a fill)")), "{note:?}");
+}
+
 /// A note on many styles names the first 20 and counts the others.
 #[test]
 fn a_note_on_styles_names_the_first_and_counts_the_rest() {
@@ -19724,18 +19753,21 @@ fn a_note_on_styles_names_the_first_and_counts_the_rest() {
     assert!(note.ends_with("`Lost 20` and 3 more") && !note.contains("`Lost 21`"), "{note}");
 }
 
-/// A listed style's stroke keeps its brush, at the size the style gives it. With a brush that the file
-/// doesn't hold it is a plain stroke, and a note names the brush.
+/// A listed stroke keeps its brush with supported settings. The note names a missing or unreadable brush.
 #[test]
 fn a_listed_style_keeps_the_brush_of_its_stroke() {
     let mut own = SIX_D_SETTINGS;
     own[0] = (5.0, 2.0);
-    let styles = brushed_style("Six D", 2.0, own, [2, 5, 6], 0) + "%AI9_BeginArtStyleList\n(Inked)\n%AI9_EndArtStyleList\n";
-    for (def, brush, options, noted) in [
-        (plugin_object(CALLIGRAPHIC, "Six D", SIX_D), Some("Six D"), serde_json::json!({"size": 5.0}), None),
-        (plugin_object(CALLIGRAPHIC, "Other", SIX_D), None, serde_json::json!({}), Some(": `Inked` (brush `Six D`)")),
+    let list = "%AI9_BeginArtStyleList\n(Inked)\n%AI9_EndArtStyleList\n";
+    let loss = Some(": `Inked` (brush `Six D`)");
+    for (name, codes, brush, options, noted) in [
+        ("Six D", [2, 5, 6], Some("Six D"), serde_json::json!({"size": 5.0}), None),
+        ("Other", [2, 5, 6], None, serde_json::json!({}), loss),
+        ("Six D", [7, 5, 6], None, serde_json::json!({}), loss),
     ] {
-        let (styles, note) = style_note(&format!("{def}{styles}"), crate::import::GRAPHIC_STYLES_IN_PART);
+        let def = plugin_object(CALLIGRAPHIC, name, SIX_D);
+        let style = brushed_style("Six D", 2.0, own, codes, 0);
+        let (styles, note) = style_note(&format!("{def}{style}{list}"), crate::import::GRAPHIC_STYLES_IN_PART);
         let [inked] = styles.as_slice() else { panic!("{styles:?}") };
         let stroke = inked.appearance.stroke().expect("the style's stroke");
         assert_eq!((stroke.width, stroke.paint.color()), (2.0, Some(Color::rgb(1.0, 0.0, 0.0))));
@@ -19779,6 +19811,23 @@ fn a_listed_style_without_an_arrowhead_symbol_keeps_the_stroke() {
     assert_eq!((stroke.width, stroke.start_arrow.is_some(), stroke.end_arrow.is_some()), (2.0, false, true));
     assert_eq!(stroke.arrow_scale, (100.0, 50.0));
     assert!(note.as_ref().is_some_and(|n| n.ends_with(": `Arrowed` (an arrowhead)")), "{note:?}");
+}
+
+/// A listed stroke keeps its paint and width when its arrowhead is too light to draw at its weight.
+#[test]
+fn a_listed_style_drops_an_arrowhead_below_the_minimum_weight() {
+    let width = vectorcraft_doc::StrokeLayer::LEAST_ARROW_WEIGHT;
+    let defs = [arrow_style("Thin", END_WEDGE, width), arrow_style("Thick", END_WEDGE, 2.0)];
+    let wedge = symbols(&symbol("Wedge", WEDGE_ART, 5));
+    let body = format!("{wedge}{}", styles_and_list(&defs, &["Thin", "Thick"]));
+    let (styles, note) = style_note(&body, crate::import::GRAPHIC_STYLES_IN_PART);
+    let [thin, thick] = styles.as_slice() else { panic!("{styles:?}") };
+    let thin = thin.appearance.stroke().expect("the thin stroke");
+    let thick = thick.appearance.stroke().expect("the thick stroke");
+    assert!(matches!(&thick.end_arrow, Some(vectorcraft_doc::Arrowhead::Custom(h)) if h.name == "Wedge"));
+    assert!(thin.end_arrow.is_none());
+    assert_eq!((thin.width, &thin.paint), (width, &thick.paint));
+    assert!(note.as_ref().is_some_and(|n| n.ends_with(": `Thin` (an arrowhead)")), "{note:?}");
 }
 
 /// A head that only a listed style read in part names is read, beside one whose scale is out of range.

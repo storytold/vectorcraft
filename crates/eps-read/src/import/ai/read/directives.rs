@@ -710,8 +710,16 @@ impl<'a> Reader<'a> {
             match t.tok {
                 Tok::Num(v) => vals.push(V::Num(v)),
                 Tok::Str(s) | Tok::Hex(s) => vals.push(V::Str(s)),
-                Tok::Word(b"O" | b"R") => vals.clear(),
+                Tok::Word(b"O" | b"R") => {
+                    if !matches!(vals.as_slice(), [V::Num(0.0 | 1.0)]) {
+                        return Err("a pattern layer's overprint has an unreadable operand".into());
+                    }
+                    vals.clear();
+                }
                 Tok::Word(w) if LAYER_COLOR_OPS.contains(&w) => {
+                    if matches!(w, b"Xx" | b"XX" | b"Xk" | b"XK") && !matches!(vals.as_slice(), [.., V::Str(_), V::Num(_), V::Num(0.0 | 1.0 | 2.0)]) {
+                        return Err("a pattern layer's color has an unreadable model".into());
+                    }
                     let op = std::str::from_utf8(w).unwrap_or_default();
                     if paint::color_op_in(op, &vals, &mut self.names).is_none() {
                         return Err("a pattern layer's color has unreadable operands".into());

@@ -1110,7 +1110,7 @@ fn a_title_is_read_in_the_encoding_of_the_names() {
     let mut data = b"/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n".to_vec();
     data.extend(titled(&basic("Unknown Effect", ""), "Caf#").bytes().map(|b| if b == b'#' { 0x8E } else { b }));
     data.extend(fill("0 0 0 1 0 0 0 Xa").bytes().chain(*b";\n"));
-    let mut names = Names { encoding: obj::NameEncoding::Macintosh, ..Names::default() };
+    let mut names = Names::new(obj::NameEncoding::Macintosh);
     let st = art_styles_in(&data, &mut names, DEFAULT_PPI, StyleWriter::default()).remove("S").expect("the style");
     let part = st.partial.expect("the readable part");
     assert_eq!(part.left_out, ["Caf\u{e9}"]);

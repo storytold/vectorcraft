@@ -1236,6 +1236,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     }
     let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
     let space = r.ensure_space();
+    r.read_arrowheads(true);
     let brushes = r.style_brushes();
     let ListedStyles { styles, mut ids, .. } = r.graphic_styles(space, &brushes);
     r.settle_definitions(&mut []);

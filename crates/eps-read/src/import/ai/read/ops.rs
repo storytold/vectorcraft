@@ -977,7 +977,7 @@ impl<'a> Reader<'a> {
     /// at the settings that the style gives it ([`super::super::brush::own_settings`]). Call it before
     /// [`Self::brush_library`], which takes the brushes.
     pub(super) fn style_brushes(&mut self) -> StyleBrushes {
-        use crate::import::ai::brush::own_settings;
+        use crate::import::ai::brush::{PathBrush, own_settings};
         use crate::import::ai::style::StyleItem;
         self.note_brushes_kept();
         let mut kept = HashMap::new();
@@ -986,6 +986,9 @@ impl<'a> Reader<'a> {
         }
         let own = |item: &StyleItem| {
             let StyleItem::Stroke { brush: Some((name, settings)), .. } = item else { return None };
+            if matches!(settings, PathBrush::Calligraphic { known_variations: false, .. }) {
+                return None;
+            }
             own_settings(kept.get(name.as_str())?, settings, &self.brushes_kept.art)
         };
         let mut found = StyleBrushes::new();
@@ -5641,6 +5644,9 @@ pub(super) struct OwnBrushes {
     pub part: Vec<Option<BrushOptions>>,
 }
 
+/// Resolves a pattern paint from its name, matrix and controls.
+pub(super) type StylePatternPaint<'a> = dyn FnMut(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint> + 'a;
+
 /// What the fills and strokes of a graphic style are made with, on no object.
 pub(super) struct StyleParts<'a> {
     /// The file's gradients by name.
@@ -5648,7 +5654,7 @@ pub(super) struct StyleParts<'a> {
     /// The file's symbols read as arrowheads, by name.
     pub arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
     /// The paint of a pattern by its name, matrix and controls ([`style_pattern`]).
-    pub pattern: &'a mut dyn FnMut(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint>,
+    pub pattern: &'a mut StylePatternPaint<'a>,
     /// The brushes of the style's strokes ([`OwnBrushes`]).
     pub brushes: &'a [Option<BrushOptions>],
 }
@@ -5961,11 +5967,9 @@ pub fn read_parsed_style(
     })
 }
 
-/// The appearance and transparency of the graphic style the reader makes of listed art style
-/// `parsed` ([`appearance_from_art_style`]), before a pattern takes the name it is shown with:
-/// `gradient` gives the file's gradient of a name, `tiles` holds the tiles of the file's patterns by
-/// name, and `space` takes art space to the document. `None` when the style isn't read whole, has a
-/// stroke with a brush, or names a gradient or pattern these don't have.
+/// Reads a listed style's appearance and transparency before pattern names are assigned.
+/// This is stricter than import and reads no style in part. Returns `None` for a style with an
+/// arrowhead symbol, a brush, or an unresolved gradient or pattern.
 pub fn read_panel_style(
     parsed: &ParsedStyle,
     gradient: impl Fn(&str) -> Option<Gradient>,
@@ -6132,7 +6136,7 @@ fn follows_pen(st: &crate::import::ai::style::ArtStyle) -> bool {
     use crate::import::ai::brush::PathBrush;
     use crate::import::ai::style::StyleItem;
     st.items.iter().any(|i| match i {
-        StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic(c))), .. } => {
+        StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic { settings: c, .. })), .. } => {
             c.modes().iter().zip(c.variation).any(|(m, v)| m.follows_pen() && v != 0.0)
         }
         StyleItem::Stroke { brush: Some((_, PathBrush::Art(s))), profile: None, .. } => crate::import::ai::brush::follows_pen(s),
