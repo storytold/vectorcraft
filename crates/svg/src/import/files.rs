@@ -3591,6 +3591,7 @@ mod tests {
             added: 0,
             copied: HashSet::new(),
             measured: budget::Cost::default(),
+            own: None,
         };
         let size = image.bytes.len() as u64;
         let within = MAX_FILTER_FILES as u64 - size;
