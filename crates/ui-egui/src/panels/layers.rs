@@ -195,7 +195,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let names_too = app.session.prefs.arrow_keys_nudge_after_layers_click;
     // The last click in the rows left the keys with the canvas.
     let canvas_keys = app.ui.layers_ui.handed.is_some();
-    let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
+    let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st, app.session.prefs.transparency_grid_by_default));
     let source = crate::ink_retry::InkRetry::new(ui.ctx(), thumbs::layer_store(uid), &source);
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
