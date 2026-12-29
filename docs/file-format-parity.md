@@ -170,8 +170,9 @@ private editing data. VectorCraft:
   gradient meshes in it. One without CMYK values keeps its RGB values in both.
   A tint of such a spot color in art, type, gradient stops and gradient mesh points is its RGB color mixed with white, and
   so are the colors of its gradients to white, to another tint and over another such ink (#15996). The document keeps the
-  RGB color with the swatch for tints made after opening, and a saved file holds it. Tints of images and of global process
-  colors are scaled from the CMYK values.
+  RGB color with the swatch for tints made after opening, also when only the palette has the ink's CMYK values or when an
+  `.ai` with the ink is placed where the document has it in the same CMYK color, and a saved file holds it (#16233). Tints
+  of images and of global process colors are scaled from the CMYK values.
   RGB in the PDF page's `ICCBased` spaces keeps the file's numbers in a `.ai` (the `uncalibrated_rgb`
   import option, on for editor documents, off for PDFs), so `.ai` files tagged with a non-sRGB RGB profile
   open with different, unconverted RGB colours than before.
