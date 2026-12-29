@@ -2001,6 +2001,12 @@ fn a_clip_groups_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art
             }
         }
     }
+    // The effect does not keep a rendered image from being made.
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let rendered = with(clip(), id, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let warning = |n: &Node| rendered::rendered_warning(&d, n);
+        assert_eq!(warning(&with(rendered.clone(), "pathfinder.add", json!({}))), warning(&rendered), "{id}");
+    }
 }
 
 #[test]

@@ -5676,7 +5676,8 @@ pub(crate) fn clip_region_path_reserving(clip: &Node, reserve: Option<ReserveArt
 /// Separate a group's or layer's clipping type into its glyph region and painted artwork.
 /// Frame artwork stays behind the glyph clip; character fills stay inside it and strokes paint
 /// above it. The fills and strokes of the group or layer itself move with the glyph clip, as they
-/// paint inside it. Effects remain live for the caller to evaluate, and source ids are retained.
+/// paint inside it. Effects remain live for the caller to evaluate, except the Pathfinder effects of a
+/// clip group that becomes a plain group, which are removed. Source ids are retained.
 pub fn separate_type_clip(n: &Node) -> Option<Node> {
     try_separate_type_clip(n, |_| Ok::<_, std::convert::Infallible>(())).ok().flatten()
 }
@@ -5973,10 +5974,10 @@ pub(crate) fn wrap_clip(n: &Node, mut m: Node, mut members: Vec<Arc<Node>>, back
     m
 }
 
-/// Move the original clip group's appearance and release behavior to the inner clip group.
-/// `clip_wrapper`: the original's [`vectorcraft_doc::NodeExtras::clip_wrapper`], which `m` no longer
-/// has when nothing is left to clip by. The Pathfinder effects of a clip group are removed
-/// ([`drop_clip_group_pathfinder`]).
+/// Move the original clip group's fills, strokes, Knockout Group and release behavior to the inner
+/// clip group. `clip_wrapper`: the original's [`vectorcraft_doc::NodeExtras::clip_wrapper`], which `m`
+/// no longer has when nothing is left to clip by. The effects stay on `m`, but for the Pathfinder
+/// effects of a clip group, which are removed ([`drop_clip_group_pathfinder`]).
 pub(crate) fn move_clip_appearance(clip_wrapper: bool, m: &mut Node, inner: &mut Node) {
     drop_clip_group_pathfinder(m);
     knockout_inside(m, inner);
