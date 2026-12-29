@@ -899,7 +899,8 @@ fn plan_keeping(
         // Print has found such images above.
         let faded_image = |i: usize| !inks && (fades_by_image(&plain[i]) || shows_faded_image(&sc.doc, &plain[i]));
         let fades = || fading || g.iter().any(|&i| fades_by_effect(&plain[i]) || faded_image(i));
-        let o = if !o.anti_alias && fades() {
+        // A group without transparency stays as it is, so its images aren't read.
+        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && fades() {
             fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
             &fading_options
         } else {
@@ -2021,7 +2022,11 @@ fn fades_by_effect(n: &Node) -> bool {
 fn shows_faded_image(d: &Document, n: &Node) -> bool {
     n.visible
         && match &n.kind {
-            NodeKind::Image(im) => d.image_blob(im).is_some_and(|b| b.mime != "image/jpeg" && b.has_partial_transparency()),
+            NodeKind::Image(im) => {
+                // With a Color Mask, the pixels that it leaves.
+                let shown = d.shown_image(n, im);
+                d.image_blob(&shown).is_some_and(|b| b.mime != "image/jpeg" && b.has_partial_transparency())
+            }
             _ => n.children().is_some_and(|children| children.iter().any(|c| shows_faded_image(d, c))),
         }
 }
@@ -9995,6 +10000,36 @@ mod tests {
             assert_eq!(blob.is_cmyk(), ink_images && mode == ColorMode::Cmyk, "{what}");
             assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
             assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
+        }
+    }
+
+    /// With Anti-alias off, an opaque image whose Color Mask fades some of its pixels keeps that fade
+    /// where Flatten Transparency makes an image of it.
+    #[test]
+    fn a_soft_color_mask_fades_without_anti_aliasing() {
+        for masked in [true, false] {
+            let mut d = Document::new(100.0, 20.0);
+            for (key, alpha) in [("art", [255; 4]), ("masked", [255, 170, 85, 0])] {
+                let mut png = std::io::Cursor::new(vec![]);
+                let pixels = alpha.into_iter().flat_map(|a| [40, 40, 40, a]).collect();
+                image::RgbaImage::from_raw(4, 1, pixels).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+                d.images.insert(key.into(), ImageBlob::png(png.into_inner()));
+            }
+            let xf = Affine::scale_non_uniform(20.0, 10.0);
+            let object = ImageObject { key: "art".into(), width: 4, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)));
+            if masked {
+                let mask = json!({"key": "masked", "from": "art", "softness": 50});
+                art.extras_mut().color_mask = Some(Box::new(serde_json::from_value(mask).unwrap()));
+            }
+            art.opacity = 0.5;
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let (.., pixels) = p.flat[0].raster.as_ref().unwrap().blob.rgba().unwrap();
+            let fades = pixels.as_chunks::<4>().0.iter().any(|p| (30..=225).contains(&p[3]));
+            assert_eq!(fades, masked);
         }
     }
 
