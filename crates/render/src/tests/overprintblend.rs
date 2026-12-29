@@ -4,7 +4,7 @@
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::text::{CharStyle, TextObject};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, FillLayer, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Node, NodeId, NodeKind, Symbol};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -170,6 +170,26 @@ fn a_stained_instance_in_multiply_keeps_its_stain() {
     let mut d = over_inks(blended(instance, BlendMode::Multiply));
     d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
     assert_eq!(inks(&d)[1], 100.0);
+}
+
+/// A black shadow of an overprinting yellow object in Multiply shows on the black plate, though the object doesn't. So
+/// does the shadow of its fill.
+#[test]
+fn an_overprinting_object_in_multiply_keeps_its_shadow() {
+    let params = serde_json::json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+    let shadow = Effect { id: "stylize.dropShadow".into(), params, visible: true };
+    let object = |of_object: bool, of_fill: bool| {
+        let mut n = Node::path(NodeId(900), shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 90.0)), Appearance::basic(yellow(), Paint::None, 0.0));
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.overprint = true;
+        fill.effects.extend(of_fill.then(|| shadow.clone()));
+        n.appearance.effects.extend(of_object.then(|| shadow.clone()));
+        let d = over_inks(blended(n, BlendMode::Multiply));
+        proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(65.0, 50.0)).unwrap()
+    };
+    let [of_object, of_fill, none] = [object(true, false), object(false, true), object(false, false)];
+    assert!(of_object > 80.0 && of_fill > 80.0, "of the object: {of_object}, of the fill: {of_fill}");
+    assert!((none - 50.0).abs() < 1.0, "without a shadow: {none}");
 }
 
 /// Type whose characters overprint, and a gradient with no black in any stop, leave the black below them too.

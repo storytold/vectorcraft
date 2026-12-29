@@ -12418,8 +12418,8 @@ it by darkening (the stronger ink of each plate wins, so a colour overprinting i
 or group with a blend mode, an overprinting paint leaves a plate that gets no ink from it as it is, unless the object or
 a group around it is isolated: there it covers what is below it in the group. A single plate in Separations Preview shows
 that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
-not for brushed strokes, pattern paints, colorized images, 3D objects and placed files, nor for a symbol that is also
-drawn in an isolated group or by an instance that repaints it. Several plates together and Overprint Preview show it for Multiply and Color Burn on paths, type
+not for brushed strokes, pattern paints, colorized images, placed files and objects with effects such as shadows or 3D,
+nor for a symbol that is also drawn in type, in an isolated group or by an instance that repaints it. Several plates together and Overprint Preview show it for Multiply and Color Burn on paths, type
 and groups of them without effects or brushes,
 but with several plates not in a symbol that is also drawn in an isolated group. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock

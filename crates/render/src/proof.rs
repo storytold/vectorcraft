@@ -1188,16 +1188,27 @@ struct Around {
     blends: bool,
     /// The node, or a group around it, is isolated: the art below that group is out of reach.
     isolated: bool,
-    /// The node is, or is in the symbol of, an instance that gives its art other paints
-    /// ([`vectorcraft_doc::symbol_overrides::repaints`]) when it is drawn.
-    repainted: bool,
+    /// The paints are needed when the node is drawn: it, or a group or instance around it, has an effect that
+    /// draws from them ([`draws_from_paints`]), or an instance around it gives its art other paints
+    /// ([`vectorcraft_doc::symbol_overrides::repaints`]).
+    needs_paints: bool,
 }
 
 impl Around {
     /// For the paints of `n` and for its members, in what is around `n`.
     fn with(self, n: &Node) -> Self {
-        Self { blends: self.blends || n.blend != BlendMode::Normal, isolated: self.isolated || n.isolate, repainted: self.repainted || repaints(n) }
+        Self {
+            blends: self.blends || n.blend != BlendMode::Normal,
+            isolated: self.isolated || n.isolate,
+            needs_paints: self.needs_paints || repaints(n) || draws_from_paints(&n.appearance.effects),
+        }
     }
+}
+
+/// Whether one of `effects` draws from the paints of the art, as a shadow or a blur does, and not only moves or
+/// reshapes it.
+fn draws_from_paints(effects: &[vectorcraft_doc::Effect]) -> bool {
+    effects.iter().any(|e| e.visible && !vectorcraft_doc::overprint::reshapes_only(&e.id))
 }
 
 static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
@@ -1205,6 +1216,7 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 /// What is around the symbols that `doc`'s layers draw in a blend mode or an isolated group, when a symbol has
 /// overprints. Every instance of a symbol shares the art prepared for it, so one in an isolated group, where that
 /// art covers what is below it, counts for all, and so does one that repaints the art.
+/// A symbol in type counts as isolated, whatever is around the type.
 /// Hidden instances don't, nor those that the view leaves out (`hidden`, [`RenderOptions::hidden`]), but for the hidden
 /// keys that the steps of a blend show.
 fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, Around> {
@@ -1220,6 +1232,18 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
             known.push(around);
             let art = *art;
             walk(art, around, in_blend, hidden, drawn);
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            let isolated = Around { isolated: true, ..Around::default() };
+            for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                if let Some((art, known)) = drawn.get_mut(graphic.symbol.as_str())
+                    && !known.contains(&isolated)
+                {
+                    known.push(isolated);
+                    let art = *art;
+                    walk(art, isolated, false, hidden, drawn);
+                }
+            }
         }
         for child in n.children().into_iter().flatten().filter(|c| in_blend || (c.visible && !hidden.contains(&c.id))) {
             walk(child, around, in_blend, hidden, drawn);
@@ -1237,7 +1261,7 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
     }
     let all = |known: &[Around]| {
         let any = |of: fn(&Around) -> bool| known.iter().any(of);
-        Around { blends: any(|a| a.blends), isolated: any(|a| a.isolated), repainted: any(|a| a.repainted) }
+        Around { blends: any(|a| a.blends), isolated: any(|a| a.isolated), needs_paints: any(|a| a.needs_paints) }
     };
     let drawn = drawn.into_iter().map(|(name, (_, known))| (name.to_string(), all(&known)));
     drawn.filter(|(_, around)| *around != Around::default()).collect()
@@ -1347,8 +1371,8 @@ impl How<'_> {
     /// In a blend mode, leave out the overprinting paints of `a` that put no ink on the visible plates, as
     /// printed separations do ([`Self::apply`] has darkened the others). Darken leaves the art below such a
     /// paint as it is, but in a group that blends, that art would then blend with itself. In an isolated
-    /// group the paint covers what is below it there, on the plates too. The art of a symbol that an instance
-    /// repaints keeps its paints for that.
+    /// group the paint covers what is below it there, on the plates too. Art that needs its paints when it is
+    /// drawn keeps them ([`Around::needs_paints`]).
     fn clear_inkless_overprints(&self, a: &mut Arc<Node>) {
         let Some((c, proof, visible)) = self.plates else { return };
         if self.around.get() != (Around { blends: true, ..Around::default() }) {
@@ -1374,7 +1398,7 @@ impl How<'_> {
         for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|ap| &mut ap.items)) {
             // The art of a brush has inks of its own.
             let brushed = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
-            if item.darkened() && !brushed && inkless(item.paint()) {
+            if item.darkened() && !brushed && !draws_from_paints(item.effects()) && inkless(item.paint()) {
                 *item.paint_mut() = Paint::None;
             }
         }
