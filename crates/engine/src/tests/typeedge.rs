@@ -267,6 +267,25 @@ fn only_type_that_paints_over_an_edge_is_outlined() {
     assert_eq!(EDGE_OUTLINES.get(), 1);
 }
 
+/// Type beside a brushed path is measured once, also in a group whose effect makes other art for the
+/// check of the brush. A Trap effect keeps the type in that art.
+#[test]
+fn type_in_a_group_whose_brushes_are_checked_after_its_effect_is_measured_once() {
+    use crate::cmd::fonts::EDGE_OUTLINES;
+
+    let mut s = session();
+    let dot = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap());
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Dots", "ids": [dot.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [dot.0]})).unwrap();
+    let shape = id_of(&s.execute("shape.rectangle", &json!({"x": 40, "y": 20, "width": 100, "height": 40})).unwrap());
+    s.execute("brush.apply", &json!({"name": "Dots", "ids": [shape.0]})).unwrap();
+    let id = point(&mut s, 20.0, 190.0, LONG);
+    group_with(&mut s, &[shape, id], "pathfinder.trap", json!({}));
+    EDGE_OUTLINES.set(0);
+    assert_eq!(edge_warnings(&mut s, "png", json!({})), [one(id)]);
+    assert_eq!(EDGE_OUTLINES.get(), 1);
+}
+
 #[test]
 fn type_inside_one_artboard_and_over_the_edge_of_an_overlapping_one_is_named() {
     let mut s = session();

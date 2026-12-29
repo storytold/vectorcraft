@@ -515,7 +515,7 @@ fn inside_target(st: &crate::DocState) -> Option<NodeId> {
 }
 
 fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
-    let mode = match str_param(p, "mode") {
+    let mode = match super::text_param(p, "mode", "view.drawMode")? {
         Some("behind") => crate::DrawMode::Behind,
         Some("inside") => crate::DrawMode::Inside,
         Some("normal") => crate::DrawMode::Normal,
@@ -1549,7 +1549,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = p.get("area") {
         check_numbers(a, &["width", "height"], "text.create")?;
     }
-    let text = str_param(p, "text").unwrap_or("");
+    let text = super::text_param(p, "text", "text.create")?.unwrap_or("");
     let mut t = TextObject::point(Point::new(x, y), text, new_type_style(s, p, "text.create")?);
     // Turned about the point (the first baseline's start, an area's top-left corner): type set
     // along a Constrain Angle.
@@ -1653,7 +1653,7 @@ fn preferred_language(s: &Session) -> Option<&'static str> {
 /// at its default, that follows a style whoever set it.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
     use vectorcraft_doc::LeadingModel;
-    if let Some(j) = str_param(p, "justify") {
+    if let Some(j) = super::text_param(p, "justify", cmd)? {
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
@@ -1729,6 +1729,8 @@ fn new_type_attrs<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a serde_json::
 /// [`super::typecmd::TYPE_SIZES`] is an error.
 pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharStyle> {
     let mut style = s.doc().map_or_else(|_| CharStyle::default(), |d| super::textstyles::normal_char_style(&d.doc));
+    check_numbers(p, &["size"], cmd)?;
+    let (family, face) = (super::text_param(p, "font", cmd)?, super::text_param(p, "style", cmd)?);
     let attrs = new_type_attrs(p, cmd)?;
     if let Some(attrs) = attrs {
         let st = s.doc()?;
@@ -1741,21 +1743,21 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     if let Some(sz) = p.get("size").and_then(Value::as_f64) {
         style.size = super::typecmd::given_type_size(sz, cmd)?;
     }
-    if str_param(p, "font").is_some() || str_param(p, "style").is_some() {
+    if family.is_some() || face.is_some() {
         // A face given to the command takes its own version and axis settings, as a font change
         // does, not those `attrs` or [Normal Character Style] gave another face.
         style.font_version = None;
         style.font_postscript = None;
         style.font_axes.clear();
     }
-    if let Some(f) = str_param(p, "font") {
+    if let Some(f) = family {
         style.font_family = f.to_string();
         // A family alone starts in Regular, whatever style `attrs` or [Normal Character Style] has.
         style.font_style = CharStyle::default().font_style;
     }
-    if let Some(f) = str_param(p, "style") {
+    if let Some(f) = face {
         style.font_style = f.to_string();
-    } else if str_param(p, "font").is_some() {
+    } else if family.is_some() {
         // A family without a Regular (#4128): its closest style, as text.setRangeStyle takes.
         super::textedit::fit_font_style(&mut style);
     }

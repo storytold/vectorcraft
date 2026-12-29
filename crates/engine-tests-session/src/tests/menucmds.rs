@@ -3909,7 +3909,7 @@ fn isolating_a_layer_toasts_its_name() {
     let mut s = session();
     let layer = s.doc().unwrap().doc.layers[0].id;
     s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
-    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+    assert_eq!(s.take_toasts(), vec![Toast::own("Layer [Layer 1] entered isolation mode.", Level::Info)]);
     // The layer that is already isolated is not entered again.
     s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
     assert_eq!(s.take_toasts(), vec![]);
@@ -3932,7 +3932,7 @@ fn isolating_a_layer_toasts_its_name() {
     s.execute("select.none", &json!({})).unwrap();
     let _ = s.take_toasts();
     s.execute("object.isolate", &json!({})).unwrap();
-    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+    assert_eq!(s.take_toasts(), vec![Toast::own("Layer [Layer 1] entered isolation mode.", Level::Info)]);
 }
 
 /// In isolation mode Select › Same and Select › Object select only objects in the isolated group.
