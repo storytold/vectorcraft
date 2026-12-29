@@ -402,6 +402,47 @@ fn expand_keeps_two_rasterized_fills_whose_placed_bands_exceed_the_object_limit(
     }
 }
 
+/// Expand stops at the object limit while it makes the bands of the copies in one Rasterize image, before it
+/// places that image. The path stays, and Expand reports the fills it left.
+#[test]
+fn expand_stops_at_the_object_limit_in_the_copies_of_a_rasterize_image() {
+    use vectorcraft_render::effects::{PlacedImage, images_transform_art};
+
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let mut look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))), Paint::None, 0.0);
+    look.fill_mut().unwrap().opacity = 0.5;
+    let rasterize = Effect { id: "rasterize".into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let place = Effect { id: "distort.transform".into(), params: json!({"moveV": 50, "copies": 1}), visible: true };
+    let copies = 40;
+    let mut d = Document::new(200.0, 200.0);
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+    n.appearance.effects = vec![copying(copies), rasterize, place];
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+    let image = PlacedImage::of(&n).expect("the last Transform effect places the image");
+    assert!(images_transform_art(&image.art), "the copies in the image are objects of their own");
+
+    let expand = |limit: usize| {
+        let mut s = Session::new();
+        s.add_document(d.clone(), None);
+        s.execute("select.all", &json!({})).unwrap();
+        let counts = Counts::start();
+        let result = with_max_generated(limit, || s.execute("object.expand", &json!({"object": false, "steps": 200})));
+        let made = counts.objects();
+        (result, made, s.doc().unwrap().doc.node(n.id) == Some(&n))
+    };
+    let (result, made, stays) = expand(100_000);
+    assert!(!result.unwrap()["warning"].is_string());
+    assert!(!stays && made > 100 * copies, "with room, every copy gets its bands: {made} objects");
+    // Two or three copies pass this limit. The bands of all of them are about 8,000 objects.
+    let (result, made, stays) = expand(500);
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains(FILLS_INCOMPLETE), "{err}");
+    assert!(stays && made < 2_500, "{made} objects were made before Expand stopped");
+}
+
 /// Expand also leaves the strokes and gradient fills of a path whose Crop Marks are past the object limit,
 /// alone or in a group with them. The path after it, whose effects fit, still expands.
 #[test]

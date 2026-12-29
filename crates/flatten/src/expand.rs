@@ -132,22 +132,27 @@ pub fn expand_drawn(
             return expand(d, l, budget);
         }
     }
+    let images = if plugin { vec![] } else { PlacedImage::item_indices(l) };
+    within_generated_limit(expand, |expand| {
+        if images.is_empty() { expand_pieces(d, l, budget, expand) } else { expand_beside_images(d, l, budget, &images, picked, expand) }
+    })
+}
+
+/// The art that `run` makes with `expand`, whose pieces count against the generated object limit
+/// ([`max_generated`](vectorcraft_doc::live::max_generated)) as they are made. Once they pass it, no more
+/// pieces expand. `None` then and when the art itself passes the limit, with an incomplete effect
+/// reported.
+fn within_generated_limit(expand: &mut ExpandPiece<'_>, run: impl FnOnce(&mut ExpandPiece<'_>) -> Option<Node>) -> Option<Node> {
     let limit = vectorcraft_doc::live::max_generated();
     let mut count = 0usize;
-    let mut expand = |d: &mut Document, piece: &Node, room: usize| {
+    let art = run(&mut |d: &mut Document, piece: &Node, room: usize| {
         if count > limit {
             return None;
         }
         let made = expand(d, piece, room)?;
         count = count.saturating_add(made.count_with_masks());
         (count <= limit).then_some(made)
-    };
-    let art = if plugin {
-        expand_pieces(d, l, budget, &mut expand)
-    } else {
-        let images = PlacedImage::item_indices(l);
-        if images.is_empty() { expand_pieces(d, l, budget, &mut expand) } else { expand_beside_images(d, l, budget, &images, picked, &mut expand) }
-    };
+    });
     // The finished art also counts every placement of an expanded image.
     if count > limit || art.as_ref().is_some_and(|art| art.count_with_masks() > limit) {
         vectorcraft_render::effects::note_incomplete_effect();
@@ -395,7 +400,8 @@ pub fn expanded_image(
 }
 
 /// [`expanded_image`] with `limit` objects for the art in the image and `placed` for all its places. Past
-/// `placed` it reports an incomplete effect.
+/// `placed`, or when the objects of the art pass the generated object limit together, it reports an
+/// incomplete effect.
 fn expanded_image_within(
     d: &mut Document,
     image: &PlacedImage,
@@ -403,7 +409,7 @@ fn expanded_image_within(
     mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
 ) -> Option<Node> {
     let art = if vectorcraft_render::effects::images_transform_art(&image.art) {
-        expand_pieces(d, &image.art, limit, expand)?
+        within_generated_limit(&mut expand, |expand| expand_pieces(d, &image.art, limit, expand))?
     } else {
         expand(d, &image.art, limit)?
     };
