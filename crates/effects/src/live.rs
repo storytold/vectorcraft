@@ -412,6 +412,10 @@ pub fn files_shown_unbaked() -> u64 {
     UNBAKED.get()
 }
 
+pub(crate) fn set_files_shown_unbaked(count: u64) {
+    UNBAKED.set(count);
+}
+
 /// The result of `attempt`. When it fails, what it spent of the limits around it, and the warnings it
 /// gave, are taken back.
 fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {

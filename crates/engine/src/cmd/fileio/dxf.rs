@@ -319,8 +319,11 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     // A drawing that isn't cropped holds all the art.
     let areas = regions.iter().map(|&(region, crop)| crop.then_some(region)).collect();
     // Hidden layers are written, switched off.
-    let mut enc =
-        Encoded { areas, held: super::HeldArt { hidden: super::HiddenArtwork::PdfLayers, masks: false, tiles: false }, ..Encoded::default() };
+    let mut enc = Encoded {
+        areas,
+        held: super::HeldArt { hidden: super::HiddenArtwork::PdfLayers, masks: false, tiles: false, non_printing: true },
+        ..Encoded::default()
+    };
     let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
     for ((board, _, _), out) in drawings.into_iter().zip(outs) {
         let mut warnings = out.warnings;

@@ -259,6 +259,7 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
             ("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})),
             ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
             ("file.print", json!({"format": "pdf"})),
+            ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}})),
             ("file.print", json!({"format": "postscript"})),
         ] {
             let out = s.execute(command, &params).unwrap();

@@ -812,6 +812,8 @@ pub(crate) struct HeldArt {
     pub(crate) masks: bool,
     /// The art of pattern tiles.
     pub(crate) tiles: bool,
+    /// Layers that do not print.
+    pub(crate) non_printing: bool,
 }
 
 impl Default for HeldArt {
@@ -821,9 +823,9 @@ impl Default for HeldArt {
 }
 
 impl HeldArt {
-    /// Opacity masks, pattern tiles and the objects that `hidden` says.
+    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says.
     pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
-        Self { hidden, masks: true, tiles: true }
+        Self { hidden, masks: true, tiles: true, non_printing: true }
     }
 }
 
@@ -854,20 +856,16 @@ fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>>
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
-    use vectorcraft_render::effects::{WrittenLayers, bake_document_placing_symbols, noting_incomplete_effects};
+    use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
 
     let count = uncut_strokes();
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
     // Each document baked has only the art to check, so all of it is baked.
     let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
-    // Baking the art again reports nothing of its own.
-    let incomplete = |d: &Document| {
-        let bake = || noting_incomplete_effects(|| bake_document_placing_symbols(d, true, written));
-        without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(bake)).1
-    };
+    let incomplete = |d: &Document| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
     let over = raster_art_over_any(&scoped, regions);
     let mut shown = shown_art(&over, &[], held.hidden);
-    if let Some(layers) = super::pdf::without_left_out(&shown.layers, true) {
+    if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
     let shows = incomplete(&shown) || {

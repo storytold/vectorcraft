@@ -4915,14 +4915,25 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
 /// bake first. The baked art is dropped, and what it left out besides is not counted.
 /// Writers that keep opacity masks count their effects in their own bake.
 pub fn count_effects_left_incomplete(doc: &Document) {
-    let losses = raster_staging_losses();
-    let blends = BlendLosses::start();
     let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: false, tiles: true };
-    crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written));
-    drop(blends);
-    GROUP_EFFECTS_LOST.set(losses.0);
-    ART_LOST.set(losses.1);
-    LEFT_OUT.set(losses.2);
+    if leaves_effect_incomplete(doc, written) {
+        crate::geometry::note_incomplete_bake();
+    }
+}
+
+/// Whether baking the written art leaves an effect incomplete. The art and loss counts are discarded.
+pub fn leaves_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool {
+    let (group_effects, art, refusals) = raster_staging_losses();
+    let files = crate::live::files_shown_unbaked();
+    let _blends = BlendLosses::start();
+    let incomplete = crate::geometry::probe_incomplete_effects(|| {
+        drop(crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written)));
+    });
+    GROUP_EFFECTS_LOST.set(group_effects);
+    ART_LOST.set(art);
+    LEFT_OUT.set(refusals);
+    crate::live::set_files_shown_unbaked(files);
+    incomplete
 }
 
 /// [`bake_document`] for a caller that takes the art of the placed documents that stay from their files

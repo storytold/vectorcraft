@@ -4046,7 +4046,8 @@ fn art_baked_for_a_file_counts_an_effect_left_incomplete() {
         let d = d.unwrap();
         (d.layers.iter().flat_map(|l| boxes(l)).collect(), d.peek_next_id(), left)
     };
-    let bakes: [(&str, &dyn Fn(&Document) -> Baked); 5] = [
+    type Bake<'a> = &'a dyn Fn(&Document) -> Baked;
+    let bakes: [(&str, Bake); 5] = [
         ("placing symbols", &|d| of_document(bake_document_placing_symbols(d, true, WrittenLayers::default()), allowance())),
         ("by layer", &|d| of_document(bake_document_placing_symbols_by_layer(d, true, &|_| WrittenLayers::default()), allowance())),
         ("without masks", &|d| of_document(bake_document_without_masks(d), allowance())),
@@ -4081,6 +4082,22 @@ fn art_baked_for_a_file_counts_an_effect_left_incomplete() {
         assert!(crate::noting_incomplete_effects(|| bake(&incomplete)).1, "{what}");
         assert_eq!(crate::incomplete_bakes(), before, "{what}");
     }
+}
+
+#[test]
+fn checking_for_an_incomplete_effect_preserves_loss_counts() {
+    let (_, group) = holders()[0];
+    let mut n = group(900);
+    n.appearance.set_fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let doc = doc_with(n);
+    let written = WrittenLayers::default();
+    let before = (group_effects_left_out(), crate::incomplete_bakes());
+
+    assert!(with_repeater_allowance(0, || leaves_effect_incomplete(&doc, written)));
+    assert_eq!((group_effects_left_out(), crate::incomplete_bakes()), before);
+
+    with_repeater_allowance(0, || bake_document_placing_symbols(&doc, true, written)).unwrap();
+    assert!(group_effects_left_out() > before.0);
 }
 
 /// The Repeater in a placed document stays live where its copies do not fit in the allowance, and where

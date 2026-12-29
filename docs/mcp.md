@@ -24278,7 +24278,7 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   plug-in is missing, the art holds what could be applied, and `warnings` says so. The pages of `.ai`, EPS and PDF
   files, SVG, DXF, DWG, EMF, WMF, PICT, HP-GL and CMX exports and `file.print` hold the art that effects make too, and
   give the same warning once when the art they show has such an effect. Hidden objects count where the file holds them.
-  A legacy `.ai` file (`aiVersion: "7"`) can give the warning of Expand Appearance too.
+  A legacy `.ai` file (`aiVersion: "7"`) can give the Expand Appearance warning as well or instead.
 
 File → Save As asks for these in the save options dialog (VectorCraft Options) after the save panel, and Save a Copy
 does too for a `.ai` file; Save, Save a Copy to a native file and Save as Template reuse the options as last saved (or Use Compression).

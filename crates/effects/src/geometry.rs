@@ -1603,6 +1603,13 @@ pub fn noting_incomplete_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
     (output, state == Some(true))
 }
 
+pub(crate) fn probe_incomplete_effects(evaluate: impl FnOnce()) -> bool {
+    let notes = INCOMPLETE_NOTES.get();
+    let ((), incomplete) = noting_incomplete_effects(evaluate);
+    INCOMPLETE_NOTES.set(notes);
+    incomplete
+}
+
 /// What `evaluate` draws outside an evaluation that requires whole effects, and whether an effect in it
 /// was left incomplete. [`noting_incomplete_effects`] can leave out effects that follow an incomplete
 /// one, which are drawn otherwise, so `evaluate` runs a second time, without that requirement, when an
@@ -1633,6 +1640,10 @@ pub fn incomplete_bakes() -> u64 {
     INCOMPLETE_BAKES.get()
 }
 
+pub(crate) fn note_incomplete_bake() {
+    INCOMPLETE_BAKES.set(INCOMPLETE_BAKES.get().wrapping_add(1));
+}
+
 /// What `bake` makes, counted in [`incomplete_bakes`] when an effect in it was left incomplete. `bake`
 /// can run twice, as in [`noting_incomplete_effects_as_drawn`], and must start from the same input each
 /// time. In an evaluation that requires whole effects ([`try_whole_effects`]) it runs once, and the
@@ -1642,7 +1653,9 @@ pub fn counting_incomplete_bakes<T>(mut bake: impl FnMut() -> T) -> T {
         return bake();
     }
     let (baked, incomplete) = noting_incomplete_effects_as_drawn(bake);
-    INCOMPLETE_BAKES.set(INCOMPLETE_BAKES.get().wrapping_add(u64::from(incomplete)));
+    if incomplete {
+        note_incomplete_bake();
+    }
     baked
 }
 
