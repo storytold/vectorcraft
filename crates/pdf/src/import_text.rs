@@ -858,6 +858,8 @@ pub(crate) struct LineFacts {
     /// The numbers of the text-showing operators of its first and its last glyph, when all of its
     /// operators fill and stroke (text rendering modes 2 and 6).
     pub fill_stroke: Option<(usize, usize)>,
+    /// Each of its operators that strokes fills its glyphs too, whatever the others do.
+    pub strokes_own_fills: bool,
     /// How many characters the line has before each of the spaces read from its gaps, in order,
     /// without those spaces.
     pub read_spaces: Vec<usize>,

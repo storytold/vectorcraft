@@ -346,15 +346,15 @@ impl crate::Frame<'_> {
     /// The gradient this frame samples for `g`, painted with this frame's ink's [`Ink::base`]: its
     /// two spot inks side by side printed over each other ([`Self::spot_mixes`]), then its stops
     /// darkened ([`Ink::gradient`]), so darkness changes the overprint's color as it changes a
-    /// stop's. On an ink plane, a moved midpoint between two amounts of black is black ink alone
-    /// ([`Gradient::with_black_midpoints`]). `None` when it samples `g` as it is.
+    /// stop's. On an ink plane, a moved midpoint between two colors in inks mixes their inks
+    /// ([`Gradient::with_ink_midpoints`]). `None` when it samples `g` as it is.
     pub(crate) fn gradient(&self, g: &Gradient) -> Option<Gradient> {
         let mixed = self.spot_mixes(g);
         let drawn = self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed);
         if !self.ink.is_plane() {
             return drawn;
         }
-        drawn.as_ref().unwrap_or(g).with_black_midpoints().or(drawn)
+        drawn.as_ref().unwrap_or(g).with_ink_midpoints().or(drawn)
     }
 
     /// `g` with the stops that show two spot inks printed over each other

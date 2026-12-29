@@ -185,6 +185,86 @@ fn global_mode_shifts_tints_of_linked_colours_only() {
     assert_eq!(r["changed"], 0);
 }
 
+/// Every command that paints with a swatch refuses a tint outside 0 to 100, without changing the
+/// document or recording an undo step, and takes both ends of the range.
+#[test]
+fn a_tint_outside_0_to_100_is_refused_by_every_command_that_takes_one() {
+    let mut s = inks();
+    let text = run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Ab"}))["id"].clone();
+    rect(&mut s);
+    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+    let mesh = s.doc().unwrap().selection.objects[0].0;
+    rect(&mut s);
+    let stops = |tint: f64| json!([{"offset": 0, "swatch": "Ink", "tint": tint}, {"offset": 1, "color": "#ffffff"}]);
+    let calls = |tint: f64| -> [(&str, Value); _] {
+        [
+            ("paint.setFill", json!({"swatch": "Ink", "tint": tint})),
+            ("paint.setStroke", json!({"swatch": "Ink", "tint": tint})),
+            ("paint.setFill", json!({"gradient": {"stops": stops(tint)}})),
+            ("paint.editGradient", json!({"stops": stops(tint)})),
+            ("appearance.setItem", json!({"index": 0, "swatch": "Ink", "tint": tint})),
+            ("swatch.new", json!({"swatch": "Ink", "tint": tint})),
+            ("swatch.new", json!({"colors": [{"swatch": "Ink", "tint": tint}]})),
+            ("text.setRangeStyle", json!({"id": text, "fill": {"swatch": "Ink", "tint": tint}})),
+            ("object.mesh.setPointColor", json!({"id": mesh, "index": 0, "swatch": "Ink", "tint": tint})),
+        ]
+    };
+    let recolor = |tint: f64| ("recolor.apply", json!({"map": [{"from": "#ffffff", "to": "#ff0000", "tint": tint}]}));
+    for tint in [-1.0, 100.5, 1e300] {
+        for (command, p) in calls(tint).into_iter().chain([recolor(tint)]) {
+            let before = doc(&s).clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains("`tint` must be from 0 to 100"), "{command} {p}: {error}");
+            assert!(*doc(&s) == before, "{command} {p}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{command} {p}");
+        }
+    }
+    for tint in [0.0, 100.0] {
+        for (command, p) in calls(tint) {
+            run(&mut s, command, p);
+        }
+    }
+}
+
+/// A saved step recorded with a tint outside the range plays with the nearest end of it.
+#[test]
+fn a_saved_step_with_a_tint_outside_the_range_still_plays() {
+    let mut s = inks();
+    let a = rect(&mut s);
+    for (tint, want) in [(140, 1.0), (-5, 0.0)] {
+        s.replay("paint.setFill", &json!({"swatch": "Ink", "tint": tint})).unwrap();
+        assert_eq!(fill(&s, a), linked(MAGENTA.tinted(want), "Ink", want), "{tint}");
+    }
+}
+
+/// A tint swatch whose base swatch is not in the document has no tint to change: a tint given for it is
+/// refused, and without one it paints with the color it keeps.
+#[test]
+fn a_tint_of_a_tint_swatch_without_its_base_is_refused() {
+    let mut s = inks();
+    let a = rect(&mut s);
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 40}));
+    s.edit("Test", |d, _| {
+        d.swatches.retain(|w| w.name != "Ink");
+        Ok(())
+    })
+    .unwrap();
+    let kept = doc(&s).swatch("Ink 40%").unwrap().paint.clone();
+    let before = doc(&s).clone();
+    for command in ["paint.setFill", "paint.setStroke", "swatch.new"] {
+        let error = s.execute(command, &json!({"swatch": "Ink 40%", "tint": 20})).unwrap_err().to_string();
+        assert!(error.contains("`Ink 40%`") && error.contains("`Ink`"), "{command}: {error}");
+        assert!(*doc(&s) == before, "{command}");
+    }
+    run(&mut s, "paint.setFill", json!({"swatch": "Ink 40%"}));
+    assert_eq!(fill(&s, a), kept);
+    // A step saved when the tint was dropped plays as it did then.
+    run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+    s.replay("paint.setFill", &json!({"swatch": "Ink 40%", "tint": 20})).unwrap();
+    assert_eq!(fill(&s, a), kept);
+}
+
 #[test]
 fn tints_round_trip_through_the_native_format() {
     let mut s = inks();

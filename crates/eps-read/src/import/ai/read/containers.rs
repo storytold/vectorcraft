@@ -6,8 +6,8 @@ use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
-    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PendingEnvelope, PluginEnded, SetFor,
-    UNSET_BLACK, WrapPlaces, default_black, settle_black,
+    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PathsMasks, PendingEnvelope, PluginEnded,
+    SetFor, UNSET_BLACK, WrapPlaces, default_black, settle_black,
 };
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
@@ -25,7 +25,53 @@ use vectorcraft_doc::{
     VariantLookup,
 };
 
-type NestedPathEffects = HashMap<NodeId, Vec<Effect>>;
+/// The effects of the paths of a compound path that ends, by path ([`Reader::without_nested_compounds`]).
+type NestedPathEffects = HashMap<NodeId, NestedPathEffect>;
+
+#[derive(Clone, Default)]
+struct NestedPathEffect {
+    /// The nested compound path that the path was in, if any.
+    source: Option<NodeId>,
+    /// The path's own effects, which go before those of `source`.
+    own: Vec<Effect>,
+    /// Does an effect of `source` reshape several paths around their joint bounds?
+    reshapes_together: bool,
+}
+
+/// The note for a group with clipping paths in a compound path that an effect keeps whole ([`Reader::holds_grouped_clip`]).
+const GROUP_NOT_CLIPPED: &str = "some groups with clipping paths in a compound path don't clip, because an effect applies to the whole group";
+
+/// The note for one whose effects would have too many copies ([`Reader::take_grouped_clips`]).
+const GROUP_EFFECTS_NOT_COPIED: &str =
+    "some groups with clipping paths in a compound path don't clip, because their effects on each object are more than can be read";
+
+/// The note for one that several clipping paths clip where they can't be read as one path ([`Reader::joined_stack`]).
+pub(crate) const GROUP_CLIPS_NOT_JOINED: &str =
+    "some groups with several clipping paths in a compound path don't clip, because the area that the paths all cover can't be one path";
+
+/// The note for one whose fills reach out of that one path, which clips them too.
+pub(crate) const GROUP_FILLS_CUT: &str =
+    "some fills of groups with several clipping paths in a compound path show only in the area that the paths all cover";
+
+/// The note for a compound path or a group in a compound path whose effect goes to each of its paths
+/// ([`Reader::finish_nested_path_effects`], [`Reader::pass_look`]).
+const NESTED_PATHS_RESHAPED_APART: &str =
+    "some effects on groups or compound paths in compound paths reshape each path on its own instead of all of them together";
+
+/// The note for effects on some paths of a compound path that aren't applied ([`Reader::reshape_path`]).
+pub(crate) const PATH_EFFECTS_LEFT_OUT: &str =
+    "some effects on single paths of compound paths were left out, because they make too many points or can't be applied in full";
+
+/// The note for a pattern or stroke that an effect on one path of a compound path changes too.
+const PATH_PAINT_LEFT: &str =
+    "some effects on single paths of compound paths reshape the path, but don't move its patterns or scale its strokes along";
+
+/// Most points that effects on single paths of compound paths take or make in one import ([`Reader::reshaped_points`]).
+pub(super) const MAX_RESHAPED_POINTS: usize = 1 << 22;
+
+/// Fewest of those points that an effect which can't be applied in full counts as: its result doesn't show how much work it
+/// took.
+const INCOMPLETE_EFFECT_POINTS: usize = MAX_RESHAPED_POINTS / 64;
 
 /// The transparency of an object that has none of its own.
 const NO_TRANSPARENCY: PartState = (1.0, BlendMode::Normal, false, false);
@@ -256,6 +302,7 @@ impl<'a> Reader<'a> {
         if has_clips && self.take_out_clips(&mut kids, &clips, &gs, opened_hidden || hidden, holds_lifted)? {
             return Ok(());
         }
+        let is_look = self.take_compound_members(&kind, &mut kids, &mut clips);
         let type_shape = self.compound_type_shape(&kind, &mut kids, &mut clips, opened_hidden || hidden);
         // A legacy text slot used as the clipping text must be a direct child.
         if matches!(kind, Kind::Clip)
@@ -290,10 +337,7 @@ impl<'a> Reader<'a> {
         self.group_ended = !matches!(kind, Kind::Compound);
         let mut painted = None;
         let node = match kind {
-            // A compound path holding a group (its drawn look) is that look: its paths paint apart.
-            // Some files mark every group so, the plain one holding the subpaths too (#980): one
-            // paint for all its paths keeps it one compound path, its holes cut.
-            Kind::Compound if kids.iter().any(|k| self.looks.contains(&k.id) && paints_apart(k)) => {
+            Kind::Compound if is_look => {
                 let nested = self.look_type_paint(&mut kids, &clips)?;
                 let (mut children, clip) = self.clip_first(kids, &clips, true, self.nesting() + 1)?;
                 let at = usize::from(clip);
@@ -316,10 +360,7 @@ impl<'a> Reader<'a> {
                 n
             }
             // A group with a clipping path (`q` … `Q`, or a `W` path in a group) is a clipping group.
-            _ => {
-                let (children, clip) = self.clip_first(kids, &clips, false, self.nesting() + 1)?;
-                self.new_node(NodeKind::Group { children, clip }, &gs)
-            }
+            _ => self.clip_group(&kind, kids, &clips, &gs)?,
         };
         if clipping && let Some(f) = self.frames.last_mut() {
             f.clips.push(f.children.len());
@@ -408,9 +449,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Do `kids`, the objects of a group (`u` … `U`) that ends, all of them clipping paths, clip what is around the group?
-    /// They do in a clipping group and in a compound path. In wraparound text, type clips around a visible group too.
+    /// They do in a clipping group and in a compound path, also through other groups. In wraparound text, type clips around a
+    /// visible group too.
     fn clips_go_out(&self, kids: &[Node], gs: &GState) -> bool {
-        self.frames.iter().rev().find(|f| !is_legacy_text(f)).is_some_and(|f| matches!(f.kind, Kind::Clip))
+        let around = self.frames.iter().rev().find(|f| !matches!(f.kind, Kind::Group) && !is_legacy_text(f));
+        around.is_some_and(|f| matches!(f.kind, Kind::Clip))
             || self.in_compound()
             || (!gs.hidden && self.in_wraparound_groups() && kids.iter().all(holds_type))
     }
@@ -422,8 +465,7 @@ impl<'a> Reader<'a> {
     /// paths among them go there with them. Returns whether `kids` went out; `holds_lifted`: type that went out of wraparound
     /// text is among them, which can stay ([`Self::lifted_type_stays`]).
     fn take_out_clips(&mut self, kids: &mut Vec<Node>, clips: &[usize], gs: &GState, hidden: bool, holds_lifted: bool) -> Result<bool, String> {
-        let in_compound = self.in_compound();
-        let fills = if in_compound { self.count_clip_fills(kids) } else { 0 };
+        let fills = self.count_clip_fills(kids);
         if clips.len() + fills != kids.len() || !self.clips_go_out(kids, gs) || (holds_lifted && self.lifted_type_stays(kids, gs)) {
             return Ok(false);
         }
@@ -432,8 +474,8 @@ impl<'a> Reader<'a> {
             parent.wraps.forget_from(parent.children.len());
         }
         let kids = std::mem::take(kids);
-        if !in_compound {
-            self.add_group_clips(kids, gs, hidden, holds_lifted)?;
+        if self.in_wraparound_groups() || (holds_lifted && !self.in_compound()) {
+            self.add_group_clips(kids, clips, gs, hidden)?;
             return Ok(true);
         }
         self.add_parts(&Kind::Group, kids, clips, hidden)?;
@@ -478,26 +520,539 @@ impl<'a> Reader<'a> {
         self.frames.iter().rev().find(|f| !matches!(f.kind, Kind::Group)).is_some_and(|f| matches!(f.kind, Kind::Wrap))
     }
 
-    /// Add a group's clipping paths to its parent. For type in wraparound text, or that went out of it (`holds_lifted`), an
-    /// empty group takes the look that follows `U`.
-    fn add_group_clips(&mut self, kids: Vec<Node>, gs: &GState, hidden: bool, holds_lifted: bool) -> Result<(), String> {
-        let stands = self.in_wraparound_groups() || (holds_lifted && !self.in_compound());
-        let stand_in = stands.then(|| self.new_node(NodeKind::Group { children: Vec::new(), clip: false }, gs));
-        for mut kid in kids {
-            if let Some(group) = stand_in.as_ref().filter(|_| holds_type(&kid)) {
+    /// Add `kids`, the clipping paths (at `clips`) of a group in wraparound text, or with type that went out of it, and the
+    /// fills read apart from them, to the group's parent. An empty group takes the look that follows `U` for the type.
+    fn add_group_clips(&mut self, kids: Vec<Node>, clips: &[usize], gs: &GState, hidden: bool) -> Result<(), String> {
+        let clips: HashSet<usize> = clips.iter().copied().collect();
+        let group = self.new_node(NodeKind::Group { children: Vec::new(), clip: false }, gs);
+        for (i, mut kid) in kids.into_iter().enumerate() {
+            if holds_type(&kid) {
                 kid.locked |= gs.locked;
                 self.wrapped_masks.insert(kid.id, group.id);
             }
-            if let Some(parent) = self.frames.last_mut() {
+            if clips.contains(&i)
+                && let Some(parent) = self.frames.last_mut()
+            {
                 parent.clips.push(parent.children.len());
             }
             self.add(kid, hidden)?;
         }
-        if let Some(group) = stand_in {
-            self.group_ended = true;
-            self.add(group, hidden)?;
+        self.group_ended = true;
+        self.add(group, hidden)
+    }
+
+    /// The group of `kids`, the objects of a group of `kind` that ends ([`Self::clip_first`]). The clipping paths (at `clips`)
+    /// and the fills among them first get the opacity masks of the groups they were in ([`Self::take_out_clips`]), but in a
+    /// group (`u`) in a compound path, whose end decides about them. A clipping group in a compound path that holds several
+    /// clipping paths and nothing they clip is noted in [`Reader::clip_stacks`]. An error past the limit of objects.
+    fn clip_group(&mut self, kind: &Kind, mut kids: Vec<Node>, clips: &[usize], gs: &GState) -> Result<Node, String> {
+        let is_clip = matches!(kind, Kind::Clip);
+        if !self.masked_parts.is_empty() && (is_clip || (matches!(kind, Kind::Group) && !self.in_compound())) {
+            self.mask_type_parts(&mut kids, Some(clips))?;
         }
-        Ok(())
+        let is_stack = is_clip && clips.len() > 1 && self.in_compound() && clips.len() + self.count_clip_fills(&kids) == kids.len();
+        let masks = if is_clip { self.stack_masks(&mut kids, is_stack) } else { vec![] };
+        let (children, clip) = self.clip_first(kids, clips, false, self.nesting() + 1)?;
+        let mut n = self.new_node(NodeKind::Group { children, clip }, gs);
+        for mask in &masks {
+            if !self.add_mask_to_whole(&mut n, mask, true)? {
+                self.paths_lose_mask();
+            }
+        }
+        if let Some(mask) = n.extras().mask.as_deref().filter(|_| !masks.is_empty()) {
+            self.whole_masks.insert(n.id, mask.clone());
+        }
+        if is_stack && clip {
+            self.clip_stacks.insert(n.id);
+        }
+        Ok(n)
+    }
+
+    /// The opacity masks of the groups in a clipping group that ends which held all of `kids`, its objects, from the innermost
+    /// out: the clipping group can have them. The last path of each such group has its own mask again. Only for several
+    /// clipping paths alone in a compound path (`is_stack`). Otherwise, and in a symbol where the mask holds type, the path
+    /// keeps the group's. A warning where a group of some of the paths that paint loses its mask.
+    fn stack_masks(&mut self, kids: &mut [Node], is_stack: bool) -> Vec<OpacityMask> {
+        let (mut whole, mut lost) = (vec![], false);
+        if self.paths_masks.is_empty() {
+            return whole;
+        }
+        let all = kids.len();
+        for k in kids.iter_mut() {
+            let Some(noted) = self.paths_masks.remove(&k.id) else { continue };
+            if !is_stack || (self.symbol.is_some() && mask_has_look_slot(k)) {
+                continue;
+            }
+            k.extras_mut().mask = noted.own;
+            for (count, mask) in noted.masks {
+                if count == all {
+                    whole.push(mask);
+                } else {
+                    lost = true;
+                }
+            }
+        }
+        if lost && kids.iter().any(paints) {
+            self.paths_lose_mask();
+        }
+        whole
+    }
+
+    /// Give each clipping group of [`Reader::clip_stacks`] in `n`, a member of a compound path that ends, itself or in plain
+    /// groups, one clipping path in place of the several that clip one after another ([`Self::joined_stack`]). One where that
+    /// can't be stays as it is, with a warning. Returns whether any fill reaches outside its stack's shared area.
+    fn join_clip_stacks(&mut self, n: &mut Node) -> bool {
+        if self.clip_stacks.is_empty() {
+            return false;
+        }
+        if self.clip_stacks.remove(&n.id) {
+            match self.joined_stack(n) {
+                Some((children, reaches_out)) => {
+                    n.kind = NodeKind::Group { children, clip: true };
+                    return reaches_out;
+                }
+                None => self.warn(GROUP_CLIPS_NOT_JOINED),
+            }
+        } else if let NodeKind::Group { children, clip: false } = &mut n.kind {
+            let mut reaches_out = false;
+            for c in children {
+                reaches_out |= self.join_clip_stacks(Arc::make_mut(c));
+            }
+            return reaches_out;
+        }
+        false
+    }
+
+    /// The objects of `group`, a clipping group of several clipping paths alone that nest as [`Self::clip_first`] nests them:
+    /// a clipping path of the area they all cover, which paints nothing, and the fill of each, cut to the paths before it. A
+    /// flag indicates whether a fill reaches outside the shared area. `None` for paint other than the clipping paths' fills,
+    /// for a fill past the first that isn't a solid color, for other effects and shapes than [`clip_outline`] takes, and past
+    /// the limits of work and objects.
+    fn joined_stack(&mut self, group: &Node) -> Option<(Vec<Arc<Node>>, bool)> {
+        let (mut levels, mut inside) = (vec![], group.children());
+        while let Some(children) = inside {
+            let (path, rest) = children.split_first()?;
+            let next = rest.split_last().filter(|(n, _)| matches!(n.kind, NodeKind::Group { clip: true, .. }) && !self.clip_fills.contains(&n.id));
+            levels.push((path, next.map_or(rest, |(_, fills)| fills)));
+            inside = next.and_then(|(n, _)| n.children());
+        }
+        let has_solid_fills = |n: &Node| {
+            n.appearance.items.iter().all(|i| matches!(i, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Solid { .. }) && f.effects.is_empty()))
+        };
+        // A geometry effect of a fill moves or reshapes the area that its path clips to.
+        let keeps_outline = |n: &Node| !n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects()));
+        let mut read = self.nodes;
+        for (i, (path, fills)) in levels.iter().enumerate() {
+            let fits = path.appearance.items.iter().all(is_fill)
+                && keeps_outline(path)
+                && fills.iter().all(|f| keeps_outline(f))
+                && fills.iter().all(|f| self.clip_fills.contains(&f.id))
+                && (i == 0 || (has_solid_fills(path) && fills.iter().all(|f| has_solid_fills(f))))
+                && !self.type_paints.contains_key(&path.id);
+            if !fits {
+                return None;
+            }
+            if path.appearance.items.iter().any(is_fill) {
+                read = read.saturating_add(self.detached_fill_weight(path));
+            }
+        }
+        self.node_room.check(read).ok()?;
+        let mut pairs_left = MAX_CLIP_PAIRS;
+        let mut boolean = |reader: &mut Self, op, a: &(PathData, FillRule), b: &(PathData, FillRule)| {
+            let points = a.0.anchor_count().saturating_add(b.0.anchor_count());
+            reader.spend_type_cut(points.saturating_mul(points)).then(|| clip_areas(op, a, b, &mut pairs_left)).flatten()
+        };
+        let mut area: Option<(PathData, FillRule)> = None;
+        let mut outlines = Vec::with_capacity(levels.len());
+        for (path, fills) in &levels {
+            let outline = clip_outline(path)?;
+            let own = path.appearance.items.iter().any(is_fill).then(|| outline.clone());
+            let fills = fills.iter().map(|f| clip_outline(f)).chain(own.map(Some));
+            let clipped = fills.map(|fill| {
+                let fill = fill?;
+                match &area {
+                    Some(around) => Some((boolean(self, craft_pathops::BoolOp::Intersect, around, &fill)?, FillRule::NonZero)),
+                    None => Some(fill),
+                }
+            });
+            outlines.push(clipped.collect::<Option<Vec<_>>>()?);
+            area = Some(match &area {
+                Some(around) => (boolean(self, craft_pathops::BoolOp::Intersect, around, &outline)?, FillRule::NonZero),
+                None => outline,
+            });
+        }
+        let area = area?;
+        let is_cut = |path: PathData| {
+            let mut bounds = path.subpaths.into_iter().filter_map(|subpath| PathData::new(vec![subpath]).bounds());
+            bounds.any(|b| b.width() > 0.01 && b.height() > 0.01)
+        };
+        let reaches_out = outlines
+            .iter()
+            .flatten()
+            .filter(|(path, _)| !path.subpaths.is_empty())
+            .any(|fill| boolean(self, craft_pathops::BoolOp::Difference, fill, &area).is_none_or(is_cut));
+        let children = self.joined_stack_children(levels, outlines, area)?;
+        Some((children, reaches_out))
+    }
+
+    /// Detach the fills and apply the computed outlines. The object budget covers every detached fill.
+    fn joined_stack_children(
+        &mut self,
+        levels: Vec<(&Arc<Node>, &[Arc<Node>])>,
+        outlines: Vec<Vec<(PathData, FillRule)>>,
+        area: (PathData, FillRule),
+    ) -> Option<Vec<Arc<Node>>> {
+        let (mut out, mut first) = (vec![], None);
+        for (i, ((path, fills), outlines)) in levels.into_iter().zip(outlines).enumerate() {
+            let mut path = Node::clone(path);
+            let own = self.fill_apart(&mut path).ok()?;
+            for (mut fill, (path, rule)) in fills.iter().map(|f| Node::clone(f)).chain(own).zip(outlines) {
+                if i > 0 {
+                    if path.subpaths.is_empty() {
+                        continue;
+                    }
+                    fill.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+                }
+                self.clip_fills.insert(fill.id);
+                out.push(Arc::new(fill));
+            }
+            first.get_or_insert(path);
+        }
+        let mut clip = first?;
+        let (path, rule) = area;
+        clip.kind = NodeKind::Path { path, rule, live: None, clipping: true, guide: false };
+        out.insert(0, Arc::new(clip));
+        Some(out)
+    }
+
+    /// Replace the groups with clipping paths among `kids`, the members of a compound path that ends (`kind`), with their
+    /// members ([`Self::with_grouped_clips`]). Returns true, with nothing done, for a compound path holding a group (its
+    /// drawn look): it is that look, its paths paint apart. Some files mark every group so, the plain one holding the
+    /// subpaths too (#980): one paint for all its paths keeps it one compound path, its holes cut.
+    fn take_compound_members(&mut self, kind: &Kind, kids: &mut Vec<Node>, clips: &mut Vec<usize>) -> bool {
+        if !matches!(kind, Kind::Compound) {
+            return false;
+        }
+        let is_look = kids.iter().any(|k| self.looks.contains(&k.id) && paints_apart(k));
+        if !is_look {
+            let mut reaches_out = false;
+            for k in kids.iter_mut() {
+                reaches_out |= self.join_clip_stacks(k);
+            }
+            (*kids, *clips) = self.with_grouped_clips(std::mem::take(kids), std::mem::take(clips));
+            if reaches_out && !clips.is_empty() {
+                self.warn(GROUP_FILLS_CUT);
+            }
+        }
+        is_look
+    }
+
+    /// Is `n`, a member of a compound path that ends, a clipping group of one path or compound path that clips nothing but the
+    /// fills read apart from it, or a plain group that holds such a group at any depth? Not one that holds something unread.
+    /// Nor, with a warning, a group of several objects with an effect that reshapes them together: each object would have the
+    /// effect around its own center.
+    fn holds_grouped_clip(&mut self, n: &Node) -> bool {
+        let holds = match &n.kind {
+            NodeKind::Group { children, clip: true } => {
+                let Some((clip, clipped)) = children.split_first() else { return false };
+                matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                    && clipped.iter().all(|c| self.clip_fills.contains(&c.id))
+                    && !self.unread.any_in(n)
+            }
+            NodeKind::Group { children, clip: false } => {
+                !super::is_look_slot(n.name.as_deref()) && children.iter().any(|c| self.holds_grouped_clip(c)) && !self.unread.any_in(n)
+            }
+            _ => false,
+        };
+        if holds && n.appearance.effects.iter().any(reshapes_around_bounds) && ungrouped_count(n) > 1 {
+            self.warn(GROUP_NOT_CLIPPED);
+            return false;
+        }
+        holds
+    }
+
+    /// `kids`, the members of a compound path that ends, with the clipping paths at `clips`, where the members of the groups
+    /// that [`Self::holds_grouped_clip`] finds take the groups' place. A path in such a clipping group is a subpath of the
+    /// compound path. It clips with the others in a clipping group. Elsewhere `Q` ends what it clips, so it doesn't make a
+    /// compound path of other paths a clipping path.
+    fn with_grouped_clips(&mut self, mut kids: Vec<Node>, clips: Vec<usize>) -> (Vec<Node>, Vec<usize>) {
+        let mut around = self.frames.iter().rev().filter(|f| !matches!(f.kind, Kind::Group | Kind::Compound) && !is_legacy_text(f));
+        let clipping = !clips.is_empty() || around.next().is_some_and(|f| matches!(f.kind, Kind::Clip));
+        if clipping && !self.cleared_group_clips.is_empty() {
+            for k in &mut kids {
+                restore_group_clips(k, &mut self.cleared_group_clips);
+            }
+        }
+        if !kids.iter().any(|k| self.holds_grouped_clip(k)) {
+            return (kids, clips);
+        }
+        self.note_ungrouped(&kids);
+        let clips: HashSet<usize> = clips.into_iter().collect();
+        let (mut out, mut out_clips) = (Vec::with_capacity(kids.len()), vec![]);
+        let mut starts = Vec::with_capacity(kids.len());
+        for (i, k) in kids.into_iter().enumerate() {
+            starts.push(out.len());
+            let id = k.id;
+            if clips.contains(&i) {
+                out_clips.push(out.len());
+                out.push(k);
+            } else {
+                self.take_grouped_clips(k, clipping, &mut out, &mut out_clips);
+            }
+            self.remap_grouped_masks(id, &starts, &out);
+        }
+        (out, out_clips)
+    }
+
+    /// Move `k`, a member of a compound path that ends, to `out`, or its members where [`Self::holds_grouped_clip`] holds for
+    /// it, with its transparency, effects, perspective plane and state. Its opacity mask is kept for them
+    /// ([`Reader::masked_parts`]). The places of the paths of clipping groups go to `clips` when the compound path is
+    /// `clipping`. Each copy of an effect counts toward the objects read. Past their limit `k` stays whole, with a warning.
+    fn take_grouped_clips(&mut self, mut k: Node, clipping: bool, out: &mut Vec<Node>, clips: &mut Vec<usize>) {
+        if !self.holds_grouped_clip(&k) {
+            out.push(k);
+            return;
+        }
+        let copied = k.appearance.effects.len();
+        if copied > 0 {
+            let read = self.nodes.saturating_add(copied.saturating_mul(ungrouped_count(&k)));
+            if self.node_room.check(read).is_err() {
+                self.warn(GROUP_EFFECTS_NOT_COPIED);
+                out.push(k);
+                return;
+            }
+            self.nodes = read;
+        }
+        let start = out.len();
+        let clips_group = matches!(k.kind, NodeKind::Group { clip: true, .. });
+        self.forget_grouped_looks(&k, false);
+        let foreign = self.foreign_groups.get(&k.id).filter(|_| clips_group).cloned();
+        let children = k.children_mut().map(std::mem::take).unwrap_or_default();
+        let mut starts = Vec::with_capacity(if clips_group { 0 } else { children.len() });
+        for (i, c) in children.into_iter().enumerate() {
+            let mut c = Arc::unwrap_or_clone(c);
+            if !clips_group {
+                starts.push(out.len());
+                let id = c.id;
+                self.take_grouped_clips(c, clipping, out, clips);
+                self.remap_grouped_masks(id, &starts, out);
+                continue;
+            }
+            if i == 0 && clipping {
+                clips.push(out.len());
+            } else if i == 0 {
+                self.clear_group_clip(&mut c);
+                for path in c.children_mut().into_iter().flatten() {
+                    self.clear_group_clip(Arc::make_mut(path));
+                }
+            }
+            if let Some(Foreign::Whole(colors) | Foreign::Members(colors)) = &foreign {
+                self.foreign_groups.insert(c.id, Foreign::Whole(colors.clone()));
+            }
+            out.push(c);
+        }
+        self.masked_looks.remove(&k.id);
+        self.part_looks.remove(&k.id);
+        if self.symbol.is_some() && mask_has_look_slot(&k) {
+            self.left_out_of_symbol();
+        }
+        let on_hidden_lines = self.is_copy(&k);
+        let parts = out.get_mut(start..).unwrap_or_default();
+        self.pass_look(&k, parts);
+        if on_hidden_lines {
+            self.hidden_ids.extend(parts.iter().map(|n| n.id));
+        }
+        if let Some(mask) = k.extras().mask.as_ref().filter(|m| !m.disabled)
+            && let Some(last) = parts.last()
+        {
+            self.masked_parts.entry(last.id).or_default().push((parts.len(), (**mask).clone()));
+        }
+    }
+
+    /// Give `parts`, the members of `group` that take its place in a compound path, its transparency, effects, perspective
+    /// plane and state, over their own.
+    fn pass_look(&mut self, group: &Node, parts: &mut [Node]) {
+        self.pass_effects(&group.appearance.effects, parts);
+        for n in parts {
+            take_transparency(n, look_of(group));
+            n.visible &= group.visible;
+            n.locked |= group.locked;
+            if let Some(plane) = group.extras().perspective.as_ref().filter(|_| !is_type(n)) {
+                n.extras_mut().perspective = Some(plane.clone());
+            }
+        }
+    }
+
+    /// Add `effects`, those of a group that goes, after those of each of `parts`, its members. The drawn look kept for a part
+    /// other than type doesn't show them, so it is dropped.
+    fn pass_effects(&mut self, effects: &[Effect], parts: &mut [Node]) {
+        add_effects(parts, effects);
+        if !effects.is_empty() {
+            for n in parts.iter().filter(|n| !is_type(n)) {
+                self.masked_looks.remove(&n.id);
+                self.part_looks.remove(&n.id);
+            }
+        }
+    }
+
+    /// Count the copies of the effects of `group` for `parts` members toward the objects read, and warn where an effect that
+    /// reshapes the group as a whole reshapes each of several parts on its own. Past the limit of objects the effects are
+    /// taken off the group, with a warning.
+    fn count_passed_effects(&mut self, group: &mut Node, parts: usize) {
+        if !self.count_effect_copies(&group.appearance.effects, parts) {
+            group.appearance.effects.clear();
+        }
+    }
+
+    /// Count the effects copied to each part, with a warning if they exceed the limit.
+    fn count_effect_copies(&mut self, effects: &[Effect], parts: usize) -> bool {
+        if effects.is_empty() || parts == 0 {
+            return true;
+        }
+        let read = self.nodes.saturating_add(effects.len().saturating_mul(parts));
+        if self.node_room.check(read).is_err() {
+            self.warn(PATH_EFFECTS_LEFT_OUT);
+            return false;
+        }
+        self.nodes = read;
+        if parts > 1 && effects.iter().any(|e| e.visible && reshapes_around_bounds(e)) {
+            self.warn(NESTED_PATHS_RESHAPED_APART);
+        }
+        true
+    }
+
+    /// `kids`, the members of a compound path that ends, with the members of each plain group among them in the group's place,
+    /// at any depth, with its look ([`Self::pass_look`]). The effects of a group that holds all the members are those of the
+    /// whole compound path, and are returned.
+    fn ungrouped_members(&mut self, mut kids: Vec<Node>) -> (Vec<Node>, Vec<Effect>) {
+        let (mut around, mut effects) = (vec![], vec![]);
+        while matches!(kids.as_slice(), [only] if matches!(only.kind, NodeKind::Group { clip: false, .. }))
+            && let Some(mut group) = kids.pop()
+        {
+            kids = taken_children(&mut group);
+            if !group.appearance.effects.is_empty() {
+                effects.splice(0..0, std::mem::take(&mut group.appearance.effects));
+            }
+            around.push(group);
+        }
+        let mut out = Vec::with_capacity(kids.len());
+        for k in kids {
+            self.ungroup_into(k, &mut out);
+        }
+        for group in around.iter().rev() {
+            self.pass_look(group, &mut out);
+        }
+        (out, effects)
+    }
+
+    /// Add `k`, one of several members of a compound path that ends, to `out`, or its members where it is a plain group
+    /// ([`Self::ungrouped_members`]). Of its effects those that reshape paths go to its members. The compound path's own
+    /// appearance would have the others, such as a shadow, on all its paths, so they are left out, with a warning.
+    fn ungroup_into(&mut self, mut k: Node, out: &mut Vec<Node>) {
+        if !matches!(k.kind, NodeKind::Group { clip: false, .. }) {
+            out.push(k);
+            return;
+        }
+        if k.appearance.effects.iter().any(|e| e.visible && !is_geometry(e)) {
+            self.warn(PATH_EFFECTS_LEFT_OUT);
+        }
+        if !k.appearance.effects.is_empty() {
+            k.appearance.effects.retain(is_geometry);
+        }
+        let start = out.len();
+        for c in taken_children(&mut k) {
+            self.ungroup_into(c, out);
+        }
+        let parts = out.get_mut(start..).unwrap_or_default();
+        self.count_passed_effects(&mut k, parts.len());
+        self.pass_look(&k, parts);
+    }
+
+    /// Give the members of each plain group in `n`, itself included, that holds both type and paths its effects and
+    /// perspective plane, before [`take_type`] takes it apart. `beside_paths`: the compound path has other paths than those in
+    /// `n`, so these get only the effects that reshape paths ([`Self::ungroup_into`]).
+    fn pass_effects_of_mixed(&mut self, n: &mut Node, beside_paths: bool) {
+        if !matches!(n.kind, NodeKind::Group { clip: false, .. }) || !matches!(members_drawn(n), (1.., 1..)) {
+            return;
+        }
+        let parts = n.children().map_or(0, |c| c.len());
+        self.count_passed_effects(n, parts);
+        let effects = std::mem::take(&mut n.appearance.effects);
+        let reshaping: Vec<Effect> = effects.iter().filter(|e| is_geometry(e)).cloned().collect();
+        let plane = n.extras().perspective.clone();
+        let mut children = taken_children(n);
+        let paths = children.iter().filter(|c| members_drawn(c).1 > 0).count();
+        for c in &mut children {
+            let (types, others) = members_drawn(c);
+            if plane.is_some() && others > 0 {
+                c.extras_mut().perspective = plane.clone();
+            }
+            let passed = self.effects_for_mixed_child(c, beside_paths, (types, others), &effects, &reshaping);
+            self.pass_effects(passed, std::slice::from_mut(c));
+            self.pass_effects_of_mixed(c, beside_paths || paths > 1);
+        }
+        if let Some(to) = n.children_mut() {
+            *to = children.into_iter().map(Arc::new).collect();
+        }
+    }
+
+    /// Pass effects that leave geometry alone directly to the paths of a plain group when it shares all the effects.
+    fn effects_for_mixed_child<'b>(
+        &mut self,
+        child: &mut Node,
+        beside_paths: bool,
+        (types, others): (usize, usize),
+        effects: &'b [Effect],
+        reshaping: &'b [Effect],
+    ) -> &'b [Effect] {
+        if types > 0 || others == 0 || effects.len() == reshaping.len() {
+            return effects;
+        }
+        if beside_paths {
+            if effects.iter().any(|e| e.visible && !is_geometry(e)) {
+                self.warn(PATH_EFFECTS_LEFT_OUT);
+            }
+            return reshaping;
+        }
+        if matches!(child.kind, NodeKind::Group { clip: false, .. }) && only_paths(child) {
+            let local: Vec<_> = effects.iter().filter(|e| !is_geometry(e)).cloned().collect();
+            // The count for the group's immediate children includes one copy for this group.
+            if self.count_effect_copies(&local, others - 1) {
+                self.pass_effects_to_paths(child, &local);
+            }
+            return reshaping;
+        }
+        effects
+    }
+
+    /// Add effects to each path or compound path, through any plain groups.
+    fn pass_effects_to_paths(&mut self, n: &mut Node, effects: &[Effect]) {
+        if let NodeKind::Group { children, clip: false } = &mut n.kind {
+            for child in children {
+                self.pass_effects_to_paths(Arc::make_mut(child), effects);
+            }
+        } else {
+            self.pass_effects(effects, std::slice::from_mut(n));
+        }
+    }
+
+    /// Make `path` one that doesn't clip, until a compound path around it that clips takes it ([`restore_group_clips`]).
+    fn clear_group_clip(&mut self, path: &mut Node) {
+        if path.is_clipping_path() {
+            self.cleared_group_clips.insert(path.id);
+            path.set_clipping_path(false);
+        }
+    }
+
+    /// Move masks ending at `id` to its last replacement, using the start of each original sibling in `out` to resize the ranges.
+    fn remap_grouped_masks(&mut self, id: NodeId, starts: &[usize], out: &[Node]) {
+        let Some(mut masks) = self.masked_parts.remove(&id) else { return };
+        let Some(last) = out.last() else { return };
+        for (count, _) in &mut masks {
+            let first = starts.len().saturating_sub(*count);
+            *count = starts.get(first).map_or(0, |&start| out.len() - start);
+        }
+        self.masked_parts.entry(last.id).or_default().append(&mut masks);
     }
 
     /// Wraparound text ends (`*W`, §15.4.2 of the version 7 specification), with the objects `kids` and the clipping paths
@@ -831,13 +1386,20 @@ impl<'a> Reader<'a> {
     /// disabled one, which hides nothing, is left out. Either replaces the one written before for the same container. False
     /// when the last object can take the mask itself, in place of one that it has from the container, with the other frames
     /// where the parts are those of one linked text object ([`Self::each_linked_frame`]), and where they are clipping paths
-    /// alone.
+    /// alone ([`Self::note_paths_mask`]).
     pub(super) fn parts_take_mask(&mut self, mask: &OpacityMask) -> bool {
         if !self.after_object {
             return false;
         }
+        let in_compound = self.in_compound() || self.in_compounds_clip_group();
         let Some((parts, added)) = self.last_parts() else { return false };
-        if added.only_paths || ((parts.len() < 2 || added.one_story) && !added.own_mask) {
+        if added.only_paths {
+            if in_compound {
+                self.note_paths_mask(mask);
+            }
+            return false;
+        }
+        if (parts.len() < 2 || added.one_story) && !added.own_mask {
             return false;
         }
         let (count, last, again) = (parts.len(), added.last, std::mem::replace(&mut added.masked, !mask.disabled));
@@ -856,28 +1418,187 @@ impl<'a> Reader<'a> {
         true
     }
 
+    /// Note `mask`, the opacity mask of the container that ended last, whose parts ([`Self::last_parts`]) are clipping paths
+    /// alone, where they are several ([`Reader::paths_masks`]). The last path takes it, in place of the one that it has. A
+    /// disabled one, or one written again for the container, takes the place of the container's one before.
+    fn note_paths_mask(&mut self, mask: &OpacityMask) {
+        let Some((parts, added)) = self.last_parts() else { return };
+        let [_, .., last] = &*parts else { return };
+        let (count, id, own) = (parts.len(), last.id, last.extras().mask.clone());
+        let again = std::mem::replace(&mut added.masked, !mask.disabled);
+        let noted = self.paths_masks.entry(id).or_insert_with(|| PathsMasks { own, masks: vec![] });
+        if again {
+            noted.masks.pop();
+        }
+        if !mask.disabled {
+            noted.masks.push((count, mask.clone()));
+        }
+    }
+
+    /// Move the opacity masks of groups of several clipping paths, which the last path of each has ([`Reader::paths_masks`]),
+    /// to those kept for all paths of the group ([`Reader::masked_parts`]). `kids`: the members of a compound path that ends,
+    /// which type doesn't clip with. In a symbol a mask that holds type stays on the path.
+    fn settle_paths_masks(&mut self, kids: &mut [Node]) {
+        if self.paths_masks.is_empty() {
+            return;
+        }
+        for k in kids {
+            let Some(noted) = self.paths_masks.remove(&k.id) else { continue };
+            if self.symbol.is_some() && mask_has_look_slot(k) {
+                continue;
+            }
+            k.extras_mut().mask = noted.own;
+            // The groups of paths alone are the innermost ones.
+            self.masked_parts.entry(k.id).or_default().splice(0..0, noted.masks);
+        }
+    }
+
     /// Give the type among `kids`, the members of a compound path that ends, which it doesn't clip with, the opacity masks
     /// of the containers it was in ([`Reader::masked_parts`]), over its own. The members of a drawn look, whose clipping paths
-    /// are those at `look_clips`, stay apart, so all but those get them. A warning when paths that paint lose one. An error
-    /// past the limit of objects.
-    fn mask_type_parts(&mut self, kids: &mut [Node], look_clips: Option<&[usize]>) -> Result<(), String> {
+    /// are those at `look_clips`, stay apart, so all but those get them. Returns the masks that are over all the paths among
+    /// `kids` where those become one compound path, from the innermost out: it can have them. A warning when paths that paint
+    /// lose another one. An error past the limit of objects.
+    fn mask_type_parts(&mut self, kids: &mut [Node], look_clips: Option<&[usize]>) -> Result<Vec<OpacityMask>, String> {
         let clips: Option<HashSet<usize>> = look_clips.map(|clips| clips.iter().copied().collect());
-        let mut lost = clips.is_none() && kids.iter().any(loses_mask);
+        let mut whole = vec![];
+        if clips.is_none() {
+            self.note_ungrouped(kids);
+            self.settle_paths_masks(kids);
+            let mut holding = kids.iter_mut().filter(|k| self.holds_paths(k));
+            if let (Some(only), None) = (holding.next(), holding.next()) {
+                self.take_masks_of_only(only, &mut whole);
+            }
+        }
+        let mut lost = clips.is_none() && kids.iter().any(|k| self.loses_mask(k));
         let masked: Vec<_> = kids.iter().enumerate().filter_map(|(i, k)| Some((i, self.masked_parts.remove(&k.id)?))).collect();
+        let holds_paths = |k: &Node| clips.is_none() && self.holds_paths(k);
+        let paths = kids.iter().position(holds_paths).zip(kids.iter().rposition(holds_paths));
         for (last, masks) in masked {
             for (count, mask) in masks {
                 let first = (last + 1).saturating_sub(count);
+                let covers_paths = paths.is_some_and(|(first_path, last_path)| first <= first_path && last_path <= last);
                 for (i, n) in kids.iter_mut().enumerate().take(last + 1).skip(first) {
                     let apart = clips.as_ref().is_some_and(|clips| !clips.contains(&i));
-                    lost |= !self.mask_part(n, &mask, apart)?;
+                    lost |= !self.mask_part(n, &mask, apart)? && !covers_paths;
                 }
+                whole.extend(covers_paths.then_some(mask));
             }
         }
         if lost {
-            self.skipped += 1;
-            self.warn_once_shown(PATHS_MASK_LEFT_OUT);
+            self.paths_lose_mask();
+        }
+        Ok(whole)
+    }
+
+    /// Paths of a compound path that paint lose an opacity mask: a warning, and they count as [`Self::skipped`].
+    fn paths_lose_mask(&mut self) {
+        self.skipped += 1;
+        self.warn_once_shown(PATHS_MASK_LEFT_OUT);
+    }
+
+    /// Does `n`, a member of a compound path that ends, hold a part of it other than type and the fills read apart?
+    fn holds_paths(&self, n: &Node) -> bool {
+        !self.clip_fills.contains(&n.id) && members_drawn(n).1 > 0
+    }
+
+    /// Take the enabled opacity masks off `n`, the one member of a compound path that holds paths, and off the one that holds
+    /// them in it where it is a plain group, to `out`, from the innermost out. False, with its mask left, for a group with type
+    /// or a clipping group, a compound path that type is read apart from, since its mask is over that too, and in a symbol one
+    /// whose mask holds type.
+    fn take_masks_of_only(&self, n: &mut Node, out: &mut Vec<OpacityMask>) -> bool {
+        if members_drawn(n).0 > 0 || self.type_paints.contains_key(&n.id) || (self.symbol.is_some() && mask_has_look_slot(n)) {
+            return false;
+        }
+        match &mut n.kind {
+            NodeKind::Group { children, clip: false } => {
+                let mut holding = children.iter_mut().filter(|c| self.holds_paths(c));
+                if let (Some(only), None) = (holding.next(), holding.next())
+                    && !self.take_masks_of_only(Arc::make_mut(only), out)
+                {
+                    return false;
+                }
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
+            _ => return false,
+        }
+        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+            out.extend(n.extras_mut().mask.take().map(|m| *m));
+        }
+        true
+    }
+
+    /// Do paths in `n`, a member of a compound path that type doesn't clip with, paint under an opacity mask of their own or
+    /// of a plain group, which they are taken out of ([`Self::ungrouped_members`])? What is on `%_` lines counts only in the
+    /// art of an opacity mask, a symbol or a pattern. The mask of a compound path in it is noted when that is taken apart
+    /// ([`Self::without_nested_compounds`]).
+    fn loses_mask(&self, n: &Node) -> bool {
+        let shapes = self.in_mask() || self.symbol.is_some() || self.pattern.is_some();
+        let masked = || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) && paints(n) && (shapes || self.draws(n, |_| true));
+        match &n.kind {
+            NodeKind::Path { .. } => masked(),
+            NodeKind::Group { children, clip: false } => (members_drawn(n).1 > 0 && masked()) || children.iter().any(|c| self.loses_mask(c)),
+            _ => false,
+        }
+    }
+
+    /// Give `n`, a compound path that ends or the fill read apart from it, the opacity masks `masks` that were over all its
+    /// paths, and keep them for a mask written after the compound path ([`Reader::whole_masks`]). A warning where it paints and
+    /// can't have one. An error past the limit of objects.
+    fn add_whole_masks(&mut self, n: &mut Node, masks: &[OpacityMask], clipping: bool) -> Result<(), String> {
+        if masks.is_empty() || !paints(n) {
+            return Ok(());
+        }
+        for mask in masks {
+            if !self.add_mask_to_whole(n, mask, clipping)? {
+                self.paths_lose_mask();
+            }
+        }
+        if let Some(mask) = &n.extras().mask {
+            self.whole_masks.insert(n.id, (**mask).clone());
         }
         Ok(())
+    }
+
+    /// [`Self::add_mask`] for `n`, which stays a clipping path when it is one (`clipping`): it doesn't go into a group for a
+    /// second mask. False, with nothing done, where only that group could have both.
+    fn add_mask_to_whole(&mut self, n: &mut Node, mask: &OpacityMask, clipping: bool) -> Result<bool, String> {
+        let is_shape = |m: &OpacityMask| m.clip && !m.invert;
+        let own = n.extras().mask.as_deref().filter(|_| clipping && !mask.disabled && !is_shape(mask)).cloned();
+        let Some(own) = own else {
+            self.add_mask(n, mask)?;
+            return Ok(true);
+        };
+        if !is_shape(&own) {
+            return Ok(false);
+        }
+        // The art of a mask that hides what is outside it can have the other one.
+        n.extras_mut().mask = None;
+        self.add_mask(n, mask)?;
+        self.add_mask(n, &own)?;
+        Ok(true)
+    }
+
+    /// Give the object read last the opacity mask `mask` written after it, over the ones that were over all its paths
+    /// ([`Reader::whole_masks`]). False, with nothing done, when it has none of those. An error past the limit of objects.
+    pub(super) fn mask_whole_again(&mut self, mask: &OpacityMask) -> Result<bool, String> {
+        let Some(own) = self.last_object().map(|n| n.id).and_then(|id| self.whole_masks.get(&id).cloned()) else { return Ok(false) };
+        let Some(f) = self.frames.last_mut() else { return Ok(false) };
+        let Some(mut n) = f.children.pop() else { return Ok(false) };
+        let clipping = f.clips.last() == Some(&f.children.len());
+        n.extras_mut().mask = Some(Box::new(own));
+        // A group made for a second mask is the fill read apart in its place.
+        let is_fill = self.clip_fills.contains(&n.id);
+        let added = self.add_mask_to_whole(&mut n, mask, clipping)?;
+        if is_fill {
+            self.clip_fills.insert(n.id);
+        }
+        if let Some(f) = self.frames.last_mut() {
+            f.children.push(n);
+        }
+        if !added {
+            self.paths_lose_mask();
+        }
+        Ok(true)
     }
 
     /// Give `n`, a part of a container with the opacity mask `mask`, that mask when it is type, stays `apart` from the
@@ -987,8 +1708,7 @@ impl<'a> Reader<'a> {
 
     /// [`Self::made_compound`] of `kids` with the type among them. A compound path draws paths alone: type that doesn't clip
     /// with them goes beside them, with its paint, and so do the fills read apart from compound paths in it. The paths' fill
-    /// goes in the first path's place, or in the place of the first member that contributes a shared fill when a member paints
-    /// apart ([`Self::paint_apart`]).
+    /// goes in the place of the first path that has one ([`Self::beside_paths`]).
     fn compound_beside_type(
         &mut self,
         mut kids: Vec<Node>,
@@ -998,10 +1718,17 @@ impl<'a> Reader<'a> {
         hidden: bool,
     ) -> Result<(Option<Node>, Option<Node>), String> {
         let mut beside = BesidePaths::default();
-        let goes_beside = |k: &Node| self.clip_fills.contains(&k.id) || members_drawn(k).0 > 0;
-        if shape.is_none() && (!self.type_paints.is_empty() || kids.iter().any(goes_beside)) {
-            self.mask_type_parts(&mut kids, None)?;
-            (kids, beside) = self.beside_paths(kids, hidden)?;
+        let goes_beside = |k: &Node| self.clip_fills.contains(&k.id) || self.masked_parts.contains_key(&k.id) || members_drawn(k).0 > 0;
+        let mut masks = vec![];
+        if shape.is_none() {
+            let has_beside = !self.type_paints.is_empty() || kids.iter().any(goes_beside);
+            masks = self.mask_type_parts(&mut kids, None)?;
+            if has_beside {
+                (kids, beside) = self.beside_paths(kids, hidden)?;
+            }
+        } else if kids.iter().any(|k| !self.clip_fills.contains(&k.id) && self.loses_mask(k)) {
+            // The paths are one compound path where type clips with them.
+            self.paths_lose_mask();
         }
         let BesidePaths { mut under, mut over, mut own_fills, rule: painted_rule } = beside;
         let has_type = !under.is_empty() || !over.is_empty();
@@ -1012,11 +1739,24 @@ impl<'a> Reader<'a> {
         if hidden {
             self.hidden_ids.extend(made.iter().chain(&painted).map(|n| n.id));
         }
+        let type_is_clipped = has_type && !clips.is_empty() && !self.right_in_definition();
+        if !type_is_clipped {
+            for (n, clipping) in made.iter_mut().map(|n| (n, !clips.is_empty())).chain(painted.iter_mut().map(|n| (n, false))) {
+                self.add_whole_masks(n, &masks, clipping)?;
+            }
+        }
         let node = match made {
             // The type is art that the paths clip, in the file's order with their fill.
-            Some(mut n) if has_type && !clips.is_empty() && !self.right_in_definition() => {
+            Some(mut n) if type_is_clipped => {
                 if painted.is_none() && !under.is_empty() {
                     painted = self.fill_apart(&mut n)?;
+                }
+                // A mask on the paths would be over the type too, which has it already.
+                if let Some(fill) = &mut painted {
+                    self.add_whole_masks(fill, &masks, false)?;
+                }
+                if !masks.is_empty() && paints(&n) {
+                    self.paths_lose_mask();
                 }
                 let look = look_of(&n);
                 own_fills.extend(painted.as_ref().map(|p| p.id));
@@ -1039,14 +1779,19 @@ impl<'a> Reader<'a> {
         Ok((node, painted))
     }
 
-    /// The paths of `kids`, the members of a compound path that type doesn't clip with, and what goes beside them. `hidden`:
-    /// the compound path is on `%_` lines. An error past the limit of objects.
+    /// The paths of `kids`, the members of a compound path that type doesn't clip with, and what goes beside them: under the
+    /// paths until one gives the compound path its fill, and over them after it. Where none has a fill of the compound path,
+    /// that is the first one with a stroke, or the first one of paths that paint nothing. `hidden`: the compound path is on
+    /// `%_` lines. An error past the limit of objects.
     fn beside_paths(&mut self, kids: Vec<Node>, hidden: bool) -> Result<(Vec<Node>, BesidePaths), String> {
-        let has_apart = kids.iter().any(|k| self.type_paints.contains_key(&k.id) || self.clip_fills.contains(&k.id));
-        let drawn_fill = !hidden && self.has_drawn_fill(&kids);
+        let has_apart = kids.iter().any(|k| self.is_apart(k.id));
+        let many_paths = kids.iter().filter(|k| self.holds_paths(k)).nth(1).is_some();
+        let drawn_only = !hidden && kids.iter().any(|k| self.beside_paint(k, true, false));
+        let shared_fill = kids.iter().any(|k| self.beside_paint(k, drawn_only, true));
+        let any_paints = kids.iter().any(|k| self.beside_paint(k, drawn_only, false));
         // Where no path clips, the paths' strokes paint among the type.
         let in_definition = self.right_in_definition();
-        let (mut paths, mut after_paths, mut painted) = (Vec::with_capacity(kids.len()), false, false);
+        let (mut paths, mut after_paths) = (Vec::with_capacity(kids.len()), false);
         let mut beside = BesidePaths::default();
         // The fill rule of the member before, and that of the last member that paints: drawn, and on `%_` lines. The rule is
         // `None` where the paths give it themselves.
@@ -1067,7 +1812,6 @@ impl<'a> Reader<'a> {
                 to.push(k);
                 continue;
             }
-            after_paths |= painted;
             // Below, its type and paths go out of the groups that non-native art is known by.
             self.note_ungrouped(std::slice::from_ref(&k));
             let fill_count = beside.own_fills.len();
@@ -1077,27 +1821,44 @@ impl<'a> Reader<'a> {
             if fill_apart || self.last_member_rule(&[&k], false).is_some() {
                 *last_rule = Some((!paint.is_empty()).then(|| path_rule(&k)));
             }
-            // With a drawn fill among the paths, what is on `%_` lines has no part in where they paint.
-            let paints_in_definition = in_definition && if drawn_fill { self.draws(&k, |_| true) } else { paints(&k) };
-            painted |= paints_in_definition;
-            let shares_fill = if drawn_fill { self.draws(&k, is_fill) } else { has_fill(&k) };
-            let starts_paths = !has_apart || paints_in_definition || (paint.is_empty() && shares_fill);
+            let shares_fill = paint.is_empty();
             let to = if after_paths { &mut beside.over } else { &mut beside.under };
             to.append(&mut paint);
             self.forget_grouped_looks(&k, false);
-            let (mut own, mut type_after) = (vec![], vec![]);
-            let to = if after_paths || starts_paths { &mut beside.over } else { &mut type_after };
-            take_type(vec![k], if after_paths { &mut paths } else { &mut own }, &mut beside.under, to);
-            after_paths |= starts_paths && !own.is_empty();
-            paths.append(&mut own);
-            beside.under.append(&mut type_after);
+            // The detached paint gets the group effects in paint_apart.
+            self.pass_effects_of_mixed(&mut k, many_paths);
+            let gives_paint = |n: &Node| {
+                let paints = self.beside_paint(n, drawn_only, false);
+                let first_path = !shared_fill && !has_apart && (!any_paints || paints);
+                first_path || (shares_fill && self.beside_paint(n, drawn_only, true)) || (in_definition && paints)
+            };
+            take_type(vec![k], &mut paths, &mut beside.under, &mut beside.over, &mut after_paths, &gives_paint);
         }
         beside.rule = drawn_rule.or(hidden_rule).flatten();
         Ok((paths, beside))
     }
 
+    /// Does `n`, a member of a compound path that ends, paint, or with `shared_fill` have a fill that it doesn't paint apart
+    /// from the paths ([`Self::is_apart`])? With `drawn_only`, what is on `%_` lines doesn't count ([`Self::draws`]).
+    fn beside_paint(&self, n: &Node, drawn_only: bool, shared_fill: bool) -> bool {
+        if shared_fill && self.is_apart(n.id) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().any(|c| self.beside_paint(c, drawn_only, shared_fill)),
+            _ if drawn_only => self.draws(n, if shared_fill { is_fill } else { |_| true }),
+            _ if shared_fill => has_fill(n),
+            _ => paints(n),
+        }
+    }
+
+    /// Does the object `id`, a member of a compound path that ends, paint apart from the paths there? What a compound clipping
+    /// path with type among them paints is apart from it, and so are the fills read apart.
+    fn is_apart(&self, id: NodeId) -> bool {
+        self.clip_fills.contains(&id) || self.type_paints.contains_key(&id)
+    }
+
     /// Do `kids`, the members of a compound path that ends, have a fill that isn't on `%_` lines and that the paths share?
-    /// What a compound clipping path with type among them paints is apart from it, and so are the fills read apart.
     fn has_drawn_fill(&self, kids: &[Node]) -> bool {
         kids.iter().any(|k| !self.type_paints.contains_key(&k.id) && self.draws(k, is_fill))
     }
@@ -1113,8 +1874,8 @@ impl<'a> Reader<'a> {
         n.appearance.items.iter().any(wanted) || (!matches!(n.kind, NodeKind::Compound { .. }) && in_members())
     }
 
-    /// Is `n`, a member of a compound path, on `%_` lines? A plain group is left out ([`ungrouped`]): whether its paths are
-    /// on such lines counts, not whether it is.
+    /// Is `n`, a member of a compound path, on `%_` lines? A plain group is left out ([`Self::ungrouped_members`]): whether its
+    /// paths are on such lines counts, not whether it is.
     fn is_copy(&self, n: &Node) -> bool {
         !matches!(n.kind, NodeKind::Group { clip: false, .. }) && self.hidden_ids.contains(&n.id)
     }
@@ -1328,7 +2089,8 @@ impl<'a> Reader<'a> {
         // A group in a compound path (`*u u … U *U`) only holds its paths, and so does a compound path in one.
         self.note_ungrouped(&kids);
         let mut nested_paths = NestedPathEffects::new();
-        let (mut kids, mut nested_slots) = self.without_nested_compounds(ungrouped(kids), hidden, &mut nested_paths);
+        let (kids, effects) = self.ungrouped_members(kids);
+        let (mut kids, mut nested_slots) = self.without_nested_compounds(kids, hidden, &mut nested_paths);
         slots.append(&mut nested_slots);
         // A compound clipping path keeps its subpaths' fill when they all paint alike. When they paint
         // differently, the fills of the filled clipping ones are a compound path of their own, under what it clips.
@@ -1349,11 +2111,12 @@ impl<'a> Reader<'a> {
             }
             painted = self.compound(fills, gs, hidden);
             if let Some(fill) = &mut painted {
-                finish_nested_path_effects(fill, &nested_paths);
+                self.finish_nested_path_effects(fill, &nested_paths);
+                self.pass_effects(&effects, std::slice::from_mut(fill));
             }
         }
-        // A drawn look in the compound path's place would have no paths to keep the slots with.
-        let whole = self.take_parts_look(&kids.iter().collect::<Vec<_>>()).filter(|_| slots.is_empty());
+        // A drawn look in the compound path's place would have no paths to keep the slots with, nor the effects of a group.
+        let whole = self.take_parts_look(&kids.iter().collect::<Vec<_>>()).filter(|_| slots.is_empty() && effects.is_empty());
         let Some(mut n) = self.compound(kids, gs, hidden) else {
             // With no path to keep the slots with, they are in the compound path's place.
             for slot in slots {
@@ -1361,7 +2124,11 @@ impl<'a> Reader<'a> {
             }
             return Ok((None, None));
         };
-        finish_nested_path_effects(&mut n, &nested_paths);
+        self.finish_nested_path_effects(&mut n, &nested_paths);
+        if painted.is_some() && effects.iter().any(|e| e.visible && reshapes_around_bounds(e)) {
+            self.warn(NESTED_PATHS_RESHAPED_APART);
+        }
+        self.pass_effects(&effects, std::slice::from_mut(&mut n));
         if let (Some(painted), NodeKind::Compound { rule, .. }) = (painted_rule, &mut n.kind) {
             *rule = painted;
         }
@@ -1378,14 +2145,18 @@ impl<'a> Reader<'a> {
     /// `kids`, the members of a compound path, with the members of each compound path among them in its place, and the slots of
     /// a look's type that those hold. A compound path of the document draws and clips with the paths right in it alone. One of
     /// the file has one paint, transparency and fill rule for its paths, so each path gets those. When the path or its
-    /// compound has effects, save the path's own effects in `nested_paths` before replacing its appearance.
-    /// Warn when paint loses an opacity mask. `hidden`: the compound path is on `%_` lines.
+    /// compound has effects, save the path's own effects and the ID of its compound path before replacing its appearance.
+    /// A path right in `kids` keeps its own appearance and has no enclosing source. Warn when paint loses an opacity mask.
+    /// `hidden`: the compound path is on `%_` lines.
     fn without_nested_compounds(&mut self, kids: Vec<Node>, hidden: bool, nested_paths: &mut NestedPathEffects) -> (Vec<Node>, Vec<Arc<Node>>) {
         // Paint on `%_` lines counts when no drawn member paints.
         let has_drawn_paint = kids.iter().any(|k| !self.hidden_ids.contains(&k.id) && !k.appearance.items.is_empty());
         let (mut out, mut slots) = (Vec::with_capacity(kids.len()), vec![]);
         for mut k in kids {
             let NodeKind::Compound { rule, .. } = k.kind else {
+                if is_path(&k) && !k.appearance.effects.is_empty() {
+                    nested_paths.insert(k.id, NestedPathEffect::default());
+                }
                 out.push(k);
                 continue;
             };
@@ -1400,6 +2171,8 @@ impl<'a> Reader<'a> {
                 self.warn_once_shown(NESTED_MASK_LEFT_OUT);
             }
             let children = k.children_mut().map(std::mem::take).unwrap_or_default();
+            let reshapes_together =
+                k.appearance.effects.iter().any(reshapes_around_bounds) && children.iter().filter(|c| is_path(c)).nth(1).is_some();
             // All of a compound clipping path clips, also its paths that aren't clipping paths themselves.
             let clips = children.iter().any(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. }));
             for c in children {
@@ -1412,7 +2185,7 @@ impl<'a> Reader<'a> {
                     *own = rule;
                     *clipping |= clips;
                     if !c.appearance.effects.is_empty() || !k.appearance.effects.is_empty() {
-                        nested_paths.insert(c.id, c.appearance.effects.clone());
+                        nested_paths.insert(c.id, NestedPathEffect { source: Some(k.id), own: c.appearance.effects.clone(), reshapes_together });
                     }
                     c.appearance = k.appearance.clone();
                     if let Some(plane) = &k.extras().perspective {
@@ -1433,6 +2206,101 @@ impl<'a> Reader<'a> {
             }
         }
         (out, slots)
+    }
+
+    /// Move the effects of the paths of `compound` to where they show. A compound path of the document draws its paths' own
+    /// geometry and applies only its own effects. It takes the ones that reshape all its paths alike ([`common_geometry`]).
+    /// The others that reshape a path are applied to that path's geometry, and the paint that `compound` has from the path
+    /// goes with it. A warning when an effect that reshaped several paths together now reshapes each on its own.
+    fn finish_nested_path_effects(&mut self, compound: &mut Node, nested_paths: &NestedPathEffects) {
+        if nested_paths.is_empty() {
+            return;
+        }
+        let look = compound.appearance.clone();
+        let NodeKind::Compound { children, .. } = &mut compound.kind else { return };
+        let common = common_geometry(children, nested_paths);
+        // As [`Self::compound`] takes the paint: a path on `%_` lines comes last.
+        let gives_paint = |c: &Node| is_path(c) && c.appearance == look;
+        let drawn = children.iter().rposition(|c| gives_paint(c) && !self.hidden_ids.contains(&c.id));
+        let painted_by = drawn.or_else(|| children.iter().rposition(|c| gives_paint(c)));
+        let mut paint_moves = vec![];
+        for (i, child) in children.iter_mut().enumerate().filter(|(_, c)| is_path(c)) {
+            let Some(NestedPathEffect { own, reshapes_together, .. }) = nested_paths.get(&child.id) else { continue };
+            // The paint is the one of the compound path that the path was in, which the path's own effects don't move.
+            self.reshape_path(child, own);
+            let shared = child.appearance.clone();
+            let apart = shared.effects.iter().filter(|e| is_geometry(e)).count().saturating_sub(common.len());
+            if apart == 0 {
+                continue;
+            }
+            if *reshapes_together {
+                self.warn(NESTED_PATHS_RESHAPED_APART);
+            }
+            let end = shared.effects.iter().enumerate().filter(|(_, e)| is_geometry(e)).nth(apart).map(|(end, _)| end);
+            let effects = shared.effects.get(..end.unwrap_or(shared.effects.len())).unwrap_or_default();
+            let moves = self.reshape_path(child, effects);
+            if painted_by == Some(i) {
+                if reshapes_paint(effects, &look) {
+                    self.warn(PATH_PAINT_LEFT);
+                }
+                paint_moves = moves;
+            }
+        }
+        take_path_effects(children, &look.effects, nested_paths);
+        set_geometry(&mut compound.appearance, &common);
+        for carry in paint_moves {
+            if carry.moves(&compound.appearance) {
+                carry.apply(&mut compound.appearance);
+            }
+        }
+    }
+
+    /// Apply the visible ones of `effects` that reshape paths to the geometry of path `n` → how its gradients follow each. The
+    /// points that each takes or makes count toward [`Reader::reshaped_points`], at least [`INCOMPLETE_EFFECT_POINTS`] for one
+    /// that can't be applied in full. That one alone is left out, with a warning, and those after it apply to the path without
+    /// it. The first one past the limit of points is left out with all later ones of the import.
+    fn reshape_path(&mut self, n: &mut Arc<Node>, effects: &[Effect]) -> Vec<vectorcraft_effects::Carry> {
+        let NodeKind::Path { path, .. } = &n.kind else { return vec![] };
+        if !vectorcraft_effects::has_geometry(effects) {
+            return vec![];
+        }
+        let context = vectorcraft_effects::GeomContext::of(n);
+        let (mut shape, mut moves) = (path.clone(), vec![]);
+        // The effects that don't reshape the path, such as a shadow, can count in the place an effect after them works from.
+        let mut step = vec![];
+        for e in effects.iter().filter(|e| e.visible) {
+            step.push(e.clone());
+            if !is_geometry(e) {
+                continue;
+            }
+            let Some(bounds) = shape.bounds() else { break };
+            let before = shape.anchor_count();
+            let apply = || vectorcraft_effects::apply_geometry_carrying(&step, &shape, bounds, &context);
+            let made = (before <= self.reshaped_points).then(|| vectorcraft_effects::noting_incomplete_effects(apply));
+            let left = made.as_ref().and_then(|((made, _), incomplete)| {
+                let least = if *incomplete { INCOMPLETE_EFFECT_POINTS.max(before) } else { before };
+                self.reshaped_points.checked_sub(made.anchor_count().max(least))
+            });
+            self.reshaped_points = left.unwrap_or(0);
+            let Some(((made, carry), incomplete)) = made.filter(|_| left.is_some()) else {
+                self.warn(PATH_EFFECTS_LEFT_OUT);
+                break;
+            };
+            step.pop();
+            if incomplete {
+                self.warn(PATH_EFFECTS_LEFT_OUT);
+                continue;
+            }
+            shape = made;
+            moves.push(carry);
+        }
+        if let NodeKind::Path { path, live, .. } = &mut Arc::make_mut(n).kind
+            && *path != shape
+        {
+            *path = shape;
+            *live = None;
+        }
+        moves
     }
 
     /// The state after the end (`Q`) of a clipping group that `gs` was in force before, with whether that
@@ -1617,6 +2485,13 @@ impl<'a> Reader<'a> {
         false
     }
 
+    /// Is the innermost open frame a clipping group (`q`) in a compound path (`*u`), or a group in such a clipping group,
+    /// looking past groups and the frames of text that was never updated?
+    fn in_compounds_clip_group(&self) -> bool {
+        let mut frames = self.frames.iter().rev().filter(|f| !is_legacy_text(f) && !matches!(f.kind, Kind::Group));
+        frames.next().is_some_and(|f| matches!(f.kind, Kind::Clip)) && frames.next().is_some_and(|f| matches!(f.kind, Kind::Compound))
+    }
+
     /// Is the innermost open frame a compound path (`*u`), or a group (`u`) in one, with nothing else between?
     pub(super) fn in_plain_compound(&self) -> bool {
         self.frames.iter().rev().find(|f| !matches!(f.kind, Kind::Group)).is_some_and(|f| matches!(f.kind, Kind::Compound))
@@ -1628,7 +2503,8 @@ impl<'a> Reader<'a> {
     }
 
     /// What compound clipping paths in `kids`, the members of a compound path that ends, paint apart from them
-    /// ([`Reader::type_paints`]): the compound path around them is the clipping path. An error past the limit of objects.
+    /// ([`Reader::type_paints`]), with the effects of the plain groups around them. The enclosing compound path clips that
+    /// paint. An error past the limit of objects.
     fn nested_type_paint(&mut self, kids: &[Node], own_fills: &mut HashSet<NodeId>) -> Result<Vec<Node>, String> {
         let mut out = vec![];
         if self.type_paints.is_empty() {
@@ -1638,8 +2514,12 @@ impl<'a> Reader<'a> {
             let paint = self.type_paint_of(k)?;
             own_fills.extend(paint.own_fills().map(|n| n.id));
             out.extend(paint.behind.into_iter().chain(paint.under).chain(paint.over));
+            let start = out.len();
             for c in k.children().into_iter().flatten() {
                 out.append(&mut self.nested_type_paint(std::slice::from_ref(c.as_ref()), own_fills)?);
+            }
+            if matches!(k.kind, NodeKind::Group { clip: false, .. }) && self.count_effect_copies(&k.appearance.effects, out.len() - start) {
+                add_effects(&mut out[start..], &k.appearance.effects);
             }
         }
         Ok(out)
@@ -1665,7 +2545,8 @@ impl<'a> Reader<'a> {
     /// clipping group with more than one path, a compound path or a group of parts with an opacity mask, or art that a
     /// compound path doesn't draw ([`member_paths`]), it is in a clipping group in another compound path, or directly in a
     /// symbol's, a pattern's or a brush's art, where no path clips, the group would be too deep for the document, or the
-    /// paths cut the letters and what they cut is past the limits of a live shape or of [`Reader::type_cut_work`].
+    /// paths cut the letters and what they cut is past the limits of a live shape or of [`Reader::type_cut_work`]. Nor when
+    /// parts of the paths' area would be members of the group in place of paths that an effect reshapes.
     ///
     /// Under the even-odd rule a point is in the clip when it is inside an odd number of the parts. Under the nonzero
     /// winding number rule the letters together wind once, in the direction of PostScript outlines as the first text object
@@ -1719,11 +2600,13 @@ impl<'a> Reader<'a> {
         if self.paths_over_mixed_frames(&types, &subpaths, mirrored) {
             return None;
         }
+        // An effect reshapes a path or a compound path as a whole, which parts of its area don't show.
+        let reshaped = kids.iter().any(|k| !self.is_type_member(k) && reshapes_paths(k, &self.clip_fills));
         let turns: Vec<i32> = subpaths.iter().map(|s| turn_of(s, mirrored)).collect();
         if !turns.contains(&-1) {
             // In one compound path a loop that winds against the letters would cancel another path that is over it.
             let apart = subpaths.len() > 1 && !subpaths.iter().all(|s| turns_one_way(s));
-            return Some(if apart { TypeShape::United } else { TypeShape::Beside });
+            return (!apart || !reshaped).then_some(if apart { TypeShape::United } else { TypeShape::Beside });
         }
         let letters = self.cut_letters(&types)?;
         if !cut_fits(&letters, &[whole()]) {
@@ -1755,7 +2638,7 @@ impl<'a> Reader<'a> {
         }
         // Each is a member of its own of the live shape.
         let areas = [cut, added];
-        let fits = cut_fits(&letters, &areas);
+        let fits = !reshaped && cut_fits(&letters, &areas);
         let [cut, added] = areas;
         fits.then_some(TypeShape::Wound { cut, added })
     }
@@ -1829,8 +2712,8 @@ impl<'a> Reader<'a> {
     }
 
     /// `kids`, the members of a compound path that ends, as the type among those at `clips`, the paths ([`parted`]), and the
-    /// order in which they paint. The paths' fill goes in the first path's place, or in the place of the first member that
-    /// contributes a shared fill when a member paints apart ([`Self::paint_apart`]). An error past the limit of objects.
+    /// order in which they paint. The paths' fill goes in the place of the first member that contributes a shared fill, not
+    /// one that paints apart ([`Self::paint_apart`]). An error past the limit of objects.
     fn painted_parts(&mut self, kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<PaintedParts, String> {
         let clips: HashSet<usize> = clips.iter().copied().collect();
         let drawn_fill = !hidden && self.has_drawn_fill(&kids);
@@ -1864,8 +2747,7 @@ impl<'a> Reader<'a> {
             paths.append(&mut shared);
             order.extend(own.into_iter().map(|n| PaintedPart::Apart(Box::new(n))));
         }
-        let has_apart = order.iter().any(|part| matches!(part, PaintedPart::Apart(_)));
-        if let Some(at) = place.filter(|_| has_apart).or(first) {
+        if let Some(at) = place.or(first) {
             order.insert(at, PaintedPart::Paths);
         }
         Ok((types, paths, order))
@@ -1917,6 +2799,9 @@ impl<'a> Reader<'a> {
                 let mut n =
                     Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
                 n.extras_mut().shape_mode = mode;
+                if let Some(paths) = &paths {
+                    super::perspective::take_plane(&mut n, paths);
+                }
                 self.count_copies(self.copy_weight(&n, 1))?;
                 if hidden {
                     self.hidden_ids.insert(n.id);
@@ -1990,7 +2875,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Add the paths of the compound path `paths` to `members`, each subpath as a clipping path of its own that paints
-    /// nothing, so that none of them cancels another one's area. An error past the limit of objects.
+    /// nothing, on its path's plane, so that none of them cancels another one's area. An error past the limit of objects.
     fn paths_apart(&mut self, paths: Option<Node>, hidden: bool, members: &mut Vec<Node>) -> Result<(), String> {
         let children = paths.as_ref().and_then(Node::children).into_iter().flatten();
         for c in children {
@@ -2003,7 +2888,9 @@ impl<'a> Reader<'a> {
                     n
                 } else {
                     self.count_copies(1)?;
-                    Node::new(self.doc.alloc_id(), kind)
+                    let mut n = Node::new(self.doc.alloc_id(), kind);
+                    super::perspective::take_plane(&mut n, c);
+                    n
                 };
                 if hidden {
                     self.hidden_ids.insert(n.id);
@@ -2221,7 +3108,7 @@ impl<'a> Reader<'a> {
         Ok(Some((kids, left)))
     }
 
-    /// The slots of a look's type that [`ungrouped`] drops from `kids`, a compound path's, in a
+    /// The slots of a look's type that [`Self::ungrouped_members`] drops from `kids`, a compound path's, in a
     /// symbol's definition (none elsewhere). A dropped opacity mask with such a slot leaves the
     /// symbol out.
     fn symbol_look_slots(&mut self, kids: &[Node]) -> Vec<Arc<Node>> {
@@ -2236,7 +3123,7 @@ impl<'a> Reader<'a> {
         slots
     }
 
-    /// Note each object that [`ungrouped`] or [`take_type`] takes out of a group of non-native art in `kids`
+    /// Note each object that [`Self::ungrouped_members`] or [`take_type`] takes out of a group of non-native art in `kids`
     /// as such art itself, since the group it is known by goes, and so the opacity mask's art of a group in
     /// it, as [`take_type`] keeps such a group for its type.
     fn note_ungrouped(&mut self, kids: &[Node]) {
@@ -2294,24 +3181,19 @@ impl<'a> Reader<'a> {
         let painted = |k: &&Node| !k.appearance.items.is_empty();
         let drawn = kids.iter().rev().filter(|k| hidden || !self.hidden_ids.contains(&k.id)).find(painted);
         let shown = drawn.or_else(|| kids.iter().rev().find(painted)).or(kids.last())?;
-        let (appearance, opacity, blend, shape, rule) =
-            (shown.appearance.clone(), shown.opacity, shown.blend, shown.knockout_shape, path_rule(shown));
+        let (appearance, transparency, rule) = (shown.appearance.clone(), look_of(shown), path_rule(shown));
         let foreign = match self.foreign_groups.get(&shown.id) {
             Some(Foreign::Whole(colors) | Foreign::Paint(colors)) => Some(Foreign::Paint(colors.clone())),
             Some(Foreign::Members(_)) | None => None,
         };
         for k in &mut kids {
-            k.opacity = 1.0;
-            k.blend = BlendMode::Normal;
-            k.knockout_shape = false;
+            (k.opacity, k.blend, k.isolate, k.knockout_shape) = NO_TRANSPARENCY;
             k.visible = true;
             k.locked = false;
         }
         let mut n = self.new_node(NodeKind::Compound { children: kids.into_iter().map(Arc::new).collect(), rule }, gs);
         n.appearance = appearance;
-        n.opacity = opacity;
-        n.blend = blend;
-        n.knockout_shape = shape;
+        (n.opacity, n.blend, n.isolate, n.knockout_shape) = transparency;
         self.foreign_groups.extend(foreign.map(|art| (n.id, art)));
         Some(n)
     }
@@ -2683,42 +3565,21 @@ impl<'a> Reader<'a> {
         }
         let mut outlines = Vec::with_capacity(clip.len());
         for (_, n) in &clip {
-            if (!painted && !n.appearance.items.is_empty()) || !n.appearance.effects.is_empty() {
+            if !painted && !n.appearance.items.is_empty() {
                 return None;
             }
-            let path = match &n.kind {
-                NodeKind::Path { path, guide: false, .. } => path.clone(),
-                NodeKind::Compound { children, .. } => {
-                    let mut subpaths = Vec::new();
-                    for c in children {
-                        if !c.appearance.effects.is_empty() {
-                            return None;
-                        }
-                        subpaths.extend(c.path_data()?.subpaths.iter().cloned());
-                    }
-                    PathData::new(subpaths)
-                }
-                _ => return None,
-            };
-            outlines.push((path, path_rule(n)));
+            outlines.push(clip_outline(n)?);
         }
         let mut outlines = outlines.into_iter();
-        let (mut area, mut rule) = outlines.next()?;
-        // The pairwise solver validates and repairs winding errors. Bound the accumulated
-        // work too: each sweep's own limit doesn't bound a deep stack of successive sweeps.
-        let mut possible_pairs_left: usize = 1 << 22;
-        let segments = |path: &PathData| path.subpaths.iter().map(|subpath| subpath.anchors.len()).sum::<usize>();
-        for (path, next_rule) in outlines {
-            let count = segments(&area).checked_add(segments(&path))?;
-            possible_pairs_left = possible_pairs_left.checked_sub(count.checked_mul(count)?)?;
-            area =
-                craft_pathops::try_boolean_checked(&area, rule, &path, next_rule, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION)
-                    .ok()?;
-            rule = FillRule::NonZero;
-            if area.subpaths.is_empty() {
+        let mut area = outlines.next()?;
+        let mut pairs_left = MAX_CLIP_PAIRS;
+        for next in outlines {
+            area = (clip_intersected(&area, &next, &mut pairs_left)?, FillRule::NonZero);
+            if area.0.subpaths.is_empty() {
                 break;
             }
         }
+        let (area, _) = area;
         let mut clips = clip.into_iter().map(|(_, n)| n);
         let mut first = clips.next()?;
         let common = NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
@@ -2750,13 +3611,13 @@ impl<'a> Reader<'a> {
                 let rule = clip.first().map_or(FillRule::NonZero, |(_, n)| path_rule(n));
                 // Each clipping path's fill is a path of its own, under the art it clips, as each one paints it. The
                 // compound path keeps the clipping paths' stroke, opacity and blend mode when they all have the same ones,
-                // and the knockout shape flag when they all have it: it has one appearance for all its paths.
+                // and the isolation and knockout shape flags when they all have them: it has one appearance for all its paths.
                 for (_, n) in &mut clip {
                     fills.extend(self.fill_apart(n)?);
                 }
                 // The compound path paints its paths, so none keeps a drawn look of its own.
                 let whole = self.take_parts_look(&clip.iter().map(|(_, n)| n).collect::<Vec<_>>());
-                let shape = clip.iter().all(|(_, n)| n.knockout_shape);
+                let (isolate, shape) = (clip.iter().all(|(_, n)| n.isolate), clip.iter().all(|(_, n)| n.knockout_shape));
                 let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
                 let shared =
                     clip.split_first().and_then(|((_, first), others)| others.iter().all(|(_, n)| look(n) == look(first)).then(|| look(first)));
@@ -2773,8 +3634,8 @@ impl<'a> Reader<'a> {
                     n.opacity = opacity;
                     n.blend = blend;
                 }
-                finish_nested_path_effects(&mut n, &nested_paths);
-                n.knockout_shape = shape;
+                self.finish_nested_path_effects(&mut n, &nested_paths);
+                (n.isolate, n.knockout_shape) = (isolate, shape);
                 Some(match whole {
                     Some(whole) => self.compound_or_look(n, whole, true),
                     None => n,
@@ -2818,7 +3679,7 @@ impl<'a> Reader<'a> {
             }
             _ => None,
         };
-        let weight = fill_weight(n, &|id| self.slot_weight(id));
+        let weight = self.detached_fill_weight(n);
         self.count_copies(weight)?;
         let mut kind = nested_kind.unwrap_or_else(|| n.kind.clone());
         if let NodeKind::Path { clipping, .. } = &mut kind {
@@ -2878,20 +3739,26 @@ impl<'a> Reader<'a> {
     /// What a copy of `n`, whose linked type flows through `areas` frames, counts toward the objects read
     /// ([`copy_weight`]), with what [`Self::copy_slots`] copies for its text slots.
     pub(super) fn copy_weight(&self, n: &Node, areas: usize) -> usize {
-        copy_weight(n, areas, &|id| self.slot_weight(id))
+        copy_weight(n, areas, &|id| self.slot_weight(id, true))
+    }
+
+    /// The weight of a detached fill, which leaves out the clipping path's own drawn look.
+    fn detached_fill_weight(&self, n: &Node) -> usize {
+        fill_weight(n, &|id| self.slot_weight(id, id != n.id))
     }
 
     /// What [`Self::copy_slots`] copies for object `id` when it is a text slot: the points of its frame, as it is and
     /// painted, its name, the look of its warped type and, while a copy may wait to be checked, its style with dashes
     /// aligned to corners. The look of the latter is in the art beside the slot, which counts it. For an object of an
     /// opacity mask with a drawn look kept ([`Reader::masked_looks`]), that look.
-    fn slot_weight(&self, id: NodeId) -> usize {
+    fn slot_weight(&self, id: NodeId, keep_look: bool) -> usize {
         let frame = self.slot_frames.get(&id).and_then(Option::as_ref).map_or(0, |f| f.elements().len());
         let painted = self.painted_frames.get(&id).and_then(|(f, _)| f.path_data()).map_or(0, PathData::anchor_count);
         let name = self.slot_names.get(&id).map_or(0, String::len);
         // A look holds no text slot. That of warped type can hold objects with a look kept, whose looks count too, and
         // theirs hold no other such object, so this goes no deeper.
-        let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map(|w| &w.look).or_else(|| self.masked_looks.get(&id));
+        let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map(|w| &w.look);
+        let look = look.or_else(|| keep_look.then(|| self.masked_looks.get(&id)).flatten());
         let look = look.map_or(0, |look| self.copy_weight(look, 1));
         let room = check_left_for(&self.dashed_type, 0, self.dash_checks);
         let dashed = self.dashed_type.iter().find(|d| room && d.brushed == 0 && d.slot == id);
@@ -4915,22 +5782,47 @@ fn members_drawn(n: &Node) -> (usize, usize) {
     }
 }
 
+/// Whether a node is a path, a compound path, or a plain group of these at any depth.
+fn only_paths(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Group { children, clip: false } => children.iter().all(|c| only_paths(c)),
+        _ => false,
+    }
+}
+
 /// Move `kids`, the members of a compound path that type doesn't clip with, to `paths`, and the type among them to `under`,
-/// or to `over` from the first path on. A plain group of type alone stays one. In place of one with other objects are its
-/// members, with its transparency and state.
-fn take_type(kids: Vec<Node>, paths: &mut Vec<Node>, under: &mut Vec<Node>, over: &mut Vec<Node>) {
+/// or to `over` once `after_paths`: from the first path on that `gives_paint` holds for, the one whose paint the paths have.
+/// A plain group of type alone stays one. In place of one with other objects are its members, with its transparency and
+/// state.
+fn take_type(
+    kids: Vec<Node>,
+    paths: &mut Vec<Node>,
+    under: &mut Vec<Node>,
+    over: &mut Vec<Node>,
+    after_paths: &mut bool,
+    gives_paint: &dyn Fn(&Node) -> bool,
+) {
     for mut k in kids {
         match members_drawn(&k) {
-            (0, _) => paths.push(k),
-            (_, 0) if paths.is_empty() => under.push(k),
+            (0, _) => {
+                *after_paths |= gives_paint(&k);
+                paths.push(k);
+            }
+            (_, 0) if !*after_paths => under.push(k),
             (_, 0) => over.push(k),
             // The group stays for the type, with its opacity mask.
             _ if k.extras().mask.is_some() => {
                 let children = k.children_mut().map(std::mem::take).unwrap_or_default();
-                let (after_paths, mut types, mut types_over) = (!paths.is_empty(), vec![], vec![]);
-                take_type(children.into_iter().map(Arc::unwrap_or_clone).collect(), paths, &mut types, &mut types_over);
+                let children = children.into_iter().map(Arc::unwrap_or_clone).collect();
+                let (was_after_paths, mut types, mut types_over) = (*after_paths, vec![], vec![]);
+                let start = paths.len();
+                take_type(children, paths, &mut types, &mut types_over, after_paths, gives_paint);
+                for path in paths.iter_mut().skip(start) {
+                    take_transparency(path, look_of(&k));
+                }
                 // Over the paths when any of the type is, so that no path covers it.
-                let to = if after_paths || !types_over.is_empty() { &mut *over } else { &mut *under };
+                let to = if was_after_paths || !types_over.is_empty() { &mut *over } else { &mut *under };
                 types.append(&mut types_over);
                 if let Some(children) = k.children_mut() {
                     children.extend(types.into_iter().map(Arc::new));
@@ -4945,7 +5837,7 @@ fn take_type(kids: Vec<Node>, paths: &mut Vec<Node>, under: &mut Vec<Node>, over
                     c.visible &= k.visible;
                     c.locked |= k.locked;
                 }
-                take_type(children, paths, under, over);
+                take_type(children, paths, under, over, after_paths, gives_paint);
             }
         }
     }
@@ -4963,19 +5855,83 @@ fn clear_paint(n: &mut Node) {
     }
 }
 
-/// Restore each flattened path's own effects, followed by any effects the outer compound doesn't apply.
-fn finish_nested_path_effects(compound: &mut Node, nested_paths: &NestedPathEffects) {
-    if nested_paths.is_empty() {
-        return;
+/// Restore flags cleared when a clipping group's paths joined a compound path that did not clip.
+fn restore_group_clips(n: &mut Node, cleared: &mut HashSet<NodeId>) {
+    if cleared.remove(&n.id) {
+        n.set_clipping_path(true);
     }
-    let NodeKind::Compound { children, .. } = &mut compound.kind else { return };
+    if let NodeKind::Group { children, clip: false } | NodeKind::Compound { children, .. } = &mut n.kind {
+        for child in children {
+            restore_group_clips(Arc::make_mut(child), cleared);
+        }
+    }
+}
+
+/// Whether the effect can reshape paths differently when applied to their individual bounds.
+fn reshapes_around_bounds(effect: &Effect) -> bool {
+    if !vectorcraft_effects::has_geometry(std::slice::from_ref(effect)) {
+        return false;
+    }
+    let default = |key, value| effect.params.get(key).and_then(serde_json::Value::as_f64).unwrap_or(value) == value;
+    effect.id != "distort.transform"
+        || ![("scaleH", 100.0), ("scaleV", 100.0), ("rotate", 0.0), ("copies", 0.0)].into_iter().all(|(key, value)| default(key, value))
+        || ["reflectX", "reflectY", "random"].into_iter().any(|key| effect.params.get(key).and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+/// Does `e` reshape paths, when it is visible?
+fn is_geometry(e: &Effect) -> bool {
+    vectorcraft_effects::is_geometry(&e.id)
+}
+
+/// The last effects in the appearances of the paths in `children`, the members of a compound path, that reshape every path in
+/// the same way, whether they apply to each path or to all of them together: those of a single path, those of the one
+/// compound path that all the paths were in, and others that don't depend on the bounds of what they reshape.
+fn common_geometry(children: &[Arc<Node>], nested_paths: &NestedPathEffects) -> Vec<Effect> {
+    let mut paths = children.iter().filter(|c| is_path(c));
+    let Some(first) = paths.next() else { return vec![] };
+    let others: Vec<_> = paths.collect();
+    let mut common: Vec<&Effect> = first.appearance.effects.iter().filter(|e| is_geometry(e)).rev().collect();
+    let source = |n: &Node| nested_paths.get(&n.id).and_then(|path| path.source);
+    if !others.is_empty() && (source(first).is_none() || others.iter().any(|c| source(c) != source(first))) {
+        let anywhere = common.iter().take_while(|e| !reshapes_around_bounds(e)).count();
+        common.truncate(anywhere);
+        for c in others {
+            let effects = c.appearance.effects.iter().filter(|e| is_geometry(e)).rev();
+            let same = common.iter().zip(effects).take_while(|(a, b)| **a == *b).count();
+            common.truncate(same);
+        }
+    }
+    common.into_iter().rev().cloned().collect()
+}
+
+/// Give `appearance`, a compound path's, the effects `geometry` in place of its own that reshape paths. It has the last ones
+/// of them already, or more before those, or none.
+fn set_geometry(appearance: &mut Shared<Appearance>, geometry: &[Effect]) {
+    let own = appearance.effects.iter().filter(|e| is_geometry(e)).count();
+    if own > geometry.len() {
+        let mut extra = own - geometry.len();
+        appearance.effects.retain(|e| {
+            let drop = extra > 0 && is_geometry(e);
+            extra -= usize::from(drop);
+            !drop
+        });
+    } else if let Some(missing) = geometry.get(..geometry.len() - own).filter(|missing| !missing.is_empty()) {
+        appearance.effects.splice(0..0, missing.iter().cloned());
+    }
+}
+
+/// Take the effects that the compound path has (`outer`) or that reshape paths off the paths in `children`, its members,
+/// after putting back those that a path had before it took its compound path's. Neighbors with equal appearances share the
+/// new one.
+fn take_path_effects(children: &mut [Arc<Node>], outer: &[Effect], nested_paths: &NestedPathEffects) {
     let mut last: Option<(Shared<Appearance>, Shared<Appearance>)> = None;
     for child in children {
-        let Some(own) = nested_paths.get(&child.id) else { continue };
+        let Some(NestedPathEffect { own, .. }) = nested_paths.get(&child.id) else { continue };
         let appearance = &child.appearance;
         let inherited = &appearance.effects;
-        let inner = if *inherited == compound.appearance.effects { &[][..] } else { inherited.as_slice() };
-        let effects = own.iter().chain(inner);
+        let count = own.len() + inherited.len();
+        let before_outer = count.checked_sub(outer.len()).filter(|kept| own.iter().chain(inherited).skip(*kept).eq(outer));
+        let effects = own.iter().chain(inherited).take(before_outer.unwrap_or(count)).filter(|e| !is_geometry(e));
         if effects.clone().eq(inherited) {
             continue;
         }
@@ -4991,6 +5947,15 @@ fn finish_nested_path_effects(compound: &mut Node, nested_paths: &NestedPathEffe
         last = Some((appearance.clone(), updated.clone()));
         Arc::make_mut(child).appearance = updated;
     }
+}
+
+/// Do `effects` change more of `look` than the shape of what it paints: patterns that move along, or strokes that scale?
+fn reshapes_paint(effects: &[Effect], look: &Appearance) -> bool {
+    let on = |e: &Effect, key: &str| e.params.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+    let has_pattern = look.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));
+    let has_stroke = look.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_)));
+    let changes = |e: &Effect| (has_pattern && on(e, "patterns")) || (has_stroke && on(e, "strokes") && reshapes_around_bounds(e));
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && changes(e))
 }
 
 /// Is `n` opaque, with no transparency or opacity mask of its own?
@@ -5064,7 +6029,7 @@ fn clear_look(n: &mut Node) -> usize {
 }
 
 /// Give `n`, a member of a compound path with type, the transparency `look` in place of its own and of that of the paths in
-/// it. In a plain group, which [`ungrouped`] leaves out, each member gets it. A group in `masked_types`
+/// it. In a plain group, which [`Reader::ungrouped_members`] leaves out, each member gets it. A group in `masked_types`
 /// ([`Reader::masked_types`]) stands for the type in it and gets it itself. → how many objects it looked at.
 fn set_look(n: &mut Node, look: PartState, masked_types: &HashSet<NodeId>) -> usize {
     if matches!(&n.kind, NodeKind::Group { children, clip: false } if !children.is_empty()) && !masked_types.contains(&n.id) {
@@ -5118,9 +6083,10 @@ fn marked_typed_tiles(patterns: &[PatternDef], mark: NodeId) -> Cow<'_, [Pattern
     Cow::Owned(marked)
 }
 
-/// `kids`, members of a compound path with type, with the paths of those that only hold paths ([`holds_parts`]) in their
-/// place, also in groups. The fills read apart from a compound path (`clip_fills`) go to `fills`. What is in a group or in
-/// such a member has its transparency too.
+/// `kids`, members of a compound path with type, with the path or compound path of each clipping group that holds nothing
+/// else ([`holds_parts`]) in its place, also in groups. The fills read apart from a compound path (`clip_fills`) go to
+/// `fills`. What is in a group has the group's transparency, and the group has none. A compound path stays one, with its look
+/// ([`Reader::without_nested_compounds`]).
 fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) -> Vec<Node> {
     let mut out = Vec::with_capacity(kids.len());
     for mut k in kids {
@@ -5133,27 +6099,24 @@ fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) 
             out.push(k);
             continue;
         }
+        let is_compound = matches!(k.kind, NodeKind::Compound { .. });
         let children = k.children_mut().map(std::mem::take).unwrap_or_default();
         let mut children: Vec<Node> = children.into_iter().map(Arc::unwrap_or_clone).collect();
-        // First, so that a group or a compound path among them passes it on to its paths.
-        for c in &mut children {
-            take_transparency(c, look_of(&k));
-        }
-        // A compound path paints its paths as its own appearance says: a fill read apart from it ([`Reader::fill_apart`])
-        // isn't theirs either. Those read apart from a compound path in it stay.
-        if matches!(k.kind, NodeKind::Compound { .. }) && !k.appearance.items.iter().any(is_fill) {
-            for c in children.iter_mut().filter(|c| !clip_fills.contains(&c.id) && c.appearance.items.iter().any(is_fill)) {
-                let mut own = (*c.appearance).clone();
-                own.items.retain(|i| !is_fill(i));
-                c.appearance = own.into();
+        // First, so that a group among them passes it on to its paths.
+        if !is_compound {
+            for c in &mut children {
+                take_transparency(c, look_of(&k));
             }
         }
         let children = parted(children, clip_fills, fills);
-        if holds_parts {
+        if holds_parts && !is_compound {
             out.extend(children);
         } else {
             if let Some(to) = k.children_mut() {
                 *to = children.into_iter().map(Arc::new).collect();
+            }
+            if !is_compound {
+                give_look(&mut k, NO_TRANSPARENCY);
             }
             out.push(k);
         }
@@ -5171,21 +6134,29 @@ fn is_fill(item: &AppearanceItem) -> bool {
     matches!(item, AppearanceItem::Fill(_))
 }
 
-/// Does `n` or an object in it, type aside, have a fill?
+/// Does `n` or an object in it, type aside, have a fill? A compound path paints its paths as its own appearance says.
 fn has_fill(n: &Node) -> bool {
-    (!matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(is_fill)) || n.children().into_iter().flatten().any(|c| has_fill(c))
+    match &n.kind {
+        NodeKind::Text(_) => false,
+        _ if n.appearance.items.iter().any(is_fill) => true,
+        NodeKind::Compound { .. } => false,
+        _ => n.children().into_iter().flatten().any(|c| has_fill(c)),
+    }
 }
 
-/// Do paths in `n`, a member of a compound path that type doesn't clip with, paint under the opacity mask of a plain group,
-/// which they are taken out of ([`ungrouped`])?
-fn loses_mask(n: &Node) -> bool {
-    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
-    (n.extras().mask.as_ref().is_some_and(|m| !m.disabled) && members_drawn(n).1 > 0 && paints(n)) || children.iter().any(|c| loses_mask(c))
+/// Does an effect of `n` or of an object in it, or of one of their fills and strokes, reshape paths? Those of a fill read
+/// apart from its path (`clip_fills`) don't count: it doesn't clip.
+fn reshapes_paths(n: &Node, clip_fills: &HashSet<NodeId>) -> bool {
+    use vectorcraft_effects::has_geometry;
+    !clip_fills.contains(&n.id)
+        && (has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| has_geometry(i.effects()))
+            || n.children().into_iter().flatten().any(|c| reshapes_paths(c, clip_fills)))
 }
 
-/// The paths in `n`, a member of a compound path with type, as [`parted`] and [`ungrouped`] take them out. False when it
-/// holds a clipping group that they leave whole, paths under an opacity mask that isn't their own, or other art, such as type
-/// that isn't used as a mask, which a compound path doesn't draw.
+/// The paths in `n`, a member of a compound path with type, as [`parted`] and [`Reader::ungrouped_members`] take them out.
+/// False when it holds a clipping group that they leave whole, paths under an opacity mask that isn't their own, or other
+/// art, such as type that isn't used as a mask, which a compound path doesn't draw.
 fn member_paths<'n>(n: &'n Node, clip_fills: &HashSet<NodeId>, out: &mut Vec<&'n Node>) -> bool {
     match &n.kind {
         _ if clip_fills.contains(&n.id) => true,
@@ -5266,6 +6237,45 @@ pub(super) const CLIPS_COMBINED: &str =
 
 /// The error for clipping paths too many to nest that can't be read as one.
 pub(super) const CLIPS_TOO_DEEP: &str = "its clipping masks are nested too deeply";
+
+/// Most pairs of segments that the areas of the clipping paths of one group are compared by ([`clip_intersected`]).
+const MAX_CLIP_PAIRS: usize = 1 << 22;
+
+/// The area that clipping path or fill `n` covers, with its fill rule. `None` for a guide, for a path or a compound path that
+/// has effects, itself or in it, and for other objects.
+fn clip_outline(n: &Node) -> Option<(PathData, FillRule)> {
+    if !n.appearance.effects.is_empty() {
+        return None;
+    }
+    let path = match &n.kind {
+        NodeKind::Path { path, guide: false, .. } => path.clone(),
+        NodeKind::Compound { children, .. } => {
+            let mut subpaths = Vec::new();
+            for c in children {
+                if !c.appearance.effects.is_empty() {
+                    return None;
+                }
+                subpaths.extend(c.path_data()?.subpaths.iter().cloned());
+            }
+            PathData::new(subpaths)
+        }
+        _ => return None,
+    };
+    Some((path, path_rule(n)))
+}
+
+/// The area that both `area` and `next` cover ([`clip_areas`]).
+fn clip_intersected(area: &(PathData, FillRule), next: &(PathData, FillRule), pairs_left: &mut usize) -> Option<PathData> {
+    clip_areas(craft_pathops::BoolOp::Intersect, area, next, pairs_left)
+}
+
+/// What `op` makes of `area` and `next`. `None` when the checked solver refuses it, or past `pairs_left`, the pairs of
+/// segments left to compare. That bounds the work of many areas in a row, which the solver's own limit for one doesn't.
+fn clip_areas(op: craft_pathops::BoolOp, area: &(PathData, FillRule), next: &(PathData, FillRule), pairs_left: &mut usize) -> Option<PathData> {
+    let count = area.0.anchor_count().checked_add(next.0.anchor_count())?;
+    *pairs_left = pairs_left.checked_sub(count.checked_mul(count)?)?;
+    craft_pathops::try_boolean_checked(&area.0, area.1, &next.0, next.1, op, craft_pathops::DEFAULT_PRECISION).ok()
+}
 
 /// Give the fills of clipping paths `clip` that wait for the color mode's black ([`UNSET_BLACK`]) the black that the
 /// others set, when they then all paint one fill ([`one_fill`]) → the color mode it is the black of.
@@ -5622,6 +6632,33 @@ fn only_masked(group: &Node) -> bool {
         && extras == vectorcraft_doc::NodeExtras::default()
 }
 
+/// Add `effects` after those of each of `parts`. Neighbors with equal appearances share the new one.
+fn add_effects(parts: &mut [Node], effects: &[Effect]) {
+    if effects.is_empty() {
+        return;
+    }
+    let mut last: Option<(Shared<Appearance>, Shared<Appearance>)> = None;
+    for n in parts {
+        if let Some((before, after)) = &last
+            && *before == n.appearance
+        {
+            n.appearance = after.clone();
+            continue;
+        }
+        let before = n.appearance.clone();
+        n.appearance.effects.extend_from_slice(effects);
+        last = Some((before, n.appearance.clone()));
+    }
+}
+
+/// The number of objects in `n` that aren't groups, at any depth, or 1 for one that is no group.
+fn ungrouped_count(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Group { children, .. } => children.iter().map(|c| ungrouped_count(c)).sum(),
+        _ => 1,
+    }
+}
+
 /// Put the objects of the one group in `children` in its place, the layer they are in clipping (`clip`)
 /// as the group did. Returns the group's opacity mask.
 fn take_masked_art(children: &mut Vec<Arc<Node>>, clip: &mut bool) -> Option<Box<vectorcraft_doc::OpacityMask>> {
@@ -5676,16 +6713,10 @@ fn settle_waiting_in(member: &mut Arc<Node>, waiting: &HashMap<NodeId, LayerMark
     }
 }
 
-/// `kids` with the members of each plain group among them in the group's place, at any depth.
-fn ungrouped(kids: Vec<Node>) -> Vec<Node> {
-    let mut out = Vec::with_capacity(kids.len());
-    for k in kids {
-        match k.kind {
-            NodeKind::Group { children, clip: false } => out.extend(ungrouped(children.into_iter().map(Arc::unwrap_or_clone).collect())),
-            _ => out.push(k),
-        }
-    }
-    out
+/// The objects in `n`, taken out of it.
+fn taken_children(n: &mut Node) -> Vec<Node> {
+    let children = n.children_mut().map(std::mem::take).unwrap_or_default();
+    children.into_iter().map(Arc::unwrap_or_clone).collect()
 }
 
 /// Does `n` or a descendant paint a detached clipping fill?
@@ -5710,7 +6741,7 @@ fn nested_fill_paths(n: &Arc<Node>, clip_fills: &HashSet<NodeId>, out: &mut Vec<
     }
 }
 
-/// Collect look slots that are themselves plain groups dropped by [`ungrouped`]. Return whether
+/// Collect look slots that are themselves plain groups dropped by [`Reader::ungrouped_members`]. Return whether
 /// any dropped group's opacity mask contains a look slot, including in nested masks.
 fn dropped_look_slots(n: &Node, out: &mut Vec<Arc<Node>>) -> bool {
     let NodeKind::Group { children, clip: false } = &n.kind else { return false };
@@ -6258,6 +7289,237 @@ mod tests {
         assert_eq!(copies, 4);
     }
 
+    /// The effects and the transparency of a plain group in a compound path are the compound path's where the group holds all
+    /// its paths. Beside other paths they reshape the group's own, with a warning when the paths use separate bounds.
+    #[test]
+    fn the_effects_of_a_group_in_a_compound_path_reshape_its_paths() {
+        let (shifted, path) = nested_compound_with_effect();
+        let gs = GState::default();
+        let other = |id, x: f64| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 40.0, 40.0));
+            let mut n = Node::path(NodeId(id), shape, Default::default());
+            n.appearance = path.appearance.clone();
+            n
+        };
+        let group = |kids: Vec<Node>| {
+            let mut group = group_of(904, kids, false);
+            group.appearance.effects = shifted.appearance.effects.clone();
+            group.opacity = 0.75;
+            group
+        };
+        let mut reader = Reader::new(&[]);
+        for alone in [group(vec![path.clone()]), group_of(906, vec![group(vec![path.clone()])], false)] {
+            let (outer, _) = reader.end_compound(vec![alone], &gs, false, false).unwrap();
+            let outer = outer.unwrap();
+            assert_eq!((effects_and_places(&outer), outer.opacity), ((1, vec![(0, 0.0)]), 0.75));
+            assert_eq!(drawn_at(&outer, [20.0, 60.0, 100.0]), [false, true, false]);
+        }
+        let (outer, _) = reader.end_compound(vec![group(vec![path.clone()]), other(905, 120.0)], &gs, false, false).unwrap();
+        let outer = outer.unwrap();
+        assert_eq!((effects_and_places(&outer), outer.opacity), ((0, vec![(0, 50.0), (0, 120.0)]), 1.0));
+        assert_eq!(drawn_at(&outer, [20.0, 60.0, 140.0]), [false, true, true]);
+        // One that turns the group around its middle turns each path around its own.
+        for (parts, warned) in [(vec![path.clone()], false), (vec![path.clone(), other(907, 60.0)], true)] {
+            let mut reader = Reader::new(&[]);
+            let mut turned = group(parts);
+            turned.appearance.effects[0].params = serde_json::json!({"rotate": 90});
+            let kids = vec![turned, other(905, 120.0)];
+            assert!(reader.end_compound(kids, &gs, false, false).unwrap().0.is_some());
+            assert_eq!(reader.warnings.iter().any(|w| w == NESTED_PATHS_RESHAPED_APART), warned, "{:?}", reader.warnings);
+        }
+        // A clipping path and its separate fill turn around their own bounds.
+        let mut reader = Reader::new(&[]);
+        let mut filled = path.clone();
+        filled.set_clipping_path(true);
+        let mut unpainted = other(907, 60.0);
+        unpainted.set_clipping_path(true);
+        clear_paint(&mut unpainted);
+        let mut turned = group(vec![filled, unpainted]);
+        turned.appearance.effects[0].params = serde_json::json!({"rotate": 90});
+        let (outer, fill) = reader.end_compound(vec![turned], &gs, true, false).unwrap();
+        assert!(outer.is_some() && fill.is_some());
+        assert_eq!(reader.warnings, [NESTED_PATHS_RESHAPED_APART]);
+        // A shadow of the group would be on the other path too. Where the group is alone it is the compound path's.
+        for beside in [vec![], vec![other(905, 120.0)]] {
+            let mut reader = Reader::new(&[]);
+            let mut shaded = group(vec![path.clone()]);
+            shaded.appearance.effects[0].id = "stylize.dropShadow".into();
+            let alone = beside.is_empty();
+            let (outer, _) = reader.end_compound([vec![shaded.clone()], beside].concat(), &gs, false, false).unwrap();
+            assert_eq!(outer.unwrap().appearance.effects.len(), usize::from(alone));
+            assert_eq!(reader.warnings.iter().any(|w| w == PATH_EFFECTS_LEFT_OUT), !alone, "{:?}", reader.warnings);
+            // Type keeps the shadow in both cases. The paths keep it when the group holds all the paths.
+            let mut reader = Reader::new(&[]);
+            shaded.children_mut().unwrap().extend([Arc::new(other(907, 60.0)), Arc::new(mask_type(908))]);
+            reader.pass_effects_of_mixed(&mut shaded, !alone);
+            let effects: Vec<_> = shaded.children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+            assert_eq!((effects, shaded.appearance.effects.len()), (vec![usize::from(alone), usize::from(alone), 1], 0));
+            assert_eq!(reader.warnings.iter().any(|w| w == PATH_EFFECTS_LEFT_OUT), !alone, "{:?}", reader.warnings);
+        }
+        // A nested mixed group has a path beside it.
+        let mut reader = Reader::new(&[]);
+        let mut shaded = group_of(909, vec![path.clone(), mask_type(908)], false);
+        shaded.appearance.effects = shifted.appearance.effects.clone();
+        shaded.appearance.effects[0].id = "stylize.dropShadow".into();
+        let mut mixed = group_of(910, vec![other(907, 60.0), shaded], false);
+        reader.pass_effects_of_mixed(&mut mixed, false);
+        let children = mixed.children().unwrap()[1].children().unwrap();
+        assert!(children[0].appearance.effects.is_empty());
+        assert_eq!(children[1].appearance.effects.len(), 1);
+        assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT]);
+        // The shadow reaches both paths through plain groups, which keep the transform until they are ungrouped.
+        let mut compound = shifted.clone();
+        compound.appearance.effects.clear();
+        let paths = group_of(910, vec![path.clone(), group_of(911, vec![compound], false)], false);
+        let mut mixed = group(vec![paths, mask_type(908)]);
+        let mut shadow = shifted.appearance.effects[0].clone();
+        shadow.id = "stylize.dropShadow".into();
+        mixed.appearance.effects.push(shadow.clone());
+        let mut full = Reader::new(&[]);
+        full.nodes = MAX_NODES - 4;
+        let mut limited = mixed.clone();
+        full.pass_effects_of_mixed(&mut limited, false);
+        assert_eq!(full.nodes, MAX_NODES);
+        assert_eq!(full.warnings, [PATH_EFFECTS_LEFT_OUT]);
+        assert!(limited.children().unwrap()[0].children().unwrap()[0].appearance.effects.is_empty());
+        let mut reader = Reader::new(&[]);
+        reader.pass_effects_of_mixed(&mut mixed, false);
+        assert_eq!(reader.nodes, 5);
+        let paths = &mixed.children().unwrap()[0];
+        assert_eq!(paths.appearance.effects, shifted.appearance.effects);
+        let mut parts = vec![];
+        reader.ungroup_into(Node::clone(paths), &mut parts);
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            assert_eq!(part.appearance.effects.as_slice(), &[shadow.clone(), shifted.appearance.effects[0].clone()]);
+        }
+        assert!(reader.warnings.is_empty());
+        // Past the limit of objects the effects are left out, with a warning.
+        let mut reader = Reader::new(&[]);
+        reader.nodes = usize::MAX;
+        let (kids, _) = reader.ungrouped_members(vec![group(vec![path.clone()]), other(905, 120.0)]);
+        assert!(kids[0].appearance.effects.is_empty(), "{kids:?}");
+        assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT]);
+    }
+
+    #[test]
+    fn paint_read_apart_from_a_clipping_path_gets_its_enclosing_groups_effects() {
+        let (mut clip, fill) = nested_compound_with_effect();
+        let inner_effect = clip.appearance.effects[0].clone();
+        let mut outer_effect = inner_effect.clone();
+        outer_effect.params = serde_json::json!({"moveH": 20});
+        clip.appearance = Default::default();
+
+        let mut inner = group_of(904, vec![clip.clone(), mask_type(905)], false);
+        inner.appearance.effects.push(inner_effect.clone());
+        let mut outer = group_of(906, vec![inner, mask_type(907)], false);
+        outer.appearance.effects.push(outer_effect.clone());
+        let effects = [inner_effect, outer_effect];
+
+        // Two copies go to the fill, two to the outer group's children, and four to the inner group's children.
+        for (read, fits) in [(MAX_NODES - 8, true), (MAX_NODES, false)] {
+            let mut reader = Reader::new(&[]);
+            reader.nodes = read;
+            reader.type_paints.insert(clip.id, TypePaint { under: vec![fill.clone()], ..TypePaint::default() });
+            let (_, beside) = reader.beside_paths(vec![outer.clone()], false).unwrap();
+            let paint = beside.under.iter().chain(&beside.over).find(|n| n.id == fill.id).expect("the detached paint");
+            assert_eq!(paint.appearance.effects.as_slice(), if fits { &effects[..] } else { &[] });
+            assert_eq!(reader.nodes, MAX_NODES);
+            assert_eq!(reader.warnings, if fits { vec![] } else { vec![PATH_EFFECTS_LEFT_OUT] });
+        }
+    }
+
+    /// A clipping group of several clipping paths in a compound path keeps them, with a warning, where the area they share
+    /// can't be one path: one has a stroke, is a guide or has a fill with a geometry effect. Of filled ones it has one clipping path and their fills.
+    #[test]
+    fn stroked_clipping_paths_of_one_group_in_a_compound_path_are_not_joined() {
+        let clip = |id, x: f64, stroked: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 40.0, 40.0));
+            let mut n = Node::path(NodeId(id), shape, Default::default());
+            let black = Paint::solid(vectorcraft_color::Color::BLACK);
+            // A path read from a file has a fill or a stroke only when the file paints one.
+            if stroked {
+                n.appearance.set_stroke(black);
+            } else {
+                n.appearance.set_fill(black);
+            }
+            if let NodeKind::Path { clipping, .. } = &mut n.kind {
+                *clipping = true;
+            }
+            n
+        };
+        for (stroked, guide, moved) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let mut reader = Reader::new(&[]);
+            let mut first = clip(901, 0.0, stroked);
+            if moved {
+                let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true };
+                first.appearance.fill_mut().unwrap().effects.push(effect);
+            }
+            let mut second = clip(902, 20.0, false);
+            if let NodeKind::Path { guide: is_guide, .. } = &mut second.kind {
+                *is_guide = guide;
+            }
+            reader.masked_looks.insert(first.id, first.clone());
+            let read = reader.nodes;
+            let mut group = group_of(903, vec![first.clone(), group_of(904, vec![second], true)], true);
+            reader.clip_stacks.insert(group.id);
+            let before = group.clone();
+            let reaches_out = reader.join_clip_stacks(&mut group);
+            if stroked || guide || moved {
+                assert_eq!(group, before);
+                assert!(!reaches_out);
+                assert_eq!(reader.nodes, read);
+                assert!(reader.clip_fills.is_empty());
+                assert_eq!(reader.masked_looks.get(&first.id), Some(&first));
+                assert_eq!(reader.warnings, [GROUP_CLIPS_NOT_JOINED]);
+                continue;
+            }
+            // The first fill reaches out of the area.
+            assert!(reaches_out);
+            assert!(reader.warnings.is_empty());
+            let places: Vec<_> = group.children().unwrap().iter().map(|n| n.path_data().unwrap().bounds().unwrap()).collect();
+            let sides: Vec<_> = places.iter().map(|b| (b.x0.round(), b.x1.round())).collect();
+            assert_eq!(sides, [(20.0, 40.0), (0.0, 40.0), (20.0, 40.0)]);
+        }
+        // Type painted inside the first clipping path keeps the clipping paths separate.
+        let mut reader = Reader::new(&[]);
+        let paths = vec![clip(901, 0.0, false), clip(902, 20.0, false)];
+        let text = Node::new(NodeId(905), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "Hi", Default::default()))));
+        reader.type_paints.insert(paths[0].id, TypePaint { under: vec![text], ..TypePaint::default() });
+        let (children, clip) = reader.clip_first(paths, &[0, 1], false, 2).unwrap();
+        assert!(clip && is_type(&children[1]));
+        let mut group = Node::new(NodeId(903), NodeKind::Group { children, clip });
+        reader.clip_stacks.insert(group.id);
+        let before = group.clone();
+        assert!(!reader.join_clip_stacks(&mut group));
+        assert_eq!(group, before);
+        assert_eq!(reader.warnings, [GROUP_CLIPS_NOT_JOINED]);
+    }
+
+    #[test]
+    fn clipping_paths_stay_separate_when_their_fills_exceed_the_object_limit() {
+        let (_, mut first) = nested_compound_with_effect();
+        first.set_clipping_path(true);
+        let mut second = first.clone();
+        second.id = NodeId(904);
+        let stack = group_of(905, vec![first.clone(), group_of(906, vec![second], true)], true);
+        let weight = fill_weight(&first, &|_| 0);
+        for (read, work) in [(MAX_NODES - weight, usize::MAX), (MAX_NODES - 2 * weight, 0)] {
+            let mut reader = Reader::new(&[]);
+            reader.nodes = read;
+            reader.type_cut_work = work;
+            reader.masked_looks.insert(first.id, first.clone());
+            reader.clip_stacks.insert(stack.id);
+            let mut group = stack.clone();
+            assert!(!reader.join_clip_stacks(&mut group));
+            assert_eq!(group, stack);
+            assert_eq!(reader.nodes, read);
+            assert!(reader.clip_fills.is_empty());
+            assert_eq!(reader.masked_looks.get(&first.id), Some(&first));
+            assert_eq!(reader.warnings, [GROUP_CLIPS_NOT_JOINED]);
+        }
+    }
+
     #[test]
     fn a_nested_compound_keeps_its_effects_on_the_paths_only_when_needed() {
         let (inner, painted_path) = nested_compound_with_effect();
@@ -6275,11 +7537,186 @@ mod tests {
 
         let (outer, _) = reader.end_compound(vec![inner, painted_path], &gs, false, false).unwrap();
         let outer = outer.unwrap();
-        assert!(outer.appearance.effects.is_empty());
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(&children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&outer), (0, vec![(0, 50.0), (0, 0.0)]));
+        assert_eq!(drawn_at(&outer, [20.0, 60.0, 100.0]), [true, true, false]);
+    }
+
+    /// How many effects compound path `n` has, and for each of its paths how many it has and its left edge.
+    fn effects_and_places(n: &Node) -> (usize, Vec<(usize, f64)>) {
+        let paths = n.children().unwrap().iter().map(|c| (c.appearance.effects.len(), c.path_data().unwrap().bounds().unwrap().x0));
+        (n.appearance.effects.len(), paths.collect())
+    }
+
+    /// Whether `n` is drawn at each of `xs`, 20 pt down, on the canvas. An export draws it there too.
+    #[track_caller]
+    fn drawn_at<const N: usize>(n: &Node, xs: [f64; N]) -> [bool; N] {
+        let mut doc = vectorcraft_doc::Document::new(200.0, 50.0);
+        let mut n = n.clone();
+        n.id = doc.alloc_id();
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(n));
+        let at = |doc: &vectorcraft_doc::Document| {
+            let drawn = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(0.0, 0.0, 200.0, 50.0), 1.0, false);
+            let pixels = drawn.pixels.as_chunks::<4>().0;
+            xs.map(|x| pixels[20 * drawn.width as usize + x as usize][3] > 128)
+        };
+        let canvas = at(&doc);
+        if let Some(baked) = vectorcraft_effects::bake_document(&doc) {
+            let exported = at(&baked);
+            assert_eq!(canvas, exported, "the canvas and an export");
+        }
+        canvas
+    }
+
+    /// The fill of a compound path shows the effects of its paths: those that all of them have on the compound path, the
+    /// others in the geometry of the path that has them, also where each path has the same one around its own center.
+    #[test]
+    fn a_compound_path_draws_the_effects_that_some_of_its_paths_have() {
+        let (inner, plain) = nested_compound_with_effect();
+        let moved = inner.appearance.effects[0].clone();
+        let narrowed = Effect { params: serde_json::json!({"scaleH": 50}), ..moved.clone() };
+        let path = |id, x: f64, effects: &[&Effect]| {
+            let mut n = plain.clone();
+            n.id = NodeId(id);
+            let rect = craft_geom::Rect::new(x, 0.0, x + 40.0, 40.0);
+            n.kind = Node::path(n.id, craft_geom::shapes::rectangle(rect), Default::default()).kind;
+            n.appearance.effects = effects.iter().copied().cloned().collect();
+            n
+        };
+        type Case = (Vec<Node>, [bool; 4]);
+        let cases: [Case; 6] = [
+            (vec![path(911, 0.0, &[&moved]), path(912, 100.0, &[])], [false, true, true, false]),
+            (vec![path(911, 0.0, &[]), path(912, 100.0, &[&moved])], [true, false, false, true]),
+            (vec![path(911, 0.0, &[&moved]), path(912, 100.0, &[&moved])], [false, true, false, true]),
+            (vec![inner.clone(), path(912, 100.0, &[])], [false, true, true, false]),
+            (vec![path(911, 100.0, &[]), inner.clone()], [false, true, true, false]),
+            // Together they would be narrowed toward the middle, and drawn at none of these points.
+            (vec![path(911, 0.0, &[&narrowed]), path(912, 100.0, &[&narrowed])], [true, false, true, false]),
+        ];
+        for (i, (kids, expected)) in cases.into_iter().enumerate() {
+            let mut reader = Reader::new(&[]);
+            let (outer, _) = reader.end_compound(kids, &GState::default(), false, false).unwrap();
+            assert_eq!(drawn_at(&outer.unwrap(), [20.0, 70.0, 120.0, 170.0]), expected, "case {i}");
+            assert_eq!(reader.warnings, Vec::<String>::new(), "case {i}");
+        }
+    }
+
+    /// The gradient that a compound path has from a path moves with the path. A pattern stays, with a warning.
+    #[test]
+    fn the_paint_of_a_compound_path_follows_the_path_that_it_is_from() {
+        use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientPaint};
+        let (inner, plain) = nested_compound_with_effect();
+        let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(40.0, 0.0), aspect: 1.0, focal: None };
+        let mut last = plain.clone();
+        last.id = NodeId(904);
+        last.appearance.effects.clone_from(&inner.appearance.effects);
+        last.appearance.effects[0].params = serde_json::json!({"moveH": 50, "patterns": true});
+        last.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::default()) })));
+        let mut reader = Reader::new(&[]);
+        let (outer, _) = reader.end_compound(vec![plain.clone(), last.clone()], &GState::default(), false, false).unwrap();
+        let outer = outer.unwrap();
+        let Paint::Gradient(gradient) = outer.appearance.fill_paint() else { panic!("{:?}", outer.appearance) };
+        assert_eq!(gradient.geom.map(|g| (g.start.x, g.end.x)), Some((50.0, 90.0)));
+        assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+
+        last.appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY });
+        let _ = reader.end_compound(vec![plain.clone(), last.clone()], &GState::default(), false, false).unwrap();
+        assert_eq!(reader.warnings, [PATH_PAINT_LEFT]);
+
+        // A stroke that the effect would scale keeps its width, with the warning. One that only moves has none.
+        last.appearance.set_fill(Paint::None);
+        last.appearance.set_stroke(Paint::solid(vectorcraft_color::Color::BLACK));
+        for (scale, strokes, warnings) in [(50, true, &[PATH_PAINT_LEFT][..]), (50, false, &[][..]), (100, true, &[][..])] {
+            last.appearance.effects[0].params = serde_json::json!({"moveH": 50, "scaleH": scale, "strokes": strokes});
+            let mut reader = Reader::new(&[]);
+            let _ = reader.end_compound(vec![plain.clone(), last.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(reader.warnings.as_slice(), warnings, "{scale} {strokes}");
+        }
+    }
+
+    /// Effects on single paths stop where they would take or make more points than an import may. The paths then keep their
+    /// geometry, with a warning.
+    #[test]
+    fn effects_on_single_paths_of_compound_paths_stay_within_the_points_of_an_import() {
+        let (inner, direct) = nested_compound_with_effect();
+        for (points, places, warnings) in [(4, [50.0, 0.0], &[][..]), (3, [0.0, 0.0], &[PATH_EFFECTS_LEFT_OUT][..])] {
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = points;
+            let (outer, _) = reader.end_compound(vec![inner.clone(), direct.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(effects_and_places(&outer.unwrap()), (0, places.map(|x| (0, x)).to_vec()));
+            assert_eq!(reader.reshaped_points, 0);
+            assert_eq!(reader.warnings.as_slice(), warnings);
+        }
+        // Each effect of a path counts.
+        let mut twice = inner;
+        let effect = twice.appearance.effects[0].clone();
+        twice.appearance.effects.push(effect);
+        for (points, place, warned) in [(8, 100.0, false), (7, 50.0, true)] {
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = points;
+            let (outer, _) = reader.end_compound(vec![twice.clone(), direct.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]));
+            assert_eq!(reader.warnings.len(), usize::from(warned), "{:?}", reader.warnings);
+        }
+    }
+
+    /// An effect that can't be applied in full, here one of a plug-in that isn't installed, is left out alone. It counts as
+    /// many points, so the effects of later paths stop once those run out.
+    #[test]
+    fn an_effect_on_a_single_path_that_cannot_be_applied_leaves_those_of_other_paths() {
+        let (inner, direct) = nested_compound_with_effect();
+        let mut missing = inner.clone();
+        missing.appearance.effects[0].id = "plugin.not-installed".into();
+        for (more, place) in [(4, 50.0), (3, 0.0)] {
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = INCOMPLETE_EFFECT_POINTS + more;
+            for (first, place) in [(&missing, 0.0), (&inner, place)] {
+                let (outer, _) = reader.end_compound(vec![first.clone(), direct.clone()], &GState::default(), false, false).unwrap();
+                assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]), "{more}");
+                assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT], "{more}");
+            }
+        }
+    }
+
+    /// The effects listed after one that can't be applied in full still reshape the path, until the points run out.
+    #[test]
+    fn an_effect_on_a_single_path_that_cannot_be_applied_leaves_those_after_it() {
+        let (inner, direct) = nested_compound_with_effect();
+        let moving = inner.appearance.effects[0].clone();
+        let mut missing = moving.clone();
+        missing.id = "plugin.not-installed".into();
+        let first = [missing.clone(), moving.clone()];
+        let between = [moving.clone(), missing, moving];
+        for (effects, more, place) in [(&first[..], 4, 50.0), (&first[..], 3, 0.0), (&between[..], 8, 100.0), (&between[..], 7, 50.0)] {
+            let mut styled = inner.clone();
+            styled.appearance.effects = effects.to_vec();
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = INCOMPLETE_EFFECT_POINTS + more;
+            let (outer, _) = reader.end_compound(vec![styled, direct.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]), "{} {more}", effects.len());
+            assert_eq!(reader.reshaped_points, 0);
+            assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT]);
+        }
+    }
+
+    #[test]
+    fn a_nested_compound_warns_when_its_effect_reshapes_multiple_paths_separately() {
+        for (several, beside, scale, warned) in [(true, true, 50, true), (true, false, 50, false), (false, true, 50, false), (true, true, 100, false)]
+        {
+            let (mut inner, direct) = nested_compound_with_effect();
+            inner.appearance.effects[0].params = serde_json::json!({"scaleH": scale, "moveH": 50});
+            if several {
+                let mut second = direct.clone();
+                second.id = NodeId(904);
+                inner.children_mut().unwrap().push(Arc::new(second));
+            }
+            let kids: Vec<_> = std::iter::once(inner).chain(beside.then_some(direct)).collect();
+            let mut reader = Reader::new(&[]);
+            for _ in 0..2 {
+                let _ = reader.end_compound(kids.clone(), &GState::default(), false, false).unwrap();
+            }
+            let expected: &[&str] = if warned { &[NESTED_PATHS_RESHAPED_APART] } else { &[] };
+            assert_eq!(reader.warnings.as_slice(), expected);
+        }
     }
 
     #[test]
@@ -6307,15 +7744,14 @@ mod tests {
 
         let (_, fill) = reader.end_compound(vec![inner, direct], &gs, true, false).unwrap();
         let fill = fill.unwrap();
-        assert!(fill.appearance.effects.is_empty());
-        let children = fill.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(&children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&fill), (0, vec![(0, 50.0), (0, 0.0)]));
+        assert_eq!(drawn_at(&fill, [20.0, 60.0, 100.0]), [true, true, false]);
     }
 
+    /// Several clipping paths joined into one keep an effect that all of them have on it, and one that some of them have in
+    /// those paths' geometry.
     #[test]
-    fn a_clip_union_clears_shared_effects_only_from_flattened_paths() {
+    fn a_clip_union_applies_the_effects_of_paths_from_different_sources() {
         let (mut inner, mut direct) = nested_compound_with_effect();
         inner.appearance.items.clear();
         direct.appearance.items.clear();
@@ -6329,42 +7765,42 @@ mod tests {
         assert!(clipping);
         assert_eq!(nodes.len(), 1);
         assert_eq!(&nodes[0].appearance.effects, effects);
-        let children = nodes[0].children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert!(children[0].appearance.effects.is_empty());
-        assert_eq!(&children[1].appearance.effects, effects);
+        assert_eq!(effects_and_places(&nodes[0]), (1, vec![(0, 0.0), (0, 0.0)]));
 
         let (nodes, clipping) = reader.clip_union(vec![inner, direct], &[0, 1]).unwrap();
         assert!(clipping);
         assert_eq!(nodes.len(), 1);
-        assert!(nodes[0].appearance.effects.is_empty());
-        let children = nodes[0].children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(&children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&nodes[0]), (0, vec![(0, 50.0), (0, 0.0)]));
+    }
+
+    /// Several clipping paths joined into one are isolated when all of them are.
+    #[test]
+    fn a_clip_union_is_isolated_when_all_its_paths_are() {
+        let (_, path) = nested_compound_with_effect();
+        for (isolated, expected) in [([true, true], true), ([true, false], false), ([false, false], false)] {
+            let kids = isolated.map(|isolate| {
+                let mut n = path.clone();
+                n.isolate = isolate;
+                n
+            });
+            let (nodes, clipping) = Reader::new(&[]).clip_union(kids.to_vec(), &[0, 1]).unwrap();
+            assert_eq!((nodes[0].isolate, clipping), (expected, true), "{isolated:?}");
+        }
     }
 
     #[test]
     fn a_path_keeps_its_effect_through_three_compound_levels() {
         let (inner, direct) = nested_compound_with_effect();
-        let effects = inner.appearance.effects.clone();
         let mut reader = Reader::new(&[]);
         let gs = GState::default();
 
         let (middle, _) = reader.end_compound(vec![inner, direct], &gs, false, false).unwrap();
         let middle = middle.unwrap();
-        assert!(middle.appearance.effects.is_empty());
-        let children = middle.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].appearance.effects, effects);
+        let moved_once = (0, vec![(0, 50.0), (0, 0.0)]);
+        assert_eq!(effects_and_places(&middle), moved_once);
 
         let (outer, _) = reader.end_compound(vec![middle], &gs, false, false).unwrap();
-        let outer = outer.unwrap();
-        assert!(outer.appearance.effects.is_empty());
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&outer.unwrap()), moved_once);
     }
 
     #[test]
@@ -6372,27 +7808,22 @@ mod tests {
         let (mut inner, mut direct) = nested_compound_with_effect();
         let inherited = inner.appearance.effects[0].clone();
         let own = Effect { params: serde_json::json!({"moveH": 25}), ..inherited.clone() };
-        Arc::make_mut(&mut inner.children_mut().unwrap()[0]).appearance.effects.push(own.clone());
+        Arc::make_mut(&mut inner.children_mut().unwrap()[0]).appearance.effects.push(own);
         let mut reader = Reader::new(&[]);
         let gs = GState::default();
 
         let (outer, _) = reader.end_compound(vec![inner.clone()], &gs, false, false).unwrap();
         let outer = outer.unwrap();
-        assert_eq!(outer.appearance.effects.as_slice(), std::slice::from_ref(&inherited));
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].appearance.effects.as_slice(), std::slice::from_ref(&own));
+        assert_eq!(outer.appearance.effects, [inherited]);
+        assert_eq!(effects_and_places(&outer), (1, vec![(0, 25.0)]));
+        assert_eq!(drawn_at(&outer, [20.0, 60.0, 100.0]), [false, false, true]);
 
         inner.appearance.items.clear();
         direct.appearance.items.clear();
         let (nodes, clipping) = reader.clip_union(vec![inner, direct], &[0, 1]).unwrap();
         assert!(clipping);
         let [outer] = nodes.as_slice() else { panic!("expected one compound clip") };
-        assert!(outer.appearance.effects.is_empty());
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].appearance.effects, [own, inherited]);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(outer), (0, vec![(0, 75.0), (0, 0.0)]));
     }
 
     #[test]
@@ -6411,6 +7842,237 @@ mod tests {
         assert_eq!(children.len(), 2);
         assert!(children[0].appearance.effects.is_empty());
         assert!(Shared::ptr_eq(&children[0].appearance, &children[1].appearance));
+    }
+
+    /// A path right in a compound path has none of the effects that the compound path takes from it, so each is applied
+    /// once. One that the compound path doesn't have is in the path's geometry, and so is one before those it has.
+    #[test]
+    fn a_path_and_its_compound_path_do_not_both_have_an_effect() {
+        // The members, the compound path's own effects, the left edge of each path, and where the fill is drawn.
+        type Case<'a> = (Vec<Node>, &'a [Effect], &'a [f64], [bool; 3]);
+        let (inner, plain) = nested_compound_with_effect();
+        let shared = inner.appearance.effects[0].clone();
+        let own = Effect { params: serde_json::json!({"moveH": 25}), ..shared.clone() };
+        let with = |effects: &[Effect]| {
+            let mut n = plain.clone();
+            n.appearance.effects = effects.to_vec();
+            n
+        };
+        let mut other = plain.clone();
+        other.id = NodeId(904);
+        let mut last = with(std::slice::from_ref(&shared));
+        last.id = NodeId(905);
+        let both = [own.clone(), shared.clone()];
+        let shared = std::slice::from_ref(&shared);
+        let cases: [Case<'_>; 5] = [
+            (vec![with(shared)], shared, &[0.0], [false, true, false]),
+            (vec![with(shared), other.clone()], &[], &[50.0, 0.0], [true, true, false]),
+            // The effect of the last path doesn't reshape the first one.
+            (vec![other, with(shared)], &[], &[0.0, 50.0], [true, true, false]),
+            (vec![with(&both), last.clone()], shared, &[25.0, 0.0], [false, true, true]),
+            (vec![with(shared), last], shared, &[0.0, 0.0], [false, true, false]),
+        ];
+        for (kids, outer_effects, places, drawn) in cases {
+            let (outer, _) = Reader::new(&[]).end_compound(kids, &GState::default(), false, false).unwrap();
+            let outer = outer.unwrap();
+            assert_eq!(outer.appearance.effects.as_slice(), outer_effects);
+            assert_eq!(effects_and_places(&outer), (outer_effects.len(), places.iter().map(|x| (0, *x)).collect()));
+            assert_eq!(drawn_at(&outer, [20.0, 60.0, 100.0]), drawn);
+        }
+    }
+
+    /// Type that clips with a compound path in its compound path leaves that one its effects and its perspective plane, as
+    /// where no type clips: the paths clip to the same area.
+    #[test]
+    fn a_nested_compound_that_clips_with_type_keeps_its_effects_and_plane() {
+        let (mut inner, _) = nested_compound_with_effect();
+        inner.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("ground", 10.0)));
+        for path in inner.children_mut().unwrap() {
+            Arc::make_mut(path).set_clipping_path(true);
+        }
+        let gs = GState::default();
+        let bounds = |n: &Node| kurbo::Shape::bounding_box(&vectorcraft_effects::clip_outline(n).expect("a clip area").0);
+        let plane = |n: &Node| n.children().unwrap()[0].extras().perspective.as_ref().map(|at| (at.plane.clone(), at.depth));
+        let (without, _) = Reader::new(&[]).end_compound(vec![inner.clone()], &gs, true, false).unwrap();
+        let without = without.unwrap();
+        assert!(bounds(&without).x0 > 45.0, "moved: {:?}", bounds(&without));
+
+        let mut reader = Reader::new(&[]);
+        let kids = vec![mask_type(1), inner];
+        let shape = reader.type_shape(&kids, &[0], false);
+        assert!(matches!(shape, Some(TypeShape::Beside | TypeShape::Cut)), "{shape:?}");
+        let (group, _) = reader.made_compound(kids, &[0], &gs, shape, false).unwrap();
+        let group = group.unwrap();
+        let [text, paths] = group.children().unwrap().as_slice() else { panic!("{group:?}") };
+        assert!(is_type(text) && matches!(paths.kind, NodeKind::Compound { .. }), "{group:?}");
+        assert_eq!(bounds(paths), bounds(&without));
+        for n in [paths.as_ref(), &without] {
+            assert_eq!(plane(n), Some(("ground".to_owned(), 10.0)));
+        }
+        // The fill that it paints is moved once too.
+        let paint = reader.type_paints.get(&group.id).expect("the fill");
+        let [fill] = paint.under.as_slice() else { panic!("{paint:?}") };
+        assert_eq!((fill.appearance.effects.len(), fill.children().unwrap()[0].appearance.effects.len()), (1, 0));
+    }
+
+    /// Type doesn't clip with paths that an effect reshapes where parts of their area would take their place: subpaths that
+    /// each clip on their own, and the areas of paths that wind both ways.
+    #[test]
+    fn type_does_not_clip_with_parts_of_paths_that_an_effect_reshapes() {
+        let (nested, _) = nested_compound_with_effect();
+        let path = |id, points: [(f64, f64); 4]| {
+            let points = points.map(craft_geom::Point::from);
+            Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Default::default()))
+        };
+        let compound = |paths: [Arc<Node>; 2]| {
+            let mut n = nested.clone();
+            *n.children_mut().unwrap() = paths.to_vec();
+            n
+        };
+        // Counterclockwise on screen, with the letters, and clockwise.
+        let with = |id| path(id, [(5.0, 0.0), (15.0, 0.0), (15.0, -10.0), (5.0, -10.0)]);
+        let against = path(912, [(0.0, -10.0), (10.0, -10.0), (10.0, 0.0), (0.0, 0.0)]);
+        let eight = path(913, [(0.0, 20.0), (20.0, 26.0), (20.0, 20.0), (0.0, 26.0)]);
+        // A fill read apart doesn't clip, so its effect doesn't matter.
+        let mut fill = nested.clone();
+        fill.id = NodeId(914);
+        for (paths, both_ways) in [([with(911), eight], false), ([with(911), against], true)] {
+            let mut paths = compound(paths);
+            let mut reader = Reader::new(&[]);
+            reader.clip_fills.insert(fill.id);
+            let shape = reader.type_shape(&[mask_type(1), paths.clone()], &[0], false);
+            assert!(shape.is_none(), "{shape:?}");
+            paths.appearance.effects.clear();
+            let shape = reader.type_shape(&[mask_type(1), fill.clone(), paths], &[0], false);
+            let in_parts = if both_ways { matches!(shape, Some(TypeShape::Wound { .. })) } else { matches!(shape, Some(TypeShape::United)) };
+            assert!(in_parts, "{shape:?}");
+        }
+    }
+
+    /// A clipping group of one path in a compound path gives the path the effect that reshapes the group. One with more
+    /// objects stays whole, with a warning, as each would have the effect around its own center. An effect that only moves
+    /// them goes to each.
+    #[test]
+    fn an_effect_on_a_clipping_group_in_a_compound_path_reshapes_its_objects_together() {
+        let (inner, plain) = nested_compound_with_effect();
+        let mut path = plain.clone();
+        path.set_clipping_path(true);
+        let mut fill = plain;
+        fill.id = NodeId(921);
+        let group = |children: Vec<Node>| {
+            let children = children.into_iter().map(Arc::new).collect();
+            let mut n = Node::new(NodeId(920), NodeKind::Group { children, clip: true });
+            n.appearance = Appearance { effects: inner.appearance.effects.clone(), ..Appearance::default() }.into();
+            n
+        };
+        let mut reader = Reader::new(&[]);
+        let (kids, clips) = reader.with_grouped_clips(vec![group(vec![path.clone()])], vec![]);
+        let [taken] = kids.as_slice() else { panic!("{kids:?}") };
+        assert!(is_path(taken) && clips.is_empty() && reader.warnings.is_empty(), "{kids:?} {clips:?} {:?}", reader.warnings);
+        assert_eq!(taken.appearance.effects, inner.appearance.effects);
+
+        reader.clip_fills.insert(fill.id);
+        let moved = group(vec![path, fill]);
+        let mut scaled = moved.clone();
+        scaled.appearance.effects[0].params = serde_json::json!({"scaleH": 50});
+        let before = reader.nodes;
+        let (kids, _) = reader.with_grouped_clips(vec![moved.clone()], vec![]);
+        let effects: Vec<_> = kids.iter().map(|n| n.appearance.effects.as_slice()).collect();
+        assert_eq!(effects, [inner.appearance.effects.as_slice(); 2]);
+        assert_eq!((reader.nodes - before, reader.warnings.len()), (2, 0));
+        // Two copies of the effect are past the limit of objects.
+        let mut full = Reader::new(&[]);
+        full.clip_fills.insert(NodeId(921));
+        full.nodes = MAX_NODES - 1;
+        assert_eq!(full.with_grouped_clips(vec![moved], vec![]).0.len(), 1);
+        assert_eq!((full.nodes, full.warnings.as_slice()), (MAX_NODES - 1, [GROUP_EFFECTS_NOT_COPIED.to_string()].as_slice()));
+        let (kids, _) = reader.with_grouped_clips(vec![scaled], vec![]);
+        assert!(matches!(kids.as_slice(), [n] if matches!(n.kind, NodeKind::Group { clip: true, .. })), "{kids:?}");
+        assert_eq!(reader.warnings, [GROUP_NOT_CLIPPED]);
+    }
+
+    /// A clipping group of one path in a compound path, or a plain group that holds it, stays whole where a part of it wasn't
+    /// read. So does the group that stands for the type of a drawn look.
+    #[test]
+    fn a_group_in_a_compound_path_stays_whole_with_unread_parts_or_as_a_look_slot() {
+        let (_, mut path) = nested_compound_with_effect();
+        path.set_clipping_path(true);
+        let clip = Node::new(NodeId(920), NodeKind::Group { children: vec![Arc::new(path)], clip: true });
+        let plain = Node::group(NodeId(922), vec![Arc::new(clip.clone())]);
+        let mut slot = plain.clone();
+        slot.name = Some(super::super::document::LOOK_SLOT.into());
+        let cases = [(&clip, None, true), (&clip, Some(903), false), (&plain, None, true), (&plain, Some(922), false), (&slot, None, false)];
+        for (i, (group, unread, taken)) in cases.into_iter().enumerate() {
+            let mut reader = Reader::new(&[]);
+            if let Some(id) = unread {
+                reader.unread.push(NodeId(id), vec!["part".into()]);
+            }
+            let (kids, _) = reader.with_grouped_clips(vec![group.clone()], vec![]);
+            assert_eq!(kids.iter().map(is_path).collect::<Vec<_>>(), [taken], "case {i}");
+        }
+    }
+
+    /// The effects of a group count once for each member that gets them, so many of both stay within the limit of objects.
+    /// Members that look alike share them.
+    #[test]
+    fn the_effects_of_a_group_of_many_paths_count_toward_the_objects_read() {
+        let (inner, _) = nested_compound_with_effect();
+        let (members, effects) = (1000, 200);
+        let part = |id| Arc::new(Node::path(NodeId(id), PathData::default(), Default::default()));
+        let clip_group = Node::new(NodeId(5000), NodeKind::Group { children: vec![part(5001)], clip: true });
+        let children = std::iter::once(Arc::new(clip_group)).chain((1..members).map(part)).collect();
+        let mut group = Node::new(NodeId(5002), NodeKind::Group { children, clip: false });
+        group.appearance.effects = vec![inner.appearance.effects[0].clone(); effects];
+        let copies = members as usize * effects;
+        for (read, fits) in [(MAX_NODES - copies, true), (MAX_NODES - copies + 1, false)] {
+            let mut reader = Reader::new(&[]);
+            reader.nodes = read;
+            let (kids, _) = reader.with_grouped_clips(vec![group.clone()], vec![]);
+            assert_eq!((kids.len(), reader.warnings.is_empty()), if fits { (1000, true) } else { (1, false) });
+            assert_eq!(reader.nodes, if fits { MAX_NODES } else { read });
+            if fits {
+                assert_eq!(kids[999].appearance.effects.len(), effects);
+                assert!(kids.windows(2).all(|two| Shared::ptr_eq(&two[0].appearance, &two[1].appearance)));
+            }
+        }
+    }
+
+    /// The path of a clipping group in non-native art is known as such art itself once it leaves the groups. A clipping group
+    /// beside that art isn't part of it.
+    #[test]
+    fn a_path_of_a_clipping_group_stays_known_as_non_native_art() {
+        let part = |id| Arc::new(Node::path(NodeId(id), PathData::default(), Default::default()));
+        let clip_group = |id, path| Node::new(NodeId(id), NodeKind::Group { children: vec![part(path)], clip: true });
+        let art = Node::group(NodeId(10), vec![Arc::new(clip_group(11, 12)), part(13)]);
+        let mut reader = Reader::new(&[]);
+        reader.foreign_groups.insert(art.id, Foreign::Members(None));
+        let (kids, _) = reader.with_grouped_clips(vec![art, clip_group(14, 15)], vec![]);
+        let known = |n: &Node| matches!(reader.foreign_groups.get(&n.id), Some(Foreign::Whole(None)));
+        assert_eq!(kids.iter().map(|n| (n.id.0, known(n))).collect::<Vec<_>>(), [(12, true), (13, true), (15, false)]);
+    }
+
+    #[test]
+    fn mask_ranges_follow_the_members_of_a_replaced_clipping_group() {
+        let part = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let group = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(part(3)), Arc::new(part(4))], clip: true });
+        let mut reader = Reader::new(&[]);
+        reader.clip_fills.insert(NodeId(4));
+        let mask = OpacityMask::new(part(9), true);
+        reader.masked_parts.insert(group.id, vec![(1, mask.clone())]);
+        reader.masked_parts.insert(NodeId(5), vec![(1, mask.clone()), (2, mask)]);
+
+        let (kids, _) = reader.with_grouped_clips(vec![part(1), group, part(5)], vec![]);
+        assert_eq!(kids.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(1), NodeId(3), NodeId(4), NodeId(5)]);
+        assert!(!reader.masked_parts.contains_key(&NodeId(2)));
+        assert_eq!(reader.masked_parts[&NodeId(4)].iter().map(|(count, _)| *count).collect::<Vec<_>>(), [2]);
+        assert_eq!(reader.masked_parts[&NodeId(5)].iter().map(|(count, _)| *count).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    /// Point type that paints nothing.
+    fn mask_type(id: u64) -> Node {
+        let mut n = Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "Hi", Default::default()))));
+        clear_paint(&mut n);
+        n
     }
 
     fn nested_compound_with_effect() -> (Node, Node) {
@@ -7017,7 +8679,8 @@ mod tests {
         let group = Node::group(reader.doc.alloc_id(), vec![Arc::new(path)]);
         reader.foreign_groups.insert(group.id, Foreign::Members(None));
         reader.note_ungrouped(std::slice::from_ref(&group));
-        let mut clip = reader.compound(ungrouped(vec![group]), &GState::default(), false).unwrap();
+        let (paths, _) = reader.ungrouped_members(vec![group]);
+        let mut clip = reader.compound(paths, &GState::default(), false).unwrap();
         let fill = reader.fill_apart(&mut clip).unwrap().unwrap();
         for n in [&clip, &fill] {
             assert!(matches!(reader.foreign_groups.get(&n.id), Some(Foreign::Paint(None))), "{n:?}");

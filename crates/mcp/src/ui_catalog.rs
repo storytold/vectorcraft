@@ -159,7 +159,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} opens the Compare Fonts dialog for the selected text object. {fonts, id?} starts a comparison with 2 to 6 {font, style?} entries and shows copies beside the text on the canvas until one is clicked or the comparison is canceled. If id is omitted, the comparison uses the selected text object. Passing id alone is an error. See text.compareFonts and text.keepFont.",
     ),
-    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
+    (
+        "type.addSessionFonts",
+        "Add Font Files…",
+        "",
+        "{} choose document font files (TTF, OTF, TTC or OTC) in the web app. They are kept in this browser for the next visit and are not sent anywhere; the status line says when the browser could not keep one, which then lasts until the page reloads",
+    ),
+    (
+        "type.addedFonts",
+        "Added Fonts…",
+        "",
+        "{remove?: string} open the list of the font files the browser keeps from Type → Add Font Files and return null. With `remove`, a font's `id` or `all`, start removal without the dialog and return `{background: true, status}`. The status line reports success or failure. In the web app's `addedFonts` dialog, `selected` is a font's `id` or null. Read-only fields are `fonts` (`[{id, name, size}]`), `state` (`reading`, `ready` or `failed`), and `error`. Use Remove for the selected font or Remove All. A removed font stays in use until the page reloads",
+    ),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
@@ -527,7 +538,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.curvatureComb",
         "Show Curvature Comb",
         "",
-        "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, each as long as the curvature there (a radius of 100 screen points gives a 20-point tooth at any zoom), with a line through their tips in the layer color that starts again where the path turns back on itself at a cusp, a straight segment included; about 20,000 teeth at most, fewer per segment on a large selection; a view setting, not saved in the document and not an undo step → true when on",
+        "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, longer where the curvature is greater (on a large path a radius of 100 screen points gives a 20-point tooth; no tooth is longer than 60 screen points or 15% of the longer side of the box round its subpath's anchors and handles at the current zoom), with a line through their tips in the layer color that starts again where the path turns back on itself at a cusp, a straight segment included; about 20,000 teeth at most, so on a large selection a subpath can have 2 teeth per segment, teeth on some of its segments only, or no comb; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
         "view.fontMetricGuides",
@@ -911,6 +922,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Angle Ticks While Rotating",
         "",
         "{} toggle Smart Guides › Angle Ticks While Rotating (the rotationAngleTicks preference); it has no effect while view.smartGuides is off → true when on",
+    ),
+    (
+        "view.smartGuides.rotationTickStep",
+        "Other Angle Tick Step…",
+        "",
+        "{angle?: 1–180} set the degrees between two ticks of Smart Guides › Angle Ticks While Rotating (the rotationTickStep preference, 5 by default); it has no effect while Angle Ticks While Rotating or view.smartGuides is off; omitted reads the step in use → {angle}",
+    ),
+    (
+        "view.smartGuides.rotationShiftStep",
+        "Other Shift Step While Rotating…",
+        "",
+        "{angle?: 1–180} set the degrees a rotation drag with Shift held turns in (the rotationShiftStep preference, 45 by default), with view.smartGuides on or off; omitted reads the step in use → {angle}",
     ),
     (
         "view.smartGuides.rotationLevelGuides",

@@ -71,6 +71,8 @@ impl Session {
         // effects of the instance's fill and stroke draw them.
         vectorcraft_doc::hit::set_instance_row_art(vectorcraft_render::effects::add_instance_row_effects_to_parts);
         vectorcraft_doc::hit::set_instance_reshapes(vectorcraft_render::effects::has_item_geometry);
+        // The 9-slice guides of a symbol place an object with mapped symbols in one piece.
+        vectorcraft_doc::set_draws_mapped_symbols(|doc, n| whole_geometry_work(|| vectorcraft_render::effects::draws_mapped_symbols(doc, n)));
         // Clicks inside a clip group fall in the region its clipping path's effects give it.
         vectorcraft_doc::hit::set_clip_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::reshaped_clip_outline(clip)));
         // Clicks and marquees find paths, compound paths, groups, layers and live objects where their
@@ -1003,14 +1005,17 @@ impl Session {
 
     /// Measure the clipboard's type measured before the fonts last changed, in the fonts now, so
     /// it pastes with the bounds the same type of an open document has. When a panic (a bug)
-    /// stops that, the clipboard stays as it was, counted as measured.
+    /// stops that, the clipboard stays as it was, counted as measured. So does one that no paste
+    /// takes ([`Clipboard::check_mask_copies`]): measuring copies the opacity mask of each object.
     fn measure_clipboard_type(&mut self) {
         // Read before measuring: a change made meanwhile is measured by the next call.
         let now = cmd::fonts::generation();
         if type_is_measured(&self.clipboard, now) {
             return;
         }
-        if let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard)) {
+        if self.clipboard.check_mask_copies(1).is_ok()
+            && let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard))
+        {
             self.clipboard = measured;
         }
         self.clipboard.type_measured.set(now);

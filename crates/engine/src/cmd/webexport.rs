@@ -25,7 +25,7 @@ use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
 
 use super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_or, has_doc, str_param, switch_or, text_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, recorded_switch_or, str_param, switch_or, text_param};
 
 mod markup;
 mod output;
@@ -647,8 +647,10 @@ fn is_builtin(name: &str) -> bool {
 
 /// The settings `p` asks for: its `preset`, one of `presets` (else `base`), with its settings keys.
 fn settings_over(presets: &[WebPreset], base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
-    let start = match p.get("preset").and_then(Value::as_str) {
+    // A saved step with a preset of another type plays without one, as when it was recorded.
+    let start = match p.get("preset").filter(|v| v.is_string() || !(v.is_null() || super::is_reading_saved_step())) {
         Some(name) => {
+            let name = name.as_str().ok_or_else(|| format!("`{key}` must be a string", key = "preset"))?;
             let key = name.trim();
             let preset = presets.iter().find(|q| q.name.eq_ignore_ascii_case(key));
             &preset.ok_or_else(|| format!("unknown preset `{name}` (see webExport.presets.list)"))?.settings
@@ -1516,6 +1518,7 @@ fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, Strin
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const P: &str = "document.exportForWeb.preview";
+    let image = recorded_switch_or(p, "image", false, P)?;
     let settings = s.web_settings(p).map_err(|e| bad(P, e))?;
     let kbps = f64_or(p, "kbps", 56.6);
     if !(kbps.is_finite() && kbps > 0.0) {
@@ -1539,7 +1542,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         out["mappedToTransparent"] = o.mapped.iter().map(|c| json!(hex(*c))).collect();
     }
-    if bool_or(p, "image", false) {
+    if image {
         out["dataBase64"] = json!(vectorcraft_format::base64_encode(&o.bytes));
     }
     Ok(out)
@@ -2042,7 +2045,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     const S: &str = "webExport.settings";
-    let base = if bool_or(p, "reset", false) { WebSettings::default() } else { s.last_web_settings() };
+    let base = if recorded_switch_or(p, "reset", false, S)? { WebSettings::default() } else { s.last_web_settings() };
     let next = s.web_settings_over(&base, p).map_err(|e| bad(S, e))?;
     next.output_settings.check_kept(p).map_err(|e| bad(S, e))?;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
@@ -2076,7 +2079,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let keys = Value::Object(keys);
     let settings = s.web_settings_over(&base, &keys).map_err(|e| bad(S, e))?;
     settings.output_settings.check_kept(&keys).map_err(|e| bad(S, e))?;
-    let name = match str_param(p, "newName").map(str::trim) {
+    let name = match super::recorded_text(p, "newName", S)?.map(str::trim) {
         Some("") => return Err(bad(S, "`newName` is empty")),
         Some(n) if is_builtin(n) || saved_index(&s.prefs.web_export_presets, n).is_some_and(|i| Some(i) != at) => {
             return Err(bad(S, format!("a preset named `{n}` exists")));

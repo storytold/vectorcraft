@@ -145,7 +145,7 @@ fn on_one_line(texts: &[(String, Rect)], left: &str, right: &str) -> bool {
 
 /// Two short rows that belong together share a line in a wide window, and stand one under the other, the first above,
 /// where the dialog has no room for both. A dialog of each source of rows: a command's parameters, an effect's, a
-/// written list, a form's values.
+/// written list.
 #[test]
 fn rows_that_belong_together_share_a_line_with_room_for_both() {
     let mesh = json!({"rows": 4, "cols": 4, "appearance": "flat", "highlight": 100});
@@ -155,13 +155,21 @@ fn rows_that_belong_together_share_a_line_with_room_for_both() {
         ("Transform Each…", "object.transformEach", json!({}), "Transform Objects", "Transform Patterns"),
         ("Rectangular Grid Tool Options", "tool.options", json!({"tool": "rectangularGrid"}), "Width", "Height"),
         ("Dimension Tool Options", "tool.options", json!({"tool": "dimension"}), "Line Weight", "Line Type"),
-        ("Adjust Color Balance…", "ui.colorBalanceDialog", json!({}), "Fill", "Stroke"),
     ] {
         assert!(on_one_line(&texts_at(1200.0, label, command, &params), left, right), "{command}: `{right}` after `{left}` in a wide window");
         let narrow = texts_at(420.0, label, command, &params);
         assert!(!on_one_line(&narrow, left, right), "{command}: `{left}` and `{right}` on a line each in a narrow window");
         let (upper, lower) = (all(&narrow, left), all(&narrow, right));
         assert!(upper.iter().any(|a| lower.iter().any(|b| a.bottom() <= b.top())), "{command}: `{left}` above `{right}`");
+    }
+}
+
+/// Adjust Colors keeps its short check boxes Fill and Stroke on one line, also in a narrow window.
+#[test]
+fn adjust_colors_keeps_fill_and_stroke_on_one_line() {
+    for width in [1200.0, 420.0] {
+        let shown = texts_at(width, "Adjust Color Balance…", "ui.colorBalanceDialog", &json!({}));
+        assert!(on_one_line(&shown, "Fill", "Stroke"), "in a window {width} wide");
     }
 }
 
