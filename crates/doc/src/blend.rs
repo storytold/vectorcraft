@@ -763,15 +763,25 @@ fn added_profile_places(p: f64, next: Option<f64>, per_span: usize, smooth: bool
     places.filter(move |f| !smooth || off_seam_places(*f))
 }
 
-/// How many samples [`PreparedProfile::new`] makes of two profiles without a limit on the places
-/// they are read at.
-fn unlimited_profile_samples(x: &WidthProfile, y: &WidthProfile) -> usize {
+/// How many samples [`PreparedProfile::new`] makes of two profiles, counted without thinning the
+/// places they are read at.
+fn profile_sample_count(x: &WidthProfile, y: &WidthProfile, max_points: Option<usize>) -> usize {
     let (at, smooth) = merged_profile_positions(x, y);
-    let per_span = profile_samples_per_span(None, at.len(), same_profile_positions(x, y));
-    let samples = |(k, &p): (usize, &f64)| {
-        let step = (steps_at(x, p) || steps_at(y, p)) && (!smooth || off_seam_places(p));
-        1 + usize::from(step) + added_profile_places(p, at.get(k + 1).copied(), per_span, smooth).count()
-    };
+    let same_positions = same_profile_positions(x, y);
+    let step = |p: f64| (steps_at(x, p) || steps_at(y, p)) && (!smooth || off_seam_places(p));
+    if let Some(limit) = max_points
+        && !same_positions
+        && at.len() > limit
+    {
+        // Thinning keeps `limit` places, or the ends and every step when those are more, and no
+        // samples fit between that many.
+        let last = at.len() - 1;
+        let stays = |(k, &p): (usize, &f64)| k == 0 || k == last || must_keep_at(x, p) || must_keep_at(y, p);
+        let kept = at.iter().enumerate().filter(|&place| stays(place)).count();
+        return limit.max(kept) + at.iter().filter(|&&p| step(p)).count();
+    }
+    let per_span = profile_samples_per_span(max_points, at.len(), same_positions);
+    let samples = |(k, &p): (usize, &f64)| 1 + usize::from(step(p)) + added_profile_places(p, at.get(k + 1).copied(), per_span, smooth).count();
     at.iter().enumerate().map(samples).sum()
 }
 
@@ -2119,39 +2129,91 @@ fn grow_by(sp: &mut SubPath, n: usize, given: Option<&[u32]>) -> Vec<u32> {
     };
     let parts: Vec<usize> = match given.filter(|g| fits(g)) {
         Some(given) => given.iter().map(|&k| k as usize).collect(),
-        None => {
-            let mut parts = vec![1usize; lens.len()];
-            // Each segment's part length, negated so the longest is the least.
-            let mut longest = Vec::with_capacity(lens.len());
-            for _ in 0..added {
-                longest.clear();
-                longest.extend(lens.iter().zip(&parts).map(|(l, &k)| -(l / k as f64)));
-                let seg = first_near_least(&longest).unwrap_or(0);
-                if let Some(k) = parts.get_mut(seg) {
-                    *k += 1;
-                }
-            }
-            parts
-        }
+        None => equal_parts(&lens, added, || ()),
     };
-    // Split from the last segment back, so the segments before keep their indices. Each split
-    // cuts the first of `left` equal lengths off what remains of the segment.
-    for (seg, &k) in parts.iter().enumerate().rev() {
+    split_segments(sp, &lens, &parts);
+    parts.into_iter().map(|k| u32::try_from(k).unwrap_or(u32::MAX)).collect()
+}
+
+/// How many parts [`grow_by`] splits each segment into to add `added` anchors, given the segments'
+/// lengths `lens`, finite and not negative. `compare` runs for each comparison of two part lengths:
+/// each anchor takes about two for each time the number of segments halves.
+fn equal_parts(lens: &[f64], added: usize, mut compare: impl FnMut()) -> Vec<usize> {
+    let mut parts = vec![1usize; lens.len()];
+    if lens.is_empty() {
+        return parts;
+    }
+    // A binary tree in one list: entry `i` holds the longest part under entries `2 * i` and
+    // `2 * i + 1`, and entry `leaves + seg` the part length of segment `seg`. Entries past the last
+    // segment are shorter than any part.
+    let leaves = lens.len().next_power_of_two();
+    let mut longest = vec![-1.0f64; leaves.saturating_mul(2)];
+    for (leaf, &len) in longest.iter_mut().skip(leaves).zip(lens) {
+        *leaf = len;
+    }
+    for i in (1..leaves).rev() {
+        longest[i] = longest[2 * i].max(longest[2 * i + 1]);
+    }
+    for _ in 0..added {
+        let top = longest[1];
+        let mut at = 1;
+        while at < leaves {
+            compare();
+            // The first half that holds a part tied with the longest.
+            at = if clearly_above(-longest[2 * at], -top) { 2 * at + 1 } else { 2 * at };
+        }
+        let seg = at - leaves;
+        parts[seg] += 1;
+        longest[at] = lens[seg] / parts[seg] as f64;
+        while at > 1 {
+            compare();
+            at /= 2;
+            longest[at] = longest[2 * at].max(longest[2 * at + 1]);
+        }
+    }
+    parts
+}
+
+/// Split each segment of `sp` into as many parts of equal length as `parts` lists for it. A segment
+/// whose length in `lens` is 0 is split at equal parameter steps.
+fn split_segments(sp: &mut SubPath, lens: &[f64], parts: &[usize]) {
+    let Some(first) = sp.anchors.first().copied() else { return };
+    let total = parts.iter().copied().fold(1, usize::saturating_add);
+    let mut split: Vec<Anchor> = Vec::with_capacity(total);
+    let mut from = first;
+    for (seg, (&len, &k)) in lens.iter().zip(parts).enumerate() {
+        // The last segment of a closed subpath ends at the first anchor.
+        let to = sp.anchors.get(seg + 1).copied().unwrap_or(first);
+        if k < 2 {
+            split.push(std::mem::replace(&mut from, to));
+            continue;
+        }
+        // What remains of the segment: each split cuts the first of `left` equal lengths off it.
+        let mut rest = SubPath::new(vec![from, to], false);
         for left in (2..=k).rev() {
-            let at = seg + k - left;
             let mut t = 1.0 / left as f64;
-            if lens[seg] > 0.0 {
-                let c = sp.segment(at);
+            if len > 0.0 {
+                let c = rest.segment(0);
                 let acc = arclen_accuracy(c);
                 let cut = c.inv_arclen(c.arclen(acc) / left as f64, acc);
                 if cut.is_finite() && cut > 0.0 && cut < 1.0 {
                     t = cut;
                 }
             }
-            sp.insert_anchor(at, t);
+            rest.insert_anchor(0, t);
+            split.push(rest.anchors.remove(0));
         }
+        split.push(rest.anchors[0]);
+        from = rest.anchors[1];
     }
-    parts.into_iter().map(|k| u32::try_from(k).unwrap_or(u32::MAX)).collect()
+    if sp.closed {
+        if let Some(start) = split.first_mut() {
+            start.h_in = from.h_in;
+        }
+    } else {
+        split.push(from);
+    }
+    sp.anchors = split.into();
 }
 
 /// Run open subpath `open` from its end nearer the start of `closed`, each measured within its
@@ -4754,7 +4816,7 @@ fn effects_weight(effects: &[crate::Effect]) -> usize {
 }
 
 /// The appearance rows and their owned lists copied or interpolated for each member pair.
-pub(crate) fn appearance_weight(a: &Appearance) -> usize {
+pub fn appearance_weight(a: &Appearance) -> usize {
     a.items
         .iter()
         .map(|item| {
@@ -4967,13 +5029,13 @@ fn fan_out(n: &Node) -> usize {
     }
 }
 
-/// How many segments [`grow_by`] may compare to prepare the shared members of two keys, besides those
-/// of the pair that compares the most, which a blend of those two objects alone compares too.
+/// The most growth ([`PairGrowth::work`]) of the shared members of two keys together, besides that of
+/// the pair that grows the most, which a blend of those two objects alone has too.
 const MAX_SHARED_GROWTH: usize = 50_000_000;
 
 /// Whether the steps between keys `a` and `b`, paired as `pairs` says, are small enough to share
 /// members: a step weighs no more than [`shared_weight_limit`], counting the anchors its paths gain
-/// ([`PairGrowth`]), and preparing the paths compares no more segments than [`MAX_SHARED_GROWTH`].
+/// ([`PairGrowth`]), and the paths grow by no more than [`MAX_SHARED_GROWTH`].
 fn sharing_fits(a: &Node, b: &Node, pairs: &MemberPairs) -> bool {
     let (weight, limit) = (step_weight(a, b, pairs), shared_weight_limit(a, b));
     if weight > limit {
@@ -4995,8 +5057,8 @@ struct PairGrowth {
     /// Anchors the steps hold beyond those of the two members, as when an open contour runs out
     /// and back to pair with a closed one.
     anchors: usize,
-    /// Segments [`grow_by`] compares to give paired contours as many anchors as each other: every
-    /// segment of the shorter one for each anchor it gains.
+    /// How much paired contours grow to have as many anchors as each other ([`grow_by`]): the segments
+    /// of the shorter one times the anchors it gains.
     work: usize,
     /// The largest share of `work` from one pair.
     largest: usize,
@@ -8677,36 +8739,6 @@ fn profile_tuple_weight(tuples: usize) -> usize {
     tuples.saturating_sub(2 * MAX_BLEND_PROFILE_POINTS) / 32
 }
 
-/// Mandatory step-knot tuple count for `p` when shifted/thinned, matching `must_keep_at` (both
-/// coincident steps `<= 1e-12` and close step pairs `<= 1e-9`).
-fn profile_step_tuples(p: &WidthProfile) -> usize {
-    let pts = &p.points;
-    let mut n = 0usize;
-    let mut i = 0;
-    while i < pts.len() {
-        let mut end = i;
-        while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
-            end += 1;
-        }
-        if end > i {
-            // Count each distinct position (`<= 1e-12`) in the cluster, emitting 2 tuples where
-            // knots are coincident at the same position.
-            let mut k = i;
-            while k <= end {
-                let t = pts[k].0;
-                let mut m = k + 1;
-                while m <= end && (pts[m].0 - t).abs() <= 1e-12 {
-                    m += 1;
-                }
-                n += if m - k > 1 { 2 } else { 1 };
-                k = m;
-            }
-        }
-        i = end + 1;
-    }
-    n
-}
-
 /// Whether two width profiles of `points` points together are too short to pass the free tuples,
 /// even with 8 samples from each place to the next and a place at either end for a key without a
 /// profile.
@@ -8743,29 +8775,22 @@ fn profile_weight(
             None => {}
         }
         let sum = nx.saturating_add(ny);
-        let sampled = sum.saturating_add(2).saturating_mul(8);
         if sum == 0 || (alone && profiles_cost_nothing(sum)) {
             return 0;
         }
+        if let Some(profile) = prepared.get(row).and_then(Option::as_ref) {
+            return profile.samples.len();
+        }
         let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
         let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
-        let thinned = (xs - ys).abs() > 1e-12 && closure.0 != StrokeClosure::Mixed && closure.1 != StrokeClosure::Mixed;
-        // Thinned profiles get added samples only while they fit MAX_BLEND_PROFILE_POINTS.
-        if !thinned {
-            if let Some(profile) = prepared.get(row).and_then(Option::as_ref) {
-                return profile.samples.len();
-            }
-            let uniform = uniform_profile();
-            return unlimited_profile_samples(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform));
+        let uniform = uniform_profile();
+        if (xs - ys).abs() <= 1e-12 || closure.0 == StrokeClosure::Mixed || closure.1 == StrokeClosure::Mixed {
+            return profile_sample_count(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform), None);
         }
-        let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
-        // Shifting adds up to 31 cut samples, the unused 256-point budget, and four seam
-        // points per profile. Each added position can emit two tuples and survive thinning.
-        let added = |n: usize, start: f64| if n == 0 || start == 0.0 { 0 } else { 2 * (31 + 256usize.saturating_sub(n) + 4) };
-        let extra = added(nx, xs).saturating_add(added(ny, ys));
-        let most = mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS).saturating_add(extra);
-        let cap = if sum <= 2 * MAX_BLEND_PROFILE_POINTS { 2 * MAX_BLEND_PROFILE_POINTS } else { sum.saturating_mul(2) };
-        most.min(sampled.saturating_add(extra)).min(cap.saturating_add(extra))
+        // Profiles with different starts are shifted and thinned ([`prepare_stroke_profile`]).
+        let shifted = |s: &StrokeLayer, start: f64| s.profile.as_ref().map(|p| p.shifted_by(start));
+        let (xp, yp) = (shifted(x, xs), shifted(y, ys));
+        profile_sample_count(xp.as_ref().unwrap_or(&uniform), yp.as_ref().unwrap_or(&uniform), Some(MAX_BLEND_PROFILE_POINTS))
     };
     if appearance_stacks_match(a, b) {
         a.items
@@ -8946,7 +8971,7 @@ fn scaled_profile_weight(a: &Node, b: &Node, cut: (bool, bool)) -> usize {
     let sampled = |x: Option<&StrokeLayer>, y: Option<&StrokeLayer>| {
         let points = turned(x, closure.0, cut.0).saturating_add(turned(y, closure.1, cut.1));
         // At most 8 samples from each place to the next, as many as fit 4096, and a second one at
-        // each step ([`unlimited_profile_samples`]).
+        // each step ([`profile_sample_count`]).
         points.saturating_mul(8).min(points.max(4096).saturating_add(points / 2))
     };
     let turned = if appearance_stacks_match(&a.appearance, &b.appearance) {
@@ -9167,6 +9192,14 @@ fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rai
             });
             found
         })
+}
+
+/// The pairs of neighboring `keys` that [`blend_steps`] can prepare whole to count the steps between
+/// them: those with steps to make whose width profiles can cost a step more or less once turned.
+pub fn pairs_prepared_to_count<'a>(keys: &'a [Arc<Node>], spec: &BlendSpec) -> Vec<(&'a Node, &'a Node)> {
+    let steps = requested_steps(keys, spec, Rail::new(keys, spec).as_ref(), None);
+    let pairs = keys.iter().zip(keys.iter().skip(1)).zip(steps);
+    pairs.filter(|((a, b), n)| *n > 0 && turning_can_cost(a, b)).map(|((a, b), _)| (&**a, &**b)).collect()
 }
 
 /// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
@@ -14514,6 +14547,57 @@ mod tests {
         assert_eq!(sp.anchors.len(), 5);
         for anchor in sp.anchors.iter().skip(1).take(2) {
             assert!(anchor.p.x > 0.0 && anchor.p.x < 10.0, "new anchor at x = {}", anchor.p.x);
+        }
+    }
+
+    /// Each new anchor goes to the first segment whose parts are longest or tied with them, as a search
+    /// through every segment finds it.
+    #[test]
+    fn segments_are_split_into_the_parts_a_full_search_gives() {
+        let searched = |lens: &[f64], added: usize| {
+            let mut parts = vec![1usize; lens.len()];
+            for _ in 0..added {
+                let least: Vec<f64> = lens.iter().zip(&parts).map(|(l, &k)| -(l / k as f64)).collect();
+                parts[first_near_least(&least).unwrap()] += 1;
+            }
+            parts
+        };
+        let mixed: Vec<f64> = (0..37u32).map(|i| f64::from((i * 29) % 11)).collect();
+        let near: Vec<f64> = (0..9u32).map(|i| 100.0 + f64::from(i) * 4e-5).collect();
+        for lens in [vec![5.0], vec![0.0; 6], vec![7.0; 5], mixed, near, vec![1e300, 1.0, 0.0]] {
+            for added in [1, 8, 300] {
+                assert_eq!(equal_parts(&lens, added, || ()), searched(&lens, added), "{added} anchors for {lens:?}");
+            }
+        }
+        assert_eq!(equal_parts(&[3.0, 1.0, 2.0], 4, || ()), [4, 1, 2]);
+    }
+
+    /// The comparisons for each new anchor follow the depth of the tree of part lengths, 12 levels for
+    /// 4,096 segments, and not the number of segments.
+    #[test]
+    fn a_dense_contour_grows_without_comparing_every_segment_for_each_anchor() {
+        let lens: Vec<f64> = (0..4_096u32).map(|i| f64::from(i % 17 + 1)).collect();
+        let mut compared = 0usize;
+        let parts = equal_parts(&lens, 20_000, || compared += 1);
+        assert_eq!((parts.iter().sum::<usize>(), compared), (4_096 + 20_000, 20_000 * 2 * 12));
+    }
+
+    /// A closed curve keeps its own anchors and shape when each of its segments is split: the parts
+    /// before and after its first anchor get that anchor's shortened handles.
+    #[test]
+    fn a_closed_curve_keeps_its_shape_when_every_segment_is_split() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)).subpaths[0].clone();
+        let n = circle.anchors.len();
+        let mut grown = circle.clone();
+        assert_eq!(grow_by(&mut grown, 3 * n, None), vec![3; n]);
+        assert_eq!((grown.anchors.len(), grown.closed), (3 * n, true));
+        for (i, a) in circle.anchors.iter().enumerate() {
+            let b = grown.anchors[3 * i];
+            assert_eq!((b.p, b.kind), (a.p, a.kind));
+            for (whole, part) in [(a.h_in - a.p, b.h_in - b.p), (a.h_out - a.p, b.h_out - b.p)] {
+                assert!((whole.hypot() / part.hypot() - 3.0).abs() < 0.2, "the handles of anchor {i}: {whole:?}, {part:?}");
+                assert!(whole.cross(part).abs() < 1e-6, "the handles of anchor {i} keep their direction");
+            }
         }
     }
 
@@ -19950,6 +20034,53 @@ mod tests {
         assert_eq!(blend_steps(&keys, &spec), vec![1000.min(MAX_BLEND_STEPS / cost)]);
     }
 
+    /// Compound shapes with 512 width steps and a stroke that starts elsewhere get thinned profiles
+    /// within the points that cost nothing, so 100 pairs keep all 1,000 steps each.
+    #[test]
+    fn thinned_profiles_of_compound_shapes_keep_every_step() {
+        let at = |i: usize| (i as f64 + 0.5) / 512.0;
+        let stepped = WidthProfile { points: (0..512).flat_map(|i| [(at(i), 0.25, 0.25), (at(i), 1.0, 1.0)]).collect() };
+        let key = |i: usize| {
+            let x = 100.0 * i as f64;
+            let mut shape = compound_shape_of(vec![(filled_square(x, 0.0, 40.0), ShapeMode::Add)], Color::BLACK);
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+            if i.is_multiple_of(2) {
+                let stroke = appearance.stroke_mut().unwrap();
+                stroke.profile = Some(stepped.clone());
+                stroke.profile_start = 0.3;
+            }
+            shape.appearance = appearance.into();
+            Arc::new(shape)
+        };
+        let keys: Vec<Arc<Node>> = (0..=100).map(key).collect();
+        let step = Lerp::new(&keys[0], &keys[1], (None, None)).at(0.5);
+        let points = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        assert!(points > 2 * 512, "every width step is kept: {points}");
+        assert_eq!(profile_tuple_weight(points), 0);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
+        assert_eq!(blend_steps(&keys, &spec), vec![1000; 100]);
+    }
+
+    /// The samples of two profiles are counted as they are made, with and without a limit on the places
+    /// they are read at.
+    #[test]
+    fn profile_samples_are_counted_as_they_are_made() {
+        let zigzag = zigzag_profile(700);
+        let near: Vec<_> = (0..600).map(|i| (0.2 + f64::from(i) * 5e-10, 1.0 + f64::from(i % 2), 1.0)).collect();
+        let near = WidthProfile { points: near };
+        let steps = |n: u32| WidthProfile { points: (0..n).flat_map(|i| [0.25, 1.0].map(|w| (f64::from(i) / f64::from(n), w, w))).collect() };
+        let pairs =
+            [(zigzag.clone(), zigzag_profile(101)), (zigzag.clone(), zigzag), (near, steps(3)), (steps(400), steps(700)), (steps(20), steps(30))];
+        for (i, (x, y)) in pairs.iter().enumerate() {
+            for limit in [None, Some(MAX_BLEND_PROFILE_POINTS)] {
+                for (x, y) in [(x.clone(), y.clone()), (x.shifted_by(0.3), y.clone())] {
+                    let made = PreparedProfile::new(Some(&x), Some(&y), limit).samples.len();
+                    assert_eq!(profile_sample_count(&x, &y, limit), made, "pair {i} with limit {limit:?}");
+                }
+            }
+        }
+    }
+
     /// A dormant stroke on an open path follows the closed area when it pairs with a compound shape.
     #[test]
     fn compound_shape_step_budget_closes_the_wrapped_paths_own_stroke() {
@@ -20527,7 +20658,7 @@ mod tests {
     }
 
     /// Sharing a path that has many more anchors than each of several detailed members is left out
-    /// when it would take too many segment comparisons to give them as many.
+    /// when the members would grow too much to have as many.
     #[test]
     fn shared_paths_limit_the_work_of_matching_anchor_counts() {
         let two = |n| group_of(vec![zigzag(0.0, n), zigzag(0.0, n)]);
