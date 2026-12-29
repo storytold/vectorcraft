@@ -630,9 +630,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
   installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart or just touch, dark on a
-  light background or light on a dark one, or both in one image. Upright outlined letters united into one contour are read when
+  light background or light on a dark one, or both in one image. Outlined letters united into one contour are read when
   they overlap a little. The scan mode on the canvas is done
-  ([#14184](https://github.com/storytold/vectorcraft/pull/14184)). United outlines that are turned, deeply overlapping letters,
+  ([#14184](https://github.com/storytold/vectorcraft/pull/14184)). Deeply overlapping letters,
   Japanese glyphs whose parts are separate paths,
   compound outlined words in the panel's list, and near matches of outlines against
   installed fonts that are not loaded in the panel's list remain.

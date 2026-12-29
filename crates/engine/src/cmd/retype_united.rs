@@ -6,16 +6,21 @@
 //! Outlines have no pixels to blur them, so their letters must lie closer to the glyphs than traced ones
 //! ([`TOLERANCE`]) when the command is given no tolerance. A piece of ink that a glyph fits whole is
 //! never cut. A shape stays an outline when it reads as one glyph repeated, or without any letter or
-//! digit that is more than a bar: borders, chains and dots are drawn that way too. These rules are
-//! VectorCraft's own.
+//! digit that is more than a bar: borders, chains and dots are drawn that way too.
+//!
+//! A shape that does not read level is read again at the turn its straight edges give ([`turns`]).
+//! These rules are VectorCraft's own.
 
+use std::cell::LazyCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use craft_pathops as po;
-use kurbo::{BezPath, PathEl, Shape};
+use kurbo::{Affine, BezPath, PathEl, PathSeg, Shape};
 use vectorcraft_doc::{Appearance, NodeId};
 use vectorcraft_text::FontFace;
 use vectorcraft_text::retype::{GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, RetypeIndex, is_plain, near_key, shape_key};
@@ -38,6 +43,12 @@ const MAX_TOTAL_ELEMENTS: usize = 1 << 18;
 /// Two letters whose glyph has sizes this close, as a share of the size, are one glyph repeated.
 const SAME_SIZE: f64 = 0.05;
 
+/// The directions, over a quarter turn, that [`tilt`] sorts the straight edges of a shape into.
+const DIRECTIONS: usize = 360;
+
+/// The most turns [`turns`] gives.
+const MAX_TURNS: usize = 2;
+
 /// A letter's ink and the glyphs it matches.
 type Letter = (BezPath, Vec<GlyphMatch>);
 
@@ -58,6 +69,26 @@ impl United {
     pub(super) fn into_touching(self) -> Option<Touching> {
         let face = self.letters.first()?.1.first()?.face.id();
         Some(Touching::new(self.piece, self.letters, face))
+    }
+
+    /// How far the letters are from their closest glyphs, on average.
+    fn distance(&self) -> f64 {
+        let closest = self.letters.iter().map(|(_, ms)| ms.iter().map(|m| m.residual).fold(f64::INFINITY, f64::min));
+        closest.sum::<f64>() / self.letters.len().max(1) as f64
+    }
+
+    /// The letters of shape number `piece`, read with its turn `turn` taken back, where the shape has them.
+    fn turned(mut self, piece: usize, turn: f64) -> Self {
+        let back = Affine::rotate(turn);
+        for (path, matches) in &mut self.letters {
+            path.apply_affine(back);
+            for m in matches {
+                m.angle = (m.angle + turn + PI).rem_euclid(TAU) - PI;
+                m.origin = back * m.origin;
+            }
+        }
+        self.piece = piece;
+        self
     }
 
     /// The font to set the letters in: of those they all fit, the one with the most of `votes`
@@ -123,10 +154,135 @@ struct Joined {
 /// The shapes of `s` that match nothing and read as united letters, and whether a limit left some
 /// unread. If `room` has no cuttable parts or extra piece slots, eligible shapes count as unread.
 /// With `any_paint`, shapes with a stroke and those that keep their outline are read too. `faces`
-/// supplies the fonts, compared [`MAX_FACES`] at a time.
+/// supplies the fonts, compared [`MAX_FACES`] at a time. A shape that does not read level is read at each
+/// of its [`turns`], and keeps the reading whose letters lie closest to their glyphs.
 pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<(Vec<United>, bool)> {
     #[cfg(test)]
     super::reading_starts();
+    if s.tolerance.is_nan() || s.tolerance <= 0.0 || room.pieces == 0 || room.parts == 0 {
+        return read_level(s, room, any_paint, faces);
+    }
+    let faces = LazyCell::new(faces);
+    let (mut out, mut limited) = read_level(s, room, any_paint, || faces.to_vec())?;
+    // Only the readings kept take places of the command's pieces.
+    let left = room.pieces;
+    let level: HashSet<usize> = out.iter().map(|u| u.piece).collect();
+    let mut closest: HashMap<usize, United> = HashMap::new();
+    // The shapes read at a turn, and whether a limit cut those readings short.
+    let (mut tried, mut short) = (HashSet::new(), false);
+    for nth in 0..MAX_TURNS {
+        vectorcraft_doc::cancel::check()?;
+        let (at, pieces) = turned_pieces(s, any_paint, &level, nth);
+        if pieces.is_empty() {
+            break;
+        }
+        tried.extend(at.iter().map(|(piece, _)| *piece));
+        if room.parts == 0 {
+            short = true;
+            break;
+        }
+        let fitted: Vec<touching::Fitted> = vec![vec![]; pieces.len()];
+        room.pieces = MAX_PIECES;
+        let (read, cut) = read_level(&Search { pieces: &pieces, fitted: &fitted, ..*s }, room, any_paint, || faces.to_vec())?;
+        short |= cut;
+        for united in read {
+            if let Some(&(piece, turn)) = at.get(united.piece) {
+                keep_closest(&mut closest, united.turned(piece, turn));
+            }
+        }
+    }
+    // With `any_paint` the limit may have left fonts out that a shape read has too.
+    limited |= short && (any_paint || tried.iter().any(|piece| !closest.contains_key(piece)));
+    room.pieces = left;
+    let mut turned: Vec<United> = closest.into_values().collect();
+    turned.sort_by_key(|u| u.piece);
+    for united in turned {
+        match room.pieces.checked_sub(united.letters.len().saturating_sub(1)) {
+            Some(left) => {
+                room.pieces = left;
+                out.push(united);
+            }
+            None => limited = true,
+        }
+    }
+    out.sort_by_key(|u| u.piece);
+    Ok((out, limited))
+}
+
+/// Puts `united` in `closest`, by its shape, unless the reading of the shape there is as close to its glyphs.
+fn keep_closest(closest: &mut HashMap<usize, United>, united: United) {
+    match closest.entry(united.piece) {
+        Entry::Occupied(mut kept) => {
+            if united.distance() < kept.get().distance() {
+                kept.insert(united);
+            }
+        }
+        Entry::Vacant(free) => {
+            free.insert(united);
+        }
+    }
+}
+
+/// The shapes of `s` that [`read_level`] looks for united letters in and that are not in `read`, each with the
+/// `nth` of its [`turns`] taken back, and the number and that turn of each. Shapes past the limits of
+/// [`shapes`] are left out, as that reading leaves them out.
+fn turned_pieces(s: &Search, any_paint: bool, read: &HashSet<usize>, nth: usize) -> (Vec<(usize, f64)>, Vec<Piece>) {
+    let mut elements = MAX_TOTAL_ELEMENTS;
+    let turned = eligible_shapes(s, any_paint).filter(|(piece, _)| !read.contains(piece)).filter_map(|(piece, pc)| {
+        let count = pc.path.elements().len();
+        if count > MAX_SPLIT_ELEMENTS {
+            return None;
+        }
+        elements = elements.checked_sub(count)?;
+        let turn = *turns(&pc.path).get(nth)?;
+        Some(((piece, turn), Piece { path: touching::level(&pc.path, turn), ..pc.clone() }))
+    });
+    turned.unzip()
+}
+
+/// The turns, radians, that the row of letters in the shape `path` may have besides level: with its [`tilt`]
+/// taken back, the row runs along the longer side of the shape's box, one way or the other.
+fn turns(path: &BezPath) -> Vec<f64> {
+    let tilt = tilt(path);
+    let b = touching::level(path, tilt).bounding_box();
+    let turns = if b.width() >= b.height() { [tilt, tilt + PI] } else { [tilt - FRAC_PI_2, tilt + FRAC_PI_2] };
+    turns.into_iter().filter(|t| t.abs() > touching::ASKEW).collect()
+}
+
+/// How far, radians, the straight edges of `path` are turned from level or upright, within an eighth of a turn
+/// either way: the direction, over a quarter turn, that half their length at least shares. 0 when there is none.
+fn tilt(path: &BezPath) -> f64 {
+    // The length of the edges in each direction, and that length times how far past the direction each edge is.
+    let mut found = [(0.0f64, 0.0f64); DIRECTIONS];
+    let mut total = 0.0;
+    for edge in path.segments() {
+        let PathSeg::Line(line) = edge else { continue };
+        let along = line.p1 - line.p0;
+        let length = along.hypot();
+        if !(length.is_finite() && length > 0.0) {
+            continue;
+        }
+        let at = along.atan2().rem_euclid(FRAC_PI_2) / FRAC_PI_2 * DIRECTIONS as f64;
+        let direction = (at as usize).min(DIRECTIONS - 1);
+        found[direction].0 += length;
+        found[direction].1 += length * (at - direction as f64);
+        total += length;
+    }
+    // Edges on both sides of a direction's end share it with those of the directions next to it.
+    let around = |k: usize| {
+        let near = [(k + DIRECTIONS - 1, -1.0), (k, 0.0), (k + 1, 1.0)].map(|(i, step)| (found[i % DIRECTIONS], step));
+        let length: f64 = near.iter().map(|((length, _), _)| length).sum();
+        let past: f64 = near.iter().map(|((length, past), step)| past + length * step).sum();
+        (length, past)
+    };
+    let most = (0..DIRECTIONS).map(|k| (k, around(k))).max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
+    let Some((k, (length, past))) = most.filter(|(_, (length, _))| *length > 0.0 && 2.0 * length >= total) else { return 0.0 };
+    let angle = (k as f64 + past / length) / DIRECTIONS as f64 * FRAC_PI_2;
+    if angle > FRAC_PI_4 { angle - FRAC_PI_2 } else { angle }
+}
+
+/// [`read`] of the shapes as they lie: only a row of letters turned by at most [`touching::ASKEW`] is read.
+fn read_level(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<(Vec<United>, bool)> {
     // A letter cut from its neighbor is never exactly a glyph.
     if s.tolerance.is_nan() || s.tolerance <= 0.0 {
         return Ok((vec![], false));

@@ -74,6 +74,58 @@ fn letters_united_into_one_contour_are_read() {
 }
 
 #[test]
+fn a_turned_shape_reads_at_its_turn() {
+    use std::f64::consts::FRAC_PI_2;
+
+    let level = touching("do", 36.0);
+    let (level_read, _) = read_paths(std::slice::from_ref(&level), TOLERANCE, &mut Room::new(1));
+    for turn in [0.5, -0.6, 1.2, FRAC_PI_2, -FRAC_PI_2, 2.6, -2.8] {
+        let moved = Affine::translate((300.0, 200.0)) * Affine::rotate(turn);
+        let (read, limited) = read_paths(&[moved * level.clone()], TOLERANCE, &mut Room::new(1));
+        assert_eq!((texts(&read), limited), (vec![(0, "do".to_string())], false), "turned {turn}");
+        for ((path, ms), (level_path, level_ms)) in read[0].letters.iter().zip(&level_read[0].letters) {
+            assert!((ms[0].angle - turn).abs() < 0.03, "turned {turn}: {}", ms[0].angle);
+            assert!(ms[0].origin.distance(moved * level_ms[0].origin) < 1.0, "turned {turn}: {:?}", ms[0].origin);
+            let (b, wanted) = (path.bounding_box(), (moved * level_path.clone()).bounding_box());
+            assert!(b.center().distance(wanted.center()) < 1.0, "turned {turn}: the ink {b:?} for {wanted:?}");
+        }
+    }
+}
+
+#[test]
+fn a_shape_is_turned_as_its_straight_edges_are() {
+    let bar = Rect::new(0.0, 0.0, 60.0, 10.0).to_path(0.0);
+    let thousandths = |turns: Vec<f64>| turns.iter().map(|t| (t * 1e3).round()).collect::<Vec<_>>();
+    let turned = |turn: f64| thousandths(super::turns(&(Affine::rotate(turn) * bar.clone())));
+    // Each may read one way or the other. A level bar, or one a little askew, is read as it lies already.
+    assert_eq!([turned(0.0), turned(0.05)], [[3142.0], [3192.0]]);
+    assert_eq!([turned(0.3), turned(0.7), turned(-0.4)], [[300.0, 3442.0], [700.0, 3842.0], [-400.0, 2742.0]]);
+    assert_eq!(turned(std::f64::consts::FRAC_PI_2), [-1571.0, 1571.0]);
+    let oval = Affine::rotate(0.5) * Affine::scale_non_uniform(4.0, 1.0) * Circle::new((0.0, 0.0), 10.0).to_path(0.01);
+    assert_eq!(thousandths(super::turns(&oval)), [3142.0], "no straight edge gives its turn");
+}
+
+#[test]
+fn turned_readings_that_are_not_kept_take_no_places() {
+    let down = Affine::rotate(2.6) * touching("bod", 24.0);
+    let up = Affine::rotate(-std::f64::consts::FRAC_PI_2) * touching("do", 36.0);
+    // Room for the letters past the first of each shape.
+    let mut room = Room::new(MAX_PIECES - 3);
+    let (read, limited) = read_paths(&[down.clone(), up.clone()], TOLERANCE, &mut room);
+    assert_eq!((texts(&read), limited, room.pieces), (vec![(0, "bod".to_string()), (1, "do".to_string())], false, 0));
+    let mut room = Room::new(MAX_PIECES - 2);
+    let (read, limited) = read_paths(&[down, up.clone()], TOLERANCE, &mut room);
+    assert_eq!((texts(&read), limited, room.pieces), (vec![(0, "bod".to_string())], true, 0));
+    // A shape that is read is not reported as cut short, also when no part is left to read it the other way.
+    for parts in 1..=4 {
+        let mut room = Room::new(1);
+        room.parts = parts;
+        let (read, limited) = read_paths(std::slice::from_ref(&up), TOLERANCE, &mut room);
+        assert_eq!(limited, read.is_empty(), "{parts} parts: {:?}", texts(&read));
+    }
+}
+
+#[test]
 fn a_shape_with_a_gap_reads_when_all_its_ink_does() {
     let two = touching("do", 36.0);
     assert_eq!(text(beside(&two, &glyph('n', 36.0), 3.0)).as_deref(), Some("don"));
