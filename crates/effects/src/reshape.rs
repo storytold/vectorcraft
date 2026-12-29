@@ -1207,6 +1207,47 @@ impl Drop for OutlinedMembers {
 }
 
 thread_local! {
+    /// Does an effect that moves no whole symbol instance run on the members being drawn
+    /// ([`ReshapedInstances`])?
+    static RESHAPED_INSTANCES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does a visible effect of `effects` reshape the paths of a symbol's art and leave a symbol instance as
+/// it is? A Transform effect moves the instance whole ([`transform_placed`]).
+pub(crate) fn reshapes_instance_art(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && is_geometry(&e.id) && e.id != "distort.transform")
+}
+
+/// Until it is dropped, the members drawn with their own effects are those of an object with effects that
+/// reshape the art of symbol instances ([`reshapes_instance_art`]), or lie at any depth in one:
+/// [`crate::group::members_as_drawn`] then gives the art of the instances without effects of their own too.
+pub(crate) struct ReshapedInstances(bool);
+
+impl ReshapedInstances {
+    /// Draw the members of an object with `effects`, in the ones that already count.
+    pub(crate) fn enter(effects: &[Effect]) -> Self {
+        Self(RESHAPED_INSTANCES.replace(RESHAPED_INSTANCES.get() || reshapes_instance_art(effects)))
+    }
+
+    /// Draw art that the effects around it do not reshape this way: that of an opacity mask, or art whose
+    /// symbol instances its caller replaces.
+    pub(crate) fn leave() -> Self {
+        Self(RESHAPED_INSTANCES.replace(false))
+    }
+
+    /// Are such members being drawn?
+    pub(crate) fn on() -> bool {
+        RESHAPED_INSTANCES.get()
+    }
+}
+
+impl Drop for ReshapedInstances {
+    fn drop(&mut self) {
+        RESHAPED_INSTANCES.set(self.0);
+    }
+}
+
+thread_local! {
     /// The type whose outlines only paint ([`PaintedType`]).
     static PAINTED_TYPE: Cell<PaintedOutlines> = const { Cell::new(PaintedOutlines::None) };
 }
@@ -2277,6 +2318,8 @@ fn placed_inline(
     let mut graphic = Node::group(n.id, vec![Arc::new(placed)]);
     // What the live objects in the graphic draw and its other members share one total of placed art.
     let _total = crate::group::PlacedTotal::enter();
+    // `member` gives the symbol instances in it as art, whatever effects are around the type.
+    let _instances = ReshapedInstances::leave();
     let graphic = crate::group::in_symbols(inside, || {
         noting_refusals(true, || {
             let prepass = live_effects_as_drawn(doc, &mut graphic, &member, &nodes, frame, true);
@@ -4490,7 +4533,7 @@ pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: cr
         }
         let growth = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
         let evaluate = || {
-            let room = live::reserve_placement_work(|| TypeCount::new(doc, combines_instances(n), true).count(n).total());
+            let room = live::reserve_placement_work(|| TypeCount::combined(doc, n, true).total());
             // The 3D effects in the art run after the instance's own effects, as on the page.
             if room { crate::group::keeping_three_d_members(|| crate::group::evaluate_container(doc, n)) } else { None }
         };
@@ -4585,8 +4628,7 @@ fn places_one_source(r: &RepeatSpec) -> bool {
     grid.geometry == RepeaterGeometry::Template || grid.source_selection != SourceSelection::Together
 }
 
-/// Is there a compound shape or a Pathfinder effect under `n`, which takes the symbol instances among
-/// its members as their art? Outlining other art leaves them instances.
+/// Is there a compound shape or a Pathfinder effect under `n` that takes symbol instances as art?
 fn combines_instances(n: &Node) -> bool {
     let mut any = false;
     n.walk(&mut |c| any |= crate::group::has_pathfinder(c));
@@ -4699,6 +4741,8 @@ struct TypeCount<'a> {
     /// Is the type in the art of every symbol instance outlined too? Where it is not, only that of an
     /// instance with geometry effects of its own is.
     symbols: bool,
+    /// Do reshaping effects in the art being counted apply to the instances they reach?
+    scoped: bool,
     /// How the masks of the art being counted move, when the type in them is outlined.
     masks: Option<MovingMasks>,
     /// The symbols whose art is being counted, outermost first. One inside itself adds nothing, nor does
@@ -4724,7 +4768,11 @@ impl<'a> TypeCount<'a> {
     /// With `effects`, geometry effects apply to the art counted.
     fn new(doc: Option<&'a Document>, symbols: bool, effects: bool) -> Self {
         let masks = effects.then(|| MovingMasks { effects, ..Default::default() });
-        Self { doc, symbols, masks, shown: Vec::new(), seen: HashMap::new(), copies: HashMap::new(), held: None, cut: 0, recounted: 0 }
+        Self { doc, symbols, scoped: false, masks, shown: Vec::new(), seen: HashMap::new(), copies: HashMap::new(), held: None, cut: 0, recounted: 0 }
+    }
+
+    fn combined(doc: Option<&'a Document>, n: &'a Node, effects: bool) -> Typed {
+        Self { scoped: true, ..Self::new(doc, combines_instances(n), effects) }.count(n)
     }
 
     /// The characters in `n`, [`Typed::MAX`] when symbols that hold each other are counted again too
@@ -4741,7 +4789,7 @@ impl<'a> TypeCount<'a> {
 
     /// The characters in the opacity mask of `n`, and those in `n` without it.
     fn parts(&mut self, n: &'a Node) -> (Typed, Typed) {
-        let (around, symbols) = (self.masks, self.symbols);
+        let (around, symbols, scoped) = (self.masks, self.symbols, self.scoped);
         let inside = around.map(|around| MovingMasks { scope: around.scope.at(n), ..around });
         let mut mask = Typed::default();
         if let Some(inside) = inside
@@ -4750,10 +4798,13 @@ impl<'a> TypeCount<'a> {
         {
             self.masks = Some(MovingMasks { scope: inside.scope.mask_art(), ..inside });
             self.symbols = (inside.bends && symbols) || combines_instances(&m.art);
+            self.scoped = true;
             mask.masks = self.of(&m.art).total();
-            self.symbols = symbols;
+            (self.symbols, self.scoped) = (symbols, scoped);
         }
         self.masks = member_masks(n, inside);
+        self.symbols |=
+            scoped && !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && reshapes_instance_art(&n.appearance.effects);
         // An envelope bends the solid that a 3D effect makes of the instances in `n`.
         self.symbols |= inside.is_some_and(|inside| inside.bends) && (crate::has_solid(n) || crate::has_revolve(n));
         let own = match &n.kind {
@@ -4866,11 +4917,12 @@ impl<'a> TypeCount<'a> {
         if self.recounted > SYMBOL_ART_MAX_NODES {
             return Typed::MAX;
         }
-        let (cut, symbols) = (self.cut, self.symbols);
+        let (cut, symbols, scoped) = (self.cut, self.symbols, self.scoped);
         self.shown.push(symbol);
         self.symbols |= combines_instances(&sym.art);
+        self.scoped = true;
         let count = self.of(&sym.art);
-        self.symbols = symbols;
+        (self.symbols, self.scoped) = (symbols, scoped);
         self.shown.pop();
         self.seen.insert(key, (self.cut == cut).then_some(count));
         count
@@ -6434,6 +6486,8 @@ fn copied_raster_art(
     mut check: Option<(Budget, &mut bool)>,
 ) -> Option<(Node, crate::Carry)> {
     let budget = check.as_ref().map_or(Budget::EFFECTS, |(b, _)| *b);
+    // The effects from `t` on reshape the members of the source too.
+    let _instances = ReshapedInstances::enter(&n.appearance.effects);
     let mut source = n.clone();
     source.appearance.effects.truncate(t);
     if n.combines_letters() {
@@ -7424,9 +7478,12 @@ pub(crate) fn has_own_effects_art(n: &Node) -> bool {
 /// frame to. So does a symbol instance, and `doc` must have its symbol. The art is marked as one
 /// object ([`vectorcraft_doc::NodeExtras::drawn_object`]).
 pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if !has_own_effects_art(n) {
-        return None;
-    }
+    if has_own_effects_art(n) { drawn_object_art(doc, n) } else { None }
+}
+
+/// [`own_effects_art`] of `n`, or of a symbol instance without geometry effects of its own, which gives
+/// the art it places.
+pub(crate) fn drawn_object_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let mut art = match &n.kind {
         NodeKind::Image(_) => {
             let mut art = as_art(Some(doc?), n, None)?;
@@ -7524,39 +7581,90 @@ pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
     Some(copied_art_nodes(n, art, placed))
 }
 
-/// How many objects the art of symbol instance `n` holds at least once the symbol instances with own
-/// geometry effects nested in it are art too, found without making it. An instance nested deeper than
+/// How many objects the art of symbol instance `n` holds at least once the symbol instances nested in it
+/// that become art are art too, found without making it: those with own geometry effects, and all of them
+/// under an effect that reshapes their art ([`ReshapedInstances`]). An instance nested deeper than
 /// that art is made ([`vectorcraft_doc::depth::MAX_DEPTH`]) counts what it places as well. Copies, and
 /// members of groups whose own effects can leave fewer objects, are not counted.
 pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
+    /// What an instance adds: its objects, the symbols among them, and the symbols whose instances were
+    /// left out because they are around it.
+    #[derive(Default)]
+    struct Count<'a> {
+        nodes: u64,
+        symbols: HashSet<&'a str>,
+        cut: HashSet<&'a str>,
+    }
+
+    #[derive(Default)]
+    struct Counts<'a> {
+        active: HashSet<&'a str>,
+        /// The objects of the symbols visited so far, all of them part of the result. Past
+        /// [`SYMBOL_ART_MAX_NODES`] no more are visited, so symbols that show one another in many orders
+        /// take no longer than that many objects.
+        visited: u64,
+        /// The count depends on the remaining depth and which effects reach the instance.
+        by_placement: HashMap<(&'a str, usize, bool, bool), Count<'a>>,
+    }
+
     /// What the instances under `n`, a member of the art of a symbol, add to it.
-    fn added<'a>(doc: &'a Document, n: &'a Node, counted: &mut std::collections::HashMap<&'a str, u64>, depth: usize) -> u64 {
+    fn add_members<'a>(doc: &'a Document, n: &'a Node, counts: &mut Counts<'a>, depth: usize, all: bool, total: &mut Count<'a>) {
         if !n.visible || crate::has_solid(n) || crate::has_revolve(n) || crate::group::has_pathfinder(n) {
-            return 0;
+            return;
         }
+        let inside = all || reshapes_instance_art(&n.appearance.effects);
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } if has_own_effects_art(n) => of_symbol(doc, symbol, counted, depth),
+            NodeKind::SymbolInstance { .. } if crate::group::has_placed_mask(n) => {}
+            NodeKind::SymbolInstance { symbol, .. } if has_own_effects_art(n) => add_symbol(doc, symbol, counts, depth, (inside, false), total),
+            NodeKind::SymbolInstance { symbol, .. } if all => add_symbol(doc, symbol, counts, depth, (true, true), total),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let clip = n.clipping_path_index();
                 let members = children.iter().enumerate().filter(|(i, _)| Some(*i) != clip);
-                members.fold(0, |sum: u64, (_, c)| sum.saturating_add(added(doc, c, counted, depth)))
+                for (_, c) in members {
+                    add_members(doc, c, counts, depth, inside, total);
+                }
             }
-            _ => 0,
+            _ => {}
         }
     }
-    fn of_symbol<'a>(doc: &'a Document, symbol: &'a str, counted: &mut std::collections::HashMap<&'a str, u64>, depth: usize) -> u64 {
-        if let Some(&nodes) = counted.get(symbol) {
-            return nodes;
+    fn add_symbol<'a>(doc: &'a Document, symbol: &'a str, counts: &mut Counts<'a>, depth: usize, (all, plain): (bool, bool), total: &mut Count<'a>) {
+        // An instance of any enclosing symbol stays an instance.
+        if counts.active.contains(symbol) {
+            total.cut.insert(symbol);
+            return;
         }
-        let Some(s) = doc.symbols.iter().find(|s| s.name == symbol).filter(|_| depth < vectorcraft_doc::depth::MAX_DEPTH) else { return 0 };
-        // A symbol inside itself stays an instance there.
-        counted.insert(&s.name, 0);
-        let nodes = (s.art.count_with_masks() as u64).saturating_add(added(doc, &s.art, counted, depth + 1));
-        counted.insert(&s.name, nodes);
-        nodes
+        let key = (symbol, depth, all, plain);
+        if let Some(count) = counts.by_placement.get(&key).filter(|count| count.symbols.is_disjoint(&counts.active)) {
+            total.nodes = total.nodes.saturating_add(count.nodes);
+            total.symbols.extend(count.symbols.iter().copied());
+            return;
+        }
+        let Some(s) = doc.symbols.iter().find(|s| s.name == symbol).filter(|_| depth < vectorcraft_doc::depth::MAX_DEPTH) else { return };
+        // A plain instance stays when its symbol holds an object with a 3D effect.
+        if counts.visited > SYMBOL_ART_MAX_NODES || plain && crate::group::symbol_holds_three_d(&s.art) {
+            return;
+        }
+        let nodes = s.art.count_with_masks() as u64;
+        counts.visited = counts.visited.saturating_add(nodes);
+        let mut count = Count { nodes, symbols: HashSet::from([symbol]), cut: HashSet::new() };
+        counts.active.insert(symbol);
+        add_members(doc, &s.art, counts, depth + 1, all, &mut count);
+        counts.active.remove(symbol);
+        total.nodes = total.nodes.saturating_add(count.nodes);
+        total.symbols.extend(count.symbols.iter().copied());
+        count.cut.remove(symbol);
+        // A count that skips an enclosing symbol depends on where it was made.
+        if count.cut.is_empty() {
+            counts.by_placement.insert(key, count);
+        } else {
+            total.cut.extend(count.cut);
+        }
     }
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0 };
-    of_symbol(doc, symbol, &mut Default::default(), 0)
+    let all = ReshapedInstances::on() || reshapes_instance_art(&n.appearance.effects);
+    let mut total = Count::default();
+    add_symbol(doc, symbol, &mut Counts::default(), 0, (all, false), &mut total);
+    total.nodes
 }
 
 /// How many objects the visible Transform effects of symbol instance `n` make at first of `art`,
@@ -8010,7 +8118,7 @@ fn as_mask_art(art: &Node, f: impl FnOnce(&Node) -> Node) -> Node {
 /// characters of the type in the art before it is outlined and before the live objects in it are
 /// evaluated ([`TypeCount`]), and the art stays as it is when it says no.
 fn outlined_unreserved(doc: Option<&Document>, art: &Node, room: Option<&dyn Fn(usize) -> bool>) -> Node {
-    let typed = room.map_or_else(Typed::default, |_| TypeCount::new(doc, combines_instances(art), false).count(art));
+    let typed = room.map_or_else(Typed::default, |_| TypeCount::combined(doc, art, false));
     let fits = |typed: usize| room.is_none_or(|room| room(typed));
     if !fits(typed.total()) {
         return art.clone();
@@ -9511,7 +9619,8 @@ struct MaskStep<'a> {
 /// Is `n` art that a Transform effect's copies copy whole: what an image or a symbol instance draws
 /// with its own geometry effects, or a path or compound path with a linked opacity mask, which
 /// [`own_effects_art`] marks ([`vectorcraft_doc::NodeExtras::drawn_object`],
-/// [`vectorcraft_doc::NodeExtras::drawn_instance`])? The art of an image or a path is a group of
+/// [`vectorcraft_doc::NodeExtras::drawn_instance`]), or the art of an object that names a place for its own
+/// images ([`crate::member_images::has_place`])? The art of an image or a path is a group of
 /// paths, and of clip groups of an image, that all have its id. The pieces that Expand Appearance puts
 /// in the document have ids of their own.
 fn is_whole_object(n: &Node) -> bool {
@@ -9529,9 +9638,9 @@ fn is_whole_object(n: &Node) -> bool {
             }
     }
     let mut image = false;
-    n.extras().drawn_object
-        && matches!(n.kind, NodeKind::Group { .. })
-        && (n.extras().drawn_instance || pieces(n, n.id, &mut image) && (image || has_own_linked_mask(n)))
+    matches!(n.kind, NodeKind::Group { .. })
+        && (crate::member_images::has_place(n)
+            || n.extras().drawn_object && (n.extras().drawn_instance || pieces(n, n.id, &mut image) && (image || has_own_linked_mask(n))))
 }
 
 /// Run `f` on each [`is_whole_object`] under `n`, which `f` may replace.
@@ -13707,6 +13816,25 @@ mod inline_frame_tests {
     use super::*;
     use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun};
 
+    /// A probe leaves the enclosing graphic's allowance and completeness intact.
+    #[test]
+    fn a_probe_returns_inline_art_room_and_leaves_the_graphic_complete() {
+        let art = with_complete_inlines(|| {
+            let frame = InlineFrame::enter().unwrap();
+            assert!(frame.take(1));
+            crate::group::probing_art(|| {
+                assert!(frame.take(SYMBOL_ART_MAX_NODES - 1));
+                assert!(!frame.take(1));
+                note_inline_art_left(|| true);
+                assert!(INLINES_DROPPED.get());
+            });
+            assert!(frame.take(SYMBOL_ART_MAX_NODES - 1));
+            assert!(!frame.take(1));
+            Some(Node::group(NodeId(1), vec![]))
+        });
+        assert!(art.is_some());
+    }
+
     /// Inline graphics of one type object are drawn until their objects pass the limit, and the
     /// next type object starts again.
     #[test]
@@ -16061,6 +16189,21 @@ mod type_count_tests {
         let mut members = vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))];
         members.extend(holds.iter().map(|symbol| instance(symbol)));
         vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(Node::group(NodeId(3), members)), dynamic: false }
+    }
+
+    /// An Offset Path effect counts the type in instances it reaches, including nested instances.
+    #[test]
+    fn a_reshaping_effect_counts_only_the_type_in_its_branch() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(symbol("Words", 7, &[]));
+        doc.symbols.push(symbol("Nested", 3, &["Words".into()]));
+        let inner = Node::group(NodeId(4), vec![instance("Nested")]);
+        let mut offset = Node::group(NodeId(5), vec![Arc::new(inner)]);
+        offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({ "offset": 1 }), visible: true });
+        let art = Node::group(NodeId(6), vec![Arc::new(offset), instance("Nested")]);
+        for effects in [false, true] {
+            assert_eq!(TypeCount::combined(Some(&doc), &art, effects), Typed { art: 10, masks: 0 });
+        }
     }
 
     /// `B` holds `A`, whose own `B` draws nothing in it. In `A`, `B` draws only its own type, and in

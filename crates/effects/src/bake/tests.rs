@@ -2978,6 +2978,31 @@ fn the_instances_in_the_live_members_of_a_group_that_keeps_its_type_share_one_to
     assert_eq!(left(made.max(nodes) + nodes - 1), (1, 1), "room for one");
 }
 
+/// In a group that keeps its type, type whose own Transform effect turns its Rasterize image keeps the
+/// place of that image, as on the canvas: its art has the Transform effects after the Rasterize effect.
+#[test]
+fn rasterized_type_beside_type_that_stays_type_keeps_the_place_of_its_image() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let d = Document::new(400.0, 400.0);
+    let mut rastered = type_node(61);
+    rastered.appearance.effects = vec![fx(crate::RASTERIZE, json!({})), fx("distort.transform", json!({"rotate": 90}))];
+    let mut group = Node::group(NodeId(950), vec![Arc::new(type_node(60)), Arc::new(rastered)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+    let art = drawn_container_before_raster(&d, &group).expect("the group is drawn");
+    let (mut kept, mut images) = (0, vec![]);
+    art.walk(&mut |c| {
+        kept += usize::from(c.id == NodeId(60) && matches!(c.kind, NodeKind::Text(_)));
+        if c.appearance.effects.iter().any(|e| e.id == crate::RASTERIZE) {
+            images.push(c.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>());
+        }
+    });
+    assert_eq!(kept, 1, "the plain type stays type");
+    let [image] = images.as_slice() else { panic!("one image, not {images:?}") };
+    assert_eq!(image[..2], [crate::RASTERIZE, "distort.transform"]);
+}
+
 /// The art of an instance in the Repeat of a group whose type is outlined counts once toward an
 /// export's limit on nested symbol art, as it does in the group without the type: the group is
 /// evaluated a second time after no type in it could stay type.
