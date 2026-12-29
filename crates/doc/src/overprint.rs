@@ -314,18 +314,18 @@ pub fn darken_overprints_except(
 /// On the plate of one ink, prepared for PostScript, draw the overprinting art that can leave the
 /// ink below it as it is in one part and print in another as the PostScript writer prints it:
 /// gradients that are paper white somewhere are clear there and replace the ink below them
-/// elsewhere ([`clear_paper`]), and colorized images draw with Darken. Another paint that overprints
+/// elsewhere ([`clear_paper`]), and patterns and colorized images draw with Darken. Another paint that overprints
 /// there has some of the ink everywhere, which replaces the ink below it, so it stays as it is, and
 /// so do the strokes for which `defer_stroke` is true. Characters darken as they are drawn when
-/// they overprint, so they stop overprinting.
+/// they overprint, so only those painted with a pattern keep overprinting.
 pub fn darken_uneven_overprints(a: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool) {
-    darken_where(a, &DiscardWhite::new(false), images, &|_| false, defer_stroke);
+    darken_where(a, &DiscardWhite::new(false), images, &|p| matches!(p, Paint::Pattern { .. }), defer_stroke);
     clear_paper_overprints(a, defer_stroke);
 }
 
 /// Clear the paper white parts of the overprinting fills and strokes of `a`'s subtree
 /// ([`clear_paper`]), but for those with a blend mode of their own and the strokes `defer_stroke`
-/// accepts, and stop its characters overprinting.
+/// accepts, and stop its characters overprinting, but for those painted with a pattern.
 fn clear_paper_overprints(a: &mut Arc<Node>, defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool) {
     if !overprints_anywhere(a, false, true) {
         return;
@@ -334,10 +334,13 @@ fn clear_paper_overprints(a: &mut Arc<Node>, defer_stroke: &impl Fn(&crate::Stro
     let frame = match &mut n.kind {
         NodeKind::Text(t) => {
             for style in t.runs.iter_mut().map(|r| &mut r.style) {
-                if std::mem::take(&mut style.overprint_fill) {
+                // Those painted with a pattern darken as they are drawn.
+                if style.overprint_fill && !matches!(style.fill, Paint::Pattern { .. }) {
+                    style.overprint_fill = false;
                     clear_paper(&mut style.fill);
                 }
-                if std::mem::take(&mut style.overprint_stroke) {
+                if style.overprint_stroke && !matches!(style.stroke, Paint::Pattern { .. }) {
+                    style.overprint_stroke = false;
                     clear_paper(&mut style.stroke);
                 }
             }
