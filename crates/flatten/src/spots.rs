@@ -451,9 +451,36 @@ impl Spots {
         }
         // Where such a swatch overprints the process ink of the same name, the plate has the larger
         // amount. One that knocks out adds to what is left of that ink along a soft edge.
-        let larger = cms::PROCESS_PLATES.map(|name| self.overprints() && self.overprinting_plates.contains(name));
+        let mut overprinting: [Vec<u8>; 4] = Default::default();
+        for ((part, plate), name) in overprinting.iter_mut().zip(&process).zip(cms::PROCESS_PLATES) {
+            if self.overprints() && self.overprinting_plates.contains(name) {
+                *part = match self.without_knockouts(d, art, name) {
+                    Some((d, art)) => {
+                        vectorcraft_doc::cancel::check().ok()?;
+                        draw(self.plate(&d, &art, name))?
+                    }
+                    None => plate.clone(),
+                };
+            }
+        }
         let others = self.other_spots.iter().map(|name| (name.clone(), every_plate.clone())).collect();
-        Some(Plates { spots, fixed: Some(FixedPlates { process, larger, others }) })
+        Some(Plates { spots, fixed: Some(FixedPlates { process, overprinting, others }) })
+    }
+
+    /// `art` with `d`'s resources, where the paints that knock out print nothing on the plate of `ink`:
+    /// what [`Self::plate`] then draws overprints. `None` when no such paint prints on it.
+    pub fn without_knockouts(&self, d: &Document, art: &Node, ink: &str) -> Option<(Document, Node)> {
+        let (mut out, mut art) = (d.clone(), art.clone());
+        let prints = |name: &str| self.plate_amount(ink, Some(name), 1.0) > 0.0;
+        let overprinting: BTreeSet<&str> = self.symbols.iter().map(String::as_str).filter(|name| symbol_overprints(d, name)).collect();
+        let mut left_out = leave_knockouts_out(&mut art, &prints, &overprinting);
+        for s in out.symbols.iter_mut().filter(|s| self.symbols.contains(&s.name)) {
+            left_out |= leave_knockouts_out(Arc::make_mut(&mut s.art), &prints, &overprinting);
+        }
+        for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
+            left_out |= leave_knockouts_out(Arc::make_mut(n), &prints, &overprinting);
+        }
+        left_out.then_some((out, art))
     }
 
     fn recolored(&self, d: &Document, art: &Node, ink: Option<&str>) -> (Document, Node) {
@@ -837,8 +864,7 @@ impl Found<'_> {
             && g.stops.windows(2).any(|w| w.iter().any(linked) && stops_need_color_mix(g.method, &w[0], &w[1]))
     }
 
-    /// Whether a fill, stroke, character or image color in the art of symbol `name`, or of a symbol in it,
-    /// overprints.
+    /// [`symbol_overprints`], looked up once for each symbol of a job with such swatches.
     fn symbol_overprints(&mut self, d: &Document, name: &str) -> bool {
         if self.on_process_plates.is_empty() {
             return false;
@@ -846,24 +872,7 @@ impl Found<'_> {
         if let Some(&known) = self.overprinting_symbols.get(name) {
             return known;
         }
-        let (mut names, mut seen, mut found) = (vec![name.to_owned()], BTreeSet::new(), false);
-        while let Some(next) = names.pop().filter(|_| !found) {
-            let Some(symbol) = d.symbols.iter().find(|s| s.name == next) else { continue };
-            if !seen.insert(next) {
-                continue;
-            }
-            found = symbol.art.has_overprint();
-            symbol.art.walk(&mut |n| match &n.kind {
-                NodeKind::Text(t) => {
-                    for r in t.runs.iter() {
-                        found |= r.style.overprint_fill || r.style.overprint_stroke;
-                        names.extend(r.inline.as_ref().map(|a| a.symbol.clone()));
-                    }
-                }
-                NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
-                _ => {}
-            });
-        }
+        let found = symbol_overprints(d, name);
         self.overprinting_symbols.insert(name.to_owned(), found);
         found
     }
@@ -946,6 +955,82 @@ fn keeps_inks(e: &Effect, takes: &mut dyn FnMut(BlendMode) -> bool) -> bool {
             RasterFx::Pixel(_) => false,
             shadow_or_glow => shadow_or_glow.mode().is_none_or(&mut *takes),
         })
+}
+
+/// Whether a fill, stroke, character or image color in the art of symbol `name` of `d`, or of a symbol
+/// in it, overprints.
+fn symbol_overprints(d: &Document, name: &str) -> bool {
+    let (mut names, mut seen) = (vec![name], BTreeSet::new());
+    while let Some(next) = names.pop() {
+        let Some(symbol) = d.symbols.iter().find(|s| s.name == next).filter(|_| seen.insert(next)) else { continue };
+        let mut found = symbol.art.has_overprint();
+        symbol.art.walk(&mut |n| match &n.kind {
+            NodeKind::Text(t) => {
+                for r in &t.runs {
+                    found |= r.style.overprint_fill || r.style.overprint_stroke;
+                    names.extend(r.inline.as_ref().map(|a| a.symbol.as_str()));
+                }
+            }
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol),
+            _ => {}
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Unlink the paints of `n` and its members that knock out from the swatches that `prints` accepts.
+/// The paints of a symbol instance overprint when its symbol is in `overprinting`. Returns whether
+/// there was one.
+fn leave_knockouts_out(n: &mut Node, prints: &dyn Fn(&str) -> bool, overprinting: &BTreeSet<&str>) -> bool {
+    let unlink = |swatch: &mut Option<String>| swatch.take_if(|name| prints(name)).is_some();
+    let unlink_paint = |p: &mut Paint| match p {
+        Paint::Solid { swatch, .. } => unlink(swatch),
+        Paint::Gradient(g) => g.gradient.stops.iter_mut().fold(false, |found, s| unlink(&mut s.swatch) || found),
+        _ => false,
+    };
+    let shows_overprints = matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if overprinting.contains(symbol.as_str()));
+    let mut found = false;
+    let frame = match &mut n.kind {
+        NodeKind::Text(t) => {
+            for r in &mut t.runs {
+                found |= !r.style.overprint_fill && unlink_paint(&mut r.style.fill);
+                found |= !r.style.overprint_stroke && unlink_paint(&mut r.style.stroke);
+            }
+            t.type_path_paint.as_deref_mut()
+        }
+        NodeKind::Mesh(m) => {
+            m.points.iter_mut().for_each(|p| found |= unlink(&mut p.swatch));
+            None
+        }
+        _ => None,
+    };
+    for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
+        if shows_overprints || item.overprint() {
+            continue;
+        }
+        if let AppearanceItem::Fill(fill) = item
+            && let Some((corners, _)) = fill.mesh_inks.as_ref().and_then(|inks| inks.of(&fill.paint))
+            && corners.iter().any(|(_, name, _)| name.as_deref().is_some_and(prints))
+        {
+            fill.mesh_inks = None;
+            found = true;
+        }
+        found |= unlink_paint(item.paint_mut());
+    }
+    if !shows_overprints && !n.extras().symbol_overrides.is_empty() {
+        let overrides = n.extras_mut().symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]);
+        overrides.flatten().for_each(|p| found |= unlink_paint(p));
+    }
+    if n.extras().colorize.is_some() && !n.colorize_overprints() {
+        found |= n.extras_mut().colorize.as_deref_mut().is_some_and(unlink_paint);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        found |= leave_knockouts_out(Arc::make_mut(c), prints, overprinting);
+    }
+    found
 }
 
 /// Where [`keep_overprints`] finds a paint.
@@ -1126,8 +1211,9 @@ pub struct Plates {
 struct FixedPlates {
     /// The [`coverage`] of the cyan, magenta, yellow and black plates.
     process: [Vec<u8>; 4],
-    /// The process plates that print the larger of this amount and the art's process ink, not the sum.
-    larger: [bool; 4],
+    /// How much of each of those overprints: of that part and the art's process ink the larger prints,
+    /// not the sum.
+    overprinting: [Vec<u8>; 4],
     /// The spot plates with nothing else of the art, by name.
     others: Vec<(String, Vec<u8>)>,
 }
@@ -1144,7 +1230,8 @@ impl FixedPlates {
             cover
         };
         let process = self.process.map(|cover| within(cover, px.alpha()));
-        px.leave_room(&process, self.larger);
+        let overprinting = self.overprinting.map(|cover| within(cover, px.alpha()));
+        px.leave_room(&process, &overprinting);
         let mut plates: Vec<InkPlate> =
             cms::PROCESS_PLATES.into_iter().zip(process).map(|(name, data)| InkPlate { name: name.to_owned(), cmyk: [0.0; 4], data }).collect();
         plates.extend(self.others.into_iter().map(|(name, cover)| InkPlate { name, cmyk: [0.0; 4], data: within(cover, px.alpha()) }));
