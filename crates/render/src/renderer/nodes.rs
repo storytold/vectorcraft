@@ -4,6 +4,7 @@ use craft_geom::PathData;
 use vectorcraft_doc::Appearance;
 use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
 
+use super::painted::outline_node;
 use super::{
     Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, Ink,
     MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
@@ -11,7 +12,7 @@ use super::{
     plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
-use crate::frame::{ArtInTypeGrid, InlineSizes, MemberGrids, art_in_type_grid, art_in_view, text_snap};
+use crate::frame::{ArtInTypeGrid, FoundGrids, InlineSizes, MemberGrids, PlacedType, art_in_type_grid, art_in_view, text_snap};
 use crate::kept_paths::{self, KeptPath};
 use crate::live::painted_straight;
 use crate::node_checks::{holds_measured_three_d, holds_named_art, holds_type_path_three_d, measures_symbol_art, measures_three_d};
@@ -47,19 +48,32 @@ fn draws_copies(n: &Node) -> bool {
 }
 
 /// What [`Renderer::snapped_type`] puts the type in some art on whole pixels with.
-struct Snapping<'a, 'd> {
-    symbols: &'a SymbolBoxes<'d>,
+pub(super) struct Snapping<'a, 'd> {
+    pub(super) symbols: &'a SymbolBoxes<'d>,
     /// The grids the members with one of their own were drawn on. `None` when measuring art for
     /// output, which uses the grid of each Rasterize image ([`fx::own_image_grid`]).
-    grids: Option<&'a MemberGrids>,
+    pub(super) grids: Option<&'a MemberGrids>,
+    /// The frame that draws the art, when there is one. Without `grids`, a Rasterize image over its limits
+    /// has the grid of the raster around it ([`Renderer::image_grid_within`]).
+    pub(super) frame: Option<&'a Frame<'a>>,
+    /// The members whose Rasterize image Transform effects place ([`FoundGrids::placed`]).
+    pub(super) placed: Option<&'a std::collections::HashMap<usize, PlacedType>>,
+    /// The quick boxes that place symbol art through nine-slice guides, shared by all the instances.
+    pub(super) slice_boxes: Option<&'a SymbolBoxes<'d>>,
+    /// The generated nine-slice cells in the source tree.
+    pub(super) slice_cells: Option<&'a std::collections::HashSet<*const Node>>,
+    /// Whether all that the art paints counts ([`Renderer::painted_object`]). In a clipping path, only
+    /// what it clips by does.
+    pub(super) painted: bool,
     /// How many more objects its blends, repeats and intertwines can draw together. `None` once they
     /// draw more: the type then stays where it is.
-    left: Option<usize>,
+    pub(super) left: Option<usize>,
 }
 
 impl<'a, 'd> Snapping<'a, 'd> {
-    fn new(symbols: &'a SymbolBoxes<'d>, grids: Option<&'a MemberGrids>) -> Self {
-        Self { symbols, grids, left: Some(vectorcraft_doc::live::MAX_GENERATED) }
+    pub(super) fn new(symbols: &'a SymbolBoxes<'d>, grids: Option<&'a MemberGrids>) -> Self {
+        let left = Some(vectorcraft_doc::live::MAX_GENERATED);
+        Self { symbols, grids, frame: None, placed: None, slice_boxes: None, slice_cells: None, painted: false, left }
     }
 }
 
@@ -79,7 +93,7 @@ fn shaping_members(n: &Node) -> impl Iterator<Item = (usize, &Arc<Node>)> {
 
 /// `a` with the inline graphics of its type, which are `inlines`, resolved from `doc`
 /// ([`Document::inline_resolved_art`]). `None` when it holds none or their bounds are current.
-fn resolved_art(doc: &Document, a: &Arc<Node>, inlines: &InlineSizes) -> Option<Arc<Node>> {
+pub(super) fn resolved_art(doc: &Document, a: &Arc<Node>, inlines: &InlineSizes) -> Option<Arc<Node>> {
     if inlines.is_empty() { None } else { doc.inline_resolved_art(a) }
 }
 
@@ -110,7 +124,7 @@ pub(crate) fn geom_key(a: &Node) -> usize {
 /// depends on it, in an object or in the symbol or brush art it draws, so bounds kept in
 /// [`Renderer::geom`] and [`Renderer::wide_layers`] are used only at the resolution they were
 /// measured at. Those of another document stay beside them.
-fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
+pub(super) fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
     symbols.document().raster_ppi().to_bits()
 }
 
@@ -544,6 +558,7 @@ impl Renderer {
             self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             // The Transform effects of a symbol instance turn about the box of its art.
             self.fx_stages.retain(|_, e| !holds_instance(&e.0));
+            self.painted_clips.clear();
         }
         let fonts = vectorcraft_text::layout_inputs();
         if fonts != self.layout_fonts {
@@ -556,6 +571,7 @@ impl Renderer {
             // The region that a clipping path of type clips to is the outlines of its glyphs.
             self.clips.retain(|(node, _, _, text, _)| !text && !crate::holds_placed_document(node) && !holds_instance(node));
             self.snapped_clips.clear();
+            self.painted_clips.clear();
             // The places of the Rasterize image of type follow the outlines of its glyphs, and symbol
             // art can hold type.
             self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !holds_instance(&e.0));
@@ -598,9 +614,11 @@ impl Renderer {
             self.geom.retain(|_, e| !holds_named_art(&e.node));
             self.fx_stages.retain(|_, e| !measures_symbol_art(&e.0));
             self.forget_wide_layers(holds_named_art);
-            // The copies of a repeat are placed by the size of the symbol art in them.
-            self.clips.retain(|(node, ..)| !holds_instance(node));
+            // The copies of a repeat are placed by the size of the symbol art in them, and the outline of
+            // placed images holds the inline graphics of the type in them.
+            self.clips.retain(|(node, ..)| !measures_symbol_art(node));
             self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_instance(&n)));
+            self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !measures_symbol_art(&n)));
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
         // Brushed strokes are measured by their brush definitions, 3D art with the art its brushed
@@ -667,6 +685,7 @@ impl Renderer {
         self.fx_arts.clear();
         self.clips.clear();
         self.snapped_clips.clear();
+        self.painted_clips.clear();
         self.letters_grids.clear();
         self.clip_paints.clear();
         self.placed_arts.clear();
@@ -727,6 +746,8 @@ impl Renderer {
             // A clipping path's plug-in effects shape the region it clips to.
             self.clips.retain(|(node, ..)| !holds_plugin_effect(node));
             self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_plugin_effect(&n)));
+            // The symbol art in the region can hold a plug-in effect.
+            self.painted_clips.clear();
             self.letters_grids.retain(|(node, _)| node.upgrade().is_some_and(|n| !holds_plugin_effect(&n)));
         }
     }
@@ -843,8 +864,9 @@ impl Renderer {
     /// members that rasters or Rasterize images of their own draw on other pixels
     /// ([`Self::keep_letters_grid`]).
     fn drawn_clip_of(&mut self, doc: &Document, a: &Arc<Node>, grid: (Affine, AntiAlias)) -> Option<Arc<(BezPath, FillRule)>> {
-        let mut grids = MemberGrids::default();
-        self.find_member_grids(a, grid.0, &mut grids);
+        let mut found = FoundGrids::default();
+        self.find_member_grids(a, grid.0, &mut found);
+        let grids = found.grids;
         if grid.1 != AntiAlias::Type && !grids.values().any(|(_, anti_alias)| *anti_alias == AntiAlias::Type) {
             return self.clip_of(doc, a);
         }
@@ -920,8 +942,17 @@ impl Renderer {
     /// clipping path changes, whether it is shown or hidden, since that is what the group clips to. The
     /// inline graphics of the type have their bounds resolved, as they need not be in `source`, the art
     /// that is drawn. A member in [`Snapping::grids`] takes its view and edge smoothing from there, also
-    /// one that its own Rasterize effect draws.
-    fn snapped_type(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias)) -> Option<Node> {
+    /// one that its own Rasterize effect draws. With [`Snapping::painted`], all that the art paints is in
+    /// it, outside its clipping paths ([`Self::painted_object`]).
+    pub(super) fn snapped_type(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias)) -> Option<Node> {
+        if snap.painted && snap.slice_cells.is_some_and(|cells| cells.contains(&Arc::as_ptr(source))) {
+            return self.slice_cell_shape(snap, (art, source), grid);
+        }
+        if snap.painted
+            && let Some(shape) = self.painted_object(snap, (art, source), grid)
+        {
+            return Some(shape);
+        }
         if let NodeKind::Text(t) = &art.kind {
             let outline = snapped_outline(t, text_snap(grid, t)?)?;
             let mut glyphs = Node::path(art.id, PathData::from_bezpath(&outline), Appearance::default());
@@ -935,9 +966,14 @@ impl Renderer {
         let mut snapped: Option<Node> = None;
         let clip = art.clipping_path_index();
         for ((i, c), (_, drawn)) in shaping_members(art).zip(shaping_members(source)) {
-            if let Some(member) = self.snapped_part(snap, (c, drawn), grid, clip == Some(i))
+            let painted = snap.painted;
+            snap.painted = painted && clip != Some(i);
+            let member = self.snapped_part(snap, (c, drawn), grid, clip == Some(i));
+            snap.painted = painted;
+            if let Some(mut member) = member
                 && let Some(slot) = snapped.get_or_insert_with(|| art.clone()).children_mut().and_then(|members| members.get_mut(i))
             {
+                member.take_shape_mode(c);
                 *slot = Arc::new(member);
             }
         }
@@ -947,7 +983,17 @@ impl Renderer {
     /// [`Self::snapped_type`] of member `art` on its own grid when it has one. For output, text whose
     /// Rasterize image is moved or copied uses the outline in each place the image is drawn. A text
     /// clipping path takes its grid from the paint that draws its letters.
-    fn snapped_part(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias), clip: bool) -> Option<Node> {
+    pub(super) fn snapped_part(
+        &mut self,
+        snap: &mut Snapping,
+        (art, source): (&Node, &Arc<Node>),
+        grid: (Affine, AntiAlias),
+        clip: bool,
+    ) -> Option<Node> {
+        let placed = self.placed_letters(snap, (art, source), clip);
+        if let Some(letters) = placed.or_else(|| self.placed_in_symbol(snap, (art, source), grid, clip)) {
+            return Some(letters);
+        }
         let live = effects::draws_type_live(art);
         let paint;
         let image = if snap.grids.is_none() && clip && !live && matches!(art.kind, NodeKind::Text(_)) {
@@ -958,32 +1004,37 @@ impl Renderer {
             Some(art)
         };
         if snap.grids.is_none()
-            && let Some((outline, rule)) = image.and_then(|n| fx::placed_type_outline_on_pixels(snap.symbols, n, grid, clip))
+            && snap.frame.is_none()
+            && let Some(outline) = image.and_then(|n| fx::placed_type_outline_on_pixels(snap.symbols, n, grid, clip || !snap.painted))
         {
-            let mut glyphs = Node::path(art.id, PathData::from_bezpath(&outline), Appearance::default());
-            if let NodeKind::Path { rule: fill_rule, .. } = &mut glyphs.kind {
-                *fill_rule = rule;
-            }
-            glyphs.visible = art.visible;
-            glyphs.set_clipping_path(art.is_clipping_path());
-            return Some(glyphs);
+            return Some(outline_node(art, outline));
+        }
+        if let Some(outline) = self.reshaped_member(snap, art) {
+            return Some(outline);
         }
         let own = match snap.grids {
             Some(grids) => grids.get(&art_in_type_grid(source, grid.0)).copied(),
             None if live || effects::outlines_type(art) => None,
-            None => image.and_then(|n| fx::own_image_grid(snap.symbols, n)),
+            None => image.and_then(|n| match snap.frame {
+                Some(f) => self.image_grid_within(f, n, grid),
+                None => fx::own_image_grid(snap.symbols, n),
+            }),
         };
-        if own.is_none() && !live {
-            return None;
-        }
-        self.snapped_type(snap, (art, source), own.unwrap_or(grid))
+        let grid = match own {
+            Some(own) => own,
+            None if live => grid,
+            // The type stays where it is, and what is painted beside it is added.
+            None if snap.painted && !effects::outlines_type(art) => (grid.0, AntiAlias::None),
+            None => return None,
+        };
+        self.snapped_type(snap, (art, source), grid)
     }
 
     /// [`Self::snapped_type`] of blend, repeat or intertwine `a`: a group of the objects it draws
     /// ([`Self::live_expanded`]). `None` too when it draws none, as past the limits of an evaluation, or
     /// more than [`Snapping::left`].
     fn snapped_copies(&mut self, snap: &mut Snapping, a: &Arc<Node>, grid: (Affine, AntiAlias)) -> Option<Node> {
-        if snap.left.is_none() || !crate::holds_type(a) {
+        if snap.left.is_none() || !(crate::holds_type(a) || snap.painted && holds_instance(a)) {
             return None;
         }
         let doc = snap.symbols.document();
@@ -1044,43 +1095,51 @@ impl Renderer {
     /// gone.
     pub(crate) fn keep_member_grids(&mut self, n: &Arc<Node>, view: Affine) {
         if self.letters_grids.crowded() {
-            self.find_member_grids(n, view, &mut MemberGrids::default());
+            self.find_member_grids(n, view, &mut FoundGrids::default());
         }
     }
 
-    /// Adds to `grids` those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth,
+    /// Adds to `found` those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth,
     /// while `n` was drawn through `view`. The members of a blend, repeat or intertwine are the objects
-    /// it was drawn with, when they are still kept.
-    fn find_member_grids(&mut self, n: &Arc<Node>, view: Affine, grids: &mut MemberGrids) {
-        if self.letters_grids.is_empty() {
+    /// it was drawn with, when they are still kept. With [`FoundGrids::frame`], the type whose Rasterize
+    /// image Transform effects place is added too ([`Self::find_placed_type`]).
+    pub(super) fn find_member_grids(&mut self, n: &Arc<Node>, view: Affine, found: &mut FoundGrids) {
+        if self.letters_grids.is_empty() && found.frame.is_none() {
             return;
         }
         if draws_copies(n) {
             for copy in self.kept_copies(n).iter().flat_map(|copies| copies.iter()).filter(|copy| copy.visible) {
-                self.find_grid_of(copy, view, grids);
+                self.find_grid_of(copy, view, found, false);
             }
             return;
         }
-        for (_, c) in shaping_members(n) {
-            self.find_grid_of(c, view, grids);
+        let clip = n.clipping_path_index();
+        for (i, c) in shaping_members(n) {
+            self.find_grid_of(c, view, found, clip == Some(i));
         }
     }
 
-    /// [`Self::find_member_grids`] of the group around `c`, for `c` and its members.
-    fn find_grid_of(&mut self, c: &Arc<Node>, view: Affine, grids: &mut MemberGrids) {
-        let mut inner = view;
+    /// [`Self::find_member_grids`] of the group around `c`, for `c` and its members. `clip` says whether
+    /// `c` is the clipping path of that group.
+    fn find_grid_of(&mut self, c: &Arc<Node>, view: Affine, found: &mut FoundGrids, clip: bool) {
+        if self.find_placed_type(c, view, found, clip) {
+            return;
+        }
+        let (mut inner, around) = (view, found.anti_alias);
         if !c.appearance.effects.is_empty() && !effects::outlines_type(c) {
             let key = art_in_type_grid(c, view);
             if let Some((_, grid)) = self.letters_grids.get(&key, self.stamp) {
-                grids.insert(key, *grid);
+                found.grids.insert(key, *grid);
                 inner = grid.0;
+                found.anti_alias = Some(grid.1);
             }
         }
-        self.find_member_grids(c, inner, grids);
+        self.find_member_grids(c, inner, found);
+        found.anti_alias = around;
     }
 
     /// The fill of a clipping path, or its stroke when it has no fill.
-    fn clip_letters_paint(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<Node>> {
+    pub(super) fn clip_letters_paint(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<Node>> {
         let (_, fill, stroke) = self.clip_paint_of(f, a);
         fill.or(stroke)
     }

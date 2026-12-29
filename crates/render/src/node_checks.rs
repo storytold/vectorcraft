@@ -168,6 +168,47 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold what a clipping path leaves out of its region and a drawing paints: a symbol instance,
+/// or type with more than its letters ([`effects::paints_beside_letters`])?
+pub(crate) fn holds_painted_parts(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || matches!(c.kind, NodeKind::SymbolInstance { .. }) || effects::paints_beside_letters(c));
+    holds
+}
+
+/// Does `n` hold type that its effects or perspective draw as outlines ([`effects::outlines_type`])?
+pub(crate) fn holds_outlined_type(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || matches!(c.kind, NodeKind::Text(_)) && effects::outlines_type(c));
+    holds
+}
+
+/// Does `n` hold type, also in the art of the symbols that its instances show?
+pub(crate) fn shows_type(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> bool {
+    fn look(n: &Node, names: &mut Vec<String>) -> bool {
+        let mut type_in = false;
+        n.walk(&mut |c| match &c.kind {
+            NodeKind::Text(_) => type_in = true,
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+            _ => {}
+        });
+        type_in
+    }
+    let mut names = vec![];
+    if look(n, &mut names) {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(name) = names.pop() {
+        let art = if seen.contains(&name) { None } else { symbols.symbol(&name).map(|s| &s.art) };
+        if art.is_some_and(|art| look(art, &mut names)) {
+            return true;
+        }
+        seen.insert(name);
+    }
+    false
+}
+
 /// Does `n` hold a brushed stroke, on an object or on the type path of type, or an object whose
 /// live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room the brush
 /// definition asks for, and its hairlines ([`crate::Renderer`]) follow the strokes in the brush.

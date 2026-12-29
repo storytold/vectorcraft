@@ -36,6 +36,7 @@ pub(crate) use nodes::geom_key;
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
 pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline, view_cut_tolerance};
+mod painted;
 mod text;
 pub(crate) use text::type_with_source_paints;
 
@@ -142,6 +143,7 @@ impl Renderer {
             text_fonts: 0,
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
             snapped_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
+            painted_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
             letters_grids: FrameCache::new(lru::LETTERS_GRID_BUDGET, 1024),
             threads: default_threads(),
             geom: PtrMap::default(),
@@ -866,6 +868,7 @@ impl Renderer {
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.snapped_clips.sweep(g);
+        self.painted_clips.sweep(g);
         self.letters_grids.sweep_late(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);

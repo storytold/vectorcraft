@@ -228,6 +228,9 @@ pub struct Renderer {
     /// Clip regions of art whose type is on whole pixels of a view, by the art and the bits of the
     /// view's coefficients (see [`Self::drawn_clip_of`]).
     snapped_clips: FrameCache<frame::ArtInView, SnappedClipEntry>,
+    /// The regions of all that art paints, for the raster effects around it, kept as `snapped_clips`
+    /// keeps its own and by the bits of the raster effects resolution (see [`Self::painted_region`]).
+    painted_clips: FrameCache<(frame::ArtInView, u64), SnappedClipEntry>,
     /// The view and edge smoothing that the last raster of an object with raster effects drew its
     /// type with, where they differ from those that the object is drawn with or a Rasterize effect of
     /// the object made it (see [`Self::keep_letters_grid`]). The object is held weakly so its address cannot be reused.

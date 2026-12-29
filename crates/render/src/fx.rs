@@ -86,7 +86,7 @@ pub(crate) use bounds::{
     LiveBrushes, SideBudget, brush_art_bounds_without, brush_art_meets_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline,
     drawn_outline_on_pixels, drawn_outlines, drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds, export_measures_paint,
     instance_painted_brush, measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without,
-    paints_near_each_object, path_cull_bounds, placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage, reach_on_sides,
+    paints_near_each_object, path_cull_bounds, placed_type_outline_on_pixels, placed_white_box, plain_cull_bounds, rasterize_stage, reach_on_sides,
     sharing_live_brushes, three_d_art_bounds, with_reach_around,
 };
 #[cfg(test)]

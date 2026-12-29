@@ -142,6 +142,23 @@ pub(crate) type ArtInTypeGrid = (usize, [u64; 4], [i64; 2]);
 /// Rasterize effect of their own.
 pub(crate) type MemberGrids = std::collections::HashMap<ArtInTypeGrid, (Affine, AntiAlias)>;
 
+/// Type (kept alive), the type that its Rasterize image is made of, the places that Transform effects
+/// put the image in, and the view and edge smoothing that draws its letters.
+pub(crate) type PlacedType = (Arc<Node>, Arc<Node>, Arc<[Affine]>, (Affine, AntiAlias));
+
+/// What draws the type of the members of a group on pixels of its own.
+#[derive(Default)]
+pub(crate) struct FoundGrids<'a, 'f> {
+    /// The frame that draws the group, to find `placed` in. `None` leaves those out.
+    pub(crate) frame: Option<&'a Frame<'f>>,
+    /// The edge smoothing of the pixels that the members being looked at are drawn on, when it is known.
+    pub(crate) anti_alias: Option<AntiAlias>,
+    pub(crate) grids: MemberGrids,
+    /// The members whose Rasterize image Transform effects place, by address. Their grids are in
+    /// `grids` too, under the type that the image is made of.
+    pub(crate) placed: HashMap<usize, PlacedType>,
+}
+
 /// The [`ArtInView`] of `n` drawn through `view`.
 pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
     (Arc::as_ptr(n) as usize, view.as_coeffs().map(f64::to_bits))

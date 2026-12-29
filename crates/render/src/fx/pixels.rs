@@ -1670,7 +1670,7 @@ impl Renderer {
         let drawn = letters.seen.get().or(letters.grid).unwrap_or(source);
         letters.seen.set(Some(drawn));
         let clips = |fx: &&RasterFx| matches!(fx, RasterFx::Feather { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask);
-        chain.iter().any(clips).then(|| self.letters_outline(frame.doc, content, drawn)).flatten()
+        chain.iter().any(clips).then(|| self.letters_outline(frame, content, drawn)).flatten()
     }
 
     /// Apply the stack's pixel effects in order on the source or Rasterize image. `art` is that of
