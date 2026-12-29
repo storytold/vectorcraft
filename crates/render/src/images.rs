@@ -239,6 +239,8 @@ pub(crate) struct ImageKey {
     /// `mip` and `tile` count the pixels of the file, of an image whose other entries hold it at reduced
     /// size ([`crate::paint::decode_tiles`]).
     pub own_grid: bool,
+    /// The inks of a CMYK image rather than pixels ([`crate::ink::raw_key`]).
+    pub raw_inks: bool,
 }
 
 impl ImageKey {
@@ -1179,6 +1181,7 @@ mod tests {
             tile: None,
             stack: 0,
             own_grid: false,
+            raw_inks: false,
         }
     }
 

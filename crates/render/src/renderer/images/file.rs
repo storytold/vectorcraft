@@ -11,7 +11,8 @@ use super::{
     frame_image_tint, grey_pixmap, image_mip, image_tint, images, lookup, mip_level, opaque_mip, reduced_opaque, shown_key, shown_pixmap,
     shows_embedded, visible_tiles,
 };
-use crate::paint::{DecodeMark, Tiled, decode_room};
+use crate::ink;
+use crate::paint::{DecodeMark, InkTile, Tiled, decode_ink_tiles, decode_room, decode_tiles};
 
 /// How the pixels of an image are shown.
 #[derive(Clone, Copy)]
@@ -50,6 +51,50 @@ impl FileImage<'_> {
     fn tile_key(&self, early: Option<&images::Tint>, mip: u8, (col, row): (u32, u32)) -> images::ImageKey {
         images::ImageKey { tint: early.cloned(), mip, tile: Some((col as u16, row as u16)), own_grid: true, ..self.key.clone() }
     }
+
+    /// Whether the frame paints a CMYK image shown with `look` from its inks rather than from the pixels
+    /// they show, so that the inks of its tiles are kept too.
+    fn paints_inks(&self, f: &Frame, sizes: Tiled, look: Look) -> bool {
+        sizes.inks
+            && !look.grey
+            && look.tint.is_none()
+            && f.ink.base() != Ink::BlackCoverage
+            && ink::shows_own_inks(&self.key)
+            && (f.plates.is_some() || ink::ink_key(&self.key, f.ink) != self.key)
+    }
+
+    /// Tile `tile` of the file's pixels halved `mip` times, colorized with `early`, when the store holds
+    /// it, `with_inks` when it holds its inks too.
+    fn kept_tile(&self, early: Option<&images::Tint>, (mip, tile): (u8, (u32, u32)), with_inks: bool) -> Option<KeptTile> {
+        let key = self.tile_key(early, mip, tile);
+        let inks = if with_inks { Some(lookup(&ink::raw_key(&key), true)?) } else { None };
+        Some(KeptTile { shown: lookup(&key, true)?, inks })
+    }
+
+    /// Read the tiles `missing` from the file in one pass, colorized with `early`, and keep them, `with_inks`
+    /// with their inks. `None` when they can't be read.
+    fn read(&self, sizes: Tiled, missing: &[(u8, (u32, u32))], early: Option<&images::Tint>, with_inks: bool) -> Option<Vec<KeptTile>> {
+        let bytes = &self.blob.bytes;
+        let made: Vec<InkTile> = if sizes.inks {
+            let lut = ink::key_lut(&self.key)?;
+            decode_ink_tiles(bytes, missing, (&self.recolor, early), &lut, with_inks, self.size.is_some())?
+        } else {
+            decode_tiles(bytes, missing, &self.recolor, early)?.into_iter().map(|shown| InkTile { shown, inks: None }).collect()
+        };
+        let keep = |(&(mip, tile), made): (&(u8, (u32, u32)), InkTile)| {
+            let key = self.tile_key(early, mip, tile);
+            let inks = made.inks.map(|pm| images::store().insert(ink::raw_key(&key), Arc::new(pm)));
+            KeptTile { shown: images::store().insert(key, Arc::new(made.shown)), inks }
+        };
+        Some(missing.iter().zip(made).map(keep).collect())
+    }
+}
+
+/// A tile of a file while it is drawn. The store keeps the pixels that something else holds.
+struct KeptTile {
+    shown: Arc<Pixmap>,
+    /// The inks behind them ([`ink::raw_key`]).
+    inks: Option<Arc<Pixmap>>,
 }
 
 /// An opaque tint is applied to the file's pixels before they are averaged, any other to the tiles.
@@ -221,7 +266,7 @@ pub(super) struct StackShown {
 /// The images of a stack and their files, `None` for a stack that isn't read in tiles.
 pub(crate) type FoundStack = (Arc<[Arc<Node>]>, Option<Arc<StackFiles>>);
 
-/// The files of a stack's images, bottom first, all read in tiles and of one size.
+/// The files of a stack's images, bottom first, all read in tiles, of one size and none of them CMYK.
 pub(crate) struct StackFiles {
     /// [`crate::stacked::Stack::id`].
     id: usize,
@@ -353,7 +398,8 @@ impl Renderer {
             return kept.unwrap_or(false);
         }
         let stencil = if preserved_stencil { crate::paint::Stencil::Opaque } else { crate::paint::Stencil::Coverage };
-        let Some(bilevel) = crate::paint::rows_bilevel(&file.blob.bytes, &file.recolor, stencil) else { return false };
+        let lut = ink::key_lut(&key);
+        let Some(bilevel) = crate::paint::rows_bilevel(&file.blob.bytes, &file.recolor, stencil, lut.as_deref()) else { return false };
         images::store().keep_bilevel(key, bilevel);
         bilevel
     }
@@ -370,7 +416,7 @@ impl Renderer {
     pub(super) fn stack_file_bilevel(&self, doc: &Document, im: &ImageObject, embedded: bool, opaque: bool) -> Option<bool> {
         let file = self.file_image(doc, im, embedded)?;
         let stencil = if opaque { crate::paint::Stencil::Binary } else { crate::paint::Stencil::Coverage };
-        crate::paint::rows_bilevel(&file.blob.bytes, &file.recolor, stencil)
+        crate::paint::rows_bilevel(&file.blob.bytes, &file.recolor, stencil, ink::key_lut(&file.key).as_deref())
     }
 
     /// Read the tiles in view of the files that `pieces`, the members of a group, show as pieces of
@@ -455,10 +501,13 @@ impl Renderer {
         let mut held = Vec::new();
         for (early, tiles) in &wanted.tiles {
             let early = early.as_ref();
+            // Other pieces than the first may not be colorized.
+            let with_inks = file.paints_inks(f, sizes, Look { tint: early, ..look });
+            let mut hold = |tile: KeptTile| held.extend(std::iter::once(tile.shown).chain(tile.inks));
             let mut missing = Vec::new();
             for &(mip, row, col) in tiles {
-                match lookup(&file.tile_key(early, mip, (col, row)), true) {
-                    Some(pm) => held.push(pm),
+                match file.kept_tile(early, (mip, (col, row)), with_inks) {
+                    Some(tile) => hold(tile),
                     None => missing.push((mip, (col, row))),
                 }
             }
@@ -467,12 +516,11 @@ impl Renderer {
             }
             // The pieces are drawn from windows of about as many pixels.
             let bytes: u64 = missing.iter().map(|&(mip, tile)| tile_bytes(ImageLevel::new(sizes.size, mip), tile)).sum();
-            if bytes.saturating_mul(2) > decode_room() || !takes_recolored(file.recolor.len(), sizes.size, &missing) {
+            let copies = if with_inks { 3 } else { 2 };
+            if bytes.saturating_mul(copies) > decode_room() || !takes_recolored(file.recolor.len(), sizes.size, &missing) {
                 return None;
             }
-            for ((mip, tile), pm) in missing.iter().zip(crate::paint::decode_tiles(&file.blob.bytes, &missing, &file.recolor, early)?) {
-                held.push(images::store().insert(file.tile_key(early, *mip, *tile), Arc::new(pm)));
-            }
+            file.read(sizes, &missing, early, with_inks)?.into_iter().for_each(hold);
         }
         if let Some(failures) = preview_failures {
             failures.restore();
@@ -655,7 +703,7 @@ impl Renderer {
         Some(Some(()))
     }
 
-    /// The files of `stack`'s images, when each is read in tiles, all are of one size and this frame
+    /// The files of `stack`'s images, when each is read in tiles, none is CMYK, all are of one size and this frame
     /// colorizes the image drawn with `tint` in the stack too. They are found once for all its images.
     fn stack_files(&mut self, f: &Frame, stack: &crate::stacked::Stack, tint: &images::Tint) -> Option<Arc<StackFiles>> {
         let tinted = |files: &StackFiles| files.tints.get(stack.at) == Some(tint);
@@ -678,7 +726,7 @@ impl Renderer {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = f.doc.shown_image(n, im);
             let file = self.file_image(f.doc, &shown, shows_embedded(f.doc, n.extras()))?;
-            let read = file.tiled(&shown)?.size;
+            let read = file.tiled(&shown).filter(|sizes| !sizes.inks)?.size;
             if *size.get_or_insert(read) != read {
                 return None;
             }
@@ -725,18 +773,25 @@ fn read_tiles(
     } else {
         largest * copies
     };
+    let with_inks = file.paints_inks(f, sizes, look);
+    let inks = match (with_inks, tiles_held) {
+        (false, _) => 0,
+        (true, true) => largest,
+        (true, false) => pixel_bytes(whole) + largest,
+    };
+    let converted = converted.saturating_add(inks);
     let room = decode_room();
     let window_cost = window_bytes(window, tiles_held);
     if converted > room.saturating_sub(window_cost) || tiles_held && window_cost > room {
         return None;
     }
     // Held here until they are drawn, in case the store drops some for the others.
-    let mut read: HashMap<(u32, u32), Arc<Pixmap>> = HashMap::new();
+    let mut read: HashMap<(u32, u32), KeptTile> = HashMap::new();
     let mut missing = Vec::new();
     for (tile, _) in tiles.iter().filter(|(_, shown)| shown.is_none()) {
-        match lookup(&file.tile_key(early, mip, *tile), true) {
-            Some(pm) => {
-                read.insert(*tile, pm);
+        match file.kept_tile(early, (mip, *tile), with_inks) {
+            Some(kept) => {
+                read.insert(*tile, kept);
             }
             None => missing.push((mip, *tile)),
         }
@@ -745,13 +800,12 @@ fn read_tiles(
         if tiles_held || !takes_recolored(file.recolor.len(), sizes.size, &missing) {
             return None;
         }
-        let made = crate::paint::decode_tiles(&file.blob.bytes, &missing, &file.recolor, early)?;
-        for ((_, tile), pm) in missing.into_iter().zip(made) {
-            read.insert(tile, images::store().insert(file.tile_key(early, mip, tile), Arc::new(pm)));
-        }
+        let made = file.read(sizes, &missing, early, with_inks)?;
+        read.extend(missing.into_iter().map(|(_, tile)| tile).zip(made));
     }
     for (tile, shown) in tiles.iter_mut().filter(|(_, shown)| shown.is_none()) {
-        let pm = read.remove(tile)?;
+        // Its inks are held until its pixels are made of them.
+        let KeptTile { shown: pm, inks: _inks } = read.remove(tile)?;
         *shown = if early.is_some() { Some(pm) } else { look_pixmap(f, file.tile_key(None, mip, *tile), pm, look, file.blob) };
     }
     Some(())

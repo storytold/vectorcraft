@@ -317,6 +317,7 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
         },
         _ => None,
     };
+    vectorcraft_doc::cancel::check()?;
     if let Some(kept) = kept {
         let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
         let img = stored(kept, kind.mime_type(), size, ppi)?;
