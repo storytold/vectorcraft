@@ -521,6 +521,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     stroke_scale: None,
     keep_box_angle: false,
     start_corner_axes: false,
+    keep_brush_spaces: false,
 };
 
 #[test]

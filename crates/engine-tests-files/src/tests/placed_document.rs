@@ -1738,6 +1738,55 @@ fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
     }
 }
 
+/// The canvas, an SVG export and Expand Appearance draw the brush art of a Repeat in a placed file alike:
+/// the flat nib is 10 pt wide on the upright copies, in the file as it is and in the file turned by 90°.
+#[test]
+fn exports_draw_the_copies_of_a_placed_files_repeat_as_the_canvas_does() {
+    use std::sync::Arc;
+
+    let dir = Folder::new("placed-nib-repeat");
+    let src = dir.file("repeat.vectorcraft");
+    let mut d = Document::new(200.0, 200.0);
+    let flat = vectorcraft_brush::Calligraphic { size: 10.0, roundness: 20.0, ..Default::default() };
+    let kind = vectorcraft_brush::BrushKind::Calligraphic(flat);
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Nib".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    // Four lines 60 pt from the middle of the page.
+    let line = Node::path(d.alloc_id(), shapes::line((60.0, 40.0).into(), (140.0, 40.0).into()), look);
+    let repeat = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(line)], 4, Some(60.0));
+    let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+    d.insert(Some(d.layers[0].id), 0, repeat).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let size = |doc: &Document| {
+        let art = doc.art_bounds().unwrap();
+        let ink = ink(doc, art.inflate(10.0, 10.0));
+        (ink.width(), ink.height())
+    };
+    for (angle, (width, height)) in [(0, (130.0, 122.0)), (90, (122.0, 130.0))] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        if angle != 0 {
+            s.execute("object.rotate", &json!({"ids": [id.0], "angle": angle})).unwrap();
+        }
+        let canvas = size(&s.doc().unwrap().doc);
+        let out = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        let file = json!({"name": "art.svg", "dataBase64": vectorcraft_format::base64_encode(out["text"].as_str().unwrap().as_bytes())});
+        let mut opened = Session::new();
+        opened.execute("document.open", &file).unwrap();
+        let exported = size(&opened.doc().unwrap().doc);
+
+        let params = json!({"moveH": 10});
+        s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        let expanded = size(&s.doc().unwrap().doc);
+        for (what, (w, h)) in [("canvas", canvas), ("SVG", exported), ("expanded", expanded)] {
+            assert!((w - width).abs() < 2.0 && (h - height).abs() < 2.0, "{what} at {angle}°: {w} by {h}");
+        }
+    }
+}
+
 /// A Rasterize effect that a Transform effect after it moves makes an image of the art as the canvas
 /// draws it: a pattern whose tile is a placed file with an effect of its own keeps the symbol, the
 /// pattern or the linked image that the file is drawn with.

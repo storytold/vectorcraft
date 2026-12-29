@@ -422,6 +422,10 @@ pub struct NodeExtras {
     /// their map where that file is placed, both in this object's own coordinates. Live evaluation
     /// sets it ([`crate::placed_document::FileArt::around`]); documents do not save it.
     pub placed_around: Option<Box<[Affine; 2]>>,
+    /// As an object that a Repeat or a blend of a placed file copies, the key of that file
+    /// ([`crate::StrokeLayer::brush_placement`]): the copies keep the
+    /// [`crate::StrokeLayer::brush_space`] of the file's strokes. Documents do not save it.
+    pub laid_out_in: Option<std::sync::Arc<str>>,
     /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
     /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
@@ -533,6 +537,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mesh_one_color: [false; 3],
     instance_art: false,
     placed_around: None,
+    laid_out_in: None,
     slicing_box: None,
     layout_box: None,
     gradient_box: None,

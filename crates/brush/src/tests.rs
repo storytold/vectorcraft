@@ -5449,6 +5449,36 @@ fn the_art_of_a_placed_files_brush_is_made_in_the_file_and_then_placed() {
     }
 }
 
+/// Whether a Scatter brush places a copy, and how far random values reach, are those of the path in its
+/// placed file: a stretch along the path does not make room for a copy, and it takes the art farther.
+#[test]
+fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
+    let moved = |placed: Affine| {
+        let weight = placed.determinant().abs().sqrt();
+        StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(placed)), ..stroke(weight) }
+    };
+    let [longer, shorter] = [4.0, 0.25].map(|along| Affine::scale_non_uniform(along, 1.0));
+
+    let mut sparse = scatter_brush(10_000.0);
+    let BrushKind::Scatter(s) = &mut sparse.kind else { panic!("scatter brush") };
+    s.modes = Some([Variation::Fixed; 4]);
+    let width = scatter_art_width(s).unwrap();
+    let first_copy = 50.0 * width;
+    for (length, placed, fits) in [(0.9 * first_copy, longer, false), (1.1 * first_copy, shorter, true)] {
+        let path = line(0.0, 0.0, length, 0.0);
+        assert_eq!(scatter_places_copy(&sparse, width, &path, &stroke(1.0)), fits, "in the file");
+        assert_eq!(scatter_places_copy(&sparse, width, &(placed * &path), &moved(placed)), fits, "placed");
+    }
+
+    // Half of the largest nib, 14 pt across, four times as far.
+    let varied = Calligraphic { size: 10.0, variation: [0.0, 0.0, 4.0], ..Default::default() };
+    let varied = Brush { name: "Varied".into(), kind: BrushKind::Calligraphic(varied) };
+    let reach = |path: &BezPath, stroke: &StrokeLayer| random_reach(&varied, path, stroke, Node::visual_bounds).unwrap();
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    assert!(near(reach(&path, &stroke(1.0)), 7.0, 1e-9));
+    assert!(near(reach(&(longer * &path), &moved(longer)), 28.0, 1e-6));
+}
+
 /// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
 /// drawing: a nib that follows the pen samples each subpath many times over, and a nib far larger than
 /// the loops of a path flattens them to a few sharp corners, each with many directions fanned in.

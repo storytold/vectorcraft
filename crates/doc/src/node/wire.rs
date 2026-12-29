@@ -699,6 +699,7 @@ impl From<NodeWire> for Node {
             mesh_one_color: [false; 3],
             instance_art: w.instance_art,
             placed_around: None,
+            laid_out_in: None,
             slicing_box: None,
             layout_box: None,
             gradient_box: None,
