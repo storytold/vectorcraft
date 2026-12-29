@@ -6,19 +6,21 @@
 //!   name, then its parameters, split into strings that `-` continues and `.` ends.
 //! - One object, the brush manager's order, has the order of the Brushes panel: its parameters
 //!   are the plug-in name and brush name of each brush, each one after a `/` and a space.
-//! - A Calligraphic brush's parameters are 11 numbers: the first is 1; the diameter, roundness and
-//!   angle as (low, high) pairs; how the diameter, roundness and angle vary; a last number, 0. The
-//!   codes follow the order of the Brush Options menu: 0 Fixed, 1 Random, 2 Pressure, 3 Stylus
+//! - A Calligraphic brush's parameters start with 1, then the diameter, roundness and angle as
+//!   (low, high) pairs, then how each varies. The last number, 0, may be missing. The codes follow
+//!   the order of the Brush Options menu: 0 Fixed, 1 Random, 2 Pressure, 3 Stylus
 //!   Wheel, 4 Tilt, 5 Bearing, 6 Rotation. A user's 6D Art Pen brushes (#372) vary the diameter
 //!   with 2, the roundness with 5 and the angle with 6, the angle over a whole turn, as the barrel
-//!   rotation turns the nib. An unknown code is read as Random when the value varies ([`mode`]).
+//!   rotation turns the nib. In a brush definition, an unknown code is read as Random when the
+//!   value varies ([`mode`]).
 //! - A path with a Calligraphic brush is a stroke in its art style ([`super::style`]): the filter
 //!   `(Adobe Calligraphic Brush Tool)`, its stroke's paint and weight (the weight scales the brush:
 //!   1 pt draws it at its own size), the brush by name (`/GObjRef : (name) (plug-in)
 //!   /PluginObject`), and the brush's settings for this path as entries: `Diameter`, `Roundness`,
 //!   `Angle`, their `…Variation` either side and `…DependsOn` codes, and `AngleRelativeTo` (0 the
-//!   page). Samples of the pen may follow a path's own lines on `%_` lines (`(hex) Xt n XD`). They
-//!   aren't read, so such a path keeps its drawn look when a setting varies with the pen.
+//!   page). A path with an unknown code keeps its drawn look. Samples of the pen may follow a
+//!   path's own lines on `%_` lines (`(hex) Xt n XD`). They aren't read, so such a path keeps its
+//!   drawn look when a setting varies with the pen.
 //! - A path with an Art brush is a stroke in its art style too: the filter
 //!   `(Adobe ArtOnPath Brush Tool)`, its stroke's paint and weight (the weight scales the art across
 //!   the path), the brush by name, and its settings for this path as entries: `Scaling`,
@@ -318,7 +320,7 @@ fn numbers(s: &str) -> Option<Vec<f64>> {
 }
 
 /// How a value varies, by its code: `None` for codes that aren't known.
-fn variation(code: f64) -> Option<Variation> {
+pub(super) fn variation(code: f64) -> Option<Variation> {
     match code {
         0.0 => Some(Variation::Fixed),
         1.0 => Some(Variation::Random),
@@ -337,8 +339,12 @@ fn mode(code: f64, varies: bool) -> Variation {
 }
 
 /// The angles from `low` to `high` (degrees), both turned by the same whole turns into the range from
-/// `least` to `most`. Angles that are in it, or that no whole turns put in it, stay as they are.
+/// `least` to `most`. Angles already in range, too large to turn reliably, or that no whole turns
+/// put in range stay as they are.
 fn turned_into((least, most): (f64, f64), (low, high): (f64, f64)) -> (f64, f64) {
+    if low.abs() > 1e6 || high.abs() > 1e6 {
+        return (low, high);
+    }
     let inside = |a: f64| (least..=most).contains(&a);
     let turns = 360.0 * ((low + high) / 720.0).round();
     let turned = (low - turns, high - turns);
@@ -434,7 +440,7 @@ fn bristle_object(params: &str) -> Result<(DraftKind, bool), BrushError> {
         length: length * 100.0,
         size: size * MM,
     };
-    let all_read = (*c0, *c1) == (0.0, 4.0) && shape.is_some() && in_range(BrushKind::Bristle(brush.clone()));
+    let all_read = (*c0, *c1) == (0.0, 4.0) && names.len() >= 2 && shape.is_some() && in_range(BrushKind::Bristle(brush.clone()));
     Ok((DraftKind::Bristle(brush), all_read))
 }
 
@@ -768,8 +774,9 @@ pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, 
 /// those that differ from the brush's, none when it draws with the brush's own. `None` when no stroke
 /// draws the brush so: its drawn look stays.
 ///
-/// A Calligraphic stroke's values must be within the brush's ranges. An Art stroke has a width, flips,
-/// a colorization and a scale with its guides of its own ([`own_scale`]). Its settings must be ones the
+/// A Calligraphic stroke's angle must be within one turn. It is compared modulo a turn, and the
+/// other values must be within the brush's ranges. An Art stroke has a width, flips, a colorization
+/// and a scale with its guides of its own ([`own_scale`]). Its settings must be ones the
 /// brush would open with ([`art_options`], [`guides_fit`]), and its `FoldAdjustment` the brush's. The
 /// lowest and highest width of a fixed width and the guides' lengths without Stretch Between Guides
 /// don't draw, so they may differ. `art`: [`note_art`].
@@ -781,15 +788,13 @@ pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashM
     let mut own = Map::new();
     match (&draft.kind, settings) {
         (DraftKind::Calligraphic(d), PathBrush::Calligraphic(c)) => {
-            let [_, roundness, size] = Calligraphic::RANGES;
-            if !close(d.angle, c.angle) {
-                // More than a turn isn't an angle these files write.
-                let angle = Some(c.angle).filter(|a| a.abs() <= 360.0).map(craft_geom::normalize_deg)?;
-                // The brush's own angle may be the path's after a whole turn.
-                if !close(d.angle, angle) {
-                    own.insert("angle".into(), json!(angle));
-                }
+            let angle = Some(c.angle).filter(|a| a.abs() <= 360.0).map(craft_geom::normalize_deg)?;
+            let brush_angle = craft_geom::normalize_deg(d.angle);
+            let delta = craft_geom::normalize_deg(angle - brush_angle);
+            if !close(brush_angle, brush_angle + delta) {
+                own.insert("angle".into(), json!(angle));
             }
+            let [_, roundness, size] = Calligraphic::RANGES;
             for (key, was, is, (low, high)) in [("roundness", d.roundness, c.roundness, roundness), ("size", d.size, c.size, size)] {
                 if !close(was, is) {
                     let is = Some(is).filter(|v| (low..=high).contains(v))?;

@@ -27170,6 +27170,7 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
             "2 /Dot art/ 5 1 0 0 / 0 1 1 7 1 1 0 0 0 0 0 0 0 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 200 1 1 1 0 0 0 0 0 0 0 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 -200 200 1 0 0",
+            "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 1000080 1000080 0 0 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 2 0",
             "2 /Dot art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 13",
             "2 /Dot art/ 0 0/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 0",
@@ -27183,6 +27184,7 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
         &[
             "0 4 0.6 0.4 0.3 0.8 1.5 2 library Other_Shape",
             "0 4 0.6 0.4 0.3 0.8 1.5 2",
+            "0 4 0.6 0.4 0.3 0.8 1.5 2 05_Round_Fan",
             "0 4 0.6 0.4 0.3 0.8 5 2 library 05_Round_Fan",
             "1 4 0.6 0.4 0.3 0.8 1.5 2 library 05_Round_Fan",
         ],
@@ -27636,15 +27638,19 @@ fn a_brush_that_cant_be_read_leaves_the_layers_and_other_brushes() {
         plugin_object(CALLIGRAPHIC, "Huge", "1 2 inf 40 60 -30 10 1 0 2 0"),
         plugin_object(SCATTER, "Odd", &SPRAY.replace("Dot art", "Odd art")),
         plugin_object(SCATTER, "Lost", &SPRAY.replace("Dot art", "Nowhere")),
+        plugin_object(SCATTER, "Short Spray", "2 /Dot art/ 5 1 0 0 / 0 0.5 1.5 1 1.2 2 0 -0.25 0.25 2 -45 30 1 1"),
         plugin_object(ART_BRUSH, "Bare", "2 / / / / / / 0 0/ 5 0 0 0 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"),
         plugin_object(BRISTLE, "Nib", MOP),
+        plugin_object(BRISTLE, "Short Mop", "0 4 0.6 0.4 0.3 0.8 1.5"),
+        plugin_object(BRISTLE, "Word", "0 4 thick 0.4 0.3 0.8 1.5 2 library 05_Round_Fan"),
     ]
     .concat();
-    let r = read_ok(&format!("{bad_art}{objects}{}", layer(&(rect_path(0.0, 0.0, 10.0, 10.0) + "f\n"))));
+    let dot = brush_art("Dot art", 4.0);
+    let r = read_ok(&format!("{bad_art}{dot}{objects}{}", layer(&(rect_path(0.0, 0.0, 10.0, 10.0) + "f\n"))));
     assert_eq!(art(&r.doc).len(), 1, "the layer's art");
     let lib = vectorcraft_brush::library(&r.doc);
     assert_eq!(lib.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Nib"], "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.ends_with("Brushes panel (6)")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.ends_with("Brushes panel (9)")), "{:?}", r.warnings);
 }
 
 /// Files with brush objects and no brushes VectorCraft reads get an empty list, not the defaults.
@@ -28784,11 +28790,28 @@ fn a_path_with_its_own_calligraphic_settings_opens_with_them_where_they_draw_its
     let (n, checks) = brushed_as(&def, &plain, &drawn_with(&def, "Six D", &serde_json::json!({}), None));
     assert!(matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke().unwrap().brush_options.is_empty(), "{n:#?}");
     assert_eq!(checks, 0);
-    // So does an angle past half a turn that is the brush's own.
-    let turned = plugin_object(CALLIGRAPHIC, "Six D", "1 6 6 40 40 270 270 0 0 0 0");
-    let style = brushed_style("Six D", 1.0, [(6.0, 0.0), (40.0, 0.0), (270.0, 0.0)], [0, 0, 0], 0);
-    let (n, checks) = brushed_as(&turned, &style, &drawn_with(&turned, "Six D", &serde_json::json!({}), None));
-    assert!(matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke().unwrap().brush_options.is_empty(), "{n:#?}");
+    // Equivalent angles also take no check.
+    for (brush_angle, path_angle) in [(270, 270.0), (270, -90.0), (-180, 180.0), (180, -180.0)] {
+        let turned = plugin_object(CALLIGRAPHIC, "Six D", &format!("1 6 6 40 40 {brush_angle} {brush_angle} 0 0 0 0"));
+        let style = brushed_style("Six D", 1.0, [(6.0, 0.0), (40.0, 0.0), (path_angle, 0.0)], [0, 0, 0], 0);
+        let (n, checks) = brushed_as(&turned, &style, &drawn_with(&turned, "Six D", &serde_json::json!({}), None));
+        assert!(matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke().unwrap().brush_options.is_empty(), "{n:#?}");
+        assert_eq!(checks, 0);
+    }
+    let large = plugin_object(CALLIGRAPHIC, "Six D", "1 6 6 40 40 1000080 1000080 0 0 0 0");
+    let style = brushed_style("Six D", 1.0, [(6.0, 0.0), (40.0, 0.0), (1000080.0, 0.0)], [0, 0, 0], 0);
+    let (n, checks) = brushed_as(&large, &style, &drawn_with(&large, "Six D", &serde_json::json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 0);
+}
+
+/// An unknown variation code keeps the drawn look of a Calligraphic stroke.
+#[test]
+fn an_unknown_calligraphic_variation_code_keeps_the_drawn_look() {
+    let def = plugin_object(CALLIGRAPHIC, "Nib", "1 2 6 40 40 30 30 1 0 0 0");
+    let style = brushed_style("Nib", 1.0, [(4.0, 2.0), (40.0, 0.0), (30.0, 0.0)], [7, 0, 0], 0);
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Nib", &serde_json::json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
     assert_eq!(checks, 0);
 }
 

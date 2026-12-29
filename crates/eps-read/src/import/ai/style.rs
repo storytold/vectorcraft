@@ -2185,7 +2185,8 @@ const CALLIGRAPHIC_ENTRIES: [&str; 14] = [
 
 /// A Calligraphic brush's filter `f` as the stroke it paints: `None` when it isn't a stroke in a
 /// color, names no Calligraphic brush, holds an entry or a width that isn't read, or its settings
-/// aren't all there as numbers. An angle relative to the path isn't read.
+/// aren't all there as numbers. Unknown variation codes and angles relative to the path keep the
+/// drawn look.
 fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
     let real = |key: &str| entry(f, key, Kind::Real).ok().flatten();
     let code = |key: &str| entry(f, key, Kind::Int).ok().flatten();
@@ -2208,6 +2209,9 @@ fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
     let values = [real("Angle")?, real("Roundness")?, real("Diameter")?];
     let variation = [real("AngleVariation")?, real("RoundnessVariation")?, real("DiameterVariation")?].map(f64::abs);
     let codes = [code("AngleDependsOn")?, code("RoundnessDependsOn")?, code("DiameterDependsOn")?];
+    if codes.into_iter().any(|code| super::brush::variation(code).is_none()) {
+        return None;
+    }
     Some(StyleItem::Stroke {
         paint: f.stroke.clone()?,
         width: f.width,
