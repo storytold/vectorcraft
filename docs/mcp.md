@@ -23452,8 +23452,9 @@ Batch exports (#1935):
   replace?}` adds a file's presets (a name in use gets a number unless `replace`; a built-in name always gets one; a
   name that already ends in a number gets the next free one, so `Web 2` comes in as `Web 3`; a file with settings
   `.save` refuses, with more than 1000 presets, or larger than 4194304 bytes adds none). The import leaves out a row's
-  `format`, `suffix` or `folder` that is not a string, and format `settings` or a `flattener` that is not an object, as older
-  versions did not read them. A preset name, saved or imported, keeps its first 255
+  `format`, `suffix` or `folder` that is not a string, format `settings` that are not an object, and the `flattener` of
+  an EPS or PDF row or of the `eps` or `pdf` settings that is neither an object nor null, as older versions did not read
+  them. A preset name, saved or imported, keeps its first 255
   characters. Opening a `.vcexportpresets` file imports it.
   The Asset Export panel menu lists Custom (no preset) and the presets, and holds Save As Preset…, Save Changes, Delete
   Preset, Import Preset… and Export Preset…. `ui.assetExport.applyPreset {name, toggle?}` applies the preset

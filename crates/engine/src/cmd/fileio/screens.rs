@@ -304,7 +304,7 @@ fn ignores_use_artboards(format: &str) -> bool {
 
 /// Refuse the values of `options`, a row in format `format` or the settings of that format, that have the
 /// wrong type and that the encoder reads late or not at all. [`readable_settings`] leaves the same values
-/// out of stored settings.
+/// out of stored settings. A saved step keeps such a `flattener`, which [`export`] leaves out.
 fn check_option_types(format: &str, options: &Value) -> Result<()> {
     if ignores_use_artboards(format) {
         super::encode::use_artboards(C, options)?;
@@ -312,7 +312,7 @@ fn check_option_types(format: &str, options: &Value) -> Result<()> {
     if matches!(format, "dxf" | "dwg") && options.get("selectedOnly").is_some_and(|value| !value.is_null()) {
         switch_or(options, "selectedOnly", false, C)?;
     }
-    if options.get("flattener").is_some_and(|value| is_refused_option(format, "flattener", value)) {
+    if !crate::cmd::is_reading_saved_step() && options.get("flattener").is_some_and(|value| is_refused_option(format, "flattener", value)) {
         return Err(bad(C, "`flattener` must be an object"));
     }
     Ok(())
@@ -789,10 +789,12 @@ impl Naming {
 
 /// The format rows `p` asks for (`formats`, else `preset`'s, else one PNG at 1x), each with the
 /// format's `settings` and the top-level `antiAlias`. A saved step plays without the values that are
-/// refused now, as when it was recorded ([`readable_settings`]).
+/// refused now, as when it was recorded. Its `flattener` of the wrong type stays in the row's options:
+/// it overrides the format's settings and makes the row a file of its own ([`Row::file_key`]).
 fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
     let recorded = p.as_object().filter(|_| crate::cmd::is_reading_saved_step());
-    let recorded = recorded.map(|p| Value::Object(readable_settings(p.clone())));
+    let refused = |format: &str, key: &str, value: &Value| key != "flattener" && is_refused_option(format, key, value);
+    let recorded = recorded.map(|p| Value::Object(without_values(p.clone(), refused)));
     let p = recorded.as_ref().unwrap_or(p);
     let settings = settings_of(p)?;
     let rows: Vec<Value> = match (preset, p.get("formats")) {
@@ -1770,7 +1772,14 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             if ungrown.is_some() {
                 use_document_bleed(&mut r);
             }
-            Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
+            let mut options = merge(with_black_output(s, C, &r.options)?, fill.clone());
+            // Only a saved step still has a `flattener` of the wrong type here ([`rows_of`]).
+            if is_refused_option(r.format.id, "flattener", &options["flattener"])
+                && let Some(o) = options.as_object_mut()
+            {
+                o.remove("flattener");
+            }
+            Ok(Row { options, ..r })
         })
         .collect::<Result<Vec<_>>>()?;
     let st = s.doc()?;
