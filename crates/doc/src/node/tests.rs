@@ -2909,6 +2909,23 @@ fn nested_shared_opacity_masks_are_transformed_once() {
     }
 }
 
+/// Placing unlinked masks stops on a canceled thread when its record says so, and only then.
+#[test]
+fn placing_opacity_masks_stops_when_canceled() {
+    let mask = OpacityMask { linked: false, ..OpacityMask::new(plain_square(1), true) };
+    let masked = |id| Arc::new(plain_square(id).with_mask(Some(Box::new(mask.clone()))));
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let left_edges = [TransformedMasks::stopping_when_canceled(), TransformedMasks::default()].map(|mut masks| {
+        let mut art = Node::group(NodeId(4), vec![masked(2), masked(3)]);
+        crate::cancel::scope(&token, None, || {
+            crate::pattern::place_unlinked_masks(&mut art, Affine::translate((5.0, 0.0)), false, &mut masks);
+        });
+        [0, 1].map(|i| mask_art(&art.children().unwrap()[i]).geometric_bounds().unwrap().x0)
+    });
+    assert_eq!(left_edges, [[0.0, 0.0], [5.0, 5.0]]);
+}
+
 /// Repeats whose source art shares an opacity mask go on sharing it when they are transformed together.
 #[test]
 fn repeats_share_a_transformed_opacity_mask() {

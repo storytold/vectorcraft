@@ -65,12 +65,11 @@ pub(super) fn set_pixel_aligned(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "ids": [] }));
     }
     s.edit("Align to Pixel Grid", |d, _| {
+        let mut masks = TransformedMasks::default();
         for id in &changed {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             n.extras_mut().pixel_aligned = on;
-            if on {
-                snap_object(n, Scaling::default());
-            }
+            snap_if_aligned_with(n, &mut masks);
         }
         Ok(())
     })?;
@@ -389,7 +388,7 @@ fn snap_instances_in_mask(art: &mut Arc<Node>, natural: &HashMap<String, Affine>
 
 /// Snap the art of pixel-aligned symbol `name` to the pixel grid as it is drawn at the symbol's
 /// natural size: each path and compound path in it snaps as a pixel-aligned object does
-/// ([`snap_object`]), measured from the symbol's origin. Returns whether the stored art changed
+/// ([`snap_object_in`]), measured from the symbol's origin. Returns whether the stored art changed
 /// and whether snapping moved geometry or rounded a painted stroke.
 pub(crate) fn snap_symbol_art(doc: &mut Document, name: &str) -> (bool, bool) {
     let natural = doc.symbol_natural_xf(name);
@@ -585,7 +584,13 @@ pub(crate) fn resnap_with(d: &mut Document, id: NodeId, sc: Scaling, masks: &mut
 /// After an edit of `n`'s strokes: when `n` is pixel-aligned, round its stroke weights and snap it to
 /// the pixel grid again, since a new weight or alignment can move where the stroke's edges fall.
 pub(crate) fn snap_if_aligned(n: &mut Node) -> bool {
-    n.extras().pixel_aligned && snap_object(n, Scaling::default())
+    snap_if_aligned_with(n, &mut TransformedMasks::default())
+}
+
+/// [`snap_if_aligned`] for one object of several in an edit: `masks` is for all of them, and those
+/// that share an opacity mask go on sharing it.
+pub(crate) fn snap_if_aligned_with(n: &mut Node, masks: &mut TransformedMasks) -> bool {
+    n.extras().pixel_aligned && snap_object_in(n, Scaling::default(), Affine::IDENTITY, masks)
 }
 
 /// Whether `n` holds pixel-aligned art or an instance of a pixel-aligned symbol. Size fitting uses
@@ -614,12 +619,9 @@ fn holds_aligned(n: &Node) -> bool {
 /// visible, painted, centered stroke on the object has an odd weight, and to whole points otherwise.
 /// A compound path snaps each of its paths. Placed gradients and linked opacity masks of an object
 /// whose anchors moved follow it ([`follow_snap`]). Reports whether geometry or a painted stroke changed.
-fn snap_object(n: &mut Node, sc: Scaling) -> bool {
-    snap_object_in(n, sc, Affine::IDENTITY, &mut TransformedMasks::default())
-}
-
-/// [`snap_object`] with the pattern tiles moved as [`keep_pixel_aligned_drawn`] moves them for
-/// `frame`. `masks` is for all the objects of the edit, which go on sharing their opacity masks.
+///
+/// The pattern tiles move as [`keep_pixel_aligned_drawn`] moves them for `frame`. `masks` is for all the
+/// objects of the edit, which go on sharing their opacity masks.
 fn snap_object_in(n: &mut Node, sc: Scaling, frame: Affine, masks: &mut TransformedMasks) -> bool {
     let (half, rounded) = round_strokes(n);
     let before = n.geometric_bounds();

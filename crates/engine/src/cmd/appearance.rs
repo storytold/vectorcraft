@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::text::{TypeChanges, TypeStyles};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer, TransformedMasks};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::{outermost, selected_roots, selection_roots};
@@ -1402,6 +1402,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     s.edit(if fill { "Add New Fill" } else { "Add New Stroke" }, |d, _| {
         // The objects that got a new topmost row of the kind: the series stores its paint even when the object showed it.
         let mut added = Vec::new();
+        let mut masks = TransformedMasks::default();
         for (id, row) in ids.iter().zip(&per) {
             if let Some(n) = d.node_mut(*id) {
                 if let Some(i) = n.appearance.item_of_kind(*row, true)
@@ -1448,7 +1449,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
                     added.push((*id, fill));
                 }
                 if !fill {
-                    super::object::snap_if_aligned(n);
+                    super::object::snap_if_aligned_with(n, &mut masks);
                 }
             }
         }
@@ -1474,6 +1475,7 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
     // When every object is cleared already, the document and its undo history stay as they are.
     let before = s.doc()?.doc.clone();
     super::overprint::edit_counted(s, "Clear Appearance", |d| {
+        let mut masks = TransformedMasks::default();
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
                 clear(n);
@@ -1481,7 +1483,7 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if faces.contains(id) || edges.contains(id) {
                     keep_rows_of_kind(n, faces.contains(id));
                 }
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let kept = capture_series_looks(&before, d, &ids);
@@ -1703,6 +1705,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
     super::overprint::edit_counted(s, if copy { "Copy Appearance" } else { "Move Appearance" }, |d| {
         d.node(source).ok_or(EngineError::NoNode(source))?;
         let src = d.node(read).cloned().ok_or(EngineError::NoNode(read))?;
+        let mut masks = TransformedMasks::default();
         for id in &targets {
             let to = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             let mut ap = rebased(&src.appearance, src.geometric_bounds(), to.geometric_bounds());
@@ -1713,14 +1716,14 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             to.appearance = ap.into();
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
-            super::object::snap_if_aligned(to);
+            super::object::snap_if_aligned_with(to, &mut masks);
         }
         let forgot = clear_stood_for(d, &group);
         for id in &cleared {
             if let Some(n) = d.node_mut(*id) {
                 clear(n);
                 (n.isolate, n.knockout, n.knockout_shape) = (false, Default::default(), false);
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let changed: Vec<NodeId> = cleared.iter().chain(&targets).copied().collect();
@@ -1762,6 +1765,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
         _ => vec![Vec::new(); ids.len()],
     };
     super::overprint::edit_counted(s, "Reduce to Basic Appearance", |d| {
+        let mut masks = TransformedMasks::default();
         for (id, at) in ids.iter().zip(&active) {
             if let Some(n) = d.node_mut(*id) {
                 // The active row stays when it is a visible fill or stroke; otherwise the topmost
@@ -1787,7 +1791,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
                 if faces.contains(id) || edges.contains(id) {
                     keep_rows_of_kind(n, faces.contains(id));
                 }
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let kept = capture_series_looks(&before, d, &ids);
@@ -1853,6 +1857,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         // The targets that have the row: an aligned row leaves out the members of a graph's Axes or Legend group that
         // lack it, and the graph keeps the rows of the labels and lines it reached only.
         let mut reached = Vec::new();
+        let mut masks = TransformedMasks::default();
         for (id, at) in ids.iter().zip(&per) {
             let Some(&idx) = at.first() else { continue };
             let Some(n) = d.node_mut(*id) else { continue };
@@ -1865,7 +1870,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(item) = n.appearance.items.get_mut(idx) else { continue };
             reached.push(*id);
             set_row(item, p, paint.as_ref(), blend, bounds);
-            super::object::snap_if_aligned(n);
+            super::object::snap_if_aligned_with(n, &mut masks);
             let items = &n.appearance.items;
             if let Some(fill) =
                 items.get(idx).map(AppearanceItem::is_fill).filter(|f| items.iter().rposition(|it| it.is_fill() == *f && it.visible()) == Some(idx))
@@ -1979,6 +1984,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     super::overprint::edit_counted(s, "Remove Item", |d| {
         // The targets that had a row to remove, as in `set_item`.
         let mut reached = Vec::new();
+        let mut masks = TransformedMasks::default();
         for (id, idx) in ids.iter().zip(&per) {
             if let Some(n) = d.node_mut(*id) {
                 if idx.iter().any(|i| *i < n.appearance.items.len()) {
@@ -1990,7 +1996,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
                 for &i in idx.iter().rev() {
                     n.appearance.remove_item(i);
                 }
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let kept = capture_series_look_changes(&before, d, &ids);
@@ -2118,6 +2124,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = require_whole_targets(s, p, "appearance.showAllHidden")?;
     let before = s.doc()?.doc.clone();
     let ids = s.edit("Show All Hidden Attributes", |d, _| {
+        let mut masks = TransformedMasks::default();
         let shown: Vec<NodeId> = roots
             .iter()
             .copied()
@@ -2125,7 +2132,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
                 d.node_mut(*id).is_some_and(|n| {
                     let shown = n.appearance.show_all();
                     if shown {
-                        super::object::snap_if_aligned(n);
+                        super::object::snap_if_aligned_with(n, &mut masks);
                     }
                     shown
                 })
@@ -2623,6 +2630,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // A graph label takes the paints on its characters, which the graph keeps for its kind of label.
     let labels = super::graph::graph_labels_among(&before, &targets);
     super::overprint::edit_counted(s, "Eyedropper", |d| {
+        let mut masks = TransformedMasks::default();
         for id in &targets {
             if let Some(n) = d.node_mut(*id) {
                 match part_of(id) {
@@ -2641,6 +2649,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                         picked.apply(n, &attrs_for(id), append, characters.get(id), focal, !labels.contains(id));
                     }
                 }
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         check_text_bounds(d)?;
@@ -3099,7 +3108,6 @@ impl Picked {
             }
             n.appearance.items.extend(above.into_iter().map(|(_, it)| it));
             n.appearance.effects.extend(placed.effects);
-            super::object::snap_if_aligned(n);
             return;
         }
         let whole = ap.fill == FillAttrs::ALL && ap.stroke == StrokeAttrs::ALL;
@@ -3165,7 +3173,6 @@ impl Picked {
         } else {
             focal_attrs(&mut n.appearance, &placed, ap, focal);
         }
-        super::object::snap_if_aligned(n);
     }
 
     /// A whole pick ([`Self::apply`] with every fill and stroke attribute) onto a Live Paint face
@@ -3187,7 +3194,6 @@ impl Picked {
         let mut kept: Vec<AppearanceItem> = items.iter().filter(|it| it.is_fill() != fill).cloned().collect();
         kept.splice(at..at, taken);
         n.appearance.items = kept;
-        super::object::snap_if_aligned(n);
     }
 }
 

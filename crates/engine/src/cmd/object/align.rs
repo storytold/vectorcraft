@@ -633,6 +633,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
     }
     holding(s, paths.iter().map(|path| path.id), |s| {
         s.edit("Align", |d, _| {
+            let mut masks = TransformedMasks::default();
             for PlacedAnchors { id, m, points } in &paths {
                 let moves: Vec<((usize, usize), Vec2)> =
                     points.iter().map(|&(r, q)| (r, stored_move(*m, target(q) - q))).filter(|(_, dv)| *dv != Vec2::ZERO).collect();
@@ -645,7 +646,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
                         a.translate(dv);
                     }
                 }
-                snap_anchor_path(d, *id);
+                snap_anchor_path(d, *id, &mut masks);
             }
             Ok(())
         })
@@ -823,8 +824,9 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
                     a.translate(dv);
                 }
             }
+            let mut masks = TransformedMasks::default();
             for (id, _) in &targets {
-                snap_anchor_path(d, *id);
+                snap_anchor_path(d, *id, &mut masks);
             }
             Ok(())
         })
@@ -833,11 +835,11 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
 }
 
 /// After anchors of path `id` moved: snap the path, or the compound path that holds it, to the
-/// pixel grid again when it is pixel-aligned.
-fn snap_anchor_path(d: &mut Document, id: NodeId) {
+/// pixel grid again when it is pixel-aligned. `masks` is for all the paths of the edit.
+fn snap_anchor_path(d: &mut Document, id: NodeId, masks: &mut TransformedMasks) {
     let top = crate::cmd::path::compound_or_self(d, id);
     if let Some(n) = d.node_mut(top) {
-        super::pixelgrid::snap_if_aligned(n);
+        super::pixelgrid::snap_if_aligned_with(n, masks);
     }
 }
 

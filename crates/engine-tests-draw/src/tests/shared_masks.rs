@@ -13,9 +13,14 @@ use crate::Session;
 /// A session with two selected rectangles that share an opacity mask, whose art is a square and type
 /// that a pattern paints.
 fn session_with_shared_mask() -> (Session, [NodeId; 2]) {
+    session_with_shared_mask_at([20, 200])
+}
+
+/// [`session_with_shared_mask`] with the left edges of the rectangles at `xs`.
+fn session_with_shared_mask_at(xs: [i32; 2]) -> (Session, [NodeId; 2]) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    let ids = [20, 200].map(|x| {
+    let ids = xs.map(|x| {
         let made = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 30, "height": 20})).unwrap();
         NodeId(made["id"].as_u64().unwrap())
     });
@@ -62,6 +67,39 @@ fn transformed_objects_go_on_sharing_an_opacity_mask() {
         let [a, b] = mask_arts(&s, ids);
         assert!(Arc::ptr_eq(&a, &b), "{command}");
         assert_eq!(a.children().unwrap()[0].geometric_bounds(), Some(square), "{command}");
+    }
+}
+
+/// The other commands that transform each object by itself leave two objects in one place, which take
+/// the same transform, the opacity mask they share.
+#[test]
+fn objects_in_one_place_go_on_sharing_an_opacity_mask() {
+    for (command, params) in [
+        ("object.transformEach", json!({"moveH": 12})),
+        ("object.align", json!({"horizontal": "right", "to": "artboard"})),
+        ("object.setBounds", json!({"basis": "page", "x": 80, "reference": 0})),
+        ("object.makePixelPerfect", json!({})),
+        ("object.slice.move", json!({"dx": 12, "dy": 0})),
+        ("artboard.move", json!({"index": 0, "dx": 12, "dy": 0, "moveArt": true})),
+        ("artboard.rearrange", json!({"indices": [0], "at": [60, 40]})),
+        ("addon.arrange.match", json!({"size": "both", "source": "top"})),
+    ] {
+        let (mut s, ids) = session_with_shared_mask_at([20, 20]);
+        // The edges of a 1 point stroke are off the pixel grid here.
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        if command == "object.slice.move" {
+            s.execute("object.slice.make", &json!({})).unwrap();
+        }
+        if command == "addon.arrange.match" {
+            let source = s.execute("shape.rectangle", &json!({"x": 300, "y": 100, "width": 60, "height": 50})).unwrap();
+            s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0, source["id"]]})).unwrap();
+        }
+        let square = |s: &Session| mask_arts(s, ids).map(|art| art.children().unwrap()[0].geometric_bounds());
+        let before = square(&s);
+        s.execute(command, &params).unwrap();
+        let [a, b] = mask_arts(&s, ids);
+        assert!(Arc::ptr_eq(&a, &b), "{command}");
+        assert_ne!(square(&s), before, "{command}");
     }
 }
 

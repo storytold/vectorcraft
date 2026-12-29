@@ -2033,6 +2033,47 @@ fn objects_go_on_sharing_an_opacity_mask_whose_instance_snaps() {
     assert!(whole(&[(e, f)]), "{e} {f}");
 }
 
+/// Paths that share a linked opacity mask go on sharing it when Align to Pixel Grid, or an edit of
+/// their strokes after it, snaps them the same way.
+#[test]
+fn paths_go_on_sharing_an_opacity_mask_that_follows_their_snap() {
+    use std::sync::Arc;
+
+    let mask_art = |s: &Session, id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().mask.clone().unwrap().art;
+    // Each edit gives a 3 point stroke an even weight or removes it, so the edges go from half points to whole ones.
+    for (command, params) in [
+        ("stroke.set", json!({"weight": 2})),
+        ("stroke.weightDown", json!({})),
+        ("paint.setStroke", json!({"none": true})),
+        ("appearance.clear", json!({})),
+        ("appearance.removeItem", json!({"index": 1})),
+        ("appearance.setItem", json!({"index": 1, "weight": 2})),
+        ("appearance.copyFrom", json!({})),
+    ] {
+        let mut s = new_doc();
+        let source = path(&mut s, "M200 200 L220 200 L220 220 L200 220 Z", 2.0);
+        let ids = [0, 1].map(|_| path(&mut s, "M10 20 L20.5 20 L20.5 30.5 L10 30.5 Z", 3.0));
+        let art = path(&mut s, "M12 22 L18 22 L18 28 L12 28 Z", 2.0);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mask = vectorcraft_doc::OpacityMask::new((*d.remove(NodeId(art)).unwrap()).clone(), true);
+        for id in ids {
+            d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+
+        s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        let [a, b] = ids.map(|id| mask_art(&s, id));
+        assert!(Arc::ptr_eq(&a, &b), "aligned");
+        assert_ne!(a.geometric_bounds(), mask.art.geometric_bounds(), "aligned");
+
+        let params = if command == "appearance.copyFrom" { json!({"source": source, "ids": ids}) } else { params };
+        s.execute(command, &params).unwrap();
+        let [after, other] = ids.map(|id| mask_art(&s, id));
+        assert!(Arc::ptr_eq(&after, &other), "{command}");
+        assert_ne!(after.geometric_bounds(), a.geometric_bounds(), "{command}");
+    }
+}
+
 /// An instance snapped to whole points takes the art of its linked opacity mask along by the same
 /// amount, as a move does; the art of an unlinked mask stays where it is.
 #[test]
