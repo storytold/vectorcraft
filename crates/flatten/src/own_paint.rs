@@ -25,7 +25,7 @@ use vectorcraft_render::effects;
 use crate::analysis::in_clipping_path;
 use crate::envelope::fix_ids;
 use crate::expand::{may_read_own_paint, seeded_here};
-use crate::symbols::sampling_makes_art;
+use crate::symbols::{InstanceClip, sampling_makes_art};
 
 /// Whether a command, or a step of Expand, replaces an object with other art.
 pub type Replaced<'a> = dyn Fn(&Node) -> bool + 'a;
@@ -184,8 +184,36 @@ fn loses_effects(n: &Node) -> bool {
 
 /// Do the shapes that a group around `n`, a symbol instance or a live object, paints change when `n` becomes
 /// art?
-pub fn changes_shapes(n: &Node) -> bool {
+fn changes_shapes(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) || samples_outside_repeats(n) || loses_effects(n)
+}
+
+/// [`changes_shapes`] for object `id` of `d`. The instances in the copies of a Repeat in an envelope stay
+/// linked, so only the effects in such a Repeat count.
+pub fn changes_shapes_in(d: &Document, id: NodeId) -> bool {
+    let bent = |n: &Node| matches!(n.kind, NodeKind::Repeat(_)) && InstanceClip::of(d, id).bends_art();
+    d.node(id).is_some_and(|n| if bent(n) { loses_effects(n) } else { changes_shapes(n) })
+}
+
+/// The symbol instances in `n`, which is at `clip`, that stay linked when `n` expands, because an envelope
+/// bends them ([`InstanceClip::bends_art`]). With `expands` the envelopes in `n` expand as well, and what they
+/// hold becomes art with them.
+pub fn linked_in_envelopes(n: &Node, clip: InstanceClip, expands: bool) -> HashSet<NodeId> {
+    fn add(n: &Node, clip: InstanceClip, expands: bool, linked: &mut HashSet<NodeId>) {
+        if expands && matches!(n.kind, NodeKind::Envelope { .. }) {
+            return;
+        }
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) && clip.bends_art() {
+            linked.insert(n.id);
+        }
+        let clip_at = n.clipping_path_index();
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            add(c, clip.member(n, clip_at == Some(i)), expands, linked);
+        }
+    }
+    let mut linked = HashSet::new();
+    add(n, clip, expands, &mut linked);
+    linked
 }
 
 /// Do the outlines of type `n` add shapes to what a group around it paints, beside its letters, which it
@@ -199,10 +227,11 @@ pub fn outlines_add_shapes(n: &Node) -> bool {
         || layout().glyphs.iter().any(|g| g.colour.is_some())
 }
 
-/// Does expanding this Repeat make art of sampled symbols outside its nested Repeats?
+/// Does expanding this Repeat make art of sampled symbols outside its nested Repeats? Those in an envelope
+/// stay linked.
 fn samples_outside_repeats(n: &Node) -> bool {
     fn makes_art(n: &Node, samples: bool) -> bool {
-        !matches!(n.kind, NodeKind::Repeat(_))
+        !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Envelope { .. })
             && (sampling_makes_art(n, samples) || n.children().into_iter().flatten().any(|c| makes_art(c, samples)))
     }
     matches!(&n.kind, NodeKind::Repeat(spec) if spec.source.iter().any(|c| makes_art(c, spec.samples_colors())))
@@ -726,11 +755,20 @@ pub fn before_steps(d: &mut Document, n: &mut Node, scope: PaintScope) -> HashSe
 }
 
 /// Prepare `n`, art with `scope` that a Repeat placed, for expanding the sampled symbol instances in it, and
-/// with `nested` the Repeats too. Without it what is in a Repeat stays as it is. The objects this adds are
-/// taken from `left`. Returns the objects that stay.
-pub fn before_samples(d: &mut Document, n: &mut Node, scope: PaintScope, nested: bool, left: &mut usize) -> HashSet<NodeId> {
-    let sampled = |n: &Node| sampling_makes_art(n, false);
-    let change = if nested { Change::expand(&makes_sampled_art) } else { Change { in_repeats: false, ..Change::only(&sampled) } };
+/// with `nested` the Repeats too. Without it what is in a Repeat stays as it is. The instances in `linked` stay
+/// linked ([`linked_in_envelopes`]). The objects this adds are taken from `left`. Returns the objects that stay.
+pub fn before_samples(
+    d: &mut Document,
+    n: &mut Node,
+    scope: PaintScope,
+    nested: bool,
+    linked: &HashSet<NodeId>,
+    left: &mut usize,
+) -> HashSet<NodeId> {
+    let sampled = |n: &Node| sampling_makes_art(n, false) && !linked.contains(&n.id);
+    // A placed document that is still live here has to stay, and is found in each copy.
+    let makes_art = |n: &Node| sampled(n) || is_placed(n) || repeats_sampled_but(n, linked);
+    let change = if nested { Change::expand(&makes_art) } else { Change { in_repeats: false, ..Change::only(&sampled) } };
     if let Some(mut art) = art_leaving(d, n, scope, change, *left) {
         // Check how many nodes the finished art adds before adopting it.
         let added = art.count_with_masks().saturating_sub(n.count_with_masks());
@@ -754,20 +792,19 @@ fn before_replacing(d: &mut Document, n: &mut Node, scope: PaintScope, change: C
     kept
 }
 
-/// Does expanding `n`, a copy that a Repeat placed, make art of a symbol instance with sampled colors?
-/// Also for a placed document: one that is still live here has to stay, and is found in each copy.
-fn makes_sampled_art(n: &Node) -> bool {
-    sampling_makes_art(n, false) || is_placed(n) || repeats_sampled(n)
-}
-
 /// Is `n` a Repeat whose copies can hold symbol instances with sampled colors, which become art?
 pub fn repeats_sampled(n: &Node) -> bool {
+    repeats_sampled_but(n, &HashSet::new())
+}
+
+/// [`repeats_sampled`] without counting the instances in `linked`.
+pub fn repeats_sampled_but(n: &Node, linked: &HashSet<NodeId>) -> bool {
     /// `samples`: a Repeat around `n` samples colors.
-    fn makes_art(n: &Node, samples: bool) -> bool {
+    fn makes_art(n: &Node, samples: bool, linked: &HashSet<NodeId>) -> bool {
         let samples = samples || matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors());
-        sampling_makes_art(n, samples) || n.children().into_iter().flatten().any(|c| makes_art(c, samples))
+        (sampling_makes_art(n, samples) && !linked.contains(&n.id)) || n.children().into_iter().flatten().any(|c| makes_art(c, samples, linked))
     }
-    matches!(n.kind, NodeKind::Repeat(_)) && makes_art(n, false)
+    matches!(n.kind, NodeKind::Repeat(_)) && makes_art(n, false, linked)
 }
 
 #[cfg(test)]
@@ -945,8 +982,10 @@ mod tests {
         d.raise_next_id(100);
         let outer = painted(10, inner);
         let (mut steps, mut copy) = (outer.clone(), outer.clone());
-        let kept =
-            [before_steps(&mut d, &mut steps, PaintScope::default()), before_samples(&mut d, &mut copy, PaintScope::default(), true, &mut 1_024)];
+        let kept = [
+            before_steps(&mut d, &mut steps, PaintScope::default()),
+            before_samples(&mut d, &mut copy, PaintScope::default(), true, &HashSet::new(), &mut 1_024),
+        ];
         for (n, kept) in [steps, copy].iter().zip(kept) {
             assert_eq!(n.appearance.items, outer.appearance.items, "the outer group keeps its stroke");
             assert_eq!(kept.len(), 2, "the two live objects stay: {kept:?}");

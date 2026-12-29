@@ -1019,8 +1019,29 @@ pub(super) fn outlines_change_group_paint(d: &Document, n: &Node) -> bool {
     if d.stored_in_clipping_path(n.id) {
         return false;
     }
-    // Plane effects turn inline graphics into art.
-    (t.runs.iter().any(|r| r.inline.is_some()) && bends_inline_graphics(n) && outline_on_plane(&mut n.clone())) || outlines_add_shapes(n)
+    outlines_add_shapes(n) || (t.runs.iter().any(|r| r.inline.is_some()) && bent_graphics_add_shapes(d, n))
+}
+
+/// Does the art that the inline graphics of type `n` become on its perspective plane ([`outlines_on_plane`])
+/// have shapes? A graphic that becomes an image has none.
+fn bent_graphics_add_shapes(d: &Document, n: &Node) -> bool {
+    use vectorcraft_render::effects;
+
+    let mut n = n.clone();
+    if !bends_inline_graphics(&n) || !outline_on_plane(&mut n) {
+        return false;
+    }
+    let faces = super::flatten::shows_faces(d, &n);
+    let art = super::flatten::with_three_d_art(faces, || effects::reshape_type_with_inline_art_checked(d, &n));
+    let mut shapes = false;
+    if let Some(art) = art {
+        art.walk(&mut |g| {
+            if g.extras().inline_art {
+                g.walk(&mut |c| shapes |= matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_)));
+            }
+        });
+    }
+    shapes
 }
 
 /// The type of `texts` to outline: all but the type whose outlines the own fills and strokes of a group around
