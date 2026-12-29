@@ -21801,7 +21801,9 @@ selected artboards keeps its size.
 Delete Empty Artboards: `artboard.deleteEmpty {}` deletes every artboard with no artwork on it, with its guides, in
 one undo step, and returns the indices it deleted (numbered as before) as `{deleted: [index…]}`. An artboard has
 artwork when an object (hidden, locked and template art included; guides not) has visual bounds that meet or touch
-it, with the brush art of a path or of the frame or path of type; a group counts by its members, a clip group or clipping layer by its members inside the clip. Locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked
+it. Brush art counts too, including brushes on type, in symbols or placed documents, and on a group's own stroke
+along each member. A clip group or clipping layer counts by its members inside the clip and by any brush on the
+clipping path where it paints. Locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked
 artboard left, artboard 1 can go). With
 nothing to delete the command is disabled and fails with `no empty artboards to delete`.
 

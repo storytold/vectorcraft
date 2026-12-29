@@ -65,45 +65,57 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     brush_fx::without_points(|| craft_geom::union_opt(effect_bounds(symbols, &shown), fx::brush_art_bounds(symbols, &shown)))
 }
 
-enum PathBrushBounds {
+enum BrushHitBounds {
     Cull(Option<Rect>),
     Drawn(Option<Rect>),
+    Rows(Vec<Rect>),
 }
 
-/// Check whether the brush art of paths and type would meet an area if shown. The callback takes a node,
+/// Check whether an object's brush art would meet an area if shown. The callback takes a node,
 /// its clipping role, an area, and whether an exact result is required. For a clipping path, only
-/// its painted parts count. Each node and role shares its bounds across areas and passes.
+/// its painted parts count. The containers contribute only their own strokes, separately for each
+/// painted member. Each node and role shares its bounds across areas and passes.
 pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node, bool, Rect, bool) -> bool) -> R) -> R {
     let _brush_owners = BrushOwners::name();
+    let _reads = symbols.document().use_prepared_placed_reads();
     let brushes = vectorcraft_brush::BrushLookup::default();
     let cache = RefCell::new(HashMap::new());
     f(&|n, as_clip, area, exact| {
-        let meets = |b: Rect| b.x0 <= area.x1 && area.x0 <= b.x1 && b.y0 <= area.y1 && area.y0 <= b.y1;
+        let meets = |b: Rect| b.overlaps(area);
         let mut kept = cache.borrow_mut();
-        let bounds = kept.entry((n.id, as_clip)).or_insert_with(|| {
-            // The frame or path of type can have a brush, as a clipping path and as ordinary art.
-            let drawn = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
-            let pieces = as_clip && n.extras().clip_pieces;
-            if (drawn || pieces) && brush_fx::holds_brushed(symbols, n) {
-                PathBrushBounds::Cull(fx::object_brush_cull_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip))
-            } else {
-                PathBrushBounds::Drawn(None)
-            }
-        });
+        let bounds = kept.entry((n.id, as_clip)).or_insert_with(|| brush_cull_boxes(symbols, &brushes, n, as_clip));
         match *bounds {
-            PathBrushBounds::Drawn(b) => return b.is_some_and(meets),
-            PathBrushBounds::Cull(Some(b)) => {
+            BrushHitBounds::Drawn(b) => return b.is_some_and(meets),
+            BrushHitBounds::Rows(ref boxes) => return boxes.iter().copied().any(meets),
+            BrushHitBounds::Cull(Some(b)) => {
                 let hit = meets(b);
                 if !hit || !exact {
                     return hit;
                 }
             }
-            PathBrushBounds::Cull(None) => {}
+            BrushHitBounds::Cull(None) => {}
         }
         let drawn = fx::object_brush_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip);
-        *bounds = PathBrushBounds::Drawn(drawn);
+        *bounds = BrushHitBounds::Drawn(drawn);
         drawn.is_some_and(meets)
     })
+}
+
+fn brush_cull_boxes(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, as_clip: bool) -> BrushHitBounds {
+    let cull = || BrushHitBounds::Cull(fx::object_brush_cull_bounds(symbols, brushes, &shown_for_brush(n, as_clip), as_clip));
+    if as_clip {
+        return if brush_fx::holds_brushed(symbols, n) { cull() } else { BrushHitBounds::Drawn(None) };
+    }
+    match &n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if vectorcraft_brush::has_brush(n) => {
+            BrushHitBounds::Rows(fx::container_brush_boxes(symbols, brushes, &shown_for_brush(n, false)))
+        }
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } if brush_fx::holds_brushed(symbols, n) => cull(),
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) if fx::can_hold_brush(symbols, n) => {
+            BrushHitBounds::Cull(None)
+        }
+        _ => BrushHitBounds::Drawn(None),
+    }
 }
 
 /// `n` as if it were shown. A clipping path made of pieces ([`vectorcraft_doc::NodeExtras::clip_pieces`])
@@ -116,6 +128,11 @@ fn shown_for_brush(n: &Node, as_clip: bool) -> Cow<'_, Node> {
     // The clip paint split itself checks visibility when extracting a text background.
     if !n.visible {
         shown.to_mut().visible = true;
+    }
+    if n.is_template()
+        && let NodeKind::Layer { template, .. } = &mut shown.to_mut().kind
+    {
+        *template = false;
     }
     shown
 }

@@ -72,6 +72,57 @@ pub(crate) fn object_brush_bounds(symbols: &SymbolBoxes, brushes: &vectorcraft_b
     })
 }
 
+/// Brush art of a container's own stroke rows, with a box for each painted member.
+pub(crate) fn container_brush_boxes(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Vec<Rect> {
+    fn row_boxes(m: &Measure<'_, '_>, row: &Node, clip: Option<Rect>, boxes: &mut Vec<Rect>) {
+        if row.draws_nothing() {
+            return;
+        }
+        if matches!(row.kind, NodeKind::Group { clip: false, .. }) {
+            row.children().into_iter().flatten().for_each(|part| row_boxes(m, part, clip, boxes));
+        } else if let Some(b) = m.object(row) {
+            match clip {
+                None => boxes.push(b),
+                Some(clip) if b.overlaps(clip) => boxes.push(b.intersect(clip)),
+                Some(_) => {}
+            }
+        }
+    }
+
+    if n.draws_nothing() {
+        return Vec::new();
+    }
+    let whole = effects::copies_carry_raster(n)
+        || effects::outer_effects(n).iter().any(|e| e.visible && effects::is_raster(&e.id) && !super::bounds::paints_near_each_object(&e.id));
+    if whole {
+        // Copies can carry their own effects, and effects such as Radial Blur read the whole input.
+        return crate::bounds::bounds_within_limit(symbols, n, crate::bounds::output_bounds).into_iter().collect();
+    }
+    let mut left = vectorcraft_doc::live::max_generated();
+    let make = || {
+        let art = effects::drawn_container(Some(symbols.document()), n);
+        let used = art.as_ref().map_or(0, Node::count_with_masks);
+        (art, used)
+    };
+    let Some((art, _)) = vectorcraft_doc::live::with_inner_placement_work(&mut left, make) else {
+        return crate::brush_fx::cull_bounds(symbols, n).into_iter().collect();
+    };
+    let Some(art) = art else { return Vec::new() };
+    let clip = art.clipping_path().and_then(|path| path.clip_box(Some(symbols)));
+    if art.clips() && clip.is_none() {
+        return Vec::new();
+    }
+    let mut boxes = Vec::new();
+    crate::brush_fx::without_points(|| {
+        measured_with_lookup(symbols, brushes, &Cell::new(PLACEMENTS), None, |m| {
+            effects::each_own_paint_art(n, &art, &mut |_, row| row_boxes(m, row, clip, &mut boxes));
+        });
+    });
+    // The container's outer effects draw around the art after its clipping path limits it.
+    boxes.iter_mut().for_each(|b| *b = with_own_raster_reach(symbols, &art, *b));
+    boxes
+}
+
 /// A conservative box for procedural brush paint. Effects and brushes with their own artwork can
 /// extend beyond the source stroke's reach and use the exact measure.
 pub(crate) fn object_brush_cull_bounds(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, as_clip: bool) -> Option<Rect> {
