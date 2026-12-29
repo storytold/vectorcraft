@@ -67,6 +67,8 @@ const SPOT_GRADIENTS_L2: &str =
 const SPOT_GRADIENTS_SHARED: &str = "gradients whose spot inks can't share a DeviceN color space are written without the spot inks";
 const SPOT_GRADIENTS_PERCEPTUAL: &str = "Perceptual gradients of spot colors are written in process colors";
 const SPOT_GRADIENTS_HUE: &str = "gradients of spot colors mixed around the hue wheel are written in process colors";
+const REGISTRATION_GRADIENT_ALTERNATE: &str = "gradients with a Registration stop beside stops that together print every ink show \
+    Registration darker where the file is viewed without its plates; the plates are right";
 const REGISTRATION_SPOTS: &str = "gradients with a Registration stop are written without it on one or more spot plates";
 const REGISTRATION_MESHES: &str = "gradient meshes that mix Registration with other colors are written without it on the spot plates there";
 const SPOT_MESHES: &str = "gradient meshes that mix a spot color with other colors are written without the spot ink there";
@@ -395,6 +397,56 @@ impl SpotInk {
         }
         let [c, m, y, k] = self.cmyk.map(|v| ps::num(f64::from(v)));
         format!("/DeviceCMYK {{dup {c} mul exch dup {m} mul exch dup {y} mul exch {k} mul}}")
+    }
+}
+
+/// How the CMYK alternate of a DeviceN space ([`Scene::device_n_space`]) shows its inks together.
+#[derive(Clone, Copy, PartialEq)]
+enum Alternate {
+    /// The amounts of the inks add up.
+    Sum,
+    /// The inks print over one another, as the composite of an image with spot plates shows them
+    /// ([`Separated::composite`]).
+    Over,
+    /// The space of a gradient with a Registration stop: the tint that all of the inks share is
+    /// Registration, which shows as that tint of the process inks alone. The rest of each spot ink's
+    /// tint adds up with them.
+    Registration,
+}
+
+impl Alternate {
+    /// The tint transform to CMYK of a space whose component `i` has the CMYK amounts `weights[i]` at
+    /// 100%, `process` of them process inks and spot inks after those. It collects the tints in an
+    /// array, then makes each component of the alternate.
+    fn tint_transform(self, weights: &[[f32; 4]], process: usize) -> String {
+        let mut code = format!("{{{} array astore", weights.len());
+        let shared = self == Self::Registration;
+        if shared {
+            // The least tint, above the array.
+            code.push_str(" dup 0 get");
+            for i in 1..weights.len() {
+                let _ = write!(code, " 1 index {i} get 2 copy gt {{exch}} if pop");
+            }
+        }
+        let over = self == Self::Over;
+        for j in 0..4 {
+            // How deep the array is below the value being made, and the least tint once a tint is above it.
+            let depth = if shared { j + 2 } else { j + 1 };
+            code.push_str(if over { " 1" } else { " 0" });
+            for (i, w) in weights.iter().enumerate().filter(|(_, w)| w[j] > 0.0) {
+                let _ = write!(code, " {depth} index {i} get");
+                if shared && i >= process {
+                    let _ = write!(code, " {depth} index sub");
+                }
+                let add = if over { "1 exch sub mul" } else { "add" };
+                let _ = write!(code, " {} mul {add}", ps::num(f64::from(w[j])));
+            }
+            if over {
+                code.push_str(" 1 exch sub");
+            }
+        }
+        code.push_str(if shared { " 6 -2 roll pop pop}" } else { " 5 -1 roll pop}" });
+        code
     }
 }
 
@@ -2097,11 +2149,29 @@ impl<'a> Scene<'a> {
     /// as well ([`Self::fills_every_plate`]). A spot ink named like a process ink prints on that
     /// ink's plate. Empty when no such stop above a tint of 0 colors a stretch.
     fn registration_spots(&self, g: &vectorcraft_color::Gradient) -> Vec<String> {
-        let prints = |s: &vectorcraft_color::GradientStop| self.fills_every_plate(s) && unit(s.tint) > 0.0;
-        if !g.stops.iter().any(prints) || !g.stops.iter().zip(g.reached_stops()).any(|(s, r)| r && prints(s)) {
+        if !self.prints_registration(g) {
             return vec![];
         }
         self.doc.spot_ink_names().into_iter().filter(|n| !PROCESS_PLATES.contains(&n.as_str())).collect()
+    }
+
+    /// Does a Registration stop of `g` above a tint of 0 color a stretch, on a page with plates
+    /// ([`Self::fills_every_plate`])?
+    fn prints_registration(&self, g: &vectorcraft_color::Gradient) -> bool {
+        let prints = |s: &vectorcraft_color::GradientStop| self.fills_every_plate(s) && unit(s.tint) > 0.0;
+        g.stops.iter().any(prints) && g.stops.iter().zip(g.reached_stops()).any(|(s, r)| r && prints(s))
+    }
+
+    /// How the CMYK alternate shows a gradient that prints Registration. In each stretch, the
+    /// stops other than Registration must leave out a common ink for the shared tint to come from
+    /// Registration alone. If any stretch fails this rule, the alternate adds the inks throughout.
+    fn gradient_alternate(&self, g: &vectorcraft_color::Gradient, inks: &[Vec<f32>]) -> Alternate {
+        let fits = g.stops.windows(2).zip(inks.windows(2)).all(|(stops, amounts)| {
+            let first_registration = self.fills_every_plate(&stops[0]);
+            let second_registration = self.fills_every_plate(&stops[1]);
+            amounts[0].iter().zip(&amounts[1]).any(|(&a, &b)| (first_registration || a <= 0.0) && (second_registration || b <= 0.0))
+        });
+        if fits { Alternate::Registration } else { Alternate::Sum }
     }
 
     /// Warn when a Registration stop of `g`, written in process colors, would print on spot plates.
@@ -2205,7 +2275,7 @@ impl<'a> Scene<'a> {
             self.warn(SPOT_GRADIENTS_RGB);
             return None;
         }
-        let space = self.mix_space(one, &process, &names)?;
+        let space = self.gradient_ink_space(g, one, &process, &names, &inks)?;
         if separated {
             self.warn(SPOT_GRADIENTS_CMYK);
         }
@@ -2317,18 +2387,37 @@ impl<'a> Scene<'a> {
         Some((inks, separated))
     }
 
+    /// Choose the gradient's ink space and warn if its DeviceN alternate adds Registration to every ink.
+    fn gradient_ink_space(
+        &mut self,
+        g: &vectorcraft_color::Gradient,
+        one: Option<&str>,
+        process: &[usize],
+        names: &[String],
+        inks: &[Vec<f32>],
+    ) -> Option<GradientSpace> {
+        let registration = one.is_none() && !names.is_empty() && self.o.level == Level::Three && self.prints_registration(g);
+        let alternate = if registration { self.gradient_alternate(g, inks) } else { Alternate::Sum };
+        let space = self.mix_space(one, process, names, alternate)?;
+        if registration && alternate == Alternate::Sum {
+            self.warn(REGISTRATION_GRADIENT_ALTERNATE);
+        }
+        Some(space)
+    }
+
     /// The space of a gradient's inks: the Separation space of `one` when the gradient is in that
     /// spot ink alone, or CMYK for process inks alone at both levels. Other mixes use a DeviceN
     /// space of process inks `process` (indices into CMYK) and spot inks `names` at Level 3.
     /// At Level 2, mixes of spot inks alone use their RGB colors ([`GradientSpace::Overprint`]).
-    /// `None`, with a warning, when no space holds the inks.
-    fn mix_space(&mut self, one: Option<&str>, process: &[usize], names: &[String]) -> Option<GradientSpace> {
+    /// `alternate` is how a CMYK alternate shows the inks. `None`, with a warning, when no space holds
+    /// the inks.
+    fn mix_space(&mut self, one: Option<&str>, process: &[usize], names: &[String], alternate: Alternate) -> Option<GradientSpace> {
         let space = if let Some(name) = one {
             self.spot_space(name).map(|i| GradientSpace::Inks(format!("VCsp{i}"), 1))
         } else if names.is_empty() {
             Some(GradientSpace::Process(Space::Cmyk))
         } else if self.o.level == Level::Three {
-            self.device_n_space(process, names)
+            self.device_n_space(process, names, alternate)
         } else {
             self.warn(SPOT_GRADIENTS_L2);
             if !process.is_empty() {
@@ -2348,20 +2437,8 @@ impl<'a> Scene<'a> {
     /// whose Separation space has an RGB alternate, else CMYK, with each spot ink's CMYK
     /// equivalent. `None` when a spot ink has no Separation space, two colorants share a name, a
     /// spot ink's colorant has the name of a process ink, `All` or `None`, or there are more than
-    /// [`MAX_DEVICE_N`] colorants. The CMYK alternate adds the inks up; [`Self::image_inks_space`]
-    /// prints them over one another.
-    fn device_n_space(&mut self, process: &[usize], names: &[String]) -> Option<GradientSpace> {
-        self.device_n_space_of(process, names, false)
-    }
-
-    /// [`Self::device_n_space`] of the process inks and spot inks `names` for the plates of an image,
-    /// whose CMYK alternate prints the inks over one another, as the image's composite does
-    /// ([`Separated::composite`]).
-    fn image_inks_space(&mut self, names: &[String]) -> Option<GradientSpace> {
-        self.device_n_space_of(&[0, 1, 2, 3], names, true)
-    }
-
-    fn device_n_space_of(&mut self, process: &[usize], names: &[String], over: bool) -> Option<GradientSpace> {
+    /// [`MAX_DEVICE_N`] colorants. `alternate` is how the CMYK alternate shows the inks together.
+    fn device_n_space(&mut self, process: &[usize], names: &[String], alternate: Alternate) -> Option<GradientSpace> {
         if process.len() + names.len() > MAX_DEVICE_N {
             return None;
         }
@@ -2389,25 +2466,11 @@ impl<'a> Scene<'a> {
                 let _ = write!(def, "{} cvn ", ps::string(c));
             }
         }
-        // The tint transform: the components into an array, then each component of the alternate.
         let n = weights.len();
         if let Some(light) = self.ink_light(names).filter(|_| process.is_empty()) {
             let _ = write!(def, "] /DeviceRGB {}]", light.tint_transform());
         } else {
-            // Each CMYK ink is the sum of the components times their amounts of it, or what is left of
-            // the paper once each component covers its part.
-            let _ = write!(def, "] /DeviceCMYK {{{n} array astore");
-            for j in 0..4 {
-                def.push_str(if over { " 1" } else { " 0" });
-                for (i, w) in weights.iter().enumerate().filter(|(_, w)| w[j] > 0.0) {
-                    let add = if over { "1 exch sub mul" } else { "add" };
-                    let _ = write!(def, " {} index {i} get {} mul {add}", j + 1, ps::num(f64::from(w[j])));
-                }
-                if over {
-                    def.push_str(" 1 exch sub");
-                }
-            }
-            def.push_str(" 5 -1 roll pop}]");
+            let _ = write!(def, "] /DeviceCMYK {}]", alternate.tint_transform(&weights, process.len()));
         }
         let i = match self.device_n.iter().position(|d| *d == def) {
             Some(i) => i,
@@ -3430,7 +3493,7 @@ impl<'a> Scene<'a> {
 
     /// The DeviceN space of the process inks and the inks of `spots`, spot plates of `plates`, each
     /// the ink of a spot swatch. `None` without any, in RGB, at Level 2, which has no DeviceN spaces,
-    /// when the inks can't share one ([`Self::image_inks_space`]), when a swatch has Registration's
+    /// when the inks can't share one ([`Self::device_n_space`]), when a swatch has Registration's
     /// name, whose colorant `All` no such space may name, for an image that is too large, and when
     /// they hold more samples than an image of plates may ([`Separated::fits`]).
     fn plates_space(&mut self, plates: &Separated, spots: &[&InkPlate]) -> Option<GradientSpace> {
@@ -3444,7 +3507,7 @@ impl<'a> Scene<'a> {
             return None;
         }
         let names: Vec<String> = spots.iter().map(|p| p.name.clone()).collect();
-        self.image_inks_space(&names)
+        self.device_n_space(&[0, 1, 2, 3], &names, Alternate::Over)
     }
 
     /// The four process plates of `plates`, with the spot plates that `own` leaves out in them.
@@ -3521,7 +3584,7 @@ impl<'a> Scene<'a> {
             return Some(vec![]);
         }
         if self.o.level == Level::Three {
-            let GradientSpace::Inks(space, _) = self.device_n_space(&process, &[])? else { return None };
+            let GradientSpace::Inks(space, _) = self.device_n_space(&process, &[], Alternate::Sum)? else { return None };
             return Some(vec![InkPass { space, values: process.iter().map(|&i| c[i]).collect(), process }]);
         }
         Some(process.iter().map(|&i| InkPass { space: self.process_separation(i), values: vec![c[i]], process: vec![i] }).collect())
