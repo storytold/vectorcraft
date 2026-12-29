@@ -1298,7 +1298,20 @@ mod tests {
             assert!(t.pointer(&on, &ev(PointerKind::Down, 200.0, 250.0)).is_empty());
             let a = t.pointer(&on, &ev(PointerKind::Drag, to.x, to.y));
             assert!((turn_of(&a[1]) - 31.0).abs() < 1e-9, "{to:?}: {}", turn_of(&a[1]));
-            assert_eq!(tick_count(&t.overlays(&on), &on), 0);
+            // The only guide lines are the upright and the level one through the anchor, no angle ticks.
+            let overlays = t.overlays(&on);
+            assert_eq!(tick_count(&overlays, &on), 2, "{to:?}: {overlays:?}");
+            let through = |a: Point, b: Point| {
+                let upright = (a.x - anchor.x).abs() < 1e-9 && (b.x - anchor.x).abs() < 1e-9;
+                let level = (a.y - anchor.y).abs() < 1e-9 && (b.y - anchor.y).abs() < 1e-9;
+                (upright, level)
+            };
+            for (upright, level) in [(true, false), (false, true)] {
+                let found = overlays.iter().any(
+                    |o| matches!(o, Overlay::Line { a, b, color, dashed: false } if *color == on.smart_guide_color && through(*a, *b) == (upright, level)),
+                );
+                assert!(found, "{to:?}: {overlays:?}");
+            }
             let up = t.pointer(&on, &ev(PointerKind::Up, to.x, to.y));
             assert!((turn_of(&up[0]) - 31.0).abs() < 1e-9, "{to:?}: {up:?}");
         }
