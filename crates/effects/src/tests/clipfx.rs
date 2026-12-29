@@ -2127,15 +2127,16 @@ fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
         let mut overlap = Node::group(NodeId(11), vec![Arc::new(clip.clone()), Arc::new(square)]);
         overlap.extras_mut().clip_intersect = true;
         overlap.appearance.effects = effects(on_overlap);
-        let mut group = clip_group(10, overlap);
-        group.appearance.effects = effects(on_clip);
-        let mut outer = Node::group(NodeId(13), vec![Arc::new(group)]);
-        outer.appearance.effects = effects(on_outer);
-        let mut d = Document::new(400.0, 400.0);
-        let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, outer).unwrap();
-        let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip));
-        assert_eq!(contours(runs), [want], "Outline Stroke on {what}");
+        for (place, mut group) in [("under", clip_group(10, overlap.clone())), ("over", clip_group_on_top(10, overlap))] {
+            group.appearance.effects = effects(on_clip);
+            let mut outer = Node::group(NodeId(13), vec![Arc::new(group)]);
+            outer.appearance.effects = effects(on_outer);
+            let mut d = Document::new(400.0, 400.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, outer).unwrap();
+            let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip));
+            assert_eq!(contours(runs), [want], "Outline Stroke on {what}, the clipping path {place} the art");
+        }
     }
 
     // The stroke follows the outside of the moved letters and skips the crossbar's end inside the stem.
