@@ -1527,9 +1527,10 @@ mod tests {
             let count = |job: &[&str], line: &str| job.iter().filter(|l| l.trim() == line).count();
             assert_eq!((count(gate, "command: cargo xtask ci checks"), count(font_tests, "command: cargo xtask ci font-tests")), (1, 1));
             // Every job that runs `cargo xtask ci` waits for the one `turn` job: the groups, `lint` and
-            // the font tests, whose own turn could be canceled after the others had started.
-            assert_eq!(count(gate, "needs: turn"), gate_groups::GATE_GROUPS.len() + 1);
-            assert_eq!((count(font_tests, "needs: turn"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
+            // the font tests, whose own turn could be canceled after the others had started. All but
+            // `lint` also wait for `start`, which holds back a pull request's tests.
+            assert_eq!((count(gate, "needs: turn"), count(gate, "needs: [turn, start]")), (1, gate_groups::GATE_GROUPS.len()));
+            assert_eq!((count(font_tests, "needs: [turn, start]"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
             // Each group's job, the lint job and the font tests.
             let mut fonts: Vec<&str> = lines.iter().filter_map(|l| l.trim().strip_prefix("craft-fonts-ref: ")).collect();
             assert_eq!(fonts.len(), gate_groups::GATE_GROUPS.len() + 2);
