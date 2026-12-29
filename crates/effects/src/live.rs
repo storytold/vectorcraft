@@ -1491,6 +1491,80 @@ mod tests {
         }
     }
 
+    /// The live objects in the symbol of an instance in perspective are drawn on its plane, also in a group
+    /// with a 3D effect, which stays on the group. An envelope there bends the art of the instances in it,
+    /// and the geometry effects of a live object run before the plane takes it.
+    #[test]
+    fn a_plane_takes_the_live_objects_in_the_symbol_of_an_instance() {
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let held = |n: Node| Node::group(NodeId(40), vec![Arc::new(n)]);
+        let with = |mut n: Node, id: &str, params| {
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+            n
+        };
+        let doc = doc_with_symbols(vec![("Mark", held(square(31, look())))]);
+        let blend = || {
+            let mut far = square(33, look());
+            far.transform(Affine::translate((60.0, 0.0)), false);
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+            Node::new(NodeId(32), NodeKind::Blend { children: vec![Arc::new(square(31, look())), Arc::new(far)], spec: Box::new(spec) })
+        };
+        let extruded = |n: Node| with(held(n), crate::EXTRUDE, serde_json::json!({"depth": 10}));
+        let offset = |n: Node| with(n, "path.offsetPath", serde_json::json!({"offset": 4}));
+        let options = EnvelopeOptions { distort_appearance: false, distort_pattern_fills: false, ..Default::default() };
+        let evaluated = |n: &Node| expand_live_deep(Some(&doc), n);
+        let grown = crate::group::evaluate_container(None, &offset(held(square(31, look())))).unwrap();
+        for (what, art, flat) in [
+            ("a repeat", held(one_cell(square(31, look()))), None),
+            ("a blend", held(blend()), None),
+            ("in a group with a 3D effect", held(extruded(blend())), None),
+            ("an envelope of an instance", held(enveloped(instance(42, "Mark"), options)), None),
+            ("a repeat with an effect", held(offset(one_cell(square(31, look())))), Some(grown)),
+        ] {
+            let got = crate::reshape(Some(&doc), &on_plane(instance(10, "Art")), Some(&art)).unwrap();
+            assert!(!live::subtree_has_live(&got), "{what}: a live object is left");
+            let flat = flat.unwrap_or_else(|| evaluated(&art));
+            let want = projected(flat.clone());
+            assert_drawn_alike(&got, &want, what);
+            assert!(far_side(&flat) - far_side(&want) > 0.2, "{what}: the plane moves the art");
+            assert_eq!(solids(&got).len(), solids(&art).len(), "{what}: the 3D effects");
+        }
+    }
+
+    /// A live object that clips in the symbol of an instance in perspective clips on the plane. A hidden one,
+    /// and one that the budget for live art refuses, stay live.
+    #[test]
+    fn a_plane_takes_live_clipping_paths_and_leaves_hidden_and_refused_live_objects() {
+        let cell = || one_cell(square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let draw = |art: &Node| crate::reshape(None, &on_plane(instance(10, "Art")), Some(art)).unwrap();
+
+        let clip = draw(&Node::group(NodeId(40), vec![Arc::new(clipping(cell()))]));
+        assert!(!live::subtree_has_live(&clip));
+        let mut region = None;
+        clip.walk(&mut |n| region = region.or_else(|| n.clipping_path().and_then(Node::geometric_bounds)));
+        // The right side of the square is at 30, and the plane takes it to 30 / 1.3.
+        let region = region.expect("a clipping path");
+        assert!((region.x1 - 30.0 / 1.3).abs() < 0.05, "{region:?}");
+
+        let mut hidden = cell();
+        hidden.visible = false;
+        assert!(live::subtree_has_live(&draw(&Node::group(NodeId(40), vec![Arc::new(hidden.clone())]))));
+
+        let shown_path = square(32, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let clip_group = Node::group(NodeId(41), vec![Arc::new(hidden), Arc::new(shown_path)]);
+        let art = Node::group(NodeId(40), vec![Arc::new(clipping(clip_group))]);
+        live::with_generation_budget(0, || {
+            let refusals = live::generation_refusals();
+            let drawn = draw(&art);
+            assert!(live::subtree_has_live(&drawn), "the hidden repeat stays live inside the clipping path");
+            assert_eq!(live::generation_refusals(), refusals, "the hidden repeat uses no generation budget");
+        });
+
+        let shown = Node::group(NodeId(40), vec![Arc::new(cell())]);
+        assert!(!live::subtree_has_live(&draw(&shown)));
+        assert!(live::subtree_has_live(&live::with_generation_budget(0, || draw(&shown))));
+    }
+
     /// Type and a symbol instance in perspective with a 3D effect of their own draw the solid of their flat
     /// art on the page, and an envelope bends that.
     #[test]

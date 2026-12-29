@@ -4383,7 +4383,7 @@ pub fn solids_may_carry_raster(n: &Node) -> bool {
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
 /// ([`crate::Carry::hide_skipped`]). `given`: the shapes that the fills of `n` with [`CLOSED_PARTS`]
 /// paint when `n` holds its members as they are drawn already ([`closed_member_shapes`]).
-fn evaluate_container_carrying(
+pub(crate) fn evaluate_container_carrying(
     doc: Option<&Document>,
     n: &Node,
     given: Option<&[(PathData, FillRule)]>,
