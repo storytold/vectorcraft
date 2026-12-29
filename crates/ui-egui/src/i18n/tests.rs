@@ -1083,6 +1083,19 @@ fn the_plural_scan_reads_the_forms_given_to_trn() {
     assert_eq!(plural_literals_in(code), ["{n} glyph|{n} glyphs"]);
 }
 
+/// The report lists the choices of menus whose names come from another crate or from a table.
+#[test]
+fn untranslated_report_checks_the_choices_of_menus() {
+    let names = runtime_choice_names();
+    for name in ["No Dither", "Selective", "None (Color Preview)", "Copyrighted"] {
+        assert!(names.contains(name), "the report skips {name}");
+    }
+    let literals = tl_literals();
+    for name in ["Hex by Row", "Move All Objects", "Tabular Lining", "Smooth Color"] {
+        assert!(literals.contains(name), "the report skips {name}");
+    }
+}
+
 /// The report lists the Create Font window's own text, the names it looks up at run time, its counted strings and
 /// the errors of the font crate.
 #[test]
@@ -1649,10 +1662,14 @@ fn dump_source_strings() {
 }
 
 /// Names the menus and captions look up at run time: document units, DXF drawing units, grid sizes,
-/// grid color choices, built-in flattener presets, and the character sets, font styles and drawings of Create Font.
+/// grid color choices, built-in flattener presets, the character sets, font styles and drawings of Create Font, and
+/// the choices of the menus whose types are outside the interface.
 fn runtime_choice_names() -> std::collections::BTreeSet<String> {
+    use vectorcraft_doc::{CopyrightStatus, ImageMap};
     use vectorcraft_engine::cmd::FlattenOptions;
+    use vectorcraft_engine::cmd::flatten::{Highlight, Overprints};
     use vectorcraft_engine::font_collection::{STYLES, face_detail};
+    use vectorcraft_render::encode::quantize::{Dither, Reduction};
 
     vectorcraft_doc::Unit::ALL
         .iter()
@@ -1664,6 +1681,16 @@ fn runtime_choice_names() -> std::collections::BTreeSet<String> {
         .chain(FlattenOptions::PRESETS.into_iter().filter_map(FlattenOptions::preset_label))
         .chain(vectorcraft_engine::font_export::CHARACTER_SETS.iter().map(|&(name, _)| name))
         .chain(STYLES.iter().map(|style| style.label()))
+        .chain(Dither::ALL.iter().map(|d| d.label()))
+        .chain(Reduction::ALL.iter().map(|r| r.label()))
+        .chain(Highlight::ALL.iter().map(|h| h.label()))
+        .chain(Overprints::ALL.iter().map(|o| o.label()))
+        .chain(ImageMap::ALL.iter().map(|m| m.label()))
+        .chain(CopyrightStatus::ALL.iter().map(|c| c.label()))
+        .chain(vectorcraft_brush::Variation::offered(true).iter().map(|v| v.label()))
+        .chain(vectorcraft_color::palette_io::PaletteFormat::ALL.iter().map(|f| f.label()))
+        .chain(vectorcraft_color::recolor::Method::ALL.iter().map(|m| m.label()))
+        .chain(vectorcraft_render::AntiAlias::ALL.iter().map(|a| a.label()))
         .map(String::from)
         .chain(STYLES.into_iter().map(face_detail))
         .collect()

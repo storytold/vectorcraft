@@ -3,10 +3,17 @@
 use vectorcraft_text::{EXTRA_FEATURES, OtFeatures};
 
 /// The choices of Figure, in English.
-pub const FIGURES: [&str; 5] = ["Default Figure", "Tabular Lining", "Proportional Lining", "Proportional Oldstyle", "Tabular Oldstyle"];
+pub const FIGURES: [&str; 5] = [
+    tl_later!("Default Figure"),
+    tl_later!("Tabular Lining"),
+    tl_later!("Proportional Lining"),
+    tl_later!("Proportional Oldstyle"),
+    tl_later!("Tabular Oldstyle"),
+];
 
 /// The choices of Position, in English.
-pub const POSITIONS: [&str; 5] = ["Default Position", "Superscript", "Subscript", "Numerator", "Denominator"];
+pub const POSITIONS: [&str; 5] =
+    [tl_later!("Default Position"), tl_later!("Superscript"), tl_later!("Subscript"), tl_later!("Numerator"), tl_later!("Denominator")];
 
 /// The features the Position menu's entries after Default Position turn on, in menu order.
 pub const POSITION_TAGS: [&str; 4] = ["sups", "subs", "numr", "dnom"];

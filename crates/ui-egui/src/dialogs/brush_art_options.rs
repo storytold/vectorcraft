@@ -620,7 +620,7 @@ fn id_select(ui: &mut Ui, f: &mut DialogFields, key: &str, label: &'static str, 
 
 /// The entries of the variations `offered`.
 fn variation_entries(offered: &[Variation]) -> Vec<Entry<String>> {
-    offered.iter().map(|m| Entry::new(m.id().to_string(), m.label())).collect()
+    offered.iter().map(|m| Entry::new(m.id().to_string(), tl!(m.label()))).collect()
 }
 
 /// A scatter value's row: Min, Max (live while the value varies) and how it varies.
