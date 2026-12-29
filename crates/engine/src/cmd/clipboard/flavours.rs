@@ -21,7 +21,7 @@ use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
 use super::nothing_left;
 use super::private::PRIVATE;
-use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
+use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, optional_point, str_param};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
 pub const TEXT: &str = "text/plain";
@@ -762,10 +762,11 @@ impl Session {
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
     /// artboard's centre), under a new [`Clipboard::import`] → the number of objects. Pattern tiles
-    /// and unlinked opacity masks move with the objects, here and when they are pasted.
-    pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
+    /// and unlinked opacity masks move with the objects, here and when they are pasted. A `center`
+    /// that is not a point is an error of `cmd`, and the clipboard stays as it is.
+    pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value, cmd: &str) -> Result<usize> {
         clip.foreign = true;
-        let center = match point_param(p, "center") {
+        let center = match optional_point(p, "center", cmd)? {
             Some(c) => c,
             None => self.doc()?.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default(),
         };
@@ -1045,7 +1046,7 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     clip.images.insert(img.key, img.blob);
     let warnings = imported.as_ref().map(|i| i.read.warnings.clone()).unwrap_or_default();
     clip.imported = imported;
-    let count = s.load_clipboard(clip, p)?;
+    let count = s.load_clipboard(clip, p, C)?;
     let mut out = json!({ "count": count, "width": w as f64 * sx, "height": h as f64 * sy, "pixelWidth": w, "pixelHeight": h });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -1079,14 +1080,14 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(rows) = table.then(|| super::table::parse(text)).flatten() {
         let n = super::table::table(&rows, &style, layout);
         let clip = new_type_clip(s, n, fonts)?;
-        let count = s.load_clipboard(clip, p)?;
+        let count = s.load_clipboard(clip, p, C)?;
         return Ok(json!({ "count": count, "rows": rows.len(), "columns": rows.first().map_or(0, Vec::len) }));
     }
     let mut t = TextObject::point(Point::ZERO, text, style);
     layout(&mut t);
     let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
     let clip = new_type_clip(s, n, fonts)?;
-    let count = s.load_clipboard(clip, p)?;
+    let count = s.load_clipboard(clip, p, C)?;
     Ok(json!({ "count": count }))
 }
 
@@ -1196,7 +1197,7 @@ fn import_art(s: &mut Session, p: &Value, cmd: &str, read: ArtReader) -> Result<
         Some(art) => art,
         None => read(&data_param(p, cmd)?)?,
     };
-    let count = s.load_clipboard(art.clip, p)?;
+    let count = s.load_clipboard(art.clip, p, cmd)?;
     let mut reply = json!({ "count": count, "warnings": art.warnings });
     if art.preview {
         reply["preview"] = json!(true);
@@ -1332,7 +1333,7 @@ fn import_cad(s: &mut Session, p: &Value) -> Result<Value> {
 /// count `fonts`, for command `cmd`.
 fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded, fonts: u64) -> Result<Value> {
     let clip = objects_of(&mut loaded, cmd, fonts)?;
-    let count = s.load_clipboard(clip, p)?;
+    let count = s.load_clipboard(clip, p, cmd)?;
     Ok(json!({ "count": count, "warnings": loaded.warnings }))
 }
 
@@ -1409,7 +1410,7 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("page {page} of the PDF has no objects")));
     }
     clip.read_warnings.clone_from(&warnings);
-    let count = s.load_clipboard(clip, p)?;
+    let count = s.load_clipboard(clip, p, C)?;
     Ok(json!({ "count": count, "warnings": warnings }))
 }
 

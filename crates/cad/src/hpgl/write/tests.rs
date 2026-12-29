@@ -764,6 +764,226 @@ fn a_plot_tells_why_art_is_left_out() {
     }
 }
 
+/// A clipped layer or group counts as one object. The mask's bounds determine whether it is off the artboard.
+#[test]
+fn art_under_the_clipping_mask_of_a_layer_is_left_out_as_one_object() {
+    fn clipped(d: &mut Document, layer: bool, mask: Node, art: Node) -> Node {
+        let mut holder = if layer { Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1)) } else { Node::group(d.alloc_id(), vec![]) };
+        holder.children_mut().unwrap().extend([Arc::new(mask), Arc::new(art)]);
+        holder.set_clips(true);
+        holder
+    }
+
+    #[derive(Debug)]
+    enum Mask {
+        Bare,
+        GroupedStroke,
+        Stroked,
+    }
+    #[derive(Debug)]
+    enum Layout {
+        BesidePlot,
+        OnSecondBesidePlot,
+        OnlyOnSecond,
+        UnderOnBoardMask,
+    }
+    use Layout::{BesidePlot, OnSecondBesidePlot, OnlyOnSecond, UnderOnBoardMask};
+    use Mask::{Bare, GroupedStroke, Stroked};
+
+    let none = LeftOut::default();
+    let off = LeftOut { off: true, ..none };
+    let unpainted = LeftOut { unpainted: true, ..none };
+    // Each row gives the mask's left edge, its paint, whether the clipped art is painted, the layout,
+    // whether the plot is empty, and what it leaves out. The clipped art is off the first artboard.
+    let cases = [
+        (300.0, Bare, true, BesidePlot, false, off),
+        (300.0, Bare, true, OnSecondBesidePlot, false, none),
+        (300.0, Bare, true, OnlyOnSecond, true, off),
+        (300.0, Bare, true, UnderOnBoardMask, true, none),
+        (300.0, Bare, false, BesidePlot, false, unpainted),
+        (300.0, GroupedStroke, true, BesidePlot, false, off),
+        (300.0, GroupedStroke, false, BesidePlot, false, unpainted),
+        (300.0, Stroked, false, BesidePlot, false, LeftOut { unpainted: true, ..off }),
+        (100.0, Bare, true, BesidePlot, false, none),
+    ];
+    for (left, mask, painted, layout, empty, left_out) in cases {
+        for layer in [true, false] {
+            let mut d = doc_with(|d| {
+                let area = rect(left, 0.0, 400.0, 100.0);
+                let clip = match mask {
+                    Bare => Node::path(d.alloc_id(), area, Appearance::default()),
+                    GroupedStroke => {
+                        let member = Arc::new(stroked(d, area, Color::BLACK));
+                        Node::group(d.alloc_id(), vec![member])
+                    }
+                    Stroked => stroked(d, area, Color::BLACK),
+                };
+                let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                let art = Node::path(d.alloc_id(), rect(310.0, 10.0, 360.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0));
+                let holder = clipped(d, layer, clip, art);
+                let on_board = rect(10.0, 10.0, 60.0, 40.0);
+                match layout {
+                    BesidePlot | OnSecondBesidePlot => vec![stroked(d, on_board, Color::BLACK), holder],
+                    OnlyOnSecond => vec![holder],
+                    UnderOnBoardMask => {
+                        let outer = Node::path(d.alloc_id(), on_board, Appearance::default());
+                        vec![clipped(d, true, outer, holder)]
+                    }
+                }
+            });
+            if matches!(layout, OnSecondBesidePlot | OnlyOnSecond) {
+                let board = vectorcraft_doc::Artboard { id: 2, rect: Rect::new(280.0, 0.0, 480.0, 100.0), ..d.artboards[0].clone() };
+                d.artboards.push(board);
+            }
+            let out = plot(&d, &opts(&d));
+            assert_eq!(
+                (out.empty, out.left_out),
+                (empty, left_out),
+                "mask {mask:?} from {left}, painted {painted}, layout {layout:?}, layer {layer}"
+            );
+        }
+    }
+}
+
+/// Blur on an unpainted clipping mask leaves the art under it unpainted.
+#[test]
+fn blur_on_an_unpainted_clipping_mask_does_not_count_as_off_the_artboard() {
+    for layer in [true, false] {
+        let d = doc_with(|d| {
+            let unpainted = || Appearance::basic(Paint::None, Paint::None, 1.0);
+            let mut clip = Node::path(d.alloc_id(), rect(300.0, 0.0, 400.0, 100.0), unpainted());
+            clip.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            let art = Node::path(d.alloc_id(), rect(310.0, 10.0, 360.0, 40.0), unpainted());
+            let mut holder = if layer { Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1)) } else { Node::group(d.alloc_id(), vec![]) };
+            holder.children_mut().unwrap().extend([Arc::new(clip), Arc::new(art)]);
+            holder.set_clips(true);
+            vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), holder]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (false, LeftOut { unpainted: true, ..LeftOut::default() }), "layer: {layer}");
+    }
+}
+
+/// A live object off the artboard is left out only when the objects it is made from would plot. The
+/// boundary of a Repeater draws nothing, and the steps of a blend can draw where its keys do not.
+#[test]
+fn a_live_object_off_the_artboard_is_left_out_when_its_art_would_plot() {
+    fn key(d: &mut Document, x: f64, stroke: Paint) -> Node {
+        Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0))
+    }
+    fn live(d: &mut Document, kind: NodeKind) -> Node {
+        Node::new(d.alloc_id(), kind)
+    }
+    fn arcs(keys: Vec<Node>) -> Vec<Arc<Node>> {
+        keys.into_iter().map(Arc::new).collect()
+    }
+    let left_out = |make: &dyn Fn(&mut Document) -> Node| {
+        let d = doc_with(|d| vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), make(d)]);
+        let out = plot(&d, &opts(&d));
+        (out.empty, out.left_out)
+    };
+    let off = |off: bool| (false, LeftOut { off, ..LeftOut::default() });
+
+    type Make = fn(&mut Document, Vec<Node>) -> Node;
+    let kinds: [(&str, Make); _] = [
+        ("a blend", |d, keys| blend_of(d, keys, 2)),
+        ("an envelope", envelope),
+        ("an envelope in a blend", |d, keys| {
+            let (first, second) = (envelope(d, keys), key(d, 420.0, Paint::None));
+            blend_of(d, vec![first, second], 2)
+        }),
+        ("a grid repeat", |d, keys| live(d, NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(arcs(keys), 5.0, 5.0)))),
+        ("a Repeater in a painted boundary", |d, keys| {
+            let boundary = stroked(d, rect(300.0, 0.0, 400.0, 100.0), Color::BLACK);
+            live(d, NodeKind::Repeat(vectorcraft_doc::RepeatSpec::repeater(arcs(keys), Arc::new(boundary))))
+        }),
+        ("intertwined objects", |d, keys| live(d, NodeKind::Intertwine { children: arcs(keys) })),
+    ];
+    for (what, make) in kinds {
+        for painted in [true, false] {
+            let stroke = || if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+            let found = left_out(&|d| {
+                let keys = vec![key(d, 300.0, stroke()), key(d, 340.0, stroke())];
+                make(d, keys)
+            });
+            assert_eq!(found, off(painted), "{what}, painted: {painted}");
+        }
+    }
+
+    // Neither key plots, but the steps have half the opacity of one and half the stroke of the other.
+    let faded = |d: &mut Document, x: f64| {
+        let (mut clear, thin) = (key(d, x, Paint::solid(Color::BLACK)), rect(x + 40.0, 10.0, x + 70.0, 40.0));
+        clear.opacity = 0.0;
+        let thin = Node::path(d.alloc_id(), thin, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0));
+        blend_of(d, vec![clear, thin], 1)
+    };
+    let on_board = doc_with(|d| vec![faded(d, 10.0)]);
+    assert!(!plot(&on_board, &opts(&on_board)).empty, "a step between keys that draw nothing");
+    assert_eq!(left_out(&|d| faded(d, 300.0)), off(true), "a blend whose steps alone draw");
+
+    // The copies of a Repeater can take a color from what is behind them in place of a clear paint.
+    for sampled in [true, false] {
+        let found = left_out(&|d| {
+            let clear = key(d, 340.0, Paint::Gradient(Box::new(clear_gradient())));
+            let boundary = stroked(d, rect(300.0, 0.0, 400.0, 100.0), Color::BLACK);
+            let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(clear)], Arc::new(boundary));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            if sampled {
+                grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+            }
+            live(d, NodeKind::Repeat(spec))
+        });
+        assert_eq!(found, off(sampled), "a Repeater of a clear path, sampled: {sampled}");
+    }
+}
+
+/// A frame of blank intertwined type counts as off the artboard only if its stroke would plot.
+#[test]
+fn a_painted_frame_of_blank_intertwined_type_counts_as_off_the_artboard() {
+    let cases = [
+        ("visible stroke", Paint::solid(Color::BLACK), 1.0, true),
+        ("zero-width stroke", Paint::solid(Color::BLACK), 0.0, false),
+        ("clear gradient", Paint::Gradient(Box::new(clear_gradient())), 1.0, false),
+    ];
+    for (what, paint, width, off) in cases {
+        let d = doc_with(|d| {
+            let mut area = TextObject::point(Point::ZERO, "", CharStyle::default());
+            area.kind = vectorcraft_doc::TextKind::Area { frame: rect(300.0, 10.0, 360.0, 40.0) };
+            area.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, paint, width)));
+            let framed = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area)));
+            let intertwined = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(framed)] });
+            vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), intertwined]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (false, LeftOut { off, ..LeftOut::default() }), "{what}");
+    }
+}
+
+/// A Template Repeater counts as off the artboard only if an area names its painted source.
+#[test]
+fn a_template_repeater_counts_only_sources_named_by_its_areas() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    for (name, off) in [("Tile", true), ("Unused", false)] {
+        let d = doc_with(|d| {
+            let mut source = stroked(d, rect(310.0, 10.0, 340.0, 40.0), Color::BLACK);
+            source.name = Some(name.into());
+            let boundary = stroked(d, rect(300.0, 0.0, 400.0, 100.0), Color::BLACK);
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.geometry = RepeaterGeometry::Template;
+            let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+            grid.template = Some(Box::new(RepeaterTemplate::new(vec![area]).unwrap()));
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+            vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), repeat]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (false, LeftOut { off, ..LeftOut::default() }), "source: {name}");
+    }
+}
+
 /// The search for art that is left out copies symbol art only within its limit. An instance past the limit
 /// counts as drawing nothing. The objects of a symbol's art are counted once.
 #[test]
@@ -961,19 +1181,17 @@ fn a_placed_file_plots_the_art_it_draws_past_its_box() {
     }
 }
 
+fn envelope(d: &mut Document, content: Vec<Node>) -> Node {
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let content = content.into_iter().map(Arc::new).collect();
+    let options = vectorcraft_doc::live::EnvelopeOptions::NEW;
+    Node::new(d.alloc_id(), NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 100.0, editing: false, options, frame: Default::default() })
+}
+
 /// An envelope that distorts appearance bends the outline of each stroke. A plot of it draws the bent
 /// path once, open or closed, also where the envelope is in a symbol or in another envelope.
 #[test]
 fn a_stroke_in_an_envelope_is_its_center_line() {
-    fn envelope(d: &mut Document, content: Vec<Node>) -> Node {
-        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
-        let content = content.into_iter().map(Arc::new).collect();
-        let options = vectorcraft_doc::live::EnvelopeOptions::NEW;
-        Node::new(
-            d.alloc_id(),
-            NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 100.0, editing: false, options, frame: Default::default() },
-        )
-    }
     fn art(d: &mut Document) -> Node {
         let mut square = stroked(d, rect(60.0, 40.0, 90.0, 70.0), Color::BLACK);
         square.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 4.0).into();
@@ -1148,6 +1366,34 @@ fn a_gradient_takes_the_average_of_its_stops() {
     let d =
         doc_with(|d| vec![Node::path(d.alloc_id(), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0))]);
     assert_eq!(plot(&d, &opts(&d)).pens, [[128, 0, 128]]);
+}
+
+/// A CMYK document draws a solid color, a gradient's stops, the art of a pattern and the points of a
+/// gradient mesh in the inks they separate into, and the pens have the colors those show.
+#[test]
+fn the_pens_of_a_cmyk_document_have_the_colors_its_inks_show() {
+    let (gray, blue, red, green) = (Color::gray(0.5), Color::rgb8(0, 0, 255), Color::rgb8(255, 0, 0), Color::rgb8(0, 255, 0));
+    let mut g = vectorcraft_color::GradientPaint::new(Default::default());
+    // One color, so that the average is that color's.
+    g.gradient.stops.iter_mut().for_each(|s| s.color = red);
+    let mut d = doc_with(|d| {
+        let mesh = vectorcraft_doc::live::GradientMesh::from_surface(2, 2, &|u, v| Point::new(150.0 + u * 30.0, 10.0 + v * 30.0), &|_, _| green);
+        let mut with = |x: f64, paint: Paint| Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), Appearance::basic(paint, Paint::None, 1.0));
+        let solid = with(10.0, Paint::solid(gray));
+        let gradient = with(50.0, Paint::Gradient(Box::new(g)));
+        let pattern = with(100.0, vectorcraft_doc::pattern::pattern_paint("tiles"));
+        vec![solid, gradient, pattern, Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
+    });
+    let art = filled(&mut d, rect(0.0, 0.0, 5.0, 5.0), blue);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tiles", vec![Arc::new(art)]));
+    let rgb8 = |c: Color| {
+        let [r, g, b, _] = c.to_rgba8(1.0);
+        [r, g, b]
+    };
+    let colors = [gray, red, blue, green];
+    assert_eq!(plot(&d, &opts(&d)).pens, colors.map(rgb8));
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    assert_eq!(plot(&d, &opts(&d)).pens, colors.map(|c| rgb8(c.separated())));
 }
 
 /// A white to black gradient with both stops at 0% opacity.
