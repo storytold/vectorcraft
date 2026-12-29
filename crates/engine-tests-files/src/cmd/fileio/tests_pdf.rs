@@ -1558,6 +1558,27 @@ fn a_pdf_preset_refuses_tagged() {
 }
 
 #[test]
+fn an_imported_pdf_preset_drops_tagged_and_a_tagged_export_can_use_it() {
+    let mut s = session(1);
+    let file = json!({"format": "vcpdfpresets", "presets": [{"name": "Mine", "settings": {"tagged": true, "createLayers": true}}]});
+    s.execute("pdf.preset.import", &json!({"data": file.to_string()})).unwrap();
+    assert!(!s.prefs.pdf_presets[0].settings.tagged);
+
+    // The settings a query gives can be saved as a preset, which refuses `tagged`.
+    let mut listed = s.execute("pdf.preset.list", &json!({})).unwrap()["presets"].as_array().unwrap().last().unwrap()["settings"].take();
+    assert_eq!(listed["createLayers"], true);
+    listed["name"] = json!("Copy");
+    let saved = s.execute("pdf.preset.save", &listed).unwrap();
+    assert_eq!(saved["settings"].get("tagged"), None);
+
+    let params = |tagged: bool| json!({"preset": "Mine", "tagged": tagged});
+    for tagged in [true, false] {
+        let expanded = pdf::expand_preset(&s, "document.exportPdf", &params(tagged)).unwrap();
+        assert_eq!((&expanded["tagged"], &expanded["createLayers"]), (&json!(tagged), &json!(true)));
+    }
+}
+
+#[test]
 fn formats_list_the_pdf_options() {
     let mut s = Session::new();
     let v = s.execute("document.formats", &json!({})).unwrap();

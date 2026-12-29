@@ -207,19 +207,31 @@ pub(crate) fn pdf_error(cmd: &str, e: PdfError) -> EngineError {
     }
 }
 
+/// `set` as JSON without `tagged`, which an export takes beside its settings and no preset keeps.
+pub fn settings_value(set: &PdfSettings) -> Result<Value> {
+    let mut v = serde_json::to_value(set).map_err(|e| EngineError::Other(e.to_string()))?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("tagged");
+    }
+    Ok(v)
+}
+
 /// The settings `p` asks for: its preset (built-in or one of `saved`; default
 /// [`default_preset_name`]) with `p`'s options applied over it. Choosing another standard turns
 /// Preserve Editing off, the layers off where it has none, and sets the latest compatibility it
 /// allows, unless `p` asks for those. Checked as a preset is
 /// ([`PdfSettings::check_values`]): profiles that aren't there pass. Keys that aren't PDF options
-/// (path, format…) are ignored.
+/// (path, format…) are ignored, and so is `tagged`, which goes to the export beside the settings.
 pub fn resolve(cmd: &str, p: &Value, saved: &[PdfPreset]) -> Result<PdfSettings> {
     let base = preset_settings(cmd, p, saved)?;
     if !p.is_object() {
         return Ok(base);
     }
-    let mut v = serde_json::to_value(&base).map_err(|e| EngineError::Other(e.to_string()))?;
+    let mut v = settings_value(&base)?;
     merge(&mut v, p);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("tagged");
+    }
     let mut s = PdfSettings::deserialize(&v).map_err(|e| bad(cmd, format!("PDF options: {e}")))?;
     let unasked = |key: &str| p.get(key).is_none_or(Value::is_null);
     if s.standard != base.standard {
@@ -257,7 +269,7 @@ pub fn expand_preset<'a>(s: &Session, cmd: &str, p: &'a Value) -> Result<Cow<'a,
         Some(name) if vectorcraft_pdf::builtin_preset(name, APP).is_none() => {
             let set = settings_with(cmd, p, &s.prefs.pdf_presets)?;
             let mut q = p.clone();
-            merge(&mut q, &serde_json::to_value(set).map_err(|e| EngineError::Other(e.to_string()))?);
+            merge(&mut q, &settings_value(&set)?);
             if let Some(o) = q.as_object_mut() {
                 o.remove("preset");
             }
@@ -1146,8 +1158,7 @@ fn pdf_settings(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect()
     };
-    let v = serde_json::to_value(&set).map_err(|e| EngineError::Other(e.to_string()))?;
-    let mut result = json!({ "settings": v, "presets": presets(s), "changed": diff, "warnings": warnings });
+    let mut result = json!({ "settings": settings_value(&set)?, "presets": presets(s), "changed": diff, "warnings": warnings });
     if tagged {
         result["tagged"] = json!(true);
     }
