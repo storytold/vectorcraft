@@ -220,22 +220,42 @@ fn a_hidden_sublayer_whose_knockout_would_show_warns() {
     }
 }
 
-/// A hidden sublayer between two visible ones is in the group of a layer that isolates blending, and the
-/// export warns that the file does not open with it as a sublayer of its own.
+/// A hidden sublayer between two visible ones is in the group of a layer that isolates blending. When art
+/// in the group blends, the export warns that the file does not open with it as a sublayer of its own.
 #[test]
 fn a_hidden_sublayer_between_others_in_an_isolated_layer_warns() {
-    for isolate in [false, true] {
+    for (isolate, lowest, warns) in [(false, BlendMode::Normal, false), (true, BlendMode::Normal, false), (true, BlendMode::Multiply, true)] {
         let mut d = Document::new(100.0, 50.0);
-        let members = [("A", true, 10.0, RED), ("B", false, 20.0, GREEN), ("C", true, 30.0, BLUE)].map(|(name, visible, x, color)| {
-            let art = square(&mut d, x, color);
-            layer(&mut d, name, visible, vec![art])
-        });
-        let report = report_with_isolation(d, members.into(), isolate);
+        let mut members = vec![];
+        for (name, visible, x, color, blend) in
+            [("A", true, 10.0, RED, lowest), ("B", false, 20.0, GREEN, BlendMode::Normal), ("C", true, 30.0, BLUE, BlendMode::Normal)]
+        {
+            let art = Node { blend, ..square(&mut d, x, color) };
+            members.push(layer(&mut d, name, visible, vec![art]));
+        }
+        let report = report_with_isolation(d, members, isolate);
         let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_ONE_LAYER);
-        assert_eq!(warned, isolate, "{:?}", report.warnings);
+        assert_eq!(warned, warns, "isolated: {isolate}, {lowest:?}: {:?}", report.warnings);
         let kept = sublayers(&report.bytes).contains(&("B".to_string(), false, 1));
-        assert_eq!(kept, !isolate, "isolated: {isolate}");
+        assert_eq!(kept, !warns, "isolated: {isolate}, {lowest:?}");
     }
+}
+
+/// A hidden sublayer that is alone in an isolated layer holds a sublayer in a clip group. The file does not
+/// open with that one as a layer of its own, and the export warns.
+#[test]
+fn a_sublayer_in_a_clip_group_of_a_hidden_blending_one_warns() {
+    let mut d = Document::new(100.0, 50.0);
+    let art = Node { blend: BlendMode::Multiply, ..square(&mut d, 10.0, BLUE) };
+    let inner = square(&mut d, 50.0, RED);
+    let inner = layer(&mut d, "Inner", true, vec![inner]);
+    let mut clip = square(&mut d, 50.0, GREEN);
+    clip.set_clipping_path(true);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(inner)]);
+    group.set_clips(true);
+    let hidden = layer(&mut d, "Hidden", false, vec![art, group]);
+    let report = report_with_isolation(d, vec![hidden], true);
+    assert!(report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_ONE_LAYER), "{:?}", report.warnings);
 }
 
 /// Hidden sublayers with blending art in an isolated layer that shows nothing are written in its group.

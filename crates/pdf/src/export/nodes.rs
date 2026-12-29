@@ -887,7 +887,7 @@ impl Exporter<'_> {
         let around = isolated && hidden.iter().any(|h| self.mixes_below(h.node));
         if around {
             // An import puts all the art of the group on one layer, which is right when one layer holds it.
-            let holds_layers = |n: &Node| n.children().is_some_and(|members| members.iter().any(|c| self.pdf_layer_of(c).is_some()));
+            let holds_layers = |n: &Node| n.children().is_some_and(|members| members.iter().any(|c| self.carries_layers(c)));
             let one_layer = elements.is_empty() && matches!(hidden.as_slice(), [only] if !holds_layers(only.node));
             if !one_layer {
                 self.warn(KNOCKOUT_ONE_LAYER);
@@ -903,7 +903,9 @@ impl Exporter<'_> {
             let between = hidden.split_off(lowest);
             self.hidden_layers(s, &hidden, page, false);
             let isolated = isolated && !around;
-            if isolated && !between.is_empty() && !self.in_knockout_mask {
+            // An import takes a group that isolates nothing apart and keeps its layers.
+            let isolates = || elements.iter().map(|(c, _)| *c).chain(fill_below).any(|c| self.mixes_below(c));
+            if isolated && !between.is_empty() && !self.in_knockout_mask && isolates() {
                 self.warn(KNOCKOUT_ONE_LAYER);
             }
             if pieces {
