@@ -5167,6 +5167,8 @@ struct RelinkPlan {
     not_found: Vec<String>,
     /// Whether each candidate path was found in the folder.
     folder_files: BTreeMap<String, bool>,
+    /// Whether the files are the ones of the images' names in the folder that `folder` gives.
+    by_folder: bool,
 }
 
 /// What `links.relink` with `p` does in the document of `st`, whose art is `doc` ([`with_brush_art`]).
@@ -5236,6 +5238,7 @@ fn relink_plan(st: &crate::DocState, doc: &Document, p: &Value, ahead: Option<&R
     if copy_to.is_some() && ids.iter().any(|id| matches!(stored(doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))) {
         return Err(bad(C, "copy takes images only: relink placed documents where their files are"));
     }
+    let by_folder = folder_param.is_some() && path_param.is_none();
     let mut files: Vec<(Vec<NodeId>, String)> = vec![];
     let mut not_found = vec![];
     let mut folder_files = BTreeMap::new();
@@ -5269,7 +5272,7 @@ fn relink_plan(st: &crate::DocState, doc: &Document, p: &Value, ahead: Option<&R
         }
         (None, None, None) => return Err(bad(C, "give path (a file) or folder")),
     }
-    Ok(RelinkPlan { preserve, copy_to, ids, files, not_found, folder_files })
+    Ok(RelinkPlan { preserve, copy_to, ids, files, not_found, folder_files, by_folder })
 }
 
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {

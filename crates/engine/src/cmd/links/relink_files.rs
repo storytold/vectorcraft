@@ -256,6 +256,8 @@ pub struct RelinkCall {
     /// The files the call points objects at, each with those objects. `None` when the command would
     /// refuse the call.
     files: Option<Vec<(Vec<NodeId>, String)>>,
+    /// Whether the call takes the files of the images' names in a folder.
+    by_folder: bool,
 }
 
 /// The files of `links.relink` calls, with what reads and decodes them on any thread ahead of the
@@ -396,11 +398,11 @@ impl Session {
                     }
                 }
             }
-            let (ids, files) = plan.map_or((vec![], None), |plan| {
+            let (ids, files, by_folder) = plan.map_or((vec![], None, false), |plan| {
                 folder_files.extend(plan.folder_files);
-                (plan.ids, Some(plan.files))
+                (plan.ids, Some(plan.files), plan.by_folder)
             });
-            RelinkCall { params: params.clone(), ids, files }
+            RelinkCall { params: params.clone(), ids, files, by_folder }
         };
         let calls: Vec<RelinkCall> = calls.iter().map(call).collect();
         if targets.is_empty() {
@@ -420,11 +422,10 @@ impl Session {
         let doc = with_brush_art(&st.doc);
         let left = |ids: &[NodeId]| ids.iter().copied().filter(|id| !without.contains(&id.0) && relinkable(&doc, *id)).collect::<Vec<_>>();
         let ahead = self.relink_hand_off.as_ref();
-        let folder = str_param(&params, "folder").is_some() && str_param(&params, "path").is_none();
         let scope = str_param(&params, "scope");
         let ids = left(&call.ids);
         let mut candidates = vec![params.clone()];
-        if folder || scope == Some("missingInFolder") {
+        if call.by_folder || scope == Some("missingInFolder") {
             let mut narrowed = params.clone();
             narrowed["ids"] = json!(ids_json(&ids));
             if scope == Some("all") {
@@ -437,7 +438,7 @@ impl Session {
         }
         let rows: Vec<_> = files.iter().map(|(ids, path)| (left(ids), path.clone())).filter(|(ids, _)| !ids.is_empty()).collect();
         for candidate in candidates {
-            if relink_plan(st, &doc, &candidate, ahead).is_ok_and(|now| now.files == rows && (!folder || now.ids == ids)) {
+            if relink_plan(st, &doc, &candidate, ahead).is_ok_and(|now| now.files == rows && (!call.by_folder || now.ids == ids)) {
                 return Some(candidate);
             }
         }
