@@ -1352,7 +1352,8 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
 
 /// Do two keys of a blend have the same members in the same places, each with the same fills and strokes,
 /// the unpainted ones included, in the same links to `spots`? A blend then pairs each paint with one of the
-/// same link. What a live object or type holds is not looked into.
+/// same link. The runs of type pair by how far along they are, so type needs one link. What a live object
+/// holds is not looked into, as it blends as a whole.
 fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
     let link = |swatch: &Option<String>| swatch.clone().filter(|name| spots.contains(name));
     let paint = |p: &Paint| match p {
@@ -1362,8 +1363,21 @@ fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
     };
     let rows =
         |n: &Node| -> Vec<_> { n.appearance.items.iter().map(|i| (i.is_fill(), i.visible(), i.paint().is_none(), paint(i.paint()))).collect() };
-    let made_again = |n: &Node| (n.is_compound_shape(), n.extras().shaper.is_some(), n.extras().trace.is_some());
-    if std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) || rows(a) != rows(b) || made_again(a) != made_again(b) {
+    // What a blend goes by to leave out the first member of a group or to pair the clipping paths first.
+    let first_shown = |n: &Node| n.children().and_then(|c| c.first()).is_some_and(|c| c.visible);
+    let order = |n: &Node| {
+        let e = n.extras();
+        (n.is_compound_shape(), n.clipping_path_index(), e.shaper.is_some(), e.trace.is_some().then(|| first_shown(n)))
+    };
+    let one_link = |n: &Node| {
+        let mut links = vec![];
+        vectorcraft_doc::swatches::map_node_solid_paints(&mut n.clone(), &mut |_, swatch, _| {
+            links.push(link(swatch));
+            false
+        });
+        links.windows(2).all(|pair| pair[0] == pair[1])
+    };
+    if std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) || rows(a) != rows(b) || order(a) != order(b) {
         return false;
     }
     match (&a.kind, &b.kind) {
@@ -1371,6 +1385,7 @@ fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
             clip == clips && from.len() == to.len() && from.iter().zip(to).all(|(a, b)| same_places(a, b, spots))
         }
         (NodeKind::Mesh(from), NodeKind::Mesh(to)) => from.points.iter().map(|p| link(&p.swatch)).eq(to.points.iter().map(|p| link(&p.swatch))),
+        (NodeKind::Text(_), NodeKind::Text(_)) => one_link(a) && one_link(b),
         _ => true,
     }
 }

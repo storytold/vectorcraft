@@ -6274,6 +6274,42 @@ fn blends_of_several_spot_colors_are_kept_live() {
     }
 }
 
+/// Keys whose members pair in another order than they are listed, or type of several inks, are not told to
+/// pair the same inks.
+#[test]
+fn keys_that_pair_out_of_order_are_not_in_the_same_places() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let spots = ["Ink A".to_string(), "Ink B".to_string()];
+    let paint = |name: &str| Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 };
+    let square = |name: &str| {
+        let mut n = blue_square(1, 0.0);
+        n.appearance.set_fill(paint(name));
+        n
+    };
+    let clip = |at: usize| {
+        let mut members = ["Ink A", "Ink B", "Ink B"].map(square);
+        members[at].set_clipping_path(true);
+        let mut n = Node::group(NodeId(5), members.map(Arc::new).to_vec());
+        if let NodeKind::Group { clip, .. } = &mut n.kind {
+            *clip = true;
+        }
+        n
+    };
+    assert!(same_places(&clip(0), &clip(0), &spots));
+    assert!(!same_places(&clip(0), &clip(1), &spots), "the clipping paths pair with each other");
+    let text = |runs: &[(&str, &str)]| {
+        let mut t = TextObject::point(Point::new(0.0, 0.0), "", CharStyle::default());
+        t.runs = runs
+            .iter()
+            .map(|(text, ink)| TextRun { text: (*text).into(), style: CharStyle { fill: paint(ink), ..Default::default() }, ..t.runs[0].clone() })
+            .collect();
+        Node::new(NodeId(6), NodeKind::Text(Box::new(t)))
+    };
+    assert!(same_places(&text(&[("one", "Ink A")]), &text(&[("other", "Ink A")]), &spots));
+    let (short, long) = (text(&[("a", "Ink A"), ("bbbbbbbb", "Ink B")]), text(&[("aaaaaaaa", "Ink A"), ("b", "Ink B")]));
+    assert!(!same_places(&short, &long, &spots), "the runs pair by their place in the type");
+}
+
 /// The steps of a nested blend that becomes its art in a key of a kept blend knock each other out when the
 /// kept blend, the key or a group around them is a Knockout Group.
 #[test]
