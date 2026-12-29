@@ -9030,6 +9030,13 @@ fn a_repeat_with_one_instance_leaves_the_other_repeats_in_clipping_paths() {
     let clip = Arc::new(Node::group(NodeId(770), vec![Arc::new(copied_square(771, 50)), beside.children().unwrap()[0].clone()]));
     beside.children_mut().unwrap()[0] = clip;
     d.insert(Some(d.layers[0].id), 2, beside).unwrap();
+    // A Repeat that places nothing draws none of the Repeats in it.
+    let mut unplaced = clipped(780, 0, 9);
+    let source = unplaced.children().unwrap()[0].clone();
+    let empty = Node::path(NodeId(785), craft_geom::PathData::default(), Appearance::default());
+    let outer = vectorcraft_doc::RepeatSpec::repeater(vec![source], Arc::new(empty));
+    unplaced.children_mut().unwrap()[0] = Arc::new(Node::new(NodeId(786), NodeKind::Repeat(outer)));
+    d.insert(Some(d.layers[0].id), 3, unplaced).unwrap();
     let past = |limit| {
         let before = made::LIMIT.replace(limit);
         let past = left_clips::repeats_pass_limit(&d, true, &|_| ());

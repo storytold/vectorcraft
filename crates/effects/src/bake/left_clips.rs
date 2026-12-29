@@ -118,7 +118,7 @@ pub fn open_copied_clips(n: &mut Arc<Node>, opened: &dyn Fn(&Node, &Node) -> Nod
     // A Repeat with one instance makes no copies.
     let copied = n.clipping_path().is_some_and(|clip| {
         let mut copying = false;
-        objects_drawn(None, clip, true, &mut copying);
+        objects_drawn(clip, true, &mut copying);
         copying
     });
     let at = n.clipping_path_index().filter(|_| copied);
@@ -461,10 +461,10 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         let clip = n.clipping_path().filter(|clip| own && self.counts(clip));
         let copies = clip.map_or(0, |clip| {
             if self.counted == Counted::Repeats {
-                return repeated_objects(self.d, clip);
+                return repeated_objects(clip);
             }
             let mut copying = false;
-            let count = objects_drawn(Some(self.d), clip, true, &mut copying);
+            let count = objects_drawn(clip, true, &mut copying);
             if copying { count } else { 0 }
         });
         for paint in super::drawn_paints(n, super::IN_BLEND.get(), self.written.is_none()) {
@@ -597,29 +597,32 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
 
 /// Counts objects in `n`, including copies from Repeats and, with `effects`, from effects on objects, fills
 /// and strokes. Records whether the outline uses a counted effect that copies or a Repeat with more than one
-/// instance.
-fn objects_drawn(d: Option<&Document>, n: &Node, effects: bool, copying: &mut bool) -> usize {
+/// instance. The Repeats are laid out without a document, as [`crate::clip_outline`] lays them out.
+fn objects_drawn(n: &Node, effects: bool, copying: &mut bool) -> usize {
     let made = |list: &[Effect]| if effects { geometry_copies(list) } else { 1 };
     let copies = n.appearance.items.iter().map(|item| made(item_effects(item)) - 1);
     let rows = copies.fold(1, usize::saturating_add);
     let own = made(&n.appearance.effects);
     *copying |= rows > 1 || own > 1;
-    let members = outline_members(n).fold(rows, |sum, c| sum.saturating_add(objects_drawn(d, c, effects, copying)));
-    let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(d) } else { 1 };
+    let members = outline_members(n).fold(rows, |sum, c| sum.saturating_add(objects_drawn(c, effects, copying)));
+    let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(None) } else { 1 };
     *copying |= repeated > 1 && repeats(n);
     members.saturating_mul(repeated).saturating_mul(own)
 }
 
 /// Counts the objects in the instances of the Repeats in clipping path `n` that have more than one, without
 /// the copies that effects make: baking counts those.
-fn repeated_objects(d: &Document, n: &Node) -> usize {
+fn repeated_objects(n: &Node) -> usize {
     if let NodeKind::Repeat(r) = &n.kind
         && repeats(n)
-        && r.instances(Some(d)) > 1
     {
-        return objects_drawn(Some(d), n, false, &mut false);
+        match r.instances(None) {
+            0 => return 0,
+            1 => {}
+            _ => return objects_drawn(n, false, &mut false),
+        }
     }
-    outline_members(n).fold(0, |sum, c| sum.saturating_add(repeated_objects(d, c)))
+    outline_members(n).fold(0, |sum, c| sum.saturating_add(repeated_objects(c)))
 }
 
 /// The members of clipping path `n` that shape its outline.
