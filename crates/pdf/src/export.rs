@@ -244,10 +244,12 @@ pub(crate) struct Exporter<'a> {
     /// there overprints too ([`Self::overprinted_tiles`]), and the opacity of a paint of several objects
     /// is a mask ([`Self::push_paint_opacity`]).
     tiles_overprint: bool,
-    /// Whether the current paint blends in place of preserving the inks below it.
+    /// Whether the current paint blends in place of preserving the inks below it: it has a blend mode of its
+    /// own, or is in a fill, a stroke or an object of overprinting art with one.
     overprint_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
-    /// draws its objects in a knockout group, or in an isolated transparency group.
+    /// draws its objects in a knockout group, in an isolated transparency group, or in an object whose
+    /// blend mode blends the inks below with themselves there.
     inkless_covers: bool,
     /// Whether this export is retrying with separate forms for streams with too many resources.
     split_resources: bool,

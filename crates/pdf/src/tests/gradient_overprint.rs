@@ -1131,11 +1131,11 @@ fn overprinting_process_colors_warn_once_in_pdf_a() {
 }
 
 /// The one color of a pattern with more tiles than a fill places blends as the art of the tiles does, so
-/// it knocks out no inks in PDF/A. In other files it overprints with the fill, and is marked again when its
-/// art overprints.
+/// it knocks out no inks in PDF/A. Art that overprints before its object blends does there. In other files
+/// the color overprints with the fill, and is marked again when its art overprints.
 #[test]
 fn the_one_color_of_blending_tiles_does_not_knock_out() {
-    for (blend, overprint, warnings) in [(BlendMode::Normal, false, 1), (BlendMode::Multiply, false, 0), (BlendMode::Multiply, true, 0)] {
+    for (blend, overprint, warnings) in [(BlendMode::Normal, false, 1), (BlendMode::Multiply, false, 0), (BlendMode::Multiply, true, 1)] {
         let mut art = square(0.0, 10.0, Paint::solid(CYAN));
         art.blend = blend;
         art.appearance.fill_mut().unwrap().overprint = overprint;
@@ -1190,25 +1190,52 @@ fn an_overprinting_gradient_opens_with_its_cmyk_colors() {
     assert_eq!(ends, [[CYAN, YELLOW]]);
 }
 
+/// An overprinting fill or stroke of an object with a blend mode sets only the inks it puts down, and the
+/// object blends the result (ISO 32000-1, 11.7.4.3). One without ink sets no ink in DeviceCMYK, where mode 1
+/// keeps the inks below: a Separation of None would leave them out of the blending.
 #[test]
-fn a_screen_object_keeps_its_overprinting_gradient_in_cmyk() {
-    for stroke in [false, true] {
-        let mut d = magenta(ColorMode::Cmyk);
-        let mut n = square(20.0, 60.0, paint(ramp(NONE, NONE)));
-        n.blend = BlendMode::Screen;
-        if stroke {
-            n.appearance = Appearance::basic(Paint::None, paint(ramp(NONE, NONE)), 8.0).into();
-            n.appearance.stroke_mut().unwrap().overprint = true;
-        } else {
-            n.appearance.fill_mut().unwrap().overprint = true;
-        }
-        add(&mut d, n);
-        let r = export_with_report(&d, &options()).unwrap();
-        let pdf = text(&r);
-        assert!(pdf.contains("/ShadingType") && pdf.contains("/ColorSpace/DeviceCMYK"), "stroke: {stroke}: {pdf}");
-        assert!(!pdf.contains("[/Separation/None") && !pdf.contains("/DeviceN"), "{pdf}");
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+fn an_overprinting_paint_of_a_blending_object_sets_only_its_own_inks() {
+    let [cyan, gray, none] = [paint(ramp(CYAN, TINT)), Paint::solid(Color::gray(0.5)), paint(ramp(NONE, NONE))];
+    for (mode, stroke) in [(BlendMode::Screen, false), (BlendMode::Screen, true), (BlendMode::Multiply, false)] {
+        let written = |own: &Paint, overprint: bool| {
+            let mut n = square(20.0, 60.0, own.clone());
+            if stroke {
+                n.appearance = Appearance::basic(Paint::None, own.clone(), 8.0).into();
+                n.appearance.stroke_mut().unwrap().overprint = overprint;
+            } else {
+                n.appearance.fill_mut().unwrap().overprint = overprint;
+            }
+            n.blend = mode;
+            let mut d = magenta(ColorMode::Cmyk);
+            add(&mut d, n);
+            let r = export_with_report(&d, &options()).unwrap();
+            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{mode:?}, stroke: {stroke}: {:?}", r.warnings);
+            text(&r)
+        };
+        let case = format!("{mode:?}, stroke: {stroke}");
+        let sets = |pdf: &str, color: &str| pdf.contains(&format!("{color} {}", if stroke { "K" } else { "k" }));
+
+        let pdf = written(&cyan, true);
+        assert!(pdf.contains(CYAN_ALONE) && !pdf.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
+        let pdf = written(&cyan, false);
+        assert!(!pdf.contains(CYAN_ALONE) && pdf.contains("/ColorSpace/DeviceCMYK"), "{case}, knocks out: {pdf}");
+        assert!(sets(&written(&gray, true), "0 0 0 0.5"), "{case}: the gray is black ink");
+        assert!(!sets(&written(&gray, false), "0 0 0 0.5"), "{case}: a gray that knocks out sets every ink");
+        let pdf = written(&none, true);
+        assert!(sets(&pdf, "0 0 0 0") && !pdf.contains("/ShadingType") && !pdf.contains("/Separation/None"), "{case}: {pdf}");
     }
+}
+
+/// An object with a blend mode in the art of an overprinting brush stroke blends in all its inks.
+#[test]
+fn a_gray_in_overprinting_brush_art_sets_every_ink_only_in_an_object_that_blends() {
+    let written = |blend: BlendMode| {
+        let mut art = square(0.0, 10.0, Paint::solid(Color::gray(0.5)));
+        art.blend = blend;
+        text(&export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap())
+    };
+    let in_black = [BlendMode::Normal, BlendMode::Screen].map(|blend| written(blend).contains("0 0 0 0.5 k"));
+    assert_eq!(in_black, [true, false]);
 }
 
 /// A gradient that overprints on its own in brush art, or in tiles written one by one, blends in all its

@@ -844,13 +844,19 @@ fn writes_plain_srgb(doc: &Document, set: &PrintSettings, colors: DocumentColors
 
 /// How composite output writes the colors of `doc`, a document as [`printed_document`] gives it:
 /// converted to the printer profile (CMYK colours keep their numbers with Preserve CMYK Numbers),
-/// or, in a CMYK document without one, as `colors` says (`overprints`: whether what prints
-/// overprints). Overprints are kept unless they are discarded or simulated, or the colors are
-/// written as sRGB. The page of [`OutputMode::InRip`] is in the CMYK numbers it separates into
-/// already ([`plates::in_rip_document`]): only its images are converted, to a CMYK profile, and its
-/// overprints are kept. [`print_inner`] has its CMYK images separated again without Preserve CMYK
-/// Numbers.
-fn composite_pdf(doc: &Document, set: &PrintSettings, colors: DocumentColors, overprints: bool) -> (OutputSettings, AdvancedSettings) {
+/// or, in a CMYK document without one, as `colors` says. When output uses the document CMYK
+/// profile and preserves overprints, `overprints` reports whether the printed art overprints and
+/// determines whether the profile is an output intent. Overprints are kept unless they are
+/// discarded or simulated, or the colors are written as sRGB. The page of [`OutputMode::InRip`]
+/// already uses the CMYK numbers it separates into ([`plates::in_rip_document`]). It keeps its
+/// overprints and converts only its images to a CMYK profile. [`print_inner`] separates its CMYK
+/// images again without Preserve CMYK Numbers.
+fn composite_pdf(
+    doc: &Document,
+    set: &PrintSettings,
+    colors: DocumentColors,
+    overprints: impl FnOnce() -> bool,
+) -> (OutputSettings, AdvancedSettings) {
     let profile = set.color.profile.trim();
     if set.output.mode == OutputMode::InRip {
         let destination = if cms::profile(profile).is_some_and(|p| p.kind == ProfileKind::Cmyk) { profile.to_string() } else { String::new() };
@@ -866,7 +872,7 @@ fn composite_pdf(doc: &Document, set: &PrintSettings, colors: DocumentColors, ov
         OutputSettings { conversion: ColorConversion::Destination, destination: cms::SRGB.into(), ..Default::default() }
     } else if doc.color_mode != ColorMode::Cmyk || colors != DocumentColors::Profile {
         OutputSettings::default()
-    } else if keeps_overprints && overprints {
+    } else if keeps_overprints && overprints() {
         // Nonzero overprint mode covers device CMYK only: an ICC-based color would knock out the
         // inks it has none of.
         let output_intent = crate::output::document_cms(doc).0.settings().cmyk.clone();
@@ -887,7 +893,7 @@ pub fn prints_process_numbers(doc: &Document, set: &PrintSettings, colors: Optio
         return set.color.preserve_numbers;
     }
     let Some(colors) = colors else { return true };
-    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_marked_overprint());
+    let (output, advanced) = composite_pdf(doc, set, colors, || plates::has_marked_overprint(doc));
     crate::keeps_process_numbers(doc, &PdfSettings { output, advanced, ..Default::default() })
 }
 
@@ -897,7 +903,8 @@ pub fn prints_spot_plates(doc: &Document, set: &PrintSettings, colors: DocumentC
     if set.output.mode.separates() {
         return true;
     }
-    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_marked_overprint());
+    // Spot plate retention depends on the destination.
+    let (output, advanced) = composite_pdf(doc, set, colors, || false);
     crate::keeps_spot_plates(doc, &PdfSettings { output, advanced, ..Default::default() })
 }
 
@@ -1308,9 +1315,9 @@ pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfErro
     Ok(report)
 }
 
-/// `None` when the job must be drawn again: with more pages grouped (`masked`), or, with
-/// `overprints` set to whether the sheets overprint, because the document's flags said otherwise
-/// (a flag on art that doesn't print, or one in a brush) and the colors are written another way.
+/// Draws the job and returns `None` when more pages need grouping (`masked`) or when the sheets'
+/// actual overprints change the PDF color settings. Records the sheets' overprints in `overprints`
+/// when those settings depend on them, so a retry uses the observed value.
 fn print_inner(
     doc: &Document,
     opts: &PrintOptions,
@@ -1321,9 +1328,13 @@ fn print_inner(
     let plan = plan(doc, opts)?;
     let doc = &*plan.doc;
     let separations = opts.settings.output.mode == OutputMode::Separations;
-    let expected = overprints.unwrap_or_else(|| doc.has_marked_overprint());
+    let mut expected = None;
     // Plates are greys already: only composite colours go to the printer profile.
-    let (output, advanced) = if separations { Default::default() } else { composite_pdf(doc, &opts.settings, opts.colors, expected) };
+    let (output, advanced) = if separations {
+        Default::default()
+    } else {
+        composite_pdf(doc, &opts.settings, opts.colors, || *expected.insert(overprints.unwrap_or_else(|| plates::has_marked_overprint(doc))))
+    };
     let plain_rgb = writes_plain_srgb(doc, &opts.settings, opts.colors);
     let compression = CompressionSettings { compress_text: !opts.uncompressed, ..Default::default() };
     let pdf = PdfSettings { compression, output, advanced, ..Default::default() };
@@ -1382,9 +1393,11 @@ fn print_inner(
     }
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
     // Settled by the first drawing, so the job is drawn again for this once at most.
-    if overprints.is_none() {
+    if overprints.is_none()
+        && let Some(expected) = expected
+    {
         *overprints = Some(overprinted);
-        if !separations && overprinted != expected && composite_pdf(doc, &opts.settings, opts.colors, overprinted).0 != pdf.output {
+        if overprinted != expected && composite_pdf(doc, &opts.settings, opts.colors, || overprinted).0 != pdf.output {
             return Ok(None);
         }
     }

@@ -98,7 +98,8 @@ impl PaintOverprint {
     /// Sets the overprint blend state for `draw` and restores it afterward.
     /// Uses `mode`, the paint's own, to decide how to handle inks and whether the paint is marked to
     /// overprint ([`mode_overprints`]), and leaves pushing it to the caller. An object's mode leaves the
-    /// mark: as on the canvas, the paint overprints first and the result blends (ISO 32000-1, 11.7.4.3).
+    /// mark and the inks: as on the canvas, the paint overprints first and the result blends (ISO 32000-1,
+    /// 11.7.4.3).
     pub(super) fn draw<'a>(
         self,
         ex: &mut Exporter<'a>,
@@ -109,15 +110,19 @@ impl PaintOverprint {
     ) {
         let on = self.asked();
         let marked = on && mode_overprints(mode);
-        let outer = ex.overprint_blends;
-        // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
-        // a whole: the paints in that keep the inks below them there.
-        ex.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !on);
+        let (outer, outer_cover) = (ex.overprint_blends, ex.inkless_covers);
+        let blended = s.compositing().blends;
+        // The mode of a fill or stroke around this one applies to the paints until a group or a soft mask is
+        // opened in it, which blends as a whole: the paints in that keep the inks below them there.
+        ex.overprint_blends = mode != BlendMode::Normal || (outer && (!on || blended));
+        // The object's mode blends the inks below an overprinting paint with themselves, also where the paint
+        // has no ink.
+        ex.inkless_covers |= on && blended && !ex.overprint_blends;
         match self {
             Self::Object(_) => ex.overprinting(s, marked, paint, draw),
             Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
         }
-        ex.overprint_blends = outer;
+        (ex.overprint_blends, ex.inkless_covers) = (outer, outer_cover);
     }
 
     /// The contour writer selects overprint after it knows which paint it will emit.
@@ -1645,6 +1650,10 @@ impl Exporter<'_> {
             }
             pushes += 1;
         }
+        let outer_blends = self.overprint_blends;
+        // In brush art or tiles that a paint around them marks to overprint, an object with a blend mode
+        // blends in all its inks.
+        self.overprint_blends |= self.tiles_overprint && n.blend != BlendMode::Normal && s.compositing().blends;
         let outside = self.open_link(n);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
@@ -1675,7 +1684,7 @@ impl Exporter<'_> {
         }
         self.linked.enter(outside);
         self.knockout = enclosing;
-        self.inkless_covers = outer_cover;
+        (self.inkless_covers, self.overprint_blends) = (outer_cover, outer_blends);
         for _ in 0..pushes {
             s.pop();
         }
@@ -2058,8 +2067,8 @@ impl Exporter<'_> {
         match &n.kind {
             NodeKind::PlacedDocument(p) if self.doc.mounted_placement(p).is_some() => return self.mounted_document(s, p, page),
             NodeKind::Mesh(m) => {
-                // A mesh drawn with a blend mode blends in all its inks, also in a group with that mode.
-                self.overprint_blends |= s.compositing().blends || n.blend != BlendMode::Normal;
+                // A mesh with a blend mode blends in all its inks, also in a group with that mode.
+                self.overprint_blends |= n.blend != BlendMode::Normal;
                 if self.mesh(s, m) {
                     self.overprint_blends = outer_blends;
                     return;
@@ -2078,7 +2087,7 @@ impl Exporter<'_> {
             self.mask_art_left_out |= self.in_knockout_mask && vectorcraft_effects::files_shown_unbaked() != unbaked;
             let outer = piece.map(|p| self.piece_image.replace(*p));
             let plates = match &n.kind {
-                NodeKind::Mesh(m) if !s.compositing().blends => self.mesh_plates(m, &g),
+                NodeKind::Mesh(m) => self.mesh_plates(m, &g),
                 _ => None,
             };
             let outer_plates = std::mem::replace(&mut self.mesh_plates, plates);
@@ -2715,10 +2724,12 @@ impl Exporter<'_> {
         let marked = found.overprint && mode_overprints(found.row_blend) && mode_overprints(mode);
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
+        let object_mode = found.overprint && [mode, found.row_blend] == [BlendMode::Normal; 2];
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
         let (p, opacity) = (found.paint, opacity * found.opacity);
         let outer = self.overprint_blends;
-        self.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !found.overprint);
+        let own = mode != BlendMode::Normal && !object_mode;
+        self.overprint_blends = own || (outer && (!found.overprint || s.compositing().blends));
         self.overprinting(s, marked, &p, |ex, s| {
             let Some(paint) = ex.paint(s, &p, area) else {
                 ex.paint_past_limits(s, &p, area, (opacity > 0.0).then_some(page));
