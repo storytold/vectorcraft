@@ -276,8 +276,8 @@ fn a_font_without_truetype_outlines_warns() {
 }
 
 /// Glyphs without an outline warn when the type they are in is painted, or the path they are in is
-/// painted, clips or is given to the program with its bounds or elements. They don't on the null device,
-/// in a color that paints nothing or in a path that is dropped.
+/// painted, clips or is given to the program with its bounds or elements. Painting and clipping on the
+/// null device, painting in a color that paints nothing and dropping the path don't warn.
 #[test]
 fn a_glyph_without_an_outline_warns_only_where_it_is_painted() {
     let mut font = with_glyph_3(square());
