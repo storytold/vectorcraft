@@ -121,6 +121,40 @@ fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId
     false
 }
 
+/// Add the envelopes around the nodes `ids` in `n` to `out` with their depths, each once. `around` has the
+/// envelopes around `n` that `out` lacks. The art of an opacity mask adds nothing to the box of an envelope
+/// around the object it masks, so only the envelopes in that art count for the nodes in it. A node that is
+/// found leaves `ids`, and the envelopes in it are not looked at, but for those in its own mask.
+fn add_envelopes_around<'a>(
+    n: &'a Arc<Node>,
+    depth: usize,
+    ids: &mut HashSet<NodeId>,
+    around: &mut Vec<(usize, &'a Arc<Node>)>,
+    out: &mut Vec<(usize, &'a Arc<Node>)>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let found = ids.remove(&n.id);
+    if found {
+        out.append(around);
+    }
+    if let Some(m) = &n.extras().mask {
+        add_envelopes_around(&m.art, depth + 1, ids, &mut vec![], out);
+    }
+    if found {
+        return;
+    }
+    let outer = around.len();
+    if matches!(n.kind, NodeKind::Envelope { .. }) {
+        around.push((depth, n));
+    }
+    for c in n.children().into_iter().flatten() {
+        add_envelopes_around(c, depth + 1, ids, around, out);
+    }
+    around.truncate(outer);
+}
+
 /// The node `steps` below `n`.
 fn at<'a>(mut n: &'a Arc<Node>, steps: &[Step]) -> Option<&'a Arc<Node>> {
     for s in steps {
@@ -718,6 +752,22 @@ impl Document {
     /// on nesting counts it ([`crate::MAX_DEPTH`]).
     pub fn stored_depth(&self, id: NodeId) -> Option<usize> {
         self.stored_path(id).map(|(_, steps)| steps.len() + 1)
+    }
+
+    /// The envelopes around the stored objects `ids` that are not in the layer tree, in the mask or definition
+    /// art that holds each object, with their depths there. Those in the objects `ids` are left out.
+    pub(crate) fn stored_envelopes_around(&self, mut ids: HashSet<NodeId>) -> Vec<(usize, &Arc<Node>)> {
+        let mut out = vec![];
+        let variants = VariantLookup::default();
+        for (root, r) in self.stored_roots() {
+            if ids.is_empty() {
+                break;
+            }
+            if !variants.is_variant_art(self, r) {
+                add_envelopes_around(root, 0, &mut ids, &mut vec![], &mut out);
+            }
+        }
+        out
     }
 
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
