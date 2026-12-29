@@ -3125,9 +3125,22 @@ impl Build {
 /// opaque Normal solids with their shadows; item effects keep the plane behind every fill and stroke.
 /// Check, Bounds and Draw use the same layer plan.
 pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    solid_art_with_adjustments(doc, n, build, warning).map(|(art, _)| art)
+}
+
+/// [`solid_art_reporting`]'s art and whether the build used a source recolored by the object's own adjustments.
+fn solid_art_with_adjustments(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<(Node, bool)> {
     if !has_solid(n) {
         return None;
     }
+    if let Some(art) = rendered::draw_recolored(doc, n, build, warning, |source, warning| solid_art_from_source(doc, source, build, warning)) {
+        return Some((art, true));
+    }
+    solid_art_from_source(doc, n, build, warning).map(|art| (art, false))
+}
+
+/// The solid art built from `n` with its source paints.
+fn solid_art_from_source(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
     let object = n;
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {

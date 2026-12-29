@@ -5405,6 +5405,49 @@ fn the_effects_in_the_live_objects_of_an_instance_in_perspective_run_before_its_
     assert!((b.x0 - sides[0]).abs() < 1e-3 && (b.x1 - sides[1]).abs() < 1e-3, "{b:?}, not {sides:?}");
 }
 
+/// The live objects in the symbol of an instance that only its perspective reshapes are drawn on its plane:
+/// each 100 pt square they draw has its corners projected, also in a group with an effect and in a
+/// compound shape.
+#[test]
+fn the_live_objects_of_an_instance_in_perspective_are_drawn_on_its_plane() {
+    let pair = || {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        Node::new(NodeId(12), NodeKind::Repeat(grid))
+    };
+    let around = |n: Node| Node::group(NodeId(13), vec![Arc::new(n)]);
+    let mut shape = around(pair());
+    shape.extras_mut().compound_shape = true;
+    let woven = Node::new(NodeId(12), NodeKind::Intertwine { children: vec![Arc::new(square_at_100())] });
+    let cases: [(&str, Node, &[f64]); _] = [
+        ("a repeat", pair(), &[100.0, 210.0]),
+        ("a blend", blend_of_squares(), &[100.0, 200.0, 300.0]),
+        ("an Intertwine group", woven, &[100.0]),
+        ("a repeat in a group with an effect", with_effect(around(pair()), offset_10()), &[100.0, 210.0]),
+        ("a repeat in a compound shape", shape, &[100.0, 210.0]),
+    ];
+    for (what, live, lefts) in cases {
+        let symbol = Node::group(NodeId(21), vec![Arc::new(live)]);
+        let doc = doc_with_symbols(vec![("s", symbol.clone())]);
+        let art = crate::reshape::as_art(Some(&doc), &on_plane(instance_of(6, "s")), Some(&symbol)).unwrap();
+        let mut boxes = vec![];
+        art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) && !n.is_clipping_path() {
+                boxes.extend(n.geometric_bounds());
+            }
+        });
+        boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        assert_eq!(boxes.len(), lefts.len(), "{what}: {boxes:?}");
+        for (got, x) in boxes.iter().zip(lefts) {
+            let (near_side, far_side) = (1.0 + x / 1000.0, 1.0 + (x + 100.0) / 1000.0);
+            let want = Rect::new(x / near_side, 100.0 / far_side, (x + 100.0) / far_side, 200.0 / near_side);
+            assert!(near(*got, want), "{what}: {got:?}, not {want:?}");
+        }
+    }
+}
+
 /// An instance whose linked opacity mask holds an image keeps its own effect after that of the group
 /// around it also in the symbol of an instance in perspective, whose other art that effect reaches: the
 /// 100 pt square and the one beside it are halved, and the second is then offset by 10 pt, which is

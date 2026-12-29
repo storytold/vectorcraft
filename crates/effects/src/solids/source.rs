@@ -265,29 +265,40 @@ fn carried_solid(n: &Node) -> Option<Fx<'_>> {
 /// Pathfinder effects of a symbol instance do nothing on it, so the group holds them hidden: they
 /// keep their places in the list, by which callers name the 3D effect.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
-    resolve_with(doc, n, label, fx, false)
+    resolve_with(doc, n, label, fx, false, false)
+}
+
+/// The plain art of `n` for its Revolve or other 3D effect, with the object's own color adjustments applied.
+pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node) -> Result<Cow<'a, Node>, String> {
+    let fx = if crate::has_revolve(n) { None } else { carried_solid(n) };
+    resolve_with(doc, n, "", fx, false, true)
 }
 
 /// [`resolve`] for the meshes of the solids, with the gradients of the art placed where it is
-/// painted without the 3D effect ([`mesh_paint::settled`]).
+/// painted without the 3D effect ([`mesh_paint::settled`]). The color adjustments of the object are applied
+/// too, as nothing recolors the meshes afterward.
 pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
-    let resolved = resolve_with(doc, n, label, carried_solid(n), true)?;
+    let resolved = resolve_with(doc, n, label, carried_solid(n), true, true)?;
     Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
 }
 
 /// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
 /// is set. Type in it that an envelope has bent is joined into one object first
-/// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend.
-fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
+/// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend. The color
+/// adjustments of its fills, strokes and members are applied, and with `own`, so are those of the object itself.
+fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
     match bent_type::joined(n) {
-        Some(joined) => resolve_plain(doc, &joined, label, fx, place).map(|art| Cow::Owned(art.into_owned())),
-        None => resolve_plain(doc, n, label, fx, place),
+        Some(joined) => resolve_plain(doc, &joined, label, fx, place, own).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, fx, place, own),
     }
 }
 
-fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
+/// The plain art of `n` with its fill, stroke and member adjustments applied, and with `own` also
+/// its object adjustments. Swatches come from the document that supplies the art, with its placed resources.
+fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
-        return Ok(without_originals(n));
+        let plain = without_originals(n);
+        return Ok(crate::adjust::solid_source_recolored(doc, &plain, own).map_or(plain, Cow::Owned));
     }
     let _shapes = crate::TypeOnOnePath::enter();
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
@@ -350,7 +361,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
             e.visible = false;
         }
     }
-    Ok(Cow::Owned(out))
+    Ok(Cow::Owned(crate::adjust::solid_source_recolored(r.doc(), &out, own).unwrap_or(out)))
 }
 
 /// `n`, or when it is a Shaper group a plain group of the shapes it draws.
@@ -679,6 +690,9 @@ impl Resolver<'_> {
                 let (inner, _) = listed?;
                 let mut out = vec![];
                 for c in &inner {
+                    // The cut pieces have the paints of `c` and not its effects.
+                    let recolored = crate::adjust::member_recolored(self.doc(), c);
+                    let c = recolored.as_ref().unwrap_or(c);
                     let placed = self.place.then(|| mesh_paint::settled(c)).flatten();
                     if let Some(c) = self.clipped(placed.as_ref().unwrap_or(c), &clip, depth + 1)? {
                         out.push(Arc::new(c));

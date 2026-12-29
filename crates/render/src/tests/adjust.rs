@@ -215,6 +215,48 @@ fn separations_show_an_adjusted_instance_inside_its_crop_marks_as_without_them()
     }
 }
 
+/// A red square (35..65 on each side) whose fill or whose object in a group turns green draws a solid and a
+/// Vector Bevel as a green square does. So does one whose own adjustment recolors a rendered solid.
+#[test]
+fn adjustments_recolor_what_solids_and_bevels_are_made_from() {
+    let rendered = fx("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}}));
+    let effects = [("faces", fx("threeD.extrude", json!({"depth": 10}))), ("bevel", fx(effects::VECTOR_BEVEL, json!({}))), ("image", rendered)];
+    let red = || red_square(35.0, 35.0);
+    let green = || {
+        let mut n = red();
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into();
+        n
+    };
+    let grouped = |mut n: Node| {
+        n.id = NodeId(900);
+        Node::group(NodeId(0), vec![Arc::new(n)])
+    };
+    let adjusted = || {
+        let mut n = red();
+        n.appearance.effects.push(hue());
+        n
+    };
+    let mut filled = red();
+    filled.appearance.fill_mut().unwrap().effects.push(hue());
+    for (what, effect) in &effects {
+        let mut cases = vec![("a fill", filled.clone(), green()), ("a member", grouped(adjusted()), grouped(green()))];
+        if *what == "image" {
+            cases.push(("the object", adjusted(), green()));
+        }
+        for (owner, got, want) in cases {
+            let [got, want] = [got, want].map(|mut n| {
+                n.appearance.effects.push(effect.clone());
+                render(&doc_with(vec![n]))
+            });
+            assert_ne!(want.pixel(50, 50), [255; 4], "{what}, {owner}: the square is drawn");
+            for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
+                let (a, b) = (got.pixel(x, y), want.pixel(x, y));
+                assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 2), "{what}, {owner}, at {x}, {y}: {a:?}, not {b:?}");
+            }
+        }
+    }
+}
+
 /// An adjustment that inverts colors recolors a red object (35..65 across, 10..40 down) and its copy
 /// 45 pt below it once, and leaves the crop marks around each of them or around both as they are
 /// without it: the ones to their left are drawn 8..26 across.

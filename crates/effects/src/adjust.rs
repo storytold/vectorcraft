@@ -40,7 +40,7 @@ fn visible_adjustment(e: &Effect) -> bool {
 
 /// Does `n` carry a visible colour adjustment, on the object or on one of its fills or strokes?
 pub fn has_adjustment(n: &Node) -> bool {
-    n.appearance.effects.iter().any(visible_adjustment) || n.appearance.items.iter().any(|i| i.effects().iter().any(visible_adjustment))
+    n.appearance.effects.iter().any(visible_adjustment) || holds_adjusted_rows(n)
 }
 
 /// The channels a tone curve (Curves, Levels) applies to.
@@ -459,7 +459,7 @@ pub fn adjust(
             }
         }
     }
-    adjust_rows(n, &mut m, swatches);
+    adjust_rows(n, &mut m, swatches, false);
     let map = match (color_map(&n.appearance.effects), outer) {
         (Some(own), Some(outer)) => Some(own.then(outer)),
         (own, None) => own,
@@ -476,8 +476,59 @@ pub fn adjust(
     m
 }
 
-/// Apply row adjustments to the drawn paints and the paints kept for generated art.
-fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
+/// `n`, the art that a 3D effect builds its solids from, with the color adjustments of its fills and
+/// strokes and of its members applied, and with `own` also those of the object itself. `None` when it has
+/// none of them. The adjustments of its fills and strokes stay in their lists, hidden, so that the other
+/// effects there keep their places, and its own stay as they are. Swatches are those of `doc`. The art
+/// holds no images to recolor.
+pub(crate) fn solid_source_recolored(doc: Option<&Document>, n: &Node, own: bool) -> Option<Node> {
+    let own = if own { color_map(&n.appearance.effects) } else { None };
+    if own.is_none() && !holds_adjusted_rows(n) && !n.children().into_iter().flatten().any(|c| holds_adjustment(c)) {
+        return None;
+    }
+    let swatches = |name: &str| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name));
+    let mut m: Option<Node> = None;
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        if let Some(new) = member_recolored(doc, c)
+            && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = Arc::new(new);
+        }
+    }
+    adjust_rows(n, &mut m, &swatches, true);
+    if let Some(map) = own {
+        let images = &mut |_: &str, _: &ColorMap| None;
+        recolor_node(m.get_or_insert_with(|| n.clone()), Reach::ALL, &mut Live { map: &map, swatches: &swatches, images });
+    }
+    m
+}
+
+/// `n`, plain art that a 3D effect builds solids from, with the color adjustments in it applied, its own
+/// included, and without them. `None` when it has none. Swatches are those of `doc`.
+pub(crate) fn member_recolored(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    adjust(n, None, &|name| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name)), &mut |_, _| None, &|_| false)
+}
+
+/// `n` with the color adjustments of its fills and strokes applied, or `None` when they have none.
+pub(crate) fn rows_recolored(doc: &Document, n: &Node) -> Option<Node> {
+    let mut m = None;
+    adjust_rows(n, &mut m, &|name| crate::addons::duotone::swatch_kind(doc, name), false);
+    m
+}
+
+/// Does a fill or stroke of `n` have a visible color adjustment?
+fn holds_adjusted_rows(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| i.effects().iter().any(visible_adjustment))
+}
+
+/// Does `n` or an object in it have a visible color adjustment?
+fn holds_adjustment(n: &Node) -> bool {
+    has_adjustment(n) || n.children().into_iter().flatten().any(|c| holds_adjustment(c))
+}
+
+/// Apply row adjustments to the drawn paints and the paints kept for generated art. The adjustments are
+/// then taken off the rows, or with `hide` stay there hidden.
+fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds, hide: bool) {
     let top_fill = n.appearance.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
     for (i, item) in n.appearance.items.iter().enumerate() {
         let Some(map) = color_map(item.effects()) else { continue };
@@ -498,7 +549,11 @@ fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
             if let Some(source) = source.as_deref_mut() {
                 map_paint(source, &map, swatches);
             }
-            it.effects_mut().retain(|e| !is_adjustment(&e.id));
+            if hide {
+                it.effects_mut().iter_mut().filter(|e| is_adjustment(&e.id)).for_each(|e| e.visible = false);
+            } else {
+                it.effects_mut().retain(|e| !is_adjustment(&e.id));
+            }
         }
     }
 }
@@ -525,26 +580,30 @@ fn shades_solids(doc: Option<&Document>, n: &Node) -> bool {
 }
 
 /// Do the color adjustments of `n` recolor the shaded paths of its own 3D effect ([`shades_solids`]) or Vector
-/// Bevel? An object with adjustments on its visible fills and strokes too is recolored first, as the shaded
-/// paths do not take those.
+/// Bevel? The adjustments of its fills and strokes and of its members recolor those before they are shaded
+/// ([`solid_source_recolored`], [`rows_recolored`]).
 fn adjusts_shaded_paths(doc: Option<&Document>, n: &Node) -> bool {
-    n.appearance.effects.iter().any(visible_adjustment)
-        && !n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(visible_adjustment))
-        && (crate::has_vector_bevel(n) || shades_solids(doc, n))
+    n.appearance.effects.iter().any(visible_adjustment) && (crate::has_vector_bevel(n) || shades_solids(doc, n))
 }
 
 /// Is `n` type with inline graphics, a placed document, or a live object that shows such art or a symbol
-/// instance, and do geometry effects of its own make paths of that art?
-fn outlines_unrecolored(n: &Node) -> bool {
-    let kind = matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)) || vectorcraft_doc::live::is_live(n);
-    kind && crate::has_geometry(&n.appearance.effects) && holds_unrecolored(n)
+/// instance, and do geometry effects of its own make paths of that art? Type also becomes paths in
+/// perspective, with a Pathfinder effect that combines its letters, and with geometry or raster effects on
+/// its fills and strokes.
+pub(crate) fn outlines_unrecolored(n: &Node) -> bool {
+    let becomes_paths = match n.kind {
+        NodeKind::Text(_) => crate::reshape::reshapes_for_drawing(n),
+        NodeKind::PlacedDocument(_) => crate::has_geometry(&n.appearance.effects),
+        _ => vectorcraft_doc::live::is_live(n) && crate::has_geometry(&n.appearance.effects),
+    };
+    becomes_paths && holds_unrecolored(n)
 }
 
 /// Do the color adjustments of `n` recolor the art that its effects make, as the canvas draws it
 /// ([`adjust_evaluated_art`])? They do for an object with a 3D effect or Vector Bevel of its own
-/// ([`adjusts_shaded_paths`]), and for type, placed documents and live objects whose geometry effects make
-/// paths of art that [`recolor_node`] leaves as it is ([`outlines_unrecolored`]). The dots of a Vector
-/// Halftone have the colors of the recolored object.
+/// ([`adjusts_shaded_paths`]), and for type, placed documents and live objects that their effects or
+/// perspective make paths of, with art that [`recolor_node`] leaves as it is ([`outlines_unrecolored`]).
+/// The dots of a Vector Halftone have the colors of the recolored object.
 ///
 /// The art of the geometry and Pathfinder effects of group or layer `n` holds what the effects make of the
 /// symbol instances in `n`, which [`recolor_node`] leaves as they are, and a Pathfinder effect combines the
@@ -733,6 +792,15 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
                 .or_else(|| d.symbols.iter().find(|s| s.name == *symbol).map(|s| vectorcraft_doc::symbol_overrides::instance_art(&s.art, n)));
             art = crate::reshape::as_art(Some(d), n, symbol.as_ref())?;
             &art
+        }
+        // A Rendered solid recolors the plain art it is made from, including the art of symbol instances
+        // and placed documents, using the swatches of that art.
+        _ if holds_unrecolored(n) => {
+            if let Some(mut source) = crate::rendered::recolored_export_source(d, n) {
+                source.appearance.effects.retain(|e| !is_adjustment(&e.id));
+                return Some(source);
+            }
+            n
         }
         _ => n,
     };

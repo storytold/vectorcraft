@@ -398,6 +398,36 @@ fn an_adjustment_recolors_the_art_that_offset_path_makes_paths_of() {
     }
 }
 
+/// Type in perspective, and type with a shadow on a fill of its own, is drawn as paths, and Invert Colors
+/// recolors the inline graphic among them in an export. Expand Appearance makes paths of it too.
+#[test]
+fn an_adjustment_recolors_the_inline_graphics_of_type_that_is_drawn_as_paths() {
+    let invert = (crate::addons::color::INVERT, json!({}));
+    let mut tilted = graphic_type(52);
+    let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    tilted.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+    let mut shadowed = graphic_type(52);
+    let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    fill.effects.push(fx("stylize.dropShadow", json!({})));
+    shadowed.appearance.items.push(AppearanceItem::Fill(fill));
+    for (what, plain) in [("in perspective", tilted), ("with a shadow on its fill", shadowed)] {
+        for (effects, want) in [(vec![], "#0000ff"), (vec![invert.clone()], "#ffff00")] {
+            let n = with_effects(plain.clone(), &effects);
+            let mut d = doc_with(n.clone());
+            add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+            d.resolve_inline_art();
+            let art = if effects.is_empty() {
+                crate::reshape(Some(&d), &n, None).expect("the type is drawn as paths")
+            } else {
+                assert!(crate::expand_outlined(Some(&d), &n, None).is_some(), "{what}: expanded");
+                bake_document(&d).unwrap().node(NodeId(52)).unwrap().clone()
+            };
+            let fills: std::collections::BTreeSet<String> = path_fills(&doc_with(art)).iter().map(Color::to_hex).collect();
+            assert_eq!(Vec::from_iter(fills), [want], "{what}, {} effects", effects.len());
+        }
+    }
+}
+
 /// Vector Bevel makes no facets of a symbol instance or an image. An export that turns one into a group of its
 /// art, with Invert Colors, Offset Path or both, makes none of that group: its art keeps the flat color.
 #[test]
@@ -452,23 +482,91 @@ fn a_repeated_instance_with_a_vector_bevel_has_no_facets_on_the_canvas() {
     assert_eq!(beveled, 0);
 }
 
-/// An object whose fill has a color adjustment of its own is recolored before its 3D effect or Vector Bevel
-/// shades it. A hidden fill does not count.
+/// Path `n` filled with yellow, the inverse of the blue of [`blue_square`].
+fn yellow(mut n: Node) -> Node {
+    n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0).into();
+    n
+}
+
+/// Invert Colors on the fill of an object, or on a member of a group, inverts the color that the 3D effect
+/// or Vector Bevel around it shades: a blue square exports with the faces of a yellow one, also when the
+/// object's own Invert Colors then inverts those. The bevel of a member is shaded first.
 #[test]
-fn only_a_visible_fill_with_an_adjustment_is_recolored_before_the_shading() {
+fn adjustments_of_fills_and_members_export_as_the_colors_that_are_shaded() {
     let invert = fx(crate::addons::color::INVERT, json!({}));
+    let faces = |n: Node| -> Vec<String> { path_fills(&bake_document(&doc_with(n)).unwrap()).iter().map(Color::to_hex).collect() };
     for effect in [("threeD.extrude", json!({"depth": 10})), (crate::VECTOR_BEVEL, json!({}))] {
-        let waits = [true, false].map(|visible| {
-            let mut square = with_effects(blue_square(52, 100.0), std::slice::from_ref(&effect));
-            square.appearance.effects.push(invert.clone());
-            let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
-            fill.visible = visible;
-            fill.effects.push(invert.clone());
-            square.appearance.items.push(AppearanceItem::Fill(fill));
-            adjusts_evaluated_art(None, &square)
-        });
-        assert_eq!(waits, [false, true], "{}", effect.0);
+        for own in [false, true] {
+            let around = |n: Node| {
+                let mut n = with_effects(n, std::slice::from_ref(&effect));
+                n.appearance.effects.extend(own.then(|| invert.clone()));
+                n
+            };
+            let mut filled = blue_square(52, 100.0);
+            filled.appearance.fill_mut().unwrap().effects.push(invert.clone());
+            let (got, want) = (faces(around(filled)), faces(around(yellow(blue_square(52, 100.0)))));
+            assert!(want.len() > 1, "{}: {want:?}", effect.0);
+            assert_eq!(got, want, "{} on the fill's object, own {own}", effect.0);
+            if effect.0 == crate::VECTOR_BEVEL {
+                continue;
+            }
+            let mut member = blue_square(52, 100.0);
+            member.appearance.effects.push(invert.clone());
+            for clipped in [false, true] {
+                let group = |n: Node| {
+                    let mut children = vec![Arc::new(n)];
+                    if clipped {
+                        let mut clip = Node::path(NodeId(53), shapes::rectangle(Rect::new(105.0, 5.0, 130.0, 25.0)), Appearance::default());
+                        clip.set_clipping_path(true);
+                        children.push(Arc::new(clip));
+                    }
+                    around(Node::new(NodeId(50), NodeKind::Group { children, clip: clipped }))
+                };
+                let (got, want) = (faces(group(member.clone())), faces(group(yellow(blue_square(52, 100.0)))));
+                assert!(want.len() > 1, "{}: {want:?}", effect.0);
+                assert_eq!(got, want, "{} on the group, own {own}, clipped {clipped}", effect.0);
+            }
+        }
     }
+}
+
+/// The meshes of a solid, which a model file gets, have the colors that Invert Colors on the object gives.
+#[test]
+fn the_meshes_of_a_solid_take_the_adjustments_of_the_object() {
+    let effects = [("threeD.extrude", json!({"depth": 10})), (crate::addons::color::INVERT, json!({}))];
+    let colors = |n: Node| -> Vec<[f32; 4]> { crate::three_d_meshes(&n).unwrap().iter().map(|m| m.color).collect() };
+    let want = colors(with_effects(yellow(blue_square(52, 100.0)), &effects[..1]));
+    assert!(!want.is_empty());
+    assert_eq!(colors(with_effects(blue_square(52, 100.0), &effects)), want);
+}
+
+/// The adjustments of a group with a rendered solid, and of a symbol instance in it, recolor the art of the
+/// instance before the image is made: the export has the image of a symbol in those colors.
+#[test]
+fn adjustments_recolor_the_instances_in_a_rendered_solid() {
+    let invert = (crate::addons::color::INVERT, json!({}));
+    let rendered = ("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}}));
+    type Effects<'a> = &'a [(&'a str, serde_json::Value)];
+    let images = |member: Effects<'_>, own: Effects<'_>, art: Node| -> Vec<String> {
+        let mark = with_effects(instance(52, "Mark", craft_geom::Affine::IDENTITY), member);
+        let group = with_effects(with_effects(Node::group(NodeId(50), vec![Arc::new(mark)]), std::slice::from_ref(&rendered)), own);
+        let mut d = doc_with(group);
+        add_symbol(&mut d, "Mark", art);
+        let mut keys = vec![];
+        bake_document(&d).unwrap().walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                keys.push(im.key.clone());
+            }
+        });
+        keys
+    };
+    let one = std::slice::from_ref(&invert);
+    let blue = || blue_square(2, 100.0);
+    let want = images(&[], &[], yellow(blue()));
+    assert_eq!(want.len(), 1);
+    assert_ne!(images(&[], &[], blue()), want, "without an adjustment");
+    assert_eq!(images(&[], one, blue()), want, "the group's");
+    assert_eq!(images(one, &[], blue()), want, "the instance's");
 }
 
 /// Invert Colors on an object or group with a 3D effect or Vector Bevel, and on a moved group around a solid,

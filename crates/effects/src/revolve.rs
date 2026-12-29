@@ -1365,10 +1365,30 @@ pub fn revolve_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// plane behind every fill and stroke; opaque Normal object effects keep one image with shadows.
 /// Check, Bounds and Draw use the same layer plan.
 pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
-    let check_only = build == Build::Check;
+    art_with_adjustments(doc, n, expand, build, warning).map(|(art, _)| art)
+}
+
+/// [`art_reporting`]'s art and whether the build used a source recolored by the object's own adjustments.
+pub(crate) fn art_with_adjustments(
+    doc: Option<&Document>,
+    n: &Node,
+    expand: bool,
+    build: Build,
+    warning: &mut Option<String>,
+) -> Option<(Node, bool)> {
     if !has_revolve(n) {
         return None;
     }
+    if let Some(art) = crate::rendered::draw_recolored(doc, n, build, warning, |source, warning| art_from_source(doc, source, expand, build, warning))
+    {
+        return Some((art, true));
+    }
+    art_from_source(doc, n, expand, build, warning).map(|art| (art, false))
+}
+
+/// The Revolve art built from `n` with its source paints.
+fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    let check_only = build == Build::Check;
     let object = n;
     let n = &*match resolve_for(doc, n, "Revolve", None) {
         Ok(n) => n,

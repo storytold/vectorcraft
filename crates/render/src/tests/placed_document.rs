@@ -1135,6 +1135,74 @@ fn a_spot_ink_only_a_placed_file_has_shows_on_its_own_plate() {
     assert!(r > 150 && g < 100 && b < 100, "the red ink with every plate visible: {r}, {g}, {b}");
 }
 
+/// Duotone with Skip Spot Colors preserves a placed file's spot ink on the faces built from its art.
+#[test]
+fn duotone_preserves_a_placed_files_spot_color_in_a_solid() {
+    let _serial = serial();
+    let fills = |key: &str, skip_spot| {
+        let (file, mut art, frame) = spot_page("Placed Ink");
+        if let Some(skip_spot) = skip_spot {
+            let page = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            page.appearance
+                .effects
+                .push(effects::new_effect(effects::addons::duotone::DUOTONE, &serde_json::json!({"skipSpot": skip_spot})).unwrap());
+        }
+        let mut doc = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+        let mut placed = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
+        let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("a placed file") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (file, art, frame));
+        doc.images.insert(key.into(), blob);
+        placed.appearance.effects.push(effects::new_effect(effects::EXTRUDE, &serde_json::json!({"depth": 10})).unwrap());
+        let solid = effects::solid_art_in(Some(&doc), &placed).unwrap();
+        let mut colors = Vec::new();
+        solid.walk(&mut |node| {
+            if let Some(Paint::Solid { color, .. }) = node.appearance.fill().map(|fill| &fill.paint) {
+                colors.push(*color);
+            }
+        });
+        colors
+    };
+    let plain = fills("solid-spot-plain", None);
+    assert!(!plain.is_empty());
+    assert_eq!(fills("solid-spot-skip", Some(true)), plain);
+    assert_ne!(fills("solid-spot-map", Some(false)), plain);
+}
+
+/// Invert Colors on a placed document gives its exported Rendered solid the image of the file in the inverse colors.
+#[test]
+fn invert_colors_recolors_the_exported_rendered_solid_of_a_placed_file() {
+    let _serial = serial();
+    let images = |key: &str, color, invert| {
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let art = Node::group(NodeId(0), vec![Arc::new(page)]);
+        let mut d = Document::new(100.0, 100.0);
+        let mut placed = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
+        keep_file(&mut d, key, &placed, (Document::new(40.0, 20.0), art, frame));
+        let params = serde_json::json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}});
+        placed.appearance.effects.push(effects::new_effect(effects::EXTRUDE, &params).unwrap());
+        if invert {
+            placed.appearance.effects.push(effects::new_effect(effects::addons::color::INVERT, &serde_json::json!({})).unwrap());
+        }
+        d.insert(Some(d.layers[0].id), 0, placed).unwrap();
+        let baked = effects::bake_document(&d).unwrap();
+        let mut images = vec![];
+        baked.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let blob = im.pixels.as_deref().unwrap_or_else(|| &baked.images[&im.key]);
+                images.push(blob.bytes.clone());
+            }
+        });
+        images
+    };
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let inverse = images("rendered-placed-yellow", Color::rgb(1.0, 1.0, 0.0), false);
+    assert_eq!(inverse.len(), 1);
+    assert_ne!(images("rendered-placed-blue", blue, false), inverse);
+    assert_eq!(images("rendered-placed-inverted", blue, true), inverse);
+}
+
 /// The ink of a file placed in a placed file has a plate too.
 #[test]
 fn a_spot_ink_of_a_file_placed_in_a_placed_file_shows_on_its_own_plate() {

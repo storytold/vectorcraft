@@ -2975,10 +2975,16 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
     // type whose own fills or strokes have geometry effects and images whose own fills or strokes
     // paint a shape ([`has_item_geometry`]), and symbol instances whose active fill or stroke has a
     // raster effect, which the fills and strokes of their art then carry
-    // ([`has_instance_row_raster`]). So is type whose letters a Pathfinder effect combines. Type that
+    // ([`has_instance_row_raster`]). So is type whose letters a Pathfinder effect combines, and type with
+    // such raster effects and inline graphics that its color adjustments recolor. Type that
     // Transform effects only move and copy stays type, moved to each place.
     let through_outlines = || {
-        has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n) || n.combines_letters()
+        has_geometry(&n.appearance.effects)
+            || n.projection().is_some()
+            || has_item_geometry(n)
+            || has_instance_row_raster(n)
+            || n.combines_letters()
+            || (recolors && crate::reshape::has_type_row_raster(n))
     };
     if needs_outline(n) && through_outlines() {
         if let Some(m) = made::made(n, || moved_type_group(d, n)) {

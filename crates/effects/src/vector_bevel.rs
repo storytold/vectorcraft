@@ -206,7 +206,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let after_non_geom: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| on_facets(e)).cloned().collect();
     let before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
     let combines_letters = n.combines_letters();
-    let mut base_node = n.clone();
+    let mut base_node = crate::adjust::rows_recolored(d, n).unwrap_or_else(|| n.clone());
     base_node.appearance.effects.retain(|e| combines_letters && !e.goes_on_art());
 
     let mut is_clip = false;
@@ -226,7 +226,8 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                 let mut sub = (**kid).clone();
                 sub.appearance.effects.push(fx.clone());
                 if let Some(art) = vector_bevel_art(d, &sub) {
-                    children.push(Arc::new(art));
+                    // The facets have the member's paints, which its color adjustments then recolor.
+                    children.push(Arc::new(crate::adjust::with_adjustments_of(kid, art)));
                 } else {
                     children.push(Arc::clone(kid));
                 }

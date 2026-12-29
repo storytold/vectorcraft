@@ -77,14 +77,31 @@ fn renders(n: &Node) -> bool {
 
 /// Does `n` need recoloring before its selected 3D effects build Rendered images?
 pub(crate) fn makes_image(doc: Option<&Document>, n: &Node) -> bool {
+    match image_plan(n) {
+        ImagePlan::None => false,
+        ImagePlan::One => doc.is_none_or(|d| own_rendered_warning(d, n).is_none()),
+        ImagePlan::SeveralRows => true,
+    }
+}
+
+/// Whether at least one selected Rendered effect can keep its image past later effects, and whether
+/// a fallback warning for the whole object can decide if it did.
+#[derive(PartialEq, Eq)]
+enum ImagePlan {
+    None,
+    One,
+    SeveralRows,
+}
+
+/// The Rendered effects of `n` that can keep their images past later effects, before checking for fallback.
+fn image_plan(n: &Node) -> ImagePlan {
     let index = |effects: &[Effect], revolves| {
         if revolves { effects.iter().position(|fx| fx.visible && crate::is_revolve(&fx.id)) } else { super::solid(effects).map(|(at, _)| at) }
     };
     let renders = |effects: &[Effect], at: usize| crate::renders_image(&effects[at]) && !reshapes_paths_only(&effects[at + 1..]);
-    let no_fallback = || doc.is_none_or(|d| own_rendered_warning(d, n).is_none());
     let own = &n.appearance.effects;
     if let Some(at) = index(own, true).or_else(|| index(own, false)) {
-        return renders(own, at) && no_fallback();
+        return if renders(own, at) { ImagePlan::One } else { ImagePlan::None };
     }
 
     let revolves = crate::has_revolve(n);
@@ -99,10 +116,57 @@ pub(crate) fn makes_image(doc: Option<&Document>, n: &Node) -> bool {
     for (row, later) in rendered_rows.enumerate() {
         can_make_image = can_make_image || !reshapes_paths_only(later);
         if can_make_image && row > 0 {
-            return true;
+            return ImagePlan::SeveralRows;
         }
     }
-    can_make_image && no_fallback()
+    if can_make_image { ImagePlan::One } else { ImagePlan::None }
+}
+
+/// Does `n` have a visible color adjustment on the object itself?
+fn has_own_adjustment(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && crate::is_adjustment(&e.id))
+}
+
+/// The recolored source for an export of `n` when its own adjustments apply to its Rendered images.
+pub(crate) fn recolored_export_source(doc: &Document, n: &Node) -> Option<Node> {
+    if has_own_adjustment(n) && makes_image(Some(doc), n) { recolored_source(Some(doc), n) } else { None }
+}
+
+/// The drawn art of `n` built with its own color adjustments when a Rendered effect can keep its image.
+/// With several Rendered rows, a warning can come from any row, so the art and its warning are kept.
+pub(crate) fn draw_recolored(
+    doc: Option<&Document>,
+    n: &Node,
+    build: super::Build,
+    warning: &mut Option<String>,
+    draw: impl FnOnce(&Node, &mut Option<String>) -> Option<Node>,
+) -> Option<Node> {
+    if !matches!(build, super::Build::Draw | super::Build::Draft) || !has_own_adjustment(n) {
+        return None;
+    }
+    let plan = image_plan(n);
+    if plan == ImagePlan::None {
+        return None;
+    }
+    let mut fallback = None;
+    let art = draw(&recolored_source(doc, n)?, &mut fallback)?;
+    if plan == ImagePlan::One && fallback.is_some() {
+        return None;
+    }
+    if let Some(message) = fallback {
+        warning.get_or_insert(message);
+    }
+    Some(super::without_instance_pathfinder(n, art))
+}
+
+/// The plain art that the 3D effects of `n` build from, with its color adjustments applied and hidden.
+/// Effects keep their places in the list, by which a plug-in effect is reported.
+fn recolored_source(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let mut art = super::source::resolve_recolored(doc, n).ok()?.into_owned();
+    for fx in art.appearance.effects.iter_mut().filter(|e| crate::is_adjustment(&e.id)) {
+        fx.visible = false;
+    }
+    Some(art)
 }
 
 /// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.
@@ -129,7 +193,19 @@ pub fn three_d_bounds_art_in(doc: Option<&vectorcraft_doc::Document>, n: &Node) 
 /// The art of `n`'s 3D effect built for `build`, as the canvas picks it: Revolve's, else that of its
 /// Extrude & Bevel, Inflate or Rotate.
 pub(crate) fn three_d_art(doc: Option<&vectorcraft_doc::Document>, n: &Node, build: super::Build) -> Option<Node> {
-    crate::revolve::art_reporting(doc, n, false, build, &mut None).or_else(|| super::solid_art_reporting(doc, n, build, &mut None))
+    three_d_art_with_adjustments(doc, n, build).map(|(art, _)| art)
+}
+
+/// The 3D art drawn for `n` and whether it was built with the object's own color adjustments.
+/// With `draft`, rendered images use Low quality.
+pub fn three_d_art_drawn_in(doc: Option<&Document>, n: &Node, draft: bool) -> Option<(Node, bool)> {
+    let build = if draft { super::Build::Draft } else { super::Build::Draw };
+    three_d_art_with_adjustments(doc, n, build)
+}
+
+/// [`three_d_art`]'s art for `build` with its source recoloring flag.
+fn three_d_art_with_adjustments(doc: Option<&Document>, n: &Node, build: super::Build) -> Option<(Node, bool)> {
+    crate::revolve::art_with_adjustments(doc, n, false, build, &mut None).or_else(|| super::solid_art_with_adjustments(doc, n, build, &mut None))
 }
 
 /// [`art`] for painted measurements: the same objects, their images as page rectangles without

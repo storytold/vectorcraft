@@ -1432,6 +1432,31 @@ fn a_draft_draws_the_low_quality_image() {
     }
 }
 
+/// Invert Colors on an object changes the colors its image is rendered from, in the drawn art and in the draft:
+/// a blue square gets the image of a yellow one. The adjustment stays hidden in its place in the list.
+#[test]
+fn an_adjustment_of_the_object_recolors_what_its_image_is_rendered_from() {
+    let pixels = |art: &Node| images(art).iter().map(|i| i.pixels.as_ref().map(|b| b.bytes.to_vec())).collect::<Vec<_>>();
+    let draft =
+        |n: &Node| crate::revolve_art_draft_in(None, n).or_else(|| super::super::solid_art_draft_in(None, n)).expect("the effect builds a draft");
+    for id in FOUR {
+        let params = json!({"render": {"mode": "rendered", "quality": "medium"}});
+        let of = |r: f32, g: f32, b: f32| solid_square(id, Color::rgb(r, g, b), params.clone());
+        let (yellow, blue) = (of(1.0, 1.0, 0.0), of(0.0, 0.0, 1.0));
+        let mut inverted = blue.clone();
+        inverted.appearance.effects.insert(0, crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+        assert_eq!(pixels(&drawn(&yellow)).len(), 1, "{id}: one image");
+        assert_ne!(pixels(&drawn(&blue)), pixels(&drawn(&yellow)), "{id}: the colors show");
+        assert_eq!(pixels(&drawn(&inverted)), pixels(&drawn(&yellow)), "{id}: drawn");
+        assert_eq!(pixels(&draft(&inverted)), pixels(&draft(&yellow)), "{id}: draft");
+
+        let source = recolored_source(None, &inverted).unwrap();
+        let listed = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(listed(&source), listed(&inverted), "{id}: the effects keep their places");
+        assert_eq!(source.appearance.effects.iter().map(|e| e.visible).collect::<Vec<_>>(), [false, true], "{id}");
+    }
+}
+
 /// A group whose 3D effect holds a member with a blending mode or an opacity mask draws the shaded
 /// faces, which apply them; without either, the group draws the image.
 #[test]
