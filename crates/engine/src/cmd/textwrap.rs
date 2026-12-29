@@ -45,12 +45,12 @@ enum Pass {
 
 impl WrapRefreshBudget {
     pub(crate) fn new() -> Self {
-        Self { first: MAX_WRAP_WORK, again: MAX_WRAP_WORK, skipped: false, pass: Pass::Edit }
+        Self { first: edit_limit(), again: MAX_WRAP_WORK, skipped: false, pass: Pass::Edit }
     }
 
     /// The budget of one refresh after measuring type.
     pub(crate) fn after_measurement() -> Self {
-        Self { pass: Pass::Measured, ..Self::new() }
+        Self { first: MAX_WRAP_WORK, pass: Pass::Measured, ..Self::new() }
     }
 
     /// A budget with nothing left.
@@ -154,15 +154,28 @@ fn fit_limit() -> usize {
     MAX_WRAP_WORK
 }
 
+/// The work that the refreshes after an edit have room for ([`WrapRefreshBudget::new`]).
+#[cfg(not(test))]
+fn edit_limit() -> usize {
+    MAX_WRAP_WORK
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`MAX_WRAP_WORK`], lowered by tests on their own thread ([`FitLimit`]).
     static FIT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_WRAP_WORK) };
+    /// The same for the refreshes after an edit ([`FitLimit::for_edits`]).
+    static EDIT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_WRAP_WORK) };
 }
 
 #[cfg(test)]
 fn fit_limit() -> usize {
     FIT_LIMIT.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn edit_limit() -> usize {
+    EDIT_LIMIT.with(|c| c.get())
 }
 
 /// Lowers the work that [`WrapRefreshBudget::fits`] has room for on this thread until it is dropped.
@@ -175,12 +188,19 @@ impl FitLimit {
         FIT_LIMIT.with(|c| c.set(units));
         Self(())
     }
+
+    /// [`Self::set`], and an edit whose refreshes need more is refused.
+    pub(super) fn for_edits(units: usize) -> Self {
+        EDIT_LIMIT.with(|c| c.set(units));
+        Self::set(units)
+    }
 }
 
 #[cfg(test)]
 impl Drop for FitLimit {
     fn drop(&mut self) {
         FIT_LIMIT.with(|c| c.set(MAX_WRAP_WORK));
+        EDIT_LIMIT.with(|c| c.set(MAX_WRAP_WORK));
     }
 }
 

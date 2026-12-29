@@ -1206,16 +1206,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     // Gradient meshes, those in the art the steps above made included. The meshes Fill's Gradient
     // Mesh choice makes below stay meshes. More pieces than `mesh_budget` allows fail Expand as a
     // whole, so the artwork stays as it was.
-    let mut expanded_meshes = false;
-    if object {
-        let meshes = super::live::meshes_under(&s.doc()?.doc, &selected_roots(s)?);
-        if !meshes.is_empty() {
-            expanded_meshes = s.edit("Expand", |d, _| {
-                let limit = super::live::mesh_budget(d);
-                Ok(super::live::expand_meshes(d, &meshes, limit)? != 0)
-            })?;
-        }
-    }
+    let expanded_meshes = if object { super::live::ExpandedMeshes::of_selected(s)? } else { None };
     if object
         && e.text
         && let Err(error) = run_raw(s, "type.createOutlines", &json!({}))
@@ -1275,8 +1266,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
             return Err(own_paint::no_change_error(appearance.no_change_error(fills_left), &left_live));
         }
     }
-    if expanded_meshes {
-        super::live::check_mesh_document_budget(&s.doc()?.doc)?;
+    if let Some(expanded) = expanded_meshes {
+        expanded.settle(s)?;
     }
     // Checked last: the Repeats and Intertwine groups in the art of placed documents and instances are
     // plain groups by now, and a graph that a raster effect made an image of is a graph no more.
