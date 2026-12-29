@@ -16894,7 +16894,7 @@ mod row_effect_transfer_tests {
 
         // A fill or stroke of a member takes room, also when it has nothing to paint.
         let mut empty = Node::group(NodeId(13), vec![]);
-        empty.appearance = Appearance::default_art();
+        empty.appearance = Appearance::default_art().into();
         let rows = empty.appearance.items.len();
         assert!(rows > 0);
         assert_eq!(effect_work_room(Some(&doc), &Node::group(NodeId(14), vec![Arc::new(empty)]), 10), 30 + rows);
