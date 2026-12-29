@@ -27,6 +27,7 @@ mod journal;
 pub(super) mod large_edits;
 mod layers;
 mod library;
+mod library_linked;
 mod library_notes;
 mod library_roots;
 mod library_text;
