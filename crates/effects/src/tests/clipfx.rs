@@ -1875,6 +1875,36 @@ fn a_clip_groups_own_fill_stays_in_the_clip_when_its_clipping_type_strokes() {
 }
 
 #[test]
+fn a_clip_groups_own_fill_goes_through_the_effects_of_the_group_when_its_clipping_type_strokes() {
+    // A clip group with a yellow fill of its own, clipped by type that strokes, evaluated with copies
+    // that carry a shadow, evaluated again once its clipping type is taken apart, and as the shape
+    // that an operation combines. The group's geometry effects apply to its fill, which is art inside
+    // the clip, or still a fill of the whole group for the shape.
+    let yellow = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let filled = |effects: Vec<Effect>| {
+        let mut group = clip_group(2, painted_type(3, false, true));
+        group.appearance = Appearance { effects, ..Appearance::basic(yellow.clone(), Paint::None, 0.0) }.into();
+        group
+    };
+    let offset = || filled(vec![fx("path.offsetPath", json!({"offset": 0}))]);
+    let shadowed = vec![fx("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2})), fx("distort.transform", json!({"moveH": 300, "copies": 1}))];
+    let apart = crate::reshape::outlined_members(None, &offset());
+    assert!(crate::reshape::painted_clip_inner(&apart).is_some(), "the type's stroke is beside the clip: {apart:?}");
+    for (case, group) in [("copied", filled(shadowed)), ("taken apart", apart)] {
+        let canvas = crate::evaluate_container(None, &group).unwrap();
+        let (_, inner) = stroke_wrapper(&canvas).unwrap_or_else(|| panic!("no stroke beside the clip, {case}: {canvas:?}"));
+        assert!(inner.appearance.items.is_empty(), "{case}: {:?}", inner.appearance.items);
+        let painted = |n: &Node| n.appearance.items.iter().any(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(f) if f.paint == yellow));
+        let clipped = inner.children().unwrap();
+        assert_eq!(clipped.iter().skip(1).filter(|c| painted(c)).count(), 1, "{case}: {clipped:?}");
+    }
+    let shape = crate::shape_art(None, &offset(), None).unwrap();
+    let (wrapper, inner) = stroke_wrapper(&shape).unwrap_or_else(|| panic!("no stroke beside the clip: {shape:?}"));
+    assert_eq!(wrapper.appearance.items, offset().appearance.items);
+    assert!(inner.appearance.items.is_empty(), "{:?}", inner.appearance.items);
+}
+
+#[test]
 fn a_clip_groups_own_gradient_spans_the_clip_when_its_clipping_type_strokes() {
     // A clip group with an unplaced linear gradient fill of its own and an Offset Path effect,
     // clipped by type with a stroke whose Transform effect moves it 60 pt right: the gradient

@@ -2310,6 +2310,12 @@ impl LiveClipWork {
         self.visible(d, id) && !type_unpainted(d, id) && reaches()
     }
 
+    /// Whether visible copies of what a clipping group paints stayed type for their inline graphics, when
+    /// the last [`outline_text_in_place`] moved that paint out of the clipping path.
+    pub fn separated_graphics_stay(&self) -> Option<bool> {
+        self.separated_graphics_stay
+    }
+
     /// Whether type `id` of `d`, which [`outline_text_in_place`] made `out` of, still paints as type: no
     /// objects are left for its inline graphics, which its shape effect would miss as instances.
     /// For separated paint, check all the copies. Otherwise, `showed` tells whether `id` showed
@@ -2742,11 +2748,13 @@ fn bake_shown(d: &mut Document, n: &Node, clear: ClearShape) -> Option<Node> {
 
 /// Whether `id` is in a clipping group marked to paint as its type does.
 pub fn painted_clipping_piece(d: &Document, id: NodeId) -> bool {
-    if let Clips::Part { holder, live: None } = clips_by(d, id) {
-        d.node(holder).and_then(Node::clipping_path).is_some_and(|clip| clip.extras().clip_pieces)
-    } else {
-        false
-    }
+    painted_piece_holder(d, id).is_some()
+}
+
+/// The group or layer that clips to the marked group that `id` is in ([`painted_clipping_piece`]).
+pub fn painted_piece_holder(d: &Document, id: NodeId) -> Option<NodeId> {
+    let Clips::Part { holder, live: None } = clips_by(d, id) else { return None };
+    d.node(holder)?.clipping_path()?.extras().clip_pieces.then_some(holder)
 }
 
 /// What [`separate_clipping_pieces`] put in a document for a group of clipping type.

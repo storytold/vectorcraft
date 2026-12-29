@@ -3724,6 +3724,148 @@ fn a_compound_clip_under_an_instances_effect_keeps_its_subtracting_blend() {
     assert!(contains(170.0), "the gap before the middle step stays inside");
 }
 
+/// Image `id` of 10 by 10 pixels, with its corners at the corners of a quadrilateral from (100, 100) to
+/// (200, 200) that is no parallelogram.
+fn distorted_image(id: u64) -> Node {
+    let mut image = image_node(id);
+    let corners = [(100.0, 100.0), (200.0, 120.0), (180.0, 200.0), (110.0, 190.0)].map(|(x, y)| Point::new(x, y));
+    image.set_image_corners(corners).unwrap();
+    assert!(image.is_distorted_image());
+    image
+}
+
+/// Clip group 20, in which `clip` clips a black square.
+fn clipped_by(clip: Node) -> Node {
+    let under = Node::path(NodeId(5), shapes::rectangle(Rect::new(80.0, 80.0, 360.0, 360.0)), black());
+    Node::new(NodeId(20), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(under)], clip: true })
+}
+
+/// The clipping path of the outermost clip group in `art`.
+fn outer_clip(art: &Node) -> Node {
+    let mut clip = None;
+    art.walk(&mut |c| {
+        if clip.is_none() && c.clips() {
+            clip = c.clipping_path().map(|clip| Node::clone(clip));
+        }
+    });
+    clip.expect("a clip group")
+}
+
+/// The bounds and the area of the region that the outermost clip group in `art` clips to.
+fn outer_region(art: &Node) -> (Rect, f64) {
+    let (path, _) = crate::clip_outline(&outer_clip(art)).unwrap();
+    (craft_geom::Shape::bounding_box(&path), craft_geom::Shape::area(&path).abs())
+}
+
+/// A distorted image in the clipping path of a symbol's art gives the region that it gives in a group with
+/// the instance's effect: alone, beside a compound shape, and inside a nested clip group.
+#[test]
+fn a_distorted_image_that_clips_takes_an_instances_effect_as_in_a_group() {
+    let ring = || {
+        let mut front = Node::path(NodeId(2), shapes::rectangle(Rect::new(325.0, 125.0, 335.0, 175.0)), black());
+        front.extras_mut().shape_mode = ShapeMode::Subtract;
+        let back = Node::path(NodeId(1), shapes::rectangle(Rect::new(300.0, 100.0, 360.0, 200.0)), black());
+        compound_of(22, vec![Arc::new(back), Arc::new(front)])
+    };
+    let beside = Node::group(NodeId(23), vec![Arc::new(ring()), Arc::new(distorted_image(30))]);
+    let nested = Node::group(NodeId(24), vec![Arc::new(clipped_by(distorted_image(30)))]);
+    let doc = doc_with_symbols(vec![]);
+    let alone = clipped_by(distorted_image(30));
+    for (what, art) in [("alone", alone), ("beside a compound shape", clipped_by(beside)), ("nested", nested)] {
+        let (frame, _) = outer_region(&art);
+        for e in [offset_10(), effect("warp.arc", serde_json::json!({"bend": 40.0}))] {
+            let (bounds, area) = outer_region(&drawn_instance_of(&art, &with_effect(instance_of(6, "s"), e.clone())));
+            let (group_bounds, group_area) = outer_region(&drawn_group(&doc, vec![art.clone()], e.clone()));
+            assert!(near(bounds, group_bounds), "{what}, {}: {bounds:?}, not {group_bounds:?}", e.id);
+            assert!((area - group_area).abs() < 1e-3 * group_area, "{what}, {}: {area}, not {group_area}", e.id);
+            assert!(!near(bounds, frame), "{what}, {}: the effect reshapes the frame", e.id);
+        }
+    }
+}
+
+/// A distorted image that does not clip stays an image under an instance's Offset Path, and so does one that
+/// clips when the generation budget has no room for the art that draws it.
+#[test]
+fn other_distorted_images_stay_images_under_an_instances_effect() {
+    use vectorcraft_doc::live::with_generation_budget;
+
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    let member = Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(distorted_image(30))]);
+    let mut images = 0;
+    drawn_instance_of(&member, &instance).walk(&mut |c| images += usize::from(c.is_distorted_image()));
+    assert_eq!(images, 1);
+
+    let refused = with_generation_budget(0, || drawn_instance_of(&clipped_by(distorted_image(30)), &instance));
+    assert!(outer_clip(&refused).is_distorted_image());
+}
+
+/// Under an instance's Offset Path, a distorted image that is a clipping path, or a member of one at any
+/// depth, keeps its URL, slice options and text wrap options once, on the art that takes its place. So
+/// does one in a group with an Offset Path of its own.
+#[test]
+fn a_distorted_image_that_clips_keeps_its_url_and_text_wrap_once() {
+    let url = "https://example.com/";
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    let mut image = distorted_image(30);
+    image.edit_attrs(|a| a.url = url.into());
+    image.extras_mut().wrap = Some(wrap);
+    image.extras_mut().slice = Some(Box::new(SliceOptions { alt: "A mark".into(), ..Default::default() }));
+    let member = Node::group(NodeId(23), vec![Arc::new(image.clone())]);
+    let offset = with_effect(member.clone(), offset_10());
+    let nested = with_effect(Node::group(NodeId(24), vec![Arc::new(member.clone())]), offset_10());
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    let cases = [
+        ("a clipping path", 0, image),
+        ("a member of one", 1, member),
+        ("a member of a group with an effect", 1, offset),
+        ("a member of a group in a group with an effect", 2, nested),
+    ];
+    for (what, depth, clip) in cases {
+        let art = drawn_instance_of(&clipped_by(clip), &instance);
+        let mut images = 0;
+        let mut urls = vec![];
+        let mut wraps = vec![];
+        let mut slices = vec![];
+        art.walk(&mut |c| {
+            images += usize::from(c.is_distorted_image());
+            urls.extend(c.url().map(str::to_owned));
+            wraps.extend(c.extras().wrap);
+            slices.extend(c.extras().slice.as_ref().map(|slice| slice.alt.clone()));
+        });
+        assert_eq!(slices, ["A mark"], "{what}");
+        assert_eq!(images, 0, "{what}");
+        assert_eq!(urls, [url], "{what}");
+        assert_eq!(wraps, [wrap], "{what}");
+        let clip = outer_clip(&art);
+        let mut place = &clip;
+        for _ in 0..depth {
+            place = &place.children().unwrap()[0];
+        }
+        assert_eq!(place.url(), Some(url), "{what}");
+        assert_eq!(place.extras().wrap, Some(wrap), "{what}");
+    }
+}
+
+/// A group with an Offset Path of its own in a symbol stays whole when the generation budget refuses the
+/// distorted image that clips in it.
+#[test]
+fn a_groups_own_effect_in_a_symbol_keeps_a_refused_distorted_image() {
+    use vectorcraft_doc::live::{MAX_GENERATED, with_generation_budget};
+
+    let offset = with_effect(Node::group(NodeId(21), vec![Arc::new(clipped_by(distorted_image(30)))]), offset_10());
+    let symbol = Node::group(NodeId(22), vec![Arc::new(offset)]);
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    for (limit, kept) in [(0, 1), (MAX_GENERATED, 0)] {
+        let art = with_generation_budget(limit, || drawn_instance_of(&symbol, &instance));
+        let (mut images, mut effects) = (0, 0);
+        art.walk(&mut |c| {
+            images += usize::from(c.is_distorted_image());
+            effects += c.appearance.effects.len();
+        });
+        assert_eq!((images, effects), (kept, kept), "a limit of {limit} objects");
+    }
+}
+
 /// A blend inside a nested clip group takes the instance's Offset Path with either clipping shape.
 #[test]
 fn a_blend_inside_a_nested_clip_group_takes_an_instances_effect() {
