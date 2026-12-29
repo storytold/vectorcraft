@@ -838,7 +838,6 @@ fn plan_keeping(
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
     let groups = groups(src, roots, &plain, &reaches, &joining, o)?;
-    let groups = if o.in_layers { edited_apart(src, roots, groups) } else { groups };
     let tops: Vec<Vec<usize>> = groups.iter().filter(|g| o.in_layers && g.len() > 1).cloned().collect();
     // The fills of clipping paths go behind the art as the canvas shows them.
     let as_drawn = src.with_open_fills_hidden();
@@ -858,10 +857,12 @@ fn plan_keeping(
     // An export puts no art back in layers.
     let opaque_apart = o.in_layers.then_some(see_through.as_slice());
     // Would parts of group `g` that stay at their own places lie under another group that they
-    // touch? The topmost object of that group is between two objects of `g`.
+    // touch? The topmost object of that group is between two objects of `g`. Art of the page and art that is
+    // edited apart from it never lie over each other.
     let crossed = |g: &[usize]| {
         let touch = |i: usize, k: usize| reaches[i].zip(reaches[k]).is_some_and(|(a, b)| a.intersect(b).area() > 0.0);
-        let between = |t: usize| g.first().is_some_and(|&first| first < t) && g.last().is_some_and(|&top| t < top);
+        let drawn_with = |i: usize, t: usize| src.is_edited_apart(roots[i]) == src.is_edited_apart(roots[t]);
+        let between = |t: usize| g.first().is_some_and(|&first| first < t && drawn_with(first, t)) && g.last().is_some_and(|&top| t < top);
         tops.iter().filter(|h| h.last().is_some_and(|&t| between(t))).flatten().any(|&k| g.iter().any(|&i| touch(i, k)))
     };
     let spot_swatches = spot_names(src, &sc.placed_swatches, &o.converted_spots);
@@ -1133,32 +1134,7 @@ fn plan_keeping(
                     return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
                 }
                 if vectorcraft_render::decode_failures() > failed {
-                    a.undecoded_anywhere = true;
-                    let outline = a.outline();
-                    if let Some(rs) = note_regions {
-                        let scale = raster_scale(a.rect, a.ppi);
-                        for r in rs {
-                            let part = a.rect.intersect(*r);
-                            // Check the mask within the raster if the page draw does not detect a decode failure.
-                            if part.area() <= 0.0
-                                || (!draws_undecoded(&baked, &drawn, part, scale, o)?
-                                    && !mask_drops_on(&baked, drawn.iter(), part, a.rect, (scale, scale), &undecoded_options(o))?)
-                            {
-                                continue;
-                            }
-                            let part_outline = shapes::rectangle(part);
-                            // An outline too complex to intersect counts as covering the page's part.
-                            let op = po::BoolOp::Intersect;
-                            let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION)
-                                .unwrap_or(part_outline);
-                            if po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6) {
-                                a.undecoded.push(hit);
-                                break;
-                            }
-                        }
-                    } else {
-                        a.undecoded = vec![outline];
-                    }
+                    note_undecoded(a, &baked, &drawn, note_regions, o)?;
                 }
                 if raster.painted.is_none() {
                     a.loose.append(&mut a.gapped);
@@ -1202,6 +1178,38 @@ fn plan_keeping(
     let mut files = Files::new();
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, &mut files)).collect();
     Ok((out, backdrops))
+}
+
+/// Notes in `a` where its image, drawn from the art `drawn` of `baked`, lacks an image that could not be
+/// decoded: the part of its outline in the first of `regions` that shows it, or the whole outline
+/// without `regions`.
+fn note_undecoded(a: &mut Area, baked: &Document, drawn: &[Node], regions: Option<&[Rect]>, o: &FlattenOptions) -> Result<()> {
+    a.undecoded_anywhere = true;
+    let outline = a.outline();
+    let Some(regions) = regions else {
+        a.undecoded = vec![outline];
+        return Ok(());
+    };
+    let scale = raster_scale(a.rect, a.ppi);
+    for r in regions {
+        let part = a.rect.intersect(*r);
+        // Check the mask within the raster if the page draw does not detect a decode failure.
+        if part.area() <= 0.0
+            || (!draws_undecoded(baked, drawn, part, scale, o)?
+                && !mask_drops_on(baked, drawn.iter(), part, a.rect, (scale, scale), &undecoded_options(o))?)
+        {
+            continue;
+        }
+        let part_outline = shapes::rectangle(part);
+        // An outline too complex to intersect counts as covering the page's part.
+        let op = po::BoolOp::Intersect;
+        let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION).unwrap_or(part_outline);
+        if po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6) {
+            a.undecoded.push(hit);
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The names of the swatches of `src` and of the files `placed` in it that print a spot ink. Those in
@@ -1948,8 +1956,34 @@ pub fn place_selected_repeat_sources(
 /// `roots` of `src` (`plain`: as plain art; `reaches`: where each can paint, clipped) in the
 /// groups that flatten together ([`flatten_groups`]), each in paint order, by their first object.
 /// Objects that overlap (as [`overlapping`] groups them) stay in one group when one of them is
-/// inside a clip group or clipping layer: [`Places::fit`] then decides where they go.
+/// inside a clip group or clipping layer: [`Places::fit`] then decides where they go. With
+/// [`FlattenOptions::in_layers`], the art of an opacity mask or a pattern that is being edited is
+/// grouped apart from the art of the page, which it is not drawn with.
 pub fn groups(
+    src: &Document,
+    roots: &[NodeId],
+    plain: &[Node],
+    reaches: &[Option<Rect>],
+    see_through: &[bool],
+    o: &FlattenOptions,
+) -> Result<Vec<Vec<usize>>> {
+    let edited: Vec<bool> = roots.iter().map(|id| o.in_layers && src.is_edited_apart(*id)).collect();
+    if !(edited.contains(&true) && edited.contains(&false)) {
+        return groups_drawn_together(src, roots, plain, reaches, see_through, o);
+    }
+    let mut out = vec![];
+    for side in [false, true] {
+        // An object without a reach joins no other.
+        let reaches: Vec<Option<Rect>> = reaches.iter().zip(&edited).map(|(r, e)| r.filter(|_| *e == side)).collect();
+        let found = groups_drawn_together(src, roots, plain, &reaches, see_through, o)?;
+        out.extend(found.into_iter().filter(|g| g.first().is_some_and(|&i| edited[i] == side)));
+    }
+    out.sort_by_key(|g| g.first().copied());
+    Ok(out)
+}
+
+/// [`groups`] of objects that are drawn together, or have no reach.
+fn groups_drawn_together(
     src: &Document,
     roots: &[NodeId],
     plain: &[Node],
@@ -2130,19 +2164,6 @@ fn in_groups(items: Vec<(Vec<&Node>, Node)>, depth: usize) -> Vec<Node> {
         out.push(g);
     }
     out
-}
-
-/// `groups` of objects `roots` of `src`, with the art of an opacity mask or a pattern that is being
-/// edited in groups of its own: it is no part of the page.
-fn edited_apart(src: &Document, roots: &[NodeId], groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
-    if src.mask_edit.is_none() && src.pattern_edit.is_none() {
-        return groups;
-    }
-    let parts = |g: Vec<usize>| -> [Vec<usize>; 2] {
-        let (edited, page) = g.into_iter().partition(|&i| src.is_edited_apart(roots[i]));
-        [page, edited]
-    };
-    groups.into_iter().flat_map(parts).filter(|g| !g.is_empty()).collect()
 }
 
 /// Copies objects `roots` of `src` into an [`isolated_doc`]. Beside art of a knockout page, sets

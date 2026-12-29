@@ -1068,10 +1068,15 @@ fn rasterize_effect_image(
         Some(image)
     };
     let key = maps.as_ref().and_then(|_| placed_rasters::Key::new(&whole, &p));
-    let mut image = match (report.as_deref_mut(), key) {
-        (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
-        (report, _) => make(d, report.map(|r| &r.spot_plates))?,
+    // `n` holds the knockout it takes from the objects and the page around it ([`with_taken_knockout`]).
+    // The page adds none to the copy, which is in no layer.
+    let page_knockout = std::mem::take(&mut d.page_knockout);
+    let image = match (report.as_deref_mut(), key) {
+        (Some(report), Some(key)) => shared_raster(d, report, key, make),
+        (report, _) => make(d, report.map(|r| &r.spot_plates)),
     };
+    d.page_knockout = page_knockout;
+    let mut image = image?;
     // A shared raster can cost more than the remaining allowance.
     let cost = placement_cost(&image);
     if cost > room {

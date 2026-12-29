@@ -7980,10 +7980,11 @@ pub(crate) mod tests {
 
     /// For older apps, a neutral placed document in the art of a symbol or a graph design gets
     /// Knockout Group Off, because an instance in a knockout group draws that art too. In a pattern's
-    /// tile and in opacity-mask art it stays neutral, and in the layers it follows Page Knockout Group.
+    /// tile and in opacity-mask art it stays neutral, also while that art is edited in a layer of its own.
+    /// In the other layers it follows Page Knockout Group.
     #[test]
     fn placed_documents_in_stored_art_get_the_knockout_they_need_for_older_apps() {
-        for page_knockout in [false, true] {
+        for (page_knockout, edited) in [(false, false), (true, false), (true, true)] {
             let mut d = Document::new(200.0, 200.0);
             d.page_knockout = page_knockout;
             let art = |id: u64| Arc::new(small_art("stored-knockout", id, 0.0));
@@ -7996,15 +7997,16 @@ pub(crate) mod tests {
             let layer = d.layers[0].id;
             d.insert(Some(layer), 0, small_art("stored-knockout", 10, 0.0)).unwrap();
             d.insert(Some(layer), 1, owner.with_mask(Some(Box::new(crate::OpacityMask::new(small_art("stored-knockout", 15, 0.0), true))))).unwrap();
+            d.mask_edit = edited.then_some(crate::MaskEdit { object: NodeId(22), layer });
             d.placed_as_groups();
             assert!(!d.has_placed());
             let knockout = |id: u64| d.stored_node(NodeId(id)).unwrap().0.knockout;
             use crate::Knockout::{Neutral, Off};
-            let in_layer = if page_knockout { Off } else { Neutral };
+            let in_layer = if page_knockout && !edited { Off } else { Neutral };
             assert_eq!(
                 [10, 11, 12, 13, 14, 15].map(knockout),
                 [in_layer, Off, Neutral, Off, Neutral, Neutral],
-                "Page Knockout Group: {page_knockout}"
+                "Page Knockout Group: {page_knockout}, an edited layer: {edited}"
             );
         }
     }

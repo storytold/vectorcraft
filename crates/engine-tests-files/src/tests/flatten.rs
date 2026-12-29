@@ -3057,7 +3057,8 @@ fn art_that_is_edited_apart_from_a_knockout_page_flattens_without_knockout() {
 }
 
 /// An object of the page and one of an opacity mask that is being edited overlap. Each flattens in its
-/// own layer, so that no art of the page goes into the mask.
+/// own layer, so that no art of the page goes into the mask. An opaque object of the page that only the
+/// art of the mask touches stays as it is.
 #[test]
 fn art_of_the_page_and_of_an_edited_mask_flatten_apart() {
     let _settings = settings_lock();
@@ -3066,23 +3067,25 @@ fn art_of_the_page_and_of_an_edited_mask_flatten_apart() {
         run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": knockout}));
         let base = rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#000000");
         run(&mut s, "transparency.makeOpacityMask", json!({"ids": [base]}));
-        let mut ids = vec![];
+        let mut ids = [0; 3];
         s.edit("Fixture", |d, _| {
             let mask = d.mask_edit.unwrap().layer;
             let page = d.layer_of(NodeId(base)).unwrap();
             let red = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#ff0000", 0.5);
+            let blue = solid_art(d, Rect::new(150.0, 40.0, 190.0, 100.0), "#0000ff", 1.0);
             let gray = solid_art(d, Rect::new(80.0, 60.0, 180.0, 140.0), "#808080", 0.5);
-            ids = vec![red.id.0, gray.id.0];
+            ids = [red.id.0, blue.id.0, gray.id.0];
             d.insert(Some(page), usize::MAX, red).unwrap();
+            d.insert(Some(page), usize::MAX, blue).unwrap();
             d.insert(Some(mask), usize::MAX, gray).unwrap();
             Ok(())
         })
         .unwrap();
         flatten(&mut s, json!({"ids": ids}));
-        assert_eq!(ids.iter().filter(|id| exists(&s, **id)).count(), 0, "page knockout {knockout}: the objects are replaced");
+        assert_eq!(ids.map(|id| exists(&s, id)), [false, true, false], "page knockout {knockout}: the see-through objects are replaced");
         let d = &s.doc().unwrap().doc;
         let objects = [d.layer_of(NodeId(base)).unwrap(), d.mask_edit.unwrap().layer].map(|l| d.node(l).unwrap().children().unwrap().len());
-        assert_eq!(objects, [2, 1], "page knockout {knockout}: the masked object and flat art on the page, and flat art in the mask");
+        assert_eq!(objects, [3, 1], "page knockout {knockout}: the masked object, flat art and the opaque object, and flat art in the mask");
     }
 }
 

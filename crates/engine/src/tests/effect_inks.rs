@@ -374,6 +374,38 @@ fn an_effect_image_and_the_mask_it_can_need_count_as_images() {
     }
 }
 
+/// The image of a Rasterize effect draws a group that is in no layer of the document with the knockout
+/// that the group itself has, also when the page is a knockout group.
+#[test]
+fn a_rasterize_image_takes_no_knockout_from_the_page() {
+    use vectorcraft_doc::{ColorMode, Knockout};
+
+    let half = |d: &mut Document, x: f64, color: Color| {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 40.0, 40.0));
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        n.opacity = 0.5;
+        Arc::new(n)
+    };
+    for (knockout, shows_through) in [(Knockout::Neutral, true), (Knockout::On, false)] {
+        let mut d = Document::new(200.0, 200.0);
+        d.color_mode = ColorMode::Rgb;
+        d.raster_effects_ppi = 72.0;
+        d.page_knockout = true;
+        let red = half(&mut d, 0.0, Color::rgb(1.0, 0.0, 0.0));
+        let blue = half(&mut d, 20.0, Color::rgb(0.0, 0.0, 1.0));
+        let mut group = Node::group(d.alloc_id(), vec![red, blue]);
+        group.knockout = knockout;
+        group.appearance.effects = vec![Effect { id: "rasterize".into(), params: json!({}), visible: true }];
+        let image = raster_image(&mut d, &group, false, true).unwrap();
+        let NodeKind::Image(im) = &image.kind else { panic!("{knockout:?}: {}", image.kind_label()) };
+        let (w, h, pixels) = d.image_blob(im).unwrap().rgba().unwrap();
+        // The blue square over the red one, and alone.
+        let red_at = |x: u32| pixels[((h / 2 * w + x) * 4) as usize];
+        assert_eq!([w / 2, w * 5 / 6].map(|x| red_at(x) > 40), [shows_through, false], "{knockout:?}");
+        assert!(d.page_knockout, "{knockout:?}: the page keeps its setting");
+    }
+}
+
 /// An object with an opacity mask keeps it when its effect image, which has a mask of its own,
 /// takes the object's place.
 #[test]

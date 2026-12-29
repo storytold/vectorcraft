@@ -134,6 +134,9 @@ impl Document {
         // Without its definition, a pattern is not drawn: its layer is one of the page then.
         let tile = self.pattern_edit.as_ref().filter(|pe| self.pattern(&pe.pattern).is_some());
         let edited = [self.mask_edit.map(|me| me.layer), tile.map(|pe| pe.layer)];
+        if edited == [None, None] {
+            return false;
+        }
         let apart = |layer: NodeId| edited.contains(&Some(layer));
         // The object is looked up only when such a layer is there.
         self.layers.iter().any(|l| apart(l.id)) && self.layer_of(id).is_some_and(apart)
