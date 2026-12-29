@@ -23,7 +23,7 @@ pub(crate) use depth::xml_too_deep;
 pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
-pub(crate) use fx::{BLEND, FEATHER_STEPS, GLOW_GAIN, feather_table};
+pub(crate) use fx::{BLEND, FEATHER_STEPS, GLOW_GAIN, WIDE_FEATHER_STEPS, feather_table};
 pub(crate) use text::FACE;
 
 /// Most objects an imported SVG may expand to: a guard against `<use>` and nested-image
@@ -43,7 +43,7 @@ mod prepass;
 pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -249,9 +249,8 @@ pub(crate) fn import_finding(
     wanted: &HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<Imported, SvgError> {
-    if let Some((joined, before)) = linked_uses::joined(svg, opts)
-        && let Ok(imported) = import_after(before, &joined, opts, max_nodes, wanted, sizing)
-    {
+    let import = |before, joined: &str| import_after(before, joined, opts, max_nodes, wanted, sizing).ok();
+    if let Some(imported) = linked_uses::imported(svg, opts, max_nodes, import) {
         return Ok(imported);
     }
     import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing)
@@ -444,7 +443,7 @@ fn import_after(
     // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
     // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
-    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
+    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.only_clips(g) && im.text_slot(g).is_none());
     // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
     let hidden_wraps = found.hidden_wraps;
     let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
@@ -614,7 +613,7 @@ struct Importer {
     warnings: Vec<String>,
     /// What our export recorded on its masks, by mask id (see [`mask_flags`]).
     mask_flags: HashMap<String, MaskFlags>,
-    /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
+    /// The URL of each `<a href>`'s group, by its id or that of the clip path or mask that marks it ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
     slots: TextSlots,

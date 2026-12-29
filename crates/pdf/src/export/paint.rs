@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
-use vectorcraft_color::gradient::{InkRamp, MAX_INK_IMAGE_STOPS, MAX_INK_TINTS};
+use vectorcraft_color::gradient::{InkRamp, MAX_INK_IMAGE_STOPS, MAX_INK_TINTS, RunColors};
 use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_effects::contour::ContourRaster;
 
@@ -1368,7 +1368,7 @@ impl Exporter<'_> {
 
     /// Gradient `g`, placed at `geom`, with its stops repeated over `area`, or over what `page` shows
     /// of an area that needs too many of them
-    /// ([`vectorcraft_color::Gradient::padded_on_page`]), in its inks where [`Self::repeats_in_inks`].
+    /// ([`vectorcraft_color::Gradient::padded_on_page`]), in the colors of [`Self::repeats_in`].
     /// Where the shading can't keep its spot inks, the
     /// stops the canvas shows between two of them ([`Self::shown_gradient`]) are added before that, so
     /// they are worked out once and count toward the limit on repeated stops. The mixed ramp keeps
@@ -1381,10 +1381,10 @@ impl Exporter<'_> {
         area: Rect,
         page: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
-        let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in_inks(g))?;
+        let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in(g))?;
         if g.mixes_inks()
             && self.spot_stops(&own.gradient).is_none()
-            && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in_inks(&mixed)))
+            && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in(&mixed)))
         {
             for stop in &mut shown.gradient.stops {
                 stop.swatch = None;
@@ -1515,7 +1515,7 @@ impl Exporter<'_> {
                         // stops repeated along the vector, padding past it.
                         None => {
                             self.warn_capped(true);
-                            let (gradient, simplified) = g.gradient.unrolled_simplified(self.repeats_in_inks(&g.gradient));
+                            let (gradient, simplified) = g.gradient.unrolled_simplified(self.repeats_in(&g.gradient));
                             let gradient = gradient.into_owned();
                             self.warn_straightened(gradient.straightens(&g.gradient));
                             self.warn_simplified(simplified);
@@ -1547,8 +1547,12 @@ impl Exporter<'_> {
                         let shown = mixed_inks.as_ref().unwrap_or(&g.gradient);
                         // The canvas masks with the colors on screen, so mask art keeps its stops.
                         let in_mask = self.image_left_out.is_some();
-                        let black = if in_mask { None } else { shown.with_black_midpoints() };
-                        let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
+                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+                        // Stops of mixed models are written in RGB in an RGB document, whose canvas mixes them
+                        // there, so their midpoints do too.
+                        let one_model = || shown.stops.windows(2).all(|w| w[0].color.model() == w[1].color.model());
+                        let inked = if !in_mask && (cmyk_doc || one_model()) { shown.with_ink_midpoints() } else { None };
+                        let mut stops = inked.as_ref().unwrap_or(shown).expanded_stops();
                         if mixed_inks.is_some() {
                             self.count_rgb_stops(&g.gradient);
                             stops = fitted_stops(stops, g.gradient.kind);
@@ -1563,7 +1567,6 @@ impl Exporter<'_> {
                         // document, where `col` separates the rest and a gray is black ink alone
                         // when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
-                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
                         let one = |c: Color| match c {
                             Color::Cmyk { .. } if cmyk_doc => c,
                             _ if mixed => c.in_model(vectorcraft_color::cms::Model::Rgb),
@@ -1940,10 +1943,17 @@ impl Exporter<'_> {
         g.stops.len() + g.stops.windows(2).map(|w| curve.stops_between(&w[0], &w[1]).len()).sum::<usize>() > MAX_SWEEP_STOPS
     }
 
-    /// Do the stops written on the curves of repeating gradient `g`'s midpoints keep its amounts of
-    /// ink: does it have CMYK or gray stops? Not in mask art, which has the colors on screen.
-    fn repeats_in_inks(&self, g: &vectorcraft_color::Gradient) -> bool {
-        self.image_left_out.is_none() && g.has_ink_colors()
+    /// The colors of the stops written on the curves of repeating gradient `g`'s midpoints: they keep the
+    /// amounts of ink of its CMYK and gray stops, and in a CMYK document mix a gray and a CMYK color in inks,
+    /// as the canvas does. In mask art they are the colors on screen.
+    fn repeats_in(&self, g: &vectorcraft_color::Gradient) -> RunColors {
+        if self.image_left_out.is_some() || !g.has_ink_colors() {
+            RunColors::Shown
+        } else if self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            RunColors::Inks
+        } else {
+            RunColors::Model
+        }
     }
 
     /// Draw diamond gradient `g`, placed on `bounds`, over `area` (inside the current clip) as four

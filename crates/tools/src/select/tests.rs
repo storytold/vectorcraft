@@ -4397,6 +4397,82 @@ fn move_follows_the_while_moving_option() {
     assert!(Targets::for_move(&pixels, &pixels.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), pixels.snap_tol()).is_none());
 }
 
+#[test]
+fn a_move_snaps_to_its_neighbors_only_when_copying() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut d, id) = doc_with_rect();
+    // The center of the default page, (250, 250), is 1 pt from where the move puts the center of the selection.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let neighbor = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let smart = ToolContext { snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let point = ToolContext { smart_guides: false, ..smart };
+    let held = Point::new(200.0, 200.0);
+    let by = Vec2::new(99.0, 99.0);
+    for context in [&smart, &point] {
+        let mut snap = MoveSnap::with_neighbors(context, false, vec![neighbor]);
+        assert_eq!(snap.snap(context, held, by, false), (by, vec![]));
+        assert_eq!(snap.snap(context, held, by, true).0, Vec2::new(100.0, 100.0));
+    }
+}
+
+/// A neighbor that a command locks during the move no longer moves, so the move snaps to it, until it is unlocked.
+#[test]
+fn a_move_snaps_to_a_neighbor_locked_on_the_way() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut d, id) = doc_with_rect();
+    // The center of the default page, (250, 250), is 1 pt from where the move puts the center of the selection.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let neighbor = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();
+    let mut locked = d.clone();
+    locked.node_mut(neighbor).unwrap().locked = true;
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let smart = ToolContext { snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let point = ToolContext { smart_guides: false, ..smart };
+    let (held, by) = (Point::new(200.0, 200.0), Vec2::new(99.0, 99.0));
+    for context in [&smart, &point] {
+        let mut snap = MoveSnap::with_neighbors(context, false, vec![neighbor]);
+        for (revision, doc, to) in [(1, &d, by), (2, &locked, Vec2::new(100.0, 100.0)), (3, &d, by)] {
+            let now = ToolContext { doc, interaction_doc: Some(doc), interaction_base: Some((&s, revision)), ..*context };
+            assert_eq!(snap.snap(&now, held, by, false).0, to, "revision {revision}");
+        }
+    }
+}
+
+/// A shape that changes with the move is no object to space the selection evenly with either: 21 pt after a square
+/// that stands 20 pt after another, the selection goes to 20 pt only when that square stays.
+#[test]
+fn a_move_is_not_spaced_evenly_with_a_neighbor_that_moves_too() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut d = Document::new(500.0, 500.0);
+    let [_, neighbor, id] = [(20.0, 300.0), (80.0, 300.0), (271.0, 311.0)].map(|(x, y)| {
+        let id = d.alloc_id();
+        let path = craft_geom::shapes::rectangle(Rect::new(x, y, x + 40.0, y + 40.0));
+        d.insert(Some(d.layers[0].id), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        id
+    });
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { spacing_guides: true, snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let (held, by, even) = (Point::new(285.0, 325.0), Vec2::new(-130.0, 0.0), Vec2::new(-131.0, 0.0));
+    assert_eq!(MoveSnap::new(&c).snap(&c, held, by, false).0, even, "the square stays");
+    let mut snap = MoveSnap::with_neighbors(&c, false, vec![neighbor]);
+    assert_eq!(snap.snap(&c, held, by, false), (by, vec![]), "the square moves too");
+    assert_eq!(snap.snap(&c, held, by, true).0, even, "a copy leaves the square");
+}
+
 /// A moved selection lines up with a guide object, and the point it is held by lands on its anchors
 /// and edges, until the guides are hidden, before the move or during it: with Smart Guides or Snap
 /// to Point, moved or copied, freely or along Shift's line.

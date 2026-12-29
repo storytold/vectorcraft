@@ -56,7 +56,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
-    let pumped = app.session.script_pump();
+    // A name that an open dialog holds stays noted as free when the script writes that file.
+    let pumped = vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.session.script_pump());
     crate::menus::reveal_changed(app, covered);
     app.session.script_printers = None;
     app.session.script_workspaces = None;
