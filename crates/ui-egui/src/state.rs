@@ -1832,7 +1832,7 @@ impl UiState {
         // `read_preferences` converted the file's older layouts already; this covers a state read
         // any other way. What it reports lost was dropped there.
         let _ = crate::layout_migration::migrate_ui(&mut self);
-        crate::panel_docking::reconcile(&mut self.dock_workspace);
+        crate::panel_docking::reconcile(&mut self);
         self.workspaces.sanitize();
         if split_circle_group.contains(&true) {
             crate::edit_toolbar::move_circle_strip(&mut self);

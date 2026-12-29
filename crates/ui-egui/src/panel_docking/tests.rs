@@ -585,11 +585,12 @@ fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     assert!(peek::edge_panels(&mirrored, peek::Edge::Right).is_empty());
 }
 
-/// A layout saved while a panel that no longer exists was closed together with Layers: Layers reopens without it, from
-/// the Window menu and with the panel shortcut, which reopens the tabs it hid.
+/// A layout saved while a panel this version does not have (one that was removed, or one of a later version) was closed
+/// together with Layers: Layers reopens without it, from the Window menu and with the panel shortcut, which reopens the
+/// tabs it hid.
 #[test]
-fn a_tab_closed_together_with_a_removed_panel_reopens_without_it() {
-    for removed in REMOVED_PANELS {
+fn a_tab_closed_together_with_an_unknown_panel_reopens_without_it() {
+    for removed in ["generateImage", "ofALaterVersion"] {
         let mut h = Harness::new();
         // Which column Layers is in.
         let column = |h: &Harness| column_panels(&h.layout()).iter().position(|panels| panels.contains(&"layers".to_string()));
@@ -621,6 +622,49 @@ fn a_tab_closed_together_with_a_removed_panel_reopens_without_it() {
             assert!(!layout.contains(&removed.to_string()), "{removed}, shortcut {with_shortcut}");
         }
     }
+}
+
+/// Loading a layout closes the panels of a toolbar that is gone. A group torn off the Tools panel stays, since the
+/// plug-in whose tool leads it loads later: after a workspace switch it stays while plug-ins load, and closes once they
+/// have loaded without its tool.
+#[test]
+fn fitting_a_layout_closes_gone_toolbars_and_waits_for_plugin_tools() {
+    let [bar, bar_strip, plugin_strip] = ["toolbar:99", "strip:99:pen", "strip:tools:plugin.test.ui.docking.absent"].map(str::to_owned);
+    let panels = [&bar, &bar_strip, &plugin_strip];
+    // A layout of its own for each case: the panels one case closed stay recorded as closed.
+    let opened = || {
+        let mut h = Harness::new();
+        let mut layout = h.layout();
+        for (i, panel) in panels.into_iter().enumerate() {
+            let at = pos2(200.0 + 80.0 * i as f32, 100.0);
+            layout.apply(Action::float(panel.clone(), Rect::from_min_size(at, vec2(60.0, 200.0)))).unwrap();
+        }
+        h.set_layout(layout);
+        h
+    };
+    let open = |h: &Harness| panels.map(|panel| h.layout().contains(panel));
+
+    let mut h = opened();
+    h.app.ui = std::mem::take(&mut h.app.ui).sanitized();
+    assert_eq!(open(&h), [false, false, true], "loaded");
+
+    let mut h = opened();
+    assert_eq!(open(&h), [true, true, true]);
+    reconcile_switched_with(&mut h.app, true);
+    assert_eq!(open(&h), [false, false, true], "switched while plug-ins load");
+    // No plug-in loads in this session, so the next frame finds them loaded.
+    let ctx = h.ctx.clone();
+    h.app.tick(&ctx);
+    assert_eq!(open(&h), [false, false, false], "the plug-ins have loaded");
+    let mut expected = Harness::new();
+    crate::toolbar::announce_closed_strips(&mut expected.app, 1);
+    assert_eq!(h.app.ui.status, expected.app.ui.status);
+    let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
+    assert!(panels.iter().all(|panel| !hidden.as_array().unwrap().contains(&json!(panel))), "{hidden}");
+
+    let mut h = opened();
+    reconcile_switched_with(&mut h.app, false);
+    assert_eq!(open(&h), [false, false, false], "switched after plug-ins loaded");
 }
 
 #[test]

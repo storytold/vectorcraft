@@ -932,6 +932,7 @@ impl VectorcraftApp {
                 ctx.request_repaint();
             }
         }
+        panel_docking::check_switched_strips(self);
         // In the next frame's first pass, as production's one-pass frames did: a second pass of the frame that asked
         // for it (one a background run's result can bring) doesn't open it early.
         if ctx.current_pass_index() == 0
