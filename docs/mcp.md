@@ -22052,9 +22052,9 @@ the number of objects past the limits. A color adjustment on a group, layer, sym
 Intertwine group recolors the art before these images are made, so the white background of Rasterize stays white. The
 images in a symbol instance past the limits are made of its moved and recolored art. In the art of a
 symbol whose instances change parts of it, a color adjustment recolors the images instead, and a blend, repeat or
-Intertwine group is written as one past the limits is. Expand Appearance and `object.rasterize` make one image of the object. When a geometry effect such as Roughen follows the Transform effects,
-Rasterize makes its image of the reshaped art. With a color adjustment such as `adjust.hueSaturation` in the list, it
-makes one image of the moved art.
+Intertwine group is written as one past the limits is. Expand Appearance and `object.rasterize` make one image of the
+object. When a geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the
+reshaped art. With a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels

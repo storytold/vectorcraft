@@ -2467,8 +2467,8 @@ fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
             let mut source = effect_source(&stage);
             source.appearance.effects.truncate(at);
             let inner = visit(out, &source, earlier, depth, visits, symbols)?;
-            let own = rasterize_pixels(out, &mut source, r)
-                .unwrap_or_else(|| effect_pixels(out, &stage, r.ppi.unwrap_or(out.raster_effects_ppi) / 72.0));
+            let own =
+                rasterize_pixels(out, &mut source, r).unwrap_or_else(|| effect_pixels(out, &stage, r.ppi.unwrap_or(out.raster_effects_ppi) / 72.0));
             return pixels.checked_add(inner)?.checked_add(own);
         }
         for child in group.as_ref().unwrap_or(art).children().into_iter().flatten() {
@@ -3143,8 +3143,7 @@ mod tests {
                 let mut report = super::FlattenReport::new(super::Which::Pixel { cmyk: false, filters: true }, &doc);
                 report.knocked_out = doc.layers[0].knocks_out(doc.page_knockout);
                 let source = doc.node(id).unwrap();
-                let prepared =
-                    if stage { super::staged(&mut out, source, &mut report) } else { super::walk(&mut out, source, &mut report) }.unwrap();
+                let prepared = if stage { super::staged(&mut out, source, &mut report) } else { super::walk(&mut out, source, &mut report) }.unwrap();
                 assert_eq!(prepared.id, id, "the wrapper retains the source identity");
                 let mut ids = std::collections::HashSet::<NodeId>::new();
                 let mut images = 0;
