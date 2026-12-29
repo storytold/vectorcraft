@@ -108,15 +108,37 @@ pub(crate) fn with_mask_copies<T>(budget: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// `names` for a note: the first few, and how many more.
-pub(super) fn few(names: BTreeSet<String>) -> String {
+/// `names` for a note: the first few, and how many more there are.
+fn few(names: BTreeSet<String>) -> (String, usize) {
     const SHOWN: usize = 5;
     let more = names.len().saturating_sub(SHOWN);
-    let mut list: Vec<String> = names.into_iter().take(SHOWN).collect();
-    if more > 0 {
-        list.push(format!("{more} more"));
+    let list: Vec<String> = names.into_iter().take(SHOWN).collect();
+    (list.join(", "), more)
+}
+
+/// The note on the art in hidden layers that is left out, which `kinds` name; `None` when there are none.
+pub(super) fn hidden_art_note(kinds: BTreeSet<String>) -> Option<String> {
+    if kinds.is_empty() {
+        return None;
     }
-    list.join(", ")
+    let (kinds, more) = few(kinds);
+    Some(if more > 0 {
+        format!("{ART_LEFT_OUT} ({kinds}, {more} more), left out of them")
+    } else {
+        format!("{ART_LEFT_OUT} ({kinds}), left out of them")
+    })
+}
+
+/// The note on the art of layers that show that is left out, which `kinds` name.
+pub(super) fn left_out_art_note(kinds: BTreeSet<String>) -> String {
+    let (kinds, more) = few(kinds);
+    if more > 0 { format!("{SHOWN_ART_LEFT_OUT} ({kinds}, {more} more)") } else { format!("{SHOWN_ART_LEFT_OUT} ({kinds})") }
+}
+
+/// The note on the symbols `names`, which are left out for their type.
+pub(super) fn symbols_note(names: BTreeSet<String>) -> String {
+    let (names, more) = few(names);
+    if more > 0 { format!("{SYMBOLS_LEFT_OUT} ({names}, {more} more)") } else { format!("{SYMBOLS_LEFT_OUT} ({names})") }
 }
 
 /// A text slot of the layers.
@@ -1008,6 +1030,18 @@ pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, la
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The notes on left-out art and symbols name the first five kinds or names, and say how many more there are.
+    #[test]
+    fn notes_name_the_first_five_and_count_the_rest() {
+        let names = |n: usize| -> BTreeSet<String> { ["a", "b", "c", "d", "e", "f", "g"].into_iter().take(n).map(String::from).collect() };
+        assert_eq!(hidden_art_note(names(0)), None);
+        for (n, list) in [(2, "(a, b)"), (5, "(a, b, c, d, e)"), (7, "(a, b, c, d, e, 2 more)")] {
+            assert_eq!(hidden_art_note(names(n)), Some(format!("{ART_LEFT_OUT} {list}, left out of them")));
+            assert_eq!(left_out_art_note(names(n)), format!("{SHOWN_ART_LEFT_OUT} {list}"));
+            assert_eq!(symbols_note(names(n)), format!("{SYMBOLS_LEFT_OUT} {list}"));
+        }
+    }
 
     /// `n` with every id in it 0, its masks' art included.
     fn without_ids(n: &Node) -> Node {

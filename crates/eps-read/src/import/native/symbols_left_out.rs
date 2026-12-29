@@ -15,7 +15,7 @@ use vectorcraft_effects::{appearance_graphic_symbols, graphic_symbols};
 
 use super::build::inside;
 use super::compare::{non_printing_in, on_page};
-use super::slots::{MAX_PAIRS, MAX_SLOTS, SYMBOLS_LEFT_OUT, collect_slots, extent, few};
+use super::slots::{MAX_PAIRS, MAX_SLOTS, collect_slots, extent, symbols_note};
 use super::symbol_type::{SYMBOL_TYPE_PLACES, holds_slot};
 use super::{Arc, BlendMode, Document, Node, NodeId, NodeKind, Rect, ai};
 
@@ -1016,7 +1016,7 @@ impl LeftOut {
             }
         }
         let unfilled = Unfilled { targets: self.unfilled, page: page_boxes, live: self.live, elsewhere: later, outlined: self.outlined };
-        Ok((Some(format!("{SYMBOLS_LEFT_OUT} ({})", few(self.names))), unfilled))
+        Ok((Some(symbols_note(self.names)), unfilled))
     }
 }
 

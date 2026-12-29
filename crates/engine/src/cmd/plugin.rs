@@ -2214,6 +2214,14 @@ pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String),
     Ok((plugin_entries(&archive_entries(&bytes)?)?, permissions::sha256_hex(&bytes)))
 }
 
+/// The names of the first eight of an archive's `plugins` for an error, and how many more there are.
+#[cfg(not(target_arch = "wasm32"))]
+fn shown_plugins(plugins: &[String]) -> (String, usize) {
+    const MAX_NAMES: usize = 8;
+    let names: Vec<_> = plugins.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
+    (names.join(", "), plugins.len().saturating_sub(MAX_NAMES))
+}
+
 /// The plug-in in the `.zip` archive `path` that `entry` names, for command `c`, and its module:
 /// a `.wasm` entry's bytes, or a `.vcplugin` entry's manifest with the text of the `.js` entry
 /// beside it that its `script` names ([`registry::js_package_bundle`]). The folder is taken from
@@ -2241,13 +2249,11 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
         (None, [only]) => only.clone(),
         (None, []) => return Err(fail("the archive holds no .wasm or .vcplugin plug-in".into())),
         (None, many) => {
-            const MAX_NAMES: usize = 8;
-            let names: Vec<_> = many.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
-            let mut message = format!("the archive holds several plug-ins: give `entry` ({} total): {}", many.len(), names.join(", "));
-            if many.len() > MAX_NAMES {
-                message.push_str(&format!(" and {} more", many.len() - MAX_NAMES));
-            }
-            return Err(fail(message));
+            let total = many.len();
+            return Err(match shown_plugins(many) {
+                (names, 0) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names}")),
+                (names, more) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names} and {more} more")),
+            });
         }
     };
     let limits = vectorcraft_plugins::Limits::default();
