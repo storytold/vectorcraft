@@ -3095,6 +3095,16 @@ impl RepeatSpec {
         self.transforms_in(&NestedCount::new(doc).with_template_symbols(symbols.as_ref()))
     }
 
+    /// [`Self::transforms`], each with the index in [`Self::repeated`] of the one source that the instance
+    /// draws in a Template. Without an index it can draw any of them.
+    pub fn transforms_by_source(&self, doc: Option<&Document>) -> Vec<(Affine, Option<usize>)> {
+        let symbols = doc.map(Document::symbol_boxes);
+        let count = NestedCount::new(doc).with_template_symbols(symbols.as_ref());
+        let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
+        let placed = self.placed_in(bounds, interrupted, count.geometry(), self.kept(&count, count.nodes(self.repeated()))).unwrap_or_default();
+        placed.kept.into_iter().map(|instance| (instance.transform, instance.source)).collect()
+    }
+
     /// Whether copies can lie at another angle than the sources, other than a mirror image across a
     /// page axis or a diagonal.
     pub fn turns_copies(&self) -> bool {

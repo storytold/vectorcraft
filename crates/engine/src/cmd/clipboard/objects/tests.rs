@@ -3657,6 +3657,47 @@ fn a_png_with_much_hidden_symbol_art_counts_as_the_most_that_one_draws() {
     assert_eq!(SymbolBudget::default().fallback(&doc, &group, true, false), Ok(()));
 }
 
+/// Symbol art that a PNG may leave out does not make it too much: that of transparent objects, in clip groups and
+/// layers, and in Repeaters. Every copy of another Repeat draws it.
+#[test]
+fn a_png_is_refused_only_for_symbol_art_that_it_draws() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::node::LayerColor;
+
+    // An instance of "S22" shows more than one PNG draws, and one of "S21" about half as much.
+    let large = doubling_symbols(22);
+    let doc = large.to_document();
+    let group = |n: Node| Node::group(NodeId(9500), vec![Arc::new(small_square(9501, 0.0)), Arc::new(n)]);
+    let instance = |level: usize| Node::new(NodeId(9502), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::IDENTITY });
+    let mut transparent = instance(22);
+    transparent.opacity = 0.0;
+    let layer = |clips: bool| {
+        let mut layer = Node::layer(NodeId(9503), "Layer", LayerColor::Preset(1));
+        let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("a layer") };
+        *clip = clips;
+        children.extend([small_square(9504, 0.0), instance(22)].map(Arc::new));
+        layer
+    };
+    let boundary = path(9505, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0)), vec![]);
+    let repeater = RepeatSpec::repeater(vec![Arc::new(instance(22))], Arc::new(boundary));
+    assert!(repeater.instances(Some(&doc)) > 0);
+    let radial = RepeatSpec::radial(vec![Arc::new(instance(21))], 3, Some(40.0));
+    assert_eq!(radial.instances(Some(&doc)), 3);
+    for (what, n, fits) in [
+        ("an instance", group(instance(22)), Err(NoRoom)),
+        ("a transparent instance", group(transparent), Ok(())),
+        ("a layer", group(layer(false)), Err(NoRoom)),
+        ("a clipping layer", group(layer(true)), Ok(())),
+        ("a clip group", clip_group(9506, small_square(9501, 0.0), instance(22)), Ok(())),
+        ("a Repeater", Node::new(NodeId(9507), NodeKind::Repeat(repeater)), Ok(())),
+        ("a smaller instance", group(instance(21)), Ok(())),
+        ("three copies of the smaller instance", Node::new(NodeId(9507), NodeKind::Repeat(radial)), Err(NoRoom)),
+    ] {
+        assert_eq!(SymbolBudget::default().fallback(&doc, &n, true, false), fits, "{what}");
+    }
+}
+
 /// The objects in placed documents are estimated, so many of them in one PNG count as all that it draws and
 /// do not make it too much.
 #[test]
@@ -4030,6 +4071,13 @@ fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
     }
 }
 
+/// A black bar 100 pt long and 4 pt high with its long side at `y`, turned by 45 degrees around the origin.
+fn turned_bar(id: u64, y: f64) -> Node {
+    let mut bar = path(id, shapes::rectangle(Rect::new(0.0, y, 100.0, y + 4.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    bar.transform(craft_geom::rotate_deg(45.0), true);
+    bar
+}
+
 /// A PNG counts the steps of a Smooth Color blend of one color in a turned symbol, which has more of them than
 /// the symbol's art when its keys are narrower where they are turned to.
 #[test]
@@ -4037,12 +4085,7 @@ fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
     use vectorcraft_doc::blend::blend_steps;
     use vectorcraft_doc::{BlendSpacing, BlendSpec};
 
-    // Bars 100 pt long and 4 pt high, 3,000 pt apart across their length, turned by 45 degrees.
-    let turned = [(1, 0.0), (2, 3000.0)].map(|(id, y)| {
-        let mut bar = path(id, shapes::rectangle(Rect::new(0.0, y, 100.0, y + 4.0)), vec![fill(Paint::solid(Color::BLACK))]);
-        bar.transform(craft_geom::rotate_deg(45.0), true);
-        bar
-    });
+    let turned = [turned_bar(1, 0.0), turned_bar(2, 3000.0)];
     let back = craft_geom::rotate_deg(-45.0);
     let [made, drawn] = [Affine::IDENTITY, back].map(|xf| {
         let keys = turned.clone().map(|mut key| {
@@ -4060,24 +4103,223 @@ fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "turned");
 }
 
-/// The steps of a blend in the symbol of an inline graphic count at the size that the type and its transform
-/// give the graphic.
+/// Repeats and Align to Path turn the blends in them, whose bars then make the most steps there can be.
+#[test]
+fn pngs_count_the_steps_of_blends_that_a_repeat_or_align_to_path_turns() {
+    use vectorcraft_doc::{BlendOrientation, BlendSpacing, RepeatSpec};
+
+    let bars = || blend(3, vec![turned_bar(1, 0.0), turned_bar(2, 3000.0)], BlendSpacing::SmoothColor);
+    let doc = Clipboard::default().to_document();
+    // The blend, its two keys and its steps.
+    let most = 3 + 1000;
+    let radial = RepeatSpec::radial(vec![Arc::new(bars())], 3, Some(40.0));
+    assert_eq!(radial.instances(Some(&doc)), 3);
+    let radial = Node::new(NodeId(9002), NodeKind::Repeat(radial));
+    // Each copy is a group of its own.
+    assert_png_objects(&doc, &radial, true, 1 + 3 * (1 + most), "a Radial Repeat");
+
+    let mut aligned = blend(9003, vec![bars(), small_square(4, 5000.0)], BlendSpacing::Steps(1));
+    let NodeKind::Blend { spec, .. } = &mut aligned.kind else { panic!("a blend") };
+    spec.orientation = BlendOrientation::AlignToPath;
+    // The step counts as the larger key.
+    assert_png_objects(&doc, &aligned, true, 1 + most + 1 + most, "Align to Path");
+}
+
+/// The steps that turned pairs of keys ask for are counted one pair at a time, and all of them together as no
+/// more than a blend makes.
+#[test]
+fn pngs_count_no_more_steps_than_a_turned_blend_can_make() {
+    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::MAX_BLEND_STEPS;
+
+    // Each of the 101 pairs asks for 1,000 steps.
+    let bars: Vec<Node> = (0..102_u32).map(|k| turned_bar(100 + u64::from(k), if k % 2 == 0 { 0.0 } else { 3000.0 })).collect();
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, bars, BlendSpacing::SmoothColor));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: craft_geom::rotate_deg(-45.0) };
+    // The instance, the blend, its keys and its steps.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 2 + 102 + MAX_BLEND_STEPS as u64, "turned");
+}
+
+/// The steps of a blend in a Repeater count at the size of the copies.
+#[test]
+fn pngs_count_the_steps_of_a_blend_that_a_repeater_enlarges() {
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    // Keys 200 pt apart make 49 steps, and 399 in copies that fill 800 percent of their cells.
+    let source = blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0));
+    let boundary = path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]);
+    let doc = Clipboard::default().to_document();
+    for (content, steps) in [(100.0, 49), (800.0, 399)] {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], Arc::new(boundary.clone()));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.content = content;
+        let copies = spec.instances(Some(&doc)) as u64;
+        assert!(copies > 1, "{copies} copies");
+        // Each copy is a group of the blend, its keys and its steps. The boundary counts once.
+        let objects = 1 + copies * (1 + 3 + steps) + 1;
+        assert!(objects > 512, "a PNG counts at least 512 objects");
+        assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, &format!("{content} percent"));
+    }
+}
+
+/// Each Template copy counts only the source it draws, at the size its area gives it.
+#[test]
+fn pngs_count_the_steps_of_a_blend_at_the_size_that_a_template_gives_it() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    let mut square = small_square(1, 0.0);
+    square.name = Some("Square".into());
+    // The blend makes 799 steps in an area of its own size.
+    let mut blended = blend(4, vec![small_square(2, 0.0), small_square(3, 200.0)], BlendSpacing::Distance(0.25));
+    blended.name = Some("Blend".into());
+    let area = |name: &str, bounds| TemplateArea { name: name.into(), bounds };
+    let areas = vec![area("Square", Rect::new(0.0, 0.0, 80.0, 80.0)), area("Blend", Rect::new(0.0, 100.0, 210.0, 110.0))];
+    let boundary = path(5, shapes::rectangle(Rect::new(-300.0, -300.0, 300.0, 300.0)), vec![]);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(square), Arc::new(blended)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.geometry = RepeaterGeometry::Template;
+    grid.template = RepeaterTemplate::new(areas).map(Box::new);
+    let doc = Clipboard::default().to_document();
+    let placements = spec.transforms_by_source(Some(&doc));
+    let squares = placements.iter().filter(|(_, source)| *source == Some(0)).count() as u64;
+    let blends = placements.iter().filter(|(_, source)| *source == Some(1)).count() as u64;
+    assert!(squares > 0 && blends > 0);
+    // Each copy counts as a group of its source. The boundary counts once.
+    let objects = 1 + squares * (1 + 1) + blends * (1 + 3 + 799) + 1;
+    assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, "a Template");
+}
+
+/// A Repeater that samples colors counts at least as many steps as its source blend.
+#[test]
+fn pngs_count_the_steps_of_a_shrunken_blend_when_a_repeater_samples_colors() {
+    use vectorcraft_doc::repeater::BackdropMode;
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    let white = path(2, shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    let source = Arc::new(blend(3, vec![small_square(1, 0.0), white], BlendSpacing::SmoothColor));
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]));
+    let doc = Clipboard::default().to_document();
+    let check = |content: f64, colorizer: BackdropMode, steps: u64| {
+        let mut spec = RepeatSpec::repeater(vec![source.clone()], boundary.clone());
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.content = content;
+        grid.backdrop.colorizer = colorizer;
+        let copies = spec.transforms_by_source(Some(&doc)).len() as u64;
+        let objects = 1 + copies * (1 + 3 + steps) + 1;
+        assert!(objects > 512, "a PNG counts at least 512 objects");
+        assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, &format!("{content} percent"));
+    };
+    // Smooth Color counts eight steps per point across the 20 pt between the keys.
+    check(100.0, BackdropMode::None, 160);
+    check(10.0, BackdropMode::BackdropContent, 160);
+}
+
+/// Type "A" followed by an inline graphic of symbol "S0" at `size` points, placed by `xf`.
+fn type_with_graphic(id: u64, doc: &vectorcraft_doc::Document, size: f64, xf: Affine) -> Node {
+    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+    text.runs.push(TextRun::inline(vectorcraft_doc::InlineArt::new("S0"), CharStyle { size, ..CharStyle::default() }));
+    text.xf = xf;
+    assert!(doc.resolve_text_inline(&mut text));
+    Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+}
+
+/// The steps of a blend in the symbol of an inline graphic count at the size and angle that the type and its
+/// transform give the graphic.
 #[test]
 fn pngs_count_the_steps_of_a_blend_in_an_inline_graphic_at_its_size_in_the_type() {
-    use vectorcraft_doc::{BlendSpacing, InlineArt};
+    use vectorcraft_doc::BlendSpacing;
 
     // Keys 200 pt apart and 10 pt high.
     let mut clip = doubling_symbols(0);
     clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0)));
     let doc = clip.to_document();
     // A graphic is as high as its characters are large, so this one is 8 times its symbol's size.
-    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
-    text.runs.push(TextRun::inline(InlineArt::new("S0"), CharStyle { size: 80.0, ..CharStyle::default() }));
-    text.xf = Affine::scale(2.0);
-    assert!(doc.resolve_text_inline(&mut text));
-    let text = Node::new(NodeId(9003), NodeKind::Text(Box::new(text)));
+    let text = type_with_graphic(9003, &doc, 80.0, Affine::scale(2.0));
     // The keys are 3,200 pt apart. With the group that holds the art, the blend and its two keys.
     assert_png_objects(&doc, &text, false, 4 + 799, "an inline graphic");
+
+    clip.symbols[0].art = Arc::new(blend(3, vec![turned_bar(1, 0.0), turned_bar(2, 3000.0)], BlendSpacing::SmoothColor));
+    let doc = clip.to_document();
+    // The art is about 2,200 pt high, so the graphic is larger than its symbol.
+    let text = type_with_graphic(9003, &doc, 80.0, craft_geom::rotate_deg(-45.0) * Affine::scale(100.0));
+    assert_png_objects(&doc, &text, false, 4 + 1000, "an inline graphic in turned type");
+}
+
+/// Type in the keys of a blend is counted for the keys and for the steps on both sides of each, and is laid
+/// out once for all of them.
+#[test]
+fn counting_a_blend_of_type_lays_out_each_key_once() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Steps(2)));
+    let doc = clip.to_document();
+    let keys = (0..3_u32).map(|k| type_with_graphic(9010 + u64::from(k), &doc, 12.0, Affine::translate((0.0, 50.0 * f64::from(k))))).collect();
+    let n = blend(9000, keys, BlendSpacing::Steps(2));
+    let mut budget = SymbolBudget::default();
+    // Each of the three keys and four steps shows a group, the blend in it and the two keys of that.
+    assert_eq!(budget.room_for(&doc, &n), Ok(7 * 4));
+    assert_eq!(budget.layouts, 3);
+}
+
+/// Repeaters in the keys of a blend are laid out once each for the sizes of their copies.
+#[test]
+fn counting_a_blend_of_repeaters_lays_out_each_key_once() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::{BlendSpacing, RepeatSpec};
+
+    let doc = doubling_symbols(0).to_document();
+    let instance = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::translate((x, 0.0)) });
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-30.0, -30.0, 80.0, 30.0)), vec![]));
+    let source = Arc::new(blend(3, vec![instance(1, 0.0), instance(2, 50.0)], BlendSpacing::Steps(2)));
+    let spec = RepeatSpec::repeater(vec![source], boundary);
+    let copies = spec.instances(Some(&doc)) as u64;
+    assert!(copies > 0);
+    let keys = [9010, 9011, 9012].map(|id| Node::new(NodeId(id), NodeKind::Repeat(spec.clone()))).to_vec();
+    let mut budget = SymbolBudget::default();
+    // Three keys and four steps, each with the copies of two keys and two steps that show 2 objects.
+    assert_eq!(budget.room_for(&doc, &blend(9000, keys, BlendSpacing::Steps(2))), Ok(7 * copies * 4 * 2));
+    assert_eq!(budget.layouts, 3);
+}
+
+#[test]
+fn counting_a_repeater_of_plain_blended_paths_skips_layout() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::{BlendSpacing, RepeatSpec};
+
+    let doc = Clipboard::default().to_document();
+    let source = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 50.0)], BlendSpacing::Steps(2)));
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-30.0, -30.0, 80.0, 30.0)), vec![]));
+    let repeat = Node::new(NodeId(9000), NodeKind::Repeat(RepeatSpec::repeater(vec![source], boundary)));
+    let mut budget = SymbolBudget::default();
+    assert_eq!(budget.room_for(&doc, &repeat), Ok(0));
+    assert_eq!(budget.layouts, 0);
+}
+
+/// Type that changes between two counts is laid out for each of them.
+#[test]
+fn the_graphics_of_changed_type_count_at_their_new_size() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut clip = doubling_symbols(1);
+    let instance = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S1".into(), xf: Affine::translate((x, 0.0)) });
+    clip.symbols[1].art = Arc::new(small_square(1, 0.0));
+    clip.symbols[0].art = Arc::new(blend(3, vec![instance(1, 0.0), instance(2, 200.0)], BlendSpacing::Distance(4.0)));
+    let doc = clip.to_document();
+    let mut text = type_with_graphic(9003, &doc, 10.0, Affine::IDENTITY);
+    let mut kept = SymbolBudget::default();
+    let small = kept.room_for(&doc, &text).unwrap();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+    t.runs.last_mut().unwrap().style.size = 80.0;
+    let large = kept.room_for(&doc, &text).unwrap();
+    assert!(small < large, "{small} objects, {large} when larger");
+    let mut fresh = SymbolBudget::default();
+    assert_eq!(fresh.room_for(&doc, &text), Ok(large));
 }
 
 /// A blend in a symbol placed larger than the scales a PNG counts by has the most steps its spacing can

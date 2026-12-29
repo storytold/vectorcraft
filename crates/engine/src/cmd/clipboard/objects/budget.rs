@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
-use vectorcraft_doc::blend::{MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors};
+use vectorcraft_doc::blend::{KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, TextObject};
+use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, RepeatSpec, TextObject};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
 use vectorcraft_text::FontDb;
 
@@ -44,8 +44,26 @@ pub(super) struct SymbolBudget {
     /// What each Blend in the object being counted holds and makes, by address ([`Self::placed`]). A
     /// Blend that is a key of another one is counted again for the steps on both sides of it.
     blends: HashMap<(usize, Counted), u64>,
-    /// Whether the art of a symbol holds a Blend, once a graphic in type is counted.
+    /// Where each type object in the object being counted places its inline graphics, by run, by the address of
+    /// the type ([`Self::inline_places`]). Type is counted again for each scale and for the steps of a Blend.
+    inline_places: HashMap<usize, Arc<HashMap<usize, Affine>>>,
+    /// How many copies each Repeat places per source and how they count, by address ([`Self::copies_placed`]).
+    copies_placed: HashMap<usize, Arc<Vec<CopyPlacement>>>,
+    /// How many copies each Repeat in the object being counted makes, by address ([`Self::copies`]).
+    copies: HashMap<usize, u64>,
+    /// Whether the art of a symbol holds a Blend, once a graphic in type or a Repeater is counted.
     blends_in_symbols: Option<bool>,
+    /// How many times type was laid out to find its graphics, or a Repeater to find its copies.
+    #[cfg(test)]
+    pub(super) layouts: usize,
+}
+
+/// How the copies of one source count.
+#[derive(Clone, Copy)]
+struct CopyPlacement {
+    how: Counted,
+    /// The copies that draw this source, or `None` when all copies draw it.
+    copies: Option<u64>,
 }
 
 /// How [`SymbolBudget`] counts an object.
@@ -63,6 +81,8 @@ struct Counted {
     scale: i8,
     /// The object can be smaller than [`Self::scale`], along one direction at least.
     smaller: bool,
+    /// The object can have different scales along its axes.
+    uneven: bool,
     /// The object can be turned by another angle than quarter turns, or slanted.
     turned: bool,
 }
@@ -73,7 +93,7 @@ impl Counted {
 
     /// An object where the copy has it, with the symbol art in it, and with `drawn` as a PNG draws it.
     fn object(drawn: bool) -> Self {
-        Self { drawn, own: false, scale: 0, smaller: false, turned: false }
+        Self { drawn, own: false, scale: 0, smaller: false, uneven: false, turned: false }
     }
 
     /// The same for art placed by `xf`.
@@ -84,7 +104,7 @@ impl Counted {
         let keeps_axes = (none(b) && none(c)) || (none(a) && none(d));
         let even = none(a.hypot(b) - c.hypot(d)) && (a * c + b * d).abs() <= 1e-9 * stretch * stretch;
         let sized = self.resized(stretch);
-        Self { smaller: sized.smaller || !even, turned: self.turned || !keeps_axes, ..sized }
+        Self { smaller: sized.smaller || !even, uneven: self.uneven || !even, turned: self.turned || !keeps_axes, ..sized }
     }
 
     /// The scale, or one that gives a Blend spaced by distance the most steps past the largest.
@@ -104,6 +124,30 @@ impl Counted {
         let smaller = self.smaller || scale == Self::PAST_SCALES || f64::from(scale) - exact > 1e-6;
         Self { scale, smaller, ..self }
     }
+
+    /// The same for art placed as either of two that differ only in how they are placed.
+    fn or(self, other: Self) -> Self {
+        Self {
+            scale: self.scale.max(other.scale),
+            smaller: self.smaller || other.smaller || self.scale != other.scale,
+            uneven: self.uneven || other.uneven,
+            turned: self.turned || other.turned,
+            ..self
+        }
+    }
+
+    /// The same for copies placed as `copies` where the object is.
+    fn copied(self, copies: Self) -> Self {
+        let sum = i16::from(self.scale) + i16::from(copies.scale);
+        let past = self.scale == Self::PAST_SCALES || copies.scale == Self::PAST_SCALES || sum > 80;
+        Self {
+            scale: if past { Self::PAST_SCALES } else { sum.max(-80) as i8 },
+            smaller: self.smaller || copies.smaller || past || sum < -80,
+            uneven: self.uneven || copies.uneven,
+            turned: self.turned || copies.turned,
+            ..self
+        }
+    }
 }
 
 impl Default for SymbolBudget {
@@ -121,7 +165,12 @@ impl SymbolBudget {
             arts: HashMap::new(),
             counting: HashSet::new(),
             blends: HashMap::new(),
+            inline_places: HashMap::new(),
+            copies_placed: HashMap::new(),
+            copies: HashMap::new(),
             blends_in_symbols: None,
+            #[cfg(test)]
+            layouts: 0,
         }
     }
 
@@ -222,6 +271,9 @@ impl SymbolBudget {
     fn count_all(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
         // An address stands for its object only while that is counted.
         self.blends.clear();
+        self.inline_places.clear();
+        self.copies_placed.clear();
+        self.copies.clear();
         self.count(doc, n, how)
     }
 
@@ -252,17 +304,12 @@ impl SymbolBudget {
     }
 
     /// The objects that the inline graphics of `t` show, each with the group that holds its art, at the size
-    /// the type gives them. The type is laid out for that only when a symbol holds a Blend, since nothing else
-    /// counts by its size.
+    /// the type gives them.
     fn inline_art(&mut self, doc: &Document, t: &TextObject, how: Counted) -> u64 {
         if t.runs.iter().all(|r| r.inline.is_none()) {
             return 0;
         }
-        let placed: HashMap<usize, Affine> = if self.symbols_hold_blends(doc) {
-            vectorcraft_text::layout(FontDb::global(), &doc.inline_resolved(t)).inlines.iter().map(|g| (g.run, g.xf)).collect()
-        } else {
-            HashMap::new()
-        };
+        let placed = self.inline_places(doc, t);
         let graphics = t.runs.iter().enumerate().filter_map(|(run, r)| Some((run, r.inline.as_ref()?)));
         graphics.fold(0_u64, |all, (run, graphic)| {
             // Keep the enclosing placement when layout gives the graphic no transform.
@@ -271,14 +318,88 @@ impl SymbolBudget {
         })
     }
 
-    fn symbols_hold_blends(&mut self, doc: &Document) -> bool {
-        *self.blends_in_symbols.get_or_insert_with(|| {
-            let mut found = false;
-            for symbol in &doc.symbols {
-                walk_with_masks(&symbol.art, &mut |n| found |= matches!(n.kind, NodeKind::Blend { .. }));
+    /// Where `t` places the inline graphic of each run in text space. The type is laid out for that only when a
+    /// symbol holds a Blend, since nothing else counts by its size, and once while an object is counted.
+    fn inline_places(&mut self, doc: &Document, t: &TextObject) -> Arc<HashMap<usize, Affine>> {
+        if !self.symbols_hold_blends(doc) {
+            return Arc::default();
+        }
+        let address = std::ptr::from_ref(t) as usize;
+        if let Some(places) = self.inline_places.get(&address) {
+            return places.clone();
+        }
+        #[cfg(test)]
+        {
+            self.layouts += 1;
+        }
+        let layout = vectorcraft_text::layout(FontDb::global(), &doc.inline_resolved(t));
+        let places: Arc<HashMap<usize, Affine>> = Arc::new(layout.inlines.iter().map(|g| (g.run, g.xf)).collect());
+        self.inline_places.insert(address, places.clone());
+        places
+    }
+
+    /// How `repeat` places the copies of each object that it repeats, at the largest size that it gives one,
+    /// found once while an object is counted. Only a Repeater makes copies of another size than the source,
+    /// and that changes only the steps of Blends.
+    fn copies_placed(&mut self, doc: &Document, repeat: &RepeatSpec, how: Counted) -> Arc<Vec<CopyPlacement>> {
+        let address = std::ptr::from_ref(repeat) as usize;
+        if let Some(placed) = self.copies_placed.get(&address) {
+            return placed.clone();
+        }
+        let art = repeat.repeated();
+        let source = Counted { turned: repeat.turns_copies(), ..Counted::object(false) };
+        let default_placement = CopyPlacement { how: source, copies: None };
+        let repeater = matches!(repeat.kind, RepeatKind::Repeater(_));
+        let shows_art = repeater && shows_counted_art(art);
+        if repeater && !how.own && !shows_art {
+            // Leave the cache open for a count of the objects themselves.
+            return Arc::new(vec![default_placement; art.len()]);
+        }
+        let resizes = repeater && (holds_blend(art) || (shows_art && self.symbols_hold_blends(doc)));
+        let placed = if resizes { self.layout_copies(doc, repeat, source) } else { vec![default_placement; art.len()] };
+        let placed = Arc::new(placed);
+        self.copies_placed.insert(address, placed.clone());
+        placed
+    }
+
+    /// Count the placements that draw each source and keep its largest scale.
+    fn layout_copies(&mut self, doc: &Document, repeat: &RepeatSpec, source: Counted) -> Vec<CopyPlacement> {
+        #[cfg(test)]
+        {
+            self.layouts += 1;
+        }
+        let places = repeat.transforms_by_source(Some(doc));
+        self.copies.insert(std::ptr::from_ref(repeat) as usize, places.len() as u64);
+        let (mut whole, mut single) = ((None, 0_u64), vec![(None, 0_u64); repeat.repeated().len()]);
+        for (xf, index) in places {
+            let placement = match index {
+                Some(index) => single.get_mut(index),
+                None => Some(&mut whole),
+            };
+            if let Some((largest, copies)) = placement {
+                let copy = source.through(xf);
+                *largest = Some(largest.map_or(copy, |other: Counted| other.or(copy)));
+                *copies = copies.saturating_add(1);
             }
-            found
-        })
+        }
+        // One sampled color makes Smooth Color space its steps by distance.
+        let source_scale = repeat.samples_colors().then_some(source);
+        single
+            .into_iter()
+            .map(|(largest, copies)| CopyPlacement {
+                how: whole.0.into_iter().chain(largest).chain(source_scale).reduce(Counted::or).unwrap_or(source),
+                copies: Some(whole.1.saturating_add(copies)),
+            })
+            .collect()
+    }
+
+    /// How many copies `repeat` makes, found once while an object is counted.
+    fn copies(&mut self, doc: &Document, repeat: &RepeatSpec) -> u64 {
+        *self.copies.entry(std::ptr::from_ref(repeat) as usize).or_insert_with(|| repeat.instances(Some(doc)) as u64)
+    }
+
+    fn symbols_hold_blends(&mut self, doc: &Document) -> bool {
+        *self.blends_in_symbols.get_or_insert_with(|| doc.symbols.iter().any(|symbol| holds_blend(std::slice::from_ref(&symbol.art))))
     }
 
     /// The [`weight`] of what a PNG of `n` draws: the copies of a Repeat, the steps of a Blend and the
@@ -299,13 +420,7 @@ impl SymbolBudget {
         // A copy of a Repeat is a group.
         let group = u64::from(how.own);
         match &n.kind {
-            NodeKind::Repeat(repeat) => {
-                let turned = how.turned || repeat.turns_copies();
-                let copy = self.sum(doc, repeat.repeated(), Counted { turned, ..how }).saturating_add(group);
-                let copies = if copy > 0 { repeat.instances(Some(doc)) as u64 } else { 0 };
-                let boundary = repeat.boundary().map_or(0, |boundary| self.count(doc, boundary, how));
-                copy.saturating_mul(copies).saturating_add(boundary)
-            }
+            NodeKind::Repeat(repeat) => self.placed_repeat(doc, repeat, how, group),
             NodeKind::Blend { children, spec } => {
                 let key = (std::ptr::from_ref(n) as usize, how);
                 if let Some(all) = self.blends.get(&key) {
@@ -327,6 +442,22 @@ impl SymbolBudget {
         }
     }
 
+    fn placed_repeat(&mut self, doc: &Document, repeat: &RepeatSpec, how: Counted, group: u64) -> u64 {
+        let placed = self.copies_placed(doc, repeat, how);
+        let groups = if group > 0 { group.saturating_mul(self.copies(doc, repeat)) } else { 0 };
+        let sources = repeat.repeated().iter().zip(placed.iter());
+        let copies = sources.fold(groups, |all, (n, placed)| {
+            let count = self.count(doc, n, how.copied(placed.how));
+            if count == 0 {
+                return all;
+            }
+            let copies = placed.copies.unwrap_or_else(|| self.copies(doc, repeat));
+            all.saturating_add(count.saturating_mul(copies))
+        });
+        let boundary = repeat.boundary().map_or(0, |boundary| self.count(doc, boundary, how));
+        copies.saturating_add(boundary)
+    }
+
     /// What the keys of a Blend count as, with the steps between them. The steps are the most that the Blend
     /// can make where `how` places it, and [`MAX_BLEND_STEPS`] at most in all.
     fn blend(&mut self, doc: &Document, keys: &[Arc<Node>], spec: &BlendSpec, how: Counted) -> u64 {
@@ -338,12 +469,17 @@ impl SymbolBudget {
         }
         let scale = how.scale();
         let steps = if scale < 1.0 || how.smaller || how.turned || (scale > 1.0 && matches!(spec.spacing, BlendSpacing::SmoothColor)) {
-            most_blend_steps_at(keys, spec, scale, how.turned)
+            let placing = match how {
+                Counted { turned: true, .. } => KeyPlacing::Turned,
+                Counted { uneven: true, .. } => KeyPlacing::Uneven,
+                _ => KeyPlacing::Even,
+            };
+            most_blend_steps_at(keys, spec, scale, placing)
         } else {
             blend_steps_at(keys, spec, scale)
         };
-        // A step can be smaller than the key it copies.
-        let copied = Counted { smaller: true, ..inside };
+        // A step can be smaller than the key it copies, and have other proportions.
+        let copied = Counted { smaller: true, uneven: true, ..inside };
         let (mut between, mut heaviest) = (0_u64, 0);
         for (pair, made) in keys.windows(2).zip(steps) {
             if let [a, b] = pair
@@ -437,6 +573,30 @@ fn least_drawn(doc: &Document, n: &Node, arts: &mut HashMap<String, u64>) -> u64
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } | NodeKind::PlacedDocument(_) => 0,
         _ => sum(n.children().map_or(&[], Vec::as_slice)),
     }
+}
+
+/// Whether one of `nodes` is a Blend or holds one, in its opacity masks too.
+fn holds_blend(nodes: &[Arc<Node>]) -> bool {
+    let mut found = false;
+    for n in nodes {
+        walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::Blend { .. }));
+    }
+    found
+}
+
+/// Whether `nodes` contain a symbol instance, inline graphic, or placed document.
+fn shows_counted_art(nodes: &[Arc<Node>]) -> bool {
+    let mut found = false;
+    for n in nodes {
+        walk_with_masks(n, &mut |n| {
+            found |= match &n.kind {
+                NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            };
+        });
+    }
+    found
 }
 
 /// How much a step between keys `a` and `b` of a Blend stretches a copy of each at most: a copy takes a
