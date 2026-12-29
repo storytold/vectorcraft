@@ -1,0 +1,1 @@
+New CMYK documents use a CMYK white fill and a 1 pt process black stroke for default artwork and process black for default type. Reset and the shipped Default Graphic Style use the same paints. New documents retain explicit paint choices or use the customized Default Graphic Style from their profile.

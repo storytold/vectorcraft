@@ -9,7 +9,13 @@ use vectorcraft_doc::{LineCap, LineJoin};
 
 use crate::{Kind, scene};
 
+/// The warning for open paths that Document Setup leaves unfilled and that have no stroke.
+pub(crate) const UNPAINTED: &str = "open paths left without a fill or stroke are not written to metafiles";
+
 pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, warnings: &mut Vec<String>) -> Result<Vec<u8>, String> {
+    if ops.iter().any(|op| matches!(op, scene::Op::Unpainted { .. })) {
+        warnings.push(UNPAINTED.into());
+    }
     let invalid = || "the export region is empty".to_string();
     let mut note = |lost: bool, warning: &str| {
         if lost && !warnings.iter().any(|w| w == warning) {
@@ -29,11 +35,11 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
             Ok(out.bytes)
         }
         Kind::Emf => {
-            let ops: Vec<_> = ops.into_iter().map(|op| convert(op, kind)).collect();
+            let ops: Vec<_> = ops.into_iter().filter_map(|op| convert(op, kind)).collect();
             write::emf(&ops, region, "VectorCraft", title).ok_or_else(invalid)
         }
         Kind::Wmf => {
-            let ops: Vec<_> = ops.into_iter().map(|op| convert(op, kind)).collect();
+            let ops: Vec<_> = ops.into_iter().filter_map(|op| convert(op, kind)).collect();
             let out = write::wmf(&ops, region).ok_or_else(invalid)?;
             for (lost, warning) in [
                 (out.translucent_images, "WMF has no transparency: images are written over white"),
@@ -48,8 +54,10 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
     }
 }
 
-fn convert(op: scene::Op, kind: Kind) -> Op {
-    match op {
+/// `op` for the shared writers; `None` for one they have no operation for.
+fn convert(op: scene::Op, kind: Kind) -> Option<Op> {
+    Some(match op {
+        scene::Op::Unpainted { .. } => return None,
         scene::Op::Fill { path, rule, rgb, .. } => Op::Fill { path, even_odd: rule == FillRule::EvenOdd, rgb },
         scene::Op::Stroke { mut path, pen } => {
             let dash = pen.dash.and_then(|dash| {
@@ -80,7 +88,7 @@ fn convert(op: scene::Op, kind: Kind) -> Op {
         scene::Op::Image { image, xf, opacity } => Op::Image { image, xf, opacity },
         scene::Op::Clip { path, rule } => Op::Clip { path, even_odd: rule == FillRule::EvenOdd },
         scene::Op::Unclip => Op::Unclip,
-    }
+    })
 }
 
 #[cfg(test)]

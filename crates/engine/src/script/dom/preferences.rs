@@ -282,6 +282,7 @@ fn set_warning(h: &Host, on: bool) -> Answer {
         color: None,
         cmyk_document: false,
         profiles: (None, None),
+        picker_document: None,
     };
     if !h.dialogs.ask(question, OnYes::ExternalScriptWarningOff) {
         return Err(HostError::Error(WARNING_OFF_NEEDS_A_PERSON.into()));

@@ -76,11 +76,11 @@ impl GraphicStyle {
     }
 }
 
-pub(crate) fn default_graphic_styles() -> Vec<GraphicStyle> {
+pub(crate) fn default_graphic_styles(mode: crate::ColorMode) -> Vec<GraphicStyle> {
     use vectorcraft_color::{Color, Paint};
     let solid = |hex| Paint::solid(Color::from_hex(hex).unwrap_or(Color::BLACK));
     [
-        GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, Appearance::default_art()),
+        GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, Appearance::default_art_for_mode(mode)),
         GraphicStyle::new("Black Outline", Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)),
         GraphicStyle::new("Heavy Ink", Appearance::basic(solid("#1b1464"), Paint::solid(Color::BLACK), 4.0)),
         GraphicStyle::new("Sunshine", Appearance::basic(solid("#fbb03b"), solid("#f15a24"), 2.0)),

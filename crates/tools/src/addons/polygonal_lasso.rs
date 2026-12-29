@@ -169,6 +169,15 @@ impl Tool for PolygonalLassoTool {
     fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
         Some(self.mesh.selection())
     }
+    fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
+        self.mesh.keep(picked);
+    }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.mesh.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.mesh.set_joins_selection(join);
+    }
 
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {
@@ -179,10 +188,13 @@ impl Tool for PolygonalLassoTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = self.mesh.overlays(cx, &|id| cx.selection.contains(id));
-        let mut line = self.vertices.clone();
-        line.extend(self.hover.filter(|_| !self.vertices.is_empty()));
-        if line.len() >= 2 {
-            out.push(Overlay::Path { path: crate::xform::polygon(&line, false), color: [0x40, 0x40, 0x40], width: 1.0, dashed: true });
+        let hover = self.hover.filter(|_| !self.vertices.is_empty());
+        if self.vertices.len() >= 2 || hover.is_some() {
+            let mut path = crate::xform::polygon(&self.vertices, false);
+            if let Some(p) = hover {
+                path.line_to(p);
+            }
+            out.push(Overlay::Path { path, color: [0x40, 0x40, 0x40], width: 1.0, dashed: true });
         }
         out
     }

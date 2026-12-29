@@ -1,6 +1,6 @@
 use super::convert::made_up;
 use super::importer::{CSS_PX_PER_IN, PT_PER_IN};
-use super::{Affine, Arc, FromStr, HashSet, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
+use super::{Affine, Arc, FromStr, HashSet, Importer, LayerColor, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
 use crate::ImportSizing;
 use craft_svg::tree::usvg;
 use std::collections::HashMap;
@@ -166,6 +166,85 @@ impl RootUnits {
     }
 }
 
+/// The name of the layer that holds the root element's `background-color`.
+const BACKGROUND: &str = "Background";
+
+/// [`BACKGROUND`], numbered when one of `layers`, a sublayer in them (the groups `marked` too, which
+/// [`promote_sublayers`] makes sublayers) or the layer one of `guides` names has that name: a guide
+/// goes to the first layer of its name.
+fn background_name(layers: &[Arc<Node>], marked: &HashSet<NodeId>, guides: &[SavedGuide]) -> String {
+    fn add<'a>(layers: &'a [Arc<Node>], marked: &HashSet<NodeId>, taken: &mut HashSet<&'a str>) {
+        for l in layers.iter().filter(|l| l.is_layer() || marked.contains(&l.id)) {
+            taken.extend(l.name.as_deref());
+            add(l.children().map_or(&[], Vec::as_slice), marked, taken);
+        }
+    }
+    let mut taken: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
+    add(layers, marked, &mut taken);
+    let mut name = BACKGROUND.to_string();
+    let mut n = 2;
+    while taken.contains(name.as_str()) {
+        name = format!("{BACKGROUND} {n}");
+        n += 1;
+    }
+    name
+}
+
+/// Add a layer below those of `im`'s document for the root's `background`, under transform `ts`.
+/// The layer's id; `None` when there is no background.
+pub(super) fn add_background(im: &mut Importer, background: Option<Background>, ts: Affine, guides: &[SavedGuide]) -> Option<NodeId> {
+    let path = im.path(background?.path, ts)?;
+    let id = im.alloc_id()?;
+    let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
+    let name = background_name(&im.doc.layers, &im.sublayer_groups, guides);
+    let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
+    if let Some(ch) = l.children_mut() {
+        ch.push(Arc::new(path));
+    }
+    im.doc.layers.insert(0, Arc::new(l));
+    Some(id)
+}
+
+/// What usvg makes of the root element's `background-color`.
+#[derive(Clone, Copy)]
+pub(super) struct Background<'g> {
+    /// The path it paints the color with.
+    path: &'g usvg::Path,
+    /// The group usvg makes of the art of a root set to isolate blending, above that path. A root
+    /// isolates its background along with its art, so that art still blends with the color.
+    pub(super) root: Option<&'g usvg::Group>,
+}
+
+/// The root element's [`Background`], and the art above it: usvg puts its path first in `top`, the
+/// group of the root's art. None for a transparent color, which shows nothing. All of `top` when
+/// the root has no such color: a path of the file's own can come first too.
+pub(super) fn root_background<'g>(
+    xml: &roxmltree::Document,
+    top: &'g usvg::Group,
+) -> Result<(Option<Background<'g>>, &'g [usvg::Node]), crate::SvgError> {
+    let all = top.children();
+    let Some((usvg::Node::Path(path), art)) = all.split_first() else { return Ok((None, all)) };
+    if !path.id().is_empty() || path.stroke().is_some() {
+        return Ok((None, all));
+    }
+    // usvg resolves the cascade, and which values are colors, on a root without any art.
+    let style = super::prepass::root_style(xml, |name| matches!(name, "background-color" | "isolation"))?;
+    let color = xml.root_element().attribute("background-color").map(crate::xml_escape).unwrap_or_default();
+    if style.is_empty() && color.is_empty() {
+        return Ok((None, all));
+    }
+    let probe = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" background-color="{color}" style="{style}"/>"#);
+    let probe = usvg::Tree::from_str(&probe, &usvg::Options::default()).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+    // With a color, all is in one group, after the color's path.
+    let [usvg::Node::Group(probe)] = probe.root().children() else { return Ok((None, all)) };
+    let [usvg::Node::Path(_), root @ ..] = probe.children() else { return Ok((None, all)) };
+    let root = match (root, art) {
+        ([usvg::Node::Group(probed)], [usvg::Node::Group(root)]) if probed.isolate() => Some(&**root),
+        _ => None,
+    };
+    Ok((path.fill().is_some_and(|f| f.opacity().get() > 0.0).then_some(Background { path, root }), art))
+}
+
 /// Root user units → viewport coordinates, including the root element's own transform.
 /// A transform on a child art group belongs to the artwork, not to root metadata.
 pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing: ImportSizing) -> Result<Affine, crate::SvgError> {
@@ -173,7 +252,8 @@ pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing:
     ROOT_MAPPINGS.set(ROOT_MAPPINGS.get() + 1);
     let root = xml.root_element();
     let viewport = root_viewport(root, tree.size());
-    let style = super::prepass::root_geometry_style(xml)?;
+    // Only the declarations that place root coordinates.
+    let style = super::prepass::root_style(xml, |name| matches!(name, "transform" | "transform-origin" | "font" | "font-size"))?;
     if root.attribute("transform").is_none() && style.is_empty() {
         return Ok(viewport);
     }
@@ -458,9 +538,10 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
 
 /// Give `doc` the units and guides of [`saved_settings`]: an artboard guide goes to the first
 /// artboard (the file holds one), and a guide goes on the first layer, depth first, named as its
-/// layer was, else on the default layer. The layers are walked once to index their names and once
-/// to attach the guides, however many guides there are.
-pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides): (Option<Unit>, Vec<SavedGuide>)) {
+/// layer was, else on the default layer of the file's own: the topmost one, not `background` (the
+/// layer of [`add_background`]), when all of them are hidden. The layers are walked once to index
+/// their names and once to attach the guides, however many guides there are.
+pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides): (Option<Unit>, Vec<SavedGuide>), background: Option<NodeId>) {
     if let Some(u) = units {
         doc.units = u;
     }
@@ -470,7 +551,8 @@ pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides
     let board = doc.artboards.first().map(|a| a.id);
     let mut layers = HashMap::new();
     index_layer_names(&doc.layers, &mut layers);
-    let home = doc.default_layer().unwrap_or_else(|| doc.add_layer(None));
+    let own = doc.default_layer().filter(|id| Some(*id) != background).or_else(|| doc.layers.last().map(|l| l.id));
+    let home = own.unwrap_or_else(|| doc.add_layer(None));
     let mut by_layer: HashMap<NodeId, Vec<Arc<Node>>> = HashMap::new();
     for g in guides {
         let layer = g.layer.as_deref().and_then(|name| layers.get(name).copied()).unwrap_or(home);
@@ -573,7 +655,7 @@ mod tests {
         let guides: Vec<_> =
             (0..GUIDES).map(|i| guide(Some(if i % 2 == 0 { format!("L{}", i % LAYERS) } else { "Inner".into() }), i as f64)).collect();
         LAYER_VISITS.set(0);
-        apply_settings(&mut doc, (None, guides));
+        apply_settings(&mut doc, (None, guides), None);
         let visits = LAYER_VISITS.get();
         assert!(visits <= 2 * total, "{visits} layer visits for {total} layers and {GUIDES} guides");
         let all = doc.ruler_guides();

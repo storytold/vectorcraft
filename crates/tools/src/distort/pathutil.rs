@@ -28,6 +28,11 @@ pub fn fraction_at(sp: &SubPath, seg: usize, t: f64) -> f64 {
 pub fn eval_fraction_side(sp: &SubPath, f: f64, incoming: Option<bool>) -> Option<(Point, Vec2)> {
     let l = seg_lengths(sp);
     let total: f64 = l.iter().sum();
+    eval_fraction_side_measured(sp, f, incoming, &l, total)
+}
+
+/// Evaluate with the segment lengths and total already measured for this subpath.
+pub(super) fn eval_fraction_side_measured(sp: &SubPath, f: f64, incoming: Option<bool>, l: &[f64], total: f64) -> Option<(Point, Vec2)> {
     if l.is_empty() {
         return sp.anchors.first().map(|a| (a.p, Vec2::new(1.0, 0.0)));
     }

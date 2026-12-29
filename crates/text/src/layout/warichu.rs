@@ -1,6 +1,7 @@
 use vectorcraft_doc::{CharStyle, TextKind, TextObject, WarichuAlign};
 
 use super::SGlyph;
+use super::vertical::in_whole;
 use crate::shape::Wari;
 
 /// What [`warichu`] reads from a glyph's character style ([`CharStyle::warichu`] and Warichu
@@ -140,7 +141,7 @@ impl WariStyle {
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
 ///
 /// `text` is the plain text the glyphs' bytes index; the Line Breaking Options count its characters.
-pub(super) fn warichu(g: &mut [SGlyph], text: &str, (vertical, whole): (bool, bool), style: impl Fn(&SGlyph) -> WariStyle) {
+pub(super) fn warichu(g: &mut [SGlyph], text: &str, (vertical, whole): (bool, Option<f64>), style: impl Fn(&SGlyph) -> WariStyle) {
     let styles: Vec<WariStyle> = g.iter().map(&style).collect();
     let member =
         |i: usize| g.get(i).is_some_and(|gl| !matches!(gl.ch, '\u{2028}' | '\t') && gl.tcy.is_none()) && styles.get(i).is_some_and(|s| s.marked);
@@ -268,7 +269,7 @@ impl Splits<'_> {
 /// With `whole` (System Layout on or Fractional Widths off) the block's length is a whole number
 /// of points, at least one, as each character's advance is ([`super::whole_character_widths`]).
 /// `text` is the plain text the glyphs' bytes index.
-fn place_block(g: &mut [SGlyph], text: &str, s: &WariStyle, (vertical, whole): (bool, bool)) {
+fn place_block(g: &mut [SGlyph], text: &str, s: &WariStyle, (vertical, whole): (bool, Option<f64>)) {
     let Some(first) = g.first() else { return };
     let start = first.byte;
     let ic = first.face.ideographic_centre();
@@ -306,7 +307,10 @@ fn place_block(g: &mut [SGlyph], text: &str, s: &WariStyle, (vertical, whole): (
     // caret and the selection.
     let length = |r: &std::ops::Range<usize>| widths.get(r.clone()).map_or(0.0, |w| w.iter().sum::<f64>());
     let block = rows.iter().map(length).fold(0.0, f64::max);
-    let block = if whole && block.is_finite() && block > 0.0 { block.round().max(1.0) } else { block };
+    let block = match whole {
+        Some(unit) if block.is_finite() && block > 0.0 => in_whole(block, unit).max(unit),
+        _ => block,
+    };
     let em = s.size;
     let gap = if s.gap.is_finite() { s.gap.clamp(0.0, vectorcraft_doc::MAX_COORD) } else { 0.0 };
     let count = rows.len();
@@ -374,12 +378,9 @@ fn place_block(g: &mut [SGlyph], text: &str, s: &WariStyle, (vertical, whole): (
     let (_, after) = sides(clusters.last());
     let finite = |v: f64| {
         if !v.is_finite() {
-            0.0
-        } else if whole {
-            v.round().max(0.0)
-        } else {
-            v.max(0.0)
+            return 0.0;
         }
+        whole.map_or(v, |unit| in_whole(v, unit)).max(0.0)
     };
     let (before, after) = (finite(before), finite(after));
     let rtl = !vertical && g.first().is_some_and(|gl| gl.level.is_rtl());

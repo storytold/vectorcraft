@@ -17,6 +17,8 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 pub const DECIMALS: u8 = 7;
 const KEY: &str = "data-vc-source-node";
 pub(crate) const PATH_KEY: &str = "data-vc-source-path";
+/// The object whose opacity a filter's group shows, for an object with effects written as filters.
+pub(crate) const OPACITY_KEY: &str = "data-vc-source-opacity";
 pub(crate) const MAX_CLASSES: usize = 128;
 const MAX_CLASS_BYTES: usize = 256;
 const MAX_PATH_ELEMENTS: usize = 60_000;
@@ -55,9 +57,10 @@ impl SourceAttribute {
         }
     }
 
-    fn owner(self, element: Node<'_, '_>) -> Option<NodeId> {
+    fn owner(self, element: Node<'_, '_>, filtered: &HashSet<NodeId>) -> Option<NodeId> {
         match self {
-            Self::Id | Self::Class | Self::Opacity => key(element),
+            Self::Id | Self::Class => key(element),
+            Self::Opacity => opacity_owner(element, filtered),
             Self::D if element.tag_name().name() == "path" => key(element).or_else(|| path_owner(element)),
             Self::D => None,
         }
@@ -147,7 +150,7 @@ pub struct SourceOpacityEdit {
 }
 
 impl SourceOpacityEdit {
-    /// The marked element must show its object's native opacity.
+    /// The element that holds the object's opacity must show the native value.
     pub fn matches_native(&self, opacity: f32) -> bool {
         opacity_attribute(opacity) == self.original
     }
@@ -176,9 +179,10 @@ pub fn check_opacity_projection(source: &str, patches: &[SourcePatch]) -> Result
         return Ok(());
     }
     let document = parse(source)?;
+    let filtered = filtered_objects(&document);
     let mut seen = HashSet::new();
     for element in document.descendants().filter(|node| node.is_element()) {
-        let Some(id) = key(element) else { continue };
+        let Some(id) = opacity_owner(element, &filtered) else { continue };
         if seen.contains(&id) {
             return Err("An opacity edit no longer identifies one SVG object".into());
         }
@@ -224,6 +228,21 @@ fn key(node: Node<'_, '_>) -> Option<NodeId> {
     node.attribute(KEY)?.parse().ok().map(NodeId)
 }
 
+fn opacity_key(node: Node<'_, '_>) -> Option<NodeId> {
+    node.attribute(OPACITY_KEY)?.parse().ok().map(NodeId)
+}
+
+/// The objects whose opacity is on the group of a filter around them.
+fn filtered_objects(document: &Document<'_>) -> HashSet<NodeId> {
+    document.descendants().filter_map(opacity_key).collect()
+}
+
+/// The object whose opacity `node` shows: its filter's group for one of the `filtered` objects
+/// ([`filtered_objects`]), else the element that identifies the object.
+fn opacity_owner(node: Node<'_, '_>, filtered: &HashSet<NodeId>) -> Option<NodeId> {
+    opacity_key(node).or_else(|| key(node).filter(|id| !filtered.contains(id)))
+}
+
 fn path_owner(node: Node<'_, '_>) -> Option<NodeId> {
     if node.tag_name().name() != "path" || node.attribute(PATH_KEY) != Some("true") || node.attribute(KEY).is_some() {
         return None;
@@ -256,9 +275,12 @@ fn payload_text(node: Node<'_, '_>, include_space: bool) -> Vec<(usize, String)>
     runs
 }
 
-fn other_attrs<'a, 'input>(node: Node<'a, 'input>, identity: bool, path: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
+fn other_attrs<'a, 'input>(node: Node<'a, 'input>, identity: bool, path: bool, opacity: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
     node.attributes()
-        .filter(|a| a.namespace().is_some() || !(identity && matches!(a.name(), "id" | "class" | "opacity") || path && a.name() == "d"))
+        .filter(|a| {
+            a.namespace().is_some()
+                || !(identity && matches!(a.name(), "id" | "class") || path && a.name() == "d" || opacity && a.name() == "opacity")
+        })
         .map(|a| ((a.namespace(), a.name()), a.value()))
         .collect()
 }
@@ -458,9 +480,14 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
     }
     let mut keys = HashMap::new();
     let mut paths = HashMap::new();
+    let mut opacities = HashMap::new();
+    let filtered = filtered_objects(&old);
     for n in old.descendants().filter(|n| n.is_element()) {
         if let Some(key) = key(n) {
             *keys.entry(key).or_insert(0_u32) += 1;
+        }
+        if let Some(owner) = opacity_owner(n, &filtered) {
+            *opacities.entry(owner).or_insert(0_u32) += 1;
         }
         if let Some(owner) = path_owner(n) {
             *paths.entry(owner).or_insert(0_u32) += 1;
@@ -478,13 +505,15 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
         let edit_key = key(a).filter(|id| keys.get(id) == Some(&1));
         let geometry_key = path_owner(a).filter(|id| keys.get(id) == Some(&1) && paths.get(id) == Some(&1));
         let path_key = edit_key.or(geometry_key);
+        let opacity_key = opacity_owner(a, &filtered).filter(|id| opacities.get(id) == Some(&1));
         let parent = a.parent_element().and_then(|parent| parents.get(&parent.id())).copied();
         let include_space = parent.is_some_and(|(_, include_space)| include_space) || matches!(a.tag_name().name(), "text" | "tspan" | "textPath");
         if a.tag_name() != b.tag_name()
             || parent.map(|(id, _)| id) != b.parent_element().map(|parent| parent.id())
             || a.attribute(KEY) != b.attribute(KEY)
             || payload_text(a, include_space) != payload_text(b, include_space)
-            || other_attrs(a, edit_key.is_some(), path_key.is_some()) != other_attrs(b, edit_key.is_some(), path_key.is_some())
+            || other_attrs(a, edit_key.is_some(), path_key.is_some(), opacity_key.is_some())
+                != other_attrs(b, edit_key.is_some(), path_key.is_some(), opacity_key.is_some())
         {
             return Err("SVG Source can edit the ID, classes, opacity, and path data on existing objects".into());
         }
@@ -494,7 +523,7 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
         {
             return Err("SVG element IDs must be unique".into());
         }
-        let Some(node) = path_key else { continue };
+        let Some(node) = path_key.or(opacity_key) else { continue };
         let different = |name| (a.attribute(name) != b.attribute(name)).then(|| b.attribute(name).unwrap_or_default());
         let id = edit_key.and_then(|_| different("id")).map(str::to_owned);
         if id.as_ref().is_some_and(|id| !id.is_empty() && !valid_id(id)) {
@@ -510,7 +539,7 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
         if class.as_ref().is_some_and(|classes| classes.iter().any(|class| !valid_class_token(class))) {
             return Err("SVG Source classes must use characters that SVG export can preserve".into());
         }
-        let opacity = if edit_key.is_some() && a.attribute("opacity") != b.attribute("opacity") {
+        let opacity = if opacity_key.is_some() && a.attribute("opacity") != b.attribute("opacity") {
             let original = parse_opacity(a.attribute("opacity"))?;
             let value = parse_opacity(b.attribute("opacity"))?;
             // A native opacity just below 1 may project as opacity="1". Removing its attribute
@@ -606,11 +635,12 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
         return Err("The recorded SVG Source edit repeats a target attribute".into());
     }
     let document = parse(source)?;
+    let filtered = filtered_objects(&document);
     let mut seen = HashSet::new();
     let mut replacements = Vec::new();
     for element in document.descendants().filter(|node| node.is_element()) {
         for attribute in [SourceAttribute::Id, SourceAttribute::Class, SourceAttribute::D, SourceAttribute::Opacity] {
-            let Some(target) = attribute.owner(element).map(|node| (node, attribute)) else { continue };
+            let Some(target) = attribute.owner(element, &filtered).map(|node| (node, attribute)) else { continue };
             let Some(patch) = pending.get(&target) else { continue };
             let name = attribute.name();
             if !seen.insert(target) {
@@ -817,6 +847,38 @@ mod tests {
         }
         assert!(changes(SOURCE, &SOURCE.replace("<svg ", "<svg opacity=\"0.5\" ")).is_err());
         assert!(changes(SOURCE, &SOURCE.replace("id=\"mark\"", "id=\"mark\" style=\"opacity:0.5\"")).is_err());
+    }
+
+    /// An object with effects shows its opacity on the group of its outermost filter, the only
+    /// element that takes an opacity edit; its other attributes stay on the element inside.
+    #[test]
+    fn a_filtered_objects_opacity_is_edited_on_its_filter_group() {
+        let original = SOURCE
+            .replace("<path", r#"<g filter="url(#f)" data-vc-source-opacity="42"><g filter="url(#g)"><path"#)
+            .replace("</svg>", "</g></g></svg>");
+        let marker = r#"data-vc-source-opacity="42""#;
+        let faded = original.replace(marker, &format!(r#"{marker} opacity="25%""#)).replace("mark", "icon");
+        let edits = changes_with_ids(&original, &faded).unwrap();
+        let [edit] = edits.edits.as_slice() else { panic!("expected one edited object") };
+        assert_eq!((edit.node, edit.id.as_deref()), (NodeId(42), Some("icon")));
+        let opacity = edit.opacity.as_ref().unwrap();
+        assert!(opacity.value == 0.25 && opacity.matches_native(1.0) && !opacity.matches_native(0.5));
+        // A replay writes the opacity on the same group.
+        let replayed = replay_draft(&original, &edits.patches).unwrap();
+        let projected = original.replace("<g filter=\"url(#f)\"", "<g opacity=\"0.25\" filter=\"url(#f)\"").replace("mark", "icon");
+        assert_eq!(replayed, projected);
+        assert!(check_opacity_projection(&projected, &edits.patches).is_ok());
+        assert!(check_opacity_projection(&original, &edits.patches).is_err());
+        // Neither the element inside nor an inner filter's group takes one.
+        assert!(changes(&original, &original.replace("id=\"mark\"", "id=\"mark\" opacity=\"0.5\"")).is_err());
+        assert!(changes(&original, &original.replace("url(#g)\"", "url(#g)\" opacity=\"0.5\"")).is_err());
+        // The marker, the filter and the group's other attributes stay as they are.
+        for other in [original.replace("opacity=\"42\"", "opacity=\"43\""), original.replace("url(#f)\"", "url(#f)\" id=\"new\"")] {
+            assert!(changes(&original, &other).is_err(), "{other}");
+        }
+        // Two groups for one object are ambiguous.
+        let twice = original.replace("</svg>", &format!("<g {marker}/></svg>"));
+        assert!(changes(&twice, &twice.replacen(marker, &format!(r#"{marker} opacity="0.5""#), 1)).is_err());
     }
 
     #[test]

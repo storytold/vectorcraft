@@ -1,24 +1,23 @@
+use std::sync::Arc;
+
 use craft::behavior::CanvasView;
-use craft::behavior::{IconId, Mixed};
-use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::i18n::WordSet as _;
-use craft::theme::{Srgba, Variant};
 use craft::ui::bars::BarEdge;
-use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{CanvasControlWords, TaskBar, TaskBarGrip, TaskBarHang};
-use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, Trigger};
-use craft::ui::display::Text;
+use craft::ui::contract::{Bind, Gap};
 use craft::ui::menu::PanelRow;
-use craft::ui::popover::Popover;
-use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::text::TextKind;
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{NodeKind, TextObject};
+use vectorcraft_text::TextLayout;
 
 use super::{Ui, VectorcraftApp, json};
+use members::Picked;
+
+pub(crate) mod members;
 
 /// A memo of a check on the selection, kept for the document's `(uid, revision)`.
 type Memo = Option<((u64, u64), bool)>;
@@ -39,6 +38,10 @@ pub(crate) struct Offer {
     pub fonts: bool,
     /// The Smooth tool's Fidelity.
     pub fidelity: Option<f64>,
+    /// The Free Transform tool's mode and whether its Constrain is on.
+    pub transform: Option<(String, bool)>,
+    /// The kind of dimension the Dimension tool draws.
+    pub dimension: Option<String>,
     /// The document points the bar hangs under: the corners of the selection, the picked artboards or the active
     /// artboard, or the canvas's center on a blank canvas out of view.
     pub anchor: Vec<Point>,
@@ -61,7 +64,7 @@ fn picked_artboards_bounds(app: &VectorcraftApp) -> Option<Rect> {
 
 /// The Type tools whose Contextual Task Bar shows the text formatting controls. The Touch Type
 /// tool has no bar: its own handles take the place of one.
-pub(super) const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
+pub(crate) const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
 
 /// Whether every selected object is a type object, with no anchors picked out.
 fn only_type_selected(app: &VectorcraftApp) -> bool {
@@ -74,8 +77,7 @@ fn only_type_selected(app: &VectorcraftApp) -> bool {
 
 /// Whether a selection tool is in use with something selected.
 fn selection_tool_with_selection(app: &VectorcraftApp) -> bool {
-    matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
-        && app.session.active().is_some_and(|st| !st.selection.is_empty())
+    vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id()) && app.session.active().is_some_and(|st| !st.selection.is_empty())
 }
 
 /// The basic shape tools whose Contextual Task Bar shows Edit Path, Fill, Stroke and the selected
@@ -118,6 +120,45 @@ fn smooth_tool_on_paths(app: &VectorcraftApp, memo: &mut Memo) -> bool {
     found
 }
 
+/// The Free Transform, Dimension or Objects on Path tool in use with something selected, whose Contextual Task Bar shows
+/// the tool's own options. The Dimension tool has no bar between its clicks, where one could cover the next point, and
+/// the Objects on Path tool has one only for its groups, since with other art its next click is on a path nearby.
+fn options_tool(app: &VectorcraftApp) -> Option<&'static str> {
+    let selected = app.session.active().is_some_and(|st| !st.selection.is_empty());
+    match app.session.tool_id() {
+        "freeTransform" if selected => Some("freeTransform"),
+        "dimension" if selected && !app.session.tool_busy() => Some("dimension"),
+        "objectsOnPath" if crate::panels::properties::objects_on_path_detachable(app).is_some() => Some("objectsOnPath"),
+        _ => None,
+    }
+}
+
+/// The Contextual Task Bar's items with a tool of [`options_tool`]: Free Transform's Constrain and modes, the kind of
+/// dimension with Tool Options…, or Objects on Path's Tool Options… with Detach and Expand for its groups.
+fn options_tool_items(app: &VectorcraftApp, tool: &'static str, items: &mut Vec<Action>) {
+    let tool_options = || (tl!("Tool Options…"), "settings", "tool.options", json!({ "tool": tool }));
+    match tool {
+        "freeTransform" => {
+            items.push((tl!("Constrain"), "link", TASK_BAR_CONSTRAIN, json!({})));
+            items.push((tl!("Transform Mode"), "dc-free-transform", TASK_BAR_TRANSFORM_MODE, json!({})));
+        }
+        "dimension" => {
+            items.push((tl!("Dimension Type"), "", TASK_BAR_DIMENSION_TYPE, json!({})));
+            items.push(tool_options());
+        }
+        _ => {
+            items.push(tool_options());
+            // Detach takes the object chosen with its Select/Move widget off the path, so it waits for one.
+            if crate::panels::properties::objects_on_path_detachable(app) == Some(true) {
+                items.push((tl!("Detach"), "dc-objects-on-path-detach", "object.objectsOnPath.detach", json!({})));
+            }
+            if crate::menus::enabled(app, "object.objectsOnPath.expand") {
+                items.push((tl!("Expand"), "dc-objects-on-path-expand", "object.objectsOnPath.expand", json!({})));
+            }
+        }
+    }
+}
+
 /// Whether the selection holds images together with other objects, for which the bar offers Make
 /// Clipping Mask: at least one selected object is an image and at least one is not (a selected id
 /// with no object counts as not an image). The walk stops once it has seen both. The answer is kept
@@ -148,7 +189,7 @@ fn blank_canvas(app: &VectorcraftApp) -> bool {
     fn no_art(nodes: &[std::sync::Arc<vectorcraft_doc::Node>]) -> bool {
         nodes.iter().all(|n| n.is_guide() || (n.is_layer() && n.children().is_none_or(|c| no_art(c))))
     }
-    matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
+    vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id())
         && app.session.active().is_some_and(|st| st.selection.is_empty() && no_art(&st.doc.layers))
 }
 
@@ -179,20 +220,110 @@ fn forward_caret_after_return(layout: &vectorcraft_text::TextLayout, text: &str,
         && layout.line_of(end - 1) != layout.line_of(end)
 }
 
-/// Selection highlight quads from a task bar's already-laid-out text, kept in the existing character-quads cache.
-fn laid_out_character_quads(
-    app: &mut VectorcraftApp,
-    key: (u64, u64, NodeId),
-    range: (usize, usize),
-    layout: &vectorcraft_text::TextLayout,
+/// Bounds of complete selection quads or caret segments in page space. Like the Type tool's
+/// highlight and caret, each piece is visible only if every point projects.
+fn text_bounds_on_page<const N: usize>(
+    pieces: impl IntoIterator<Item = [Point; N]>,
     xf: craft_geom::Affine,
-    vertical: bool,
-) -> Vec<[Point; 4]> {
-    let (uid, revision, id) = key;
-    let (a, b) = range;
-    let quads = vectorcraft_text::selection_quads(layout, a, b).into_iter().map(|q| q.map(|p| xf * p)).collect::<Vec<_>>();
-    app.canvas.character_quads = Some(((uid, revision, id, a, b), (quads.clone(), vertical)));
-    quads
+    projection: Option<craft_geom::Homography>,
+) -> Option<Rect> {
+    let page = |point| {
+        let point = xf * point;
+        match projection {
+            Some(projection) => projection.apply(point),
+            None => Some(point),
+        }
+    };
+    pieces
+        .into_iter()
+        .filter_map(|piece| {
+            let mut points = piece.into_iter();
+            let first = page(points.next()?)?;
+            points.try_fold(Rect::from_points(first, first), |bounds, point| Some(bounds.union_pt(page(point)?)))
+        })
+        .reduce(Rect::union)
+}
+
+/// Prefer the layout shared with the Type tool. Keep one fallback for later ranges in the same cache scope.
+fn task_bar_text_layout(text: &TextObject, fallback: &mut Option<(TextObject, Arc<TextLayout>)>) -> Arc<TextLayout> {
+    if let Some(layout) = vectorcraft_text::shared_layout(text) {
+        return layout;
+    }
+    if let Some((cached, layout)) = fallback.as_ref()
+        && cached == text
+    {
+        return layout.clone();
+    }
+    let layout = Arc::new(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text));
+    *fallback = Some((text.clone(), layout.clone()));
+    layout
+}
+
+fn text_selection_bounds(
+    node: &vectorcraft_doc::Node,
+    text: &TextObject,
+    layout: &TextLayout,
+    (start, end, caret): (usize, usize, usize),
+) -> Option<Rect> {
+    let projection = if matches!(text.kind, TextKind::Point) { node.projection() } else { None };
+    if !matches!(text.kind, TextKind::OnPath { .. }) {
+        let plain = text.plain_text();
+        if forward_caret_after_return(layout, &plain, start, end, caret) {
+            let (top, bottom) = vectorcraft_text::caret_position(layout, caret);
+            return text_bounds_on_page([[top, bottom]], text.xf, projection);
+        }
+        if selection_spans_text_lines(layout, start, end)
+            && let Some(active) = caret_character(&plain, start, end, caret)
+            && let Some(bounds) = text_bounds_on_page(
+                vectorcraft_text::selection_quads(layout, active.start, active.end),
+                text.xf,
+                projection,
+            )
+        {
+            return Some(bounds);
+        }
+    }
+    text_bounds_on_page(vectorcraft_text::selection_quads(layout, start, end), text.xf, projection)
+}
+
+/// The selected characters, or the active end of a multiline selection, while the Type tool edits it.
+fn selected_text_anchor(app: &mut VectorcraftApp) -> Option<Rect> {
+    let (id, start, end) = crate::panels::character::text_editing_shown(app)?;
+    if start >= end {
+        return None;
+    }
+    let caret = app
+        .session
+        .tool_options()
+        .get("caret")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(end)
+        .clamp(start, end);
+    let st = app.session.active()?;
+    let node = st.doc.node(id)?;
+    let NodeKind::Text(text) = &node.kind else { return None };
+    let key = (st.uid, st.revision, id, vectorcraft_text::layout_inputs());
+    let slot = &mut app.canvas.task_bar_text_anchor;
+    if slot.as_ref().is_some_and(|cache| cache.key != key || cache.snapshot.as_ptr() != Arc::as_ptr(&st.doc)) {
+        *slot = None;
+    }
+    let cache = slot.get_or_insert_with(|| crate::caches::TaskBarTextAnchorCache {
+        key,
+        snapshot: Arc::downgrade(&st.doc),
+        bounds: None,
+        fallback_layout: None,
+    });
+    let range = (start, end, caret);
+    if let Some((cached, bounds)) = cache.bounds
+        && cached == range
+    {
+        return bounds;
+    }
+    let layout = task_bar_text_layout(text, &mut cache.fallback_layout);
+    let bounds = text_selection_bounds(node, text, &layout, range);
+    cache.bounds = Some((range, bounds));
+    bounds
 }
 
 /// The document points the bar hangs under (the framework hangs it under the lowest of their corners on screen,
@@ -210,64 +341,9 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
     }
     if !on_artboards
         && app.ui.task_bar_follows_text_selection
-        && let Some((id, start, end)) = crate::panels::character::text_editing_shown(app).filter(|(_, start, end)| end > start)
-        && let Some(st) = app.session.active()
+        && let Some(bounds) = selected_text_anchor(app)
     {
-        let caret = app.session.tool_options().get("caret").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(end);
-        let on_path = st.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(&t.kind, TextKind::OnPath { .. })));
-        let key = (st.uid, st.revision, id, start, end, caret);
-        let points = if let Some((cached, points)) = &app.canvas.task_bar_text_anchor
-            && *cached == key
-        {
-            points.clone()
-        } else {
-            let points = if on_path {
-                super::alternates_bar::character_quads(app, id, (start, end))
-                    .map(|(quads, _)| quads.into_iter().flatten().collect::<Vec<_>>())
-                    .filter(|points| !points.is_empty())
-                    .unwrap_or_default()
-            } else {
-                app.session
-                    .active()
-                    .and_then(|st| {
-                        let NodeKind::Text(tx) = &st.doc.node(id)?.kind else { return None };
-                        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx);
-                        let text = tx.plain_text();
-                        let xf = tx.xf;
-                        let vertical = tx.vertical;
-                        let cache_key = (st.uid, st.revision, id);
-                        Some((layout, text, xf, vertical, cache_key))
-                    })
-                    .map(|(layout, text, xf, vertical, cache_key)| {
-                        let all = laid_out_character_quads(app, cache_key, (start, end), &layout, xf, vertical);
-                        if forward_caret_after_return(&layout, &text, start, end, caret) {
-                            let (top, bottom) = vectorcraft_text::caret_position(&layout, caret);
-                            return [xf * top, xf * bottom].to_vec();
-                        }
-                        let chosen = if selection_spans_text_lines(&layout, start, end) {
-                            let range = caret_character(&text, start, end, caret).unwrap_or(start..end);
-                            let active = laid_out_character_quads(app, cache_key, (range.start, range.end), &layout, xf, vertical);
-                            if active.is_empty() { all } else { active }
-                        } else {
-                            all
-                        };
-                        chosen.into_iter().flatten().collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            };
-            app.canvas.task_bar_text_anchor = Some((key, points.clone()));
-            points
-        };
-        if !points.is_empty() {
-            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for p in points {
-                x0 = x0.min(p.x);
-                y0 = y0.min(p.y);
-                x1 = x1.max(p.x);
-                y1 = y1.max(p.y);
-            }
-            return corners(Rect::new(x0, y0, x1, y1));
-        }
+        return corners(bounds);
     }
     let bounds = if on_artboards { picked_artboards_bounds(app) } else { app.selection_bounds() };
     bounds.map(corners).unwrap_or_default()
@@ -295,7 +371,10 @@ fn task_bar_shows_type(app: &VectorcraftApp) -> bool {
 /// Properties for a live rectangle, rounded rectangle, ellipse, polygon or star; with nothing selected, or
 /// any other selection, those tools show no bar. While the Smooth tool has a path it can smooth
 /// selected, the bar shows the tool's Fidelity field and Tool Options…; with no such path it shows
-/// no bar. Selected type also shows the font family, font style and Font Size controls before its Fill.
+/// no bar. With something selected, the Free Transform tool's bar shows Constrain and the tool's modes, the
+/// Dimension tool's the kind of dimension and Tool Options…, and the Objects on Path tool's Tool Options… with
+/// Detach and Expand for its groups ([`options_tool`]). Selected type also shows the font family, font style
+/// and Font Size controls before its Fill.
 /// While a Type tool edits type, or has type selected, the bar shows only those controls and the Fill.
 /// On a blank canvas, a document with no artwork and a selection tool in use, it offers Draw (Pencil)
 /// and Place Image. More › Bar Actions turns each action and chip off; the bar leaves out the ones
@@ -313,7 +392,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // The Smooth tool with a path to smooth offers its option, Fidelity, as the same help page
     // describes for the Smooth tool, and Tool Options… for its dialog.
     let smoothing = smooth_tool_on_paths(app, smooth_memo);
-    if !(on_artboards || typing || blank || shaping || smoothing || selection_tool_with_selection(app)) {
+    // The Free Transform, Dimension and Objects on Path tools offer their options too, as the same help page describes.
+    let options_tool = options_tool(app);
+    if !(on_artboards || typing || blank || shaping || smoothing || options_tool.is_some() || selection_tool_with_selection(app)) {
         return None;
     }
     // Selected type has the font controls too, as the help page describes
@@ -371,6 +452,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // The Fidelity field, then Tool Options… for the dialog that shows it with its slider.
         items.push((tl!("Fidelity:"), "", TASK_BAR_FIDELITY, none()));
         items.push((tl!("Tool Options…"), "settings", "tool.options", json!({"tool": "smooth"})));
+    } else if let Some(tool) = options_tool {
+        options_tool_items(app, tool, &mut items);
     } else if !typing {
         // The selection tools' object actions. A Type tool's bar leaves them out, Create Outlines
         // and the type conversions included.
@@ -380,7 +463,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         if n == 1 && is_image {
             items.push((tl!("Image Trace"), "image", TASK_BAR_IMAGE_TRACE, none()));
             items.push((tl!("Crop Image"), "dc-pf-crop", "ui.cropImage", none()));
-            items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            if crate::menus::enabled(app, crate::addons::image::REMOVE_BACKGROUND) {
+                items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            }
             items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
             // A linked image also offers Embed, Relink and Edit Original, and an embedded image Relink, as the help
             // page describes (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
@@ -394,7 +479,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // With the Direct Selection tool, a path selected whole offers its anchor points' actions
         // too, as the reference app's bar does for any path that tool selects (same page), and Edit
         // Path, which only switches to that tool, is left out (#4469).
-        let direct = app.session.tool_id() == "directSelection";
+        // The Shared Points tool, which edits anchors as Direct Selection does, offers the same.
+        let direct = matches!(app.session.tool_id(), "directSelection" | vectorcraft_tools::shared::ID);
         if anchors {
             items.push((tl!("Remove Anchor Points"), "pen-tool-delete", "path.removeAnchors", none()));
             items.push((tl!("Connect"), "dc-join", "path.join", none()));
@@ -479,9 +565,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // The selected objects' Fill, Stroke, Recolor Artwork (when they have colours to recolour) and
     // Lock (a basic shape's properties instead), left out with the Artboard tool and on a blank
     // canvas, which have no selected objects. A Type tool's bar has the Fill alone. A basic shape
-    // tool's bar has the Fill, the Stroke and a live shape's Shape Properties. The Smooth tool's bar
-    // has none of them.
-    let objects = !on_artboards && !blank && !smoothing;
+    // tool's bar has the Fill, the Stroke and a live shape's Shape Properties. The bars of the Smooth,
+    // Free Transform, Dimension and Objects on Path tools have none of them.
+    let objects = !on_artboards && !blank && !smoothing && options_tool.is_none();
     let chips: Vec<Chip> = [
         (objects, Chip::Fill),
         (objects && !typing, Chip::Stroke),
@@ -507,7 +593,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     }));
     let chips = chips.into_iter().filter(|c| is_shown(Some(c.id(shape.is_some())))).collect();
     let fidelity = if smoothing { app.session.tool_options()["fidelity"].as_f64() } else { None };
-    Some(Offer { actions: items, listed, chips, fonts, fidelity, anchor: vec![], shape })
+    let transform = options_tool.and_then(|_| crate::free_transform::options(app));
+    let dimension = (options_tool == Some("dimension")).then(|| app.session.tool_options()["mode"].as_str().unwrap_or("linear").to_owned());
+    Some(Offer { actions: items, listed, chips, fonts, fidelity, transform, dimension, anchor: vec![], shape })
 }
 
 /// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
@@ -587,18 +675,56 @@ pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'sta
         .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
 }
 
+/// The layer a press in this pass hit, found before the bar shows: a bar that returns covers its new place at once.
+pub(crate) fn pressed_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
+    let at = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())?;
+    ctx.layer_id_at(at)
+}
+
+/// Places the bar's layer among the other layers of its order, in each pass that shows it. A bar whose canvas is drawn in
+/// one of them, the `host` (a floating document window), stays right above it, and a press on the bar brings both to the
+/// front. Any other bar goes below all of them in the pass it `appeared` in, for the first time or again. The other layers
+/// keep the order that presses and the app's own raises give them in this pass. The window in `pressed`
+/// ([`pressed_layer`]) goes to the front although the bar that appeared covers the press.
+pub(crate) fn place_among_windows(ctx: &egui::Context, bar: egui::LayerId, host: egui::LayerId, appeared: bool, pressed: Option<egui::LayerId>) {
+    if appeared
+        && let Some(window) = pressed.filter(|&layer| layer.order == bar.order && layer != bar)
+        && pressed_layer(ctx) == Some(bar)
+    {
+        ctx.move_to_top(window);
+    }
+    // egui puts the sublayers set in a pass right above their parent once it has sorted that pass's raises. Raising the
+    // windows here instead would undo the raise of a single one, and would show one that closes in this pass again.
+    if host.order == bar.order {
+        if pressed == Some(bar) {
+            ctx.move_to_top(host);
+        }
+        ctx.set_sublayer(host, bar);
+        return;
+    }
+    if !appeared {
+        return;
+    }
+    let windows: Vec<_> =
+        ctx.memory(|m| m.layer_ids().filter(|&layer| layer != bar && layer.order == bar.order && m.areas().parent_layer(layer).is_none()).collect());
+    for window in windows {
+        ctx.set_sublayer(bar, window);
+    }
+}
+
 /// The Contextual Task Bar: a floating pill under the selection with the most likely next actions
 /// ([`offered`]). Its grip drags it anywhere on the canvas; unpinned it keeps that offset as it follows the
 /// selection, pinned it stays put ([`super::bar_place::KeyedPlace`]). More Options › Bar Actions turns each action
 /// and chip the bar offers on or off ([`TASK_BAR_ACTIONS`], [`TASK_BAR_CHIPS`]); with every one of them off, the
-/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen.
-pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen, or `None`
+/// when the canvas has no room for the bar.
+pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let words = bar_words(app.ui_language(), "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
-    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space))
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space, appeared))
 }
 
 /// The Contextual Task Bar of [`task_bar`], in a scope with the bar's words.
-fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let offer = offered(app)?;
     let key = (app.session.active()?.uid, false);
     let mut local = app.ui.task_bar_place.for_key(key);
@@ -611,12 +737,13 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         paint_popover && offer.chips.contains(&Chip::Fill),
         paint_popover && offer.chips.contains(&Chip::Stroke),
     );
-    let has_shape = offer.shape.is_some();
-    let mut run: Option<(&'static str, serde_json::Value)> = None;
-    // Whether Alt was held for the click that set `run`.
-    let mut alt = false;
-    let mut show_swatches = false;
+    // What the members show, read once for the runs of the bar's body in this pass.
+    let members = members::Shown::of(app, ui.ctx(), &offer, paints);
+    let mut picked: Vec<Picked> = Vec::new();
     let area = super::bar_area(app, ui, space.view.rect);
+    // The layer the bar is drawn in. A bar without room for its rows only runs its body to measure it.
+    let mut layer = None;
+    let pressed = pressed_layer(ui.ctx());
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
@@ -624,93 +751,29 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, area, |ui, _| {
-            for (label, icon, cmd, params) in &offer.actions {
-                if *cmd == TASK_BAR_FIDELITY {
-                    // The Smooth tool's Fidelity, labeled, sets the tool's option once a typed or stepped value is
-                    // committed; Escape leaves the option as it was.
-                    if let Some(v) = offer.fidelity {
-                        Text::new(*label).show(ui);
-                        let events = crate::dialogs::freehand::fidelity_field(ui, "task-bar-fidelity", v, "smooth");
-                        if let Some(x) = events.committed().and_then(|typed| typed.to_owned()).filter(|x| *x != v) {
-                            run = Some(("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": x}})));
-                        }
-                    }
-                } else if icon_only(cmd) {
-                    // Convert to Corner and to Smooth show their icon alone, named by their label, as production's did.
-                    if IconButton::new(IconSpec::svg(IconId::new(icon))).label(*label).show(ui).clicked() {
-                        run = Some((*cmd, params.clone()));
-                    }
-                } else {
-                    let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).show(ui);
-                    if button.clicked() {
-                        run = Some((*cmd, params.clone()));
-                        alt = button.mods.alt;
-                    }
-                }
+            if !craft::ui::runtime::measure::active(ui.ctx()) {
+                layer = Some(ui.layer_id());
             }
-            // Type's font family, font style and Font Size, which act as the Character panel's do: on the
-            // characters a Type tool selects, else on the selected type.
-            if offer.fonts {
-                crate::panels::character::task_bar(app, ui);
-            }
-            for chip in &offer.chips {
-                match chip {
-                    Chip::Fill | Chip::Stroke => {
-                        let stroke = *chip == Chip::Stroke;
-                        let (paint, mixed) = if stroke { (&paints.1, paints.3) } else { (&paints.0, paints.2) };
-                        if paint_popover {
-                            crate::panels::paint_chip_for(app, ui, stroke, paint, mixed, true);
-                            continue;
-                        }
-                        let display = crate::panels::color::indicator_paint(app, paint);
-                        let value = if mixed { Mixed::Mixed } else { Mixed::Same(crate::paint_preview::well_paint(&display, &|_| None)) };
-                        // The fallback is unused: without the popover a click never switches the paint to Solid.
-                        let chip = PaintChip::new(chip.label(has_shape), Bind::given(value), Srgba::BLACK)
-                            .popover(false)
-                            .ring(stroke)
-                            .chip_size(PaintChipSize::Compact)
-                            .selected(app.session.fill_active != stroke)
-                            .show(ui);
-                        if chip.clicked.is_some() {
-                            app.session.fill_active = !stroke;
-                            show_swatches = true;
-                        }
-                    }
-                    Chip::Recolor => {
-                        if IconButton::new(IconSpec::svg(IconId::new("palette"))).label(tl!("Recolor Artwork")).show(ui).clicked() {
-                            run = Some(("ui.recolorDialog", json!({})));
-                        }
-                    }
-                    Chip::Lock => {
-                        if let Some(shape) = &offer.shape
-                            && let NodeKind::Path { live: Some(live), .. } = &shape.kind
-                        {
-                            // The shape's properties in a popover that stays open while its fields and its
-                            // Corner dropdown are used; the popover keeps its own open state.
-                            let props = IconButton::new(IconSpec::svg(IconId::new("shapes"))).label(tl!("Shape Properties")).show(ui);
-                            let _ = Popover::new(tl!("Shape Properties"), Bind::kept())
-                                .overlay(|overlay| overlay.opened_by(&props.response, Trigger::Click))
-                                .show(ui, |ui, _| crate::panels::transform::live_shape_rows(app, ui, shape, live, true));
-                        } else {
-                            // The Lock button is off in isolation mode, as Object › Lock › Selection is. Its tip
-                            // names the key Object › Lock › Selection has on this platform, as the menus write it.
-                            let label = match crate::menus::shortcut_of(app, "object.lock") {
-                                Some(chord) => format!("{} ({})", tl!("Lock"), chord.display(crate::keymap::platform())),
-                                None => tl!("Lock").to_string(),
-                            };
-                            let lock = IconButton::new(IconSpec::svg(IconId::new("lock")))
-                                .label(label)
-                                .enabled(crate::menus::enabled(app, "object.lock"))
-                                .show(ui);
-                            if lock.clicked() {
-                                run = Some(("object.lock", json!({})));
-                            }
-                        }
-                    }
-                }
-            }
+            members::show(app, ui, &offer, &members, &mut picked);
         });
-    let (rect, hide) = (shown.output.rect, shown.output.hide);
+    // A bar that lost its room still runs its body while it fades out, at the size it had. The half point allows for the
+    // rounding of the bar's own rect.
+    let rect = shown.output.rect;
+    let layer = layer.filter(|_| area.is_positive() && rect.height() <= area.height() + 0.5);
+    if let Some(layer) = layer {
+        place_among_windows(ui.ctx(), layer, ui.layer_id(), appeared, pressed);
+    }
+    let mut run: Option<(&'static str, serde_json::Value)> = None;
+    // Whether Alt was held for the click that set `run`.
+    let mut alt = false;
+    let mut show_swatches = false;
+    for pick in picked {
+        match pick {
+            Picked::Run(cmd, params, held) => (run, alt) = (Some((cmd, params)), held),
+            Picked::Swatches => show_swatches = true,
+        }
+    }
+    let hide = shown.output.hide;
     if local != before {
         app.ui.task_bar_place.set(key, local);
     }
@@ -723,7 +786,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         && app.ui.open_panel.as_deref() != Some("swatches")
         && let Err(e) = app.run("window.panel.activate", json!({ "panel": "swatches" }))
     {
-        app.ui.status = e;
+        app.status(e);
     }
     match run {
         // Embed embeds the selected linked image or placed document, as Properties' Embed does.
@@ -748,7 +811,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         Some((c, p)) => crate::menus::invoke(app, c, p),
         None => {}
     }
-    Some(rect)
+    layer.map(|_| rect)
 }
 
 /// The controls the Contextual Task Bar shows after its actions: the Fill and Stroke chips,
@@ -790,7 +853,7 @@ impl Chip {
 /// (`window.taskBar.actions {action, visible?}`): each action's id, the command its button runs and
 /// the `tool` that command names, if any. An action that is off stays out of the bar, and More
 /// Options does not list it either; turning one off changes only the bar. Every action starts on.
-pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 41] = [
+pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 48] = [
     ("imageTrace", TASK_BAR_IMAGE_TRACE, None),
     ("cropImage", "ui.cropImage", None),
     ("removeBackground", crate::addons::image::REMOVE_BACKGROUND, None),
@@ -828,6 +891,13 @@ pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 41] = [
     ("placeImage", "file.place", None),
     ("fidelity", TASK_BAR_FIDELITY, None),
     ("smoothToolOptions", "tool.options", Some("smooth")),
+    ("constrain", TASK_BAR_CONSTRAIN, None),
+    ("transformMode", TASK_BAR_TRANSFORM_MODE, None),
+    ("dimensionType", TASK_BAR_DIMENSION_TYPE, None),
+    ("dimensionToolOptions", "tool.options", Some("dimension")),
+    ("objectsOnPathToolOptions", "tool.options", Some("objectsOnPath")),
+    ("detachFromPath", "object.objectsOnPath.detach", None),
+    ("expandObjectsOnPath", "object.objectsOnPath.expand", None),
     ("resizeArtboard", TASK_BAR_ARTBOARD_OPTIONS, None),
     ("duplicateArtboards", TASK_BAR_DUPLICATE_ARTBOARDS, None),
     ("rearrangeArtboards", TASK_BAR_REARRANGE_ARTBOARDS, None),
@@ -921,6 +991,9 @@ fn link_items(app: &VectorcraftApp, id: u64, linked: bool, items: &mut Vec<Actio
                 if can_relink {
                     items.push(relink());
                 }
+                if !action.enabled(app, id) {
+                    continue;
+                }
                 ("external-link", "links.editOriginal")
             }
             LinkAction::Unembed => continue,
@@ -943,6 +1016,15 @@ fn center_on_path_items(app: &VectorcraftApp, items: &mut Vec<Action>) {
 
 /// The Contextual Task Bar's Fidelity field with the Smooth tool.
 const TASK_BAR_FIDELITY: &str = "taskBar.fidelity";
+
+/// The Contextual Task Bar's Constrain button with the Free Transform tool.
+const TASK_BAR_CONSTRAIN: &str = "taskBar.constrain";
+
+/// The Contextual Task Bar's Free Transform, Perspective Distort and Free Distort buttons with the Free Transform tool.
+const TASK_BAR_TRANSFORM_MODE: &str = "taskBar.transformMode";
+
+/// The Contextual Task Bar's Linear, Angular and Radial choice with the Dimension tool.
+const TASK_BAR_DIMENSION_TYPE: &str = "taskBar.dimensionType";
 
 /// The Contextual Task Bar's Embed button for a linked image or placed document.
 const TASK_BAR_EMBED: &str = "taskBar.embed";
@@ -1026,6 +1108,96 @@ mod tests {
                 !forward_caret_after_return(&layout, text, 0, ordinary_end, ordinary_end),
                 "ordinary multiline content does not take the return-caret route"
             );
+        }
+    }
+
+    #[test]
+    fn a_stationary_text_range_refreshes_after_layout_inputs_change() {
+        use super::{VectorcraftApp, json, selected_text_anchor};
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "one two"})).unwrap()["id"].as_u64().unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        assert!(selected_text_anchor(&mut app).is_some(), "the selected word has an anchor");
+
+        // Model a cached miss, as when the requested font supplied no geometry before a layout change.
+        let cache = app.canvas.task_bar_text_anchor.as_mut().unwrap();
+        let previous = cache.key;
+        let (range, bounds) = cache.bounds.as_mut().unwrap();
+        let range = *range;
+        *bounds = None;
+        vectorcraft_text::hyphen::change_language_packs(|| {});
+        assert!(selected_text_anchor(&mut app).is_some(), "the same selection gets fresh geometry");
+        let cache = app.canvas.task_bar_text_anchor.as_ref().unwrap();
+        assert_eq!((cache.key.0, cache.key.1, cache.key.2), (previous.0, previous.1, previous.2));
+        assert_eq!(cache.bounds.unwrap().0, range);
+        assert_ne!(cache.key.3, previous.3, "the real layout inputs invalidated the cache");
+    }
+
+    #[test]
+    fn fallback_layout_is_reused_for_the_same_text() {
+        use std::sync::Arc;
+        use vectorcraft_doc::TextObject;
+
+        let first = TextObject::point(Point::ZERO, "task bar unshared range fixture", Default::default());
+        let next = TextObject::point(Point::ZERO, "changed task bar fixture", Default::default());
+        let mut fallback = None;
+        let first_layout = super::task_bar_text_layout(&first, &mut fallback);
+        assert!(fallback.is_some(), "the unshared fixture uses the fallback");
+        let again = super::task_bar_text_layout(&first, &mut fallback);
+        assert!(Arc::ptr_eq(&first_layout, &again));
+        let next_layout = super::task_bar_text_layout(&next, &mut fallback);
+        assert!(!Arc::ptr_eq(&first_layout, &next_layout));
+    }
+
+    #[test]
+    fn text_bounds_drop_a_partial_quad_or_caret_at_the_projection_horizon() {
+        use craft_geom::{Affine, Homography};
+
+        let projection = Homography::from_array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]).unwrap();
+        let horizon = Point::new(-1.0, 22.0);
+        let visible = Point::new(0.0, 20.0);
+        assert!(projection.apply(horizon).is_none());
+        assert!(projection.apply(visible).is_some());
+
+        let partial_quad = [visible, Point::new(1.0, 20.0), Point::new(1.0, 22.0), horizon];
+        let visible_quad = [Point::ZERO, Point::new(1.0, 0.0), Point::new(1.0, 2.0), Point::new(0.0, 2.0)];
+        assert_eq!(super::text_bounds_on_page([partial_quad], Affine::IDENTITY, Some(projection)), None);
+        assert_eq!(super::text_bounds_on_page([[visible, horizon]], Affine::IDENTITY, Some(projection)), None);
+        assert_eq!(
+            super::text_bounds_on_page([partial_quad, visible_quad], Affine::IDENTITY, Some(projection)),
+            Some(Rect::new(0.0, 0.0, 0.5, 2.0)),
+            "only the complete visible quad contributes to the anchor"
+        );
+    }
+
+    #[test]
+    fn point_text_anchor_projects_selected_characters_and_a_return_caret() {
+        use vectorcraft_doc::{Node, NodeId, NodeKind, PerspectiveAttachment, TextObject};
+
+        let text = TextObject::point(Point::new(60.0, 80.0), "one\ntwo", Default::default());
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        let xf = text.xf;
+        let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let mut view = PerspectiveAttachment::new("left", 0.0);
+        view.projection = Some([1.0, 0.0, 20.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        node.extras_mut().perspective = Some(Box::new(view));
+        let projection = node.projection().unwrap();
+        let selected = vectorcraft_text::selection_quads(&layout, 0, 3).into_iter().flatten().collect::<Vec<_>>();
+        let (top, bottom) = vectorcraft_text::caret_position(&layout, 4);
+        let NodeKind::Text(text) = &node.kind else { unreachable!() };
+        let bounds = |points: Vec<Point>| {
+            let mut points = points.into_iter();
+            let first = points.next().unwrap();
+            points.fold(Rect::from_points(first, first), Rect::union_pt)
+        };
+        for (end, points) in [(3, selected), (4, vec![top, bottom])] {
+            let flat = bounds(points.iter().map(|point| xf * *point).collect());
+            let expected = bounds(points.into_iter().map(|point| projection.apply(xf * point).unwrap()).collect());
+            assert_ne!(flat, expected, "the perspective fixture must move the anchor");
+            assert_eq!(super::text_selection_bounds(&node, text, &layout, (0, end, end)), Some(expected));
         }
     }
 }

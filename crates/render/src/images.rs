@@ -11,7 +11,7 @@
 //! beyond that, except ones still held elsewhere (a render context drawing them): dropping those
 //! would free nothing and decode them again on the next request.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 use vectorcraft_doc::ImageBlob;
@@ -60,6 +60,15 @@ pub fn installed_memory() -> Option<u64> {
     physical_memory()
 }
 
+/// Lets one image take more memory on a computer with more of it ([`vectorcraft_doc::follow_memory`]
+/// with [`installed_memory`]), and lets a file of any size be read while there is free memory for it
+/// ([`vectorcraft_doc::source::follow_free_memory`]). The desktop app and the command line tool call it as
+/// they start.
+pub fn follow_installed_memory() {
+    vectorcraft_doc::follow_memory(installed_memory);
+    vectorcraft_doc::source::follow_free_memory(crate::free_memory::free_memory);
+}
+
 /// Installed memory in bytes (`MemTotal` in `/proc/meminfo`), or the memory limit of the process's
 /// cgroups where that is lower.
 #[cfg(target_os = "linux")]
@@ -82,7 +91,7 @@ pub fn physical_memory() -> Option<u64> {
 /// (`/..`) gives the limit of its mount point alone. `read` reads a file; a file that can't be read, or that holds
 /// `max`, sets no limit.
 #[cfg(any(target_os = "linux", test))]
-fn cgroup_limit(cgroups: &str, mounts: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+pub(crate) fn cgroup_limit(cgroups: &str, mounts: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
     let mut lowest: Option<u64> = None;
     for line in cgroups.lines() {
         let mut fields = line.splitn(3, ':');
@@ -227,6 +236,26 @@ pub(crate) struct ImageKey {
     pub tile: Option<(u16, u16)>,
     /// Drawn under the images of this hash on its pixel grid ([`stacked`]; 0 = none).
     pub stack: u64,
+    /// `mip` and `tile` count the pixels of the file, of an image whose other entries hold it at reduced
+    /// size ([`crate::paint::decode_tiles`]).
+    pub own_grid: bool,
+}
+
+impl ImageKey {
+    /// A hash that names the key without keeping what it refers to alive.
+    /// An embedded conversion is identified by its CMS and profile, regardless of generation.
+    pub(crate) fn id(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        if let Some(source) = &self.source {
+            let key = Self { luts: (0, self.luts.1), source: None, ..self.clone() };
+            key.hash(&mut hasher);
+            source.registry_key().hash(&mut hasher);
+        } else {
+            self.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
 /// A blob's content key and whether it holds CMYK inks, worked out once per blob allocation, and
@@ -242,6 +271,8 @@ struct Entry {
     pm: Arc<Pixmap>,
     /// [`ImageStore::tick`] of the last request.
     used: u64,
+    /// [`ImageKey::id`] of its key.
+    id: u64,
 }
 
 /// Decoded images within a byte budget (see the module docs).
@@ -262,10 +293,14 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// How many notes have been added to `undecodable` ([`undecodable_images_noted`]).
+    noted: u64,
     /// Whether the decoded pixels of a single colorized image, by their key, are black and white
     /// once colorized ([`bilevel`]): found by the renderer that decoded them, read by every
     /// renderer, the canvas's quick fill too, which only draws kept pixels.
     bilevel: HashMap<ImageKey, bool>,
+    /// The windows of tiles read from files that frames hold ([`Self::note_window`]).
+    windows: Vec<Weak<Pixmap>>,
 }
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
@@ -282,7 +317,9 @@ impl ImageStore {
             added: 0,
             ids: HashMap::new(),
             undecodable: HashMap::new(),
+            noted: 0,
             bilevel: HashMap::new(),
+            windows: Vec::new(),
         }
     }
 
@@ -304,6 +341,7 @@ impl ImageStore {
         }
         if !self.undecodable.contains_key(&content) {
             self.added += 1;
+            self.noted += 1;
             self.undecodable.insert(content, false);
         }
     }
@@ -331,13 +369,17 @@ impl ImageStore {
         self.tick += 1;
         let e = self.entries.get_mut(key)?;
         e.used = self.tick;
+        note_taken(key, &e.pm);
         Some(e.pm.clone())
     }
 
     /// The pixels of `key` without marking them used: a shrunk copy is drawn instead, so the full
     /// image may be dropped first.
     pub(crate) fn peek(&self, key: &ImageKey) -> Option<Arc<Pixmap>> {
-        self.entries.get(key).map(|e| e.pm.clone())
+        self.entries.get(key).map(|e| {
+            note_taken(key, &e.pm);
+            e.pm.clone()
+        })
     }
 
     /// Drop `key`'s pixels, as the budget drops the least recently used.
@@ -355,11 +397,14 @@ impl ImageStore {
         let tick = self.tick;
         if let Some(e) = self.entries.get_mut(&key) {
             e.used = tick;
+            note_taken(&key, &e.pm);
             return e.pm.clone();
         }
+        note_taken(&key, &pm);
         self.bytes += pixmap_bytes(&pm);
         self.added += 1;
-        self.entries.insert(key, Entry { pm: pm.clone(), used: tick });
+        let id = key.id();
+        self.entries.insert(key, Entry { pm: pm.clone(), used: tick, id });
         self.evict();
         pm
     }
@@ -394,10 +439,57 @@ impl ImageStore {
         }
     }
 
-    /// Bytes of the entries someone besides the store holds (images being painted): eviction can't
-    /// free them.
+    /// Bytes of the entries someone besides the store holds (images being painted) and of the windows
+    /// of tiles that frames hold: eviction can't free them.
     pub(crate) fn pinned_bytes(&self) -> usize {
-        self.entries.values().filter(|e| Arc::strong_count(&e.pm) > 1).map(|e| pixmap_bytes(&e.pm)).sum()
+        #[cfg(test)]
+        PINNED_SCANS.set(PINNED_SCANS.get() + 1);
+        let entries: usize = self.entries.values().filter(|e| Arc::strong_count(&e.pm) > 1).map(|e| pixmap_bytes(&e.pm)).sum();
+        entries + self.windows.iter().filter_map(Weak::upgrade).map(|pm| pixmap_bytes(&pm)).sum::<usize>()
+    }
+
+    /// Count `pm`, a window put together from the tiles of an image, among the [`Self::pinned_bytes`]
+    /// while a frame holds it.
+    pub(crate) fn note_window(&mut self, pm: &Arc<Pixmap>) {
+        self.windows.retain(|held| held.strong_count() > 0);
+        let window = Arc::downgrade(pm);
+        RASTERS.with_borrow_mut(|rasters| {
+            if let Some(raster) = rasters.last_mut() {
+                raster.windows.retain(|held| held.strong_count() > 0);
+                raster.windows.push(window.clone());
+            }
+        });
+        self.windows.push(window);
+    }
+
+    /// Note in each raster being drawn on this thread ([`RasterRoom`]) that there was no room for an
+    /// image in it while `pinned` bytes ([`Self::pinned_bytes`]) were held. `room` gives the room
+    /// beside a number of pinned bytes.
+    pub(crate) fn note_refused(&self, pinned: u64, room: impl Fn(u64) -> u64) {
+        RASTERS.with_borrow_mut(|rasters| {
+            if rasters.is_empty() {
+                return;
+            }
+            // The bytes each raster took itself.
+            let mut taken = vec![0; rasters.len()];
+            for (key, e) in self.entries.iter().filter(|(_, e)| Arc::strong_count(&e.pm) > 1) {
+                if let Some(raster) = rasters.iter().rposition(|r| r.taken.contains(key)) {
+                    taken[raster] += pixmap_bytes(&e.pm) as u64;
+                }
+            }
+            // A raster also lets go of the images that the rasters drawn inside it took.
+            let mut own = 0;
+            for (raster, bytes) in rasters.iter_mut().zip(taken).rev() {
+                own += bytes + raster.windows.iter().filter_map(Weak::upgrade).map(|pm| pixmap_bytes(&pm) as u64).sum::<u64>();
+                let room = room(pinned.saturating_sub(own));
+                raster.room = Some(raster.room.map_or(room, |least| least.min(room)));
+            }
+        });
+    }
+
+    /// Whether the store holds pixels whose key has one of `ids` ([`ImageKey::id`]), in order.
+    pub(crate) fn holds_any(&self, ids: &[u64]) -> bool {
+        !ids.is_empty() && self.entries.values().any(|e| ids.binary_search(&e.id).is_ok())
     }
 
     pub(crate) fn set_budget(&mut self, budget: usize) {
@@ -431,6 +523,89 @@ impl ImageStore {
     }
 }
 
+/// What a raster being drawn took from the store, and the room it was refused.
+#[derive(Default)]
+struct RasterImages {
+    /// The images it took that nothing else held: its render context holds them until it is done.
+    taken: HashSet<ImageKey>,
+    /// Tracks the tile windows made by this raster.
+    windows: Vec<Weak<Pixmap>>,
+    /// The least room, in bytes, there was beside the images other draws hold when an image in it
+    /// was refused.
+    room: Option<u64>,
+    /// The fewest bytes a decode refused for lack of free memory needs.
+    memory_needed: Option<u64>,
+}
+
+thread_local! {
+    /// The rasters being drawn on this thread ([`RasterRoom`]), the outermost first.
+    static RASTERS: std::cell::RefCell<Vec<RasterImages>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has added up the bytes of the store's pinned entries.
+    pub(crate) static PINNED_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Note that the innermost raster being drawn on this thread takes `pm`, the pixels of `key`,
+/// unless something else holds them already.
+fn note_taken(key: &ImageKey, pm: &Arc<Pixmap>) {
+    RASTERS.with_borrow_mut(|rasters| {
+        if let Some(raster) = rasters.last_mut()
+            && Arc::strong_count(pm) == 1
+            && !raster.taken.contains(key)
+        {
+            raster.taken.insert(key.clone());
+        }
+    });
+}
+
+/// Finds the room a raster kept in a cache had for the images it left out. It covers the draw of the
+/// raster until its render context is dropped. The store is read only when an image is refused.
+#[must_use]
+pub(crate) struct RasterRoom(());
+
+impl RasterRoom {
+    pub(crate) fn start() -> Self {
+        RASTERS.with_borrow_mut(|rasters| rasters.push(RasterImages::default()));
+        Self(())
+    }
+
+    /// The least room there was for an image refused in the raster, `None` when none was. The
+    /// raster's own images don't count as taking room: it lets go of them when it is done.
+    pub(crate) fn least(&self) -> Option<u64> {
+        RASTERS.with_borrow(|rasters| rasters.last().and_then(|r| r.room))
+    }
+
+    /// Record the bytes a refused decode needs in each active raster.
+    pub(crate) fn note_memory_refused(bytes: u64) {
+        RASTERS.with_borrow_mut(|rasters| {
+            for raster in rasters {
+                raster.memory_needed = Some(raster.memory_needed.map_or(bytes, |least| least.min(bytes)));
+            }
+        });
+    }
+
+    /// The fewest bytes a decode refused for lack of free memory needs.
+    pub(crate) fn memory_needed(&self) -> Option<u64> {
+        RASTERS.with_borrow(|rasters| rasters.last().and_then(|r| r.memory_needed))
+    }
+}
+
+impl Drop for RasterRoom {
+    fn drop(&mut self) {
+        RASTERS.with_borrow_mut(|rasters| {
+            rasters.pop();
+        });
+    }
+}
+
+/// Whether a raster that [`RasterRoom`] covers is being drawn on this thread.
+pub(crate) fn drawing_raster() -> bool {
+    RASTERS.with_borrow(|rasters| !rasters.is_empty())
+}
+
 static STORE: LazyLock<Mutex<ImageStore>> = LazyLock::new(|| Mutex::new(ImageStore::new(default_budget())));
 
 /// The process's image store (still usable after a panic elsewhere while it was locked: every
@@ -454,18 +629,22 @@ pub fn image_cache_bytes() -> usize {
 /// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
 /// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
 /// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
-/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
-/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
-/// out: pixels larger than the budget are never kept.
+/// beside the pixels being drawn now. It also returns false for pixels the store doesn't hold when
+/// `img` and its copy as premultiplied RGBA don't both fit there. The store then drops the least
+/// recently used entries beyond its budget, as it does whenever a renderer adds pixels, and returns
+/// false when that leaves `img` out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
-    if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height()) {
+    if lut.is_some() || crate::paint::within_allowance(img.width(), img.height(), 1).is_err() {
         return false;
     }
     let kept = store().get(&key);
     let size = match kept {
         Some(pm) => (pm.width(), pm.height()),
         None => {
+            if !crate::paint::pixmap_fits(&img) {
+                return false;
+            }
             let Some(pm) = crate::paint::decoded_pixmap(img) else { return false };
             let size = (pm.width(), pm.height());
             if !store().keep(key, Arc::new(pm)) {
@@ -483,6 +662,36 @@ pub fn image_cached(blob: &ImageBlob) -> bool {
     // The key first: working it out takes the store's lock too.
     let (key, _, _) = crate::blobs::blob_key(blob);
     store().peek(&key).is_some()
+}
+
+/// Whether a renderer can decode `blob`, as far as the process has found out by decoding it: `None`
+/// when it hasn't tried, or had no room for the pixels when it did. Nothing is decoded.
+pub fn image_known_decodable(blob: &ImageBlob) -> Option<bool> {
+    let id = blob_id(blob);
+    if id.size.is_some() || image_cached(blob) {
+        return Some(true);
+    }
+    store().is_undecodable(&id.content).then_some(false)
+}
+
+/// How many times the process has found that an image can't be decoded: it changes whenever
+/// [`image_known_decodable`] starts to answer false for an image.
+pub fn undecodable_images_noted() -> u64 {
+    store().noted
+}
+
+/// Returns false only when the store knows `blob` can't be decoded. A decode is attempted only when
+/// [`image_known_decodable`] can't tell, and the store keeps any decoded pixels. A temporary shortage
+/// of room for the pixels leaves the result unknown and returns true. A failure is not counted in
+/// [`decode_failures`](crate::decode_failures), as nothing was drawn.
+pub fn image_decodable(blob: &ImageBlob) -> bool {
+    if let Some(decodes) = image_known_decodable(blob) {
+        return decodes;
+    }
+    let failures = crate::paint::DecodeMark::now();
+    let _ = crate::blobs::blob_pixmap(blob, false);
+    failures.restore();
+    image_known_decodable(blob) != Some(false)
 }
 
 /// `blob`'s content key and kind, hashed and sniffed once per blob allocation.
@@ -599,12 +808,12 @@ pub(crate) fn crop(pm: &Pixmap, x: u32, y: u32, w: u32, h: u32) -> Option<Pixmap
     (data.len() == w * h as usize).then(|| Pixmap::from_parts(data, w as u16, h as u16))
 }
 
-/// `src` copied into `dst` with its top left at (`x`, `y`), as far as `dst` reaches.
-pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
+/// `src` from its pixel (`left`, `top`) copied into `dst` at (`x`, `y`), as far as `dst` reaches.
+pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, (left, top): (usize, usize), (x, y): (usize, usize)) {
     let (dw, sw) = (usize::from(dst.width()), usize::from(src.width()));
     let dst_rows = dst.data_mut().chunks_exact_mut(dw).skip(y);
-    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw)) {
-        let row = to.get_mut(x..).unwrap_or_default();
+    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw).skip(top)) {
+        let (row, from) = (to.get_mut(x..).unwrap_or_default(), from.get(left..).unwrap_or_default());
         let n = row.len().min(from.len());
         if let (Some(to), Some(from)) = (row.get_mut(..n), from.get(..n)) {
             to.copy_from_slice(from);
@@ -616,6 +825,8 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
 thread_local! {
     /// Pixels allocated when assembling a complete retained tile window on this thread.
     pub(crate) static KEPT_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pixels allocated for the parts of images drawn from tiles on this thread.
+    pub(crate) static WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static CROP_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TINT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -772,7 +983,8 @@ pub(crate) fn opaque_stencil_bilevel(pm: &Pixmap) -> bool {
     pm.data().iter().all(|px| px.a == 255 && bilevel_pixel(*px))
 }
 
-fn bilevel_pixel(px: PremulRgba8) -> bool {
+/// Whether colorizing covers all of pixel `px` or none of it ([`coverage`]).
+pub(crate) fn bilevel_pixel(px: PremulRgba8) -> bool {
     !(0.5..=254.5).contains(&coverage(px))
 }
 
@@ -884,7 +1096,7 @@ pub(crate) fn magnified(m: craft_geom::Affine) -> bool {
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel
 /// of the halved image still covers at most one device pixel each way, at most down to one pixel.
-pub(crate) fn mip_level(m: craft_geom::Affine, w: u16, h: u16) -> u8 {
+pub(crate) fn mip_level(m: craft_geom::Affine, w: u32, h: u32) -> u8 {
     let [a, b, c, d, _, _] = m.as_coeffs();
     // The largest stretch of the linear part (its greater singular value).
     let (p, q) = (a * a + b * b + c * c + d * d, a * d - b * c);
@@ -893,7 +1105,7 @@ pub(crate) fn mip_level(m: craft_geom::Affine, w: u16, h: u16) -> u8 {
         return 0;
     }
     // Halvings until the longer side is one pixel: ⌈log₂ side⌉.
-    let most = (u32::BITS - (u32::from(w.max(h).max(1)) - 1).leading_zeros()) as u8;
+    let most = (u32::BITS - (w.max(h).max(1) - 1).leading_zeros()) as u8;
     ((-s.log2()).floor().clamp(0.0, 15.0) as u8).min(most)
 }
 
@@ -914,6 +1126,7 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
         }
     }
 
@@ -933,6 +1146,45 @@ mod tests {
         s.set_budget(400);
         assert!(s.peek(&key("b")).is_none() && s.peek(&key("c")).is_some(), "now b goes first");
         assert_eq!(s.bytes(), 400);
+    }
+
+    /// An image that [`image_decodable`] has no room to decode is taken to decode, and is neither
+    /// counted nor named as one that a draw left out.
+    #[test]
+    fn asking_whether_an_image_decodes_names_no_failure() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(7, 5, image::Rgba([64, 9, 177, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let before = crate::decode_failures();
+        assert!(crate::with_decode_room(0, || image_decodable(&blob)));
+        assert!(!crate::DecodeFailures::since(before).any());
+        crate::paint::add_decode_failures(1);
+        let failed = crate::DecodeFailures::since(before);
+        assert!(failed.any() && !failed.no_room_for(&blob));
+    }
+
+    /// An image refused in a raster drawn inside another: each raster notes the room beside the
+    /// images that it doesn't hold itself, so that neither is made again for letting go of its own.
+    #[test]
+    fn a_raster_does_not_count_its_own_images_as_taking_room() {
+        // 10×10 pixmaps: 400 bytes each.
+        let pixels = || Arc::new(Pixmap::new(10, 10));
+        let mut s = ImageStore::new(usize::MAX);
+        let elsewhere = s.insert(key("elsewhere"), pixels());
+        let outer = RasterRoom::start();
+        let in_outer = [s.insert(key("a"), pixels()), s.get(&key("elsewhere")).unwrap()];
+        let inner = RasterRoom::start();
+        let in_inner = [s.insert(key("b"), pixels()), s.peek(&key("a")).unwrap()];
+        assert_eq!(inner.least(), None, "nothing was refused yet");
+        assert_eq!(s.pinned_bytes(), 1200);
+        s.note_refused(1200, |pinned| 2000 - pinned);
+        assert_eq!(inner.least(), Some(1200), "beside a and elsewhere");
+        drop((inner, in_inner));
+        assert_eq!(outer.least(), Some(1600), "beside elsewhere");
+        drop((outer, in_outer, elsewhere));
+        assert_eq!(s.pinned_bytes(), 0);
     }
 
     /// Pixels kept for a first frame are dropped at once when the budget has no room for them,
@@ -1141,6 +1393,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The room for an image counts the windows of tiles that a frame holds, until it lets go of them.
+    #[test]
+    fn a_window_of_tiles_counts_while_a_frame_holds_it() {
+        let mut store = ImageStore::new(1 << 20);
+        let window = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&window);
+        assert_eq!(store.pinned_bytes(), 400);
+        drop(window);
+        assert_eq!(store.pinned_bytes(), 0);
+    }
+
+    #[test]
+    fn a_raster_does_not_count_its_own_tile_windows_as_taking_room() {
+        let mut store = ImageStore::new(1 << 20);
+        let elsewhere = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&elsewhere);
+        let raster = RasterRoom::start();
+        let own = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&own);
+        let released = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&released);
+        drop(released);
+
+        let room = |pinned| 2000 - pinned;
+        store.note_refused(store.pinned_bytes() as u64, room);
+        drop(own);
+        assert_eq!(raster.least(), Some(room(store.pinned_bytes() as u64)));
     }
 
     /// Clear white and translucent paper need different filtering even with identical darkness.

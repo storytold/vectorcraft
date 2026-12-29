@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
+pub(crate) use vectorcraft_ui_dialogs::menus::{c, cp, named};
 
 use vectorcraft_engine::cmd::fileio::SaveMode;
 
@@ -14,8 +15,6 @@ use crate::io;
 use crate::panels::character::Face;
 use crate::state::next_zoom;
 use crate::theme::Brightness;
-
-use craft::keymap::CommandRef;
 
 pub(crate) use craft::menu::Node;
 pub(crate) use craft::menu::Node::Separator as Sep;
@@ -33,17 +32,6 @@ pub(crate) fn unbound(id: &str) -> bool {
     id == TODO || id == PLACEHOLDER
 }
 
-/// An item that runs command `id` with `params`, labelled `label` (the English source label for
-/// tree rows, the shown name for rows that list names).
-pub(crate) fn named(label: impl Into<String>, id: &str, params: Value) -> Node {
-    Node::Item(craft::menu::Item::new(CommandRef::with_params(id, params), label))
-}
-pub(crate) fn c(label: &'static str, id: &'static str) -> Node {
-    named(label, id, Value::Null)
-}
-pub(crate) fn cp(label: &'static str, id: &'static str, params: Value) -> Node {
-    named(label, id, params)
-}
 /// An item not implemented yet; the model disables it and gives it its tooltip.
 pub(crate) fn todo(label: &'static str) -> Node {
     named(label, TODO, json!({ "label": label }))
@@ -63,33 +51,45 @@ pub(crate) fn heading(label: &'static str) -> Node {
 
 mod context;
 mod entries;
+pub(crate) mod grid_options;
 mod invoke;
 mod labels;
 pub(crate) mod model;
 pub mod native;
+pub(crate) mod new_type_options;
+pub(crate) mod point_options;
+mod recorded;
 pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
+pub(crate) mod selection_options;
 mod slots;
+pub(crate) mod smart_guides;
+pub(crate) mod snapping_presets;
 mod state;
 mod submenus;
+pub(crate) mod tool_switches;
 mod tree;
 mod ui_commands;
+mod window_menu;
 
 pub use context::context_items;
 pub(crate) use context::shown_labels;
 #[cfg(test)]
 use entries::flatten;
-pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insertable_items, menu_entries, plays_in_app, shown_label};
+pub use entries::{
+    InsertableItem, MenuEntry, app_step_label, context_entries, insertable, insertable_items, menu_entries, plays_from_window_menu, plays_in_app,
+    shown_label,
+};
 pub use invoke::{click_target, invoke};
-pub(crate) use invoke::{graph_dialog, select_in_story, story_start};
+pub(crate) use invoke::{graph_dialog, snapping_options_opener, story_start};
 #[cfg(test)]
 pub(crate) use labels::effect_item_label;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};
-pub(crate) use labels::{flip_state, shows_a_name};
-pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, lists_plugin};
+pub(crate) use labels::{action_state, actions, flip_state, shows_a_name};
+pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
+pub(crate) use run::{check_call, check_request_path, normalize_panel, only_params, opt_bool, opt_index, opt_number, opt_text};
 pub use run::{check_params, run_ui_command};
-pub(crate) use run::{normalize_panel, opt_bool, opt_index, opt_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
 #[cfg(test)]
@@ -100,6 +100,7 @@ pub(crate) use state::{
     shown_document, shown_state_with, toggle_on, why_off,
 };
 pub(crate) use submenus::PATH_EFFECTS;
+pub(crate) use tree::menu_tree_with_panels;
 pub use tree::{Listed, menu_tree, menu_tree_named};
 pub use ui_commands::UI_COMMANDS;
 

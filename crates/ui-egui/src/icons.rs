@@ -2,11 +2,15 @@
 
 use craft::ui::primitives::{AppIcons, icon_names};
 
-use crate::icon_data::{DC_ARROW_FILL, ICONS, LUCIDE_ICONS};
+use crate::icon_data::{DC_ARROW_FILL, DC_SHARED_POINTS_FILL, ICONS, LUCIDE_ICONS};
 
-/// The fills of the Selection and Direct Selection arrows: black and white whatever the theme, as users
-/// know them, under an outline in the theme's colour.
-const FILLS: &[(&str, &[u8], [u8; 4])] = &[("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]), ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255])];
+/// The fills of the Selection arrow, black, and of the Direct Selection and Shared Points arrows, white, whatever the
+/// theme, as users know them, under an outline in the theme's colour.
+const FILLS: &[(&str, &[u8], [u8; 4])] = &[
+    ("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]),
+    ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255]),
+    ("dc-shared-points", DC_SHARED_POINTS_FILL, [255, 255, 255, 255]),
+];
 
 /// The app's own icons, for `register_app_icons`. The stroke width is the documents' own, so the framework redraws
 /// their strokes at the width it draws the catalog's.
@@ -71,6 +75,11 @@ impl ToolIcons {
             ToolIcons::Classic => classic_tool_icon(name).unwrap_or_else(|| tool_icon(name)),
         }
     }
+
+    /// The icon this set shows for the tool with the id `tool`.
+    pub fn of_tool(self, tool: &str) -> &'static str {
+        vectorcraft_tools::tool_info(tool).map_or("square-dashed", |info| self.tool_icon(info.icon))
+    }
 }
 
 /// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
@@ -116,6 +125,7 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
         "tool-objects-on-path" => "dc-objects-on-path-classic",
         "tool-width" => "dc-width-classic",
         // The Path Precision Tools add-on's tools.
+        "dc-arrow-extend" => "dc-arrow-extend-classic",
         "dc-measure-inspect" => "classic-ruler",
         "dc-parametric-shape" => "hexagon",
         _ => return None,
@@ -129,6 +139,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-select-by-path" => "dc-select-by-path",
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
+        "tool-shared-points" => "dc-shared-points",
         "tool-magic-wand" => "wand_sparkles",
         "tool-lasso" => "dc-lasso",
         "tool-lasso-enclosing" => "dc-lasso-enclosing",
@@ -226,6 +237,8 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-rotate-view" => "dc-rotate-view",
         "tool-print-tiling" => "dc-print-tiling",
         "tool-zoom" => "zoom_in",
+        // The icon a plug-in's tool draws itself goes by the tool's id (`crate::plugin_icons`).
+        own if vectorcraft_tools::plugin_tool::plugin_id(own).is_some() => vectorcraft_plugins::registry::intern(own),
         // A name that is already an icon maps to itself, as the `'static` name of the set that has it.
         other => icon_names()
             .iter()
@@ -285,6 +298,27 @@ mod tests {
         assert!(off.is_empty(), "app icons whose outlines do not draw at the catalog width: {off:#?}");
     }
 
+    /// The app paints an icon in one ink by its coverage, so a white line drawn to part two shapes would show as ink.
+    /// The arrow over the dashed line and the dashed fold lines inside the box outline have real gaps round them.
+    #[test]
+    fn the_gaps_in_an_icon_are_transparent() {
+        const SCALE: f32 = 10.0;
+        // The points are in the icon's 24-unit box: one in a gap, then two in the shapes round it.
+        for (name, gap, inked) in
+            [("dc-arrow-extend", [14.0, 7.75], [[14.0, 5.0], [15.0, 12.0]]), ("dc-check-fold-lines", [7.75, 6.5], [[9.0, 6.5], [6.5, 3.5]])]
+        {
+            let svg = APP_ICONS.icons.iter().chain(crate::custom_toolbars::icons::COMMAND_ICONS.icons).find(|(n, _)| *n == name);
+            let svg = svg.unwrap_or_else(|| panic!("{name} isn't an app icon")).1;
+            let side = (24.0 * SCALE) as u32;
+            let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} does not draw"));
+            let coverage = |[x, y]: [f32; 2]| image[((x * SCALE) as usize, (y * SCALE) as usize)].a();
+            assert_eq!(coverage(gap), 0, "{name} paints its gap at {gap:?}");
+            for point in inked {
+                assert_eq!(coverage(point), 255, "{name} leaves {point:?} empty");
+            }
+        }
+    }
+
     /// The ways a source line writes an icon id as a literal; a `const` that holds one is read by `const_icon`.
     const FORMS: [&str; 3] = ["IconId::new(\"", "icon(\"", "icon = \""];
 
@@ -333,15 +367,18 @@ mod tests {
         }
     }
 
-    /// An id that no set has draws nothing and raises no error at build time. Every icon id this crate's code
-    /// writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
-    /// app's set. Other ids built in match arms and tuple tables are not scanned.
+    /// An id that no set has draws nothing and raises no error at build time. Every icon id the code of this crate and
+    /// of the dialogs' crate writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
+    /// app's set. The ids in `cursors.rs` can also name the pointers of `CURSOR_ICONS`. Other ids built in match arms and
+    /// tuple tables are not scanned.
     #[test]
     fn every_icon_id_literal_and_panel_icon_resolves() {
         register();
+        let cursors: std::collections::HashSet<&str> = crate::cursors::CURSOR_ICONS.icons.iter().map(|(name, _)| *name).collect();
         let resolves = |id: &str| has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
-        let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut stack = vec![here.join("src"), here.join("../ui-dialogs/src")];
         while let Some(dir) = stack.pop() {
             let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             for entry in entries {
@@ -365,7 +402,8 @@ mod tests {
                     };
                     for id in FORMS.iter().flat_map(literal).chain(const_icon(line, code)) {
                         seen += 1;
-                        if !resolves(id) {
+                        let cursor = path == here.join("src/cursors.rs") && cursors.contains(id);
+                        if !cursor && !resolves(id) {
                             unknown.push(format!("{}:{}: {id:?}", path.display(), number + 1));
                         }
                     }
@@ -390,6 +428,20 @@ mod tests {
         let pathfinder = String::from_utf8_lossy(include_bytes!("../../../assets/icons/dc-pathfinder.svg"));
         assert_ne!(appearance.as_bytes(), pathfinder.as_bytes());
         assert!(appearance.contains("<circle") && !pathfinder.contains("<circle"), "appearance should read as a list, not overlapping squares");
+    }
+
+    /// The Symbols panel showed a spray can, the picture of the Symbol Sprayer tool, and the Glyphs panel showed a text
+    /// cursor (storytold/vectorcraft#13988).
+    #[test]
+    fn symbols_and_glyphs_panel_icons_are_not_a_spray_can_or_a_text_cursor() {
+        let panel = |id: &str| crate::state::rail_panel(id).unwrap_or_else(|| panic!("{id} is a panel")).2;
+        let symbols = panel("symbols");
+        assert!(resolves(symbols), "{symbols} is not an icon");
+        assert!(!symbols.contains("spray"), "{symbols} pictures a spray can, as the Symbol Sprayer tool does");
+        assert_ne!(app_svg(symbols), app_svg(tool_icon("tool-symbol")), "the panel and the Symbol Sprayer tool share a drawing");
+        let glyphs = panel("glyphs");
+        assert!(resolves(glyphs), "{glyphs} is not an icon");
+        assert_ne!(glyphs, "text-cursor-input", "the Glyphs panel shows a text cursor");
     }
 
     // Regression test for storytold/vectorcraft#9229: the Stroke panel's three cap icons looked
@@ -440,6 +492,7 @@ mod tests {
             "measureInspect",
             "parametricShape",
             "tangentCircle",
+            "parallelOffset",
         ];
         for id in tools {
             let name = tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
@@ -500,6 +553,15 @@ mod tests {
             }
             let shared: Vec<_> = users.iter().filter(|(_, tools)| tools.len() > 1).collect();
             assert!(shared.is_empty(), "{set:?}: tools that share an icon: {shared:?}");
+        }
+    }
+
+    /// Each icon a plug-in's manifest may name for its tool is drawn as itself.
+    #[test]
+    fn every_icon_a_plugin_tool_may_name_resolves() {
+        for name in vectorcraft_plugins::tool::ICONS {
+            assert_eq!(tool_icon(name), *name);
+            assert!(resolves(tool_icon(name)), "{name}");
         }
     }
 
@@ -594,7 +656,7 @@ mod tests {
     #[test]
     fn classic_keeps_the_0_24_drawing_of_a_redrawn_tool_icon() {
         let svg = |name: &str| APP_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| *svg);
-        for id in ["blend", "pathEraser", "width"] {
+        for id in ["blend", "pathEraser", "width", "extendPath"] {
             let icon = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon;
             let (classic, current) = (ToolIcons::Classic.tool_icon(icon), ToolIcons::Current.tool_icon(icon));
             assert_ne!(classic, current, "{id} shows the redrawn icon in Classic");

@@ -27,8 +27,20 @@ pub(crate) const fn image_limits(large: bool) -> (u64, u64) {
     if large { (1 << 32, 1 << 30) } else { (1 << 30, 1 << 28) }
 }
 
-/// The most an image XObject may decode to when its own size asks for more than
-/// [`MAX_DECODED`]: the bytes of [`image_limits`] for this build.
+/// [`image_limits`] for this build and `len` bytes of encoded data (an image's, or the file's): on
+/// a build that reads larger images, no less than one image may take as RGBA on this computer
+/// ([`vectorcraft_doc::allowance_for_len`]), which data too short for its declared size doesn't raise.
+pub(crate) fn image_limits_for(len: usize) -> (u64, u64) {
+    let (bytes, pixels) = image_limits(LARGE_IMAGES);
+    if !LARGE_IMAGES {
+        return (bytes, pixels);
+    }
+    let allowance = vectorcraft_doc::allowance_for_len(len);
+    (bytes.max(allowance), pixels.max(allowance / 4))
+}
+
+/// The bytes of [`image_limits`] for this build: the least that caps an image XObject whose own
+/// size asks for more than [`MAX_DECODED`] ([`image_limits_for`]).
 const MAX_IMAGE_DECODED: usize = image_limits(LARGE_IMAGES).0 as usize;
 
 /// The longest row a predictor may have, in bytes.
@@ -187,10 +199,11 @@ fn components(dict: &Dict<'_>) -> u64 {
     }
 }
 
-/// The most the stream with dictionary `dict` may decode to: [`MAX_DECODED`], or for an image
-/// XObject the size its width, height, components and bits declare (each row with a predictor's
-/// tag byte), up to [`MAX_IMAGE_DECODED`]: an image's size is known before it is decoded.
-fn budget(dict: &Dict<'_>) -> usize {
+/// The most the stream with dictionary `dict` and `len` bytes of data may decode to:
+/// [`MAX_DECODED`], or for an image XObject the size its width, height, components and bits declare
+/// (each row with a predictor's tag byte), up to the bytes of [`image_limits_for`]: an image's size
+/// is known before it is decoded.
+fn budget(dict: &Dict<'_>, len: usize) -> usize {
     if dict.get::<Name<'_>>(b"Subtype").is_none_or(|s| s.as_ref() != b"Image") {
         return MAX_DECODED;
     }
@@ -200,7 +213,7 @@ fn budget(dict: &Dict<'_>) -> usize {
     let channels = if mask { 1 } else { components(dict) };
     let row = side(b"Width").saturating_mul(channels).saturating_mul(bits).div_ceil(8).saturating_add(1);
     let declared = usize::try_from(side(b"Height").saturating_mul(row)).unwrap_or(usize::MAX);
-    declared.clamp(MAX_DECODED, MAX_IMAGE_DECODED)
+    declared.clamp(MAX_DECODED, usize::try_from(image_limits_for(len).0).unwrap_or(MAX_IMAGE_DECODED))
 }
 
 /// `data` (of the stream with dictionary `dict`) through its filters, as far as this reads them:
@@ -208,7 +221,7 @@ fn budget(dict: &Dict<'_>) -> usize {
 /// [`budget`] and `keep` doesn't ask for it, or when an image codec or damaged data comes first
 /// (an image's own decoder knows its size).
 fn decode(data: &[u8], dict: &Dict<'_>, keep: bool) -> Result<Option<Vec<u8>>, TooBig> {
-    decode_up_to(data, dict, keep, budget(dict))
+    decode_up_to(data, dict, keep, budget(dict, data.len()))
 }
 
 /// [`decode`] up to `max` bytes instead of the stream's [`budget`].
@@ -279,8 +292,9 @@ fn refused_data(stream: &Stream<'_>, inside: bool) -> Option<Refusal> {
         return refusal(Refused::Parameters);
     }
     let content = inside && maybe_content(dict);
-    match decode(&stream.raw_data(), dict, content) {
-        Err(TooBig) => refusal(Refused::TooBig(budget(dict))),
+    let raw = stream.raw_data();
+    match decode(&raw, dict, content) {
+        Err(TooBig) => refusal(Refused::TooBig(budget(dict, raw.len()))),
         Ok(Some(data)) if content && data.windows(2).any(|w| w == b"ID") => {
             let mut ops = TypedIter::new(&data);
             while let Some(op) = ops.next() {
@@ -872,7 +886,7 @@ mod tests {
             |w: u32, h: u32| format!("<< /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode >>");
         assert!(decode(&bomb, &dict(&image(1 << 15, 1 << 14)), false).is_ok());
         assert!(matches!(decode(&bomb, &dict(&image(16, 16)), false), Err(TooBig)));
-        assert_eq!(budget(&dict(&image(1 << 20, 1 << 20))), MAX_IMAGE_DECODED);
+        assert_eq!(budget(&dict(&image(1 << 20, 1 << 20)), 1), MAX_IMAGE_DECODED);
     }
 
     /// A one-page PDF drawing one flat 8-bit DeviceRGB image of `w` × `h` pixels, Flate-compressed.
@@ -943,13 +957,31 @@ mod tests {
         assert_eq!(image_limits(true), (1 << 32, 1 << 30));
         let (bytes, pixels) = image_limits(LARGE_IMAGES);
         assert_eq!(MAX_IMAGE_DECODED as u64, bytes);
-        let limits = crate::pages::open_options().decode_limits;
+        let limits = crate::pages::open_options(1 << 30).decode_limits;
         assert_eq!((limits.max_decoded_image(), limits.max_image_pixels()), (bytes, pixels));
         // An image declaring more is held to this build's limit, which a refusal of it names.
         let d = dict("<< /Subtype /Image /Width 70000 /Height 70000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode >>");
-        assert_eq!(budget(&d), MAX_IMAGE_DECODED);
+        assert_eq!(budget(&d, 1 << 30), MAX_IMAGE_DECODED);
         let most = if LARGE_IMAGES { "4 GB" } else { "1 GB" };
         assert_eq!(crate::pages::decoded_size(MAX_IMAGE_DECODED), most);
+    }
+
+    #[test]
+    fn a_computer_with_more_memory_reads_larger_images_whose_data_is_long_enough() {
+        if !LARGE_IMAGES {
+            eprintln!("skipped: only a 64-bit build that isn't for the web reads images this large");
+            return;
+        }
+        // 70,000 × 70,000 RGB pixels are 14.7 billion bytes, and 4.9 billion pixels.
+        let d = dict("<< /Subtype /Image /Width 70000 /Height 70000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode >>");
+        vectorcraft_doc::with_max_raster_alloc(12 << 30, || {
+            let limits = crate::pages::open_options(1 << 30).decode_limits;
+            assert_eq!((limits.max_decoded_image(), limits.max_image_pixels()), (12 << 30, 3 << 30));
+            assert_eq!(budget(&d, 1 << 30) as u64, 12 << 30);
+            let short = crate::pages::open_options(1 << 10).decode_limits;
+            assert_eq!((short.max_decoded_image(), short.max_image_pixels()), image_limits(true));
+            assert_eq!(budget(&d, 1 << 10), MAX_IMAGE_DECODED);
+        });
     }
 
     /// The only image of `doc`, as stored: its width, height and channel layout.
@@ -965,6 +997,7 @@ mod tests {
     #[test]
     fn an_image_past_1_gb_and_2_to_the_28_pixels_opens_on_a_64_bit_desktop_build() {
         if !LARGE_IMAGES {
+            eprintln!("skipped: only a 64-bit build that isn't for the web reads images this large");
             return;
         }
         // 18919 × 18919 RGB pixels: 358 million pixels, 1.07 GB decoded (#4366).
