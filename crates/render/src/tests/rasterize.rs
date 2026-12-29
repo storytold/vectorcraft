@@ -2329,6 +2329,64 @@ fn a_transform_after_rasterize_turns_the_image_of_art_in_a_group_that_offsets_pa
     }
 }
 
+/// In a group that offsets paths, the canvas draws the image that a Rasterize effect makes of a placed image
+/// or a symbol instance once for each copy that the Transform effect after it makes, each in its own place.
+/// A Drop Shadow listed after that Transform effect is drawn around the placed images, as one on a group
+/// around them is.
+#[test]
+fn copies_and_a_shadow_of_the_image_of_art_are_drawn_in_a_group_that_offsets_paths() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let offset = [("path.offsetPath", json!({"offset": 1.7}))];
+    for art in [Art::Image, Art::Symbol] {
+        let still = ("distort.transform", json!({"moveH": 0}));
+        let before = grouped(art_doc(art, &[vec![still, white_raster()]]), &offset);
+        let placed = vec![white_raster(), ("distort.transform", json!({"rotate": 30, "moveH": 40, "copies": 1}))];
+        let copied = grouped(art_doc(art, std::slice::from_ref(&placed)), &offset);
+        // The copy turns about the center of the art.
+        let map = Affine::translate((60.0, 20.0)) * craft_geom::rotate_deg(-30.0) * Affine::translate((-20.0, -20.0));
+        let mut want = draw(&before, 5.0, 400);
+        let copy = Renderer::new().render(&before, 400, 400, Affine::scale(5.0) * map, &opts);
+        // The two do not touch, so the brighter channel is that of the one that draws there.
+        for (channel, other) in want.pixels.iter_mut().zip(&copy.pixels) {
+            *channel = (*channel).max(*other);
+        }
+        assert_same_picture(&draw(&copied, 5.0, 400), &want, &format!("{art:?}, copied"));
+
+        let listed: Vec<_> = placed.into_iter().chain([hard_shadow()]).collect();
+        let shadowed = draw(&grouped(art_doc(art, &[listed]), &offset), 5.0, 400);
+        assert_same_picture(&shadowed, &draw(&grouped(copied, &[hard_shadow()]), 5.0, 400), &format!("{art:?}, with a shadow"));
+        let green = shadowed.pixels.chunks(4).filter(|p| p[0] < 5 && p[1] > 250 && p[2] < 5).count();
+        assert!(green > 0, "{art:?}: the shadow is drawn");
+    }
+}
+
+/// The art of a brush on a stroke in a symbol is measured in the place that a Transform effect after a
+/// Rasterize effect gives the image it is in, in a group that offsets paths: twice as large, and twice as
+/// far from the center of the art, with a Transform effect that makes the image twice as large.
+#[test]
+fn brush_art_in_the_image_of_a_symbol_is_measured_in_its_place_in_a_group_that_offsets_paths() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let brushed = |fx: Vec<(&str, Value)>, offset: f64| {
+        let mut d = art_doc(Art::Symbol, &[fx]);
+        let stamp = (*filled_box(&mut d, (4.0, 4.0), Color::rgb(1.0, 0.0, 0.0))).clone();
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art: stamp, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Stamp".into());
+        let outline = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        d.symbols[0].art = Arc::new(Node::path(d.alloc_id(), outline, look));
+        grouped(d, &[("path.offsetPath", json!({"offset": offset}))])
+    };
+    let measured = |d: &Document| crate::fx::brush_art_bounds(&d.symbol_boxes(), &first(d)).unwrap();
+    // The offset takes the outline after the art is enlarged.
+    let before = measured(&brushed(vec![("distort.transform", json!({"moveH": 0})), white_raster()], 0.85));
+    let larger = ("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": false}));
+    let b = measured(&brushed(vec![white_raster(), larger], 1.7));
+    let map = Affine::translate((20.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-20.0, -20.0));
+    let at = map.transform_rect_bbox(before);
+    let off = [b.x0 - at.x0, b.y0 - at.y0, b.x1 - at.x1, b.y1 - at.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+    assert!(off < 1e-3, "{b:?}, not {at:?}");
+}
+
 /// A stroke's own Feather, Inner Glow and Rasterize with Create Clipping Mask cut to the outline of
 /// the stroke when a Transform effect moves it, in the stroke's list or the object's: the canvas draws
 /// what it does without the Transform effect, moved.
