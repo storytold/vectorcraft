@@ -180,6 +180,20 @@ fn settings_that_hide_snapping_controls_default_off_and_are_kept_apart() {
     }
 }
 
+/// The status bar's render times are off in new preferences and in preferences saved before the setting existed. Saved
+/// preferences keep the setting once it is on.
+#[test]
+fn status_bar_render_times_default_off_and_are_saved() {
+    let key = "showStatusBarTimings";
+    let legacy: Prefs = serde_json::from_value(json!({"taskBarPaintPopover": true})).unwrap();
+    assert_eq!(legacy.to_json()[key], json!(false));
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    set_pref(&mut s, key, json!(true));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(saved.show_status_bar_timings);
+}
+
 #[test]
 fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let mut s = Session::new();

@@ -3453,9 +3453,11 @@ fn transform_rejects_moving_completely_off_drawing_area() {
 
     // 3. Moving an object partially across the drawing area boundary succeeds:
     // Drawing area extends from 400 - 8191.5 = -7791.5 to 400 + 8191.5 = 8591.5.
-    // Object is at [100, 150]. Moving dx: 8400 puts it at [8500, 8550] (partially overlapping edge 8591.5).
-    s.execute("object.move", &json!({"ids": [r.0], "dx": 8400, "dy": 0})).unwrap();
-    assert_eq!(bounds(&s, r).x0, 8500.0);
+    // Object is at [100, 150]. Moving dx: 8470 puts it at [8570, 8620], across the edge at 8591.5.
+    s.execute("object.move", &json!({"ids": [r.0], "dx": 8470, "dy": 0})).unwrap();
+    let (at, da) = (bounds(&s, r), s.doc().unwrap().doc.drawing_area());
+    assert_eq!(at.x0, 8570.0);
+    assert!(at.x0 < da.x1 && at.x1 > da.x1, "{at:?} crosses the edge of {da:?}");
 
     // 4. Direct-selected anchors moved completely off drawing area fails:
     s.execute("select.anchors", &json!({"id": r.0, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]})).unwrap();
@@ -3544,6 +3546,49 @@ fn artboard_commands_guard_inside_to_outside_and_allow_moving_off_area() {
     assert_eq!(s.doc().unwrap().doc.artboards[1].rect.x0, 29_000.0);
 }
 
+/// `artboard.setProps`, `artboard.fitToArt` and `artboard.fitToSelection` refuse to move an artboard off the
+/// drawing area and leave the document as it was. An artboard outside it already moves freely, a new width alone
+/// is no move, and an artboard wider than the drawing area gets the larger area of a Large Canvas.
+#[test]
+fn artboard_edits_and_fits_refuse_to_move_an_artboard_off_the_drawing_area() {
+    let mut s = session();
+    let da = s.doc().unwrap().doc.drawing_area();
+    let refused = |s: &mut Session, cmd: &str, p: serde_json::Value| {
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(s));
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{cmd} {p}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        assert_eq!(undo_len(s), undo, "{cmd} {p}");
+    };
+    refused(&mut s, "artboard.setProps", json!({"index": 0, "x": da.x1 - 100.0}));
+    refused(&mut s, "artboard.setProps", json!({"index": 0, "y": -30_000, "width": 200}));
+
+    // Art across the right edge, partly on the artboard, which fits it only by reaching past the edge.
+    s.execute("artboard.setProps", &json!({"index": 0, "x": da.x1 - 400.0, "y": 0, "width": 300, "height": 300})).unwrap();
+    let art = rect(&mut s, da.x1 - 200.0, 50.0, 400.0, 50.0);
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    refused(&mut s, "artboard.fitToArt", json!({"index": 0}));
+    refused(&mut s, "artboard.fitToSelection", json!({"index": 0}));
+
+    s.execute("artboard.new", &json!({"x": 30_000, "y": 0, "width": 500, "height": 500})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "x": 40_000})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 1000})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "x": -10_000, "width": 20_000})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.is_large_canvas());
+    assert_eq!(doc.artboards.iter().map(|a| (a.rect.x0, a.rect.width())).collect::<Vec<_>>(), [(-10_000.0, 20_000.0), (40_000.0, 500.0)]);
+
+    let mut batch = session();
+    batch.execute("artboard.new", &json!({"x": da.x1 - 400.0, "y": 0, "width": 300, "height": 300})).unwrap();
+    rect(&mut batch, 50.0, 50.0, 100.0, 100.0);
+    rect(&mut batch, da.x1 - 200.0, 50.0, 400.0, 50.0);
+    refused(&mut batch, "artboard.fitToArt", json!({"indices": [0, 1]}));
+    let first = batch.doc().unwrap().doc.artboards[0].rect;
+    batch.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+    assert_ne!(batch.doc().unwrap().doc.artboards[0].rect, first);
+}
+
 /// Several artboards copied together: when the copy of one of them would leave the drawing area, none
 /// is copied and no undo step is recorded. A copy that stays on it goes through.
 #[test]
@@ -3622,6 +3667,12 @@ fn step_and_repeat_rejects_placing_off_drawing_area() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let err = s.execute("object.stepAndRepeat", &json!({"rows": 1, "columns": 2, "gapX": 20_000.0})).unwrap_err().to_string();
+    assert!(err.contains(crate::OFF_DRAWING_AREA_ERR), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    // A sheet outside the drawing area with room for one cell: the original does not move there.
+    let sheet = json!({"x": 30_000, "y": 0, "width": 50, "height": 50});
+    let err = s.execute("object.stepAndRepeat", &json!({"fill": true, "sheet": sheet})).unwrap_err().to_string();
     assert!(err.contains(crate::OFF_DRAWING_AREA_ERR), "{err}");
     assert_eq!(s.doc().unwrap().doc, before);
 }

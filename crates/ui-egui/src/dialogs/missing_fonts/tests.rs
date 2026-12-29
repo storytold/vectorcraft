@@ -374,12 +374,51 @@ fn files_go_with_their_fonts_by_name() {
     let (a, b) = (json!({"family": "A Sans", "style": "Regular"}), json!({"family": "B Sans", "style": "Bold"}));
     let mut state = State::new(1, vec![a.clone(), b.clone()], String::new(), false);
     update(&mut state, &json!({"state": "searching", "fonts": [{"family": "B Sans", "style": "Bold", "files": ["/f/b.otf"]}]}));
-    assert!(files_for(&state.found, &a).is_empty());
-    assert_eq!(files_for(&state.found, &b), [json!("/f/b.otf")]);
+    assert!(FoundFiles::new(&state.found).of(&a).is_empty());
+    assert_eq!(FoundFiles::new(&state.found).of(&b), [json!("/f/b.otf")]);
     assert_eq!(state.chosen, [json!("/f/b.otf")]);
     state.chosen.clear();
     update(&mut state, &json!({"state": "done", "fonts": [{"family": "B Sans", "style": "Bold", "files": ["/f/b.otf", "/g/b.otf"]}]}));
     assert_eq!((state.name(), state.chosen.len()), ("done", 0), "an unchecked file stays unchecked");
+}
+
+/// A search's answer and a pass that draws the dialog each index the results once, however many
+/// fonts are missing. A file found for two fonts is chosen once, and the dialog draws a checkbox for
+/// it under each: two checkboxes with one id would fail the pass.
+#[test]
+fn the_results_are_indexed_once_for_all_fonts() {
+    let font = |i: usize| json!({"family": format!("Family {i}"), "style": "Regular"});
+    let answer = |i: usize| json!({"family": format!("Family {i}"), "style": "Regular", "files": [format!("/f/{}.ttc", i / 2)]});
+    let mut state = State::new(1, (0..20).map(font).collect(), String::new(), false);
+    let r = json!({"state": "done", "fonts": (0..20).map(answer).collect::<Vec<_>>()});
+    update(&mut state, &r);
+    let files: Vec<Value> = (0..10).map(|i| json!(format!("/f/{i}.ttc"))).collect();
+    assert_eq!(state.chosen, files);
+    FOUND_ROWS_READ.set(0);
+    update(&mut state, &r);
+    assert_eq!((FOUND_ROWS_READ.get(), state.chosen.len()), (20, 10));
+
+    let root = folder("read-once");
+    let mut app = app_for(&root);
+    host(&app, |h| h.open(MissingFontsDialog::new(state)));
+    FOUND_ROWS_READ.set(0);
+    crate::dialogs::missing_links::drive::frame(&mut app);
+    // A frame may draw the dialog in more than one pass.
+    let read = FOUND_ROWS_READ.get();
+    assert!((20..20 * 20).contains(&read), "{read} rows read");
+}
+
+/// Checking a file adds it once to the files to add, and unchecking it takes it out.
+#[test]
+fn checked_files_are_the_files_to_add() {
+    let (a, b, c) = (json!("/f/a.otf"), json!("/f/b.otf"), json!("/f/c.ttc"));
+    let mut chosen = vec![a.clone(), b.clone()];
+    let mut checked = HashSet::from([&a, &b]);
+    for (file, on) in [(&a, false), (&c, true), (&c, true)] {
+        choose(&mut chosen, &mut checked, file, on);
+    }
+    assert_eq!(checked, HashSet::from([&b, &c]));
+    assert_eq!(chosen, [b.clone(), c.clone()]);
 }
 
 #[test]

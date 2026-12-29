@@ -450,7 +450,7 @@ pub(super) fn rank_pieces(
         };
         let read: Vec<bool> = from.iter().zip(&matches).map(fits).collect();
         let search = inks::Search { db, d, first: &pieces, read: &read, script, tolerance: super::image::DEFAULT_TOLERANCE, area };
-        inks::read(&search, others, near, room, compared)?
+        inks::read_for_list(&search, others, near, room, compared)?
     };
     limited |= other.limited;
     let gone: HashSet<usize> = other.hidden.iter().filter_map(|i| from.get(*i)).copied().collect();
