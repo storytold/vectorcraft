@@ -5957,7 +5957,7 @@ with the default.
 These commands refuse a fraction or a negative number with `` `start` must be a whole number ``, naming the key, and change
 nothing: `start` and `end` in `charStyle.new`, `charStyle.redefine`, `paraStyle.new` and `paraStyle.redefine`, `artboard` in
 `object.align`, `object.distribute`, `object.distributeSpacing` and `command.batch`, `to` in `swatch.move` and `steps` in
-`color.harmony`. Write the number without a decimal point: `2.0` is refused too. A saved step with such a number plays with
+`color.harmony`. Write the number without a decimal point or an exponent: `2.0` is refused too. A saved step with such a number plays with
 the default. The four style commands and `command.batch` give the same error for a string or another value that is not a
 number, and the style commands for an explicit null; in `command.batch` a null `artboard` counts as left out.
 

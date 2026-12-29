@@ -2,8 +2,8 @@ use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/textstyles/tests.rs");
 
-/// The `start` and `end` of the text a style is made from must be whole numbers. A saved step with another value plays
-/// with the default, the first character.
+/// The `start` and `end` of the text a style is made from must be whole numbers. A saved step reads another value as the
+/// key left out: without `start` the style is that of the first character, and without `end` that of a caret at `start`.
 #[test]
 fn a_style_refuses_a_text_range_that_is_not_whole_numbers() {
     for kind in ["char", "para"] {
@@ -21,7 +21,7 @@ fn a_style_refuses_a_text_range_that_is_not_whole_numbers() {
         let doc = s.doc().unwrap().doc.clone();
         let undo = s.doc().unwrap().history.undo.len();
         for cmd in [&new, &redefine] {
-            for (key, v) in [("start", json!("3")), ("start", json!(2.5)), ("end", json!(-1)), ("end", json!(null))] {
+            for (key, v) in [("start", json!("3")), ("start", json!(2.5)), ("start", json!(3.0)), ("end", json!(-1)), ("end", json!(null))] {
                 let mut p = json!({"name": if *cmd == new { "Other" } else { "Large" }, "id": id});
                 p[key] = v;
                 let error = s.execute(cmd, &p).unwrap_err().to_string();

@@ -1321,6 +1321,21 @@ fn an_index_or_count_that_is_not_whole_is_refused_and_a_saved_step_plays() {
     assert_eq!(place(&s), s.doc().unwrap().doc.swatches.len() - 1);
     s.execute("swatch.move", &json!({"name": "White", "to": 1})).unwrap();
     assert_eq!(place(&s), 1);
+    for (cmd, base) in [("object.distribute", &align), ("object.distributeSpacing", &json!({"axis": "horizontal", "to": "artboard"}))] {
+        let mut placed = |p: &Value| {
+            s.replay(cmd, p).unwrap();
+            let lefts = ids.iter().map(|id| {
+                let d = &s.doc().unwrap().doc;
+                d.node(crate::NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap().x0
+            });
+            let lefts: Vec<f64> = lefts.collect();
+            s.execute("edit.undo", &json!({})).unwrap();
+            lefts
+        };
+        let without = placed(base);
+        assert_ne!(without, [0.0, 20.0, 60.0], "{cmd}");
+        assert_eq!(placed(&with(base, "artboard", json!(-1))), without, "{cmd}");
+    }
     // The objects are on the first artboard, which a saved step without a usable index aligns them to.
     let left = |s: &Session| {
         let d = &s.doc().unwrap().doc;
