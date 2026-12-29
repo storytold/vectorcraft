@@ -347,6 +347,29 @@ impl InkImages<'_> {
 /// with whether it is hidden ([`pass_targets`]).
 type Targets = (Vec<NodeId>, Vec<(NodeId, bool)>);
 
+/// Apply `f`, which moves linked colors to other tints of their swatches, to `p` ([`map_links`]). A gradient stop that
+/// prints a spot ink with process plates takes the color of its mix at the new tint, and the other stops the source of
+/// their tints. True when `p` changed.
+fn shift_tints(d: &Document, p: &mut Paint, f: &LinkMap) -> bool {
+    let tints: Vec<f32> = match &*p {
+        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.tint).collect(),
+        _ => vec![],
+    };
+    let changed = map_links(p, f);
+    if changed && let Paint::Gradient(g) = p {
+        let cms = cms::active();
+        for (stop, _) in g.gradient.stops.iter_mut().zip(tints).filter(|(stop, was)| stop.tint != *was) {
+            if let (Some(name), Some(plates)) = (&stop.swatch, stop.plates)
+                && let Some(mix) = vectorcraft_doc::inks::mixed_stop_color(d, &cms, name, stop.tint, plates, cms.settings().intent)
+            {
+                stop.color = mix;
+            }
+        }
+        d.source_stops(&mut g.gradient);
+    }
+    changed
+}
+
 /// The identity colour map (a pass that only maps linked colours).
 fn same(c: Color) -> Color {
     c
@@ -388,7 +411,7 @@ pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
     /// Maps solid colours and gradient stops with their link and tint in place of `f`.
     links: Option<&'a LinkMap<'a>>,
-    /// Refresh tint sources of gradients changed by a tint adjustment.
+    /// `links` moves colors to other tints of their swatches, which gradient stops follow ([`shift_tints`]).
     source_stops: bool,
     scope: Scope,
     /// Recolored images are stored with one gray channel ([`ImageBlob::map_gray`]).
@@ -572,14 +595,11 @@ impl<'a> Recolor<'a> {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
                 Some(f) => {
-                    let changed = map_links(p, f);
-                    if changed
-                        && self.source_stops
-                        && let Paint::Gradient(g) = p
-                    {
-                        d.source_stops(&mut g.gradient);
+                    if self.source_stops {
+                        shift_tints(d, p, f)
+                    } else {
+                        map_links(p, f)
                     }
-                    changed
                 }
                 None => map_paint(p, self.f),
             },

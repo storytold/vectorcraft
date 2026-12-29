@@ -675,20 +675,31 @@ impl Paint {
     }
     /// [`Self::map_links`] with a gradient stop that prints its ink with process plates left in the color of that mix,
     /// which is no tint of the ink.
-    pub fn map_links_keeping_mixes(&mut self, f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool) {
-        let mixes: Vec<(usize, Color)> = match &*self {
-            Paint::Gradient(g) => {
-                let stops = g.gradient.stops.iter().enumerate();
-                stops.filter(|(_, s)| s.plates.is_some()).map(|(i, s)| (i, s.color)).collect()
-            }
-            _ => vec![],
-        };
-        self.map_links(f);
-        if let Paint::Gradient(g) = self {
-            for (i, color) in mixes {
-                g.gradient.stops[i].color = color;
+    pub fn map_links_keeping_mixes(&mut self, f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool) -> bool {
+        self.map_links_mixing(f, &|_| None)
+    }
+    /// [`Self::map_links`], after which each gradient stop that is still linked and has process plates takes the color
+    /// `mix` gives for it, or the color it had before `f` when `mix` gives none. `mix` gets the stop as `f` left it, and
+    /// may take its plates off. Returns whether anything changed.
+    pub fn map_links_mixing(
+        &mut self,
+        f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool,
+        mix: &dyn Fn(&mut GradientStop) -> Option<Color>,
+    ) -> bool {
+        let mixes = matches!(&*self, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.plates.is_some()));
+        let before = mixes.then(|| self.clone());
+        let changed = self.map_links(f);
+        let Some(before) = before else { return changed };
+        if let (Paint::Gradient(g), Paint::Gradient(was)) = (&mut *self, &before) {
+            for (s, was) in g.gradient.stops.iter_mut().zip(&was.gradient.stops).filter(|(s, _)| s.plates.is_some()) {
+                match mix(s) {
+                    None => (s.color, s.tints) = (was.color, was.tints),
+                    Some(color) if color != s.color => (s.color, s.tints) = (color, None),
+                    Some(_) => {}
+                }
             }
         }
+        *self != before
     }
     /// Apply `f` to the colours of this paint that can link to a swatch (a solid colour, each
     /// gradient stop) with their link and tint; `f` returns true when it changed them. A colour
@@ -1168,6 +1179,31 @@ mod tests {
         let Paint::Gradient(pp) = &p else { panic!("a gradient") };
         assert_eq!(pp.gradient.stops.len(), 2);
         assert!(pp.gradient.stops.iter().all(|s| s.plates.is_none()));
+    }
+
+    #[test]
+    fn a_linked_stop_with_process_plates_takes_the_color_of_its_mix() {
+        let (mix, shown) = (Color::cmyk(0.3, 0.4, 0.0, 0.0), Color::cmyk(0.0, 0.8, 0.0, 0.0));
+        let linked = |plates| GradientStop { swatch: Some("Ink".into()), tint: 0.4, plates, ..GradientStop::new(0.0, mix) };
+        let stops = vec![linked(Some([0.3, 0.0, 0.0, 0.0])), linked(None)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let recolor = &mut |c: &mut Color, _: &mut Option<String>, _: &mut f32| std::mem::replace(c, shown) != shown;
+        let colors = |p: &Paint| match p {
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let mut kept = paint.clone();
+        assert!(kept.map_links_keeping_mixes(recolor));
+        assert_eq!(colors(&kept), [mix, shown]);
+        assert!(!kept.map_links_keeping_mixes(recolor), "nothing is left to change");
+        let new = Color::cmyk(0.3, 0.8, 0.0, 0.0);
+        let mut mixed = paint.clone();
+        assert!(mixed.map_links_mixing(recolor, &|_| Some(new)));
+        assert_eq!(colors(&mixed), [new, shown]);
+        // An unlinked stop has no mix: it keeps the color `f` leaves it.
+        let mut unlinked = paint;
+        assert!(unlinked.map_links_mixing(&mut |_, l, _| l.take().is_some(), &|_| Some(new)));
+        assert_eq!(colors(&unlinked), [mix, mix]);
     }
 
     #[test]

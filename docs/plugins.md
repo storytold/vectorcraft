@@ -1068,6 +1068,8 @@ Drawing evaluates effects often, so live-effect results are cached by plug-in in
 geometry, fill rule, reference box and the paints the effect is given: a plug-in runs again only when one of them
 changes. Failures are cached too. The swatches and patterns a painted result names are checked against the document
 each time it is drawn, and a paint linked to a global swatch is drawn in that swatch's current color at its own tint.
+A gradient stop with process `plates` is drawn in the color of the spot ink and the plates together. When the effect was
+given a stop with the same swatch, tint and plates, the returned stop is drawn in that stop's color.
 
 #### Grants file integrity
 
