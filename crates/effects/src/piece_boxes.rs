@@ -7,12 +7,13 @@ use craft_geom::Rect;
 /// The most grid cells in which a box is listed. Boxes that span more cells go in `large`.
 const MAX_CELLS: usize = 64;
 
-/// The lookup budget per piece, including pieces without boxes. A grid lookup counts the cells and
-/// their entries plus the large boxes. A direct lookup counts the present boxes above the piece.
+/// The lookup budget per piece, including pieces without boxes. A grid lookup counts the cells, and
+/// their entries and the large boxes above the piece. A direct lookup counts the present boxes above
+/// the piece.
 /// Two direct passes over 512 fully overlapping boxes compare 511 candidates per piece on average.
 const COMPARISONS_PER_BOX: usize = 512;
 
-/// The outline boxes of the pieces that can knock out others, in a grid: a mesh can have tens of
+/// The outline boxes of the pieces that can knock out others, in two grids: a mesh can have tens of
 /// thousands of pieces, and each overlaps a few neighbors.
 pub struct PieceBoxes {
     boxes: Vec<Option<Rect>>,
@@ -20,69 +21,91 @@ pub struct PieceBoxes {
     present: Vec<usize>,
     /// The box of all the boxes, cut into cells.
     area: Rect,
-    /// The columns and rows of cells: on each axis at most the square root of the number of pieces,
-    /// and no more than make a cell a quarter as long as the box of median length.
-    counts: (usize, usize),
-    /// The indices of the boxes that reach each cell, by rows.
-    cells: Vec<Vec<usize>>,
-    /// The indices of the boxes that reach more than [`MAX_CELLS`] cells.
-    large: Vec<usize>,
+    /// A grid whose cells are at least a quarter as long as the box of median length, which keeps distant
+    /// boxes apart, and one whose cells are at least as long as that box, which lists each box of a
+    /// crowded mesh fewer times. A lookup uses the one that costs less.
+    grids: [Grid; 2],
     remaining: Cell<usize>,
 }
 
+/// The boxes listed by the cells of the area that they reach.
+struct Grid {
+    /// The columns and rows of cells: on each axis at most the square root of the number of pieces.
+    counts: (usize, usize),
+    /// The indices of the boxes that reach each cell, by rows, each list in paint order.
+    cells: Vec<Vec<usize>>,
+    /// The indices of the boxes that reach more than [`MAX_CELLS`] cells, in paint order.
+    large: Vec<usize>,
+}
+
 impl PieceBoxes {
-    /// The grid of `boxes`, each grown on every side by `margin`, or by half of its own size when that is
+    /// The grids of `boxes`, each grown on every side by `margin`, or by half of its own size when that is
     /// less, so that the boxes of a small mesh still meet only their neighbors. A piece without a box
     /// is excluded from the candidate lists.
     pub fn new(boxes: impl Iterator<Item = Option<Rect>>, margin: f64) -> Self {
         let boxes: Vec<Option<Rect>> = boxes.map(|b| b.map(|b| b.inflate(margin.min(b.width() / 2.0), margin.min(b.height() / 2.0)))).collect();
         let area = boxes.iter().flatten().copied().reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
         let most = boxes.len().isqrt().clamp(1, 256);
+        // How many boxes of median length fit along the area.
         let along = |whole: f64, length: fn(&Rect) -> f64| {
             let mut lengths: Vec<f64> = boxes.iter().flatten().map(length).collect();
             lengths.sort_unstable_by(f64::total_cmp);
-            lengths.get(lengths.len() / 2).map_or(1, |median| ((whole / median * 4.0) as usize).clamp(1, most))
+            lengths.get(lengths.len() / 2).map(|median| whole / median)
         };
-        let counts = (along(area.width(), Rect::width), along(area.height(), Rect::height));
-        let remaining = Cell::new(boxes.len().saturating_mul(COMPARISONS_PER_BOX));
-        let mut grid = PieceBoxes { boxes, present: vec![], area, counts, cells: vec![vec![]; counts.0 * counts.1], large: vec![], remaining };
-        for (i, b) in grid.boxes.iter().enumerate() {
-            let Some(b) = b else { continue };
-            grid.present.push(i);
-            match cells_of(grid.area, counts, *b, MAX_CELLS) {
-                Some(cells) => cells.into_iter().for_each(|cell| grid.cells[cell].push(i)),
-                None => grid.large.push(i),
+        let (across, down) = (along(area.width(), Rect::width), along(area.height(), Rect::height));
+        let grids = [4.0, 1.0].map(|cells_per_box| {
+            let count = |fit: Option<f64>| fit.map_or(1, |fit| ((fit * cells_per_box) as usize).clamp(1, most));
+            let counts = (count(across), count(down));
+            let mut grid = Grid { counts, cells: vec![vec![]; counts.0 * counts.1], large: vec![] };
+            for (i, b) in boxes.iter().enumerate() {
+                let Some(b) = b else { continue };
+                match cells_of(area, counts, *b, MAX_CELLS) {
+                    Some(cells) => cells.into_iter().for_each(|cell| grid.cells[cell].push(i)),
+                    None => grid.large.push(i),
+                }
             }
-        }
-        grid
+            grid
+        });
+        let present = boxes.iter().enumerate().filter_map(|(i, b)| b.is_some().then_some(i)).collect();
+        let remaining = Cell::new(boxes.len().saturating_mul(COMPARISONS_PER_BOX));
+        PieceBoxes { boxes, present, area, grids, remaining }
     }
 
     /// The pieces above piece `below` whose boxes overlap or touch `reach`, in paint order.
-    /// An absent reach covers every box. The lookup uses the grid when its cells, their entries, and
-    /// the large boxes together cost less than scanning the present boxes above the piece.
+    /// An absent reach covers every box. The lookup uses a grid when its cells, and their entries and
+    /// the large boxes above the piece, together cost less than scanning the present boxes above it.
+    /// A reach outside the area of all the boxes costs nothing.
     /// Returns `None` when the budget is empty or cannot cover the chosen lookup.
-    pub fn above(&self, below: usize, reach: Option<Rect>) -> Option<Vec<usize>> {
+    pub fn above<'a>(&'a self, below: usize, reach: Option<Rect>) -> Option<Vec<usize>> {
+        let meet = |a: Rect, b: Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+        if reach.is_some_and(|reach| !meet(reach, self.area)) {
+            return Some(vec![]);
+        }
         let remaining = self.remaining.get();
         if remaining == 0 {
             return None;
         }
-        let later = &self.present[self.present.partition_point(|&i| i <= below)..];
-        let grid = reach.and_then(|reach| cells_of(self.area, self.counts, reach, later.len())).and_then(|cells| {
-            let count = cells.len() + cells.iter().map(|&cell| self.cells[cell].len()).sum::<usize>() + self.large.len();
-            (count < later.len()).then_some((cells, count))
-        });
-        let count = grid.as_ref().map_or(later.len(), |(_, count)| *count);
+        // Every list is in paint order, so the pieces above are its end.
+        let above = |list: &'a [usize]| &list[list.partition_point(|&i| i <= below)..];
+        let later = above(&self.present);
+        let lookup = |grid: &'a Grid| {
+            let cells = cells_of(self.area, grid.counts, reach?, later.len())?;
+            let count = cells.len() + cells.iter().map(|&cell| above(&grid.cells[cell]).len()).sum::<usize>() + above(&grid.large).len();
+            (count < later.len()).then_some((grid, cells, count))
+        };
+        let grid = self.grids.iter().filter_map(lookup).min_by_key(|(_, _, count)| *count);
+        let count = grid.as_ref().map_or(later.len(), |(_, _, count)| *count);
         self.remaining.set(remaining.saturating_sub(count));
         if count > remaining {
             return None;
         }
 
-        let meets =
-            |i: usize| i > below && self.boxes[i].is_some_and(|b| reach.is_none_or(|a| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1));
-        let Some((cells, _)) = grid else {
+        let meets = |i: usize| self.boxes[i].is_some_and(|b| reach.is_none_or(|reach| meet(reach, b)));
+        let Some((grid, cells, _)) = grid else {
             return Some(later.iter().copied().filter(|&i| meets(i)).collect());
         };
-        let mut found: Vec<usize> = cells.iter().flat_map(|&cell| &self.cells[cell]).chain(&self.large).copied().filter(|&i| meets(i)).collect();
+        let listed = cells.iter().flat_map(|&cell| above(&grid.cells[cell])).chain(above(&grid.large));
+        let mut found: Vec<usize> = listed.copied().filter(|&i| meets(i)).collect();
         found.sort_unstable();
         found.dedup();
         Some(found)
@@ -201,6 +224,35 @@ mod tests {
         }
     }
 
+    /// The small cells of a strongly distorted image's mesh reach far into each other: here each box
+    /// meets up to 168 of the 3,600.
+    #[test]
+    fn a_crowded_mesh_fits_the_budget() {
+        let boxes: Vec<Rect> = (0..3600)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 60) * 0.5, f64::from(i / 60) * 0.5);
+                Rect::new(x, y, x + 3.0, y + 3.0)
+            })
+            .collect();
+        let grid = PieceBoxes::new(boxes.iter().copied().map(Some), 0.0);
+        for (i, b) in boxes.iter().enumerate() {
+            assert!(grid.above(i, Some(*b)).is_some(), "piece {i}");
+        }
+    }
+
+    /// Boxes near a reach but outside it do not use up the budget of a lookup for the one that meets it.
+    #[test]
+    fn boxes_beside_the_reach_fit_the_budget() {
+        let reach = Rect::new(0.0, 0.0, 1.0, 10.0);
+        let count = 1100;
+        let beside = std::iter::repeat_n(Some(Rect::new(5.0, 0.0, 15.0, 10.0)), count);
+        let boxes = std::iter::repeat_n(None, count).chain(beside).chain([Some(Rect::new(39.0, 0.0, 40.0, 10.0)), Some(reach)]);
+        let grid = PieceBoxes::new(boxes, 0.0);
+        for i in 0..count {
+            assert_eq!(grid.above(i, Some(reach)), Some(vec![2 * count + 1]), "piece {i}");
+        }
+    }
+
     #[test]
     fn a_lookup_that_uses_the_last_comparison_returns_its_result() {
         let reach = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -209,6 +261,8 @@ mod tests {
             assert_eq!(grid.above(0, reach), Some(vec![1]));
         }
         assert_eq!(grid.above(0, reach), None);
+        // A reach past all the boxes needs no comparison.
+        assert_eq!(grid.above(0, Some(Rect::new(11.0, 0.0, 20.0, 10.0))), Some(vec![]));
     }
 
     #[test]

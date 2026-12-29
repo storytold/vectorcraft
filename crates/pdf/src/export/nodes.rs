@@ -144,15 +144,25 @@ struct Measured {
 /// The outline boxes of mixing and outline-knockout warp pieces, and image alpha for checking overlaps in paint order.
 struct WarpPieceOverlaps {
     outlines: PieceBoxes,
+    /// Those of `outlines` that can matter to a piece that paints only opaque pixels: of the pieces that
+    /// mix or leave a part of their outline less than opaque.
+    over_opaque: PieceBoxes,
     seams: WarpSeams,
 }
 
 impl WarpPieceOverlaps {
+    /// The pieces above piece `i` whose boxes meet `bounds` and that it may need a mask of
+    /// ([`PieceBoxes::above`]).
+    fn above(&self, i: usize, bounds: Rect) -> Option<Vec<usize>> {
+        let outlines = if self.seams.paints_opaque(i) { &self.over_opaque } else { &self.outlines };
+        outlines.above(i, Some(bounds))
+    }
+
     /// Whether a blending or overprinting piece overlaps a lower piece over opaque pixels.
     fn mixes_over_opaque(&self, elements: &[(&Node, Measured)], mixes: &[bool]) -> bool {
         for (i, (_, measured)) in elements.iter().enumerate() {
             let Some(bounds) = measured.bounds else { continue };
-            let Some(above) = self.outlines.above(i, Some(bounds)) else { return false };
+            let Some(above) = self.above(i, bounds) else { return false };
             if above.into_iter().any(|j| mixes[j] && self.seams.overlaps_opaquely(i, j)) {
                 return true;
             }
@@ -1012,10 +1022,10 @@ impl Exporter<'_> {
             };
             let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
             let drawn: Vec<&Node> = elements.iter().map(|(c, _)| *c).collect();
-            WarpPieceOverlaps {
-                outlines: PieceBoxes::new(elements.iter().zip(&masks).map(shape_box), 1.0),
-                seams: WarpSeams::under(self.doc, cut, under.as_ref()).drawn_as(&drawn),
-            }
+            let seams = WarpSeams::under(self.doc, cut, under.as_ref()).drawn_as(&drawn);
+            let boxes: Vec<Option<Rect>> = elements.iter().zip(&masks).map(shape_box).collect();
+            let uncovered = boxes.iter().enumerate().map(|(j, b)| b.filter(|_| mixes[j] || !seams.covers_outline(j)));
+            WarpPieceOverlaps { over_opaque: PieceBoxes::new(uncovered, 1.0), outlines: PieceBoxes::new(boxes.iter().copied(), 1.0), seams }
         });
         let knockout = can_knock_out && (unread.is_some() || overlaps.as_ref().is_some_and(|o| o.mixes_over_opaque(elements, &mixes)));
         WarpKnockout { mixes, masks, overlaps, knockout }
@@ -1214,7 +1224,7 @@ impl Exporter<'_> {
         let last_mask = masks.iter().rposition(Option::is_some);
         for (i, (c, measured)) in elements.iter().enumerate() {
             let near = match measured.bounds {
-                Some(b) if last_mask.is_some_and(|last| i < last) => overlaps.outlines.above(i, Some(b)),
+                Some(b) if last_mask.is_some_and(|last| i < last) => overlaps.above(i, b),
                 _ => Some(vec![]),
             };
             let Some(near) = near else {
