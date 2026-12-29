@@ -73,7 +73,7 @@ pub struct Variable {
 pub enum DataValue {
     Text(String),
     Visible(bool),
-    /// Absolute path of the file the objects of an image variable should show.
+    /// Path of the file the objects of an image variable should show, absolute or relative to the document's folder.
     Image(String),
     /// CSV of a graph's categories and series (same shape as Graph Data / `graph.setData`).
     Graph(String),

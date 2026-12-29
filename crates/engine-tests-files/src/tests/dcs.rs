@@ -54,6 +54,31 @@ fn a_dcs_file_places_as_one_linked_image_of_its_plates() {
 }
 
 #[test]
+fn an_eps_placed_document_updates_to_a_dcs_image_and_back() {
+    let dir = temp_dir("eps-to-dcs");
+    let eps = plate_eps([0, 0, 255, 255]);
+    let path = write(&dir, "pic.eps", eps.as_bytes());
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path})).unwrap();
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+
+    std::fs::write(&path, two_plates()).unwrap();
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { not_an_image() };
+    let link = im.link.as_ref().unwrap();
+    assert_eq!((&link.path, link.page), (&path, None));
+    assert!(doc.images[&im.key].is_separated());
+
+    std::fs::write(&path, eps.as_bytes()).unwrap();
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+}
+
+#[test]
 fn a_dcs_file_is_never_opened_or_embedded() {
     let dir = temp_dir("refused");
     let bytes = two_plates();

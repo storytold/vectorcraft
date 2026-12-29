@@ -11324,7 +11324,8 @@ already walks Image Trace. Short agent entry points:
   shows as a linked image, and its EPS, PDF, `.ai` or VectorCraft file as a placed document of its first page, in the
   bounds of the bound object; the page that a placed document of the same file shows stays. A data set skips a placed
   document file for an image changed by Perspective Distort or Free Distort and reports why in `warnings` once per file,
-  even when every binding is skipped and the command adds no undo step. `variable.rename {name, newName?, kind?}` is
+  even when every binding is skipped. The chosen row becomes active even when nothing applies, so Next and Previous
+  can move past it. `variable.rename {name, newName?, kind?}` is
   Variable Options: it renames a variable, changes its kind, or both, in one undo step, and adds none when the name
   and kind are the ones it has.
   A kind change unbinds each object that can't hold the new kind (a text variable keeps type with no other text
@@ -19084,7 +19085,8 @@ Actions panel plays an action as a `command.batch`, omitting steps whose playbac
 cleared. An action set saved as `.vcactions` keeps each excluded step with `excluded: true`; loading
 an earlier version 1 set without that flag includes every step. The Actions panel menu's Batch… runs
 `action.batch`: the same steps on every readable file in a folder (or every data set of the open document), with
-destination `none` | `saveAndClose` | `folder` and Override Open / Save / Export. With a Data Sets source,
+destination `none` | `saveAndClose` | `folder` and Override Open / Save / Export. Each data set's result row carries
+any `warnings` from `dataset.select`. With a Data Sets source,
 `saveAndClose` saves the open document over its own file after each data set, so the file keeps only the last one,
 and a document that was never saved, was converted from an older version or was restored by Data Recovery is
 refused before a data set is selected, unless a recorded Save or Save As step (not in the template format) writes a
@@ -22481,10 +22483,13 @@ there whose id is 0 or already used by another object a new id, and the next sav
 again for the placed documents of it inside that art in the other open documents. A PNG, JPEG,
 GIF or WebP file whose pixels can't be read is not shown: `links.relink` fails with "the image's pixels can't be
 read", and `links.update`, or `document.open` when it reads the file, lists it as missing, its images keeping what they
-showed. A linked image whose file is an EPS file, other than a DCS file, becomes a placed document in the same
-box when `document.open` or `links.update` reads the file; an image changed by Perspective Distort or Free Distort
-stays as it is, and its file is listed as missing. A placed document whose file is now a DCS file or another image
-file becomes a linked image in the same way. Without a file system (the web), linked images show their previews. A link whose path has a colon and no `/`
+showed. When `document.open` or `links.update` reads an ordinary EPS file (PostScript other than DCS, `.ai` or `.ait`)
+for a linked image, the image becomes a placed document. The image's Placement Options determine how it is placed,
+keeping its bounds by default. An image changed by Perspective Distort or Free Distort stays as it is, and its file
+is listed as missing. A placed document whose file is now a DCS
+file or another image file becomes a linked image in the same way. `links.relink` does the same with the
+file it is given, except that it refuses an ordinary EPS file for a distorted image and with `copy`. Without a file system (the web),
+linked images show their previews. A link whose path has a colon and no `/`
 or `\` is read as a classic Mac OS path (`Disk:Folder:file.tif`), a form that older `.ai` files can hold. The link
 keeps that path and is named by its last part. `links.info` gives that part as `fileName` and the rest as `location`,
 and `links.relink {folder}`, the search of the document's folder and `links.findFiles` look for a file of that name.

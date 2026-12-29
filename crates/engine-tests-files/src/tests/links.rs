@@ -2361,6 +2361,82 @@ fn an_eps_read_in_part_for_a_linked_image_warns() {
     assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("frobnicate"))), "{r}");
 }
 
+#[test]
+fn relink_converts_between_an_image_and_an_eps_placed_document() {
+    let dir = Folder::new("relink-eps");
+    let (photo, art) = (dir.file("photo.png"), dir.file("links/art.eps"));
+    write(&photo, &png(60, 30, RED));
+    write(&art, RED_EPS.replace("rectfill", "rectfill\nfrobnicate").as_bytes());
+    let mut s = session();
+    let (plain, distorted) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("object.distort", &json!({"ids": [distorted.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    save(&mut s, &dir.file("poster.vectorcraft"));
+
+    for (id, copy) in [(distorted, false), (plain, true)] {
+        let before = image(&s, id);
+        let e = s.execute("links.relink", &json!({"ids": [id.0], "path": art, "copy": copy})).unwrap_err().to_string();
+        assert!(e.contains("not an image VectorCraft reads"), "{e}");
+        assert_eq!(image(&s, id), before);
+    }
+    assert!(!Path::new(&dir.file("art.eps")).exists());
+
+    let r = s.execute("links.relink", &json!({"ids": [plain.0], "path": art})).unwrap();
+    assert_eq!(r["relinked"], json!([plain.0]), "{r}");
+    assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("frobnicate"))), "{r}");
+    let NodeKind::PlacedDocument(p) = &s.doc().unwrap().doc.node(plain).unwrap().kind else { panic!("a placed document") };
+    assert_eq!((&p.link.path, p.link.page, p.page_box), (&art, Some(1), vectorcraft_doc::PageBox::Crop));
+
+    let r = s.execute("links.relink", &json!({"ids": [plain.0], "path": photo})).unwrap();
+    assert_eq!(r["relinked"], json!([plain.0]), "{r}");
+    let link = image(&s, plain).link.unwrap();
+    assert_eq!((link.path, link.page), (photo, None));
+}
+
+#[test]
+fn an_eps_placed_document_updates_to_an_image_and_back() {
+    let dir = Folder::new("eps-update-to-png");
+    let art = dir.file("art.eps");
+    write(&art, RED_EPS.as_bytes());
+    let mut s = session();
+    let id = place(&mut s, &art);
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+
+    write(&art, &png(60, 30, BLUE));
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    let link = image(&s, id).link.unwrap();
+    assert_eq!((&link.path, link.page), (&art, None));
+
+    write(&art, RED_EPS.as_bytes());
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+}
+
+#[test]
+fn opening_updates_only_the_undistorted_image_of_an_eps_file() {
+    let dir = Folder::new("open-distorted-eps");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let (plain, distorted) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("object.distort", &json!({"ids": [distorted.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+
+    write(&photo, RED_EPS.as_bytes());
+    s.execute("prefs.set", &json!({"key": "updateLinks", "value": "automatically"})).unwrap();
+    let r = open(&mut s, &doc_path);
+    for (field, id) in [("updatedLinks", plain), ("missingLinks", distorted)] {
+        let rows = r[field].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{r}");
+        assert_eq!(rows[0]["ids"], json!([id.0]), "{r}");
+    }
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)));
+    assert!(doc.node(distorted).unwrap().is_distorted_image());
+}
+
 /// An image variable shows an EPS file, and then an image file again, in the bounds of the object it
 /// binds, and a data set records the file's path. The Variables panel's commands bind the placed
 /// document as they bind a linked image.
@@ -2417,28 +2493,33 @@ fn image_data_sets_swap_between_image_and_eps_files() {
 #[test]
 fn image_data_sets_warn_when_distorted_images_cannot_show_an_eps() {
     let dir = Folder::new("distorted-eps-data-sets");
-    let (photo, art) = (dir.file("photo.png"), dir.file("art.eps"));
+    let (photo, art, other) = (dir.file("photo.png"), dir.file("art.eps"), dir.file("other.png"));
     write(&photo, &png(60, 30, RED));
     write(&art, RED_EPS.as_bytes());
+    write(&other, &png(60, 30, BLUE));
     let mut s = session();
     let distorted = [place(&mut s, &photo), place(&mut s, &photo)];
     for id in distorted {
         s.execute("object.distort", &json!({"ids": [id.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
     }
-    let before = distorted.map(|id| image(&s, id));
     s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
     s.execute("variable.bind", &json!({"variable": "Photo", "ids": distorted.map(|id| id.0)})).unwrap();
-    s.execute("dataset.new", &json!({"name": "Eps", "values": {"Photo": art}})).unwrap();
+    for (name, path) in [("First", &photo), ("Eps", &art), ("Last", &other)] {
+        s.execute("dataset.new", &json!({"name": name, "values": {"Photo": path}})).unwrap();
+    }
 
     let warning = json!(["art.eps: an image changed by Perspective Distort or Free Distort shows image files only"]);
-    let undo = s.doc().unwrap().history.undo.len();
-    let r = s.execute("dataset.select", &json!({"name": "Eps"})).unwrap();
-    assert_eq!((&r["applied"], &r["skipped"], &r["warnings"]), (&json!(0), &json!(2), &warning), "{r}");
-    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("dataset.select", &json!({"name": "First"})).unwrap();
+    let before = distorted.map(|id| image(&s, id));
+    let r = s.execute("dataset.next", &json!({})).unwrap();
+    assert_eq!((&r["name"], &r["applied"], &r["skipped"], &r["warnings"]), (&json!("Eps"), &json!(0), &json!(2), &warning), "{r}");
     assert_eq!(distorted.map(|id| image(&s, id)), before);
+    let r = s.execute("dataset.next", &json!({})).unwrap();
+    assert_eq!((&r["name"], &r["applied"]), (&json!("Last"), &json!(2)), "{r}");
 
     let plain = place(&mut s, &photo);
     s.execute("variable.bind", &json!({"variable": "Photo", "ids": [plain.0]})).unwrap();
+    let before = distorted.map(|id| image(&s, id));
     let r = s.execute("dataset.select", &json!({"name": "Eps"})).unwrap();
     assert_eq!((&r["applied"], &r["skipped"], &r["warnings"]), (&json!(1), &json!(2), &warning), "{r}");
     assert_eq!(distorted.map(|id| image(&s, id)), before);

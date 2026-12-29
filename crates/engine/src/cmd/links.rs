@@ -2473,13 +2473,17 @@ impl Read {
 /// placed documents. A DCS file is read as an image, and a PostScript `.ai` or `.ait` file has an
 /// artboard, which is not the box its link shows.
 fn is_eps_document(f: &mut Found) -> bool {
-    let eps =
-        |head: &[u8]| vectorcraft_pdf::is_postscript(head) && fileio::detect(&f.path, head).is_none_or(|format| !matches!(format.id, "ai" | "ait"));
     let eps = match &f.bytes {
-        Some(bytes) => eps(bytes),
-        None => fileio::read_file_head(&f.path, fileio::importer::SNIFF_BYTES).is_ok_and(|head| eps(&head)),
+        Some(bytes) => is_eps_postscript(&f.path, bytes),
+        None => fileio::read_file_head(&f.path, fileio::importer::SNIFF_BYTES).is_ok_and(|head| is_eps_postscript(&f.path, &head)),
     };
     eps && !is_dcs_file(f)
+}
+
+/// Whether the file at `path`, which starts with `head`, is PostScript other than an `.ai` or `.ait`
+/// file: an EPS file, or a DCS file.
+fn is_eps_postscript(path: &str, head: &[u8]) -> bool {
+    vectorcraft_pdf::is_postscript(head) && fileio::detect(path, head).is_none_or(|format| !matches!(format.id, "ai" | "ait"))
 }
 
 /// The groups that the file at `f` is read for in place of `g`: when it is an EPS file
@@ -2499,25 +2503,24 @@ fn groups_to_read(f: &mut Found, g: Group) -> Vec<Group> {
 /// is distorted ([`groups_to_read`]), and placed documents whose file is now a DCS file or another image
 /// file show its image.
 fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut ImageReads) -> Result<Read> {
-    let shown = match g.document {
-        Some(shown) => (!is_dcs_file(f)).then_some(shown),
-        None => (is_eps_document(f) && g.distorted.is_empty()).then_some((false, PageBox::Crop)),
-    };
+    let shown = g.document.or_else(|| (is_eps_document(f) && g.distorted.is_empty()).then_some((false, PageBox::Crop)));
     if let Some((bounding, page_box)) = shown {
         if !f.has_room() {
             return Err(bad(cmd, format!("`{}`: {}", fileio::file_name(&f.path), super::place::document::no_room())));
         }
-        let bytes = f.read()?;
-        if super::place::document::is_document(&f.path, &bytes) {
-            let page = g.link.page.unwrap_or(1);
-            let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
-            let mut link = f.link(&bytes, &g.link);
-            if g.document.is_none() {
-                link.page = Some(page);
+        if g.document.is_none() || !is_dcs_file(f) {
+            let bytes = f.read()?;
+            if super::place::document::is_document(&f.path, &bytes) {
+                let page = g.link.page.unwrap_or(1);
+                let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
+                let mut link = f.link(&bytes, &g.link);
+                if g.document.is_none() {
+                    link.page = Some(page);
+                }
+                return Ok(Read::Document(link, src));
             }
-            return Ok(Read::Document(link, src));
+            f.bytes = Some(bytes);
         }
-        f.bytes = Some(bytes);
     }
     read_image(f, &g.link, Some(&ShownInks::in_document(d, g.own_profile)), reads).map(Read::Image)
 }
@@ -4278,7 +4281,7 @@ fn read_modified(
         let profile = profile.map(|(path, note)| (path.to_owned(), note));
         let mut notes = spot_swatch_notes(d, std::iter::once(&read));
         notes.extend(file_notes(std::iter::once(&read)));
-        notes.extend(new_document_notes(g, &read));
+        notes.extend(new_document_notes(g.document.is_some(), &read));
         if let Some((path, note)) = install_read(d, &g.ids, read, force, Some(g))? {
             read_notes.colors.add(&path, note.to_owned());
         }
@@ -4577,11 +4580,8 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
     let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
     let force = (laid_out_again || unread).then_some(Preserve::Bounds);
     match &was.kind {
-        NodeKind::Image(im) if g.document.is_none() || unread => {
+        NodeKind::Image(im) => {
             let (Some(link), Some(blob)) = (im.link.clone(), read_blob(first, &im.key, false).cloned()) else { return false };
-            if g.document.is_some() && !blob.is_separated() {
-                return false;
-            }
             let blob = ShownInks::in_document(d, g.own_profile).preview(blob);
             if im.key == g.key && g.document.is_none() {
                 store_image(d, &g.key, blob, true);
@@ -5105,7 +5105,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>, m
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
-    for note in reads.iter().flat_map(|(g, read)| new_document_notes(g, read)) {
+    for note in reads.iter().flat_map(|(g, read)| new_document_notes(g.document.is_some(), read)) {
         if !warnings.contains(&note) {
             warnings.push(note);
         }
@@ -5177,12 +5177,11 @@ fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     out
 }
 
-/// The other notes of the EPS file `read` for the linked images of `g`, which show it as placed
-/// documents from now on, each after the file's name: what of it isn't read. [`file_notes`] has the
-/// rest.
-fn new_document_notes(g: &Group, read: &Read) -> Vec<String> {
+/// What of the EPS file isn't read when an image becomes a placed document, after the file's name.
+/// [`file_notes`] has the rest.
+fn new_document_notes(was_placed: bool, read: &Read) -> Vec<String> {
     let Read::Document(link, src) = read else { return vec![] };
-    if g.document.is_some() {
+    if was_placed {
         return vec![];
     }
     src.warnings.iter().filter(|w| !super::place::document::says_no_preview(w)).map(|w| named_note(link, w)).collect()
@@ -5443,28 +5442,28 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let mut checked = vec![];
     for (ids, path) in files {
         let bytes = fileio::share_file(read_file(&path)?);
-        let mut dcs = None;
-        // Images show the file; placed documents each show their artboard or page of it.
+        let dcs = super::place::dcs::is_dcs(&bytes);
+        let pixels = dcs || (fileio::is_raster_image(&bytes) && !super::place::document::is_document(&path, &bytes));
+        let eps = !pixels && copy_to.is_none() && s.image_only.get().is_none() && is_eps_postscript(&path, &bytes);
+        // Placed documents keep their page of a document file, and show an image file as images. Images
+        // that can show an EPS file take its one page.
         let mut images = RelinkImageGroups::new();
         let mut documents: Vec<((u32, bool, PageBox), Vec<NodeId>)> = vec![];
         for id in ids {
-            match stored(&doc, id).map(|n| &n.kind) {
-                Some(NodeKind::PlacedDocument(pl))
-                    if is_unread(&doc, &pl.link, &pl.key, true) && *dcs.get_or_insert_with(|| super::place::dcs::is_dcs(&bytes)) =>
-                {
-                    images.entry(pl.link.plate_names.clone()).or_default().push(id);
+            let Some(n) = stored(&doc, id) else { continue };
+            let page = match &n.kind {
+                NodeKind::PlacedDocument(pl) if !pixels => Some((pl.page(), pl.bounding, pl.page_box)),
+                NodeKind::Image(_) if eps && !n.is_distorted_image() => Some((1, false, PageBox::Crop)),
+                _ => None,
+            };
+            if let Some(page) = page {
+                match documents.iter_mut().find(|(key, _)| *key == page) {
+                    Some((_, ids)) => ids.push(id),
+                    None => documents.push((page, vec![id])),
                 }
-                Some(NodeKind::PlacedDocument(pl)) => {
-                    let k = (pl.page(), pl.bounding, pl.page_box);
-                    match documents.iter_mut().find(|(e, _)| *e == k) {
-                        Some((_, ids)) => ids.push(id),
-                        None => documents.push((k, vec![id])),
-                    }
-                }
-                Some(NodeKind::Image(im)) => {
-                    images.entry(im.link.as_ref().map(|link| link.plate_names.clone()).unwrap_or_default()).or_default().push(id)
-                }
-                _ => images.entry(BTreeMap::new()).or_default().push(id),
+            } else {
+                let names = linked(n).map(|(link, _, _)| link.plate_names.clone()).unwrap_or_default();
+                images.entry(names).or_default().push(id);
             }
         }
         // Read before it is copied: a file that can't be shown isn't copied.
@@ -5476,7 +5475,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                     return e;
                 }
                 // A file in no image format; a damaged image keeps its own error.
-                if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
+                if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !dcs {
                     s.image_only.set(Some(false));
                 }
                 bad(C, format!("{path}: {e}"))
@@ -5529,9 +5528,19 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let relinked: Vec<u64> = reads.iter().flat_map(|(ids, _)| ids_json(ids)).collect();
     let unpreserved = preserve.and_then(|_| unpreserved_note(&doc, &reads));
     let refused_colors = refused_color_notes(&doc, reads.iter().map(|(ids, read)| (ids.as_slice(), read)));
-    drop(doc);
     let mut warnings = spot_swatch_notes(&s.doc()?.doc, reads.iter().map(|(_, read)| read));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
+    for (ids, read) in &reads {
+        if !matches!(read, Read::Document(..)) || !ids.iter().any(|id| matches!(stored(&doc, *id).map(|n| &n.kind), Some(NodeKind::Image(_)))) {
+            continue;
+        }
+        for note in new_document_notes(false, read) {
+            if !warnings.contains(&note) {
+                warnings.push(note);
+            }
+        }
+    }
+    drop(doc);
     warnings.extend(profile_notes.warnings());
     warnings.extend(unpreserved);
     warnings.extend(refused_colors);
@@ -8225,9 +8234,12 @@ mod tests {
                 use super::super::place::document::{MAX_FILE, no_room};
                 let size = std::mem::replace(&mut found.size, MAX_FILE as u64 + 1);
                 let mut reads = ImageReads::new();
-                let read = vectorcraft_doc::source::with_free(Some(0), None, || read_for(&d, &mut found, &g, "links.update", &mut reads));
+                let (read, seen) = fileio::touched(|| {
+                    vectorcraft_doc::source::with_free(Some(0), None, || read_for(&d, &mut found, &g, "links.update", &mut reads))
+                });
                 let error = read.err().unwrap().to_string();
                 assert!(error.contains(&no_room()), "{error}");
+                assert!(!seen.contains(&found.path), "the file is refused before probing it");
                 found.size = size;
             }
             let bytes = found.read().unwrap();

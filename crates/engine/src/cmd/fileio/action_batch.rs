@@ -1278,13 +1278,19 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
         let lower = stem.to_lowercase();
         let reserved_folder = |name: &str| (name != lower && taken.contains(name)) || (reserved.contains(name) && !(name == lower && planned_folder));
         let mut pass = || process_one_dataset(s, &run, &places, key, name, (stem, &reserved_folder), &mut written);
-        let result = match &kept {
+        let (selected, result) = match &kept {
             Some(kept) => crate::file_access::with_write_guard(KeptFiles::guard(kept, own.as_deref()), pass),
             None => pass(),
         };
+        let with_warnings = |mut row: Value| {
+            if let Some(warnings) = selected.get("warnings") {
+                row["warnings"] = warnings.clone();
+            }
+            row
+        };
         match result {
             Ok(row) => {
-                processed.push(row);
+                processed.push(with_warnings(row));
                 if let Some(log) = log {
                     log.played();
                 }
@@ -1298,7 +1304,7 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
                 if run.captured.borrow().remaining.is_none() {
                     return Err(e);
                 }
-                processed.push(json!({"dataset": name, "error": error}));
+                processed.push(with_warnings(json!({"dataset": name, "error": error})));
                 if run.stop_on_error {
                     return Ok(json!({"processed": processed, "count": processed.len(), "failed": failed, "stopped": true}));
                 }
@@ -1800,7 +1806,7 @@ fn capture_keys(names: &[String]) -> Vec<String> {
 }
 
 /// Plays the steps on the data set named `name`, keeping its resolved values under `key`
-/// ([`capture_keys`]).
+/// ([`capture_keys`]). Returns the selection reply for its warnings, and the result of the pass.
 #[cfg(not(target_arch = "wasm32"))]
 fn process_one_dataset(
     s: &mut Session,
@@ -1810,13 +1816,19 @@ fn process_one_dataset(
     name: &str,
     (stem, reserved): (&str, &dyn Fn(&str) -> bool),
     written: &mut HashSet<String>,
-) -> Result<Value> {
-    s.execute("dataset.select", &json!({"name": name}))?;
-    let names = PassNames::new(s, stem, "vectorcraft", reserved);
-    let batch = play_steps(s, run, places, key, &names, written)?;
-    // Data sets share one open document: write each row out but leave it open for the next.
-    finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
-    Ok(json!({"dataset": name, "result": batch}))
+) -> (Value, Result<Value>) {
+    let selected = match s.execute("dataset.select", &json!({"name": name})) {
+        Ok(selected) => selected,
+        Err(e) => return (Value::Null, Err(e)),
+    };
+    let mut pass = || -> Result<Value> {
+        let names = PassNames::new(s, stem, "vectorcraft", reserved);
+        let batch = play_steps(s, run, places, key, &names, written)?;
+        // Data sets share one open document: write each row out but leave it open for the next.
+        finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
+        Ok(json!({"dataset": name, "result": batch}))
+    };
+    (selected, pass())
 }
 
 /// Writes the pass over `source` to the batch's destination: a file source, given by its path, is
