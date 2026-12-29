@@ -2340,7 +2340,6 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
 fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
     use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
     use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
-    use vectorcraft_doc::swatches::{node_paints, override_paints};
     /// Whether an object is drawn when it is hidden.
     #[derive(Clone, Copy, PartialEq)]
     enum Hidden {
@@ -2420,18 +2419,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         }
         let in_blend = hidden == Hidden::InBlend;
         let members = if shows_hidden_members(n, in_blend) { Hidden::InBlend } else { Hidden::LeftOut };
-        // Hidden fills and strokes and strokes without a width are not written, except that the steps
-        // of a blend can show them. In the order of `node_paints`: the object's own, those of the
-        // characters and those of a type path.
-        let any = in_blend || members == Hidden::InBlend;
-        let (runs, type_path) = match &n.kind {
-            NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
-            _ => (&[][..], &[][..]),
-        };
-        let characters = runs.iter().flat_map(|r| [true, r.style.has_stroke()]);
-        let written = n.appearance.items.iter().map(paints).chain(characters).chain(type_path.iter().map(paints)).chain(std::iter::repeat(true));
-        let own = node_paints(n).zip(written).filter(|(_, written)| any || *written).map(|(paint, _)| paint);
-        for paint in own.chain(override_paints(n)) {
+        for paint in drawn_paints(n, in_blend, false) {
             if let Paint::Pattern { pattern, .. } = paint {
                 drawn(&mut stack, true, pattern.as_str(), at.deeper(1));
             }
@@ -2454,6 +2442,24 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         }
     }
     levels.into_iter().filter_map(|(art, places)| Some((art, places.iter().map(|at| at.level).max()?))).collect()
+}
+
+/// The paints of `n` that draw, including its symbol overrides.
+fn drawn_paints(n: &Node, in_blend: bool, all: bool) -> impl Iterator<Item = &Paint> {
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+
+    // Hidden fills and strokes and strokes without a width are not written, except that the steps
+    // of a blend can show them. In the order of `node_paints`: the object's own, those of the
+    // characters and those of a type path.
+    let any = all || in_blend || shows_hidden_members(n, in_blend);
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+        _ => (&[][..], &[][..]),
+    };
+    let characters = runs.iter().flat_map(|r| [true, r.style.has_stroke()]);
+    let written = n.appearance.items.iter().map(paints).chain(characters).chain(type_path.iter().map(paints)).chain(std::iter::repeat(true));
+    let own = node_paints(n).zip(written).filter(move |(_, written)| any || *written).map(|(paint, _)| paint);
+    own.chain(override_paints(n))
 }
 
 /// The names of the patterns that the art of `d` paints with, hidden objects included, by way of the

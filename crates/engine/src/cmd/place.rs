@@ -252,14 +252,16 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     let notes = fileio::dxfimport::missing_image_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
     let restored = super::links::give_back(src, &was, source, &mut links, true, path);
-    *nodes = std::mem::take(&mut src.layers).into_iter().map(Arc::unwrap_or_clone).collect();
-    if restored.is_empty() {
-        return false;
-    }
+    let layers = std::mem::take(&mut src.layers);
+    let natural = (!restored.is_empty()).then(|| restored_image_bounds(src, &layers));
+    *nodes = layers.into_iter().map(Arc::unwrap_or_clone).collect();
+    let Some((natural, approximated)) = natural else { return false };
     // A restored image can have a clipping path, which its placeholder is drawn without.
-    let natural = placed_bounds(&src.without_template_sublayers().symbol_boxes(), nodes, false);
-    if let Some(natural) = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0) {
+    if let Some(natural) = natural {
         loaded.natural = natural;
+    }
+    if approximated && !loaded.warnings.iter().any(|w| w == OPENED_CLIP_BOUNDS) {
+        loaded.warnings.push(OPENED_CLIP_BOUNDS.into());
     }
     // Two files of one name in different folders have the same note: one is dropped for each file given back.
     let mut dropped: HashMap<String, usize> = HashMap::new();
@@ -1456,6 +1458,36 @@ fn open_clip_resources(doc: &Document, layers: &[Arc<Node>]) -> Document {
     doc
 }
 
+/// Opens copying clips in the art and resources used to measure a placement.
+struct PlacementMeasure {
+    opened: Option<Document>,
+}
+
+impl PlacementMeasure {
+    fn new(doc: &Document, layers: &[Arc<Node>], past: bool) -> Self {
+        Self { opened: past.then(|| open_clip_resources(doc, layers)) }
+    }
+
+    fn art(&self, n: &Arc<Node>) -> Arc<Node> {
+        let mut art = n.clone();
+        if self.opened.is_some() {
+            open_copied_clips(&mut art);
+        }
+        art
+    }
+}
+
+/// Measures the placement frame after restoring its linked images.
+fn restored_image_bounds(doc: &Document, layers: &[Arc<Node>]) -> (Option<Rect>, bool) {
+    let drawn = doc.without_template_sublayers();
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(&drawn, layers);
+    let measure = PlacementMeasure::new(&drawn, layers, past);
+    let symbols = measure.opened.as_ref().unwrap_or(&drawn).symbol_boxes();
+    let bounds = layers.iter().fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(&symbols, measure.art(n))));
+    let bounds = bounds.filter(|r| r.width() > 0.0 || r.height() > 0.0);
+    (bounds, past && bounds.is_some())
+}
+
 /// The placeable art of `layers` that lies on `board`, as [`layer_objects`] gives it, and without
 /// `cropped` the bounds of what its objects draw. An object lies on it when its drawn bounds
 /// ([`exported_bounds`]) do, or, for an object that draws nothing, its visual bounds. A clipping
@@ -1479,16 +1511,10 @@ fn on_artboard_with_clip_limit(
     cropped: bool,
     past: bool,
 ) -> (Vec<Node>, Option<Rect>, bool) {
-    let opened = past.then(|| open_clip_resources(symbols.document(), layers));
-    let opened_symbols = opened.as_ref().map(Document::symbol_boxes);
+    let measure = PlacementMeasure::new(symbols.document(), layers, past);
+    let opened_symbols = measure.opened.as_ref().map(Document::symbol_boxes);
     let symbols = opened_symbols.as_ref().unwrap_or(symbols);
-    let measured = |n: &Arc<Node>| {
-        let mut art = n.clone();
-        if past {
-            open_copied_clips(&mut art);
-        }
-        art
-    };
+    let measured = |n: &Arc<Node>| measure.art(n);
     let on_board = |n: &Arc<Node>| {
         let n = measured(n);
         let b = exported_bounds(symbols, n.clone()).or_else(|| n.visual_bounds_with(symbols));

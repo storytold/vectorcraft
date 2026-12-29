@@ -2962,6 +2962,24 @@ mod tests {
         assert_eq!(left, before - 4);
     }
 
+    /// Refusing the bare copies leaves the placement budget refused.
+    #[test]
+    fn copies_that_do_not_fit_without_masks_stay_refused() {
+        use vectorcraft_doc::live::{reserve_placement_work, with_placement_work};
+
+        let (mut d, n) = placed_square();
+        let mut left = 3;
+        let placed = with_placement_work(&mut left, || {
+            let mut refused = false;
+            assert!(super::rasterize_effect_image(&mut d, &n, false, None, &mut refused).is_none());
+            assert!(!reserve_placement_work(|| 0));
+            ((), 0)
+        });
+        assert_eq!(placed, None);
+        assert_eq!(left, 3);
+        assert!(d.images.is_empty());
+    }
+
     /// The opacity masks of the images placed count toward an expansion's limit with the copies.
     #[test]
     fn copies_that_fit_without_their_masks_are_refused() {

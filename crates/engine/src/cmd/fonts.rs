@@ -1931,28 +1931,33 @@ impl<'a> Printed<'a> {
     /// art `n` draws ([`vectorcraft_render::effects::evaluate_container`]), unless a container
     /// around it already draws it. A container whose effects leave its members where they are (a
     /// drop shadow) gives no art. A container with a 3D effect is kept as it is: its solids are
-    /// built for each type in it ([`Printed::find_drawn`]).
+    /// built for each type in it ([`Printed::find_drawn`]). Other containers are evaluated with the
+    /// art and resources used for measurement.
     fn enter_drawn(&mut self, n: &Node, moved: bool, offset: Option<Vec2>) {
         if !moved || offset.is_some() || !self.own || self.pages.is_empty() || self.drawn.is_some() {
             return;
         }
         if has_three_d(n) {
             self.drawn = Some(std::rc::Rc::new(Drawn { art: n.clone(), shift: self.shift, raw: true }));
-        } else if let Some(art) = vectorcraft_render::effects::evaluate_container(Some(self.d), n) {
-            self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift, raw: false }));
+        } else {
+            let (changed, doc) = self.measured_art(n);
+            if let Some(art) = vectorcraft_render::effects::evaluate_container(Some(doc), changed.as_ref().unwrap_or(n)) {
+                self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift, raw: false }));
+            }
         }
     }
 
     /// Inside `n`, when it is a blend, envelope or Repeat, which draws its art elsewhere than it
     /// lies: the type below it is measured in the art it draws
     /// ([`vectorcraft_render::effects::expand_live_for_drawing`]), where that art keeps the type's
-    /// id; type it doesn't find there isn't measured.
+    /// id; type it doesn't find there isn't measured. Uses the art and resources used for measurement.
     fn enter_live(&mut self, n: &Node) {
         let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
         if !live || !self.own || self.pages.is_empty() || self.drawn.is_some() {
             return;
         }
-        let art = vectorcraft_render::effects::expand_live_for_drawing(Some(self.d), n);
+        let (changed, doc) = self.measured_art(n);
+        let art = vectorcraft_render::effects::expand_live_for_drawing(Some(doc), changed.as_ref().unwrap_or(n));
         let art = Node::group(n.id, art.into_iter().map(Arc::new).collect());
         self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift, raw: false }));
     }
@@ -2140,6 +2145,14 @@ impl<'a> Printed<'a> {
     fn without_clip_copies(&self) -> Option<&WithoutClipCopies> {
         let measured = || vectorcraft_render::effects::measured_layers_without_clip_copies(self.d, self.layers).map(WithoutClipCopies::new);
         self.measured.get_or_init(measured).as_ref()
+    }
+
+    /// The art and resources to evaluate after omitting over-limit clipping path copies.
+    fn measured_art(&self, n: &Node) -> (Option<Node>, &Document) {
+        match self.without_clip_copies() {
+            Some(fits) => (vectorcraft_render::effects::clips_without_copies(n), &fits.d),
+            None => (None, self.d),
+        }
     }
 
     /// Where `n` paints, its effects applied as far as the output applies them
@@ -3342,6 +3355,55 @@ mod tests {
         assert!(measured.d.symbols[0].art.clipping_path().unwrap().appearance.effects.is_empty());
         let selected = Printed::for_layers(&d, &d.layers[..1]);
         assert_eq!(selected.measured_clip(&Arc::new(clip.clone())).as_ref(), &clip);
+    }
+
+    /// Measures a container and a Repeat using the clipping paths kept after the copy limit.
+    #[test]
+    fn drawn_font_art_uses_clips_without_copies_past_the_limit() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec};
+
+        let d = Document::new(200.0, 100.0);
+        let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut clip = Node::path(NodeId(700), shapes::rectangle(square), Appearance::default());
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10, "copies": 2}), visible: true });
+        let member = Node::path(NodeId(701), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), Appearance::default_art());
+        let mut clipped = Node::group(NodeId(702), vec![Arc::new(clip), Arc::new(member)]);
+        clipped.set_clips(true);
+
+        let mut container = Node::group(NodeId(703), vec![Arc::new(clipped.clone())]);
+        container.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 200}), visible: true });
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(clipped)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a Grid") };
+        (*rows, *cols) = (1, 1);
+        let repeat = Node::new(NodeId(704), NodeKind::Repeat(repeat));
+
+        let pages = [Rect::new(0.0, 0.0, 200.0, 100.0)];
+        let widths = |live, over_limit| {
+            let mut walk = Printed::new(&d);
+            walk.pages = &pages;
+            if over_limit {
+                let _ = walk.measured.get_or_init(|| Some(WithoutClipCopies::new(d.clone())));
+            }
+            if live {
+                walk.enter_live(&repeat);
+            } else {
+                walk.enter_drawn(&container, true, None);
+            }
+            let drawn = walk.drawn.unwrap();
+            let mut widths = vec![];
+            drawn.art.walk(&mut |n| {
+                if let Some(clip) = n.clipping_path() {
+                    let (path, _) = vectorcraft_render::effects::clip_outline(clip).unwrap();
+                    widths.push(path.bounding_box().width());
+                }
+            });
+            widths
+        };
+        assert_eq!(widths(false, true), [20.0]);
+        assert_eq!(widths(true, true), [10.0]);
+        assert!(widths(false, false).iter().any(|width| *width > 20.0));
+        assert!(widths(true, false).iter().any(|width| *width > 10.0));
     }
 
     /// A change of the fonts that is counted while a change of the Language packs is being counted

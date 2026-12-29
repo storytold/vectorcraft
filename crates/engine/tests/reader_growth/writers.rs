@@ -324,7 +324,7 @@ fn copied_clipping_paths_past_the_limit_keep_the_editing_copy() {
     let _one = measuring();
     set_up();
     let d = holding(|d| {
-        let shape = shapes::rectangle(Rect::new(20.0, 20.0, 10.0, 10.0));
+        let shape = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
         let mut clip = Node::path(d.alloc_id(), shape.clone(), Appearance::default());
         clip.set_clipping_path(true);
         clip.appearance.effects.push(copying(2));
@@ -338,14 +338,16 @@ fn copied_clipping_paths_past_the_limit_keep_the_editing_copy() {
     let id = clipped.id;
     let mut s = Session::new();
     s.add_document(d, None);
-    let export = |s: &mut Session| {
-        let out = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
+    let export = |s: &mut Session, preserve_editing| {
+        let out = s.execute("document.exportPdf", &json!({"preserveEditing": preserve_editing})).unwrap();
         vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap()
     };
-    let normal = export(&mut s);
-    let past = with_max_generated(2, || export(&mut s));
+    let normal = export(&mut s, true);
+    let past = with_max_generated(2, || export(&mut s, true));
+    let plain = with_max_generated(2, || export(&mut s, false));
     assert!(!vectorcraft_pdf::has_illustrator_data(&normal, None));
     assert!(vectorcraft_pdf::has_illustrator_data(&past, None));
+    assert!(!vectorcraft_pdf::has_illustrator_data(&plain, None));
     for pdf in [normal, past] {
         let mut reader = Session::new();
         let params = json!({"name": "copied-clip.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
@@ -353,6 +355,42 @@ fn copied_clipping_paths_past_the_limit_keep_the_editing_copy() {
         assert_eq!(opened["restored"], true);
         let restored = reader.doc().unwrap().doc.node(id).unwrap().clipping_path().unwrap();
         assert_eq!(restored, &clip);
+    }
+}
+
+/// Placement opens over-limit clipping paths for measurement and keeps them in the placed art.
+#[test]
+fn copied_clipping_paths_past_the_limit_open_for_placing() {
+    let _one = measuring();
+    set_up();
+    let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 15, "copies": 2}), visible: true };
+    let d = holding(|d| {
+        let clip_shape = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
+        let mut clip = Node::path(d.alloc_id(), clip_shape, Appearance::default());
+        clip.set_clipping_path(true);
+        clip.appearance.effects.push(effect.clone());
+        let art_shape = shapes::rectangle(Rect::new(20.0, 20.0, 100.0, 30.0));
+        let member = Node::path(d.alloc_id(), art_shape, Appearance::default_art());
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let bytes = vectorcraft_format::save_file(&d);
+    let params = json!({"name": "copied-clip.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes), "crop": "bounding"});
+    for past in [false, true] {
+        let mut s = Session::new();
+        s.add_document(Document::new(200.0, 200.0), None);
+        let placed = if past { with_max_generated(2, || s.execute("file.place", &params)) } else { s.execute("file.place", &params) }.unwrap();
+        let warning = "Placement bounds were approximated with clipping paths open because their copies exceeded the object limit";
+        assert_eq!(placed["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning)), past);
+
+        let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+        let art = s.doc().unwrap().doc.node(id).unwrap();
+        let clipped = &art.children().unwrap()[0];
+        assert!(clipped.clips());
+        let clip = clipped.clipping_path().unwrap();
+        let [copying] = clip.appearance.effects.as_slice() else { panic!("expected one clipping path effect") };
+        assert_eq!((&copying.id, copying.visible, &copying.params["copies"]), (&effect.id, true, &effect.params["copies"]));
     }
 }
 

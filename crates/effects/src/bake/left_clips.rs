@@ -17,7 +17,6 @@ use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, PlacedDocument};
 
 use super::{holds_copying_effects, item_effects, makes_copies};
@@ -146,9 +145,35 @@ struct DrawnCount {
     cut_short: bool,
 }
 
+/// The tile costs of unmounted files, shared by all placements.
+#[derive(Default)]
+struct FileTiles {
+    files: HashMap<*const Document, CountedTiles>,
+}
+
+/// The tiles counted in a file, held to keep its address unique.
+struct CountedTiles {
+    _file: Arc<Document>,
+    copies: HashMap<String, usize>,
+}
+
+impl FileTiles {
+    fn count(&mut self, file: &Arc<Document>, name: &str, copies: usize) {
+        let tiles = self.files.entry(Arc::as_ptr(file)).or_insert_with(|| CountedTiles { _file: file.clone(), copies: HashMap::new() });
+        let counted = tiles.copies.entry(name.to_owned()).or_default();
+        // A shallower walk can reach more of the same tile.
+        *counted = (*counted).max(copies);
+    }
+
+    fn total(&self) -> usize {
+        self.files.values().flat_map(|tiles| tiles.copies.values().copied()).fold(0, usize::saturating_add)
+    }
+}
+
 /// Counts the copies that the clipping paths of a document make each time all of it is drawn.
-struct ClipCopies<'a> {
+struct ClipCopies<'a, 'tiles> {
     d: &'a Document,
+    file_tiles: &'tiles mut FileTiles,
     /// The art of each symbol, by name: that of the first symbol of the name.
     art: HashMap<&'a str, &'a Arc<Node>>,
     /// The tile art of each pattern, by name: that of the first pattern of the name.
@@ -182,10 +207,11 @@ struct PendingTile<'a> {
     depth: u32,
 }
 
-impl<'a> ClipCopies<'a> {
-    fn new(d: &'a Document, written: Option<bool>, files_around: usize, level: usize) -> Self {
+impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
+    fn new(d: &'a Document, file_tiles: &'tiles mut FileTiles, written: Option<bool>, files_around: usize, level: usize) -> Self {
         Self {
             d,
+            file_tiles,
             art: d.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect(),
             tiles: d.patterns.iter().rev().map(|p| (p.name.as_str(), &p.art[..])).collect(),
             symbols: HashMap::new(),
@@ -204,21 +230,23 @@ impl<'a> ClipCopies<'a> {
 
     /// The copies in `d` with `layers` as its layers, those in hidden objects too.
     fn measured(d: &'a Document, layers: &[Arc<Node>]) -> usize {
-        let mut copies = Self::new(d, None, 0, 0);
+        let mut tiles = FileTiles::default();
+        let mut copies = ClipCopies::new(d, &mut tiles, None, 0, 0);
         let sum = copies.sum(layers, true);
-        copies.with_tiles(sum)
+        copies.with_tiles(sum, None).saturating_add(tiles.total())
     }
 
     /// The copies in the placed files of `d` that an export writes ([`files_pass_limit`]).
     fn written_in_files(d: &'a Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> usize {
-        let mut copies = Self::new(d, Some(masks), 0, 0);
+        let mut tiles = FileTiles::default();
+        let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
         let mut sum = 0_usize;
         for layer in &d.layers {
             enter_layer(layer);
             copies.set_layers(super::written_layers());
             sum = sum.saturating_add(copies.within(layer, false));
         }
-        copies.with_tiles(sum)
+        copies.with_tiles(sum, None).saturating_add(tiles.total())
     }
 
     fn set_layers(&mut self, layers: Option<super::WrittenLayers>) {
@@ -232,12 +260,18 @@ impl<'a> ClipCopies<'a> {
 
     /// Adds each used tile once, including tiles used by other tiles.
     /// Visits tiles in order of nesting depth, so the first visit is the shallowest.
-    fn with_tiles(&mut self, mut sum: usize) -> usize {
+    /// An unmounted file's tiles count separately from the art each placement draws.
+    fn with_tiles(&mut self, mut sum: usize, file: Option<&Arc<Document>>) -> usize {
         while let Some(PendingTile { name, own, layers, depth }) = self.pending_tiles.pop_front() {
             self.set_layers(layers);
             self.tile_depth = depth;
             let tile = self.tiles[name];
-            sum = sum.saturating_add(super::with_blend(false, || self.sum(tile, own)));
+            let copies = super::with_blend(false, || self.sum(tile, own));
+            if let Some(file) = file {
+                self.file_tiles.count(file, name, copies);
+            } else {
+                sum = sum.saturating_add(copies);
+            }
         }
         sum
     }
@@ -292,9 +326,23 @@ impl<'a> ClipCopies<'a> {
     }
 
     fn shown_here(&mut self, n: &Node, own: bool) -> usize {
+        let repeat = match &n.kind {
+            NodeKind::Repeat(r) => Some(r),
+            _ => None,
+        };
+        let members = if let Some(r) = repeat.filter(|_| self.written.is_some()) {
+            let Some(members) = self.written_repeat_members(n, r, own) else { return 0 };
+            Some(members)
+        } else {
+            None
+        };
         let clip = n.clipping_path().filter(|clip| own && holds_copying_effects(clip));
-        let mut copies = clip.map_or(0, |clip| objects_drawn(self.d, clip));
-        for paint in node_paints(n).chain(override_paints(n)) {
+        let copies = clip.map_or(0, |clip| {
+            let mut copying = false;
+            let count = objects_drawn(self.d, clip, &mut copying);
+            if copying { count } else { 0 }
+        });
+        for paint in super::drawn_paints(n, super::IN_BLEND.get(), self.written.is_none()) {
             if let Paint::Pattern { pattern, .. } = paint {
                 self.pattern(pattern, own);
             }
@@ -308,13 +356,35 @@ impl<'a> ClipCopies<'a> {
             }
             _ => 0,
         };
-        let members = super::for_members(n, || self.sum(n.children().into_iter().flatten(), own));
-        copies = copies.saturating_add(shows).saturating_add(members).saturating_add(self.mask(n, own));
+        let members = members.unwrap_or_else(|| super::for_members(n, || self.sum(n.children().into_iter().flatten(), own)));
+        let copies = copies.saturating_add(shows).saturating_add(members).saturating_add(self.mask(n, own));
         if copies == 0 {
             return 0;
         }
-        let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(Some(self.d)) } else { 1 };
+        let repeated = repeat.filter(|_| self.written.is_none()).map_or(1, |r| r.instances(Some(self.d)));
         copies.saturating_mul(repeated).saturating_mul(geometry_copies(&n.appearance.effects))
+    }
+
+    /// Counts each drawn Repeat source at every placement and the clipping boundary's mask once.
+    fn written_repeat_members(&mut self, n: &Node, r: &vectorcraft_doc::RepeatSpec, own: bool) -> Option<usize> {
+        let doc = Some(self.d);
+        let members = super::for_members(n, || {
+            if let Some(placed) = r.selected_source_counts(doc) {
+                if placed.is_empty() {
+                    return None;
+                }
+                return Some(
+                    placed.into_iter().fold(0usize, |sum, (source, count)| sum.saturating_add(self.within(source, own).saturating_mul(count))),
+                );
+            }
+            let count = r.instances(doc);
+            if count == 0 {
+                return None;
+            }
+            Some(self.sum(r.drawn_art(doc).iter(), own).saturating_mul(count))
+        })?;
+        let boundary = super::clipping_boundary(r).filter(|b| !self.leaves_out(b));
+        Some(members.saturating_add(boundary.map_or(0, |b| self.mask(b, own))))
     }
 
     fn pattern(&mut self, name: &str, own: bool) {
@@ -377,23 +447,31 @@ impl<'a> ClipCopies<'a> {
             return self.shown(art, true);
         }
         // An unmounted file uses its own resources.
-        let mut nested = ClipCopies::new(&read.doc, self.written, self.files_around + 1, self.level);
+        let mut nested = ClipCopies::new(&read.doc, self.file_tiles, self.written, self.files_around + 1, self.level);
         nested.layers = self.layers;
         nested.tile_depth = self.tile_depth;
         let sum = nested.shown(read.shown_art(), true);
-        let copies = nested.with_tiles(sum);
+        let copies = nested.with_tiles(sum, Some(&read.doc));
         self.cut_short |= nested.cut_short;
         copies
     }
 }
 
 /// Counts objects in `n`, including copies from effects on objects, fills and strokes, and from Repeats.
-fn objects_drawn(d: &Document, n: &Node) -> usize {
+/// Records whether the outline uses a copying effect.
+fn objects_drawn(d: &Document, n: &Node, copying: &mut bool) -> usize {
     let copies = n.appearance.items.iter().map(|item| geometry_copies(item_effects(item)) - 1);
     let rows = copies.fold(1, usize::saturating_add);
-    let members = n.children().into_iter().flatten().fold(rows, |sum: usize, c| sum.saturating_add(objects_drawn(d, c)));
+    let own = geometry_copies(&n.appearance.effects);
+    *copying |= rows > 1 || own > 1;
+    let count = |sum: usize, c: &Arc<Node>| sum.saturating_add(objects_drawn(d, c, copying));
+    let members = if vectorcraft_doc::live::is_live(n) {
+        n.children().into_iter().flatten().fold(rows, count)
+    } else {
+        crate::clip_members(n).map(|(_, c)| c).fold(rows, count)
+    };
     let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(Some(d)) } else { 1 };
-    members.saturating_mul(repeated).saturating_mul(geometry_copies(&n.appearance.effects))
+    members.saturating_mul(repeated).saturating_mul(own)
 }
 
 /// The objects looked into so far, each by its address and whether it is part of a clipping path, with

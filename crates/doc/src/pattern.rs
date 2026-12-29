@@ -2962,6 +2962,30 @@ impl RepeatSpec {
         }
     }
 
+    /// The sources drawn by individual placements and their counts, or `None` if every placement draws the same art.
+    pub fn selected_source_counts(&self, doc: Option<&Document>) -> Option<Vec<(&Arc<Node>, usize)>> {
+        let selects =
+            self.individual_grid().is_some() || matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template);
+        if !selects {
+            return None;
+        }
+
+        let mut counts = vec![0; self.repeated().len()];
+        let mut together = 0;
+        for placed in self.placed_instances(doc) {
+            match placed.source {
+                Some(index) => {
+                    if let Some(count) = counts.get_mut(index) {
+                        *count += 1;
+                    }
+                }
+                None => together += 1,
+            }
+        }
+        let drawn = self.repeated().iter().zip(counts).map(|(source, count)| (source, count + together));
+        Some(drawn.filter(|(_, count)| *count > 0).collect())
+    }
+
     /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
     /// visible paint.
     pub fn samples_colors(&self) -> bool {

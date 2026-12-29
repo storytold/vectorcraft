@@ -8671,8 +8671,8 @@ fn clipping_paths_in_patterns_and_the_copies_of_each_fill_count() {
     d.insert(Some(layer), 1, placed.clone()).unwrap();
     assert!(!clip_copies_over(&d, 16));
     d.insert(Some(layer), 2, Node { id: NodeId(711), ..placed }).unwrap();
-    assert!(!clip_copies_over(&d, 32));
-    assert!(clip_copies_over(&d, 31));
+    assert!(!clip_copies_over(&d, 16));
+    assert!(clip_copies_over(&d, 15));
 
     let mut twice = clipped_by_copies(15);
     let clip = Arc::make_mut(&mut twice.children_mut().unwrap()[0]);
@@ -8681,6 +8681,87 @@ fn clipping_paths_in_patterns_and_the_copies_of_each_fill_count() {
     // The square and 15 copies for each fill.
     assert!(!clip_copies_over(&twice, 31));
     assert!(clip_copies_over(&twice, 30));
+}
+
+fn written_clip_copies_over(d: &Document, limit: usize) -> bool {
+    let before = made::LIMIT.replace(limit);
+    let over = left_clips::files_pass_limit(d, true, &|_| {});
+    made::LIMIT.set(before);
+    over
+}
+
+/// A Template Repeat counts the sources its placements draw.
+#[test]
+fn template_repeat_sources_count_only_where_drawn() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut d = doc_with(Node::group(NodeId(600), vec![]));
+    let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+    let mut shown = placed_in(&mut d, "clips-in-template-repeat", 710, Affine::IDENTITY, file);
+    shown.name = Some("Shown".into());
+    let other = Node { id: NodeId(711), name: Some("Other".into()), ..shown.clone() };
+    let mut unused = patterned(712, "Unused tile");
+    unused.name = Some("Unused".into());
+    let tile = Node { id: NodeId(715), ..shown.clone() };
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Unused tile", vec![Arc::new(tile)]));
+    let boundary = copied_square(713, 0);
+    let mut r = RepeatSpec::repeater(vec![Arc::new(shown), Arc::new(other), Arc::new(unused)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("expected a Repeater") };
+    grid.geometry = RepeaterGeometry::Template;
+    grid.clipped = false;
+    grid.template = RepeaterTemplate::new(vec![
+        TemplateArea { name: "Shown".into(), bounds: Rect::new(0.0, 0.0, 5.0, 10.0) },
+        TemplateArea { name: "Other".into(), bounds: Rect::new(5.0, 0.0, 10.0, 10.0) },
+    ])
+    .map(Box::new);
+    let count = r.instances(Some(&d));
+    assert!(count > 1);
+    d.insert(Some(d.layers[0].id), 1, Node::new(NodeId(714), NodeKind::Repeat(r))).unwrap();
+
+    let limit = 16 * count;
+    assert!(!written_clip_copies_over(&d, limit));
+    assert!(written_clip_copies_over(&d, limit - 1));
+    assert!(clip_copies_over(&d, limit));
+}
+
+/// A clipping path counts only the group members that shape its outline.
+#[test]
+fn copying_clipping_paths_skip_hidden_members() {
+    let mut clipped = clipped_by_copies(2);
+    let children = clipped.children_mut().unwrap();
+    let hidden = Node { visible: false, ..copied_square(712, 50) };
+    children[0] = Arc::new(Node::group(NodeId(710), vec![children[0].clone(), Arc::new(hidden)]));
+    let d = doc_with(clipped);
+
+    // The group, the visible square and its two copies.
+    assert!(!clip_copies_over(&d, 4));
+    assert!(clip_copies_over(&d, 3));
+}
+
+/// Hidden fill and stroke rows and a stroke without width use no pattern in an export.
+#[test]
+fn unwritten_paint_rows_take_no_clip_copies() {
+    let fill = patterned(720, "Tile");
+    let mut d = doc_with(fill);
+    let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+    let placed = placed_in(&mut d, "clips-in-paint", 710, Affine::IDENTITY, file);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(placed)]));
+    assert!(written_clip_copies_over(&d, 15));
+
+    let paint = vectorcraft_doc::pattern::pattern_paint("Tile");
+    let hidden = [
+        AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(paint.clone()) }),
+        AppearanceItem::Stroke(StrokeLayer { visible: false, ..StrokeLayer::new(paint.clone(), 1.0) }),
+        AppearanceItem::Stroke(StrokeLayer::new(paint, 0.0)),
+    ];
+    for item in hidden {
+        let art = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        Arc::make_mut(art).appearance.items = vec![item];
+        assert!(!written_clip_copies_over(&d, 15));
+        assert!(clip_copies_over(&d, 15));
+    }
 }
 
 /// Each Repeat instance in a clipping path counts the objects made by its source.
