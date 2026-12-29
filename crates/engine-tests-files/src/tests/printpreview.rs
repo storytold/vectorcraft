@@ -987,6 +987,36 @@ fn stroke_owner(s: &mut Session, owner: &str) -> NodeId {
     NodeId(made.unwrap()["id"].as_u64().unwrap())
 }
 
+/// The strokes of the members of a group are not among its own, also when all of them have the id 0, as the
+/// steps of a blend do.
+#[test]
+fn the_brushed_strokes_of_a_group_leave_out_those_of_members_with_its_id() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, Node, StrokeLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+    let d = &s.doc().unwrap().doc;
+    let brushed = |mut n: Node| {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Words".into());
+        n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+        n
+    };
+    let square = |id: u64, x: f64| {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 50.0, 90.0));
+        std::sync::Arc::new(brushed(Node::path(NodeId(id), shape, Appearance::default())))
+    };
+    let [apart, shared] = [[1, 2, 3], [0, 0, 0]].map(|ids| {
+        let group = brushed(Node::group(NodeId(ids[0]), vec![square(ids[1], 40.0), square(ids[2], 140.0)]));
+        let mut copies = vec![];
+        vectorcraft_render::each_brushed_stroke(&Default::default(), d, &group, None, &mut |_, _, pieces| copies.push(pieces.len()));
+        copies
+    });
+    assert!(apart.iter().sum::<usize>() > 0, "the own stroke of the group draws the brush");
+    assert_eq!(shared, apart, "the copies along its own stroke alone");
+}
+
 /// The type of a brush on the own stroke of type, a group or a layer is named on a page that shows one
 /// of its copies, and not on one between them.
 #[test]

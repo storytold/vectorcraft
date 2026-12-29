@@ -562,7 +562,7 @@ impl BrushedStrokes<'_> {
     /// The own strokes of group or layer `n`, on the shapes of its members.
     fn container(&mut self, n: &Node, place: Place, paints: bool) {
         let Some(art) = effects::evaluate_container(Some(self.doc), n) else { return };
-        effects::each_own_paint_art(n, &art, &mut |row, art| {
+        effects::each_own_paint_art_in(Some(self.doc), n, &art, &mut |row, art| {
             self.part = row;
             each_brushed_piece(art, paints, &mut |piece, paints| self.node(piece, place, true, None, paints));
         });

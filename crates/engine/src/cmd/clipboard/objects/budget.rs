@@ -1,16 +1,21 @@
 //! The limits on the symbol art in one copy. Instances of symbols that hold several instances of
 //! others multiply at each level, which the limit on nesting does not stop.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
+use vectorcraft_color::Color;
 use vectorcraft_doc::blend::{KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::intertwine::tier_areas;
-use vectorcraft_doc::pattern::in_one_color;
+use vectorcraft_doc::pattern::in_solid_colors;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, RepeatSpec, TextObject};
+use vectorcraft_doc::symbol_overrides::stain;
+use vectorcraft_doc::{
+    BlendOrientation, BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, RepeatSpec, SymbolOverride, TextObject,
+};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
 use vectorcraft_text::FontDb;
 
@@ -24,6 +29,11 @@ const FALLBACK_OBJECTS: u64 = 512;
 /// The objects that a placed document counts as in a PNG that draws it. Its file is not opened to
 /// count them.
 pub(super) const PLACED_FILE_OBJECTS: u64 = MAX_SYMBOL_NODES / 256;
+/// The most ways to stretch symbol art unevenly, and to recolor it, that count one by one in an object.
+/// Symbols that show each other can have a way of their own at each instance.
+pub(super) const MAX_WAYS: usize = 64;
+/// The objects of recolored symbol art that are made to count the Blends in one object.
+const RECOLORED_OBJECTS: usize = 1 << 18;
 
 /// The copy has no room left for the art of a symbol instance.
 #[derive(Debug, PartialEq)]
@@ -48,15 +58,101 @@ pub(super) struct SymbolBudget {
     /// Where each type object in the object being counted places its inline graphics, by run, by the address of
     /// the type ([`Self::inline_places`]). Type is counted again for each scale and for the steps of a Blend.
     inline_places: HashMap<usize, Arc<HashMap<usize, Affine>>>,
-    /// How many copies each Repeat places per source and how they count, by address ([`Self::copies_placed`]).
-    copies_placed: HashMap<usize, Arc<Vec<CopyPlacement>>>,
-    /// How many copies each Repeat in the object being counted makes, by address ([`Self::copies`]).
-    copies: HashMap<usize, u64>,
-    /// Whether the art of a symbol holds a Blend, once a graphic in type or a Repeater is counted.
-    blends_in_symbols: Option<bool>,
+    /// How many copies each Repeat places per source and how they count, by address and by how the Repeat is
+    /// stretched ([`Self::copies_placed`]).
+    copies_placed: HashMap<(usize, Shear), Arc<Vec<CopyPlacement>>>,
+    /// How many copies each Repeat in the object being counted makes, by address and by how the Repeat is
+    /// stretched ([`Self::copies`]).
+    copies: HashMap<(usize, Shear), u64>,
+    /// The ways in which symbol art in the object being counted is stretched ([`Self::known_shear`]).
+    shears: HashSet<Shear>,
+    /// The symbol art that instances in the object being counted recolor ([`Self::recolor`]).
+    recolored: Vec<Recolored>,
+    /// The objects that [`Self::recolored`] may still hold.
+    recolored_left: usize,
+    /// The objects that each [`Self::recolored`] art shows, by its index and by how it is counted.
+    recolored_arts: HashMap<(usize, Counted), u64>,
+    /// What the art of the symbols holds, once that is needed.
+    in_symbols: Option<InSymbols>,
     /// How many times type was laid out to find its graphics, or a Repeater to find its copies.
     #[cfg(test)]
     pub(super) layouts: usize,
+}
+
+/// What the art of the symbols of a document holds, opacity masks included.
+#[derive(Clone, Copy, Default)]
+struct InSymbols {
+    blends: bool,
+    /// A Blend whose steps depend on the colors of its keys.
+    smooth_blends: bool,
+    repeaters: bool,
+}
+
+/// The art of a symbol as instances with one stain and the same overrides show it.
+struct Recolored {
+    symbol: String,
+    stain: Option<(Color, f32)>,
+    overrides: Vec<SymbolOverride>,
+    art: Arc<Node>,
+}
+
+/// The art that an instance shows of its symbol.
+#[derive(Clone, Copy)]
+enum ShownArt {
+    /// The symbol's own.
+    Own,
+    /// [`SymbolBudget::recolored`] art, by its index.
+    Recolored(usize),
+    /// The symbol's own in colors that are not known.
+    AnyColors,
+}
+
+/// How unevenly an object is stretched. It is the same for placements that differ only by a turn, a
+/// reflection, a move or an even scale, since a Repeater lays its copies out alike in all of them. The bits of
+/// `k` and `s`, for a placement that takes the axes to (1, 0) and (`k`, `s`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Shear([u32; 2]);
+
+impl Shear {
+    /// Not stretched unevenly.
+    const NONE: Self = Self([0.0_f32.to_bits(), 1.0_f32.to_bits()]);
+    /// Stretched in a way that is not known.
+    const UNKNOWN: Self = Self([u32::MAX; 2]);
+
+    /// How `xf` stretches. [`Self::NONE`] when it flattens the art, which then draws nothing.
+    fn of(xf: Affine) -> Self {
+        let [a, b, c, d, _, _] = xf.as_coeffs();
+        let across = a * a + b * b;
+        let near = |value: f64, whole: f64| if (value - whole).abs() <= 1e-9 { whole } else { value };
+        let (k, s) = (near((a * c + b * d) / across, 0.0) as f32, near((a * d - b * c).abs() / across, 1.0) as f32);
+        if k.is_finite() && s.is_finite() && s > 0.0 { Self([k.to_bits(), s.to_bits()]) } else { Self::NONE }
+    }
+
+    /// The placement with this shear that keeps the direction and the length of the x axis, or `None` for one
+    /// that is not known.
+    fn placement(self) -> Option<Affine> {
+        let [k, s] = self.0.map(|bits| f64::from(f32::from_bits(bits)));
+        (self != Self::UNKNOWN).then(|| Affine::new([1.0, 0.0, k, s, 0.0, 0.0]))
+    }
+
+    /// The shear of art stretched so and then placed by `xf`.
+    fn then(self, xf: Affine) -> Self {
+        self.placement().map_or(Self::UNKNOWN, |first| Self::of(xf * first))
+    }
+
+    /// `repeat` stretched so. A Repeater then fits its sources to its cells and fills its boundary again. Other
+    /// Repeats make the same copies. With [`Self::UNKNOWN`] a Repeater counts the copies that it makes
+    /// at its own proportions, an estimate that can be too low.
+    fn stretched(self, repeat: &RepeatSpec) -> Cow<'_, RepeatSpec> {
+        match self.placement() {
+            Some(xf) if self != Self::NONE && matches!(repeat.kind, RepeatKind::Repeater(_)) => {
+                let mut stretched = repeat.clone();
+                stretched.transform(xf, false);
+                Cow::Owned(stretched)
+            }
+            _ => Cow::Borrowed(repeat),
+        }
+    }
 }
 
 /// How the copies of one source count.
@@ -88,6 +184,11 @@ struct Counted {
     turned: bool,
     /// The visible paints of the object can all have one color that a Repeater samples for a copy.
     one_color: bool,
+    /// The visible paints of the object can have any colors: a symbol instance recolors it in a way that is
+    /// not counted one by one ([`MAX_WAYS`]).
+    any_colors: bool,
+    /// How the object is stretched, for the Repeaters in it.
+    shear: Shear,
 }
 
 impl Counted {
@@ -96,7 +197,7 @@ impl Counted {
 
     /// An object where the copy has it, with the symbol art in it, and with `drawn` as a PNG draws it.
     fn object(drawn: bool) -> Self {
-        Self { drawn, own: false, scale: 0, smaller: false, uneven: false, turned: false, one_color: false }
+        Self { drawn, own: false, scale: 0, smaller: false, uneven: false, turned: false, one_color: false, any_colors: false, shear: Shear::NONE }
     }
 
     /// The same for art placed by `xf`.
@@ -107,7 +208,25 @@ impl Counted {
         let keeps_axes = (none(b) && none(c)) || (none(a) && none(d));
         let even = none(a.hypot(b) - c.hypot(d)) && (a * c + b * d).abs() <= 1e-9 * stretch * stretch;
         let sized = self.resized(stretch);
-        Self { smaller: sized.smaller || !even, uneven: self.uneven || !even, turned: self.turned || !keeps_axes, ..sized }
+        Self {
+            smaller: sized.smaller || !even,
+            uneven: self.uneven || !even,
+            turned: self.turned || !keeps_axes,
+            shear: self.shear.then(xf),
+            ..sized
+        }
+    }
+
+    /// A copy that a Repeat stretched by [`Self::shear`] places by `xf`, next to the Repeat itself. `self` has a
+    /// scale of 1.
+    fn copy(self, xf: Affine) -> Self {
+        let Some(outer) = self.shear.placement() else {
+            // The cells can give the copies any size.
+            return Self { scale: Self::PAST_SCALES, smaller: true, uneven: true, turned: true, ..self };
+        };
+        let sized = self.resized(max_stretch(xf * outer) / max_stretch(outer));
+        let placed = self.through(xf);
+        Self { scale: sized.scale, smaller: sized.smaller || placed.smaller, ..placed }
     }
 
     /// The scale, or one that gives a Blend spaced by distance the most steps past the largest.
@@ -136,11 +255,12 @@ impl Counted {
             uneven: self.uneven || other.uneven,
             turned: self.turned || other.turned,
             one_color: self.one_color || other.one_color,
+            shear: if self.shear == other.shear { self.shear } else { Shear::UNKNOWN },
             ..self
         }
     }
 
-    /// The same for copies placed as `copies` where the object is.
+    /// The same for copies placed as `copies` where the object is, with the shear of `copies`.
     fn copied(self, copies: Self) -> Self {
         let sum = i16::from(self.scale) + i16::from(copies.scale);
         let past = self.scale == Self::PAST_SCALES || copies.scale == Self::PAST_SCALES || sum > 80;
@@ -150,6 +270,7 @@ impl Counted {
             uneven: self.uneven || copies.uneven,
             turned: self.turned || copies.turned,
             one_color: self.one_color || copies.one_color,
+            shear: copies.shear,
             ..self
         }
     }
@@ -173,7 +294,11 @@ impl SymbolBudget {
             inline_places: HashMap::new(),
             copies_placed: HashMap::new(),
             copies: HashMap::new(),
-            blends_in_symbols: None,
+            shears: HashSet::new(),
+            recolored: vec![],
+            recolored_left: RECOLORED_OBJECTS,
+            recolored_arts: HashMap::new(),
+            in_symbols: None,
             #[cfg(test)]
             layouts: 0,
         }
@@ -182,7 +307,7 @@ impl SymbolBudget {
     /// Count the art of each symbol again, for a document whose symbols are not those counted so far.
     pub(super) fn forget_symbols(&mut self) {
         self.arts.clear();
-        self.blends_in_symbols = None;
+        self.in_symbols = None;
     }
 
     /// The objects of symbol art that the copy may still make.
@@ -279,6 +404,10 @@ impl SymbolBudget {
         self.inline_places.clear();
         self.copies_placed.clear();
         self.copies.clear();
+        self.shears.clear();
+        self.recolored.clear();
+        self.recolored_left = RECOLORED_OBJECTS;
+        self.recolored_arts.clear();
         self.count(doc, n, how)
     }
 
@@ -295,7 +424,8 @@ impl SymbolBudget {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
                 let one_color = how.one_color || n.extras().repeater_color.is_some();
-                let art = self.art(doc, symbol, Counted { one_color, ..how.through(*xf) });
+                let shown = self.recolor(doc, n, symbol);
+                let art = self.art(doc, symbol, shown, Counted { one_color, ..how.through(*xf) });
                 // Placing art through 9-slice guides keeps an instance in it whole.
                 all = art.saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
             }
@@ -320,14 +450,16 @@ impl SymbolBudget {
         graphics.fold(0_u64, |all, (run, graphic)| {
             // Keep the enclosing placement when layout gives the graphic no transform.
             let how = placed.get(&run).map_or(how, |xf| how.through(doc.inline_placement(&graphic.symbol, t.xf * *xf).xf));
-            all.saturating_add(self.art(doc, &graphic.symbol, how)).saturating_add(1)
+            all.saturating_add(self.art(doc, &graphic.symbol, ShownArt::Own, how)).saturating_add(1)
         })
     }
 
     /// Where `t` places the inline graphic of each run in text space. The type is laid out for that only when a
-    /// symbol holds a Blend, since nothing else counts by its size, and once while an object is counted.
+    /// symbol holds a Blend or a Repeater, since nothing else counts by how it is placed, and once while an
+    /// object is counted.
     fn inline_places(&mut self, doc: &Document, t: &TextObject) -> Arc<HashMap<usize, Affine>> {
-        if !self.symbols_hold_blends(doc) {
+        let placed = self.in_symbols(doc);
+        if !placed.blends && !placed.repeaters {
             return Arc::default();
         }
         let address = std::ptr::from_ref(t) as usize;
@@ -345,15 +477,16 @@ impl SymbolBudget {
     }
 
     /// How `repeat` places the copies of each object that it repeats, at the largest size that it gives one,
-    /// found once while an object is counted. Only a Repeater makes copies of another size than the source,
-    /// which changes only the steps of Blends, or copies that draw one of its sources.
+    /// found once for each way that it is stretched while an object is counted. Only a Repeater makes copies of
+    /// another size than the source, which changes only the steps of Blends, copies stretched unevenly, which
+    /// changes only the Repeaters in them, or copies that draw one of its sources.
     fn copies_placed(&mut self, doc: &Document, repeat: &RepeatSpec, how: Counted) -> Arc<Vec<CopyPlacement>> {
-        let address = std::ptr::from_ref(repeat) as usize;
-        if let Some(placed) = self.copies_placed.get(&address) {
+        let key = (std::ptr::from_ref(repeat) as usize, how.shear);
+        if let Some(placed) = self.copies_placed.get(&key) {
             return placed.clone();
         }
         let art = repeat.repeated();
-        let source = Counted { turned: repeat.turns_copies(), one_color: repeat.samples_colors(), ..Counted::object(false) };
+        let source = Counted { turned: repeat.turns_copies(), one_color: repeat.samples_colors(), shear: how.shear, ..Counted::object(false) };
         let default_placement = CopyPlacement { how: source, copies: None };
         let repeater = matches!(repeat.kind, RepeatKind::Repeater(_));
         let shows_art = repeater && shows_counted_art(art);
@@ -361,22 +494,28 @@ impl SymbolBudget {
             // Leave the cache open for a count of the objects themselves.
             return Arc::new(vec![default_placement; art.len()]);
         }
-        let resizes = repeater && (holds_blend(art) || (shows_art && self.symbols_hold_blends(doc)));
-        let placed =
-            if resizes || repeat.draws_sources_apart() { self.layout_copies(doc, repeat, source) } else { vec![default_placement; art.len()] };
+        let resizes = repeater && (holds(art, is_blend) || (shows_art && self.in_symbols(doc).blends));
+        // Copies that turn in a grid stretched unevenly are sheared too.
+        let shears = (repeat.shears_copies() || (repeater && how.shear != Shear::NONE && repeat.turns_copies()))
+            && (holds(art, is_repeater) || (shows_art && self.in_symbols(doc).repeaters));
+        let placed = if resizes || shears || repeat.draws_sources_apart() {
+            self.layout_copies(doc, repeat, source)
+        } else {
+            vec![default_placement; art.len()]
+        };
         let placed = Arc::new(placed);
-        self.copies_placed.insert(address, placed.clone());
+        self.copies_placed.insert(key, placed.clone());
         placed
     }
 
-    /// Count the placements that draw each source and keep its largest scale.
+    /// Count the placements that draw each source and keep its largest scale. `source` has the shear of `repeat`.
     fn layout_copies(&mut self, doc: &Document, repeat: &RepeatSpec, source: Counted) -> Vec<CopyPlacement> {
         #[cfg(test)]
         {
             self.layouts += 1;
         }
-        let places = repeat.transforms_by_source(Some(doc));
-        self.copies.insert(std::ptr::from_ref(repeat) as usize, places.len() as u64);
+        let places = source.shear.stretched(repeat).transforms_by_source(Some(doc));
+        self.copies.insert((std::ptr::from_ref(repeat) as usize, source.shear), places.len() as u64);
         let (mut whole, mut single) = ((None, 0_u64), vec![(None, 0_u64); repeat.repeated().len()]);
         for (xf, index) in places {
             let placement = match index {
@@ -384,7 +523,7 @@ impl SymbolBudget {
                 None => Some(&mut whole),
             };
             if let Some((largest, copies)) = placement {
-                let copy = source.through(xf);
+                let copy = source.copy(xf);
                 *largest = Some(largest.map_or(copy, |other: Counted| other.or(copy)));
                 *copies = copies.saturating_add(1);
             }
@@ -398,13 +537,61 @@ impl SymbolBudget {
             .collect()
     }
 
-    /// How many copies `repeat` makes, found once while an object is counted.
-    fn copies(&mut self, doc: &Document, repeat: &RepeatSpec) -> u64 {
-        *self.copies.entry(std::ptr::from_ref(repeat) as usize).or_insert_with(|| repeat.instances(Some(doc)) as u64)
+    /// How many copies `repeat` makes when it is stretched by `shear`, found once while an object is counted.
+    fn copies(&mut self, doc: &Document, repeat: &RepeatSpec, shear: Shear) -> u64 {
+        let key = (std::ptr::from_ref(repeat) as usize, shear);
+        *self.copies.entry(key).or_insert_with(|| shear.stretched(repeat).instances(Some(doc)) as u64)
     }
 
-    fn symbols_hold_blends(&mut self, doc: &Document) -> bool {
-        *self.blends_in_symbols.get_or_insert_with(|| doc.symbols.iter().any(|symbol| holds_blend(std::slice::from_ref(&symbol.art))))
+    fn in_symbols(&mut self, doc: &Document) -> InSymbols {
+        *self.in_symbols.get_or_insert_with(|| {
+            let mut found = InSymbols::default();
+            for symbol in &doc.symbols {
+                walk_with_masks(&symbol.art, &mut |n| {
+                    found.blends |= is_blend(n);
+                    found.smooth_blends |= matches!(&n.kind, NodeKind::Blend { spec, .. } if matches!(spec.spacing, BlendSpacing::SmoothColor));
+                    found.repeaters |= is_repeater(n);
+                });
+            }
+            found
+        })
+    }
+
+    /// The shear to count symbol art of `doc` with: `shear` for one of the first [`MAX_WAYS`] in the object being
+    /// counted, and [`Shear::NONE`] when no symbol holds a Repeater.
+    fn known_shear(&mut self, doc: &Document, shear: Shear) -> Shear {
+        if shear == Shear::NONE || !self.in_symbols(doc).repeaters {
+            return Shear::NONE;
+        }
+        if self.shears.len() < MAX_WAYS {
+            self.shears.insert(shear);
+        }
+        if self.shears.contains(&shear) { shear } else { Shear::UNKNOWN }
+    }
+
+    /// The art of `symbol` that instance `n` shows. Its stain and tints change the colors that the steps of Smooth
+    /// Color Blends depend on, so without such a Blend in a symbol the art counts as it is. The other overrides
+    /// reach only the members of groups and layers, not the keys of a Blend.
+    fn recolor(&mut self, doc: &Document, n: &Node, symbol: &str) -> ShownArt {
+        let (stain, overrides) = (stain(n), &n.extras().symbol_overrides);
+        if (stain.is_none() && overrides.is_empty()) || !self.in_symbols(doc).smooth_blends {
+            return ShownArt::Own;
+        }
+        let same = |r: &Recolored| r.symbol == symbol && r.stain == stain && r.overrides == *overrides;
+        if let Some(index) = self.recolored.iter().position(same) {
+            return ShownArt::Recolored(index);
+        }
+        let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return ShownArt::Own };
+        let left = self.recolored_left.checked_sub(found.art.count_with_masks());
+        let Some(left) = left.filter(|_| self.recolored.len() < MAX_WAYS) else { return ShownArt::AnyColors };
+        self.recolored_left = left;
+        // Only what the art is looked up by. A color sampled by a Repeater counts apart ([`Counted::one_color`]).
+        let mut instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: symbol.to_string(), xf: Affine::IDENTITY });
+        instance.appearance = n.appearance.clone();
+        instance.extras_mut().symbol_overrides.clone_from(overrides);
+        let art = Arc::new(vectorcraft_render::instance_art(&found.art, &instance));
+        self.recolored.push(Recolored { symbol: symbol.to_string(), stain, overrides: overrides.clone(), art });
+        ShownArt::Recolored(self.recolored.len() - 1)
     }
 
     /// The [`weight`] of what a PNG of `n` draws: the copies of a Repeat, the steps of a Blend and the
@@ -449,14 +636,14 @@ impl SymbolBudget {
 
     fn placed_repeat(&mut self, doc: &Document, repeat: &RepeatSpec, how: Counted, group: u64) -> u64 {
         let placed = self.copies_placed(doc, repeat, how);
-        let groups = if group > 0 { group.saturating_mul(self.copies(doc, repeat)) } else { 0 };
+        let groups = if group > 0 { group.saturating_mul(self.copies(doc, repeat, how.shear)) } else { 0 };
         let sources = repeat.repeated().iter().zip(placed.iter());
         let copies = sources.fold(groups, |all, (n, placed)| {
             let count = self.count(doc, n, how.copied(placed.how));
             if count == 0 {
                 return all;
             }
-            let copies = placed.copies.unwrap_or_else(|| self.copies(doc, repeat));
+            let copies = placed.copies.unwrap_or_else(|| self.copies(doc, repeat, how.shear));
             all.saturating_add(count.saturating_mul(copies))
         });
         let boundary = repeat.boundary().map_or(0, |boundary| self.count(doc, boundary, how));
@@ -473,10 +660,15 @@ impl SymbolBudget {
             return 0;
         }
         let mut steps = steps_as_placed(keys, spec, how);
-        if how.one_color && matches!(spec.spacing, BlendSpacing::SmoothColor) {
-            // Keys of one color space their steps by distance, which can give more of them than two colors.
-            for (made, other) in steps.iter_mut().zip(steps_as_placed(&in_one_color(keys), spec, how)) {
-                *made = other.max(*made);
+        if matches!(spec.spacing, BlendSpacing::SmoothColor) {
+            // Keys of one color space their steps by distance, which can give more of them than two colors. Of
+            // two colors, black and white give the most.
+            let one: Option<&[Color]> = (how.one_color || how.any_colors).then_some(&[Color::BLACK]);
+            let two: Option<&[Color]> = how.any_colors.then_some(&[Color::BLACK, Color::WHITE]);
+            for colors in one.into_iter().chain(two) {
+                for (made, other) in steps.iter_mut().zip(steps_as_placed(&in_solid_colors(keys, colors), spec, how)) {
+                    *made = other.max(*made);
+                }
             }
         }
         // A step can be smaller than the key it copies, and have other proportions.
@@ -511,7 +703,9 @@ impl SymbolBudget {
                 })
             });
         }
-        let [a_stretch, b_stretch] = step_stretches(a, b);
+        let ([a_stretch, b_stretch], even) = step_stretches(a, b);
+        // Each step has other proportions.
+        let how = if even { how } else { Counted { shear: Shear::UNKNOWN, ..how } };
         let key = self.count(doc, a, how.resized(a_stretch)).max(self.count(doc, b, how.resized(b_stretch)));
         // The contours of a step can have the anchor points of both keys.
         let anchors = if how.own { most_step_anchors(a, b) } else { 0 };
@@ -522,22 +716,31 @@ impl SymbolBudget {
         key.max((1 + members(a).max(members(b)) + anchors / ANCHORS_AN_OBJECT) as u64)
     }
 
-    /// The objects in the art of the symbol of `doc` named `symbol`, with those that the instances in
-    /// it show. An instance inside its own symbol shows nothing.
-    fn art(&mut self, doc: &Document, symbol: &str, how: Counted) -> u64 {
+    /// The objects in the art of the symbol of `doc` named `symbol`, as `shown` recolors it, with those that the
+    /// instances in it show. An instance inside its own symbol shows nothing.
+    fn art(&mut self, doc: &Document, symbol: &str, shown: ShownArt, how: Counted) -> u64 {
+        let any_colors = how.any_colors || matches!(shown, ShownArt::AnyColors);
+        let how = Counted { any_colors, shear: self.known_shear(doc, how.shear), ..how };
+        let recolored = if let ShownArt::Recolored(index) = shown { Some(index) } else { None };
         let key = (symbol.to_string(), how);
-        if let Some(art) = self.arts.get(&key) {
-            return *art;
+        let counted = recolored.map_or_else(|| self.arts.get(&key), |index| self.recolored_arts.get(&(index, how)));
+        if let Some(count) = counted {
+            return *count;
         }
         let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
         if !self.counting.insert(found.name.clone()) {
             return 0;
         }
-        let own = if how.drawn { self.drawn_weight(doc, &found.art, Counted { own: true, ..how }) } else { weight(doc, &found.art) };
-        let art = own.saturating_add(self.shown(doc, &found.art, how));
+        let art = recolored.and_then(|index| self.recolored.get(index)).map_or_else(|| found.art.clone(), |r| r.art.clone());
+        let own = if how.drawn { self.drawn_weight(doc, &art, Counted { own: true, ..how }) } else { weight(doc, &art) };
+        let count = own.saturating_add(self.shown(doc, &art, how));
         self.counting.remove(symbol);
-        self.arts.insert(key, art);
-        art
+        if let Some(index) = recolored {
+            self.recolored_arts.insert((index, how), count);
+        } else {
+            self.arts.insert(key, count);
+        }
+        count
     }
 }
 
@@ -591,11 +794,19 @@ fn least_drawn(doc: &Document, n: &Node, arts: &mut HashMap<String, u64>) -> u64
     }
 }
 
-/// Whether one of `nodes` is a Blend or holds one, in its opacity masks too.
-fn holds_blend(nodes: &[Arc<Node>]) -> bool {
+fn is_blend(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. })
+}
+
+fn is_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(repeat) if matches!(repeat.kind, RepeatKind::Repeater(_)))
+}
+
+/// Whether `kind` finds one of `nodes` or an object in them, in their opacity masks too.
+fn holds(nodes: &[Arc<Node>], kind: fn(&Node) -> bool) -> bool {
     let mut found = false;
     for n in nodes {
-        walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::Blend { .. }));
+        walk_with_masks(n, &mut |n| found |= kind(n));
     }
     found
 }
@@ -616,12 +827,14 @@ fn shows_counted_art(nodes: &[Arc<Node>]) -> bool {
 }
 
 /// How much a step between keys `a` and `b` of a Blend stretches a copy of each at most: a copy takes a
-/// size between those of both.
-fn step_stretches(a: &Node, b: &Node) -> [f64; 2] {
-    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return [1.0; 2] };
+/// size between those of both. Also whether it stretches both evenly.
+fn step_stretches(a: &Node, b: &Node) -> ([f64; 2], bool) {
+    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return ([1.0; 2], true) };
     let ratio = |own: f64, other: f64| if own > 1e-9 { other / own } else { 1.0 };
-    let stretch = |own: Rect, other: Rect| ratio(own.width(), other.width()).max(ratio(own.height(), other.height())).max(1.0);
-    [stretch(a, b), stretch(b, a)]
+    let ratios = |own: Rect, other: Rect| [ratio(own.width(), other.width()), ratio(own.height(), other.height())];
+    let stretches = [ratios(a, b), ratios(b, a)];
+    let even = stretches.iter().all(|[across, down]| (across - down).abs() <= 1e-9 * across.max(*down));
+    (stretches.map(|[across, down]| across.max(down).max(1.0)), even)
 }
 
 /// How many more objects than its art holds instance `n` of `symbol` shows when 9-slice guides cut
