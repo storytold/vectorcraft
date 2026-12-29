@@ -1471,8 +1471,12 @@ pub(crate) struct Walker<'w, 'p> {
     text: TextOverprint,
     /// The path being built.
     path: BuiltPath,
+    /// `W` or `W*` makes the path being built a clip once it is painted.
+    pending_clip: bool,
     /// How many states were saved when the content stream walked now began ([`Self::saves`]).
     stream_floor: (usize, usize),
+    /// How many levels of marked content were open when the content stream walked now began.
+    marked_floor: usize,
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
     text_inks: [RunInk; 2],
     /// The index in [`Scan::inks`] of each list of colorant names.
@@ -1752,23 +1756,11 @@ impl<'p> Walker<'_, 'p> {
         Some(levels)
     }
 
-    /// The form or image that [`Self::begin_xobject`] began in `levels` levels ends. The interpreter ends
-    /// one level with it. Those that its content leaves open beyond that one hide the art after it as
-    /// they did, up to their `EMC`, but that art goes to the layer of the art round the form.
+    /// The form or image that [`Self::begin_xobject`] began in `levels` levels ends, and its level with it.
     fn end_xobject(&mut self, levels: usize) {
-        if self.visible.len() <= levels {
-            return;
+        if self.visible.len() > levels {
+            self.end();
         }
-        self.end();
-        let round = levels.checked_sub(1);
-        let seen = round.and_then(|i| self.seen.get(i)).copied().unwrap_or(Seen { shows: true, prints: true });
-        let layer = round.and_then(|i| self.layers.get(i)).copied().flatten();
-        let route = round.and_then(|i| self.reopen.get(i)).and_then(|(_, route)| *route);
-        for (open, &on) in self.seen.iter_mut().skip(levels).zip(self.visible.iter().skip(levels)) {
-            *open = Seen { shows: seen.shows && on, prints: seen.prints && on };
-        }
-        self.layers.iter_mut().skip(levels).for_each(|open| *open = layer);
-        self.reopen.iter_mut().skip(levels).for_each(|open| open.1 = route);
     }
 
     /// The layer for a form or image of group `g` that is `seen` so, `None` to keep it on the layer of
@@ -2560,8 +2552,9 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn paint_image_mask(&mut self, dict: &Dict<'_>, mask: Option<MaskSelection>) {
-        // The interpreter discards the graphics-state mask for images with their own transparency.
-        if mask.is_some() && ![b"SMask".as_slice(), b"Mask", b"SMaskInData"].into_iter().any(|key| dict.contains_key(key)) {
+        // An `/SMask` or a stencil `/Mask` replaces the graphics-state mask; a color key does not. Opacity that
+        // `/SMaskInData` selects replaces it only when the data has some, which is not read here.
+        if mask.is_some() && ![b"SMask".as_slice(), b"Mask"].into_iter().any(|key| dict.get::<Stream<'_>>(key).is_some()) {
             self.paint_mask(mask);
         }
     }
@@ -2695,18 +2688,31 @@ impl<'p> Walker<'_, 'p> {
         {
             state.images.mask = mask;
         }
-        // The interpreter has one path for a page and its forms: a form starts without one, and
-        // what it leaves goes on after it.
-        self.path = BuiltPath::default();
-        let (mut clip, mut text_clip) = (false, TextClip::default());
+        // The path being built, the clip it is to make and the marked content stay in the content
+        // stream that began them: the interpreter drops or ends them where a form begins and ends.
+        self.discard_path();
+        let mut text_clip = TextClip::default();
         let own = self.saves();
         let floor = std::mem::replace(&mut self.stream_floor, own);
-        self.walk_ops(&mut iter, res, depth, &mut clip, &mut text_clip);
+        let levels = self.visible.len();
+        let marked_floor = std::mem::replace(&mut self.marked_floor, levels);
+        self.walk_ops(&mut iter, res, depth, &mut text_clip);
         self.stream_floor = floor;
+        self.marked_floor = marked_floor;
+        while self.visible.len() > levels {
+            self.end();
+        }
+        self.discard_path();
         if !blank_tail(data.get(iter.committed()..).unwrap_or_default()) {
             self.cut(Cut::Incomplete);
         }
         self.end_stream(saves);
+    }
+
+    /// Drop the path being built and the clip it is to make.
+    fn discard_path(&mut self) {
+        self.path = BuiltPath::default();
+        self.pending_clip = false;
     }
 
     /// Note why the walk stopped before the content's end. The first reason stays: what is left
@@ -2727,11 +2733,11 @@ impl<'p> Walker<'_, 'p> {
         let mut window = Vec::new();
         let limit = max_window();
         let mut exhausted = false;
-        let (mut clip, mut text_clip) = (false, TextClip::default());
+        let mut text_clip = TextClip::default();
         loop {
             let (committed, needs_more) = {
                 let mut ops = TypedIter::new_window(&window, exhausted);
-                self.walk_ops(&mut ops, resources, 0, &mut clip, &mut text_clip);
+                self.walk_ops(&mut ops, resources, 0, &mut text_clip);
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
@@ -2934,9 +2940,8 @@ impl<'p> Walker<'_, 'p> {
         full.then_some(Cut::Memory)
     }
 
-    /// Walk the operators of `iter`. `clip`: `W` or `W*` makes the path being built a clip once it is
-    /// painted.
-    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, clip: &mut bool, text_clip: &mut TextClip) {
+    /// Walk the operators of `iter`, which are `depth` forms deep.
+    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, text_clip: &mut TextClip) {
         while let Some(op) = iter.next() {
             if let Some(why) = self.count_op(depth) {
                 self.cut(why);
@@ -2945,7 +2950,7 @@ impl<'p> Walker<'_, 'p> {
             let strokes = self.path.follow(&op, self.states.last().is_some_and(|s| s.round_caps));
             if let Some(sides) = path_paint(&op, &mut self.path.begun) {
                 self.follow_path_paint(sides, res);
-                let clips = std::mem::take(clip);
+                let clips = std::mem::take(&mut self.pending_clip);
                 self.clip_to_path(clips);
                 // The interpreter sets no clip for an empty path.
                 if clips && self.path.ended.is_some() {
@@ -2974,13 +2979,14 @@ impl<'p> Walker<'_, 'p> {
                     self.begin(true);
                     self.out.tags.push((Mark::Tag(tag_key(bmc.0.as_ref())), None));
                 }
-                TypedInstruction::EndMarkedContent(_) => self.end(),
+                // The interpreter ignores an `EMC` without a sequence in its own content stream.
+                TypedInstruction::EndMarkedContent(_) if self.visible.len() > self.marked_floor => self.end(),
                 TypedInstruction::DashPattern(_) | TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
                     if let Some(state) = self.states.last_mut() {
                         state.variable_storage = true;
                     }
                     if !matches!(op, TypedInstruction::DashPattern(_)) {
-                        *clip = true;
+                        self.pending_clip = true;
                     }
                 }
                 TypedInstruction::TextRenderingMode(mode) => {
@@ -3510,7 +3516,9 @@ pub(crate) fn walk_page<'w, 'p>(
         transfer_restore_uncertain: false,
         text: TextOverprint::None,
         path: BuiltPath::default(),
+        pending_clip: false,
         stream_floor: (0, 0),
+        marked_floor: 0,
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,

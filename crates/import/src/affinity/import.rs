@@ -20,14 +20,17 @@ pub struct Imported {
 }
 
 /// The art of the Affinity document `file`, which is named `name`, or its preview when only that reads.
-/// The parts of the file that neither uses are not read. The limits on what is unpacked, on the pixels of
-/// the layers, on overlays and on master pages hold for each 64 MB of the file, as far as the free memory
-/// goes. An error when the memory runs out.
+/// The parts of the file that neither uses are not read. The reader limits `max_entry`, `max_total`, and
+/// `max_pixel_bytes` grow with the number of 64 MB chunks that fit in free memory, as do the limits on
+/// overlays and master pages. The other reader limits keep their values for a file of any size. When memory
+/// runs out, the import gives the preview if that reads, and otherwise an error.
 pub fn import(name: &str, file: Source<'_>) -> Result<Imported> {
     import_in_chunks(name, file, Limits::default(), CHUNK_BYTES, Portion::memory_check)
 }
 
-/// [`import`] with the reader's limits `one` for each `chunk_bytes` of the file.
+/// This imports the document using the reader limits in `one` as the starting values. The limits `max_entry`,
+/// `max_total`, and `max_pixel_bytes` grow with the number of `chunk_bytes` chunks that fit in free memory.
+/// The other reader limits keep their values from `one` for a file of any size.
 fn import_in_chunks(
     name: &str,
     file: Source<'_>,
