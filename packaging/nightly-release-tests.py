@@ -1081,7 +1081,8 @@ class RerunGitHub(FakeGitHub):
     STALE_MINUTES = 3
     RERUN_MINUTES = 200
 
-    def __init__(self, conclusion="failure", rerun_posts_check=True, rerun_answer=201, **fields):
+    def __init__(self, conclusion="failure", rerun_posts_check=True, rerun_answer=201,
+                 rerun_started=False, **fields):
         super().__init__([])
         self.first = {"id": 9, "status": "completed", "conclusion": conclusion, "run_attempt": 1,
                       "head_sha": SONAR_SOURCE, "event": "workflow_run",
@@ -1089,24 +1090,27 @@ class RerunGitHub(FakeGitHub):
                       "repository": {"full_name": "storytold/vectorcraft"}, **fields}
         self.rerun_posts_check = rerun_posts_check
         self.rerun_answer = rerun_answer
+        self.rerun_started = rerun_started or rerun_answer == 201
         self.asked_at = None
         self.newer_run = None
+        self.newer_run_minute = None
         self.late_check_minute = None
         self.broken_from = 0
         self.broken_reads = 0
 
     def rerun_minutes(self):
         """Minutes since GitHub accepted the rerun, or None without one."""
-        return None if self.asked_at is None else (self.now - self.asked_at) / 60
+        if self.rerun_started and self.asked_at is not None:
+            return (self.now - self.asked_at) / 60
+        return None
 
     def open(self, request, timeout):
         minutes = self.rerun_minutes()
         if request.full_url.endswith("/rerun-failed-jobs"):
             self.requests.append((request.get_method(), request.full_url))
+            self.asked_at = self.now
             if isinstance(self.rerun_answer, Exception):
                 raise self.rerun_answer
-            if self.rerun_answer == 201:
-                self.asked_at = self.now
             response = io.BytesIO(b"{}")
             response.status = self.rerun_answer
             return response
@@ -1128,7 +1132,8 @@ class RerunGitHub(FakeGitHub):
             response = io.BytesIO(json.dumps(self.run).encode())
             response.status = 200
             return response
-        if minutes is not None and self.newer_run is not None:
+        if self.newer_run is not None and (minutes is not None or (
+                self.newer_run_minute is not None and self.now >= self.newer_run_minute * 60)):
             self.run = self.newer_run
         return super().open(request, timeout)
 
@@ -1184,10 +1189,35 @@ class NightlyDispatchRerunsAFailedAnalysis(unittest.TestCase):
         self.assert_stops(github, [self.RERUN])
         self.assertGreaterEqual(github.rerun_minutes(), 15 + 20)
 
+    def test_a_different_first_attempt_gets_its_own_10_minutes(self):
+        github = RerunGitHub(rerun_answer=202)
+        github.newer_run = {**github.first, "id": 10}
+        github.newer_run_minute = 5
+        self.assert_stops(github, [self.RERUN.replace("/9/", "/10/")])
+        self.assertEqual(github.asked_at, (github.newer_run_minute + 10) * 60)
+        self.assertEqual(github.now, (github.newer_run_minute + 20) * 60)
+
+    def test_a_started_rerun_is_followed_after_its_answer_is_lost(self):
+        for answer in (TimeoutError(), http.client.IncompleteRead(b"")):
+            with self.subTest(repr(answer)):
+                github = RerunGitHub(rerun_answer=answer, rerun_started=True)
+                github.STALE_MINUTES = 15
+                github.newer_run = {**github.first, "id": 10, "conclusion": "cancelled"}
+                run_dispatch(github)
+                posts = self.posts(github)
+                self.assertEqual(posts[:-1], [self.RERUN])
+                self.assertTrue(posts[-1].endswith("/nightly-sign.yml/dispatches"))
+                self.assertGreaterEqual(github.rerun_minutes(), RerunGitHub.RERUN_MINUTES)
+
+    def test_a_lost_answer_without_a_started_rerun_stops_20_minutes_after_the_request(self):
+        github = RerunGitHub(rerun_answer=urllib.error.URLError("connection lost"))
+        self.assert_stops(github, [self.RERUN])
+        self.assertEqual(github.now - github.asked_at, 20 * 60)
+
     def test_a_refused_rerun_is_asked_for_once_and_stops_after_20_minutes(self):
         refused = urllib.error.HTTPError(self.RERUN, 403, "Forbidden", {}, None)
         self.addCleanup(refused.close)
-        for answer in (refused, 202, http.client.IncompleteRead(b"")):
+        for answer in (refused, 202):
             with self.subTest(repr(answer)):
                 github = RerunGitHub(rerun_answer=answer)
                 self.assert_stops(github, [self.RERUN])

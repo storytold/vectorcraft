@@ -98,21 +98,24 @@ jobs:
                       (run.get('repository') or {}).get('full_name') == 'storytold/vectorcraft')
 
           def rerun_failed_jobs(run):
-              """Sends one rerun request; returns whether GitHub accepted it."""
+              """Return True if the rerun was accepted or its response was lost."""
               request = urllib.request.Request(
                   'https://api.github.com/repos/storytold/vectorcraft/actions/runs/' + str(run['id']) +
                   '/rerun-failed-jobs', data=b'', method='POST', headers=headers)
               try:
                   with opener.open(request, timeout=20) as response:
                       accepted = response.status == 201
-              except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
-                  print('The rerun request failed:', error)
+              except urllib.error.HTTPError as error:
+                  print('The rerun request was refused:', error)
                   return False
+              except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+                  print('The rerun response was lost:', error)
+                  return True
               print('Rerun of the failed jobs of SonarCloud run', run['id'], 'accepted:', accepted)
               return accepted
 
           deadline = time.monotonic() + 340 * 60
-          ended = ended_attempt = None
+          ended = ended_run = None
           rerun_path = None
           rerun_asked = False
           while True:
@@ -121,16 +124,17 @@ jobs:
                   if any(c.get('head_sha') == source and c.get('status') == 'completed' for c in checks):
                       break
                   runs = [read(rerun_path)] if rerun_path else read(runs_path).get('workflow_runs', [])
-                  if not (runs and runs[0].get('status') == 'completed'):
+                  run = runs[0] if runs else {}
+                  run_key = (run.get('id'), run.get('run_attempt'))
+                  if run.get('status') != 'completed':
                       ended = None
-                  elif ended is None or runs[0].get('run_attempt') != ended_attempt:
-                      ended, ended_attempt = time.monotonic(), runs[0].get('run_attempt')
-                      print('SonarCloud run', runs[0].get('id'), 'attempt', runs[0].get('run_attempt'),
-                            'ended:', runs[0].get('conclusion'))
-                  elif not rerun_asked and may_rerun(runs[0]) and time.monotonic() >= ended + 10 * 60:
+                  elif ended is None or run_key != ended_run:
+                      ended, ended_run = time.monotonic(), run_key
+                      print('SonarCloud run', run_key[0], 'attempt', run_key[1], 'ended:', run.get('conclusion'))
+                  elif not rerun_asked and may_rerun(run) and time.monotonic() >= ended + 10 * 60:
                       rerun_asked = True
-                      if rerun_failed_jobs(runs[0]):
-                          rerun_path = '/actions/runs/' + str(runs[0]['id'])
+                      if rerun_failed_jobs(run):
+                          rerun_path = '/actions/runs/' + str(run['id'])
                           # Reads can still give the first attempt's end for a while, so the 20
                           # minutes start again; a queued or running attempt clears them.
                           ended = time.monotonic()
