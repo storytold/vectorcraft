@@ -16751,13 +16751,26 @@ handle too, except with `independent: true`, and the listed anchors that share t
 handle is shared with one the edit leaves in place, it stays in place and the smooth anchor becomes a corner.
 A listed handle that is retracted into its anchor stays there.
 An anchor whose handles are no longer in line becomes a corner. Listed anchors at other places stay. A bad `follow` is refused as a bad
-`with` is. `path.moveAnchors`
-takes `with: [{id, anchors: [[subpath, anchor], ...], select?, outline?}]`: anchors of other paths that move with the selection and are
+`with` is. An item of `follow` also takes `onEdges: [[subpath, anchor, edgeId, edgeSubpath, segment], ...]`, in place of
+or beside `anchors`. Each entry names an anchor of the item's path and the path ID, subpath and segment of an edge
+the anchor lies on. The anchor keeps its place at the same curve parameter when the named edge changes, and anchors
+listed on its own segments follow in turn. If an anchor names several edges, it follows the nearest edge that moves.
+An entry is refused if its anchor or edge is missing or the anchor is off the named edge. With `drawn: true`, both
+are measured where they appear on the canvas. During a drag, an edge that becomes unavailable or no longer meets
+the anchor is skipped.
+`path.moveAnchors`
+takes `with: [{id, anchors: [[subpath, anchor], ...], splits?, onEdges?, select?, outline?}]`: anchors of other paths that move with the selection and are
 selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing, and neither does one that the pixel
 grid takes back (**Align to Pixel Grid**). With `select: false` an item's anchors move without joining the selection,
-unless its path has selected anchors already, and `object.transformAgain` of that move also moves the points that shapes
-selected whole then share with others. With `outline: true` in the item too, which the Shared Points tool sends in
-Outline view, the repeat also moves points that a clipping mask hides in the other views. A bad `with` is refused in the same way. A path locked or hidden during a
+also on a path that has selected anchors, and `object.transformAgain` of that move also moves what a move with the Shared
+Points tool then takes along. With `outline: true` in the item too, which the Shared Points tool sends in
+Outline view, the repeat also moves points that a clipping mask hides in the other views.
+`splits: [[subpath, segment, x, y], ...]` gives segments of the path an anchor at (x, y), which moves with the others, in the
+same undo step. (x, y) must be on the segment: no farther from it than 1/5000 of the length of its ends and handles in a
+row, from 0.002 to 0.25 pt. An end of the segment that is as near moves instead of a new anchor, and so does a new anchor
+of the same segment. The curve keeps its shape within that distance. A move that changes nothing adds no anchor.
+`onEdges` in an item works as in `follow`, for the segments that the move changes. With `splits` or `onEdges`, `anchors` can be left out.
+A bad `with` is refused in the same way. A path locked or hidden during a
 drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors, segments or whole
 objects are selected, and refuses it otherwise, and with `copy: true` or `typeAreas: true` unless anchors are selected; a path in it that has a selected curved segment keeps its segments selected,
 and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
@@ -17275,8 +17288,13 @@ Once a visible path is hit, the edit includes shared anchors or edges covered by
 anchors and edges take part. A press that finds
 nothing to edit leaves the document and selection intact, including picked blend spine points and handles. `mods.alt`
 held after the press, during a drag of whole shapes by one of their anchors or edges, copies them and leaves their neighbors where they are.
-A corner that touches the
-middle of another shape's edge has no point there to move with. A drag of a direction handle also moves the handles of
+A drag or an arrow key that moves an anchor lying on another shape's edge, away from the edge's ends, adds an anchor to that edge there,
+and the two move together (`splits` of `path.moveAnchors`). The open ends of a shape selected whole do the same. A press that does not
+drag, and a drag taken back, add none. The pointer over such an anchor marks the edges that get one. Where two shapes'
+edges cross at the anchor, the other edge stays. When an edge changes shape or moves, the anchors of other shapes that lie on it keep
+their places on it (`onEdges`), also in a drag of a direction handle or a bend, and the edge gets no anchor for them. A press
+after a drag acts on what is pressed: only the anchors at the place of a picked anchor join the selection, and the others that
+go along, such as those at the ends of a picked edge, do not. A drag of a direction handle also moves the handles of
 other shapes that start and end at the same places or lie on the same edge, incoming or outgoing. The handle of an anchor that a clipping mask
 hides stays, unless its shape is selected.
 `select.sharedPoints {x, y, tolerance?, mode?}` selects what shares a place, without the tool: every

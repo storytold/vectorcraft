@@ -8,6 +8,7 @@ use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 mod drift;
+mod edges;
 mod joined;
 
 fn view() -> ViewInfo {
@@ -440,11 +441,10 @@ fn escape_puts_every_shape_back() {
     assert_eq!((document(&s), undo_len(&s)), (before, undo));
 }
 
-/// Escape, a second finger that drops the press, or Undo after the release takes the corners that
-/// joined an edge's drag out of the selection again and leaves the current layer as it was, with
-/// Real-time Drawing on and off.
+/// Escape, a second finger that drops the press, or Undo after the release puts back the corners that an edge's drag
+/// took along and leaves the selection and the current layer as they were, with Real-time Drawing on and off.
 #[test]
-fn a_drag_taken_back_deselects_the_corners_that_joined_it() {
+fn a_drag_taken_back_puts_back_the_corners_it_took_along() {
     let take_back: [fn(&mut Session); 3] = [
         |s| {
             s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
@@ -452,7 +452,8 @@ fn a_drag_taken_back_deselects_the_corners_that_joined_it() {
         |s| s.drop_tool_press(view()).unwrap(),
         |s| {
             pointer(s, PointerKind::Up, (220.0, 150.0), Mods::default());
-            assert_eq!(s.doc().unwrap().selection.objects.len(), 3, "the corner below joined");
+            assert_eq!(anchors_at(s, (220.0, 200.0)), 3, "the corner below moved along");
+            assert_eq!(s.doc().unwrap().selection.objects.len(), 2, "without joining the selection");
             run(s, "edit.undo", json!({}));
         },
     ];

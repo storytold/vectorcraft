@@ -2,7 +2,8 @@
 //! places take the handle ends that changed (`follow` of `path.setHandle`, `path.moveHandles` and
 //! `path.reshapeSegment`).
 
-use super::{AnchorAt, COINCIDENCE, anchor_in, canvas_anchor, listed_anchors, listed_in, placed_by, write_handle_anchor};
+use super::edges::keeping_places;
+use super::{AnchorAt, COINCIDENCE, anchor_in, canvas_anchor, listed_followers, listed_in, placed_by, write_handle_anchor};
 use crate::EngineError;
 use crate::cmd::oncanvas::holding;
 use crate::cmd::{Result, Session, ok, switch_or};
@@ -88,10 +89,17 @@ pub(in crate::cmd) struct Followed {
 }
 
 /// Run `edit` with the params `p`, and then let the anchors listed in `follow` take the ends of the handles
-/// that it moved or turned, all in one undo step.
+/// that it moved or turned, all in one undo step. The anchors that it lists on edges keep their places on those
+/// ([`keeping_places`]).
 pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, edit: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
-    let Followed { cmd, edited, mirrored, between_edited, turns, in_steps } = by;
-    let listed = listed_in(s, p, "follow", cmd, |w, path, i| listed_anchors(w, path, ("follow", i), cmd))?;
+    keeping_places(s, p, by.cmd, |s, p| keeping_ends(s, p, &by, &edit))
+}
+
+/// [`keeping_shared`] for the ends of the handles.
+fn keeping_ends(s: &mut Session, p: &Value, by: &Followed, edit: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
+    let (cmd, edited, mirrored) = (by.cmd, &by.edited, &by.mirrored);
+    let (between_edited, turns, in_steps) = (by.between_edited, by.turns, by.in_steps);
+    let listed = listed_in(s, p, "follow", cmd, |w, path, i| listed_followers(w, path, i, cmd))?;
     if listed.is_empty() && !between_edited {
         return if in_steps { crate::cmd::paint::edits_as_one(s, edit) } else { edit(s) };
     }
@@ -99,7 +107,7 @@ pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, e
     // Each anchor once, in the order the edit lists them, with the sides (incoming, outgoing) it places.
     let mut sides: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
     let mut order = vec![];
-    for (at, out) in edited {
+    for &(at, out) in edited {
         let side = sides.entry(at).or_insert_with(|| {
             order.push(at);
             (false, false)
