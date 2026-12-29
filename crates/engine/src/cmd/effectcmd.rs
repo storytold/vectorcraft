@@ -336,10 +336,10 @@ impl Session {
         self.active().is_some_and(|st| accepts_on_art(&st.doc, node, item))
     }
 
-    /// The `onArt` that effect `id` has where `p` applies it as a new effect or, with `index`, where
-    /// `p` edits it: on for a new one, and off for an applied one saved without the option. None when
-    /// the effect has no such option, when a target can't have it on, and when the edited effects
-    /// differ in it.
+    /// Returns the `onArt` default (on) for a new effect without reading `onArt` or `defaultOnArt` in `p`.
+    /// With `index`, returns the shared setting for the edited effects, with an absent option treated as off.
+    /// Returns `None` if the targets can't be resolved, there are no targets, the option is unsupported,
+    /// or the edited effects disagree.
     pub fn effect_on_art(&self, id: &str, p: &Value, index: Option<usize>) -> Option<bool> {
         if !effects::takes_on_art(id) {
             return None;

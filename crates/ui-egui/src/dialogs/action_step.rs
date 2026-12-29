@@ -23,13 +23,12 @@ pub(crate) const KEY: &str = "actionStep";
 /// The command that applies an effect, whose dialog has the effect's own rows.
 const APPLY_EFFECT: &str = "effect.apply";
 
-/// The `onArt` that a step with `params` gives its effect `id` when it plays now, for the Apply to Fills and Strokes
-/// box: the step's own, else its `defaultOnArt`, and off for a step saved with neither. None where the objects it
-/// plays on don't all take the option.
+/// The step's `onArt`, its `defaultOnArt` if omitted, or off if both are absent.
+/// Returns `None` if either switch is invalid or the effect's targets do not all support the option.
 fn step_on_art(app: &VectorcraftApp, id: &str, params: &Value) -> Option<bool> {
     app.session.effect_on_art(id, params, None)?;
-    let given = params.get("params").and_then(|values| values.get(ON_ART));
-    Some(given.or_else(|| params.get("defaultOnArt")) == Some(&Value::Bool(true)))
+    let default = params.get("defaultOnArt").map_or(Some(false), Value::as_bool)?;
+    params.get("params").and_then(|values| values.get(ON_ART)).map_or(Some(default), Value::as_bool)
 }
 
 /// What a step's dialog edits.
@@ -92,8 +91,12 @@ impl Rows {
             Self::Effect(cx) => {
                 let recorded = step.params.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
                 let mut values = effect::step_values(app, &cx.id, recorded);
-                if let Some(on) = cx.on_art {
-                    values.insert(ON_ART.into(), on.into());
+                if vectorcraft_effects::takes_on_art(&cx.id) {
+                    // Without the box, the step keeps the option it recorded.
+                    match cx.on_art {
+                        Some(on) => values.insert(ON_ART.into(), on.into()),
+                        None => values.remove(ON_ART),
+                    };
                 }
                 form::fields_of(&effect_params(cx, &DialogFields::new()), &values)
             }

@@ -60,6 +60,12 @@ fn accelerated_playback_waits_for_the_dialog_and_plays_its_values() {
     assert_eq!(set_actions(&app, 0)[0].steps[1].params["dx"], json!(2), "the recorded step keeps its value");
 }
 
+/// What the open step dialog's Apply to Fills and Strokes box holds; none without the box.
+fn on_art_box(app: &VectorcraftApp) -> Option<Value> {
+    let fields = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.json_fields()));
+    fields.expect("the step's dialog is open").get("onArt").cloned()
+}
+
 /// The dialog of a recorded Convert to Shape shows the option the step plays with, off for a step saved without it,
 /// and the effect takes what the box shows at OK. For a group the dialog has no box.
 #[test]
@@ -74,10 +80,6 @@ fn an_effect_steps_dialog_has_the_on_art_box_for_a_path() {
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         edit_set(&mut app, 0, |actions| *actions = vec![action("Shape", &[("effect.apply", params.clone())])]);
         step_dialog(&mut app, 0, true);
-        let on_art_box = |app: &VectorcraftApp| {
-            let fields = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.json_fields()));
-            fields.expect("the step's dialog is open").get("onArt").cloned()
-        };
         play_first(&mut app);
         assert_eq!(on_art_box(&app), Some(json!(opens)), "{extra}");
         set_dialog::<HostedParamDialog>(&mut app, "onArt", json!(!opens));
@@ -93,6 +95,22 @@ fn an_effect_steps_dialog_has_the_on_art_box_for_a_path() {
     }
 }
 
+/// A step saved with an `onArt` or `defaultOnArt` that is not true or false has no box.
+#[test]
+fn an_effect_steps_dialog_omits_the_box_for_an_invalid_on_art_switch() {
+    for extra in [json!({"params": {"onArt": 1}}), json!({"defaultOnArt": "true"})] {
+        let (mut app, _) = app_with_three_moves();
+        let mut params = json!({"effect": "convertToShape.ellipse", "item": null});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        edit_set(&mut app, 0, |actions| *actions = vec![action("Shape", &[("effect.apply", params)])]);
+        step_dialog(&mut app, 0, true);
+
+        play_first(&mut app);
+        assert_eq!(on_art_box(&app), None, "{extra}");
+    }
+}
+
+/// The box follows the object that an earlier step of this playback made, in place of the recorded id.
 #[test]
 fn an_effect_steps_dialog_has_the_on_art_box_for_art_made_in_playback() {
     let (mut app, _) = app_with_three_moves();
@@ -104,8 +122,7 @@ fn an_effect_steps_dialog_has_the_on_art_box_for_art_made_in_playback() {
     step_dialog(&mut app, 1, true);
 
     play_first(&mut app);
-    let fields = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.json_fields()));
-    assert_eq!(fields.expect("the step's dialog is open").get("onArt"), Some(&json!(false)));
+    assert_eq!(on_art_box(&app), Some(json!(false)));
 }
 
 #[test]
