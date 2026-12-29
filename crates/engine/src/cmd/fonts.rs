@@ -930,8 +930,8 @@ struct Printed<'a> {
     /// Whether the walk is in a live object that only shapes a clipping region, which leaves out
     /// opacity masks and the art of paints and brushes.
     region_only: bool,
-    /// Whether the walk of a clipping region is in a Pathfinder operation, which takes the art that nested
-    /// clip groups and clipped Repeaters draw.
+    /// Set inside an operation that replaces its members, such as a compound shape or Pathfinder effect.
+    /// Counts what nested clip groups and clipped Repeaters clip without measuring it against the clip.
     region_cut: bool,
     /// The current placement depth when checking artwork rendered as pixels for SVG.
     raster_depth: Option<usize>,
@@ -2056,7 +2056,7 @@ impl<'a> Printed<'a> {
             _ => {
                 let members = n.children().map(Vec::as_slice).unwrap_or_default();
                 // Outside an operation, a clipping layer shapes the region with its members alone.
-                (members.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), n.clipping_path().filter(|_| self.region_cut))
+                (members.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), n.clipping_path().filter(|_| around))
             }
         };
         for c in members {
@@ -2126,8 +2126,12 @@ impl<'a> Printed<'a> {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let around = self.region_cut;
                 self.region_cut |= vectorcraft_render::effects::cuts_members(n);
-                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
-                    self.template_clip_fonts(c, template, areas);
+                let hidden_clip = n.clipping_path().filter(|c| around && !c.visible);
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())) {
+                    let is_hidden_clip = hidden_clip.is_some_and(|clip| Arc::ptr_eq(clip, c));
+                    if c.visible || is_hidden_clip {
+                        self.template_clip_fonts(c, template || is_hidden_clip, areas);
+                    }
                 }
                 self.region_cut = around;
             }

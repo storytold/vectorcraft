@@ -2056,7 +2056,25 @@ fn a_damaged_image_in_a_hidden_clipping_path_is_not_named() {
     assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [0, 0], "the repeat clips");
 }
 
-/// A Repeat, Repeater or group with type in a missing font, `kind` saying how it holds the type.
+fn clip_group(s: &mut Session, [path, art]: [NodeId; 2], visible: bool) -> NodeId {
+    s.edit("Make Clipping Group", |d, _| {
+        let id = d.alloc_id();
+        d.node_mut(path).unwrap().visible = visible;
+        Ok(d.wrap(&[path, art], |children| vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true }))?)
+    })
+    .unwrap()
+}
+
+fn add_pathfinder_union(s: &mut Session, group: NodeId) {
+    s.edit("Add", |d, _| {
+        let add = vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true };
+        d.node_mut(group).unwrap().appearance.effects.push(add);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A Repeat, Repeater, or group holding type in a missing font.
 fn repeated_type(s: &mut Session, kind: &str) -> NodeId {
     let made = |v: Value| NodeId(v["id"].as_u64().unwrap());
     let text = NodeId(type_in(s, 20.0, 50.0, "Nonexistent Sans Probe"));
@@ -2085,29 +2103,19 @@ fn repeated_type(s: &mut Session, kind: &str) -> NodeId {
             s.execute("transparency.set", &json!({"ids": [text.0], "opacity": 0})).unwrap();
             text
         }
-        _ => {
+        "clipped by a nested group" | "clipped in an operation" | "unrepeated operation" | "clipping path" | "hidden clipping path" => {
             let clips = kind.ends_with("clipping path");
             let order = if clips { [text, rect] } else { [rect, text] };
-            let nested = s
-                .edit("Nested clip group", |d, _| {
-                    let id = d.alloc_id();
-                    d.node_mut(text).unwrap().visible = kind != "hidden clipping path";
-                    Ok(d.wrap(&order, |children| vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true }))?)
-                })
-                .unwrap();
+            let nested = clip_group(s, order, kind != "hidden clipping path");
             if !kind.contains("operation") {
                 nested
             } else {
                 let group = made(s.execute("object.group", &json!({"ids": [nested.0]})).unwrap());
-                s.edit("Add", |d, _| {
-                    let add = vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true };
-                    d.node_mut(group).unwrap().appearance.effects.push(add);
-                    Ok(())
-                })
-                .unwrap();
+                add_pathfinder_union(s, group);
                 group
             }
         }
+        _ => panic!("unknown repeated type kind: {kind}"),
     };
     if kind == "unrepeated operation" {
         return art;
@@ -2140,12 +2148,7 @@ fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
         assert_eq!(warnings.len(), printed, "{kind}, printed: {warnings:?}");
         let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
         let art = NodeId(art["id"].as_u64().unwrap());
-        s.edit("Make Live Clipping Path", |d, _| {
-            let id = d.alloc_id();
-            d.node_mut(repeat).unwrap().visible = false;
-            Ok(d.wrap(&[repeat, art], |children| vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true }))?)
-        })
-        .unwrap();
+        clip_group(&mut s, [repeat, art], false);
         let warnings = preview_fallback(&mut s, json!({}));
         assert_eq!(warnings.len(), clipping, "{kind}, clipping: {warnings:?}");
         if kind == "transparent" {
@@ -2158,6 +2161,26 @@ fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
             assert_eq!(warnings.len(), 1, "{kind}, visible clipping path: {warnings:?}");
         }
     }
+}
+
+#[test]
+fn a_visible_clipping_path_names_transparent_clipped_type_inside_an_operation() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let text = type_in(&mut s, 20.0, 50.0, "Nonexistent Sans Probe");
+    s.execute("transparency.set", &json!({"ids": [text], "opacity": 0})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 80, "height": 80})).unwrap();
+    let nested = clip_group(&mut s, [NodeId(rect["id"].as_u64().unwrap()), NodeId(text)], true);
+    let group = s.execute("object.group", &json!({"ids": [nested.0]})).unwrap();
+    let path = NodeId(group["id"].as_u64().unwrap());
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
+    clip_group(&mut s, [path, NodeId(art["id"].as_u64().unwrap())], true);
+
+    assert!(preview_fallback(&mut s, json!({})).is_empty());
+    add_pathfinder_union(&mut s, path);
+    let warnings = preview_fallback(&mut s, json!({}));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Nonexistent Sans Probe"), "{warnings:?}");
 }
 
 /// A 3D face draws the fills and strokes of its symbol's art and none of its images, so a damaged
