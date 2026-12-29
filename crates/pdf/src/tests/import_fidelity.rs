@@ -1259,6 +1259,27 @@ fn a_see_through_stroke_replaces_the_fill_of_its_operator_in_nested_art() {
     assert_colors(&d, &[(25, half_blue), (30, half_blue), (45, half_red)], "a type 3 glyph");
 }
 
+/// An opaque stroke drawn after a see-through fill of the same path in a knockout group is an object of its
+/// own over earlier art of the group, which it replaces whole. Without such art the two are one object.
+#[test]
+fn an_opaque_stroke_after_a_see_through_fill_replaces_the_art_below_it_in_a_knockout_group() {
+    let x = first_extra(1);
+    let square = "40 40 20 20 re";
+    let clipped = format!("0 1 0 rg 0 0 100 100 re f q 0 0 m 100 0 l 100 100 l 0 90 l h W n /Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S Q");
+    for (art, together, page) in [
+        (format!("/Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S"), 1, [255; 3]),
+        (format!("0 1 0 rg 0 0 100 100 re f /Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S"), 0, [0, 255, 0]),
+        (clipped, 0, [0, 255, 0]),
+    ] {
+        let dict =
+            format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << {TWO_OPACITIES} >>");
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&stream(&dict, &art)]));
+        let both = all(&d).iter().filter(|n| n.appearance.items.len() == 2).count();
+        assert_eq!(both, together, "{art}");
+        assert_colors(&d, &[(20, page), (37, [0, 0, 255]), (43, [0, 0, 255]), (50, [255, 128, 128])], &art);
+    }
+}
+
 /// A fill and a stroke of one path that blend with each other in an isolated group come in as one path that
 /// isolates its blending. Both keep their blend mode, also when the fill is a pattern whose cell blends.
 #[test]

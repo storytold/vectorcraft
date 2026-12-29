@@ -1467,6 +1467,229 @@ fn an_opaque_stroke_over_type_after_a_see_through_stroke_of_a_span_is_kept() {
     }
 }
 
+/// An opaque stroke that meets the see-through stroke of a span before it is over that one, also where the
+/// type drawn after it is near. That type starts another line where the opaque stroke would cover it.
+#[test]
+fn an_opaque_stroke_over_a_see_through_one_is_kept_with_type_right_after_it() {
+    const HALF: f32 = 128.0 / 255.0;
+    let fill = |text: &str| (1.0, vec![drawn(text, true, None)]);
+    let strokes = [(HALF, vec![drawn("A", false, Some((false, 1.0)))]), (1.0, vec![drawn("B", false, Some((false, 13.0)))])];
+    let [see_through, opaque] = strokes;
+    for (spacing, want) in [
+        // The C is clear of the stroke of the B, whose corners could reach it.
+        (4, vec![fill("ABC"), see_through.clone(), opaque.clone()]),
+        // The stroke of the B paints where the C does.
+        (0, vec![fill("AB"), see_through, opaque, fill("C")]),
+    ] {
+        let span = "/Span << /ActualText (A) >> BDC (A) Tj EMC";
+        let content = format!("/G gs 1 w BT /F1 48 Tf 20 80 Td 2 Tr 2 Tc {span} {spacing} Tc 13 w /O gs (B) Tj 0 Tr (C) Tj ET");
+        let types = drawn_types(&with_states("/G << /ca 1 /CA 0.5 >> /O << /CA 1 >>", &content));
+        assert_eq!(types, want, "{content}");
+    }
+}
+
+/// Spaces stroked next to the glyph of such an opaque stroke, with the same stroke, don't keep it below the
+/// see-through one, and neither does a glyph that stands for two characters.
+#[test]
+fn an_opaque_stroke_over_a_see_through_one_is_kept_with_blanks_and_several_characters() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    const HALF: f32 = 128.0 / 255.0;
+    let map = first_extra(1);
+    let to_unicode = to_unicode_map(&[(b' ', " "), (b'A', "A"), (b'B', "B"), (b'C', "C"), (b'D', "BD")]);
+    let helvetica = "/Type /Font /Subtype /Type1 /BaseFont /Helvetica";
+    let resources = format!("/Font << /F1 << {helvetica} /ToUnicode {map} 0 R >> >> /ExtGState << /G << /ca 1 /CA 0.5 >> /O << /CA 1 >> >>");
+    for (show, width, below, over) in [
+        ("4 Tc (B ) Tj", 13, "AB C", "B"),
+        ("4 Tc (B) Tj ( ) Tj", 13, "AB C", "B"),
+        // The stroke of the B is so wide that it reaches the A before the space.
+        ("0 Tc ( ) Tj 3 Tc (B ) Tj", 40, "A B C", "B"),
+        ("4 Tc (D) Tj", 13, "ABDC", "BD"),
+    ] {
+        let content = format!(
+            "0 0 0 RG 1 1 0.8 rg /G gs 1 w BT /F1 48 Tf 20 80 Td 2 Tr 0 Tc /Span << /ActualText (A) >> BDC (A) Tj EMC \
+             {width} w /O gs {show} 0 Tr (C) Tj ET"
+        );
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let d = import_with_report(&pdf_with(&[page], &[&to_unicode], None), &ImportOptions::default()).unwrap().document;
+        let mut types = drawn_types(&d);
+        for (text, ..) in types.iter_mut().flat_map(|(_, runs)| runs) {
+            *text = text.trim().to_string();
+        }
+        let stroke = |text: &str, width: i32| vec![drawn(text, false, Some((false, f64::from(width))))];
+        assert_eq!(types, [(1.0, vec![drawn(below, true, None)]), (HALF, stroke("A", 1)), (1.0, stroke(over, width))], "{content}");
+    }
+}
+
+/// A glyph of a Type 3 font drawn over the see-through stroke of a span before it starts a line over that
+/// stroke, with text of its own or in another span. In one span with the stroke it stays on the line, with
+/// a warning.
+#[test]
+fn type_in_a_type3_font_over_a_see_through_stroke_of_a_span_is_over_it() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let [font, glyph, to_unicode] = type3_font(t3, 'B', 600.0, "0 0 600 700 re f");
+    let resources =
+        format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /G << /ca 1 /CA 0.5 >> >>");
+    let span = |text: &str, shown: &str| format!("/Span << /ActualText ({text}) >> BDC {shown} EMC");
+    let (a, b) = ("2 Tr (A) Tj 0 Tr", "/T3 48 Tf (B) Tj");
+    let shows = [(span("A", a) + " " + b, false), (span("A", a) + " " + &span("B", b), false), (span("AB", &format!("{a} {b}")), true)];
+    for (show, one_span) in &shows {
+        // The B is 4 points from the A: half of a wide stroke reaches it.
+        for (width, reaches) in [(20.0, true), (1.0, false)] {
+            let content = format!("0 0 0 RG 1 1 0.8 rg /G gs {width} w BT /F1 48 Tf 20 80 Td 4 Tc {show} ET");
+            let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+            let report = import_with_report(&pdf_with(&[page], &[&font, &glyph, &to_unicode], None), &ImportOptions::default()).unwrap();
+            let texts: Vec<(String, bool)> =
+                drawn_types(&report.document).into_iter().flat_map(|(_, runs)| runs).map(|(text, filled, _)| (text, filled)).collect();
+            let look = |text: &str, filled: bool| (text.to_string(), filled);
+            if *one_span {
+                assert!(texts.contains(&look("AB", true)), "{content}: {texts:?}");
+            } else if reaches {
+                assert_eq!(texts, [look("A", true), look("A", false), look("B", true)], "{content}");
+            } else {
+                assert_eq!(texts, [look("AB", true), look("A", false)], "{content}");
+            }
+            let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_STROKES_OVER_FILLS).count();
+            assert_eq!(told, usize::from(*one_span && reaches), "{content}: {:?}", report.warnings);
+        }
+    }
+}
+
+/// A ToUnicode map of these one-byte codes to the characters each stands for.
+fn to_unicode_map(codes: &[(u8, &str)]) -> String {
+    let rows: String = codes
+        .iter()
+        .map(|(code, text)| {
+            let units: String = text.encode_utf16().map(|unit| format!("{unit:04X}")).collect();
+            format!("<{code:02X}> <{units}>\n")
+        })
+        .collect();
+    let map = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Test-UCS def /CMapType 2 def \
+         1 begincodespacerange <00> <FF> endcodespacerange {} beginbfchar\n{rows}endbfchar \
+         endcmap CMapName currentdict /CMap defineresource pop end end",
+        codes.len()
+    );
+    crate::tests_import_fidelity::stream("", &map)
+}
+
+/// A Type 3 font as object `first`, with its one glyph and its ToUnicode map as the two after it. The glyph
+/// is the ASCII character `c`, advances `width` thousandths of an em and is drawn by `procedure`.
+pub(super) fn type3_font(first: usize, c: char, width: f64, procedure: &str) -> [String; 3] {
+    let code = u8::try_from(c).unwrap();
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 600 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /g {} 0 R >> \
+         /Encoding << /Type /Encoding /Differences [{code} /g] >> /FirstChar {code} /LastChar {code} /Widths [{width}] /ToUnicode {} 0 R /Resources << >> >>",
+        first + 1,
+        first + 2
+    );
+    let glyph = crate::tests_import_fidelity::stream("", &format!("{width} 0 0 0 600 700 d1 {procedure}"));
+    [font, glyph, to_unicode_map(&[(code, c.to_string().as_str())])]
+}
+
+/// The text of the type objects that `content` draws, bottom first, and whether each stretch is filled.
+/// `content` has a Type 3 font `/T3` whose `B` strokes an upright line with the pen of the page: 14.4 points
+/// from its origin at 48 points, where a unit of the pen is 0.048 points wide.
+fn filled_with_type3_pen(content: &str) -> Vec<(String, bool)> {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let [font, glyph, to_unicode] = type3_font(t3, 'B', 0.01, "300 0 m 300 700 l S");
+    let resources =
+        format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /G << /ca 1 /CA 0.5 >> >>");
+    let page = PdfPage { resources, ..PdfPage::new(300.0, 420.0, content) };
+    let d = import_with_report(&pdf_with(&[page], &[&font, &glyph, &to_unicode], None), &ImportOptions::default()).unwrap().document;
+    drawn_types(&d).into_iter().flat_map(|(_, runs)| runs).map(|(text, filled, _)| (text, filled)).collect()
+}
+
+/// A glyph of a Type 3 font that strokes with the line width of the page is measured each time it is shown.
+/// It counts with the widest line it had, so a thin one after a wide one also starts a line of its own.
+#[test]
+fn a_type3_glyph_stroked_with_the_pen_of_the_page_is_measured_at_its_widest() {
+    let look = |text: &str, filled: bool| (text.to_string(), filled);
+    let (joined, apart) = (vec![look("AB", true), look("A", false)], vec![look("A", true), look("A", false), look("B", true)]);
+    for ([first, second], want) in [([1, 1000], [&joined, &apart]), ([1000, 1], [&apart, &apart]), ([1, 1], [&joined, &joined])] {
+        let line = |x: u32, y: u32, pen: u32| {
+            format!(
+                "1 0 0 1 {x} {y} Tm 1 w 4 Tc /F1 48 Tf /Span << /ActualText (A) >> BDC 2 Tr (A) Tj 0 Tr EMC \
+                 {pen} w /T3 48 Tf (B) Tj"
+            )
+        };
+        let content = format!("0 0 0 RG 1 1 0.8 rg /G gs BT {} {} ET", line(20, 360, first), line(170, 40, second));
+        assert_eq!(filled_with_type3_pen(&content), want.map(|line| line.clone()).concat(), "lines {first} and {second} wide");
+    }
+}
+
+/// An import reads at most 1,024 Type 3 glyphs to tell whether they are over a stroke. A glyph past them
+/// counts as it was read before.
+#[test]
+fn a_type3_glyph_past_the_most_read_joins_its_line() {
+    let look = |text: String, filled: bool| (text, filled);
+    for (thin, joins) in [(1023, false), (1024, true)] {
+        let content = format!(
+            "0 0 0 RG 1 1 0.8 rg /G gs BT 1 w /F1 48 Tf 20 80 Td 4 Tc /Span << /ActualText (A) >> BDC 2 Tr (A) Tj 0 Tr EMC \
+             0 Tc /T3 48 Tf ({}) Tj 1000 w (B) Tj ET",
+            "B".repeat(thin)
+        );
+        let line = |glyphs: usize| look(format!("A{}", "B".repeat(glyphs)), true);
+        let stroke = look("A".into(), false);
+        let want = if joins { vec![line(thin + 1), stroke] } else { vec![line(thin), stroke, look("B".into(), true)] };
+        assert_eq!(filled_with_type3_pen(&content), want, "after {thin} thin glyphs");
+    }
+}
+
+/// An upright hairline that a Type 3 glyph strokes over the see-through stroke of a span is over it.
+#[test]
+fn a_type3_hairline_over_a_see_through_stroke_of_a_span_is_over_it() {
+    // The hairline of the B is at 44.4 points, and the A is from 20 to 52 points.
+    let content = "0 0 0 RG 1 1 0.8 rg /G gs BT 1 w /F1 48 Tf 1 0 0 1 20 80 Tm /Span << /ActualText (A) >> BDC 2 Tr (A) Tj 0 Tr EMC \
+                   0 w /T3 48 Tf 1 0 0 1 30 80 Tm (B) Tj ET";
+    let look = |text: &str, filled: bool| (text.to_string(), filled);
+    assert_eq!(filled_with_type3_pen(content), [look("A", true), look("A", false), look("B", true)]);
+}
+
+/// A Type 3 space on a line left out after the most glyphs read warns, as it may paint.
+#[test]
+fn a_type3_space_left_out_past_the_most_glyphs_read_warns() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let pen = first_extra(1);
+    let space = pen + 3;
+    let objects = [type3_font(pen, 'B', 0.01, "300 0 m 300 700 l S"), type3_font(space, ' ', 600.0, "0 0 600 700 re f")].concat();
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let resources = format!(
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {pen} 0 R /T4 {space} 0 R >> /ExtGState << /G << /ca 1 /CA 0.5 >> >>"
+    );
+    // The glyphs read for the stroke of the A, then a span with more glyphs than wait for its end.
+    let content = format!(
+        "0 0 0 RG 1 1 0.8 rg /G gs BT 1 w /F1 48 Tf 1 0 0 1 20 340 Tm 4 Tc /Span << /ActualText (A) >> BDC 2 Tr (A) Tj 0 Tr EMC \
+         0 Tc /T3 48 Tf ({}) Tj /F1 20 Tf 1 0 0 1 20 160 Tm /Span << /ActualText (one two) >> BDC {} 0 -100 Td /T4 20 Tf <20> Tj EMC ET",
+        "B".repeat(1024),
+        "(x) Tj 0 0 Td ".repeat(16_384)
+    );
+    let page = PdfPage { resources, ..PdfPage::new(300.0, 420.0, &content) };
+    let report = import_with_report(&pdf_with(&[page], &extra, None), &ImportOptions::default()).unwrap();
+    let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+    assert_eq!(told, 1, "{:?}", report.warnings);
+}
+
+/// After a span reaches its glyph limit, a Type 3 space on a later line warns if it paints ink.
+#[test]
+fn a_type3_space_after_a_span_reaches_its_glyph_limit_warns_if_it_paints() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >>");
+    for count in [16_384, 17_000] {
+        let first = "(x) Tj 0 0 Td ".repeat(count);
+        let content = format!("BT /F1 20 Tf 20 160 Td /Span << /ActualText (one two) >> BDC {first} 0 -100 Td /T3 20 Tf <20> Tj EMC ET");
+        for (procedure, want) in [("0 0 600 700 re f", 1), ("", 0)] {
+            let [font, glyph, to_unicode] = type3_font(t3, ' ', 600.0, procedure);
+            let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+            let report = import_with_report(&pdf_with(&[page], &[&font, &glyph, &to_unicode], None), &ImportOptions::default()).unwrap();
+            let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+            assert_eq!(told, want, "{count} glyphs, {procedure}: {:?}", report.warnings);
+        }
+    }
+}
+
 /// The characters of a stroke over part of a line are where the filled type below draws them, also
 /// where letter spacing of the type before, or a font of other widths, spaces that type.
 #[test]

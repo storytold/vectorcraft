@@ -382,6 +382,16 @@ pub(crate) struct TextLine {
     stroke_inks: Vec<(usize, Rect)>,
     /// Whether there were any, also over a glyph that shows nothing.
     strokes_noted: bool,
+    /// The first character of the first glyph with text of its own whose stroke, at the line's opacity, meets one
+    /// of those: that stroke and the ones after it are noted too ([`note_raised`](Self::note_raised)). The
+    /// [stroked glyphs that show nothing](Self::stroked_blanks) right before it count with it.
+    raised: Option<usize>,
+    /// How many characters the line had as each stroke noted so went over its last glyph.
+    raised_ends: Vec<usize>,
+    /// The characters of the glyphs stroked last, next to each other, that have text of their own and show
+    /// nothing, while there is no [`raised`](Self::raised) one
+    /// ([`note_blank_stroke`](Self::note_blank_stroke)).
+    stroked_blanks: Option<std::ops::Range<usize>>,
     /// What the last of them paint where replacement text that its glyphs don't draw is laid out
     /// ([`laid_strokes`](Self::laid_strokes)). `None`: not told since the last stroke.
     laid_over: Option<LaidOver>,
@@ -1113,6 +1123,9 @@ impl TextLine {
             strokes_before: vec![],
             stroke_inks: vec![],
             strokes_noted: false,
+            raised: None,
+            raised_ends: vec![],
+            stroked_blanks: None,
             laid_over: None,
             over_from: None,
             drawn_to: 0,
@@ -1380,7 +1393,12 @@ impl TextLine {
         if content.reads_gap() && step > size * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
             run.push(' ');
             self.slots.push(None);
+            // The space is in the run of the glyph before it, whose stroke may be raised.
+            let raised = self.raised_ends.last() == Some(&self.authored.len());
             self.authored.push(false);
+            if raised {
+                self.raised_ends.push(self.authored.len());
+            }
         }
         if last.takes(look) && (matches!(content, TextContent::Pen) || (!content.replaces() && !self.authored.last().copied().unwrap_or(false))) {
             self.last_start = run.len();
@@ -1752,25 +1770,46 @@ impl TextLine {
     /// Whether the stroke of each run, at the line's opacity and `reaches` far, may go over the rest of
     /// the line: it reaches no glyph filled after it, whose runs' ink is `inks`, and no later stroke
     /// that stays on the line. None may on a see-through line, where the object's opacity makes a stroke
-    /// replace the fill below it.
+    /// replace the fill below it. The later glyphs with text of their own are clear of strokes noted by
+    /// [`note_raised`](Self::note_raised): a later glyph covered by such a stroke starts another line,
+    /// including a glyph of a Type 3 font.
     fn strokes_clear_of_later_runs(&self, inks: &[Rect], reaches: &[Rect]) -> Vec<bool> {
         let opaque = self.opacity >= 0.999;
-        // What the runs after this one paint on the line.
-        let mut later = NOWHERE;
-        let clear = self.runs.iter().zip(inks.iter().zip(reaches)).rev().map(|((look, ..), (ink, reach))| {
+        // What the runs after this one paint on the line, and what those of replacement text do and the
+        // strokes that stay there.
+        let (mut later, mut replaced) = (NOWHERE, NOWHERE);
+        let runs = self.runs.iter().zip(self.raised_runs()).zip(inks.iter().zip(reaches));
+        let clear = runs.rev().map(|(((look, ..), (own, raised)), (ink, reach))| {
             let stroked = look.stroke.as_ref().is_some_and(|stroke| stroke.opacity.is_none());
-            let clear = opaque && stroked && !reach.overlaps(later);
+            let clear = opaque && stroked && !reach.overlaps(if raised { replaced } else { later });
             if look.fill.is_some() {
                 later = later.union(*ink);
+                if !own {
+                    replaced = replaced.union(*ink);
+                }
             }
             if stroked && !clear {
-                later = later.union(*reach);
+                (later, replaced) = (later.union(*reach), replaced.union(*reach));
             }
             clear
         });
         let mut clear: Vec<bool> = clear.collect();
         clear.reverse();
         clear
+    }
+
+    /// For each run, whether its glyphs have text of their own, and whether each of them has a stroke that
+    /// [`note_raised`](Self::note_raised) noted before the glyphs after the run were added.
+    fn raised_runs(&self) -> Vec<(bool, bool)> {
+        let mut end = 0usize;
+        let run = |(.., text): &(Look, f64, String)| {
+            let start = end;
+            end = end.saturating_add(text.chars().count());
+            let own = self.authored.get(start..end).is_some_and(|authored| !authored.contains(&true));
+            let first = self.raised.is_some_and(|first| first <= start);
+            (own, own && first && self.raised_ends.binary_search(&end).is_ok())
+        };
+        self.runs.iter().map(run).collect()
     }
 
     /// The ink of each run's text (document space): [`EVERYWHERE`] for a run whose ink isn't known,
@@ -2155,6 +2194,53 @@ impl TextLine {
             }
         }
         self.strokes_over.push(ink);
+    }
+
+    /// Note the stroke at the line's opacity over the glyph stroked last, which paints `ink` within `reach`,
+    /// when that glyph has text of its own and the stroke meets one noted before it, or one noted here
+    /// did: it comes off the line to go over that one ([`split_strokes`](Self::split_strokes)), so a glyph
+    /// drawn after it that it covers starts another line. `pairs_left`: as for [`covers`](Self::covers).
+    pub fn note_raised(&mut self, reach: Rect, ink: impl Fn() -> GlyphInk, pairs_left: &mut usize) {
+        if !self.strokes_noted {
+            return;
+        }
+        let Some(chars) = self.stroked_chars() else { return };
+        if self.raised.is_none() {
+            if !self.covers(reach, &ink, pairs_left) {
+                return;
+            }
+            let blanks = self.stroked_blanks.take().filter(|blanks| blanks.end == chars.start);
+            self.raised = Some(blanks.map_or(chars.start, |blanks| blanks.start));
+        }
+        self.note_raised_end(chars.end);
+        self.note_ink_over(|| Some(ink()));
+    }
+
+    /// Note the stroke at the line's opacity over the glyph stroked last, when that glyph has text of its own
+    /// and shows nothing, such as a space: it goes with the strokes next to it that
+    /// [`note_raised`](Self::note_raised) notes.
+    pub fn note_blank_stroke(&mut self) {
+        let Some(chars) = self.stroked_chars() else { return };
+        if self.raised.is_some() {
+            self.note_raised_end(chars.end);
+        } else {
+            let before = self.stroked_blanks.take().filter(|blanks| blanks.end == chars.start);
+            self.stroked_blanks = Some(before.map_or(chars.start, |blanks| blanks.start)..chars.end);
+        }
+    }
+
+    /// Note that every glyph up to character `end` with a stroke to raise has it, if the line ends there.
+    fn note_raised_end(&mut self, end: usize) {
+        if end == self.authored.len() {
+            self.raised_ends.push(end);
+        }
+    }
+
+    /// The characters of the glyph stroked last, if it has text of its own.
+    fn stroked_chars(&self) -> Option<std::ops::Range<usize>> {
+        let glyph = self.stroked.checked_sub(1).and_then(|i| self.filled.get(i)).filter(|g| g.actual.is_none())?;
+        let end = glyph.character.saturating_add(1);
+        Some(end.saturating_sub(self.glyph_text(glyph).map_or(1, |text| text.chars().count()))..end)
     }
 
     /// Whether a stroke that comes off the line as an object over it
@@ -4093,6 +4179,31 @@ mod tests {
         let placed: Vec<Option<usize>> = over.slots.iter().map(|slot| slot.map(|slot| slot.glyph)).collect();
         assert_eq!(placed, [Some(0), None, Some(1)]);
         assert_eq!(over.ink.iter().map(|ink| ink.y0).collect::<Vec<_>>(), [106.0, 146.0]);
+    }
+
+    /// In a column too, a stroke over a glyph after a span that meets the span's see-through stroke is
+    /// raised, with the space read from the gap after the glyph.
+    #[test]
+    fn a_raised_stroke_in_a_column_has_the_space_after_it() {
+        let at = |y: f64| Placement { origin: Point::new(100.0, y), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let ink = |y: f64| Rect::new(92.0, y - 14.0, 108.0, y + 2.0);
+        let top = |y: f64| Upright { top: Point::new(100.0, y - 18.0) };
+        let (look, stroke) = filled_and_stroke();
+        for (reach, raised) in [(5.0, true), (1.0, false)] {
+            let mut line = TextLine::new(at(100.0), 1.0);
+            assert!(line.push_upright_content(&look, at(100.0), 1.0, top(100.0), TextContent::Actual("x")));
+            line.note_span_glyph("x", "x");
+            assert!(line.stroke_actual(1, at(100.0), 0.5, stroke.clone(), false));
+            line.note_stroke(0.5, || Some(GlyphInk::new(ink(100.0), None)));
+            assert!(line.push_upright(&look, at(120.0), 1.0, top(120.0), "a"));
+            assert!(line.stroke_filled(1, at(120.0), 1.0, "a", stroke.clone(), false));
+            let painted = ink(120.0).inflate(reach, reach);
+            line.note_raised(painted, || GlyphInk::new(painted, None), &mut 1_000);
+            assert!(line.push_upright(&look, at(160.0), 1.0, top(160.0), "b"));
+            let texts: Vec<&str> = line.runs.iter().map(|(.., text)| text.as_str()).collect();
+            assert_eq!(texts, ["x", "a ", "b"]);
+            assert_eq!(line.raised_runs(), [(false, false), (true, raised), (true, false)], "a stroke {reach} points wide");
+        }
     }
 
     /// See-through strokes across a glyph without one are one object with all the text where their
