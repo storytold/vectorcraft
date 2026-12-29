@@ -5802,7 +5802,8 @@ pub(crate) fn clipping_by_type_regions(n: &Node) -> Cow<'_, Node> {
 
 /// Separate clipping type's paint, leaving the type and its effects live ([`clipping_type_region`]).
 /// With `paints` unset, for a clip group that is, or is in, a clipping path itself, the paint is
-/// dropped, as it is not drawn. The paint of hidden type is dropped too.
+/// dropped, as it is not drawn. The paint of hidden type is dropped too, and so are the strokes of a
+/// group of a clipping path's pieces without a region, but for its Crop Marks.
 pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
     let at = n.clipping_path_index()?;
     let mut members = n.children()?.to_vec();
@@ -5816,6 +5817,9 @@ pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
     }
     if !paints || !first.visible {
         paint = Default::default();
+    }
+    if paint.stroke.is_some() && matches!(first.kind, NodeKind::Group { .. }) && clip_region_path(first).is_none() {
+        paint.stroke = first.clip_crop_marks();
     }
     *first = clipping_type_region(first.clone());
     for part in paint.fill.iter_mut().chain(paint.stroke.iter_mut()) {

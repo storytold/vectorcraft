@@ -3018,6 +3018,26 @@ fn crop_marks_of_clipping_pieces_without_a_region_stay() {
     }
 }
 
+/// The strokes of clipping pieces that hold type are drawn over the clip group while the pieces have a
+/// region. Without one, only their Crop Marks are.
+#[test]
+fn live_clipping_type_pieces_without_a_region_draw_their_crop_marks_without_the_strokes() {
+    let mut group = clip_group(2, pieces_apart(true));
+    let over = |group: &Node| {
+        let separated = crate::separate_clipping_text_paint(group, true).expect("the type paints");
+        let over = separated.children().unwrap().last().unwrap().clone();
+        assert!(!over.clips(), "what the strokes paint is beside the clip group");
+        let mut letters = false;
+        over.walk(&mut |n| letters |= matches!(n.kind, NodeKind::Text(_)));
+        (letters, crate::has_crop_marks(&over.children().unwrap()[0]))
+    };
+    assert_eq!(over(&group), (false, true), "the pieces have no region in common");
+    let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+    clip.extras_mut().clip_intersect = false;
+    assert!(crate::reshape::clip_region_path(clip).is_some(), "the pieces clip together");
+    assert_eq!(over(&group), (true, true), "the strokes are drawn with the marks");
+}
+
 /// A fill of a group around clipping type without a region does not fill the box of its Crop Marks.
 #[test]
 fn a_groups_own_fill_does_not_fill_the_crop_marks_of_clipping_type_without_a_region() {
