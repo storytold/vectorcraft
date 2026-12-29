@@ -16637,9 +16637,8 @@ fn a_placed_pdf_page_bound_to_an_image_variable_stays_a_linked_image() {
     assert_eq!(d.variables.objects_of("v_file"), [n.id], "{notes:?}");
 }
 
-/// An included EPS keeps its linked preview and binding when an image variable binds it.
-#[test]
-fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
+/// Declares the image variable `v_file` for the placed EPS object named `eps`.
+fn placed_eps_variable_library() -> String {
     use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
     let declared = vec![xml_node(
         1,
@@ -16649,17 +16648,18 @@ fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
         &[],
     )];
     let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
-    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
-    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
-    let place = format!(
-        "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
-         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n\
-         %AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n\
-         %_/ArtDictionary :\n%_/XMLUID : (eps) ; (AI10_ArtUID) ,\n%_;\n%_\n",
-        "\x7f\0\0\0".repeat(4)
-    );
+    variable_library_data(&xml_element("variableSets", &[], &[set]))
+}
+
+const READABLE_PLACED_EPS: &str = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+
+/// An included EPS keeps its linked preview and binding when an image variable binds it.
+#[test]
+fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
+    let eps = READABLE_PLACED_EPS;
+    let place = placed_eps_with_preview(eps) + &vectorcraft_testkit::ai::named("eps");
     let art = layer("Jig", true, &place);
-    let (bound, notes) = crate::ai_alone(&private(&native(&(library + &art)))).unwrap();
+    let (bound, notes) = crate::ai_alone(&private(&native(&(placed_eps_variable_library() + &art)))).unwrap();
     let n = &bound.layers[0].children().unwrap()[0];
     let NodeKind::Image(im) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
     assert_eq!(im.link.as_ref().unwrap().path, "/files/shape.eps");
@@ -16669,13 +16669,51 @@ fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
     assert_eq!(bound.variables.objects_of("v_file"), [n.id], "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "the preview it shows is noted: {notes:?}");
+    let left_out = |notes: &[String]| notes.iter().filter(|n| *n == crate::PLACED_COPIES_LEFT_OUT && crate::is_loss(n)).count();
+    assert_eq!(left_out(&notes), 1, "its bytes are left out: {notes:?}");
     let (unbound, notes) = crate::ai_alone(&private(&native(&art))).unwrap();
+    assert_eq!(left_out(&notes), 0, "its bytes are kept: {notes:?}");
     assert!(!notes.iter().any(|n| n.contains("low-resolution preview")), "it draws its bytes: {notes:?}");
     let converted = &unbound.layers[0].children().unwrap()[0];
     assert_eq!(converted.id, n.id);
     let NodeKind::PlacedDocument(p) = &converted.kind else { panic!("{:?} {notes:?}", converted.kind) };
     assert_eq!(&*unbound.images[&p.key].bytes, eps.as_bytes());
     assert!(unbound.images[&p.key].proxy.is_none());
+}
+
+/// A bound EPS adds the copy loss note if needed and shares the preview note with an earlier link.
+#[test]
+fn included_eps_files_that_keep_only_previews_are_noted_once() {
+    let unreadable = READABLE_PLACED_EPS.replace("rectfill", "nosuchoperator");
+    let preview_only = placed_eps_with_preview("").replace("%%BeginDocument: /files/shape.eps\n%%EndDocument\n", "");
+    let second = placed_eps_with_preview(READABLE_PLACED_EPS) + &vectorcraft_testkit::ai::named("eps");
+    for first in [placed_eps_with_preview(&unreadable), preview_only] {
+        let art = layer("Jig", true, &(first.replace("shape.eps", "first.eps") + &second));
+        let (doc, notes) = crate::ai_alone(&private(&native(&(placed_eps_variable_library() + &art)))).unwrap();
+        let children = doc.layers[0].children().unwrap();
+        assert_eq!(children.len(), 2, "{notes:?}");
+        for node in children {
+            assert!(matches!(&node.kind, NodeKind::Image(im) if im.link.is_some()), "{:?} {notes:?}", node.kind);
+        }
+        assert_eq!(doc.variables.objects_of("v_file"), [children[1].id], "{notes:?}");
+        for note in [crate::LINKED_PREVIEWS, crate::PLACED_COPIES_LEFT_OUT] {
+            assert_eq!(notes.iter().filter(|n| *n == note).count(), 1, "{notes:?}");
+        }
+    }
+}
+
+/// A placed file with a second included body isn't read, also when the first is past the size limit.
+#[test]
+fn a_placed_file_with_two_included_bodies_is_left_out() {
+    let eps = READABLE_PLACED_EPS;
+    let second = format!("%%EndDocument\n%%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n");
+    for first in [eps.to_string(), format!("{eps}% past the limit\n")] {
+        let place = placed_eps_with_preview(&first).replace("%%EndDocument\n", &second);
+        let art = native(&layer("Jig", true, &format!("{place}{}", square(10, 10))));
+        let (doc, notes) = super::ai::with_placed_document_limit(eps.len() + 1, || alone_leaving_out(&art)).unwrap();
+        assert_eq!(kinds(&doc.layers[0]), ["path"], "{notes:?}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (placed files)")], "{notes:?}");
+    }
 }
 
 /// What reading an included EPS file warns of, such as art left out, is in the open result.
@@ -16710,6 +16748,73 @@ fn a_placed_eps_with_an_unreadable_program_keeps_its_preview() {
     assert_eq!(preview.proxy.as_deref(), Some(&*preview.bytes));
     assert!(d.images.values().all(|b| b.mime != "application/postscript"));
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+/// A placed file whose included bytes don't come in as a placed document, such as a DCS file or an EPS
+/// file that can't be read, is a linked image without them, which is a loss. A link without any
+/// included bytes loses nothing.
+#[test]
+fn included_files_that_come_in_as_links_are_noted_as_left_out() {
+    let head = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n";
+    let dcs = format!("{head}%%PlateFile: (Black) EPS Local pic.K\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n");
+    let unreadable = format!("{head}%%EndComments\n0 0 40 40 nosuchoperator\n%%EOF\n");
+    let included = format!("%%BeginDocument: /files/shape.eps\n{dcs}\n%%EndDocument\n");
+    let linked_only = placed_eps_with_preview(&dcs).replace(&included, "");
+    assert!(!linked_only.contains("%%BeginDocument"));
+    for (place, limit, lost) in [
+        (placed_eps_with_preview(&dcs), dcs.len() + 1, true),
+        (placed_eps_with_preview(&unreadable), unreadable.len() + 1, true),
+        (linked_only, 0, false),
+        (placed_eps_with_preview(""), 0, false),
+        // The separator before %%EndDocument puts the body one byte over the test limit.
+        (placed_eps_with_preview(READABLE_PLACED_EPS), READABLE_PLACED_EPS.len(), true),
+    ] {
+        let data = private(&native(&layer("Jig", true, &place)));
+        let (d, notes) = super::ai::with_placed_document_limit(limit, || crate::ai_alone(&data)).unwrap();
+        let n = &d.layers[0].children().unwrap()[0];
+        assert!(matches!(&n.kind, NodeKind::Image(im) if im.link.is_some()), "{:?} {notes:?}", n.kind);
+        assert_eq!(notes.iter().any(|n| n == crate::PLACED_COPIES_LEFT_OUT), lost, "{notes:?}");
+        assert_eq!(notes.iter().any(|n| crate::is_loss(n)), lost, "{notes:?}");
+    }
+}
+
+/// An included EPS at the size limit keeps its bytes, also with an empty included body after it.
+#[test]
+fn an_included_eps_at_the_size_limit_is_kept() {
+    let eps = READABLE_PLACED_EPS;
+    let place = placed_eps_with_preview(eps);
+    let empty_after = place.replace("%%EndDocument\n", "%%EndDocument\n%%BeginDocument: /files/shape.eps\n%%EndDocument\n");
+    for place in [place, empty_after] {
+        let data = private(&native(&layer("Jig", true, &place)));
+        // The separator before %%EndDocument counts toward the limit.
+        let (doc, notes) = super::ai::with_placed_document_limit(eps.len() + 1, || crate::ai_alone(&data)).unwrap();
+        let n = &doc.layers[0].children().unwrap()[0];
+        let NodeKind::PlacedDocument(p) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
+        assert_eq!(&*doc.images[&p.key].bytes, eps.as_bytes());
+        assert!(!notes.iter().any(|n| n == crate::PLACED_COPIES_LEFT_OUT), "{notes:?}");
+    }
+}
+
+/// A legacy placeholder reports a copy over the size limit only if the placeholder can be placed.
+#[test]
+fn a_legacy_placed_file_notes_included_bytes_left_out_of_its_placeholder() {
+    for (eps, shown, lost) in [("", true, false), (READABLE_PLACED_EPS, true, true), (READABLE_PLACED_EPS, false, false)] {
+        let place = placed_eps_with_preview(eps).replace(&placed_eps_preview(), "%%IncludeFile: /files/shape.eps\n");
+        let place = if shown { place } else { place.replace("[1 0 0 -1 30 70]", "[0 0 0 0 30 70]") };
+        let data = native(&layer("Jig", shown, &place));
+        let r = super::ai::with_placed_document_limit(eps.len(), || {
+            super::ai::read_program(data.as_bytes(), false, true, crate::NameEncoding::default())
+        })
+        .unwrap();
+        assert_eq!(r.warnings.iter().any(|n| n == crate::LINKED_PLACEHOLDERS), shown, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|n| n == crate::PLACED_COPIES_LEFT_OUT), lost, "{:?}", r.warnings);
+        if shown {
+            let n = &r.doc.layers[0].children().unwrap()[0];
+            assert!(matches!(&n.kind, NodeKind::PlacedDocument(p) if r.doc.images[&p.key].is_proxy()), "{:?}", n.kind);
+        } else {
+            assert!(r.hidden_unread.contains("placed files"), "{:?}", r.hidden_unread);
+        }
+    }
 }
 
 /// What the tile of `def` cuts: its art is one group clipped to the tile, and this is what the group
@@ -16768,9 +16873,10 @@ fn a_fallback_eps_style_uses_the_page_origin_and_keeps_its_tile_artwork() {
 
 /// A placed EPS file at `/files/shape.eps` whose bytes `eps` the data includes, with a 2 × 2 preview.
 fn placed_eps_with_preview(eps: &str) -> String {
+    let sep = if eps.is_empty() { "" } else { "\n" };
     format!(
         "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
-         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n{}~\n%AI5_EndPlace\n",
+         %%BeginDocument: /files/shape.eps\n{eps}{sep}%%EndDocument\n{}~\n%AI5_EndPlace\n",
         placed_eps_preview()
     )
 }

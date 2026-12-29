@@ -42,7 +42,8 @@ pub(super) const SHOWN_NOT_ON_PAGE: &str =
 /// single paths of compound paths, the look of type
 /// whose art style wasn't read, an effect that isn't read and has no drawing, glyphs of a font it
 /// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
-/// in the document, or the page's type that no text object takes or may not take)?
+/// in the document, the included bytes of placed files that come in as links, or the page's type
+/// that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -54,6 +55,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.contains(SYMBOLS_LEFT_OUT)
         || note.ends_with(ai::TYPE_STYLE_UNREAD)
         || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT, ai::PATH_EFFECTS_LEFT_OUT].iter().any(|n| note.ends_with(n))
+        || note == ai::PLACED_COPIES_LEFT_OUT
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
