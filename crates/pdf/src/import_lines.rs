@@ -5,11 +5,11 @@
 //!   glyph stroked, one path per glyph, right after the type (or right before it): it is the
 //!   type's stroke again, so the type stays one object;
 //! - type filled and stroked (text rendering modes 2 and 6) at less than full opacity, or in a blend
-//!   mode, comes as the type filled and the same type stroked. At one opacity for both it is one type object at that
-//!   opacity, its stroke replacing the fill below it. At two opacities it is one type object with a
-//!   fill and a stroke that keep them where the stroke is opaque or the file lets the fill show
-//!   through it. A see-through stroke that replaces the fill is an object of its own in a knockout
-//!   group with the filled type;
+//!   mode, comes as the type filled and the same type stroked. At one opacity for both it is one
+//!   type object at that opacity, its stroke replacing the fill below it. At two opacities it is one
+//!   type object with a fill and a stroke that keep them where the stroke is opaque or the file lets
+//!   the fill show through it. A see-through stroke that replaces the fill is an object of its own in
+//!   a knockout group with the filled type;
 //! - area type comes as a line of point type per line, each wrapped line ending in a space. Lines
 //!   in a row sharing an edge (left or right) or a center, a font, size and leading (and paragraph
 //!   spacing) are one area type object again, with that alignment or justified, where laying its
@@ -424,13 +424,13 @@ fn hides(n: &Node) -> bool {
 }
 
 /// Type `below`, filled in solid colors, and the same type drawn over it with `stroke` alone at
-/// `opacity` in the same blend mode ([`same_type`]), as one object that looks as the file draws them one
-/// over the other: its stroke has that opacity, over its characters' fill, or over a fill of its own with the opacity of
-/// `below` where that is less than full ([`with_own_fill`]). A stroke that `replaces` the fill below it
-/// ([`stroke_replaces_fill`]) at the same opacity is opaque over an opaque fill, and the object has
-/// the opacity. The object's stroke has a round pen, also on slanted type, whose characters' stroke
-/// leans with them: a pen that leans in the file is for the caller to leave out
-/// ([`LineFacts::leaning_pen`]). `None` when no one object looks as they do, as where a see-through
+/// `opacity` in the same blend mode ([`same_type`]), as one object that looks as the file draws them
+/// one over the other: its stroke has that opacity, over its characters' fill, or over a fill of its
+/// own with the opacity of `below` where that is less than full ([`with_own_fill`]). A stroke that
+/// `replaces` the fill below it ([`stroke_replaces_fill`]) at the same opacity is opaque over an opaque
+/// fill, and the object has the opacity. The object's stroke has a round pen, also on slanted type,
+/// whose characters' stroke leans with them: a pen that leans in the file is for the caller to leave
+/// out ([`LineFacts::leaning_pen`]). `None` when no one object looks as they do, as where a see-through
 /// stroke replaces a fill at another opacity, or a blended one doesn't replace the fill: an object's
 /// blend mode applies to its fill and stroke together.
 fn filled_and_stroked(below: &Node, opacity: f32, stroke: &StrokeLayer, replaces: bool) -> Option<Node> {
@@ -601,57 +601,69 @@ struct TypeGroup {
 /// The knockout groups made, by the id of each.
 type TypeGroups = HashMap<NodeId, TypeGroup>;
 
-/// The filled type among `kept`, each with the area it paints ([`painted_area`]), that the stroked type
-/// `n`, which paints `area`, goes over, and what the two become. Type drawn between them has to be clear
-/// of `n`, which would otherwise go below it. Lines that aren't clear of it go in the knockout group too
-/// when they are strokes taken off the same line, or filled or stroked type of its text object with text
-/// knockout on, which is one such group in the file: the second of the results has their places, the last
-/// one first, for [`Pair::Group`] alone. The first is then the place of the lowest filled type that `n` goes
-/// over. A fill and stroke that one object can draw stay together unless the stroke also replaces a
-/// lower fill of the same text object. `groups`: the groups made.
+/// The type that stroked type goes over ([`fill_below`]).
+#[derive(Default)]
+struct Below {
+    /// The place of the same type filled, and the object that has both ([`Pair::One`], [`Pair::Parts`]).
+    own: Option<(usize, Pair)>,
+    /// The places of the lines that go in one knockout group with the stroked type, the last one first.
+    /// `own` is among them if it is known. Empty: there is no such group.
+    group: Vec<usize>,
+}
+
+/// The type among `kept`, each with the area it paints ([`painted_area`]), that the stroked type `n`,
+/// which paints `area`, goes over. Type drawn between them has to be clear of `n`, which would otherwise
+/// go below it. The lowest line of a group is filled type that `n` goes over. Lines above it that aren't
+/// clear of `n` go in the group too when they are strokes taken off the same line, or filled or stroked
+/// type of its text object with text knockout on, which is one such group in the file. `groups`: the
+/// groups made. `stroked`: the objects made that have a stroke of their own.
 fn fill_below(
     kept: &[(Arc<Node>, Option<Rect>)],
     n: &Node,
     area: Option<Rect>,
     lines: &HashMap<NodeId, LineFacts>,
     groups: &TypeGroups,
-) -> Option<(usize, Vec<usize>, Pair)> {
+    stroked: &HashSet<NodeId>,
+) -> Option<Below> {
     let facts = lines.get(&n.id)?;
     let t = bare_type(n).filter(|t| strokes(t))?;
     let stroke = if facts.leaning_pen { None } else { stroked_only(n) };
     // The area of `n` and the lines that go with it.
     let mut area = area;
     let mut along = vec![];
-    // The place of the lowest filled type found, and how many of `along` are above it.
-    let mut lowest = None;
-    let mut alone = None;
+    let mut own = None;
+    // How many of `along` are in the group.
+    let mut grouped = 0;
     for (i, (below, under)) in kept.iter().enumerate().rev().take(MAX_LINES_BETWEEN + 1) {
         let made = groups.get(&below.id);
         let line = lines.get(made.map_or(&below.id, |made| &made.fill));
         let one_object = line.is_some_and(|line| same_knockout_object(line, facts));
         let clear_of_area = clear(*under, area);
         let found = match made {
-            _ if lowest.is_some() && (!one_object || clear_of_area) => None,
+            _ if (own.is_some() || grouped > 0) && (!one_object || clear_of_area) => None,
             // Each stroke taken off the line replaces its own glyph's fill, and with text knockout on the
             // strokes before it too. With text knockout off, strokes of different glyphs that overlap
             // replace each other in the group as well: `Builder::overlaps_note` warns of such overlaps.
             Some(made) if facts.over == Some(made.fill) => line.is_some_and(|line| stroke_replaces_fill(line, facts, true)).then_some(Pair::Group),
             Some(made) => (one_object && strokes_over(made.ink, t, facts)).then_some(Pair::Group),
+            // A line that has its own stroke is one element with `n` in the file all the same.
+            None if stroked.contains(&below.id) => (one_object && !hides(n) && strokes_over(line.and_then(ink_box), t, facts)).then_some(Pair::Group),
             // One object with both would be below the lines that go with `n`.
             None => pair(below, n, stroke.as_ref().filter(|_| along.is_empty()), lines),
         };
         match found {
             Some(Pair::Group) => {
-                lowest = Some((i, along.len()));
-                alone = None;
+                grouped = along.len() + 1;
                 if !one_object {
+                    along.push(i);
                     break;
                 }
             }
-            Some(one) if !one_object => return Some((i, along, one)),
-            Some(one) => {
-                lowest = Some((i, along.len()));
-                alone = Some(one);
+            Some(both) => {
+                own = Some((i, both));
+                if !one_object {
+                    break;
+                }
             }
             None if clear_of_area => continue,
             None => {
@@ -665,12 +677,8 @@ fn fill_below(
         along.push(i);
         area = area.zip(*under).map(|(a, b)| a.union(b));
     }
-    let (i, above) = lowest?;
-    if let Some(one) = alone {
-        return Some((i, vec![], one));
-    }
-    along.truncate(above);
-    Some((i, along, Pair::Group))
+    along.truncate(grouped);
+    Some(Below { own, group: along })
 }
 
 /// Makes the knockout group `id` in `groups` of the lines `members`, bottom first, in the order they are
@@ -721,11 +729,13 @@ fn group_lines(
 }
 
 /// Type filled and the same type stroked over it among `nodes`, at least one of them see-through or
-/// blended, become one object where the filled one was, or a knockout group where the stroke replaces the fill
-/// and no one object does that ([`Pair`]). So do the strokes taken off a line ([`LineFacts::over`]) and
-/// those that replace the fills of some of its glyphs ([`replaces_some_fills`]). The stroked type's clip to
-/// the page (`clips`) goes to the object or group. `ids`: the id of a new group. Without room for one the
-/// type stays as it is.
+/// blended, become one object where the filled one was, or a knockout group where the stroke replaces
+/// the fill and no one object does that ([`Pair`]). So do the strokes taken off a line
+/// ([`LineFacts::over`]) and those that replace the fills of some of its glyphs
+/// ([`replaces_some_fills`]). A stroke over several lines of its text object is in one group with them,
+/// in which a line and its stroke stay one object ([`Pair::One`]) where they can. The stroked type's
+/// clip to the page (`clips`) goes to the object or group. `ids`: the id of a new group. Without room
+/// for one the lines stay apart.
 /// → by the id of each object of [`Pair::Parts`], that of the stroked type taken off it later.
 fn join_fills_and_strokes(
     nodes: &mut Vec<Arc<Node>>,
@@ -739,44 +749,46 @@ fn join_fills_and_strokes(
     }
     let mut kept: Vec<(Arc<Node>, Option<Rect>)> = Vec::with_capacity(nodes.len());
     let mut groups = TypeGroups::new();
+    let mut stroked = HashSet::new();
     for n in nodes.drain(..) {
         let area = painted_area(&n, lines);
-        let Some((i, along, pair)) = fill_below(&kept, &n, area, lines, &groups) else {
-            kept.push((n, area));
-            continue;
-        };
-        let both = match pair {
-            Pair::Group => {
-                // The lines join a group made before, if one is among them.
-                let made = std::iter::once(&i).chain(&along).filter_map(|&at| kept.get(at)).find(|(n, _)| groups.contains_key(&n.id));
-                let Some(id) = made.map(|(n, _)| n.id).or_else(&mut *ids) else {
-                    kept.push((n, area));
-                    continue;
-                };
-                // Taken out from the last one on, so that the places of the others stay.
-                let mut above: Vec<(Arc<Node>, Option<Rect>)> = along.into_iter().map(|at| kept.remove(at)).collect();
-                above.reverse();
-                above.push((n, area));
-                let Some((below, under)) = kept.get_mut(i) else { continue };
-                *under = above.iter().fold(*under, |all, (_, area)| all.zip(*area).map(|(a, b)| a.union(b)));
-                let mut group = Node::group(id, vec![]);
-                group.knockout = Knockout::On;
-                let lowest = std::mem::replace(below, Arc::new(group));
-                let members = std::iter::once(lowest).chain(above.into_iter().map(|(n, _)| n));
-                group_lines(id, members, lines, &mut groups, &mut parts, clips);
-                continue;
+        let Below { own, group } = fill_below(&kept, &n, area, lines, &groups, &stroked).unwrap_or_default();
+        // The places of the lines of the group, the last one first.
+        let mut places = vec![];
+        if let Some((i, pair)) = own
+            && let Some((below, under)) = kept.get_mut(i)
+        {
+            if matches!(pair, Pair::Parts(_)) {
+                parts.insert(below.id, n.id);
             }
-            Pair::One(both) => both,
-            Pair::Parts(both) => {
-                parts.insert(both.id, n.id);
-                both
+            if let Pair::One(both) | Pair::Parts(both) = pair {
+                *below = both;
             }
-        };
-        if let Some((below, under)) = kept.get_mut(i) {
-            *below = both;
             *under = under.zip(area).map(|(a, b)| a.union(b));
             clips.join(n.id, below.id);
+            stroked.insert(below.id);
+        } else {
+            places.push(kept.len());
+            kept.push((n, area));
         }
+        if group.is_empty() {
+            continue;
+        }
+        places.extend(group);
+        // The lines join a group made before, if one is among them.
+        let made = places.iter().rev().filter_map(|&at| kept.get(at)).map(|(n, _)| n.id).find(|id| groups.contains_key(id));
+        let Some(id) = made.or_else(&mut *ids) else { continue };
+        let Some(lowest) = places.pop() else { continue };
+        // Taken out from the last one on, so that the places of the others stay.
+        let mut above: Vec<(Arc<Node>, Option<Rect>)> = places.into_iter().map(|at| kept.remove(at)).collect();
+        above.reverse();
+        let Some((below, under)) = kept.get_mut(lowest) else { continue };
+        *under = above.iter().fold(*under, |all, (_, area)| all.zip(*area).map(|(a, b)| a.union(b)));
+        let mut group = Node::group(id, vec![]);
+        group.knockout = Knockout::On;
+        let lowest = std::mem::replace(below, Arc::new(group));
+        let members = std::iter::once(lowest).chain(above.into_iter().map(|(n, _)| n));
+        group_lines(id, members, lines, &mut groups, &mut parts, clips);
     }
     nodes.extend(kept.into_iter().map(|(mut n, _)| {
         if let Some(made) = groups.remove(&n.id)
