@@ -57,14 +57,15 @@ fn over_inks(art: Node) -> Document {
     d
 }
 
-/// The yellow, black and Red Ink in the middle of `d`, in percent.
-fn inks_in(r: &mut Renderer, d: &Document) -> [f64; 3] {
-    ["Yellow", "Black", "Red Ink"]
-        .map(|plate| proof::sample_plate(r, d, &proof::ProofSetup::default(), plate, Point::new(50.0, 50.0)).unwrap().round())
+/// The ink of `plate` in the middle of `d`, in percent.
+fn ink_in(r: &mut Renderer, d: &Document, plate: &str) -> f64 {
+    proof::sample_plate(r, d, &proof::ProofSetup::default(), plate, Point::new(50.0, 50.0)).unwrap().round()
 }
 
+/// The yellow, black and Red Ink in the middle of `d`, in percent.
 fn inks(d: &Document) -> [f64; 3] {
-    inks_in(&mut Renderer::new(), d)
+    let mut r = Renderer::new();
+    ["Yellow", "Black", "Red Ink"].map(|plate| ink_in(&mut r, d, plate))
 }
 
 /// #16206: the yellow has no black and none of the spot ink.
@@ -135,17 +136,27 @@ fn an_isolated_group_still_blends_as_one_picture() {
     let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(one), Arc::new(other)]));
     d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
     assert_eq!(inks(&d), [0.0, 0.0, 0.0]);
+    // Also where the symbol's own art has the blend mode, and its instance is isolated.
+    let mut alone = instance();
+    alone.isolate = true;
+    let mut d = over_inks(alone);
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(blended(square(yellow(), true), BlendMode::Screen)) });
+    assert_eq!(inks(&d)[1..], [0.0, 0.0]);
 }
 
-/// The preview keeps the art it prepared between frames. The member of the group is the same object throughout.
+/// The preview keeps the art it prepared between frames, for the plate shown. The member of the group is the same
+/// object throughout.
 #[test]
 fn a_kept_preview_follows_the_blend_mode_of_a_group() {
-    let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(square(yellow(), true))]));
-    let mut r = Renderer::new();
-    for (mode, yellow) in [(BlendMode::Normal, 100.0), (BlendMode::Screen, 0.0), (BlendMode::Normal, 100.0), (BlendMode::Multiply, 100.0)] {
-        let layer = Arc::make_mut(&mut d.layers[0]);
-        Arc::make_mut(layer.children_mut().unwrap().last_mut().unwrap()).blend = mode;
-        assert_eq!(inks_in(&mut r, &d), [yellow, 50.0, 60.0], "{mode:?}");
+    for (plate, want) in [("Yellow", [100.0, 0.0, 100.0, 100.0]), ("Black", [50.0; 4]), ("Red Ink", [60.0; 4])] {
+        let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(square(yellow(), true))]));
+        let mut r = Renderer::new();
+        let shown = [BlendMode::Normal, BlendMode::Screen, BlendMode::Normal, BlendMode::Multiply].map(|mode| {
+            let layer = Arc::make_mut(&mut d.layers[0]);
+            Arc::make_mut(layer.children_mut().unwrap().last_mut().unwrap()).blend = mode;
+            ink_in(&mut r, &d, plate)
+        });
+        assert_eq!(shown, want, "{plate}");
     }
 }
 

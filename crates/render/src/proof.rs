@@ -31,7 +31,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -1097,8 +1097,8 @@ struct Inputs {
     plates: Option<Plates>,
     /// With `plates`, the symbols and patterns whose art holds a 3D effect ([`How::three_d`]).
     three_d: ThreeDDefinitions,
-    /// With `plates`, the symbols drawn in a blend mode ([`blended_symbols`]).
-    blended_symbols: BTreeSet<String>,
+    /// With `plates`, what is around the symbols drawn ([`drawn_symbols`]).
+    drawn_symbols: BTreeMap<String, Around>,
 }
 
 /// The document's swatches and swatch groups, which name its spot inks ([`DiscardWhite`]): while
@@ -1169,8 +1169,8 @@ struct How<'a> {
     /// Whether the nodes being prepared are in a blend that can hold a brushed stroke
     /// ([`blends_brushed_stroke`], [`Self::keep_brush_paints`]).
     in_brushed_blend: Cell<bool>,
-    /// The symbols drawn in a blend mode ([`blended_symbols`]).
-    blended_symbols: &'a BTreeSet<String>,
+    /// What is around the symbols drawn ([`drawn_symbols`]).
+    drawn_symbols: &'a BTreeMap<String, Around>,
     /// The groups around the node being prepared, with the node itself.
     around: Cell<Around>,
     /// Whether the nodes are art made while drawing, whose type keeps its paints for its color
@@ -1194,12 +1194,12 @@ impl Around {
     }
 }
 
-static NO_SYMBOLS: BTreeSet<String> = BTreeSet::new();
+static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 
-/// The symbols with overprints that `doc`'s layers draw in a blend mode ([`Around::blends`]) and never in an
-/// isolated group. Every instance of a symbol shares the art prepared for it, and in an isolated group that art
-/// covers what is below it there.
-fn blended_symbols(doc: &Document) -> BTreeSet<String> {
+/// What is around the symbols that `doc`'s layers draw in a blend mode or an isolated group, when a symbol has
+/// overprints. Every instance of a symbol shares the art prepared for it, so one in an isolated group, where that
+/// art covers what is below it, counts for all.
+fn drawn_symbols(doc: &Document) -> BTreeMap<String, Around> {
     /// The art of each symbol by name, with what is around the instances of it found so far.
     type Drawn<'a> = HashMap<&'a str, (&'a Node, Vec<Around>)>;
     fn walk<'a>(n: &'a Node, around: Around, drawn: &mut Drawn<'a>) {
@@ -1217,7 +1217,7 @@ fn blended_symbols(doc: &Document) -> BTreeSet<String> {
         }
     }
     if !doc.symbols.iter().any(|s| s.art.has_overprint() || character_overprints(&s.art)) {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     let mut drawn = Drawn::new();
     for symbol in &doc.symbols {
@@ -1226,8 +1226,9 @@ fn blended_symbols(doc: &Document) -> BTreeSet<String> {
     for layer in &doc.layers {
         walk(layer, Around::default(), &mut drawn);
     }
-    let blended = |known: &[Around]| known.iter().any(|a| a.blends) && !known.iter().any(|a| a.isolated);
-    drawn.into_iter().filter(|(_, (_, known))| blended(known)).map(|(name, _)| name.to_string()).collect()
+    let all = |known: &[Around]| Around { blends: known.iter().any(|a| a.blends), isolated: known.iter().any(|a| a.isolated) };
+    let drawn = drawn.into_iter().map(|(name, (_, known))| (name.to_string(), all(&known)));
+    drawn.filter(|(_, around)| *around != Around::default()).collect()
 }
 
 /// Whether `n`, an object in Multiply or Color Burn, only holds paths, type and groups of them, all in the
@@ -1269,7 +1270,7 @@ impl<'a> How<'a> {
             plates: Some(plates),
             three_d: OnceCell::new(),
             in_brushed_blend: Cell::new(false),
-            blended_symbols: &NO_SYMBOLS,
+            drawn_symbols: &NO_SYMBOLS,
             around: Cell::default(),
             generated: true,
         }
@@ -1501,17 +1502,17 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         None => ThreeDDefinitions::of(doc),
     };
     let same_layers = |k: &Prepared| k.layers.0.iter().map(Arc::as_ptr).eq(doc.layers.iter().map(Arc::as_ptr));
-    let symbols_in_blends = match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.holds_art_of(doc) && same_layers(k)) {
-        _ if seps.is_none() => BTreeSet::new(),
-        Some(k) => k.inputs.blended_symbols.clone(),
-        None => blended_symbols(doc),
+    let around_symbols = match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.holds_art_of(doc) && same_layers(k)) {
+        _ if seps.is_none() => BTreeMap::new(),
+        Some(k) => k.inputs.drawn_symbols.clone(),
+        None => drawn_symbols(doc),
     };
     let inputs = Inputs {
         discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         images: images_state(&doc.images),
         plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
         three_d: three_d.clone(),
-        blended_symbols: symbols_in_blends,
+        drawn_symbols: around_symbols,
     };
     let earlier = kept.take().filter(|k| k.inputs == inputs);
     let how = How {
@@ -1520,14 +1521,14 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())),
         three_d: OnceCell::from(Cow::Owned(three_d)),
         in_brushed_blend: Cell::new(false),
-        blended_symbols: &inputs.blended_symbols,
+        drawn_symbols: &inputs.drawn_symbols,
         around: Cell::default(),
         generated: false,
     };
     let none = (vec![], vec![]);
     let (layers, art, placed) = earlier.as_ref().map_or((&none, &none, &none), |k| (&k.layers, &k.art, &k.placed));
     let made_layers = prepare_list(&doc.layers, &layers.0, &layers.1, &how);
-    let around_symbol = |i: usize| Around { blends: doc.symbols.get(i).is_some_and(|s| how.blended_symbols.contains(&s.name)), isolated: false };
+    let around_symbol = |i: usize| doc.symbols.get(i).and_then(|s| how.drawn_symbols.get(&s.name)).copied().unwrap_or_default();
     let made_art = prepare_list_in(&symbol_art, &art.0, &art.1, &how, &around_symbol);
     // The renderer prepares the art of the other placed files with their own documents.
     let (placed_keys, placed_art): (Vec<String>, Vec<Arc<Node>>) = doc.replaced_placed_art().into_iter().unzip();
