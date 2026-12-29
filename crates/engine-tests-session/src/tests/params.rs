@@ -1834,6 +1834,13 @@ fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
         ("path.mirrorCut", json!({"keep": 5}), "keep"),
         ("path.setHandle", json!({"id": id, "anchor": 0, "which": 5, "x": 9, "y": 9}), "which"),
         ("path.setHandle", json!({"id": id, "anchor": 0, "which": "outer", "x": 9, "y": 9}), "which"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": 5}), "with"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": [{"id": id, "anchor": 1, "which": 5}]}), "which"),
+        ("select.sharedPoints", json!({"x": 0, "y": 0, "mode": 5}), "mode"),
+        ("object.repeater.make", json!({"ids": [id], "createMode": 5}), "createMode"),
+        ("art.find", json!({"mode": 5}), "mode"),
+        ("art.find", json!({"scope": 5}), "scope"),
+        ("action.batch", json!({"commands": [{"command": "edit.copy"}], "source": 5}), "source"),
         ("select.magicWand", json!({"id": id, "mode": 5}), "mode"),
         ("layer.highlight", json!({"ids": [id], "mode": 5}), "mode"),
         ("links.list", json!({"show": 5}), "show"),
@@ -1948,6 +1955,10 @@ fn a_saved_null_text_or_list_plays_as_an_omitted_one() {
         let mut params = params;
         if matches!(command, "node.move" | "select.magicWand") {
             params["id"] = json!(id);
+        }
+        if command == "node.move" {
+            // Without a `parent` the square would go to the top level, which holds only layers.
+            params["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
         }
         let mut omitted = params.clone();
         omitted.as_object_mut().unwrap().remove(key);

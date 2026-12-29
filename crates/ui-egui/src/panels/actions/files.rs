@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 12, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 13, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -24,7 +24,8 @@
 //! that says whether a Repeater's copy count follows its size ([`names_a_resize_choice`]) uses version
 //! 12, also in excluded steps and recorded batches, since older builds would ignore the choice. So does
 //! a Window menu step ([`crate::menus::plays_from_window_menu`]), whose params are an object, null or
-//! left out.
+//! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
+//! steps and recorded batches, since older builds would fill another object.
 //! The file holds a new Scribble's angle clockwise, as earlier builds play it, and says which way the
 //! angle of an effect edit turns ([`super::scribble`]).
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
@@ -249,6 +250,7 @@ fn names_a_resize_choice(command: &str, params: &Value) -> bool {
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
+        "object.repeater.make" if params.get("createMode").is_some_and(|mode| !mode.is_null()) => 13,
         _ if names_a_resize_choice(command, params) => 12,
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
         "object.repeater.make" if params.get("data").is_some_and(|data| !data.is_null()) => 10,
@@ -285,7 +287,7 @@ pub(super) fn set_version(actions: &[Action]) -> u32 {
     let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
     let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
-        _ if step_version == 12 => 12,
+        _ if step_version >= 12 => step_version,
         _ if actions.iter().any(|a| !a.dialogs.is_empty()) => 11,
         _ if step_version == 10 => 10,
         _ if step_version == 9 => 9,
@@ -336,7 +338,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=12) {
+    if !matches!(f.version, 1..=13) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {

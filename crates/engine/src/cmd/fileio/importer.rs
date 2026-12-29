@@ -337,7 +337,8 @@ pub(crate) fn for_place_in_parts(name: &str, head: &[u8], len: u64) -> Option<Ar
 
 /// The most bytes of a file that Place, and the import options that Open and Place ask for, hold in memory
 /// (64 MiB) when its reader takes parts of it: a larger one stays on disk. A larger text file stays there too
-/// until the options that Open asks for are confirmed.
+/// until the options that Open asks for are confirmed. Open also holds no more than this of a drawing or a
+/// Word file read in parts, to decode it again when its inks became RGB.
 pub const MAX_HELD_DRAWING: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 
 /// Whether `format` is the id of a DXF or DWG drawing's format.

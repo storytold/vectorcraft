@@ -102,8 +102,8 @@
 //! damaged are left out instead, and ones whose lists are missing or damaged don't count toward the
 //! characters. A header or footer that no section uses does. These limits, that of the sections and
 //! those of the pictures hold for each chunk of the file ([`limits`]). Without the memory for more than one
-//! chunk's, sections and drawing records are left out as those past the limit are, and covered table cells
-//! keep their text.
+//! chunk's, sections and drawing records are left out as those past the limit are, so are the properties of
+//! the sections when they go past the limit, and covered table cells keep their text.
 
 use std::borrow::Cow;
 
@@ -143,7 +143,7 @@ pub const FORMAT: Format = Format {
 };
 
 /// The most bytes a stream read from the compound file may hold, for each chunk of the file.
-const MAX_STREAM: usize = 64 << 20;
+pub(super) const MAX_STREAM: usize = 64 << 20;
 /// The most pieces the document's text may be made of, for each chunk of the file.
 const MAX_PIECES: usize = 100_000;
 /// The most 512-byte pages of character or of paragraph properties read for each chunk of the file.
@@ -306,6 +306,17 @@ fn spend(left: &mut usize, bytes: usize, cmd: &str) -> Result<()> {
         bad(cmd, format!("the Word document has more than {most} MB of formatting properties, too many to place"))
     })?;
     Ok(())
+}
+
+/// [`spend`] for properties that the document can go without: false, with nothing taken, when there isn't the
+/// memory for the chunks that are read then.
+fn spend_spare(left: &mut usize, bytes: usize, cmd: &str) -> Result<bool> {
+    let used = left.checked_sub(bytes).map(|after| limits::count(MAX_PRL_BYTES).saturating_sub(after));
+    if used.is_some_and(|used| limits::left_out(used, MAX_PRL_BYTES)) {
+        return Ok(false);
+    }
+    spend(left, bytes, cmd)?;
+    Ok(true)
 }
 
 /// The stream `name` of the compound file; None when it has no such stream. One of more than

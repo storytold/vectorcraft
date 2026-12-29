@@ -761,8 +761,8 @@ fn reflow_in_file_fonts(before: &Document, doc: &mut Document, source: ThreadSou
 /// reflow, and flow a thread again when they change. A paragraph that two frames share takes one
 /// style as its thread flows: a run whose font that changes names no face, and one that it sets in
 /// capitals needs other characters. Such runs name the subset of their family and style. A subset
-/// that does not draw all of the type now set in it is given up for its thread, which takes the
-/// substitute.
+/// that does not draw all of the type now set in it ([`GlyphNeeds::drawn_by`]) is given up for its
+/// thread, which takes the substitute.
 fn settle_measuring_fonts(doc: &mut Document, carried: &mut [ThreadFonts]) {
     // `doc` before the first thread is renamed. No frame is in two threads.
     let mut settled = None;
@@ -881,15 +881,23 @@ fn thread_file_fonts(doc: &Document, texts: &[&TextObject]) -> Vec<ThreadFont> {
     fonts
 }
 
-/// Choose the first subset in frame order that draws all of the thread's type `texts`
-/// ([`GlyphNeeds::drawn_by`]) in each missing family and style. Except on import, the active saved bindings of the
-/// frames with type in that family and style must agree; when they have none, those of the other
-/// frames must. After an edit, each frame with such type must have one, and none is chosen for type
-/// of `edited`, the frames whose text it changed as they were ([`edited_frames`]). At most `most`
-/// are chosen.
+/// Choose the first subset in frame order that draws all of the thread's type `texts`, read as one
+/// story ([`GlyphNeeds::drawn_by`]), in each missing family and style. Except on import, the active
+/// saved bindings of the frames with type in that family and style must agree; when they have none,
+/// those of the other frames must. After an edit, each frame with such type must have one, and none is
+/// chosen for type of `edited`, the frames whose text it changed as they were ([`edited_frames`]). At
+/// most `most` are chosen.
 fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], fonts: &mut [ThreadFont], source: ThreadSource, most: usize) {
+    if fonts.iter().all(|f| f.available) {
+        return;
+    }
     let imported = source == ThreadSource::Import;
-    let mut needs = glyph_needs_by_font(texts, fonts);
+    // Letters and their marks can meet across frame boundaries.
+    let mut story = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
+    story.runs = vectorcraft_text::thread::story(texts);
+    story.set_paragraph_styles(vectorcraft_text::thread::story_paras(texts, &[]));
+    story.vertical = texts.first().is_some_and(|t| t.vertical);
+    let mut needs = glyph_needs_by_font(&[&story], fonts);
     // The saved keys of frames with type in the family and style, then those of the other frames. A
     // stored None means frames named different keys for this family and style.
     let mut saved_keys = [HashMap::new(), HashMap::new()];
@@ -925,7 +933,7 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
         if !chosen.contains(&name)
             && !unbound.contains(&name)
             && (imported || saved_keys.iter().find_map(|keys| keys.get(&name)).copied().flatten() == Some(f.reference.key.as_str()))
-            && needs.get(&name).is_some_and(|needs| needs.drawn_by(&f.face, name.0, name.1, texts))
+            && needs.get(&name).is_some_and(|needs| needs.drawn_by(&f.face, name.0, name.1, &[&story]))
         {
             chosen.insert(name);
             f.measure = Some(f.face.id());
@@ -2336,8 +2344,14 @@ fn loaded(
     {
         super::super::fileinfo::read_pdf(&mut doc.metadata, info);
     }
-    doc.type_measured.set(fonts_generation);
     initialize_file_threads(&mut doc, restored, !matches!(format.id, "vectorcraft" | "template"));
+    // Native files also carry saved Repeater boundaries, but do not set `restored`.
+    if restored || matches!(format.id, "vectorcraft" | "template") {
+        let (sampled, warning) = crate::session::sample_loaded_repeaters(doc)?;
+        doc = sampled;
+        warnings.extend(warning.map(String::from));
+    }
+    doc.type_measured.set(fonts_generation);
     if let Some(mode) = opts.color_mode.filter(|m| *m != doc.color_mode) {
         super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, opts.grays);
     }
@@ -2676,12 +2690,15 @@ struct InkFile {
 }
 
 impl InkFile {
-    /// The file `name` (`file`) that `loaded` was decoded from. A raster image file that was read in
-    /// parts is left on disk, and any other file is kept in memory. `None` when no inks became RGB.
+    /// The file `name` (`file`) that `loaded` was decoded from. A file that was read in parts is left on
+    /// disk when it is a raster image file or has more than [`super::MAX_HELD_DRAWING`] bytes, and any
+    /// other file is kept in memory. One left on disk is known to have changed by its length, its times
+    /// and which file it is, not by its contents. `None` when no inks became RGB.
     fn of(name: &str, file: FileSource<'_>, loaded: &Loaded, rest: Rest) -> Result<Option<Self>> {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
+        let stays_on_disk = loaded.format.raster || file.len() > super::MAX_HELD_DRAWING;
         let file = match file {
-            FileSource::File(on_disk) if loaded.format.raster && !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
+            FileSource::File(on_disk) if stays_on_disk && !on_disk.is_held_whole() => Some(FileInput::File(on_disk.again())),
             _ if !has_room_to_keep(file) => None,
             _ => match file.whole() {
                 Ok(file) => FileBytes::at_hand(file).kept().map(FileInput::Bytes),
@@ -4500,6 +4517,7 @@ fn is_loss(note: &str) -> bool {
         || note == psdread::MULTICHANNEL_NOTE
         || vectorcraft_pdf::is_layer_order_note(note)
         || vectorcraft_eps::is_loss(note)
+        || vectorcraft_doc::lost::is_note(note)
 }
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its

@@ -2421,10 +2421,32 @@ impl<'a> Reader<'a> {
             .iter()
             .any(|name| !renamed.contains_key(name))
             .then(|| "some gradient meshes lose their spot inks because local process swatches have the same names".to_string());
+        // Before the links of placed inks join `renamed`: they aren't names of the file.
+        self.source_tints(doc, &renamed);
         place_inks(doc, placed, &mut renamed, |base| free_swatch_name(&mut taken, &mut next, base));
         // A process color like the ink can't be told from it.
         process.retain(|name, color| inks_apart.get(name) != Some(color));
         (NewNames { renamed, process }, warning)
+    }
+
+    /// Record in `doc` the RGB color that the tints of each spot swatch of the file are mixed from
+    /// ([`Document::tint_sources`]), for swatches with the CMYK color the file gives beside it.
+    /// `renamed` has the names swatches got for their names in the file.
+    fn source_tints(&self, doc: &mut Document, renamed: &HashMap<String, String>) {
+        if self.names.sources.is_empty() {
+            return;
+        }
+        let in_file: HashMap<&str, &str> = renamed.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
+        let mut sources = std::collections::BTreeMap::new();
+        for w in doc.swatches_iter().filter(|w| w.spot) {
+            let name = in_file.get(w.name.as_str()).copied().unwrap_or(&w.name);
+            if let Some(source) = self.names.tint_source(name)
+                && w.paint.color() == Some(source.shown)
+            {
+                sources.entry(w.name.clone()).or_insert(source);
+            }
+        }
+        doc.tint_sources = sources.into();
     }
 
     /// The names that mesh corners are linked to, each with whether it is a spot ink of one.

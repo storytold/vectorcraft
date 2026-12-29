@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Point, Rect};
-use serde_json::{Value, json};
-use vectorcraft_color::gradient::MAX_REPEATS;
+use serde_json::{Map, Value, json};
+use vectorcraft_color::gradient::{MAX_REPEATS, TintSource};
 use vectorcraft_color::{
     Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint,
 };
@@ -500,6 +500,9 @@ impl Session {
         let model = super::paint::new_color_model(self, &Value::Null);
         let mut ramp = gradient_for_edit(&Paint::None, model.as_ref());
         ramp.gradient.stops.first_mut()?.set_color(*color, swatch.clone().map(|name| (name, *tint)));
+        if let Ok(st) = self.doc() {
+            st.doc.source_stops(&mut ramp.gradient);
+        }
         Some(ramp)
     }
 
@@ -829,14 +832,41 @@ fn stop_tint(i: usize, percent: f64) -> Parsed<f32> {
     super::paint::tint_percent(percent).ok_or_else(|| format!("stop {i}: `{k}` must be from 0 to 100, not {percent}", k = "tint"))
 }
 
+/// The field of a resolved stop that holds the RGB color its swatch's tints are mixed from
+/// ([`Document::own_ink`]). Only [`resolve_link`] sets it: one given in params is dropped or refused.
+const TINT_SOURCE: &str = "tintSource";
+
+/// Give the params `stop` the color, link, tint and [`TINT_SOURCE`] of the solid paint of a swatch
+/// (`color`, `swatch` and `tint`).
+fn resolve_link(d: &Document, stop: &mut Map<String, Value>, color: &Color, swatch: Option<String>, tint: f32) {
+    stop.insert("color".into(), color_json(color));
+    for key in ["swatch", "tint", TINT_SOURCE] {
+        stop.remove(key);
+    }
+    let Some(name) = swatch else { return };
+    if let Some(ink) = d.ink_color(&name).and_then(|ink| ink.tints) {
+        stop.insert(TINT_SOURCE.into(), color_json(&ink));
+    }
+    stop.insert("swatch".into(), json!(name));
+    stop.insert("tint".into(), json!(tint * 100.0));
+}
+
+/// The source of the tints of a stop of `color`, from the params `stop` that [`resolve_link`] resolved.
+fn tint_source(stop: &Value, color: Color) -> Option<TintSource> {
+    stop.get(TINT_SOURCE).and_then(color_value).map(|ink| TintSource { shown: color, ink })
+}
+
 /// `v` (params holding `stops`) with each stop that names a `swatch` resolved through `d`
 /// ([`swatch_solid`]): a global or spot colour or a tint swatch gives the stop its colour, link and
-/// tint, a process colour just its colour. A stop linked to a swatch that no longer exists keeps
-/// the colour it gives.
+/// tint, and the source of its tints, a process colour just its colour. A stop linked to a swatch that
+/// no longer exists keeps the colour it gives.
 pub(crate) fn link_stops(d: &Document, v: &Value) -> Parsed<Value> {
     let mut v = v.clone();
     let Some(stops) = v.get_mut("stops").and_then(Value::as_array_mut) else { return Ok(v) };
     for (i, st) in stops.iter_mut().enumerate() {
+        if let Some(o) = st.as_object_mut() {
+            o.remove(TINT_SOURCE);
+        }
         let Some(name) = swatch_name(st).map_err(|e| format!("stop {i}: {e}"))?.map(str::to_string) else { continue };
         if d.swatch(&name).is_none() && st.get("color").is_some() {
             continue;
@@ -851,17 +881,7 @@ pub(crate) fn link_stops(d: &Document, v: &Value) -> Parsed<Value> {
             continue;
         };
         let Some(o) = st.as_object_mut() else { continue };
-        o.insert("color".into(), color_json(&color));
-        match swatch {
-            Some(n) => {
-                o.insert("swatch".into(), json!(n));
-                o.insert("tint".into(), json!(tint * 100.0));
-            }
-            None => {
-                o.remove("swatch");
-                o.remove("tint");
-            }
-        }
+        resolve_link(d, o, &color, swatch, tint);
     }
     Ok(v)
 }
@@ -939,6 +959,7 @@ pub(crate) fn parse_stops(v: &Value) -> Parsed<Vec<GradientStop>> {
                 swatch,
                 tint,
                 plates,
+                tints: tint_source(st, color),
             })
         })
         .collect::<Parsed<Vec<_>>>()?;
@@ -1297,7 +1318,7 @@ pub(super) fn convert_color_mode(c: Color, mode: &str) -> Color {
 fn edit_one_stop(paint: &Paint, patch: &Value, model: Option<&super::paint::StoreIn>, on_art: bool) -> Parsed<Paint> {
     let fields = patch.as_object().ok_or("`stop` must be an object")?;
     for key in fields.keys() {
-        if !["index", "color", "swatch", "tint", "colorMode", "opacity", "offset", "skipFreeform"].contains(&key.as_str()) {
+        if !["index", "color", "swatch", "tint", "colorMode", "opacity", "offset", "skipFreeform", TINT_SOURCE].contains(&key.as_str()) {
             return Err(format!("unknown stop field `{key}`"));
         }
     }
@@ -1347,6 +1368,7 @@ fn edit_one_stop(paint: &Paint, patch: &Value, model: Option<&super::paint::Stor
         let had = g.gradient.stops.iter().any(|stop| stop.color == color);
         let color = if swatch.is_some() || had { color } else { super::paint::stored_color(model, color) };
         next.set_color(color, swatch.map(|s| (s.to_owned(), (tint.unwrap_or(100.0) / 100.0).clamp(0.0, 1.0) as f32)));
+        next.tints = tint_source(patch, color);
     }
     if let Some(mode) = mode {
         let c = old.color;
@@ -1379,6 +1401,9 @@ fn edit_one_stop(paint: &Paint, patch: &Value, model: Option<&super::paint::Stor
 
 fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     let Some(mut stop) = params.get("stop").cloned() else { return Ok(params) };
+    if stop.get(TINT_SOURCE).is_some() {
+        return Err(format!("unknown stop field `{TINT_SOURCE}`"));
+    }
     edit_one_stop(&Paint::None, &stop, None, false)?;
     // The frame marker is validated and its selected target resolved by `edit_gradient` before
     // stop normalization. Preserve the stop allowlist for all other top-level keys.
@@ -1397,13 +1422,7 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
         return Err("`stop.swatch` must name a color swatch".into());
     };
     let patch = stop.as_object_mut().ok_or("`stop` must be an object")?;
-    patch.insert("color".into(), color_json(&color));
-    patch.remove("swatch");
-    patch.remove("tint");
-    if let Some(swatch) = swatch {
-        patch.insert("swatch".into(), json!(swatch));
-        patch.insert("tint".into(), json!(tint * 100.0));
-    }
+    resolve_link(doc, patch, &color, swatch, tint);
     params["stop"] = stop;
     params["keepModel"] = json!(true);
     Ok(params)

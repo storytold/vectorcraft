@@ -27,5 +27,5 @@ pub fn opt_texts<'a>(p: &'a Value, key: &str) -> Result<Option<Vec<&'a str>>, St
         None | Some(Value::Null) => return Ok(None),
         Some(list) => list.as_array().and_then(|list| list.iter().map(Value::as_str).collect()),
     };
-    texts.map(Some).ok_or_else(|| format!("`{key}` must be a list of strings"))
+    texts.map(Some).ok_or_else(|| format!("`{key}` must be an array of strings"))
 }

@@ -63,7 +63,7 @@ pub(crate) fn open_sample(app: &mut VectorcraftApp) {
 }
 
 fn open_over(app: &mut VectorcraftApp, store: Arc<dyn Installer>) {
-    app.fonts_panel.model = Model::Open(Box::new(panel(store, Ok(list()), &app.ui.fonts_panel)));
+    app.fonts_panel.model = Model::Open(Opened::new(store, Ok(list()), &app.ui.fonts_panel));
 }
 
 fn lists(panel: &Panel, family: &str) -> bool {
@@ -136,6 +136,98 @@ fn a_font_list_that_was_not_read_says_so() {
     assert!(panel.shows("Show Installed"), "the installed fonts can still be listed");
 }
 
+/// The panel menu opens Font Sources without the panel being open. The person's edits invalidate the download list.
+#[test]
+fn the_panel_menu_opens_font_sources_where_only_the_person_edits_sources() {
+    use crate::font_downloads::tests::{ADDED_URL, Fake, added_file, one_file_family};
+    let folder = Folder::new("fonts-panel-sources");
+    let file = added_file(&[one_file_family("Studio Only", "studio", 40)]);
+    let store = Arc::new(FakeStore::new(folder.to_path_buf(), HashMap::new()).with_index(list()).serving_index(ADDED_URL, file));
+    store.allow_downloads(true).unwrap();
+    let mut app = app(store.clone(), Arc::new(InlineJobs));
+    app.font_downloads.set_store(Fake::new(crate::font_downloads::Access::On));
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    let rows = menu_rows(&panel.app());
+    assert!(matches!(rows.as_slice(), [PanelRow::Command(command)] if command.id == sources::CMD), "{rows:?}");
+    crate::menus::invoke(&mut panel.app(), sources::CMD, Value::Null);
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("Close") && lists(&panel, "Google Fonts"), "{:?}", panel.texts());
+
+    // Without the Enter of `type_into`, which adds the source.
+    panel.click("Index address");
+    panel.type_text(ADDED_URL);
+    let version = panel.app().font_downloads.list_version();
+    panel.click_injected("Add");
+    assert!(store.user_sources().is_empty(), "an agent adds no source");
+    tick(&mut panel.app());
+    assert_eq!(panel.app().font_downloads.list_version(), version);
+    panel.click("Add");
+    assert_eq!(store.user_sources().len(), 1);
+    panel.frame();
+    assert!(lists(&panel, "Studio Fonts"), "{:?}", panel.texts());
+    tick(&mut panel.app());
+    assert_ne!(panel.app().font_downloads.list_version(), version, "font downloads read the list again");
+
+    let version = panel.app().font_downloads.list_version();
+    panel.click_injected("Remove");
+    assert_eq!(store.user_sources().len(), 1);
+    tick(&mut panel.app());
+    assert_eq!(panel.app().font_downloads.list_version(), version);
+    panel.click("Remove");
+    assert!(store.user_sources().is_empty());
+    tick(&mut panel.app());
+    assert_ne!(panel.app().font_downloads.list_version(), version);
+
+    // The list stays while the dialog is open, and goes with it.
+    tick(&mut panel.app());
+    assert!(matches!(panel.app().fonts_panel.model, Model::Open(_)));
+    panel.click("Close");
+    panel.frame();
+    tick(&mut panel.app());
+    assert!(matches!(panel.app().fonts_panel.model, Model::Closed));
+}
+
+#[test]
+fn font_sources_shows_the_list_when_it_is_read_and_invalidates_it_after_an_update() {
+    let folder = Folder::new("font-sources-jobs");
+    let store = store(&folder);
+    store.allow_downloads(true).unwrap();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut panel = Panel::new(app(store, jobs.clone()), crate::tests::picks::dialogs);
+    crate::menus::invoke(&mut panel.app(), sources::CMD, Value::Null);
+    panel.frame();
+    assert!(lists(&panel, "Reading the font list…"));
+
+    assert!(jobs.run_all() > 0);
+    panel.frame();
+    panel.frame();
+    assert!(!lists(&panel, "Reading the font list…"));
+    assert!(lists(&panel, "Google Fonts"));
+
+    let version = panel.app().font_downloads.list_version();
+    panel.click_injected("Update sources");
+    tick(&mut panel.app());
+    assert_eq!(jobs.run_all(), 0);
+    assert_eq!(panel.app().font_downloads.list_version(), version);
+
+    panel.click("Update sources");
+    tick(&mut panel.app());
+    assert_eq!(panel.app().font_downloads.list_version(), version);
+    assert!(jobs.run_all() > 0);
+    panel.frame();
+    tick(&mut panel.app());
+    assert_ne!(panel.app().font_downloads.list_version(), version);
+}
+
+#[test]
+fn opening_font_sources_without_a_window_leaves_the_model_closed() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    assert!(app.dialogs().is_none());
+    assert!(sources::open(&mut app).is_err());
+    assert!(matches!(app.fonts_panel.model, Model::Closed));
+}
+
 /// A panel behind another tab keeps its search.
 #[test]
 fn a_panel_that_is_open_but_not_in_front_is_kept() {
@@ -180,7 +272,7 @@ fn the_sample_is_kept_after_the_panel_closes() {
     let mut panel = Panel::new(app, show);
     panel.frame();
     let model = &panel.app().fonts_panel.model;
-    assert!(matches!(model, Model::Open(open) if open.settings().sample == "Kept"));
+    assert!(matches!(model, Model::Open(open) if lock(&open.panel).settings().sample == "Kept"));
 }
 
 #[test]
