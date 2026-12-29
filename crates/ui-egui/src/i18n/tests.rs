@@ -1674,6 +1674,7 @@ fn dump_source_strings() {
         all.extend(plural_literals());
         all.extend(runtime_choice_names());
         all.extend(TEXT_ITEM_LOSSES.map(String::from));
+        all.extend(message_part_rows().into_iter().map(|(_, text)| text.to_string()));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
         assert_eq!(text.lines().count(), all.len(), "the dump holds each string on one line");
         let names = runtime_choice_names();
@@ -1943,7 +1944,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` and `tl_later!` literals and those given to `tr` (all under
 /// "tl! strings"), the plural forms given to `trn`, undo step names and their templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, text item loss names, PostScript error meanings, default swatch names,
+/// status and error messages, text item loss names, the parts of messages that have rows of their own
+/// ([`message_part_rows`]), PostScript error meanings, default swatch names,
 /// PDF page box names (their `page-box` rows), run-time choice names and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
@@ -2055,6 +2057,7 @@ fn untranslated_report() {
             |m: &String| has_message_row(&catalog, lang, m) || shapes.get(*code).is_some_and(|shapes| shapes.contains(&warnings::message_shape(m)));
         add(code, "messages", messages.iter().filter(|m| !has_row(m)).cloned().collect::<BTreeSet<_>>());
         add(code, "text item loss names", text_item_loss_gaps(&catalog, lang));
+        add(code, "message parts", message_part_gaps(&catalog, lang));
         let meanings = vectorcraft_eps::POSTSCRIPT_ERRORS.iter().filter(|(_, m)| message(lang, m) == *m).map(|(_, m)| m.to_string());
         add(code, "PostScript error meanings", meanings.collect());
     }
@@ -2251,6 +2254,48 @@ fn untranslated_report_checks_text_item_losses() {
     assert!(!gaps.contains("effects"), "a translated setting is not listed");
     assert!(gaps.contains("fills"), "a setting translated in another context only is listed");
     assert_eq!(gaps.len() + 1, TEXT_ITEM_LOSSES.len(), "every other setting is listed: {gaps:?}");
+}
+
+/// The rows, by context and English text, that translate a part of a message by itself: the kinds of
+/// the warning about an SVG's variables, the tools and the object kinds of Liquify's warning, and the
+/// patterns that join the entries of a list ([`left_out_kinds`], [`liquify_skip_values`],
+/// [`localized_list`]).
+fn message_part_rows() -> Vec<(&'static str, &'static str)> {
+    let kinds = LEFT_OUT_KINDS.map(|kind| ("variable-kind", kind));
+    let tools = LIQUIFY_TOOLS.map(|tool| ("liquify-tool", tool));
+    let objects = LIQUIFY_KINDS.map(|kind| ("liquify-kind", kind));
+    let lists = ["variable-list-two", "variable-list-middle", "variable-list-end", "liquify-list-two", "liquify-list-middle", "liquify-list-end"];
+    kinds.into_iter().chain(tools).chain(objects).chain(lists.map(|context| (context, "{0}, {1}"))).collect()
+}
+
+/// The [`message_part_rows`] that `lang` lacks, as `context: text`.
+fn message_part_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet<String> {
+    let rows = message_part_rows().into_iter().filter(|(context, text)| catalog.get(lang, context, text).is_none());
+    rows.map(|(context, text)| format!("{context}: {text}")).collect()
+}
+
+/// A kind, a tool or a list pattern of a message without a row in its own context is in the report.
+#[test]
+fn untranslated_report_checks_the_parts_of_messages() {
+    let rows =
+        "variable-kind\tUnknown\tUnbekannt\nvariable-list-two\t{0}, {1}\t{0} und {1}\nliquify-tool\tWarp\tVerkrümmen\n\tVisibility\tSichtbarkeit";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    let gaps = message_part_gaps(&catalog, de);
+    for translated in ["variable-kind: Unknown", "variable-list-two: {0}, {1}", "liquify-tool: Warp"] {
+        assert!(!gaps.contains(translated), "{translated:?} has a row");
+    }
+    for missing in ["variable-kind: Visibility", "variable-list-end: {0}, {1}", "liquify-kind: graphs", "liquify-list-two: {0}, {1}"] {
+        assert!(gaps.contains(missing), "the report skips {missing:?}");
+    }
+    assert_eq!(gaps.len() + 3, message_part_rows().len(), "every other row is listed: {gaps:?}");
+    // The contexts are written as the catalogs write them.
+    let shipped = shared();
+    let in_a_catalog = |(context, text): &(&str, &str)| Lang::all().any(|lang| shipped.get(lang, context, text).is_some());
+    let used: std::collections::BTreeSet<&str> = message_part_rows().into_iter().filter(in_a_catalog).map(|(context, _)| context).collect();
+    let listed: std::collections::BTreeSet<&str> = message_part_rows().into_iter().map(|(context, _)| context).collect();
+    assert_eq!(used, listed, "a context that no catalog has");
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
