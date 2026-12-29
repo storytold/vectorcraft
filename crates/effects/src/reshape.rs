@@ -1933,7 +1933,7 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
 }
 
 /// Do all `anchors` and their handles lie at one point or on one straight line, but for rounding?
-fn lies_on_a_line(anchors: &[craft_geom::Anchor]) -> bool {
+fn lies_on_a_line(anchors: &craft_geom::Anchors) -> bool {
     let Some(from) = anchors.first().map(|a| a.p) else { return false };
     let offsets = || anchors.iter().flat_map(move |a| [a.p - from, a.h_in - from, a.h_out - from]);
     let farthest = offsets().max_by(|a, b| a.hypot2().total_cmp(&b.hypot2())).unwrap_or_default();
