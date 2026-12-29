@@ -301,7 +301,7 @@
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
 //! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
 //! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
-//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects,
+//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
 //! instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
 //! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
 //! instances that stretch symbols painted with freeform gradients or turn them by other than quarter
@@ -736,10 +736,11 @@ fn export_held_inner(
         }
         d
     });
+    let shaped_symbols = writer::ShapedSymbols::of(live);
     let mut file_blends = writer::FileBlends::default();
     let (mut full_size_symbols, mut full_size) = (HashSet::new(), HashMap::new());
     if scale != 1.0 {
-        full_size_symbols = writer::symbols_at_full_size(doc, &mut file_blends);
+        full_size_symbols = writer::symbols_at_full_size(doc, &shaped_symbols.bakeable().collect(), &mut file_blends);
         full_size = writer::counted_at_full_size(doc, &doc.layers, &full_size_symbols, &mut file_blends, 1.0 / scale);
     }
     // Symbols are defined at their own size, whatever the canvas.
@@ -777,6 +778,7 @@ fn export_held_inner(
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.live = live;
+    w.shaped_symbols = shaped_symbols;
     w.symbol_grids = symbol_grids;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
