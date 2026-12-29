@@ -16506,12 +16506,20 @@ it) the handle nearer the point at `t` moves more, as that preference describes.
 `with: [{id, subpath?, segment, reversed?}]` bends other segments the same way in the same undo step, those with
 `reversed: true` at `1 - t`; a segment listed twice bends once. A `with` that is not an array of objects, or that names
 a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes; `with: null` is
-the same as no `with`. A bend that would take a listed path past the canvas limit is refused too. `path.moveAnchors`
-takes `with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are
+the same as no `with`. A bend that would take a listed path past the canvas limit is refused too.
+`path.reshapeSegment`, `path.setHandle` and `path.moveHandles` take `follow: [{id, anchors: [[subpath, anchor], ...]}]`:
+anchors of other paths at the places of the anchors whose handles the command changes. In the same undo step, each handle
+of theirs that ended where a moved or turned handle did takes its new end. A smooth anchor among them turns its other
+handle too, except with `independent: true`, and the listed anchors that share that one follow in turn. An anchor whose
+handles are no longer in line becomes a corner. Listed anchors at other places stay. A bad `follow` is refused as a bad
+`with` is. `path.moveAnchors`
+takes `with: [{id, anchors: [[subpath, anchor], ...], select?}]`: anchors of other paths that move with the selection and are
 selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing, and neither does one that the pixel
-grid takes back (**Align to Pixel Grid**). It is refused in the same way. A path locked or hidden during a
-drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors or segments are
-direct-selected, and refuses it otherwise; a path in it that has a selected curved segment keeps its segments selected,
+grid takes back (**Align to Pixel Grid**). With `select: false` an item's anchors move without joining the selection,
+unless its path has selected anchors already, and `object.transformAgain` of that move also moves the points that shapes
+selected whole then share with others. A bad `with` is refused in the same way. A path locked or hidden during a
+drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors, segments or whole
+objects are selected, and refuses it otherwise, and with `copy: true` or `typeAreas: true` unless anchors are selected; a path in it that has a selected curved segment keeps its segments selected,
 and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
 in place of or beside `anchors`: curved segments that bend as a selected one does, without joining the selection. One
 whose path or both ends move goes along with them, and a segment that is not there or is straight is refused.
@@ -16998,9 +17006,12 @@ object), and a drag moves or bends them together in one undo step. Guides, conne
 and the content of an envelope that is not being edited do not take part. Points count as shared within 0.002 pt,
 VectorCraft's own value. A shared edge that is straight in one of the shapes moves instead of bending. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
 A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge. A
-drag of the fill of a shape that isn't selected whole selects that shape and moves it alone; when it is selected whole,
+drag of the fill of a shape that isn't selected whole selects that shape and moves it; when it is selected whole,
 the drag moves the whole selection, the points picked on other shapes with the points that share their places included.
-The arrow keys also move the corners that a drag would take along, and bend the curves that lie on a picked one. With
+The points of other shapes at the places of a moved shape's anchors go with it, and so do the ends of a straight edge that
+lies on one of its edges for a part of the length and the points there. Those shapes do not join the selection.
+`object.transformAgain` takes them along too. The Selection and Direct Selection tools move a shape alone.
+The arrow keys also move the points that a drag would take along, and bend the curves that lie on a picked one. With
 `doubleClickAddsAnchorPoints` on, a double-click on a shared edge adds an anchor wherever that edge is visible through its clipping masks.
 Straight segments that lie on each other for a part of their length count as shared too: they are picked and move together,
 each one whole. `mods.alt` alone adds an anchor on a shared edge or on an edge that passes through the pressed corner
@@ -17021,8 +17032,8 @@ covered by a fill can still be selected. With `mode: "add"` it keeps the rest of
 whole stay selected whole. The default, `mode: "set"`, clears the selection first, so such a path keeps only what was found.
 It returns `{anchors: [{id, anchors}]}` or
 `{segments: [{id, segments}]}`, and is an error that keeps the selection when nothing is that near.
-A smooth point at the end of a bent curve turns its other handle as usual; a shape whose point there is a corner, or that
-shares only the next segment, does not follow that turn. Points picked at one place count as a single anchor for
+A smooth point at the end of a bent curve or on a dragged handle turns its other handle, and the shapes that share that
+handle follow (`follow`), also when their points there are corners, so every curve that was shared stays shared. Points picked at one place count as a single anchor for
 `showHandlesMultipleAnchors`. Drags run `path.moveAnchors`, `path.reshapeSegment` or `path.setHandle`, selection nudges run
 `object.nudge`, and double-clicks run `path.insertAnchor`, each with the other shapes' anchors, segments or handles in `with`.
 With `arrowKeysMoveHandles` on, an arrow key without Alt nudges shown, picked direction handles, and the handles of other

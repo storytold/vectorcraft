@@ -7,6 +7,8 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
+mod joined;
+
 fn view() -> ViewInfo {
     ViewInfo {
         smart_guides: false,
@@ -1595,10 +1597,17 @@ fn insert_anchor_and_nudge_refuse_a_bad_with() {
     }
     run(&mut s, "object.nudge", json!({"dx": 0, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]}));
     assert_eq!((document(&s), undo_len(&s)), (before, undo), "a nudge by 0 changes nothing");
-    run(&mut s, "select.none", json!({}));
-    run(&mut s, "select.add", json!({"ids": [ids[0]]}));
-    let error = s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]})).unwrap_err().to_string();
-    assert!(error.contains("none move"), "{error}");
+    for (more, message) in [
+        (json!({"objects": false}), "none move"),
+        (json!({"copy": true}), "leave `with` out"),
+        (json!({"typeAreas": true}), "`with` and `typeAreas: true` cannot be used together"),
+    ] {
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        let mut p = json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let error = s.execute("object.nudge", &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+    }
 }
 
 /// An arrow key with the tool's own companions, as the canvas sends it.
@@ -1707,8 +1716,7 @@ fn an_arrow_key_bends_a_curve_with_one_moving_end_in_both_shapes() {
     curve_is_shared(&s, ids);
 }
 
-/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape; a
-/// drag of the fill moves that shape alone.
+/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape.
 #[test]
 fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     let whole = || {
@@ -1729,9 +1737,6 @@ fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     near(anchor(&s, ids[0], 1).p, (220.0, 100.0));
     near(anchor(&s, ids[1], 0).p, (220.0, 100.0));
     near(anchor(&s, ids[0], 0).p, (100.0, 100.0));
-    let (mut s, ids) = whole();
-    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
-    assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
 }
 
 /// After a selection box around the right square, which also takes its neighbors' shared corners, a drag

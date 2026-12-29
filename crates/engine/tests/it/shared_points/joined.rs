@@ -1,0 +1,444 @@
+//! Shapes that touch stay together: the handles that neighbors share follow a turned one, and a shape moved whole
+//! takes the points of its neighbors along.
+
+use super::*;
+use craft_geom::AnchorKind;
+
+const NONE: Mods = Mods { alt: false, shift: false, cmd: false, ctrl: false, space: false };
+
+/// Four shapes that meet at (300, 300), above, right, left and below. The one above has a smooth anchor there, and
+/// its two curves there are shared with the ones to the right and to the left. Those have corners there and share
+/// their other curves with the one below.
+fn quarters() -> (Session, [NodeId; 4]) {
+    let mut s = session();
+    let shapes = [
+        json!([
+            {"x": 100, "y": 300, "out": [160, 330]}, {"x": 300, "y": 300, "in": [240, 330], "out": [360, 270], "smooth": true},
+            {"x": 500, "y": 300, "in": [440, 270]}, {"x": 500, "y": 100}, {"x": 100, "y": 100},
+        ]),
+        json!([
+            {"x": 300, "y": 300, "in": [330, 360], "out": [360, 270]}, {"x": 500, "y": 300, "in": [440, 270]},
+            {"x": 500, "y": 500}, {"x": 400, "y": 500, "out": [390, 440]},
+        ]),
+        json!([
+            {"x": 300, "y": 300, "in": [270, 360], "out": [240, 330]}, {"x": 100, "y": 300, "in": [160, 330]},
+            {"x": 100, "y": 500}, {"x": 200, "y": 500, "out": [210, 440]},
+        ]),
+        json!([
+            {"x": 300, "y": 300, "in": [270, 360], "out": [330, 360]}, {"x": 400, "y": 500, "in": [390, 440]},
+            {"x": 200, "y": 500, "out": [210, 440]},
+        ]),
+    ];
+    let ids = shapes.map(|anchors| shape(&mut s, anchors));
+    ready(&mut s);
+    (s, ids)
+}
+
+/// Each curve that leaves the common point of [`quarters`] has its ends and handles at the same places in both shapes
+/// that share it.
+fn quarters_meet(s: &Session, ids: [NodeId; 4]) {
+    let [above, right, left, below] = ids.map(|id| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.clone());
+    for (a, b) in [
+        (above[1].p, right[0].p),
+        (above[1].p, left[0].p),
+        (above[1].p, below[0].p),
+        (above[1].h_out, right[0].h_out),
+        (above[2].h_in, right[1].h_in),
+        (above[2].p, right[1].p),
+        (above[1].h_in, left[0].h_out),
+        (above[0].h_out, left[1].h_in),
+        (above[0].p, left[1].p),
+        (right[0].h_in, below[0].h_out),
+        (right[3].h_out, below[1].h_in),
+        (left[0].h_in, below[0].h_in),
+        (left[3].h_out, below[2].h_out),
+    ] {
+        near(a, b.into());
+    }
+}
+
+/// A handle dragged at the common point turns the other handle of the smooth anchor there, and the shape that shares
+/// that curve follows, as one undo step.
+#[test]
+fn a_dragged_handle_keeps_every_curve_at_a_smooth_point_shared() {
+    let (mut s, ids) = quarters();
+    quarters_meet(&s, ids);
+    click(&mut s, (300.0, 300.0), NONE);
+    let (before, undo) = (document(&s), undo_len(&s));
+    drag(&mut s, (360.0, 270.0), (340.0, 360.0));
+    let a = anchor(&s, ids[0], 1);
+    near(a.h_out, (340.0, 360.0));
+    let length = 4500.0_f64.sqrt() / 5200.0_f64.sqrt();
+    near(a.h_in, (300.0 - 40.0 * length, 300.0 - 60.0 * length));
+    assert_eq!(a.kind, AnchorKind::Smooth);
+    near(anchor(&s, ids[3], 0).h_out, (330.0, 360.0));
+    quarters_meet(&s, ids);
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(document(&s), before);
+}
+
+/// Alt moves one handle of the smooth anchor, and the curve on its other side stays in both shapes.
+#[test]
+fn an_alt_drag_of_a_handle_turns_no_other() {
+    let (mut s, ids) = quarters();
+    click(&mut s, (300.0, 300.0), NONE);
+    pointer(&mut s, PointerKind::Down, (360.0, 270.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (340.0, 360.0), ALT);
+    pointer(&mut s, PointerKind::Up, (340.0, 360.0), ALT);
+    near(anchor(&s, ids[1], 0).h_out, (340.0, 360.0));
+    near(anchor(&s, ids[2], 0).h_out, (240.0, 330.0));
+    assert_eq!(anchor(&s, ids[0], 1).kind, AnchorKind::Corner);
+    quarters_meet(&s, ids);
+}
+
+/// A bend of either curve of the smooth anchor turns its handle on the other curve, which stays shared.
+#[test]
+fn a_bent_curve_keeps_the_next_curve_of_a_smooth_point_shared() {
+    for (from, to) in [((400.0, 277.5), (400.0, 340.0)), ((200.0, 322.5), (190.0, 250.0))] {
+        let (mut s, ids) = quarters();
+        let was = anchor(&s, ids[0], 1);
+        let undo = undo_len(&s);
+        drag(&mut s, from, to);
+        let a = anchor(&s, ids[0], 1);
+        assert!(a.h_in.distance(was.h_in) > 5.0 && a.h_out.distance(was.h_out) > 5.0, "both handles turn: {a:?}");
+        assert_eq!(a.kind, AnchorKind::Smooth);
+        quarters_meet(&s, ids);
+        assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    }
+}
+
+/// Escape during a bend puts every shape back, and a shape locked before it keeps its curve.
+#[test]
+fn a_bend_is_taken_back_by_escape_and_leaves_locked_shapes() {
+    let (mut s, _) = quarters();
+    let (before, undo) = (document(&s), undo_len(&s));
+    pointer(&mut s, PointerKind::Down, (400.0, 277.5), NONE);
+    pointer(&mut s, PointerKind::Drag, (400.0, 340.0), NONE);
+    assert_ne!(document(&s), before, "the drag shows the bend");
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+
+    let (mut s, ids) = quarters();
+    run(&mut s, "layer.setProps", json!({"id": ids[2], "locked": true}));
+    ready(&mut s);
+    drag(&mut s, (400.0, 277.5), (400.0, 340.0));
+    near(anchor(&s, ids[1], 0).h_out, anchor(&s, ids[0], 1).h_out.into());
+    assert_eq!(stayed(&s, &quarters().0, &ids[2..3]), [[0, 1, 2, 3]]);
+}
+
+/// With both curves of a smooth anchor shared with one other shape, whose anchor there is a corner, a bend of one
+/// curve keeps the other one shared too.
+#[test]
+fn a_bent_curve_keeps_both_curves_of_two_shapes_shared() {
+    let mut s = session();
+    let above = json!([
+        {"x": 100, "y": 300}, {"x": 300, "y": 300, "in": [240, 330], "out": [360, 270], "smooth": true},
+        {"x": 500, "y": 300}, {"x": 300, "y": 100},
+    ]);
+    let below = json!([
+        {"x": 500, "y": 300}, {"x": 300, "y": 300, "in": [360, 270], "out": [240, 330]}, {"x": 100, "y": 300}, {"x": 300, "y": 500},
+    ]);
+    let ids = [above, below].map(|anchors| shape(&mut s, anchors));
+    ready(&mut s);
+    run(
+        &mut s,
+        "path.reshapeSegment",
+        json!({"id": ids[0], "segment": 1, "dx": 0, "dy": 40, "with": [{"id": ids[1], "segment": 0, "reversed": true}]}),
+    );
+    let (a, b) = (anchor(&s, ids[0], 1), anchor(&s, ids[1], 1));
+    assert!(a.h_in.distance(Point::new(240.0, 330.0)) > 5.0, "the bend turns the other handle");
+    near(b.h_in, a.h_out.into());
+    near(b.h_out, a.h_in.into());
+}
+
+/// Listed followers move with an anchor and its handle, and turn with a group of moved handles.
+#[test]
+fn followers_go_with_moved_anchors_and_handles() {
+    let (mut s, ids) = quarters();
+    let at_point = |ids: &[NodeId]| json!(ids.iter().map(|id| json!({"id": id, "anchors": [[0, 0]]})).collect::<Vec<_>>());
+    let twin = json!([{"id": ids[1], "anchor": 0, "which": "out"}]);
+    let p = json!({"id": ids[0], "anchor": 1, "which": "out", "x": 380, "y": 280, "at": [320, 310], "with": twin, "follow": at_point(&ids[2..])});
+    run(&mut s, "path.setHandle", p);
+    near(anchor(&s, ids[3], 0).p, (320.0, 310.0));
+    near(anchor(&s, ids[3], 0).h_in, (290.0, 370.0));
+    quarters_meet_at_point(&s, ids);
+
+    let (mut s, ids) = quarters();
+    let undo = undo_len(&s);
+    let handles = json!([{"id": ids[0], "anchor": 1, "which": "out"}, {"id": ids[1], "anchor": 0, "which": "out"}]);
+    run(&mut s, "path.moveHandles", json!({"handles": handles, "dx": -20, "dy": 90, "shared": true, "follow": at_point(&ids[2..])}));
+    near(anchor(&s, ids[0], 1).h_out, (340.0, 360.0));
+    quarters_meet(&s, ids);
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// The handles at the common point of [`quarters`] are shared, wherever the other ends are.
+fn quarters_meet_at_point(s: &Session, ids: [NodeId; 4]) {
+    let [above, right, left, below] = [(0, 1), (1, 0), (2, 0), (3, 0)].map(|(n, i): (usize, usize)| anchor(s, ids[n], i));
+    for (a, b) in [
+        (above.h_out, right.h_out),
+        (above.h_in, left.h_out),
+        (right.h_in, below.h_out),
+        (left.h_in, below.h_in),
+        (above.p, right.p),
+        (above.p, left.p),
+    ] {
+        near(a, b.into());
+    }
+}
+
+/// A bad `follow` is refused, and nothing changes.
+#[test]
+fn a_bad_follow_is_refused() {
+    let (mut s, ids) = quarters();
+    let (before, undo) = (document(&s), undo_len(&s));
+    let commands = [
+        ("path.setHandle", json!({"id": ids[0], "anchor": 1, "which": "out", "x": 340, "y": 360})),
+        ("path.moveHandles", json!({"handles": [{"id": ids[0], "anchor": 1, "which": "out"}], "dx": 5, "dy": 5})),
+        ("path.reshapeSegment", json!({"id": ids[0], "segment": 1, "dx": 0, "dy": 40})),
+    ];
+    for (command, mut p) in commands {
+        for (follow, message) in [
+            (json!(3), "`follow` must be an array"),
+            (json!([3]), "follow[0] must be an object"),
+            (json!([{"anchors": [[0, 0]]}]), "follow[0]: missing id"),
+            (json!([{"id": ids[2], "anchors": [[0, 9]]}]), "follow[0]: no such anchor"),
+            (json!([{"id": ids[2], "anchor": 0}]), "unknown parameter `follow[0].anchor`"),
+        ] {
+            p["follow"] = follow;
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains(message), "{command} {p}: {error}");
+            assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{command} {p}");
+        }
+    }
+}
+
+/// An action that makes a path and moves its handle keeps the link between those steps when a neighbor that was there
+/// before follows.
+#[test]
+fn an_action_links_a_moved_handle_beside_older_art() {
+    let (mut s, ids) = quarters();
+    let start = s.journal.len();
+    let anchors = json!([{"x": 300, "y": 300, "in": [270, 360], "out": [330, 360]}, {"x": 400, "y": 500}, {"x": 200, "y": 500}]);
+    let made = shape(&mut s, anchors);
+    let follow = json!([{"id": ids[1], "anchors": [[0, 0]]}]);
+    run(&mut s, "path.setHandle", json!({"id": made, "anchor": 0, "which": "out", "x": 340, "y": 370, "follow": follow}));
+    near(anchor(&s, ids[1], 0).h_in, (340.0, 370.0));
+    let steps = s.journal_for_action(start);
+    let step = steps.iter().find(|(id, _)| id == "path.setHandle").unwrap();
+    let links: Vec<&String> = step.1["pickedArt"].as_object().unwrap().keys().collect();
+    assert_eq!(links, ["/id"], "{step:?}");
+}
+
+/// An arrow key that bends a shared curve keeps the direction of its handles, so the next curve stays shared.
+#[test]
+fn an_arrow_key_keeps_the_next_curve_of_a_smooth_point_shared() {
+    let (mut s, ids) = quarters();
+    click(&mut s, (400.0, 277.5), NONE);
+    nudge(&mut s, 5.0);
+    assert_ne!(anchor(&s, ids[0], 1).h_out, Point::new(360.0, 270.0));
+    quarters_meet(&s, ids);
+}
+
+/// [`map`] after a drag of the left square's fill, or an arrow key, by (`x`, `y`): the square moves, the points of the
+/// others that touch it move with it, and their other points stay.
+fn left_moved(s: &Session, ids: [NodeId; 3], (x, y): (f64, f64)) {
+    for (id, i, at) in [
+        (ids[0], 0, (100.0, 100.0)),
+        (ids[0], 1, (200.0, 100.0)),
+        (ids[0], 2, (200.0, 200.0)),
+        (ids[0], 3, (100.0, 200.0)),
+        (ids[1], 0, (200.0, 100.0)),
+        (ids[1], 3, (200.0, 200.0)),
+        (ids[2], 0, (100.0, 200.0)),
+        (ids[2], 1, (200.0, 200.0)),
+    ] {
+        near(anchor(s, id, i).p, (at.0 + x, at.1 + y));
+    }
+    assert_eq!(stayed(s, &map().0, &ids), [vec![], vec![1, 2], vec![2, 3, 4]]);
+}
+
+/// A drag of a shape's fill takes the points of its neighbors along in one undo step. The neighbors stay out of the
+/// selection, and Transform Again moves the shape with them again.
+#[test]
+fn a_fill_drag_takes_the_neighbors_points_along() {
+    let (mut s, ids) = map();
+    let before = document(&s);
+    let undo = undo_len(&s);
+    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
+    left_moved(&s, ids, (20.0, 10.0));
+    assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
+    assert_eq!(picked(&s, &ids), [[], [], []]);
+    run(&mut s, "object.transformAgain", json!({}));
+    left_moved(&s, ids, (40.0, 20.0));
+    assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
+    run(&mut s, "object.transformAgain", json!({}));
+    left_moved(&s, ids, (60.0, 30.0));
+    // A repeat on a shape with no neighbors in between keeps that.
+    let square = shape(&mut s, json!([{"x": 500, "y": 400}, {"x": 600, "y": 400}, {"x": 600, "y": 500}, {"x": 500, "y": 500}]));
+    run(&mut s, "object.transformAgain", json!({}));
+    near(anchor(&s, square, 0).p, (520.0, 410.0));
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    run(&mut s, "object.transformAgain", json!({}));
+    left_moved(&s, ids, (80.0, 40.0));
+    while undo_len(&s) > undo {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(document(&s), before);
+}
+
+/// With Show Bounding Box While Moving and Drawing on, the box of the dragged shape moves with it, and does not grow
+/// with the neighbors.
+#[test]
+fn the_box_of_a_shape_dragged_with_neighbors_moves_with_it() {
+    let (mut s, ids) = map();
+    run(&mut s, "prefs.set", json!({"key": "boundingBoxWhileMovingAndDrawing", "value": true}));
+    pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (160.0, 155.0), NONE);
+    left_moved(&s, ids, (10.0, 5.0));
+    near(s.move_drag_box().unwrap().rect.center(), (160.0, 155.0));
+}
+
+/// The Selection and Direct Selection tools move the shape alone.
+#[test]
+fn other_tools_move_a_shape_alone() {
+    for tool in ["selection", "directSelection"] {
+        let (mut s, ids) = map();
+        s.select_tool(tool, view()).unwrap();
+        drag(&mut s, (150.0, 150.0), (170.0, 160.0));
+        near(anchor(&s, ids[0], 0).p, (120.0, 110.0));
+        assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]], "{tool}");
+        assert!(s.tool_nudged_along(view()).is_empty(), "{tool}");
+    }
+}
+
+/// Alt copies the shape without its neighbors, also when it goes down or up during the drag.
+#[test]
+fn an_alt_drag_of_a_fill_copies_the_shape_alone() {
+    let (mut s, ids) = map();
+    pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (160.0, 155.0), NONE);
+    left_moved(&s, ids, (10.0, 5.0));
+    pointer(&mut s, PointerKind::Drag, (170.0, 160.0), ALT);
+    pointer(&mut s, PointerKind::Up, (170.0, 160.0), ALT);
+    assert_eq!(stayed(&s, &map().0, &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+    let copies = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(copies.len(), 1);
+    near(anchor(&s, copies[0], 0).p, (120.0, 110.0));
+
+    let (mut s, ids) = map();
+    pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (160.0, 155.0), ALT);
+    pointer(&mut s, PointerKind::Drag, (170.0, 160.0), NONE);
+    pointer(&mut s, PointerKind::Up, (170.0, 160.0), NONE);
+    left_moved(&s, ids, (20.0, 10.0));
+}
+
+/// Shift holds a fill's drag to one axis, and Escape puts the shape and its neighbors back.
+#[test]
+fn shift_and_escape_work_on_a_fill_drag_with_neighbors() {
+    let shift = Mods { shift: true, ..NONE };
+    let (mut s, ids) = map();
+    let (before, undo) = (document(&s), undo_len(&s));
+    pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
+    // 25 pt away, less than half of 45 degrees off the axis.
+    pointer(&mut s, PointerKind::Drag, (174.0, 157.0), shift);
+    left_moved(&s, ids, (25.0, 0.0));
+    s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+}
+
+/// Several selected shapes move together with the points of the others.
+#[test]
+fn a_fill_drag_of_several_shapes_takes_the_others_points_along() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.set", json!({"ids": [ids[0], ids[1]]}));
+    drag(&mut s, (150.0, 150.0), (150.0, 130.0));
+    assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![], vec![3, 4]]);
+    for (i, x) in [(0, 100.0), (1, 200.0), (2, 300.0)] {
+        near(anchor(&s, ids[2], i).p, (x, 180.0));
+    }
+    near(anchor(&s, ids[1], 2).p, (300.0, 180.0));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
+}
+
+/// Locked and hidden neighbors stay when a shape moves whole, and one locked during the drag goes back.
+#[test]
+fn locked_and_hidden_neighbors_stay_when_a_shape_moves() {
+    let (mut s, ids) = map();
+    run(&mut s, "layer.setProps", json!({"id": ids[1], "locked": true}));
+    run(&mut s, "layer.setProps", json!({"id": ids[2], "visible": false}));
+    ready(&mut s);
+    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
+    near(anchor(&s, ids[0], 0).p, (120.0, 110.0));
+    assert_eq!(stayed(&s, &map().0, &ids[1..]), [vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+
+    let (mut s, ids) = map();
+    pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (160.0, 155.0), NONE);
+    left_moved(&s, ids, (10.0, 5.0));
+    run(&mut s, "layer.setProps", json!({"id": ids[1], "locked": true}));
+    pointer(&mut s, PointerKind::Drag, (170.0, 160.0), NONE);
+    pointer(&mut s, PointerKind::Up, (170.0, 160.0), NONE);
+    assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![0, 1, 2, 3], vec![2, 3, 4]]);
+}
+
+/// A shape takes along the ends of a straight edge that lies on a part of its own, and a shared curve keeps its form.
+#[test]
+fn edges_and_curves_beside_a_moved_shape_stay_on_it() {
+    for (n, from) in [(0, (150.0, 250.0)), (1, (250.0, 200.0))] {
+        let (mut s, ids) = tall_and_small();
+        drag(&mut s, from, (from.0 + 20.0, from.1));
+        for (id, i, y) in [(ids[0], 1, 100.0), (ids[0], 2, 400.0), (ids[1], 0, 150.0), (ids[1], 3, 250.0)] {
+            near(anchor(&s, id, i).p, (220.0, y));
+        }
+        let still = if n == 0 { [vec![], vec![1, 2]] } else { [vec![0, 3], vec![]] };
+        assert_eq!(stayed(&s, &tall_and_small().0, &ids), still);
+    }
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
+    near(anchor(&s, ids[1], 0).h_in, (260.0, 140.0));
+    near(anchor(&s, ids[1], 1).p, (300.0, 100.0));
+    curve_is_shared(&s, ids);
+}
+
+/// An arrow key moves a shape selected whole with its neighbors' points, and Transform Again repeats that.
+#[test]
+fn an_arrow_key_takes_the_neighbors_of_a_shape_along() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    let undo = undo_len(&s);
+    nudge(&mut s, 5.0);
+    left_moved(&s, ids, (5.0, 0.0));
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    assert_eq!((s.doc().unwrap().selection.objects.clone(), picked(&s, &ids)), (vec![ids[0]], vec![vec![]; 3]));
+    run(&mut s, "object.transformAgain", json!({}));
+    left_moved(&s, ids, (10.0, 0.0));
+}
+
+/// `select: false` moves the anchors of a path outside the selection, and joins those of a path with picked anchors.
+#[test]
+fn a_listed_path_can_move_without_joining_the_selection() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": ids[0], "anchors": [[0, 0]]}, {"id": ids[1], "anchors": [[0, 1]]}]}));
+    let with = json!([{"id": ids[1], "anchors": [[0, 2]], "select": false}, {"id": ids[2], "anchors": [[0, 3]], "select": false}]);
+    run(&mut s, "path.moveAnchors", json!({"dx": 5, "dy": 0, "with": with}));
+    assert_eq!(stayed(&s, &map().0, &ids), [vec![1, 2, 3], vec![0, 3], vec![0, 1, 2, 4]]);
+    assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![(0, 1), (0, 2)], vec![]]);
+    let error = s.execute("path.moveAnchors", &json!({"dx": 5, "dy": 0, "with": [{"id": ids[2], "anchors": [[0, 3]], "select": 1}]})).unwrap_err();
+    assert!(error.to_string().contains("`select` must be true or false"), "{error}");
+}
+
+/// A Shift-click on a second shared edge adds it in each shape that has it.
+#[test]
+fn a_shift_click_adds_a_second_shared_edge() {
+    let (mut s, ids) = map();
+    click(&mut s, (200.0, 150.0), NONE);
+    click(&mut s, (150.0, 200.0), Mods { shift: true, ..NONE });
+    let segments = &s.doc().unwrap().selection.segments;
+    let picked = ids.map(|id| segments.get(&id).into_iter().flatten().copied().collect::<Vec<_>>());
+    assert_eq!(picked, [vec![(0, 1), (0, 2)], vec![(0, 3)], vec![(0, 0)]]);
+}

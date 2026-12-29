@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::super::path::SegmentBend;
+use super::super::path::{Followed, SegmentBend, keeping_shared};
 use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, with_anchor_path, within_input_bound};
 use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
@@ -137,7 +137,7 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = usize_req(p, "anchor", C)?;
     let curvature = switch_or(p, "curvature", false, C)?;
-    let listed = crate::cmd::path::listed_with(s, p, C, |w, path, i| crate::cmd::path::listed_anchors(w, path, i, C))?;
+    let listed = crate::cmd::path::listed_with(s, p, C, |w, path, i| crate::cmd::path::listed_anchors(w, path, ("with", i), C))?;
     // Each path once, with all its anchors that go: removing one numbers the others anew.
     let mut anchors: BTreeMap<NodeId, BTreeSet<(usize, usize)>> = BTreeMap::from([(id, BTreeSet::from([(si, ai)]))]);
     for (id, more) in listed.into_iter().filter(|(_, more)| !more.is_empty()) {
@@ -487,7 +487,8 @@ pub(in super::super) fn listed_segments(s: &mut Session, p: &Value, cmd: &str) -
 }
 
 /// `path.reshapeSegment`: bends a segment so that its point at `t` moves by `(dx, dy)`, and the
-/// segments `with` lists alike, as one undo step.
+/// segments `with` lists alike, as one undo step. Handles that ended at one place at the segments' ends still do
+/// ([`keeping_shared`]), those of the anchors in `follow` too.
 pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.reshapeSegment";
     let drawn = switch_or(p, "drawn", false, C)?;
@@ -518,6 +519,13 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    let doc = &s.doc()?.doc;
+    let ends = |&(id, si, seg, ..): &(NodeId, usize, usize, f64, Vec2)| {
+        let count = doc.node(id).and_then(|n| n.anchor_path()?.subpaths.get(si).map(|sp| sp.anchors.len()));
+        count.filter(|n| seg < *n).map(|n| [((id, si, seg), true), ((id, si, (seg + 1) % n), false)])
+    };
+    let followed =
+        Followed { cmd: C, edited: bends.iter().filter_map(ends).flatten().collect(), between_edited: bends.len() > 1, turns: true, in_steps: false };
     let edit = |s: &mut Session| {
         s.edit_with_unselected_geometry(
             "Reshape",
@@ -536,12 +544,14 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
             |()| bends.iter().map(|b| b.0).collect::<Vec<_>>(),
         )
     };
-    if drawn {
-        holding(s, bends.iter().map(|b| b.0), edit)?
-    } else {
-        edit(s)?
-    }
-    ok()
+    keeping_shared(s, p, followed, |s| {
+        if drawn {
+            holding(s, bends.iter().map(|b| b.0), edit)?;
+        } else {
+            edit(s)?;
+        }
+        ok()
+    })
 }
 
 #[cfg(test)]
