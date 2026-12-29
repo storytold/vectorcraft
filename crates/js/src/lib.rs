@@ -229,6 +229,18 @@ pub struct Options {
     /// Also read and run async functions and `await` (ECMAScript 2017). It turns on
     /// [`Options::es2015`] too, whatever that field says. Off, `async` and `await` are identifiers.
     pub es2017: bool,
+    /// Read `const name = value, …;` statements as older script engines do: the name is declared
+    /// for the whole function or script, as `var` declares it. Where the name is a property of an
+    /// object, as a script's own names are properties of the global object and names in a `with`
+    /// statement are of its object, the property is read-only once it has the value: later
+    /// assignments leave it, or throw where writes to read-only properties do. A declaration that
+    /// runs again gives the constant its new value unless the property was already read-only
+    /// without a `const` statement (such as `NaN`), was made read-only or nonconfigurable with `Object.defineProperty`,
+    /// or its object is not extensible. An array's `length`, a proxy's properties and an XML object's children stay writable. An accessor in a
+    /// `with` statement is assigned through its setter, if it has one, and keeps its getter and
+    /// setter. In a function the name is an ordinary variable. No effect with [`Options::es2015`],
+    /// whose own `const` is read then. Off, `const` is a syntax error outside ES2015 code.
+    pub var_constants: bool,
 }
 
 impl Options {
@@ -248,6 +260,7 @@ impl Default for Options {
             e4x: false,
             es2015: false,
             es2017: false,
+            var_constants: false,
         }
     }
 }

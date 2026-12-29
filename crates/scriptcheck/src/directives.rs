@@ -179,8 +179,19 @@ const MAX_PATHS: usize = 64;
 /// The longest `#include` name or `#includepath` folder followed, in bytes.
 pub(crate) const MAX_PATH: usize = 4096;
 
+/// The folders an `#includepath` line names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IncludePaths {
+    /// The first [`MAX_PATHS`] folders, leaving out empty folders and those longer than [`MAX_PATH`].
+    pub folders: Vec<String>,
+    /// The line names more folders than [`MAX_PATHS`]: the ones after those were left out.
+    pub cut: bool,
+}
+
 /// The folders an `#includepath` value names, separated by `;`: the first [`MAX_PATHS`] of those
 /// no longer than [`MAX_PATH`].
-pub(crate) fn include_paths(value: &str) -> Vec<String> {
-    value.split(';').map(str::trim).filter(|p| !p.is_empty() && p.len() <= MAX_PATH).take(MAX_PATHS).map(str::to_string).collect()
+pub(crate) fn include_paths(value: &str) -> IncludePaths {
+    let mut named = value.split(';').map(str::trim).filter(|p| !p.is_empty() && p.len() <= MAX_PATH);
+    let folders = named.by_ref().take(MAX_PATHS).map(str::to_string).collect();
+    IncludePaths { folders, cut: named.next().is_some() }
 }

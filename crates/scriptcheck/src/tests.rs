@@ -2011,7 +2011,7 @@ fn writer_calls_after_many_assignment_loops_have_bounded_work() {
         let mut acc = report::Acc::new(&limits);
         let declared = analyze::declarations(&src, &mut acc);
         let before = declared.loop_span_reads();
-        analyze::scan(&src, &declared, &[], None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+        analyze::scan(&src, &declared, &[], None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc);
         let reads = declared.loop_span_reads() - before;
         if reinitialize {
             assert!(reads < 16 * 2048, "{reads} span accesses for 2048 calls on d");
@@ -3529,7 +3529,7 @@ fn step_bound(bytes: &[u8]) -> usize {
     let (text, _) = decode(bytes);
     let (text, braced) = analyze::unescaped(text, &mut acc);
     let declared = analyze::declarations(&text, &mut acc);
-    let known = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc).known;
+    let known = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc).known;
     let scans = if known.no_names() { 1 } else { 5 };
     (2 + 3 * scans) * bytes.len() + 16
 }
@@ -3739,10 +3739,46 @@ fn include_lines_share_the_folders_of_the_include_path_before_them() {
     let limits = Limits::default();
     let mut acc = report::Acc::new(&limits);
     let declared = analyze::declarations(&src, &mut acc);
-    let scan = analyze::scan(&src, &declared, &[], None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+    let scan = analyze::scan(&src, &declared, &[], None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc);
     let (first, rest) = scan.includes.split_first().unwrap();
-    assert_eq!((first.paths.len(), rest.len()), (64, 999));
+    assert_eq!((first.paths.folders.len(), first.paths.cut, rest.len()), (64, false, 999));
     assert!(rest.iter().all(|i| std::rc::Rc::ptr_eq(&i.paths, &first.paths)), "one list of folders, not a copy for each line");
+}
+
+/// `o.var` reads a property, so the name on the next line is not a variable of the function.
+#[test]
+fn a_property_named_var_declares_nothing() {
+    for src in ["var out = File(p); function f(o) { o.var\nout.open('w'); }", "var d = app.activeDocument; function f(o) { o.var\nd.print(opts); }"] {
+        let r = check("main.jsx", src.as_bytes(), None, &Limits::default());
+        let written: Vec<_> = r.outside.iter().filter(|o| o.id == "filesWritten").map(|o| (o.count, o.lines.clone())).collect();
+        assert_eq!(written, [(1, vec![2])], "{src}");
+    }
+}
+
+/// A run looks in every folder an `#includepath` line names, and the check in the first 64.
+#[test]
+fn a_file_the_kept_include_folders_lack_is_past_a_limit_when_more_folders_are_named() {
+    let folders = |n: usize| (1..=n).map(|i| format!("d{i}")).collect::<Vec<_>>().join(";");
+    let status = |n: usize, name: &str| {
+        let mut m = mem(&[("d64/kept.jsxinc", "1;\n"), ("d65/late.jsxinc", "1;\n"), ("d1/secret.jsxinc", "1;\n")]);
+        m.refused = vec!["d1/secret.jsxinc"];
+        let src = format!("#includepath '{}'\n#include '{name}'\n", folders(n));
+        let r = check("main.jsx", src.as_bytes(), Some(&mut m), &Limits::default());
+        r.includes.iter().map(|i| i.status).collect::<Vec<_>>()
+    };
+    assert_eq!(status(65, "late.jsxinc"), [IncludeStatus::Limit]);
+    assert_eq!(status(65, "kept.jsxinc"), [IncludeStatus::Checked]);
+    assert_eq!(status(64, "late.jsxinc"), [IncludeStatus::Missing], "no folder was left out");
+    // These have their status whatever the folders left out hold.
+    assert_eq!(status(65, "secret.jsxinc"), [IncludeStatus::NotFollowed]);
+    assert_eq!(status(65, "/late.jsxinc"), [IncludeStatus::NotFollowed]);
+    assert_eq!(status(65, ""), [IncludeStatus::Missing]);
+    // An included file starts with the folders of the line that includes it, and may name its own.
+    let mut m = mem(&[("d1/child.jsxinc", "#include 'x.jsxinc'\n#includepath 'd1'\n#include 'y.jsxinc'\n")]);
+    let src = format!("#includepath '{}'\n#include 'child.jsxinc'\n", folders(65));
+    let r = check("main.jsx", src.as_bytes(), Some(&mut m), &Limits::default());
+    let nested = |name: &str| r.includes.iter().find(|i| i.value == name).map(|i| i.status);
+    assert_eq!((nested("x.jsxinc"), nested("y.jsxinc")), (Some(IncludeStatus::Limit), Some(IncludeStatus::Missing)));
 }
 
 #[test]
@@ -4091,7 +4127,7 @@ fn a_script_that_is_only_unsure_is_scanned_once() {
     let (text, _) = decode(bytes);
     let (text, braced) = analyze::unescaped(text, &mut acc);
     let declared = analyze::declarations(&text, &mut acc);
-    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc);
     assert!(scan.known.unsure && scan.known.bound.is_empty() && scan.known.files.is_empty());
     let r = check("a.jsx", bytes, None, &limits);
     assert_eq!(r.steps, acc.steps);

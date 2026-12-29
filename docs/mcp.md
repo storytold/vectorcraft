@@ -6249,10 +6249,12 @@ environment variable, and it reads each file once. An include's `status` is `che
 `cycle` (the file it names includes the file the line is in, directly or through other files), `notRead` (includes
 weren't read: no `includes`, no path, or the web app), `limit` (one of the limits below was reached) or `unreadable`
 (a compiled file, or not text), and its `path` is the file found, relative to the script's folder. The check reads
-at most 8 MiB of a file and 32 MiB in all, follows 64 included files to a depth of 16 and looks up at most 1,024
-paths for them, keeps 1,000 entries in each list, follows at most 1,000 variables that hold member chains and 1,000
-that hold File objects (`truncated` is true when an entry or a variable was left out), and cuts the text it echoes
-from the script to 120 characters.
+at most 8 MiB of a file and 32 MiB in all, follows 64 included files to a depth of 16, looks up at most 1,024
+paths for them, and looks in the first 64 folders an `#includepath` line names, not counting
+empty names and names longer than 4,096 bytes. If the line names more than 64 such folders and the check finds the file in none of the folders it searches, the status is `limit`. A name the check
+does not follow stays `notFollowed`. A run also looks in the later folders. The check keeps 1,000 entries in each
+list, follows at most 1,000 variables that hold member chains and 1,000 that hold File objects (`truncated` is true
+when an entry or a variable was left out), and cuts the text it echoes from the script to 120 characters.
 
 File › Scripts › Check Script… picks a `.js`, `.mjs`, `.jsx`, `.jsxinc` or `.jsxbin` file and shows its report. File › Open and
 drag-and-drop show the report for those files too; the web app checks the script without its included files. Over
@@ -6413,11 +6415,21 @@ and forwarded proxy descriptors throw `ReferenceError` for an uninitialized name
 checks that read a target descriptor also throw `ReferenceError` for an uninitialized namespace export.
 The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
 both properties are nonwritable, nonenumerable and configurable. Its first call clears the revoker's reference
-to the proxy. Later calls return `undefined` without revoking another object. A
-`.jsx` file and a `source` string run as scripts read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
-`yield` is a name like any other. A `.js` file
-`.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
-accept the ECMAScript 2015 forms listed here. A
+to the proxy. Later calls return `undefined` without revoking another object. A `.jsx` file and a `source` string
+run as scripts read ES5.1 and `const name = value;` statements. The other ECMAScript 2015 forms are syntax errors
+there, and `yield` is a name like any other. The example on page 321 of
+https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf
+declares a library's version. By VectorCraft's own rules, such a `const` declares its name for the whole script or
+function, as `var` does, and needs a value. A name the script declares outside its functions is read-only from then
+on: a later assignment leaves its value as it is, or throws a `TypeError` with `#strict on` and in `'use strict'`
+code. Names that strict mode `eval` code declares are ordinary variables. A `const` statement that runs again, in a loop or in a later run in the same named engine, gives the name its
+new value unless the property was already read-only without a `const` statement (such as `NaN`), was made
+read-only or nonconfigurable with `Object.defineProperty`, or its object is not extensible. In a function the name is an ordinary
+variable. In a `with` statement, `const` sets the property of that name that the object has and makes it read-only,
+except an array's `length`, a proxy's properties and an XML object's children, which stay writable. An accessor in a `with` statement is
+assigned through its setter, if it has one, and keeps its getter and setter. Check Script reads a later assignment to
+such a name as an ordinary one. `const` in the parentheses of a `for` loop is a syntax error. With
+`module: true`, they run as modules and accept the ECMAScript 2015 forms listed here. A
 `.js` file also has `Promise` (described below), and so does a `.jsx` file or a `source` string run with
 `module: true`; a `.jsx` file and a `source` string run as scripts do not, except that a named engine
 (`#targetengine`) has `Promise` from the first `.js` run that names it and keeps it for every later run, as it keeps
@@ -8237,7 +8249,7 @@ the rule above. A `.jsx` script or a `source` string that starts a new engine ha
 strings and `arguments` objects: `typeof Symbol` is `"undefined"`, and `Array.prototype.values`, `keys` and `entries`
 are not defined. A `.js` script that starts a new engine has them, through the JavaScript engine's ECMAScript 2015 mode
 (`Options::es2015` in `vectorcraft-js`), as `docs/target-app-parity.md` describes. An engine that `#targetengine` keeps
-has them only when a `.js` script started it, and then a later `.jsx` run in it has them too while it reads ES5.1 only.
+has them only when a `.js` script started it, and then a later `.jsx` run in it has them too while it reads the `.jsx` syntax.
 In such a `.jsx` run, `Object.prototype.toString` gives the ES5.1 result, `[object Object]` or another class name,
 and does not read `Symbol.toStringTag`.
 

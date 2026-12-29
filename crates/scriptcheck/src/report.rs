@@ -157,7 +157,8 @@ pub enum IncludeStatus {
     Cycle,
     /// Includes weren't read (no loader).
     NotRead,
-    /// Not read: a limit was reached (files, depth, size, paths looked up).
+    /// Not read: a limit was reached (files, depth, size, paths looked up, or the folders of an
+    /// `#includepath` line, when none of the folders looked in has the file).
     Limit,
     /// A compiled file, or not text.
     Unreadable,
