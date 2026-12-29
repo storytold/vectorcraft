@@ -59,6 +59,12 @@ pub fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool>
     }
 }
 
+/// [`switch_or`] for a switch that older versions recorded without checking it: while a saved step
+/// plays ([`reading_saved_step`]), any value that is not true or false reads as `default`.
+pub fn recorded_switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
+    if SAVED_STEP.get() { Ok(p.get(key).and_then(Value::as_bool).unwrap_or(default)) } else { switch_or(p, key, default, cmd) }
+}
+
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`
 /// included, is an error: "`{key}` must be a string".
 pub fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
@@ -75,6 +81,12 @@ pub fn text_or_null<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a
     if p.get(key).is_none_or(Value::is_null) { Ok(None) } else { text_param(p, key, cmd) }
 }
 
+/// [`text_param`] for a text that older versions recorded without checking it: while a saved step
+/// plays ([`reading_saved_step`]), any value that is not a string reads as left out.
+pub fn recorded_text<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    if SAVED_STEP.get() { Ok(str_param(p, key)) } else { text_param(p, key, cmd) }
+}
+
 /// `v` as exactly `N` finite numbers (`[x, y]`, `[x, y, width, height]`…): `None` when it isn't an
 /// array of that length or an entry isn't a number, so nothing malformed is left out or padded.
 pub fn finite_numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
@@ -87,17 +99,18 @@ pub fn finite_numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
 }
 
 /// The string `p` gives for `key` without the white space around it, or `None` when `p` leaves it
-/// out or gives nothing else. A value that is not a string is the error of [`text_param`].
+/// out or gives nothing else. A value that is not a string is read as [`recorded_text`] reads it.
 pub fn trimmed_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
-    Ok(text_param(p, key, cmd)?.map(str::trim).filter(|v| !v.is_empty()))
+    Ok(recorded_text(p, key, cmd)?.map(str::trim).filter(|v| !v.is_empty()))
 }
 
-/// Reads the list `p` gives for `key`. An omitted key or a null in a saved step gives `None`.
-/// Any other value gives the error "`{key}` must be a list".
+/// Reads the list `p` gives for `key`. An omitted key gives `None`, and so does any value but a list
+/// in a saved step. Otherwise such a value gives the error "`{key}` must be a list".
 pub fn list_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a [Value]>> {
-    match given(p, key) {
+    match p.get(key) {
         None => Ok(None),
         Some(Value::Array(v)) => Ok(Some(v)),
+        Some(_) if SAVED_STEP.get() => Ok(None),
         Some(_) => Err(bad(cmd, format!("`{key}` must be a list"))),
     }
 }
@@ -107,6 +120,15 @@ pub fn list_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a [
 pub fn texts_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<Vec<&'a str>>> {
     let entry = |v: &'a Value| v.as_str().ok_or_else(|| bad(cmd, format!("`{key}` must contain only strings")));
     list_param(p, key, cmd)?.map(|list| list.iter().map(entry).collect()).transpose()
+}
+
+/// [`texts_param`] for a list from which older versions left out the entries that are not strings: a
+/// saved step still does.
+pub fn recorded_texts<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<Vec<&'a str>>> {
+    if !SAVED_STEP.get() {
+        return texts_param(p, key, cmd);
+    }
+    Ok(list_param(p, key, cmd)?.map(|list| list.iter().filter_map(Value::as_str).collect()))
 }
 
 #[cfg(test)]
@@ -133,6 +155,23 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_switch_of_another_type_is_refused_except_in_a_saved_step() {
+        let p = json!({"on": true, "off": false, "text": "true", "count": 1, "none": null});
+        for default in [false, true] {
+            assert!(recorded_switch_or(&p, "on", default, C).unwrap());
+            assert!(!recorded_switch_or(&p, "off", default, C).unwrap());
+            assert_eq!(recorded_switch_or(&p, "missing", default, C).unwrap(), default);
+            for key in ["text", "count", "none"] {
+                assert!(message(recorded_switch_or(&p, key, default, C)).contains(&format!("`{key}`")), "{key}");
+                assert_eq!(reading_saved_step(true, || recorded_switch_or(&p, key, default, C)).unwrap(), default, "{key}");
+            }
+            for (key, value) in [("on", true), ("off", false)] {
+                assert_eq!(reading_saved_step(true, || recorded_switch_or(&p, key, default, C)).unwrap(), value, "{key}");
+            }
+        }
+    }
+
+    #[test]
     fn a_list_of_another_type_is_refused() {
         let p = json!({"names": ["A", "B"], "empty": [], "mixed": ["A", 5], "one": "A", "none": null});
         assert_eq!(texts_param(&p, "names", C).unwrap(), Some(vec!["A", "B"]));
@@ -142,7 +181,29 @@ mod tests {
             assert!(message(texts_param(&p, key, C)).contains(&format!("`{key}`")), "{key}");
         }
         assert_eq!(list_param(&p, "mixed", C).unwrap().map(<[Value]>::len), Some(2));
-        // A saved step was recorded when a null read as an omitted value.
-        assert_eq!(reading_saved_step(true, || texts_param(&p, "none", C)).unwrap(), None);
+        // A saved step was recorded when another type read as an omitted value.
+        for key in ["none", "one"] {
+            assert_eq!(reading_saved_step(true, || texts_param(&p, key, C)).unwrap(), None, "{key}");
+        }
+        // Only `recorded_texts` leaves out an entry, and only in a saved step.
+        assert!(message(reading_saved_step(true, || texts_param(&p, "mixed", C))).contains("`mixed`"));
+        assert!(message(recorded_texts(&p, "mixed", C)).contains("`mixed`"));
+        assert_eq!(reading_saved_step(true, || recorded_texts(&p, "mixed", C)).unwrap(), Some(vec!["A"]));
+        assert_eq!(reading_saved_step(true, || recorded_texts(&p, "one", C)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_recorded_text_of_another_type_is_refused_except_in_a_saved_step() {
+        let p = json!({"name": " Ink ", "count": 1, "list": ["Ink"], "none": null});
+        for key in ["count", "list", "none"] {
+            assert!(message(recorded_text(&p, key, C)).contains(&format!("`{key}`")), "{key}");
+            assert_eq!(reading_saved_step(true, || recorded_text(&p, key, C)).unwrap(), None, "{key}");
+            assert_eq!(reading_saved_step(true, || trimmed_param(&p, key, C)).unwrap(), None, "{key}");
+        }
+        assert_eq!(recorded_text(&p, "missing", C).unwrap(), None);
+        for saved in [false, true] {
+            assert_eq!(reading_saved_step(saved, || recorded_text(&p, "name", C)).unwrap(), Some(" Ink "));
+            assert_eq!(reading_saved_step(saved, || trimmed_param(&p, "name", C)).unwrap(), Some("Ink"));
+        }
     }
 }

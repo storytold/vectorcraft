@@ -2,13 +2,14 @@ use std::collections::HashSet;
 
 use vectorcraft_tools::SwatchPlace;
 
+use super::super::edit::outermost_in_paint_order;
 use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
 use super::super::pathops::Style;
 use super::{
     Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value,
-    as_one_key, b, bad, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or,
-    outermost, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, root_ids, sb_gaps_too_many,
-    shape_node, switch_or,
+    as_one_key, b, bad, builder_root_ids, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param,
+    named_ids, number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many,
+    shape_node, switch_or, without_protected_members,
 };
 
 /// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
@@ -264,7 +265,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         None if swatches => (Some(s.paint.shown(true)), matches!(s.paint.swatch_place(true), Some(SwatchPlace::Gradient { .. }))),
         f => (f, false),
     };
-    let roots = root_ids(s, p)?;
+    let roots = builder_root_ids(s, p)?;
     let gap = gap_param(p);
     // The map the Shape Builder tool already has, which a click or drag of it is made over.
     let shared = s.tool.shape_builder_map().filter(|(_, g)| *g == gap).map(|(map, _)| map).zip(s.tool.shape_builder_art());
@@ -369,8 +370,9 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
                 if let Some(bad_id) = ids.iter().find(|i| d.node(**i).is_none()) {
                     return Err(EngineError::NoNode(*bad_id));
                 }
-                // An object listed with a layer or group that holds it counts once.
-                Some(outermost(d, ids))
+                // An object listed with a layer or group that holds it counts once, and a path of a
+                // compound path stands for the compound path.
+                Some(outermost_in_paint_order(d, &without_protected_members(d, ids)))
             }
             None => None,
         };
@@ -404,7 +406,7 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
 pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, "shapeBuilder.regions")?;
     check_numbers(p, &["gap"], "shapeBuilder.regions")?;
-    let roots = root_ids(s, p)?;
+    let roots = builder_root_ids(s, p)?;
     let d = &s.doc()?.doc;
     let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
     let map = BuilderMap::checked(shapes, true, gap_param(p)).without_clip_edges(b::clip_inputs(d, &leaves));
