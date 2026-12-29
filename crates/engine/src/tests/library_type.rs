@@ -1238,6 +1238,9 @@ fn clipboard_font_refresh_keeps_the_warning_for_layers_past_the_wrap_limit() {
 /// the document is laid out by itself. Type that is wrapped again gives none.
 #[test]
 fn layers_past_the_wrap_limit_warn_when_the_fonts_change() {
+    if !crate::tests::in_own_process("tests::library_type::layers_past_the_wrap_limit_warn_when_the_fonts_change") {
+        return;
+    }
     for (art, warning) in [(art_past_the_wrap_limit(), Some(cmd::textwrap::KEPT_SHAPES)), (wrapped_art(1000), None)] {
         for by_command in [true, false] {
             let mut s = session();
