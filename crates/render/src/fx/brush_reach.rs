@@ -94,9 +94,11 @@ pub(crate) fn container_brush_boxes(symbols: &SymbolBoxes, brushes: &vectorcraft
     }
     let whole = effects::copies_carry_raster(n)
         || effects::outer_effects(n).iter().any(|e| e.visible && effects::is_raster(&e.id) && !super::bounds::paints_near_each_object(&e.id));
+    // Used past the limits below: it leaves room for brush art around every copy that is drawn.
+    let cull = || crate::brush_fx::cull_bounds(symbols, n);
     if whole {
         // Copies can carry their own effects, and effects such as Radial Blur read the whole input.
-        return crate::bounds::bounds_within_limit(symbols, n, crate::bounds::output_bounds).into_iter().collect();
+        return crate::bounds::bounds_within_limit_or(symbols, n, crate::bounds::output_bounds, cull).into_iter().collect();
     }
     let mut left = vectorcraft_doc::live::max_generated();
     let make = || {
@@ -105,7 +107,7 @@ pub(crate) fn container_brush_boxes(symbols: &SymbolBoxes, brushes: &vectorcraft
         (art, used)
     };
     let Some((art, _)) = vectorcraft_doc::live::with_inner_placement_work(&mut left, make) else {
-        return crate::brush_fx::cull_bounds(symbols, n).into_iter().collect();
+        return cull().into_iter().collect();
     };
     let Some(art) = art else { return Vec::new() };
     let clip = art.clipping_path().and_then(|path| path.clip_box(Some(symbols)));

@@ -257,6 +257,48 @@ fn expand_appearance_leaves_raster_placements_that_exceed_the_object_limit() {
     assert_eq!(images, 13);
 }
 
+/// A group with a wide brush on its own stroke, whose member makes 40 copies and whose own copy carries a
+/// blur. Measuring them takes more than the limit allows, so the boards that only the brush art reaches,
+/// beside the first line and beside the last copy, are found by the room the canvas leaves for that art.
+#[test]
+fn delete_empty_artboards_keeps_boards_reached_by_a_brush_past_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| {
+        let mut brushes = vectorcraft_brush::library(d);
+        let brush = brushes.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        let BrushKind::Calligraphic(nib) = &mut brush.kind else { panic!("the round brush is calligraphic") };
+        nib.size = 100.0;
+        vectorcraft_brush::store(d, &brushes);
+        let copies = |move_v: usize, copies: usize| Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveV": move_v, "copies": copies}),
+            visible: true,
+        };
+        let mut line = Node::path(d.alloc_id(), shapes::line((50.0, 48.0).into(), (50.0, 52.0).into()), Appearance::default_art());
+        line.appearance.effects = vec![copies(1000, 40)];
+        let mut n = group(d, vec![line]);
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("3 pt. Round".into());
+        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+        n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true }, copies(100, 1)];
+        n
+    });
+    let owner = d.layers[0].children().unwrap()[0].clone();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    for (x, y) in [(90, 45), (90, 40145), (2000, 45)] {
+        s.execute("artboard.new", &json!({"x": x, "y": y, "width": 5, "height": 10})).unwrap();
+    }
+    let result = with_max_generated(30, || {
+        let symbols = s.doc().unwrap().doc.symbol_boxes();
+        let measured = vectorcraft_render::bounds_within_limit(&symbols, &owner, vectorcraft_render::output_bounds);
+        assert_eq!(measured, owner.visual_bounds_with(&symbols), "measuring the copies takes more than the limit");
+        s.execute("artboard.deleteEmpty", &json!({}))
+    });
+    assert_eq!(result.unwrap()["deleted"], json!([3]));
+}
+
 /// Expand also leaves the gradient and pattern fills of art whose effects are past the object limit, with
 /// Object on, where Expand Appearance left the art before, and off. Fills whose effects fit expand.
 /// With Object on, it leaves a stroke whose effect makes the copies, and the gradient fill beside it.

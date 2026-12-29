@@ -2250,9 +2250,9 @@ impl<'a> Printed<'a> {
     }
 
     /// Where `n` paints, its effects applied as far as the output applies them
-    /// ([`vectorcraft_render::bounds_within_limit`]).
+    /// ([`vectorcraft_render::painted_bounds_within_limit`]).
     fn painted_bounds(&self, n: &Node) -> Option<Rect> {
-        vectorcraft_render::bounds_within_limit(&self.boxes.unmeasured(), n, vectorcraft_render::painted_bounds_with)
+        vectorcraft_render::painted_bounds_within_limit(&self.boxes.unmeasured(), n)
     }
 
     /// The bounds of what `n` paints in the output, with the hidden objects that the output writes. The

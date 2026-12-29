@@ -32,18 +32,67 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// than four times that, as the export's own limit allows, `n` is measured without them
 /// ([`Node::visual_bounds_with`]). Art whose effects make no copies has no limit here.
 pub fn bounds_within_limit(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
-    bounds_within(symbols, n, vectorcraft_doc::live::max_generated().saturating_mul(4), measure)
+    bounds_within(symbols, n, measuring_work(), measure)
+}
+
+/// [`painted_bounds_with`] of `n` within the limit of [`bounds_within_limit`]. Past it, `n` is measured
+/// without its effects too, with room for the farthest that a brushed stroke in it can reach.
+pub fn painted_bounds_within_limit(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    painted_bounds_within(symbols, n, measuring_work())
+}
+
+/// What `measure` gives of `n` within the limit of [`bounds_within_limit`], or what `past` gives when
+/// measuring takes more than that.
+pub(crate) fn bounds_within_limit_or(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>,
+    past: impl FnOnce() -> Option<Rect>,
+) -> Option<Rect> {
+    bounds_within_or(symbols, n, measuring_work(), measure, past)
+}
+
+/// How many objects and subpaths [`bounds_within_limit`] has room for.
+fn measuring_work() -> usize {
+    vectorcraft_doc::live::max_generated().saturating_mul(4)
 }
 
 /// [`bounds_within_limit`] with room for `work` objects and subpaths.
-fn bounds_within(symbols: &SymbolBoxes, n: &Node, mut work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+fn bounds_within(symbols: &SymbolBoxes, n: &Node, work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+    bounds_within_or(symbols, n, work, measure, || n.visual_bounds_with(symbols))
+}
+
+/// [`painted_bounds_within_limit`] with room for `work` objects and subpaths.
+fn painted_bounds_within(symbols: &SymbolBoxes, n: &Node, work: usize) -> Option<Rect> {
+    bounds_within_or(symbols, n, work, painted_bounds_with, || {
+        let _brushes = BrushOwners::name();
+        let room = brush_room(symbols, n);
+        n.visual_bounds_with(symbols).map(|b| b.inflate(room, room))
+    })
+}
+
+/// The farthest that a brushed stroke of `n` or of an object in it can reach past its box
+/// ([`brush_fx::pad`]), without the members that a clipping path keeps inside it.
+fn brush_room(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    let members = if n.clips() { n.clipping_path().map(std::slice::from_ref) } else { n.children().map(|c| &c[..]) };
+    members.unwrap_or_default().iter().map(|c| brush_room(symbols, c)).fold(brush_fx::pad(symbols, n), f64::max)
+}
+
+/// [`bounds_within_limit_or`] with room for `work` objects and subpaths.
+fn bounds_within_or(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    mut work: usize,
+    measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>,
+    past: impl FnOnce() -> Option<Rect>,
+) -> Option<Rect> {
     if !crate::effects::holds_copying_effects(n) {
         return measure(symbols, n);
     }
     // A measure that is cut short must not stay in `symbols`.
     let own = symbols.unmeasured();
     let measured = vectorcraft_doc::live::with_inner_placement_work(&mut work, || (crate::effects::measuring_effects(|| measure(&own, n)), 0));
-    measured.map_or_else(|| n.visual_bounds_with(symbols), |(bounds, _)| bounds)
+    measured.map_or_else(past, |(bounds, _)| bounds)
 }
 
 /// The bounds an image or a picture of all that `n` paints is sized by: [`painted_bounds`], or for art
@@ -645,5 +694,36 @@ mod tests {
         assert_eq!(bounds_within(&symbols, &group, 1000, drawn_bounds_with), Some(whole));
         assert_eq!(bounds_within(&symbols, &group, 5, drawn_bounds_with), Some(without));
         assert_eq!(bounds_within(&symbols, &plain, 0, drawn_bounds_with), drawn_bounds_with(&symbols, &plain), "no copies, no limit");
+    }
+
+    /// The same group with a wide brush on its own stroke: past the room for its copies, its painted
+    /// bounds leave them out and still hold the brush art of the square.
+    #[test]
+    fn painted_bounds_past_the_limit_leave_room_for_brush_art() {
+        let mut d = Document::new(200.0, 200.0);
+        let nib = vectorcraft_brush::Calligraphic { roundness: 100.0, size: 100.0, ..Default::default() };
+        vectorcraft_brush::store(
+            &mut d,
+            &[vectorcraft_brush::Brush { name: "Wide nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) }],
+        );
+        let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.brush = Some("Wide nib".into());
+        group.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        group.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 1000, "copies": 9}), visible: true }];
+        let symbols = d.symbol_boxes();
+        let whole = painted_bounds_within(&symbols, &group, 100_000).unwrap();
+        assert!(whole.x1 > 9050.0, "{whole:?}");
+        let past = painted_bounds_within(&symbols, &group, 5).unwrap();
+        assert!(past.x1 < 1000.0, "the copies are left out: {past:?}");
+        assert!(past.contains_rect(Rect::new(-50.0, -50.0, 60.0, 60.0)), "{past:?}");
+
+        // A clipping path keeps the brush art of the other members inside it.
+        let effects = std::mem::take(&mut group.appearance.effects);
+        let frame = Node::path(NodeId(3), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let mut clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(frame), Arc::new(group)], clip: true });
+        clipped.appearance.effects = effects;
+        assert_eq!(painted_bounds_within(&symbols, &clipped, 5), clipped.visual_bounds_with(&symbols));
     }
 }

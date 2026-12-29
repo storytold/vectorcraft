@@ -1932,7 +1932,8 @@ mod tests {
             s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
             let reached_x = if blurred { 105 } else { 90 };
             s.execute("artboard.new", &json!({"x": reached_x, "y": 10, "width": 5, "height": 10})).unwrap();
-            s.execute("artboard.new", &json!({"x": 90, "y": 84, "width": 5, "height": 10})).unwrap();
+            // The blur narrows the gap between the members' brush art from 67..103 to 79..91.
+            s.execute("artboard.new", &json!({"x": 90, "y": 80, "width": 5, "height": 10})).unwrap();
             s.edit("Container with two brushed members", |d, _| {
                 let members = [15.0, 155.0].map(|y| {
                     let path = craft_geom::shapes::line((50.0, y - 2.0).into(), (50.0, y + 2.0).into());
