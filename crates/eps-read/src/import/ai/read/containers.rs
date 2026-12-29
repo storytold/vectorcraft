@@ -4813,7 +4813,10 @@ impl<'a> Reader<'a> {
         // A live blend has one set of text wrap options, and type wraps around its bounds: steps with
         // several, or with some on a part of them, stay as drawn, and so do those that can't wait for the
         // type below them, which may wrap around the outline of each.
-        let live = record.and_then(|record| {
+        // Steps that an asset lists or a variable is bound to stay too.
+        let referenced = !self.referenced.is_empty()
+            && steps.children().into_iter().flatten().any(|step| crate::import::ai::blend::any_node(step, &|n| self.referenced.contains(&n.id)));
+        let live = record.filter(|_| !referenced).and_then(|record| {
             let wrap = if crate::import::ai::blend::has_wrap_options(&steps) {
                 if type_below {
                     return None;
@@ -4937,8 +4940,10 @@ impl<'a> Reader<'a> {
             return false;
         }
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return false };
-        let wraps = self.type_in_layer && crate::import::ai::blend::has_wrap_options(steps);
-        if !wraps && !self.blend_art.holds_type(edit) {
+        // The blend's own dictionary, and that of a group around it, come after the record: their options
+        // aren't the steps'.
+        let wrapped_steps = crate::import::ai::blend::has_wrap_options(steps);
+        if !(self.type_in_layer && wrapped_steps) && !self.blend_art.holds_type(edit) {
             return false;
         }
         let mut look_type = false;
@@ -4963,7 +4968,7 @@ impl<'a> Reader<'a> {
             own.visible = false;
             f.wraps.forget(at);
             self.blend_art.waits.insert(drawn, edit);
-            self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots });
+            self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots, wrapped_steps });
             return true;
         }
         false

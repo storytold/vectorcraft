@@ -180,6 +180,9 @@ pub struct NodeExtras {
     /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
     /// Documents do not save this flag.
     pub compact_unlinked_mask: bool,
+    /// During AI import, this group is the drawn steps of a blend that waits to become live, and these are
+    /// the bounds of the live blend. Area type keeps out of them. Documents do not save them.
+    pub blend_box: Option<Rect>,
     /// During AI import, the id that the linked image of a placed file was read under. Copies keep it, also
     /// those with ids of their own, so what the import knows of the placed file goes for them too.
     /// Documents do not save it.
@@ -478,6 +481,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     expanded_mesh_session: None,
     mask: None,
     compact_unlinked_mask: false,
+    blend_box: None,
     placed_image: None,
     trace: None,
     wrap: None,

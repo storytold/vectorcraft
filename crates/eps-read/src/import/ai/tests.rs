@@ -22478,6 +22478,39 @@ fn a_live_blend_takes_the_text_wrap_options_of_its_drawn_steps() {
     }
 }
 
+/// Text wrap options that come after a blend's record, its own or those of a group around it, leave the
+/// blend live above type, without waiting for the kind of that type. A blend of type waits for its own
+/// type, and only options on its drawn steps before the record count as those of the steps.
+#[test]
+fn a_blend_with_text_wrap_options_of_its_own_is_live_above_type() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let options = wrap_dictionary(&["9 /Real (AI11TextWrapOffset) ,"]);
+    let typed = blend.replacen(&square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &commented(&slot_object(1)), 1);
+    for (what, blend, own, steps) in [("paths", &blend, vec![], vec![true]), ("type", &typed, vec![false], vec![true])] {
+        for (of, art, expected) in [
+            ("the blend", format!("{blend}{options}"), own.clone()),
+            ("a group", format!("u\n{blend}U\n{options}"), own),
+            ("the steps", blend.replacen("\nU\n", &format!("\nU\n{options}"), 1), steps),
+        ] {
+            let r = read_ok(&layer(&(slot_object(0) + &art)));
+            let wrapped: Vec<bool> = r.typed_blends.blends.iter().map(|b| b.wrapped_steps).collect();
+            assert_eq!(wrapped, expected, "a blend of {what}, options of {of}");
+        }
+    }
+    for (what, art, own) in [("the blend", format!("{blend}{options}"), Some(9.0)), ("a group", format!("u\n{blend}U\n{options}"), None)] {
+        let r = read_ok(&layer(&(slot_object(0) + &art)));
+        assert!(r.typed_blends.is_empty(), "options of {what}");
+        let mut found = vec![];
+        r.doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Blend { .. }) || wrap_of(n).is_some() {
+                found.push((matches!(n.kind, NodeKind::Blend { .. }), wrap_of(n).map(|w| w.offset)));
+            }
+        });
+        let expected = if own.is_some() { vec![(true, own)] } else { vec![(false, Some(9.0)), (true, None)] };
+        assert_eq!(found, expected, "options of {what}");
+    }
+}
+
 /// A blend that is a key object of another keeps its drawn steps where they have text wrap options and
 /// type is below, since only the outer blend can wait for the type. It is live, with its options, where
 /// no type is below, and without options. The outer blend is live either way.
@@ -25483,6 +25516,49 @@ fn drawn_steps_put_back_keep_wrap_on_its_original_objects() {
         assert_eq!(wrap_of(steps), wrap.filter(|_| group_wrap));
         assert!(steps.children().unwrap().iter().all(|step| wrap_of(step) == wrap.filter(|_| !group_wrap)));
     }
+
+    // Options in the blend's own dictionary, after its record, stay on the group beside those of the steps.
+    let body = blend.replace("\nf\n", &format!("\nf\n{options}")) + &wrap_dictionary(&["9 /Real (AI11TextWrapOffset) ,"]);
+    let mut s = read_ok(&layer(&body));
+    assert_eq!(wrap_of(&art(&s.doc)[0]).map(|w| w.offset), Some(9.0));
+    ready_blends(&mut s, 10.0, false);
+    let steps = &art(&s.doc)[0];
+    assert!(matches!(steps.kind, NodeKind::Group { .. }));
+    assert_eq!(wrap_of(steps).map(|w| w.offset), Some(9.0));
+    assert!(steps.children().unwrap().iter().all(|step| wrap_of(step).map(|w| w.offset) == Some(3.0)));
+}
+
+/// A blend of paths keeps its drawn steps when an Asset Export asset lists one of them or a variable is
+/// bound to it. One that lists or binds another object leaves the blend live.
+#[test]
+fn a_blend_with_a_step_in_an_asset_or_variable_keeps_its_steps() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let options = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    let wrapped = blend.replace("\nf\n", &format!("\nf\n{options}"));
+    let attributes =
+        [("trait", XmlValue::Str("visibility")), ("varName", XmlValue::Unicode("Shown")), ("docRef", XmlValue::Raw("/XMLUIDREF : (one) ;"))];
+    let declared = xml_node(1, "variable", XmlValue::Str(""), &attributes, &[]);
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &[declared])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let other = format!("{RED}{}f\n", rect_path(200.0, 0.0, 210.0, 10.0));
+    for (what, record, tag) in [("asset", asset_record(&[("1", "Asset 1", &[2])]), art_id(2)), ("variable", library, named("one"))] {
+        for (blend, wraps) in [(&blend, false), (&wrapped, true)] {
+            for on_step in [true, false] {
+                let what = format!("{what}, wraps {wraps}, on a step {on_step}");
+                let body = if on_step { blend.replacen("\nf\n", &format!("\nf\n{tag}"), 1) + &other } else { format!("{blend}{other}{tag}") };
+                let s = read_ok(&format!("{record}{}", layer(&body)));
+                let objects = art(&s.doc);
+                assert_eq!(objects.len(), 2, "{what}: {objects:?}");
+                assert_eq!(matches!(objects[0].kind, NodeKind::Blend { .. }), !on_step, "{what}");
+                assert_eq!(s.warnings.iter().any(|w| w == super::blend::DRAWN), on_step, "{what}: {:?}", s.warnings);
+                let step = objects[0].children().and_then(|steps| steps.first()).map(|n| n.id);
+                let held = if on_step { step } else { Some(objects[1].id) };
+                let found = s.doc.assets.first().and_then(|a| a.nodes.first().copied()).or_else(|| s.xml_ids.get("one").copied().flatten());
+                assert_eq!(found, held, "{what}");
+            }
+        }
+    }
 }
 
 /// On a large canvas (`%AI24_LargeCanvasScale: 10`), a record's distance is at the art's written
@@ -25545,8 +25621,9 @@ fn a_blend_on_a_large_canvas_is_live_where_its_steps_stay_as_many() {
 }
 
 /// The drawn steps that a live blend becomes again are linked as the document's other objects are: to
-/// a global color under the free name it took (the palette's gradient `Sky` has its own), to a listed
-/// graphic style and to an Asset Export asset.
+/// a global color under the free name it took (the palette's gradient `Sky` has its own) and to a listed
+/// graphic style. A step that an Asset Export asset lists keeps the blend as its drawn steps, and they
+/// have these links and the asset.
 #[test]
 fn drawn_steps_put_back_keep_their_links() {
     let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
@@ -25555,20 +25632,26 @@ fn drawn_steps_put_back_keep_their_links() {
     assert_eq!((near.matches(&red).count(), near.matches(&blue).count()), (1, 1), "the first and the last step");
     let sky = red.replacen("0 0 0 0 1 0 0 Xa", "0 0 0 0 1 0 0 (Sky) 0 1 Xk", 1);
     let styled = format!("0 Ae\nu\n{blue}U\n{}1 (Blue) XW\n", square(20.0, 40.0, 20.0, [0.0, 0.0, 1.0], true));
-    let near = near.replacen(&red, &format!("{sky}{}", art_id(2)), 1).replacen(&blue, &styled, 1);
     let gradient = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
     let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Sky)\nPc\nPB\n%AI5_EndPalette\n";
     let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Blue"]);
-    let mut s = read_ok(&format!("{gradient}{palette}{styles}{}{}", asset_record(&[("1", "Step", &[2])]), layer(&near)));
-    let blend = art(&s.doc).into_iter().next().expect("an object");
-    assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
-    assert!(put_back(&s.drawn_steps, &mut s.doc.layers, 10.0, false));
-    let back = art(&s.doc).into_iter().next().expect("an object");
-    let steps = back.children().expect("the drawn steps");
-    let (first, last) = (steps.first().expect("the first step"), steps.last().expect("the last step"));
-    assert!(matches!(fill(first), Paint::Solid { swatch: Some(link), .. } if link == "Sky 2"), "{:?}", fill(first));
-    assert_eq!(last.extras().graphic_style, Some(1), "{last:#?}");
-    assert_eq!(s.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![first.id]]);
+    for exported in [false, true] {
+        let (asset, tag) = if exported { (asset_record(&[("1", "Step", &[2])]), art_id(2)) } else { Default::default() };
+        let near = near.replacen(&red, &format!("{sky}{tag}"), 1).replacen(&blue, &styled, 1);
+        let mut s = read_ok(&format!("{gradient}{palette}{styles}{asset}{}", layer(&near)));
+        let blend = art(&s.doc).into_iter().next().expect("an object");
+        assert_eq!(matches!(blend.kind, NodeKind::Blend { .. }), !exported, "exported {exported}: {:?}", s.warnings);
+        if !exported {
+            assert!(put_back(&s.drawn_steps, &mut s.doc.layers, 10.0, false));
+        }
+        let back = art(&s.doc).into_iter().next().expect("an object");
+        let steps = back.children().expect("the drawn steps");
+        let (first, last) = (steps.first().expect("the first step"), steps.last().expect("the last step"));
+        assert!(matches!(fill(first), Paint::Solid { swatch: Some(link), .. } if link == "Sky 2"), "exported {exported}: {:?}", fill(first));
+        assert_eq!(last.extras().graphic_style, Some(1), "exported {exported}: {last:#?}");
+        let listed = if exported { vec![vec![first.id]] } else { vec![] };
+        assert_eq!(s.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), listed, "exported {exported}");
+    }
 }
 
 /// The scale a file opens at decides which blends stay live, not the one it declares: at the size it

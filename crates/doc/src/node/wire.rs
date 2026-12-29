@@ -686,6 +686,7 @@ impl From<NodeWire> for Node {
             expanded_mesh_session: None,
             mask: w.mask,
             compact_unlinked_mask: false,
+            blend_box: None,
             placed_image: None,
             trace: w.trace,
             wrap: w.wrap,
