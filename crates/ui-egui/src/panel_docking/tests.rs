@@ -1886,6 +1886,127 @@ fn add_stroke_to_new_float(h: &mut Harness) {
     assert_eq!(window_of(&h.layout(), "imageTrace").len(), 2);
 }
 
+/// A command that would open a panel with no content is an error and leaves the layout as it was: an id the app does not
+/// know, a toolbar or torn-off tool group that is gone, and a panel plug-in that is not installed. Every action that can
+/// open a panel is refused, and so are the other docking commands.
+#[test]
+fn a_command_does_not_open_a_panel_without_content() {
+    let mut h = Harness::new();
+    let before = h.layout();
+    let rect = Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, 300.0));
+    for (panel, error) in [
+        ("nope", "unknown panel `nope`"),
+        ("toolbar:99", "unknown panel `toolbar:99`"),
+        ("strip:99:pen", "unknown panel `strip:99:pen`"),
+        ("strip:tools:nope", "unknown panel `strip:tools:nope`"),
+        ("plugin:test.ui.missing", "no plug-in `test.ui.missing` (see plugin.list)"),
+    ] {
+        let id = || panel.to_owned();
+        for action in [
+            Action::open(id(), None),
+            Action::open(id(), Some("layers".to_owned())),
+            Action::open_at(id(), "layers".to_owned(), DockPlacement::tab(None)),
+            Action::float(id(), rect),
+        ] {
+            for command in ["window.panel.layout", "ui.dock"] {
+                assert_eq!(h.app.run(command, json!({"action": action})).unwrap_err(), error, "{command} {action:?}");
+                assert_eq!(h.layout(), before, "{command} {action:?} changed nothing");
+            }
+        }
+        for command in ["window.panel.activate", "window.panel.float", "window.panel.dock", "window.panel.move"] {
+            let refused = h.app.run(command, json!({"panel": panel, "anchor": "layers"})).unwrap_err();
+            let error = if panel == "nope" { "panel must name a registered panel" } else { error };
+            assert_eq!(refused, error, "{command} {panel}");
+            assert_eq!(h.layout(), before, "{command} {panel} changed nothing");
+        }
+    }
+}
+
+/// A panel that the layout holds is not opened by a command, so one whose toolbar has gone still floats and closes.
+#[test]
+fn a_panel_without_content_that_is_open_still_floats_and_closes() {
+    let gone = "toolbar:99".to_owned();
+    let mut h = Harness::new();
+    let mut layout = h.layout();
+    layout.apply(Action::float(gone.clone(), Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, 300.0)))).unwrap();
+    h.set_layout(layout);
+    let moved = Rect::from_min_size(pos2(400.0, 300.0), vec2(260.0, 300.0));
+    h.app.run("window.panel.layout", json!({"action": Action::float(gone.clone(), moved)})).unwrap();
+    assert_eq!(floating_window(&h.layout(), &gone).map(|window| window.rect.min), Some(moved.min));
+    h.app.run("window.panel.close", json!({"panel": gone})).unwrap();
+    assert!(!h.layout().contains(&gone));
+}
+
+/// `ui.dock`'s `move` refuses a `zone` that is not a string and leaves the layout as it was; without one the panel joins
+/// the target's group.
+#[test]
+fn ui_dock_refuses_a_zone_that_is_not_a_string() {
+    let mut h = Harness::new();
+    let before = h.layout();
+    let to = |zone: Value| json!({"operation": "move", "panel": "swatches", "target": "layers", "zone": zone});
+    assert_eq!(h.app.run("ui.dock", to(json!(42))).unwrap_err(), "zone must be a string, not `42`");
+    assert_eq!(h.layout(), before);
+    h.app.run("ui.dock", to(Value::Null)).unwrap();
+    assert!(mates(&h.layout(), "layers").contains(&"swatches".to_owned()));
+}
+
+/// Floating dock operations reject a rect whose width overflows `f32`.
+#[test]
+fn ui_dock_refuses_a_rect_with_an_overflowing_width() {
+    let mut h = Harness::new();
+    for operation in ["float", "moveFloating"] {
+        if operation == "moveFloating" {
+            h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+        }
+        let before = h.layout();
+        let params = json!({"operation": operation, "panel": "swatches", "rect": [200.0, 100.0, 1e40, 300.0]});
+        let error = h.app.run("ui.dock", params).unwrap_err();
+        assert!(error.contains("rect"), "{operation}: {error}");
+        assert_eq!(h.layout(), before, "{operation}");
+    }
+}
+
+/// An uppercase center zone honors the requested tab order.
+#[test]
+fn ui_dock_moves_before_a_tab_with_an_uppercase_center_zone() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.move", json!({"panel": "stroke", "anchor": "layers"})).unwrap();
+    let params = json!({"operation": "move", "panel": "swatches", "target": "stroke", "zone": "CENTER", "before": "layers"});
+    h.app.run("ui.dock", params).unwrap();
+    assert!(mates(&h.layout(), "stroke").windows(2).any(|tabs| tabs == ["swatches", "layers"]));
+}
+
+/// A center move with a null `before` puts the panel where the move without `before` puts it.
+#[test]
+fn ui_dock_treats_a_null_before_as_omitted_for_center_moves() {
+    let mut omitted = Harness::new();
+    let mut explicit_null = Harness::new();
+    let mut params = json!({"operation": "move", "panel": "swatches", "target": "layers", "zone": "center"});
+    omitted.app.run("ui.dock", params.clone()).unwrap();
+    params["before"] = Value::Null;
+    explicit_null.app.run("ui.dock", params).unwrap();
+    assert_eq!(explicit_null.layout(), omitted.layout());
+}
+
+/// A custom toolbar strip cannot reopen after its group shrinks to one tool.
+#[test]
+fn window_panel_float_refuses_a_custom_toolbar_strip_with_one_tool() {
+    let mut h = Harness::new();
+    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    h.app.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
+    h.app.run("toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
+    let owner = Owner::Toolbar(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar Mine").id);
+    let strip = crate::toolbar::strip_id(&owner, "artboard");
+    h.app.run("window.floatTools", json!({"tool": "artboard", "floating": true, "toolbar": "Mine"})).unwrap();
+    assert!(h.layout().contains(&strip));
+    h.app.run("toolbar.removeTool", json!({"tool": "slice", "toolbar": "Mine"})).unwrap();
+
+    let before = h.layout();
+    assert!(!before.contains(&strip));
+    assert_eq!(h.app.run("window.panel.float", json!({"panel": strip})).unwrap_err(), format!("unknown panel `{strip}`"));
+    assert_eq!(h.layout(), before);
+}
+
 /// A new window that another panel joins before it is drawn keeps its height when that panel closes: a command can have
 /// given the shared window that height through either tab.
 #[test]

@@ -1244,7 +1244,10 @@ impl Writer<'_> {
         } else {
             let (rgba, cols, rows, mask_dependent) = if freeform {
                 let points = g.freeform_on(b);
-                let mask_dependent = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && points.shared_model() == Some(Model::Lab);
+                // A CMYK document draws its art in inks, but not in a mask. CMYK points show the same in
+                // both on the painted box; past it, the cells at its edge mix in inks or in screen colors.
+                let mask_dependent =
+                    self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && (points.shared_model() != Some(Model::Cmyk) || cover != b);
                 let in_inks = mask_dependent && !self.canvas_space.in_mask;
                 let least = self.drawn_axis_scales();
                 let (rgba, cols, rows, covered) = freeform_pixels(&points, b, cover, self.canvas_placement(), least, in_inks);
@@ -1877,9 +1880,9 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// [`MAX_FREEFORM_PX`], that many larger pixels span `cover` along that axis.
 /// The canvas's grid sets the colors past the box. Those colors extend from the centers of its
 /// edge cells, whose size depends on the area `placed` gives `b`. When `in_inks` is true, the
-/// canvas can sample Lab points in larger cells ([`Freeform::page_grid`]).
+/// colors show in the inks they separate into ([`vectorcraft_doc::inks::freeform_pixels`]).
 fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, least: [f64; 2], in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
-    use vectorcraft_color::freeform::{PAGE_PX, grid_size, spread_scale};
+    use vectorcraft_color::freeform::{PAGE_PX, grid_size};
     let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), PAGE_PX * w.max(h));
     // An enlarged size has the most cells along its longer side only: the other keeps its own.
     let sizes = [[1.0; 2], axis_scales(placed), least].map(|[x, y]| grid(b.width() * x.max(1.0), b.height() * y.max(1.0)));
@@ -1897,11 +1900,8 @@ fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, leas
     let (cols, x0, x1) = along(cols, cell_w, (b.x0, b.x1), (cover.x0, cover.x1));
     let (rows, y0, y1) = along(rows, cell_h, (b.y0, b.y1), (cover.y0, cover.y1));
     let cover = Rect::new(x0, y0, x1, y1);
-    let canvas = points.page_grid(b, placed.determinant().abs().sqrt(), in_inks);
-    let field = points.model_field(spread_scale(b)).padded(b, canvas);
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let rgba = field.display_grid(cover, cols, rows).flat_map(|([red, green, blue], a)| [q(red), q(green), q(blue), q(a)]).collect();
-    (rgba, cols, rows, cover)
+    let scale = placed.determinant().abs().sqrt();
+    (vectorcraft_doc::inks::freeform_pixels(points, b, scale, cover, (cols, rows), in_inks), cols, rows, cover)
 }
 
 /// Wedges a conic gradient with opaque stops is written as: one a degree.
