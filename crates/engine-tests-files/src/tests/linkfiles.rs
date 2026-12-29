@@ -477,6 +477,27 @@ fn a_copy_folder_that_may_only_be_read_is_searched_past_a_link_that_leads_out() 
     assert_eq!((&r["copied"], &r["kept"]), (&json!([]), &json!([{"from": found, "to": numbered}])));
 }
 
+/// A `maxSeconds` outside 1 to 600, or one that is no number, is refused and starts no search.
+#[test]
+fn a_search_time_outside_its_range_is_refused() {
+    let (_dir, root) = folder("seconds");
+    let mut s = session_for(&root);
+    write(&root.join("orig/a.png"), &png(4, 4, RED));
+    placed(&mut s, &root.join("orig/a.png"));
+    std::fs::remove_file(root.join("orig/a.png")).unwrap();
+    for command in ["links.findFiles", "text.findFontFiles"] {
+        for seconds in [json!(0), json!(601), json!(-5), json!("5"), json!(null)] {
+            let error = s.execute(command, &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+            assert!(error.contains("`maxSeconds`"), "{command} {seconds}: {error}");
+        }
+    }
+    assert_eq!(s.execute("links.findFiles", &json!({})).unwrap()["state"], "idle", "no search started");
+    for seconds in [1, 600] {
+        s.execute("links.findFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap();
+        assert_ne!(finished(&mut s)["state"], "searching");
+    }
+}
+
 #[test]
 fn junk_search_params_never_fail_internally() {
     let (_dir, root) = folder("junk");
@@ -521,5 +542,6 @@ fn junk_search_params_never_fail_internally() {
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
-    assert!(started > 30, "only {started} searches started");
+    // None of the junk values is a time from 1 to 600 seconds, so only the other params start a search.
+    assert!(started > 20, "only {started} searches started");
 }

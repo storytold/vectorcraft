@@ -440,10 +440,11 @@ fn a_spot_ink_with_a_shortened_name_keeps_its_lab_or_rgb_alternate() {
     }
 }
 
-/// The middle of a gradient between two amounts of black ink stays black ink alone when its
-/// midpoint is moved, also when a stop with other inks follows the grays.
+/// The middle of a gradient between two colors in inks has half of each one's inks when its midpoint is
+/// moved, as it has in the center: black ink alone between two blacks, also when a stop with other inks
+/// follows the grays.
 #[test]
-fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
+fn a_moved_midpoint_between_inks_mixes_the_inks() {
     let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
     let moved = |a| GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) };
     let to_half = "/C0[0 0 0 0]/C1[0 0 0 0.5]";
@@ -454,11 +455,43 @@ fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
             vec![moved(Color::gray(0.0)), GradientStop::new(0.5, Color::gray(1.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))],
             [to_half, "/C0[0 0 0 1]/C1[1 0 0 0]"],
         ),
+        (
+            vec![moved(Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))],
+            ["/C0[1 0 0 0]/C1[0.5 0 0.5 0]", "/C0[0.5 0 0.5 0]/C1[0 0 1 0]"],
+        ),
+        (
+            vec![moved(Color::gray(1.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))],
+            ["/C0[0 0 0 1]/C1[0.5 0 0 0.5]", "/C0[0.5 0 0 0.5]/C1[1 0 0 0]"],
+        ),
     ] {
         let text = gold_gradient_pdf(stops.clone(), false);
         for ramp in ramps {
             assert!(text.contains(ramp), "{stops:?}: no {ramp} in {text}");
         }
+    }
+}
+
+/// In an RGB document, a moved midpoint between two CMYK colors mixes their inks, as a centered one does. Between a
+/// gray and a CMYK color it is the display mix, as on the canvas: the gradient is written in RGB there.
+#[test]
+fn a_moved_midpoint_in_an_rgb_document_mixes_as_a_centered_one() {
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let file = |a: Color, b: Color| {
+        let mut d = gold_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)], false);
+        d.color_mode = ColorMode::Rgb;
+        String::from_utf8_lossy(&pdf(&d, json!({})).bytes).into_owned()
+    };
+    let text = file(cyan, Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    assert!(text.contains("/C0[1 0 0 0]/C1[0.5 0 0.5 0]"), "{text}");
+    let text = file(Color::gray(1.0), cyan);
+    let end = |key: &str, at: usize| -> Vec<f32> {
+        let list = text.split(key).nth(at).unwrap().split(']').next().unwrap();
+        list.split(' ').map(|v| v.parse().unwrap()).collect()
+    };
+    let (black, middle, blue) = (end("/C0[", 1), end("/C1[", 1), end("/C1[", 2));
+    assert_eq!([&black, &middle, &blue].map(Vec::len), [3; 3], "red, green and blue: {text}");
+    for i in 0..3 {
+        assert!((middle[i] - (black[i] + blue[i]) / 2.0).abs() < 0.01, "{black:?}, {middle:?}, {blue:?}");
     }
 }
 
@@ -704,6 +737,32 @@ fn straightened_midpoints_between_repeated_inks_are_reported() {
             assert_eq!(r.warnings.iter().any(|w| w.contains("Smooth midpoints")), reported, "{what} {repeats}: {:?}", r.warnings);
         }
     }
+}
+
+/// With more Smooth midpoints than are drawn on their curves, a repeating gradient between a gray and a CMYK color
+/// has stops on the curves. In a CMYK document they hold the two colors' inks, as the canvas shows them.
+#[test]
+fn the_repeated_curves_between_a_gray_and_cyan_hold_their_inks() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::gray(1.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 3.0, color) }
+    };
+    let g = Gradient {
+        midpoints: vectorcraft_color::MidpointCurve::Smooth,
+        spread: vectorcraft_color::GradientSpread::Repeat,
+        repeats: 100,
+        ..Gradient::new(GradientKind::Linear, (0..4).map(stop).collect())
+    };
+    let text = String::from_utf8_lossy(&export(&gold_doc(g), &PdfOptions::uncompressed()).unwrap()).into_owned();
+    let inks: Vec<Vec<f32>> = text
+        .split("/C0[")
+        .skip(1)
+        .map(|f| f.split(']').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect())
+        .filter(|v: &Vec<f32>| v.len() == 4)
+        .collect();
+    assert!(inks.iter().filter(|v| v[0] > 0.1 && v[3] > 0.1).count() > 2, "stops between the colors: {inks:?}");
+    let odd: Vec<_> = inks.iter().filter(|v| (v[0] + v[3] - 1.0).abs() > 0.01 || v[1].max(v[2]) > 0.01).collect();
+    assert!(odd.is_empty(), "other inks: {odd:?}");
 }
 
 /// A gradient that repeats so often that its runs have no room for every stop along the curves of

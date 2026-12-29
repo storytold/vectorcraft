@@ -1009,6 +1009,9 @@ pub(super) struct Builder<'p> {
     /// filled with a pattern ([`Builder::fill_stencil`]), and the color key, the explicit mask or, under
     /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity.
     pub(super) stencil_masks: HashSet<NodeId>,
+    /// The knockout groups that stay one element of the knockout group round them for their blend mode
+    /// ([`Builder::keep_mixed_blends`]).
+    pub(super) whole_blends: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) scans_repeatable: bool,

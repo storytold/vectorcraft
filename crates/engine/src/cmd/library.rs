@@ -1590,7 +1590,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_NAME).to_string();
+    let name = super::trimmed_param(p, "name", "library.create")?.unwrap_or(DEFAULT_NAME).to_string();
     let id = s.libraries.create(&name)?;
     Ok(json!({ "id": id, "name": name }))
 }
@@ -1624,7 +1624,7 @@ fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.add";
     let kind = Kind::of(p, C)?;
-    let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let given = super::trimmed_param(p, "name", C)?.map(str::to_string);
     // Read what is added before a library is made for it, so a failure makes none. A `swatch` that is
     // neither a string nor null is an error for every kind.
     let swatch = super::paint::swatch_name(p, C)?;
@@ -2489,7 +2489,7 @@ fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value, 
 
 /// The `to` param of `library.use`: whether the item paints the stroke (default: the kind's).
 fn to_stroke(p: &Value, kind: Kind) -> Result<bool> {
-    match str_param(p, "to") {
+    match super::text_param(p, "to", "library.use")? {
         Some("fill") => Ok(false),
         Some("stroke") => Ok(true),
         Some(_) => Err(bad("library.use", "to must be fill or stroke")),
@@ -3033,11 +3033,13 @@ fn unlink_missing_swatches(doc: &vectorcraft_doc::Document, attrs: &mut Map<Stri
     }
 }
 
-/// `p`'s `name`, trimmed and clipped, else `default`.
-fn name_param(p: &Value, default: &str) -> String {
-    let mut name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(default).to_string();
-    clip(&mut name);
-    name
+/// The `name` that `p` gives command `cmd`, trimmed and clipped, or `None` when it is left out or blank.
+fn name_param(p: &Value, cmd: &str) -> Result<Option<String>> {
+    Ok(super::trimmed_param(p, "name", cmd)?.map(|name| {
+        let mut name = name.to_string();
+        clip(&mut name);
+        name
+    }))
 }
 
 /// `p`'s `group`.
@@ -3080,7 +3082,7 @@ fn item_or_items<'a>(p: &'a Value, cmd: &str) -> Result<Vec<(ItemKind, &'a str)>
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.createGroup";
     let id = library_id(s, p, C)?;
-    let base = name_param(p, "Group");
+    let base = name_param(p, C)?.unwrap_or_else(|| "Group".to_string());
     let wanted = items_param(p, C)?;
     let name = s.libraries.change(&id, |lib| {
         if lib.groups.len() >= MAX_GROUPS {
@@ -3101,10 +3103,7 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.renameGroup";
     let id = library_id(s, p, C)?;
     let group = group_param(p, C)?;
-    if str_param(p, "name").is_none_or(|n| n.trim().is_empty()) {
-        return Err(bad(C, "missing `name`"));
-    }
-    let name = name_param(p, "");
+    let name = name_param(p, C)?.ok_or_else(|| bad(C, "missing `name`"))?;
     s.libraries.change(&id, |lib| {
         let i = group_at(lib, group, C)?;
         if lib.group_position(&name).is_some_and(|j| j != i) {
@@ -3238,6 +3237,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.import";
+    let name = super::trimmed_param(p, "name", C)?;
     let too_big = || bad(C, library_read_refusal());
     let bytes: std::borrow::Cow<[u8]> = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => {
@@ -3267,7 +3267,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut lib: Library = serde_json::from_value(v).map_err(|e| not_library(e.to_string()))?;
     lib.sanitize();
-    let base = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(lib.name.trim()).to_string();
+    let base = name.unwrap_or(lib.name.trim()).to_string();
     let base = if base.is_empty() { "Library".to_string() } else { base };
     let taken = |n: &str| s.libraries.all().iter().any(|(_, l)| l.name.to_lowercase() == n.to_lowercase());
     let suffixes = std::iter::once(String::new()).chain((2..).map(|n| format!(" ({n})")));

@@ -125,6 +125,48 @@ fn a_placed_file_with_the_documents_brushes_adds_none() {
     assert!(matches!(carry_placed_brushes(&doc, false), std::borrow::Cow::Borrowed(_)));
 }
 
+/// The art of a carried brush names the symbol of its file, not the document's own symbol under the
+/// name that the file's would have. Only the read that the document keeps has the file here, and it is
+/// out of reach again once the brushes are found.
+#[test]
+fn a_carried_brush_names_the_symbols_of_its_file() {
+    use vectorcraft_doc::Symbol;
+
+    let symbol = |name: &str, width: f64| Symbol { name: name.into(), art: Arc::new(rect_art(width, 4.0)), dynamic: false };
+    let mut source = Document::new(100.0, 20.0);
+    source.symbols.push(symbol("Star", 4.0));
+    let art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Star".into(), xf: Affine::IDENTITY });
+    store(&mut source, &[Brush { name: "Stars".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let line = brushed(&mut source, "Stars");
+
+    let frame = Rect::new(0.0, 0.0, 100.0, 20.0);
+    let placed = PlacedDocument {
+        link: LinkInfo::new("placed-libraries.vectorcraft"),
+        key: "carry-numbered".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"carry-numbered".to_vec());
+    let mut doc = Document::new(100.0, 100.0);
+    doc.symbols.push(symbol("placed:carry-numbered/Star", 8.0));
+    doc.keep_placed_read(&placed, blob.bytes.clone(), (source, Node::group(NodeId(0), vec![Arc::new(line)]), frame));
+    doc.images.insert(placed.key.clone(), blob);
+    let node = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    doc.insert(doc.default_layer(), usize::MAX, node).unwrap();
+
+    let carried = carry_placed_brushes(&doc, false);
+    let brush = find(&carried, "Stars").expect("the brush of the file");
+    let mut used = vec![];
+    for art in brush.art() {
+        art.walk(&mut |n| used.extend(if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.clone()) } else { None }));
+    }
+    assert_eq!(used, ["placed:carry-numbered~2/Star"]);
+}
+
 /// Under its new name a brush draws a path at the same coordinates with the random values it has in
 /// its file.
 #[test]
