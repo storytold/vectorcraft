@@ -16601,8 +16601,8 @@ With `ids`, as with a selection, Join takes every open subpath of each path: `pa
 one path to one another, the nearest ends first, and closes the path when it has a single open subpath. A single join can
 include up to 20,000 open subpaths. `ends` needs exactly two subpaths to join: the two that `subpaths` names, or the only
 two open ones. `subpaths: [i, j]` needs `ids`, and without them is an error. It joins only those two, both of one path or one of each of two paths, and `path.join {ids: [a], subpaths: [i, i]}` closes one subpath.
-Every path in the `ids` of `path.join` and `path.averageJoin` must have an open subpath and be listed once, while both
-skip the closed paths of a selection. Only `path.join` takes one path twice, with `subpaths`: `ids: [a, a]` joins two subpaths of it.
+Every path in the `ids` of `path.join` and `path.averageJoin` must have an open subpath and be listed once (a
+compound path and its open member count as the same path), while both skip the closed paths of a selection. Only `path.join` takes one path twice, with `subpaths`: `ids: [a, a]` joins two subpaths of it.
 A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
 the IDs of the paths themselves.
 Join and Average & Join (`path.averageJoin`) keep the first of the open paths they join, with its ID and appearance. When one of the others is
@@ -16617,8 +16617,8 @@ For the Pen's join (drawing on from one open path, a click on another's end make
 `drawing: true`. With two `ids` and `subpaths`, this refits current gradient swatches already fitted to the path
 that is kept onto the joined path. `drawing` is a boolean that defaults to `false`. `path.averageJoin {to: "corner"|"smooth", ids?}`
 (Average & Join, Cmd+Alt+Shift+J) moves two ends to their midpoint and joins them there, the joined anchor a corner or a smooth point, in one
-undo step: without `ids`, two direct-selected anchors, which must be open path ends; with `ids`, or with no anchor direct-selected, the nearest ends of the two open paths in `ids` or the
-selection (both ends of one, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless `ids` is left out and the ends are direct-selected. Anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
+undo step: without `ids`, two direct-selected anchors, which must be open path ends; with `ids`, or with no anchor direct-selected, the nearest ends of the two open subpaths of the paths in `ids` or the
+selection (both ends of a single one, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless `ids` is left out and the ends are direct-selected. Anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
 `path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools); with `to: "smooth"` and no `x` and `y`, `path.convertAnchor` curves a point as
 the Curvature tool does and leaves it as it is where the path turns back on itself. `path.convertAnchor` refuses a
 `to` that is missing or is neither `corner` nor `smooth`, and changes nothing; a saved step with such a `to` retracts both handles. On Shift+Alt+click the
