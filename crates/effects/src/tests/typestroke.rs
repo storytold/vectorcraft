@@ -461,6 +461,15 @@ fn many_fills_and_strokes_beside_text_share_an_outline_past_the_copy_limit() {
     assert_eq!(beside(1_000_000), copied);
     let rows = (0..20).flat_map(|_| [true, false]).collect();
     assert_eq!(beside(100), [(2, rows)]);
+    // Without a fill that paints, the strokes share one outline and nothing is copied.
+    let hide = |item: &AppearanceItem| match item {
+        AppearanceItem::Fill(fill) => AppearanceItem::Fill(FillLayer { visible: false, ..fill.clone() }),
+        stroke => stroke.clone(),
+    };
+    let hidden: Vec<_> = items.iter().map(hide).collect();
+    let all = whole_type_outline(&layout, &[], &items);
+    let fits = |items: &[AppearanceItem]| vectorcraft_doc::live::with_copy_room(100, || take_row_copies(&all, &[items])).0;
+    assert_eq!((all.rows(&hidden).len(), fits(&hidden), fits(&items)), (1, true, false));
 }
 
 /// Letters of one font run one way and overlap without a hole: a fill and a stroke stay one path.

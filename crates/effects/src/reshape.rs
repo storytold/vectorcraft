@@ -3265,13 +3265,13 @@ impl LetterOutlines {
 
 /// Whether the outlines of `all` that are copied for `parts`, lists of fills and strokes that each paint
 /// on their own, fit the limit on the copies of one effect. Those that fit are taken from the room for
-/// copies. A part copies one outline for each run of fills or strokes when it has several runs and its
-/// fills need contours of their own ([`TypePaths::rows`]).
+/// copies. A part copies one outline for each run of fills or strokes when it has several runs, one of
+/// its fills paints and its fills need contours of their own ([`TypePaths::rows`]).
 pub fn take_row_copies(all: &TypePaths, parts: &[&[AppearanceItem]]) -> bool {
     let (fill, stroke) = (all.fill().elements().len(), all.stroke().elements().len());
     let copied = parts
         .iter()
-        .filter(|items| row_runs(items).nth(1).is_some())
+        .filter(|items| paints_a_fill(items) && row_runs(items).nth(1).is_some())
         .flat_map(|items| row_runs(items))
         .map(|run| if run.iter().any(AppearanceItem::is_fill) { fill } else { stroke })
         .fold(0, usize::saturating_add);
