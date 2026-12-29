@@ -14,7 +14,7 @@ use vectorcraft_tools::addons::box3d::CustomShape;
 use super::create::anchor_from_json;
 use super::draw2::usize_opt;
 use super::object::{PlacedAnchors, placed_anchors};
-use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_transform};
+use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_point, stored_transform};
 use super::pathops::{Beside, is_blend_key};
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
@@ -65,16 +65,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor), with?: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...] (additional path handles to move in the same undo step. When both sides of an anchor are requested, both handles go to (x, y) and the anchor becomes a corner. When only one side is requested and both handles originally matched the primary pair, the anchor takes the primary pair and kind. A locked or hidden path is refused)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; at moves the anchor and both handles before placing the chosen handle",
             has_doc,
-            |s, p| on_canvas(s, p, "path.setHandle", set_handle)
+            set_handles
         ),
         cmd!(
             "path.moveHandles",
             "Move Direction Handles",
             [],
             None,
-            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool, drawn?: bool (false; true: as in path.moveAnchors)} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
+            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool, drawn?: bool (false; true: as in path.moveAnchors), shared?: bool (false; true, as the Shared Points tool sends: listed anchors at one place whose two handles were at the same places too stay alike, also when one is smooth and another a corner)} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
             has_doc,
             move_handles
         ),
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool}] (segments of paths that get an anchor at t too, at 1 - t when reversed, each once; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
+            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected), with?: [{id, subpath?, segment, reversed?: bool, t?: 0..1}] (segments of paths that get an anchor at t too, at 1 - t when reversed, or at a t of their own, which cannot go with reversed, each once; their new anchors are direct-selected too with selectAnchor or when the path isn't selected, and otherwise each path keeps its own selection)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
             has_doc,
             insert_anchor
         ),
@@ -492,13 +492,19 @@ fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Join
         }
         let anchors: BTreeSet<AnchorRef> = match super::given(w, "anchors") {
             None if super::given(w, "segments").is_some() => BTreeSet::new(),
-            anchors => super::select::checked_refs(anchors, cmd)?.into_iter().collect(),
+            _ => listed_anchors(w, path, i, cmd)?,
         };
-        if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
-            return Err(bad(cmd, format!("with[{i}]: no such anchor")));
-        }
         Ok(Joining { anchors, segments })
     })
+}
+
+/// The `anchors` of entry `i` of a `with` list, each one of `path`'s.
+pub(super) fn listed_anchors(w: &Value, path: &PathData, i: usize, cmd: &str) -> Result<BTreeSet<AnchorRef>> {
+    let anchors: BTreeSet<AnchorRef> = super::select::checked_refs(super::given(w, "anchors"), cmd)?.into_iter().collect();
+    if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
+        return Err(bad(cmd, format!("with[{i}]: no such anchor")));
+    }
+    Ok(anchors)
 }
 
 /// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, the objects
@@ -1132,76 +1138,399 @@ fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usiz
     ok()
 }
 
-fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
-    let id = object_param(p, "id", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing id"))?;
-    let si = usize_opt(p, "subpath", "path.setHandle")?.unwrap_or(0);
-    let ai = index_opt(p, "anchor", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing anchor"))?;
-    let pos = Point::new(f64_req(p, "x", "path.setHandle")?, f64_req(p, "y", "path.setHandle")?);
-    if is_proportional(p, pos, "path.setHandle")? {
-        let out = super::object::choice(p, "path.setHandle", "which", &["in", "out"])? != Some("in");
-        return scale_handle_pair(s, p, id, si, ai, out, pos);
+/// Move a handle and the handles listed in `with` in one undo step.
+fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let out = if p["with"].as_array().is_some_and(|list| !list.is_empty()) {
+        super::object::choice(p, C, "which", &["in", "out"])? != Some("in")
+    } else {
+        true
+    };
+    let listed = listed_with(s, p, C, |w, path, i| {
+        let ai = index_opt(w, "anchor", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing anchor")))?;
+        let si = usize_opt(w, "subpath", C)?.unwrap_or(0);
+        let out = match str_param(w, "which") {
+            Some("in") => false,
+            Some("out") => true,
+            _ => return Err(bad(C, format!("with[{i}]: `which` must be \"in\" or \"out\""))),
+        };
+        if path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len()) {
+            return Err(bad(C, format!("with[{i}]: no such anchor")));
+        }
+        Ok((si, ai, out))
+    })?;
+    if listed.is_empty() {
+        return on_canvas(s, p, C, |s, p| set_handle(s, p, false));
     }
-    let out = str_param(p, "which") != Some("in");
-    if switch_or(p, "link", false, "path.setHandle")? {
-        return link_handle(s, p, id, si, ai, out, pos);
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let moved = (id, usize_opt(p, "subpath", C)?.unwrap_or(0), index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?);
+    let drawn = switch_or(p, "drawn", false, C)?;
+    // Group both sides of an anchor into one placement.
+    let joined: BTreeSet<_> = listed.into_iter().map(|(id, (si, ai, side))| ((id, si, ai), side)).collect();
+    let primary = HandleTarget { at: moved, out, both: joined.contains(&(moved, !out)) };
+    let joined: Vec<_> = joined
+        .iter()
+        .filter(|&&(at, side)| at != moved && !(side && joined.contains(&(at, false))))
+        .map(|&(at, side)| HandleTarget { at, out: side, both: !side && joined.contains(&(at, true)) })
+        .collect();
+    let separate = ["link", "proportional"].into_iter().any(|key| p.get(key).is_some_and(|v| !matches!(v, Value::Bool(false))))
+        || p.get("at").is_some_and(|v| !v.is_null());
+    super::paint::edits_as_one(s, |s| {
+        let before = canvas_anchor(s, moved, drawn)?;
+        let mut alike = vec![];
+        for &HandleTarget { at, out: side, both } in &joined {
+            if !both
+                && let Some((a, b)) = before.zip(canvas_anchor(s, at, drawn)?)
+                && both_handles_alike(&a, &b, side != out)
+            {
+                alike.push((at, side != out));
+            }
+        }
+        if !separate {
+            return set_handles_together(s, p, primary, &joined, &alike, before, drawn);
+        }
+        let mut q =
+            Value::Object(p.as_object().into_iter().flatten().filter(|(key, _)| *key != "with").map(|(k, v)| (k.clone(), v.clone())).collect());
+        on_canvas(s, &q, C, |s, p| set_handle(s, p, primary.both))?;
+        for &HandleTarget { at: (id, si, ai), out: side, both } in &joined {
+            q["id"] = json!(id.0);
+            q["subpath"] = json!(si);
+            q["anchor"] = json!(ai);
+            q["which"] = json!(if side { "out" } else { "in" });
+            on_canvas(s, &q, C, |s, p| set_handle(s, p, both))?;
+        }
+        let after = canvas_anchor(s, moved, drawn)?;
+        if let Some(after) = after.filter(|_| after != before) {
+            let copies: Vec<_> = alike.into_iter().map(|(at, crossed)| (at, crossed, after)).collect();
+            copy_handles(s, &copies, drawn)?;
+        }
+        ok()
+    })
+}
+
+#[derive(Clone, Copy)]
+struct HandleTarget {
+    at: AnchorAt,
+    out: bool,
+    both: bool,
+}
+
+/// Place the handles in one edit and keep matching pairs in sync.
+fn set_handles_together(
+    s: &mut Session,
+    p: &Value,
+    primary: HandleTarget,
+    joined: &[HandleTarget],
+    alike: &[(AnchorAt, bool)],
+    before: Option<Anchor>,
+    drawn: bool,
+) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let pos = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let (independent, symmetric) = handle_modes(p)?;
+    let doc = &s.doc()?.doc;
+    let mut handles = std::iter::once(primary).chain(joined.iter().copied());
+    let transforms: BTreeMap<_, _> =
+        if drawn { drawn_transforms(doc, handles.clone().map(|handle| handle.at.0)).into_iter().collect() } else { BTreeMap::new() };
+    let transform = |id| transforms.get(&id).copied().unwrap_or(Affine::IDENTITY);
+    let change = |doc: &Document, HandleTarget { at: (id, si, ai), out, both }| -> Result<Option<Anchor>> {
+        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let path = n.anchor_path().ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
+        let sp = path.subpaths.get(si).ok_or_else(no_such_anchor)?;
+        let mut a = *sp.anchors.get(ai).ok_or_else(no_such_anchor)?;
+        let pos = stored_point(n, transform(id), pos);
+        if !pos.is_finite() {
+            return Err(bad(C, if pos.x.is_finite() { "missing number `y`" } else { "missing number `x`" }));
+        }
+        let shape = HandleShape { pos, out, both, independent, symmetric: symmetric && sp.has_segment(ai, !out), at: None };
+        if shape.unchanged(&a) {
+            return Ok(None);
+        }
+        shape.apply(&mut a);
+        Ok(Some(a))
+    };
+    // Keep live shapes and undo history intact when every handle is already in place.
+    let mut first = None;
+    for handle in handles.by_ref() {
+        if let Some(a) = change(doc, handle)? {
+            first = Some((handle.at, a));
+            break;
+        }
     }
+    let Some((first, a)) = first else { return ok() };
+    let edit = |s: &mut Session| {
+        s.edit_with_unselected_geometry(
+            "Reshape",
+            |d, _| {
+                write_handle_anchor(d, first, a)?;
+                let mut changed = vec![first.0];
+                for handle in handles {
+                    if let Some(a) = change(d, handle)? {
+                        write_handle_anchor(d, handle.at, a)?;
+                        changed.push(handle.at.0);
+                    }
+                }
+                let main = primary.at;
+                if let Some(after) = anchor_in(d, main).map(|a| placed_by(transform(main.0), a)).filter(|a| Some(*a) != before) {
+                    let copies: Vec<_> = alike.iter().filter_map(|&(at, crossed)| handle_copy(d, at, crossed, after, transform(at.0))).collect();
+                    for (at, a) in copies {
+                        write_handle_anchor(d, at, a)?;
+                        changed.push(at.0);
+                    }
+                }
+                Ok(changed)
+            },
+            Vec::clone,
+        )
+    };
+    if drawn {
+        holding(s, transforms.keys().copied(), edit)?;
+    } else {
+        edit(s)?;
+    }
+    ok()
+}
+
+/// Move the listed handles. With `shared`, keep matching handle pairs in sync.
+fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.moveHandles";
+    let still = f64_req(p, "dx", C)? == 0.0 && f64_req(p, "dy", C)? == 0.0;
+    if !switch_or(p, "shared", false, C)? || still {
+        return move_each_handle(s, p);
+    }
+    let drawn = switch_or(p, "drawn", false, C)?;
+    super::paint::edits_as_one(s, |s| {
+        let alike = alike_anchors(s, p, drawn)?;
+        move_each_handle(s, p)?;
+        let mut copies = vec![];
+        for (at, crossed, of) in alike {
+            if let Some(from) = canvas_anchor(s, of, drawn)? {
+                copies.push((at, crossed, from));
+            }
+        }
+        copy_handles(s, &copies, drawn)?;
+        ok()
+    })
+}
+
+/// An anchor by its object, subpath and index.
+type AnchorAt = (NodeId, usize, usize);
+
+/// Match anchors with one listed handle by both handle positions and record their relative direction.
+fn alike_anchors(s: &Session, p: &Value, drawn: bool) -> Result<Vec<(AnchorAt, bool, AnchorAt)>> {
+    let mut sides: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
+    for h in p.get("handles").and_then(Value::as_array).into_iter().flatten() {
+        let index = |key: &str| h.get(key).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok());
+        let Some((id, ai)) = h.get("id").and_then(Value::as_u64).zip(index("anchor")) else { continue };
+        let side = sides.entry((NodeId(id), index("subpath").unwrap_or(0), ai)).or_default();
+        if str_param(h, "which") == Some("in") { side.0 = true } else { side.1 = true }
+    }
+    let mut listed = vec![];
+    for (at, side) in sides.into_iter().filter(|(_, side)| side.0 != side.1) {
+        if let Some(a) = canvas_anchor(s, at, drawn)? {
+            listed.push((at, side.1, a));
+        }
+    }
+    // Sorted by place, so that each is compared with the ones near it only.
+    listed.sort_by(|a, b| a.2.p.x.total_cmp(&b.2.p.x));
+    let mut firsts: Vec<(AnchorAt, bool, Anchor)> = vec![];
+    let mut found = vec![];
+    for (at, out, a) in listed {
+        let near = firsts.iter().rev().take_while(|(.., first)| a.p.x - first.p.x <= COINCIDENCE);
+        let first = near.filter(|(_, side, first)| both_handles_alike(first, &a, *side != out)).last();
+        match first {
+            Some(&(of, side, _)) => found.push((at, side != out, of)),
+            None => firsts.push((at, out, a)),
+        }
+    }
+    Ok(found)
+}
+
+/// Anchor `ai` of subpath `si` of `id`, with `drawn` where the canvas shows it.
+fn canvas_anchor(s: &Session, (id, si, ai): (NodeId, usize, usize), drawn: bool) -> Result<Option<Anchor>> {
+    let a = anchor_of(s, id, si, ai)?;
+    let m = if drawn { drawn_transform(&s.doc()?.doc, id) } else { Affine::IDENTITY };
+    Ok(a.map(|a| placed_by(m, a)))
+}
+
+/// The anchor `a` with its point and its handles where `m` puts them.
+fn placed_by(m: Affine, mut a: Anchor) -> Anchor {
+    (a.p, a.h_in, a.h_out) = (m * a.p, m * a.h_in, m * a.h_out);
+    a
+}
+
+/// Whether `b` is where `a` is and both handles of `b` end where those of `a` do, or with `crossed` where the
+/// other ones do, within the shared points' tolerance. A handle can be on its anchor in both.
+fn both_handles_alike(a: &Anchor, b: &Anchor, crossed: bool) -> bool {
+    let (h_in, h_out) = if crossed { (b.h_out, b.h_in) } else { (b.h_in, b.h_out) };
+    let near = |a: Point, b: Point| a.distance(b) <= COINCIDENCE;
+    near(a.p, b.p) && near(a.h_in, h_in) && near(a.h_out, h_out)
+}
+
+/// Copy the kind and handle ends of a coincident anchor where they differ.
+fn handle_copy(d: &Document, at: AnchorAt, crossed: bool, from: Anchor, m: Affine) -> Option<(AnchorAt, Anchor)> {
+    let mut a = anchor_in(d, at)?;
+    let (h_in, h_out) = if crossed { (from.h_out, from.h_in) } else { (from.h_in, from.h_out) };
+    if a.kind == from.kind && (m * a.h_in).distance(h_in) <= COINCIDENCE && (m * a.h_out).distance(h_out) <= COINCIDENCE {
+        return None;
+    }
+    let back = m.inverse();
+    (a.kind, a.h_in, a.h_out) = (from.kind, back * h_in, back * h_out);
+    Some((at, a))
+}
+
+fn no_such_anchor() -> EngineError {
+    EngineError::Other("no such anchor".into())
+}
+
+fn write_handle_anchor(d: &mut Document, (id, si, ai): AnchorAt, a: Anchor) -> Result<()> {
+    super::draw2::with_anchor_path(d, id, |path| {
+        *path.anchor_mut(si, ai).ok_or_else(no_such_anchor)? = a;
+        Ok(())
+    })
+}
+
+/// Keep both handles of the listed coincident anchors alike.
+fn copy_handles(s: &mut Session, copies: &[(AnchorAt, bool, Anchor)], drawn: bool) -> Result<()> {
+    let doc = &s.doc()?.doc;
+    let changed: Vec<_> = copies
+        .iter()
+        .filter_map(|&(at, crossed, from)| {
+            let m = if drawn { drawn_transform(doc, at.0) } else { Affine::IDENTITY };
+            handle_copy(doc, at, crossed, from, m)
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let ids: BTreeSet<NodeId> = changed.iter().map(|((id, ..), _)| *id).collect();
+    holding(s, ids.iter().copied(), |s| {
+        s.edit_with_unselected_geometry(
+            "Reshape",
+            |d, _| {
+                for (at, a) in changed {
+                    write_handle_anchor(d, at, a)?;
+                }
+                Ok(())
+            },
+            |()| ids.iter().copied(),
+        )
+    })
+}
+
+fn handle_modes(p: &Value) -> Result<(bool, bool)> {
     let independent = switch_or(p, "independent", false, "path.setHandle")?;
     let symmetric = switch_or(p, "symmetric", false, "path.setHandle")?;
     if symmetric && independent {
         return Err(bad("path.setHandle", "`independent` and `symmetric` cannot both be true"));
     }
-    // The other handle is mirrored only where a segment leaves the anchor on its side: at an open
-    // end the handle moves as it would without `symmetric`.
+    Ok((independent, symmetric))
+}
+
+struct HandleShape {
+    pos: Point,
+    out: bool,
+    both: bool,
+    independent: bool,
+    symmetric: bool,
+    at: Option<Point>,
+}
+
+impl HandleShape {
+    /// Skip handles already in place so a smooth opposite handle keeps its exact coordinates.
+    fn unchanged(&self, a: &Anchor) -> bool {
+        let Self { pos, out, both, independent, symmetric, at } = *self;
+        if at.is_some_and(|to| to != a.p) {
+            return false;
+        }
+        if both {
+            return a.h_in == pos && a.h_out == pos && a.kind == AnchorKind::Corner;
+        }
+        (if out { a.h_out } else { a.h_in }) == pos
+            && (!independent || a.kind == AnchorKind::Corner)
+            && (!symmetric || (if out { a.h_in } else { a.h_out }) == a.p - (pos - a.p))
+    }
+
+    fn apply(&self, a: &mut Anchor) {
+        let Self { pos, out, both, independent, symmetric, at } = *self;
+        if both {
+            a.p = at.unwrap_or(a.p);
+            (a.h_in, a.h_out, a.kind) = (pos, pos, AnchorKind::Corner);
+            return;
+        }
+        let old_point = a.p;
+        let old_handle = if out { a.h_out } else { a.h_in };
+        if let Some(to) = at {
+            place_anchor(a, to);
+        }
+        let handle = if out { a.h_out } else { a.h_in };
+        let kind_changes = independent && a.kind != AnchorKind::Corner;
+        // Ordinary decimal moves can round `at - old_point` differently from the handle's
+        // translation. Within that calculation's roundoff, place the selected point exactly
+        // without realigning the other stored Smooth handle. Real edits still use set_handle.
+        let translation_roundoff = at.is_some_and(|to| {
+            let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
+                let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
+                (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
+            };
+            to != old_point && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x) && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
+        });
+        if !kind_changes && (handle == pos || translation_roundoff) {
+            if out {
+                a.h_out = pos;
+            } else {
+                a.h_in = pos;
+            }
+        } else {
+            a.set_handle(out, pos, independent);
+        }
+        if symmetric {
+            let opposite = a.p - (pos - a.p);
+            if out { a.h_in = opposite } else { a.h_out = opposite }
+        }
+    }
+}
+
+fn set_handle(s: &mut Session, p: &Value, both: bool) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
+    let ai = index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?;
+    let pos = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    if is_proportional(p, pos, C)? {
+        let out = super::object::choice(p, C, "which", &["in", "out"])? != Some("in");
+        if !both {
+            return scale_handle_pair(s, p, id, si, ai, out, pos);
+        }
+    }
+    let out = str_param(p, "which") != Some("in");
+    if switch_or(p, "link", false, C)? {
+        if switch_or(p, "independent", false, C)? {
+            return Err(bad(C, "`link` and `independent` cannot both be true"));
+        }
+        if switch_or(p, "symmetric", false, C)? {
+            return Err(bad(C, "`link` and `symmetric` cannot both be true"));
+        }
+        if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
+            return Err(bad(C, "x and y must be finite"));
+        }
+        if !both {
+            return link_handle(s, p, id, si, ai, out, pos);
+        }
+    }
+    let (independent, symmetric) = handle_modes(p)?;
+    // Mirror the opposite handle only if a segment leaves on its side.
     let symmetric = symmetric && has_segment(s, id, si, ai, !out)?;
-    let at = anchor_at_param(p, "path.setHandle")?;
-    // A handle already there, on an anchor already of the kind it would get, changes nothing and
-    // records no undo step. The handle is compared directly: `set_handle` would recompute the
-    // other handle of a smooth anchor, which need not give back the same value.
-    if let Some(a) = anchor_of(s, id, si, ai)?
-        && at.is_none_or(|to| to == a.p)
-        && (if out { a.h_out } else { a.h_in }) == pos
-        && !(independent && a.kind != AnchorKind::Corner)
-        && (!symmetric || (if out { a.h_in } else { a.h_out }) == a.p - (pos - a.p))
-    {
+    let at = anchor_at_param(p, C)?;
+    let shape = HandleShape { pos, out, both, independent, symmetric, at };
+    if anchor_of(s, id, si, ai)?.is_some_and(|a| shape.unchanged(&a)) {
         return ok();
     }
     s.edit_with_unselected_geometry(
         "Reshape",
         |d, _| {
             super::draw2::with_anchor_path(d, id, |path| {
-                let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-                let old_point = a.p;
-                let old_handle = if out { a.h_out } else { a.h_in };
-                if let Some(to) = at {
-                    place_anchor(a, to);
-                }
-                let handle = if out { a.h_out } else { a.h_in };
-                let kind_changes = independent && a.kind != AnchorKind::Corner;
-                // Ordinary decimal moves can round `at - old_point` differently from the handle's
-                // translation. Within that calculation's roundoff, place the selected point exactly
-                // without realigning the other stored Smooth handle. Real edits still use set_handle.
-                let translation_roundoff = at.is_some_and(|to| {
-                    let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
-                        let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
-                        (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
-                    };
-                    to != old_point
-                        && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x)
-                        && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
-                });
-                if !kind_changes && (handle == pos || translation_roundoff) {
-                    if out {
-                        a.h_out = pos;
-                    } else {
-                        a.h_in = pos;
-                    }
-                } else {
-                    a.set_handle(out, pos, independent);
-                }
-                if symmetric {
-                    let opposite = a.p - (pos - a.p);
-                    if out { a.h_in = opposite } else { a.h_out = opposite }
-                }
+                shape.apply(path.anchor_mut(si, ai).ok_or_else(no_such_anchor)?);
                 Ok(())
             })
         },
@@ -1210,51 +1539,13 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// `path.moveHandles`: the listed direction handles move by `(dx, dy)` together, as one undo step.
-/// Each anchor with one listed handle places it as `path.setHandle` does; an anchor with both
+/// `path.moveHandles` without `shared`: the listed direction handles move by `(dx, dy)` together, as one
+/// undo step. Each anchor with one listed handle places it as `path.setHandle` does; an anchor with both
 /// listed moves both and becomes a corner. A move by nothing, with no anchor to make a corner,
 /// records no undo step.
-fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "path.moveHandles";
-    let list = match p.get("handles") {
-        None | Some(Value::Null) => return Err(bad(C, "missing handles")),
-        Some(v) => v.as_array().ok_or_else(|| bad(C, "`handles` must be an array"))?,
-    };
-    if list.is_empty() {
-        return Err(bad(C, "`handles` is empty"));
-    }
-    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
-        return Err(bad(C, "dx and dy must be finite"));
-    }
-    let independent = switch_or(p, "independent", false, C)?;
-    let drawn = switch_or(p, "drawn", false, C)?;
-    if s.script_running() {
-        return Err(EngineError::Busy);
-    }
-    // Each anchor with the sides of it listed: (incoming, outgoing).
-    let mut anchors: BTreeMap<(NodeId, usize, usize), (bool, bool)> = BTreeMap::new();
+fn move_each_handle(s: &mut Session, p: &Value) -> Result<Value> {
+    let HandleMove { d, independent, drawn, mut anchors } = handle_move(s, p)?;
     let doc = &s.doc()?.doc;
-    for (i, h) in list.iter().enumerate() {
-        if !h.is_object() {
-            return Err(bad(C, format!("handles[{i}] must be an object")));
-        }
-        let id = object_param(h, "id", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing id")))?;
-        let si = usize_opt(h, "subpath", C)?.unwrap_or(0);
-        let ai = index_opt(h, "anchor", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing anchor")))?;
-        let out = match str_param(h, "which") {
-            Some("out") => true,
-            Some("in") => false,
-            _ => return Err(bad(C, format!("handles[{i}]: `which` must be \"in\" or \"out\""))),
-        };
-        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
-        let NodeKind::Path { path, .. } = &n.kind else { return Err(bad(C, format!("handles[{i}]: object {id} is not a path"))) };
-        if path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none() {
-            return Err(bad(C, format!("handles[{i}]: object {id} has no anchor {ai} in subpath {si}")));
-        }
-        let e = anchors.entry((id, si, ai)).or_default();
-        if out { e.1 = true } else { e.0 = true }
-    }
     // A move by nothing changes only the kind of anchors that become corners: those with both
     // handles listed, or every listed one with `independent`.
     // The other anchors are left out, so a live shape that only they lie on is not expanded.
@@ -1305,6 +1596,67 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The params of `path.moveHandles`, read.
+struct HandleMove {
+    /// How far the handles move.
+    d: Vec2,
+    independent: bool,
+    drawn: bool,
+    /// Each anchor with the sides of it listed: (incoming, outgoing).
+    anchors: BTreeMap<AnchorAt, (bool, bool)>,
+}
+
+/// The errors `path.moveHandles` gives for the params `p`, without moving a handle: for a preview whose
+/// handles are all on locked or hidden paths.
+pub(crate) fn check_handle_move(s: &Session, p: &Value) -> Result<()> {
+    switch_or(p, "shared", false, "path.moveHandles")?;
+    handle_move(s, p).map(|_| ())
+}
+
+/// Reads the params of `path.moveHandles`.
+fn handle_move(s: &Session, p: &Value) -> Result<HandleMove> {
+    const C: &str = "path.moveHandles";
+    let list = match p.get("handles") {
+        None | Some(Value::Null) => return Err(bad(C, "missing handles")),
+        Some(v) => v.as_array().ok_or_else(|| bad(C, "`handles` must be an array"))?,
+    };
+    if list.is_empty() {
+        return Err(bad(C, "`handles` is empty"));
+    }
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
+        return Err(bad(C, "dx and dy must be finite"));
+    }
+    let independent = switch_or(p, "independent", false, C)?;
+    let drawn = switch_or(p, "drawn", false, C)?;
+    if s.script_running() {
+        return Err(EngineError::Busy);
+    }
+    let mut anchors: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
+    let doc = &s.doc()?.doc;
+    for (i, h) in list.iter().enumerate() {
+        if !h.is_object() {
+            return Err(bad(C, format!("handles[{i}] must be an object")));
+        }
+        let id = object_param(h, "id", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing id")))?;
+        let si = usize_opt(h, "subpath", C)?.unwrap_or(0);
+        let ai = index_opt(h, "anchor", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing anchor")))?;
+        let out = match str_param(h, "which") {
+            Some("out") => true,
+            Some("in") => false,
+            _ => return Err(bad(C, format!("handles[{i}]: `which` must be \"in\" or \"out\""))),
+        };
+        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let NodeKind::Path { path, .. } = &n.kind else { return Err(bad(C, format!("handles[{i}]: object {id} is not a path"))) };
+        if path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none() {
+            return Err(bad(C, format!("handles[{i}]: object {id} has no anchor {ai} in subpath {si}")));
+        }
+        let e = anchors.entry((id, si, ai)).or_default();
+        if out { e.1 = true } else { e.0 = true }
+    }
+    Ok(HandleMove { d, independent, drawn, anchors })
+}
+
 /// `path.setHandle` with `link` (the Anchor Point tool's Alt-drag on a handle): the handle goes to
 /// (x, y) and the anchor becomes smooth, its other handle turned in line at its own length. A
 /// retracted other handle is pulled out to the moved handle's length when a segment leaves the
@@ -1312,15 +1664,6 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
 /// before shaping. An unchanged anchor records no undo step.
 fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out: bool, pos: Point) -> Result<Value> {
     const C: &str = "path.setHandle";
-    if switch_or(p, "independent", false, C)? {
-        return Err(bad(C, "`link` and `independent` cannot both be true"));
-    }
-    if switch_or(p, "symmetric", false, C)? {
-        return Err(bad(C, "`link` and `symmetric` cannot both be true"));
-    }
-    if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
-        return Err(bad(C, "x and y must be finite"));
-    }
     let at = anchor_at_param(p, C)?;
     if s.script_running() {
         return Err(EngineError::Busy);
@@ -1477,8 +1820,11 @@ fn anchor_of(s: &Session, id: NodeId, si: usize, ai: usize) -> Result<Option<Anc
     if s.script_running() {
         return Err(EngineError::Busy);
     }
-    let d = &s.doc()?.doc;
-    Ok(d.node(id).and_then(Node::anchor_path).and_then(|path| path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).copied()))
+    Ok(anchor_in(&s.doc()?.doc, (id, si, ai)))
+}
+
+fn anchor_in(d: &Document, (id, si, ai): AnchorAt) -> Option<Anchor> {
+    d.node(id)?.anchor_path()?.subpaths.get(si)?.anchors.get(ai).copied()
 }
 
 /// Whether anchor `ai` of subpath `si` of path `id` (or of type on a path's path) has a segment on
@@ -3863,19 +4209,36 @@ fn straighten_listed<'a>(d: &mut Document, split: (NodeId, usize, usize), segmen
     }
 }
 
-/// `path.insertAnchor`: adds an anchor at `t` on a segment, and one at the same place on each segment
-/// `with` lists, as one undo step.
+/// `path.insertAnchor`: adds an anchor at `t` on a segment, and one on each segment `with` lists, at
+/// the same place or at a `t` of its own, as one undo step.
 fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.insertAnchor";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.0, 1.0);
+    let t = number_or(p, "t", 0.5, C)?;
+    if p["with"].as_array().is_some_and(|list| !list.is_empty()) && !(0.0..=1.0).contains(&t) {
+        return Err(bad(C, "`t` must be a number from 0 to 1"));
+    }
+    let t = t.clamp(0.0, 1.0);
     let select_anchor = switch_or(p, "selectAnchor", false, C)?;
+    let listed = listed_with(s, p, C, |w, _, i| {
+        let segment = usize_opt(w, "segment", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing segment")))?;
+        let reversed = switch_or(w, "reversed", false, C)?;
+        let own = match super::given(w, "t") {
+            None if reversed => 1.0 - t,
+            None => t,
+            Some(_) if reversed => return Err(bad(C, format!("with[{i}]: `t` and `reversed` cannot go together"))),
+            Some(v) => {
+                v.as_f64().filter(|t| (0.0..=1.0).contains(t)).ok_or_else(|| bad(C, format!("with[{i}]: `t` must be a number from 0 to 1")))?
+            }
+        };
+        Ok((usize_opt(w, "subpath", C)?.unwrap_or(0), segment, own))
+    })?;
     // Each segment once, with where on it the anchor goes.
     let mut at = BTreeMap::from([((id, si, seg), t)]);
-    for (id, si, seg, reversed) in super::draw2::listed_segments(s, p, C)? {
-        at.entry((id, si, seg)).or_insert(if reversed { 1.0 - t } else { t });
+    for (id, (si, seg, t)) in listed {
+        at.entry((id, si, seg)).or_insert(t);
     }
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         let mut expanded = false;

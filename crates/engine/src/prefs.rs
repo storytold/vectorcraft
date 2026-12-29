@@ -96,6 +96,11 @@ pub struct Prefs {
     /// copies fit, and Fixed Tile Count fits the steps to the new boundary
     /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
+    /// The Repeater panel menu's Create Mode: what `object.repeater.make` fills when the call names no `boundary` and
+    /// no `createMode`. `largest` (the default) fills the path, compound path, type or image with the largest bounds,
+    /// `first` the object selected first, and `all` repeats every object without a boundary shape. Saved steps
+    /// and calls from a running filter plug-in do not read it.
+    pub repeater_create_mode: String,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -558,6 +563,8 @@ pub struct Prefs {
     pub window_panels_in_one_list: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
+    /// Opacity percentage (`0.0..=100.0`) for non-isolated artwork in isolation mode (default `50.0`).
+    pub isolation_dim_opacity: f64,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
     /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
     pub interface_language: String,
@@ -1218,6 +1225,7 @@ impl Default for Prefs {
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeater_resize_changes_count: false,
+            repeater_create_mode: s("largest"),
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -1412,6 +1420,7 @@ impl Default for Prefs {
             window_panels_in_one_list: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
+            isolation_dim_opacity: 50.0,
             interface_language: s("auto"),
             ui_direction: s("language"),
             system_title_bar: false,

@@ -40,7 +40,6 @@ mod compositor_gpu;
 mod crash_notice;
 mod cursor_theme;
 mod display_profile;
-mod enlarger;
 #[cfg(feature = "wgpu")]
 mod gpu;
 mod hang_watch;
@@ -1405,11 +1404,6 @@ fn main() -> std::process::ExitCode {
                     && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
                 {
                     app = app.with_agents(agents);
-                }
-                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
-                if !nightly && prefs_enabled() {
-                    app.services.artcraft = host_services::artcraft();
-                    app.services.enlarger = enlarger::enlarger();
                 }
                 #[cfg(target_os = "macos")]
                 {

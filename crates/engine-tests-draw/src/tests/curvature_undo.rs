@@ -204,15 +204,52 @@ fn a_reversed_and_scaled_path_keeps_its_corner_and_current_point() {
     }
 }
 
-/// An uneven scale can bring the sides of a path to the proportions they have from its other end. The current
-/// point stays the last one.
+/// An uneven scale, also one with a quarter turn, can bring the sides of a path to the proportions they have from
+/// its other end. The current point stays the last one.
 #[test]
 fn a_scale_that_looks_like_a_reversal_keeps_the_current_point() {
     let clicks = [(100.0, 100.0, true), (200.0, 100.0, true), (200.0, 300.0, true)];
-    let mut s = drawing(&clicks);
-    s.execute("object.scale", &json!({"sx": 100, "sy": 25, "origin": [0, 0]})).unwrap();
-    s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap();
-    assert_drawn(&s, &[(100.0, 25.0, true), (200.0, 25.0, true)], false);
+    for (matrix, left) in [
+        ([1.0, 0.0, 0.0, 0.25, 0.0, 0.0], [(100.0, 25.0, true), (200.0, 25.0, true)]),
+        ([0.0, 1.0, -0.25, 0.0, 0.0, 0.0], [(-25.0, 100.0, true), (-25.0, 200.0, true)]),
+    ] {
+        let mut s = drawing(&clicks);
+        s.execute("object.transform", &json!({"matrix": matrix})).unwrap();
+        s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap();
+        assert_drawn(&s, &left, false);
+    }
+}
+
+/// A path reversed and moved, evenly scaled or turned between two events of the tool keeps its current point, also
+/// where its corners would fit a quarter turn or a mirror with an uneven scale.
+#[test]
+fn a_reversed_and_moved_or_scaled_corner_keeps_its_current_point() {
+    let clicks = [(100.0, 100.0, true), (200.0, 100.0, true), (200.0, 300.0, true)];
+    for (command, params, left) in [
+        ("object.move", json!({"dx": 40, "dy": 0}), [(240.0, 100.0, true), (140.0, 100.0, true)]),
+        ("object.scale", json!({"sx": 50, "sy": 50, "origin": [0, 0]}), [(100.0, 50.0, true), (50.0, 50.0, true)]),
+        // Half a turn at half the size.
+        ("object.transform", json!({"matrix": [-0.5, 0, 0, -0.5, 500, 500]}), [(400.0, 450.0, true), (450.0, 450.0, true)]),
+    ] {
+        let mut s = drawing(&clicks);
+        run(&mut s, "path.reverse");
+        s.execute(command, &params).unwrap();
+        s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap();
+        assert_drawn(&s, &left, false);
+    }
+}
+
+/// The two points that Undo leaves go on being drawn after a scale changed the length of their line.
+#[test]
+fn a_line_left_by_undo_and_scaled_goes_on() {
+    for (sx, sy) in [(50.0, 50.0), (150.0, 50.0)] {
+        let mut s = drawing(&CLICKS[..3]);
+        run(&mut s, "edit.undo");
+        s.execute("object.scale", &json!({"sx": sx, "sy": sy, "origin": [0, 0]})).unwrap();
+        click(&mut s, &[NEXT]);
+        let [a, b] = [CLICKS[0], CLICKS[1]].map(|(x, y, corner)| (x * sx / 100.0, y * sy / 100.0, corner));
+        assert_drawn(&s, &[a, b, NEXT], false);
+    }
 }
 
 /// A corner made by a double-click stays one after Undo, a move of the pointer and Redo.

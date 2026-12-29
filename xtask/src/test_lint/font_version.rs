@@ -2,28 +2,35 @@
 //! the scan of the system's fonts can change it between them.
 //!
 //! The first use of the font database starts a scan on another thread, and each part it finishes
-//! gives the database a new generation. `dock::body_version` and `layout_inputs` hold that number,
-//! so `assert_eq!(body_version(&app, &ctx, panel), before)` fails when the scan ends between the two
-//! reads, and an `assert_ne!` passes for the same reason. Hold `steady_fonts(FontDb::global())`
-//! before the app is made.
+//! gives the database a new generation. `dock::body_version`, `control_version` and `layout_inputs`
+//! hold that number, so `assert_eq!(body_version(&app, &ctx, panel), before)` fails when the scan ends
+//! between the two reads, and an `assert_ne!` passes for the same reason. Hold
+//! `steady_fonts(FontDb::global())` before the app is made.
 //!
 //! The rule reads `assert_eq!` calls whose operands are both a read of such a value: the call, a
-//! local that starts as one, or a function or closure of the file that gives one. An `assert_ne!`
-//! counts for `body_version` only: a test that changes the fonts itself says with `layout_inputs`
-//! that it did. A test is not reported when it, or a function of its file that it calls, holds the
-//! fonts or waits for them before the first read.
+//! local that starts as one, or a function or closure of the file that gives one. The value can be in
+//! `Some(..)`, or taken out with `unwrap()` or `expect(..)`. An `assert_ne!` counts for the versions of
+//! a view only ([`VIEWS`]): a test that changes the fonts itself says with `layout_inputs` that it did.
+//! A test is not reported when it, or a function of its file that it calls, holds the fonts or waits
+//! for them before the first read.
 
 use std::cell::LazyCell;
 
-use super::flow::{Callable, Source, Span, callables, called, locals, source, value_of, whole_call};
-use super::{File, Hit, Rule, calls_at, macro_calls, norm};
+use super::flow::{Callable, Source, Span, callables, called, locals, receiver, source, unborrowed, value_of, whole_call};
+use super::{File, Hit, Rule, calls_at, closure_body_start, enclosing_open, macro_calls, matching, norm, skip_ws, split_args};
 
 /// The functions whose value holds the generation of the shared font database.
-const READS: &[&str] = &["body_version", "layout_inputs", "shared_layout_inputs"];
+const READS: &[&str] = &["body_version", "control_version", "layout_inputs", "shared_layout_inputs"];
+
+/// Those of [`READS`] that say whether a view of the window runs again.
+const VIEWS: &[&str] = &["body_version", "control_version"];
 
 /// The functions that hold the fonts, or wait for the scan to end, with the helpers of the test
 /// modules that call `steady_fonts`.
-const HOLDS: &[&str] = &["steady_fonts", "steady_layout_inputs", "steady_live_inputs", "families", "family_list", "ensure_catalog"];
+const HOLDS: &[&str] = &["steady_fonts", "steady_inputs", "steady_layout_inputs", "steady_live_inputs", "families", "family_list", "ensure_catalog"];
+
+/// The functions that run the closure they get at each call and give its value.
+const RUNS: &[&str] = &["in_language"];
 
 /// How many locals and calls the rule follows from an operand.
 const DEPTH: usize = 6;
@@ -41,7 +48,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             }
             let (Some(first), Some(last)) = (read(file, &all, left, 0), read(file, &all, right, 0)) else { continue };
             // The same local on both sides is one read.
-            if first.0 == last.0 || first.1 != last.1 || !equal && first.1 != "body_version" {
+            if first.0 == last.0 || first.1 != last.1 || !equal && !VIEWS.contains(&first.1) {
                 continue;
             }
             // Fonts held after the first read can have changed since it.
@@ -64,13 +71,20 @@ fn read(file: &File, all: &[Callable], span: Span, depth: usize) -> Option<(usiz
     if depth > DEPTH {
         return None;
     }
+    if let Some(value) = optional(m, span) {
+        return read(file, all, value, depth + 1);
+    }
     if let Some((at, name)) = whole_call(m, span) {
         if let Some(own) = READS.iter().find(|own| **own == name) {
             return Some((at, *own));
         }
-        let [callee] = called(file, all, &name, at)[..] else { return None };
-        // Each call of a function is a read of its own.
-        return read(file, all, value_of(m, &all[callee])?, depth + 1).map(|(_, own)| (at, own));
+        let value = match called(file, all, &name, at)[..] {
+            [callee] => value_of(m, &all[callee]),
+            [] if RUNS.contains(&name.as_str()) => callback(m, span),
+            _ => None,
+        }?;
+        let (place, own) = read(file, all, value, depth + 1)?;
+        return Some((if (value.0..value.1).contains(&place) { at } else { place }, own));
     }
     let names = locals(m, span);
     let [(at, name)] = names.as_slice() else { return None };
@@ -81,6 +95,40 @@ fn read(file: &File, all: &[Callable], span: Span, depth: usize) -> Option<(usiz
         Source::Let(value) => read(file, all, value, depth + 1),
         Source::Param(..) => None,
     }
+}
+
+/// The value in `Some(value)`, `value.unwrap()` or `value.expect(..)`, when that is the whole expression.
+fn optional(m: &[u8], span: Span) -> Option<Span> {
+    let (from, to) = unborrowed(m, span);
+    let ends = |open: usize| matching(m, open).is_some_and(|close| close + 1 == to);
+    // `calls_at` leaves `Some` out.
+    if m[from..to].starts_with(b"Some") {
+        let open = skip_ws(m, from + "Some".len());
+        if m.get(open) == Some(&b'(') && ends(open) {
+            // A comma can follow the value.
+            return split_args(m, open + 1, to - 1).into_iter().next();
+        }
+    }
+    let taken =
+        |(at, name, method): &(usize, String, bool)| *method && matches!(name.as_str(), "unwrap" | "expect") && ends(skip_ws(m, at + name.len()));
+    let (at, ..) = calls_at(m, from, to).into_iter().find(taken)?;
+    Some(receiver(m, at)).filter(|value| value.0 == from)
+}
+
+/// The value of the closure without parameters that the call in `span` ends with (`in_language(lang, || version(app))`),
+/// when its body is one expression.
+fn callback(m: &[u8], span: Span) -> Option<Span> {
+    let (_, to) = unborrowed(m, span);
+    let open = enclosing_open(m, to - 1)?;
+    let (from, end) = split_args(m, open + 1, to - 1).into_iter().rfind(|&(from, end)| !m[from..end].trim_ascii().is_empty())?;
+    let from = skip_ws(m, from);
+    if !m[from..end].starts_with(b"||") {
+        return None;
+    }
+    let body = closure_body_start(m, from + 1, end);
+    let last = from + m[from..end].trim_ascii_end().len() - 1;
+    let (body, end) = if m.get(body) == Some(&b'{') && matching(m, body) == Some(last) { (body + 1, last) } else { (body, end) };
+    (!m[body..end].contains(&b';')).then_some((body, end))
 }
 
 /// Whether the code in `span`, or a function of the file that it calls, calls one of [`HOLDS`].
@@ -134,6 +182,42 @@ mod tests {
             // The guard comes too late.
             (same.replace("assert_eq!", "let _steady = steady_fonts(FontDb::global());\nassert_eq!"), 1),
             (format!("{same}\nlet _steady = steady_fonts(FontDb::global());"), 1),
+        ] {
+            assert_eq!(in_test(&body), hits, "{body}");
+        }
+    }
+
+    /// The Control bar's version is an `Option`: a test takes the first read out and wraps it again.
+    #[test]
+    fn a_version_in_an_option_is_read() {
+        let test = |first: &str, compare: &str| format!("let before = super::control_version(&app, &ctx){first};\n{compare};");
+        let equal = "assert_eq!(super::control_version(&app, &ctx), Some(before), \"{key}\")";
+        let in_language =
+            "let version = |lang| in_language(lang, || control_version(&app, &ctx).expect(\"a version\"));\nlet english = version(Lang::EN);\n";
+        let has_version = "in_language(lang, || { control_version(&app, &ctx) }.is_some())";
+        for (body, hits) in [
+            (test(".expect(\"the slot has a version\")", equal), 1),
+            (test(".unwrap()", equal), 1),
+            (test("", "assert_eq!(super::control_version(&app, &ctx), before)"), 1),
+            (test("", "assert_eq!(super::control_version(&app, &ctx).unwrap(), before.unwrap())"), 1),
+            (test("", "assert_eq!(Some(control_version(&app, &ctx)).unwrap(), before)"), 1),
+            (test(".unwrap()", "app.change();\nassert_ne!(super::control_version(&app, &ctx), Some(before))"), 1),
+            (format!("let _steady = crate::testing::steady_inputs();\n{}", test(".unwrap()", equal)), 0),
+            (test(".unwrap()", "assert_eq!(super::control_version(&app, &ctx), Some(7))"), 0),
+            (test("", "assert_eq!(before.is_some(), true)"), 0),
+            (test(".unwrap()", "assert_eq!(super::control_version(&app, &ctx), Some(before,))"), 1),
+            (test("", "assert_eq!(in_language(lang, || before), before)"), 0),
+            (test("", "let saved = || in_language(lang, || before);\nassert_eq!(saved(), before)"), 0),
+            (format!("let before = {has_version};\nassert_eq!({has_version}, before);"), 0),
+            // A function from outside the file runs the closure that reads the version.
+            (format!("{in_language}assert_eq!(version(Lang::EN), english);"), 1),
+            (format!("{in_language}assert_ne!(version(german), english);"), 1),
+            (format!("let _steady = crate::testing::steady_inputs();\n{in_language}assert_eq!(version(Lang::EN), english);"), 0),
+            (in_language.replace("control_version", "title_version") + "assert_eq!(version(Lang::EN), english);", 0),
+            (in_language.replace("|| ", "|| { ").replace("\"))", "\") })") + "assert_eq!(version(Lang::EN), english);", 1),
+            // A closure that another function gets does not have to run at each call.
+            (in_language.replace("in_language(lang, ", "cell.get_or_init(") + "assert_eq!(version(Lang::EN), english);", 0),
+            (in_language.replace("in_language(lang, ", "OnceLock::get_or_init(&cell, ") + "assert_eq!(version(Lang::EN), english);", 0),
         ] {
             assert_eq!(in_test(&body), hits, "{body}");
         }

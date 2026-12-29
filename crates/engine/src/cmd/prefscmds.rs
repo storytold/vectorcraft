@@ -258,6 +258,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Resize Repeater Grids by Changing the Copy Count",
         bool
     ),
+    p!(
+        at "Repeater panel menu",
+        "repeaterCreateMode",
+        "General",
+        "Repeat",
+        "Repeater Create Mode",
+        choice(&[("largest", "Create in Largest Object"), ("first", "Create in First Selected"), ("all", "Create from All Selected")])
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -640,6 +648,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),
     p!("scaleCursorWithUi", "User Interface", "UI Scaling", "Scale Cursor Proportional to UI", bool),
+    p!(at "Isolation mode bar", "isolationDimOpacity", "User Interface", "Options", "Dim Others in Isolation Mode", num(0.0, 100.0, "%")),
     // `auto` or a language code the shell registers (`zh-hant`); the shell shows it as a dropdown.
     p!("interfaceLanguage", "User Interface", "Language", "Language", text),
     p!(
@@ -1238,8 +1247,11 @@ impl Session {
         }
     }
 
-    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    /// The hyphenation exceptions changed, and with them every text object's line breaks: type is measured
+    /// again, and Repeaters fill the letters where they are now, as after a change of the fonts
+    /// ([`super::fonts::fonts_changed`]).
     fn hyphenation_changed(&mut self) {
+        super::fonts::fonts_changed();
         for st in &mut self.docs {
             st.revision += 1;
         }

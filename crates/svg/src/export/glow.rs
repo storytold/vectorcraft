@@ -1,9 +1,10 @@
 //! The Inner Glow filter. The canvas's glow follows the object's outline, whatever the opacity of its
 //! paint, and a filter only has the object's alpha.
 
-use super::nodes::{item_paints, node_appearances, paints_nothing, shapeless};
-use super::paint::{filters_paint_silhouette, has_halo, pixel_gradient, sd};
-use super::{AppearanceItem, GradientKind, Node, NodeKind, Paint, Writer, fmt_num};
+use super::drawn::{DrawnPlace, DrawnSearch};
+use super::nodes::{drawn_members, item_paints, node_appearances, paints_nothing, shapeless};
+use super::paint::{blurs, filters_paint_silhouette, has_halo, pixel_gradient, sd};
+use super::{AppearanceItem, Arc, CharStyle, GradientKind, Node, NodeKind, Paint, Writer, fmt_num};
 use vectorcraft_effects::RasterFx;
 
 /// The primitives of an Inner Glow whose color `flood` paints, blurred by `blur` points. `gain`
@@ -37,16 +38,17 @@ pub(super) fn written_opacity(opacity: f32) -> f64 {
     fmt_num(f64::from(opacity), 3).parse().unwrap_or(0.0)
 }
 
-/// Does `paint` have a color that isn't opaque? A pattern counts as opaque.
+/// Does `paint` have a color that isn't written as opaque? The art of a pattern is left out.
 fn see_through(paint: &Paint) -> bool {
     gradient_opacity_matches(paint, |opacity| opacity < 1.0)
 }
 
-fn gradient_opacity_matches(paint: &Paint, matches: impl Fn(f32) -> bool) -> bool {
+/// Whether `matches` takes the written opacity of a stop or point of the gradient `paint`.
+fn gradient_opacity_matches(paint: &Paint, matches: impl Fn(f64) -> bool) -> bool {
     let Paint::Gradient(g) = paint else { return false };
     match g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
-        Some(freeform) => freeform.points.iter().any(|p| matches(p.opacity)),
-        None => g.gradient.stops.iter().any(|s| matches(s.opacity)),
+        Some(freeform) => freeform.points.iter().any(|p| matches(written_opacity(p.opacity))),
+        None => g.gradient.stops.iter().any(|s| matches(written_opacity(s.opacity))),
     }
 }
 
@@ -54,22 +56,10 @@ fn clear_gradient(paint: &Paint) -> bool {
     see_through(paint) && !gradient_opacity_matches(paint, |opacity| opacity > 0.0)
 }
 
-/// Is `n` itself, a mask on it, or one of its fills, strokes or characters that paint, not opaque?
-/// What is in `n` and the pixels of an image are left out.
-fn translucent(n: &Node) -> bool {
-    let characters = match &n.kind {
-        NodeKind::Text(t) => t.runs.iter().any(|r| {
-            let st = &r.style;
-            see_through(&st.fill) || (st.has_stroke() && (see_through(&st.stroke) || st.stroke_layer().opacity < 1.0))
-        }),
-        _ => false,
-    };
-    characters || n.opacity < 1.0 || masked(n) || node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && faint(i)))
-}
-
-/// Is the fill or stroke `i` not opaque?
-fn faint(i: &AppearanceItem) -> bool {
-    !clear_gradient(i.paint()) && (i.opacity() < 1.0 || see_through(i.paint()))
+/// Does `paint` at `opacity` paint something that isn't opaque?
+fn faint(paint: &Paint, opacity: f32) -> bool {
+    let opacity = written_opacity(opacity);
+    opacity > 0.0 && !clear_gradient(paint) && (opacity < 1.0 || see_through(paint))
 }
 
 /// The least opacity of the gradient stops that `i` is written with: 1 without a gradient, 0 for one
@@ -107,14 +97,17 @@ impl Writer<'_> {
             return None;
         }
         let least = match item {
-            Some(i) => self.least_item_opacity(n, i)?,
+            Some(i) => {
+                let translucent = |n: &Node, at: DrawnPlace| self.translucent(n, at);
+                self.least_item_opacity(n, i, &DrawnSearch::new(&translucent))?
+            }
             None => {
                 // The object's own opacity and mask apply after the filter.
                 let mut art = n.clone();
                 art.opacity = 1.0;
                 art.extras_mut().mask = None;
                 art.appearance.effects.clear();
-                self.least_opacity(&art)
+                self.least_opacity(art)
             }
         };
         if least >= 1.0 {
@@ -127,63 +120,95 @@ impl Writer<'_> {
         if least * 255.0 > 1.0 {
             return Some(1.0 / least);
         }
-        let soft = self.filter_input_holds(n, item, |f| match f {
-            RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
-            RasterFx::Feather { .. } => true,
-            _ => false,
-        });
+        let soft = self.filter_input_holds(n, item, |f| blurs(f) || matches!(f, RasterFx::Feather { .. }));
         (!soft).then_some(255.0)
     }
 
     /// The least written opacity of the fills and strokes in `art`, including group and member
     /// opacity. Hidden or shapeless art is skipped. Returns zero if opacity depends on an authored
-    /// mask or on translucent content such as a raster gradient, type, brush art, a symbol, or a live object.
-    fn least_opacity(&self, art: &Node) -> f64 {
+    /// mask or on translucent content such as a raster gradient, type, pattern or brush art, a symbol,
+    /// or a live object.
+    fn least_opacity(&self, art: Node) -> f64 {
+        let translucent = |n: &Node, at: DrawnPlace| self.translucent(n, at);
+        let search = DrawnSearch::new(&translucent);
         let mut least = 1.0_f64;
-        let mut nodes = vec![(art, 1.0)];
+        let mut nodes = vec![(Arc::new(art), 1.0)];
         while let Some((n, around)) = nodes.pop() {
             let around = around * written_opacity(n.opacity);
-            if paints_nothing(n) || shapeless(n) || around <= 0.0 {
+            if paints_nothing(&n) || shapeless(&n) || around <= 0.0 {
                 continue;
             }
-            if masked(n) {
+            if masked(&n) {
                 return 0.0;
             }
             match &n.kind {
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => nodes.extend(children.iter().map(|c| (&**c, around))),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => nodes.extend(drawn_members(&n).into_iter().map(|c| (c, around))),
                 NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
-                _ if self.holds(&[n], false, true, translucent) => return 0.0,
+                _ if self.draws(&n, &translucent) => return 0.0,
                 _ => {
                     least = least.min(around);
                     continue;
                 }
             }
-            for opacity in n.appearance.items.iter().filter(|i| item_paints(i)).filter_map(|i| self.least_item_opacity(n, i)) {
+            for opacity in n.appearance.items.iter().filter(|i| item_paints(i)).filter_map(|i| self.least_item_opacity(&n, i, &search)) {
                 least = least.min(around * opacity);
+            }
+            // `search` finds shared art only once.
+            if least <= 0.0 {
+                return 0.0;
             }
         }
         least
     }
 
-    /// The least written opacity of the fill or stroke `i` of `n`, including its gradient stops.
-    /// Returns `None` for transparent paint and zero for unknown opacity.
-    fn least_item_opacity(&self, n: &Node, i: &AppearanceItem) -> Option<f64> {
+    /// The least written opacity of the fill or stroke `i` of `n`, including its gradient stops, unless
+    /// its brush has art of its own, which leaves them out. Returns `None` for transparent paint and zero
+    /// for unknown opacity, as when `search`, for translucent art, finds some in its pattern or brush.
+    fn least_item_opacity(&self, n: &Node, i: &AppearanceItem, search: &DrawnSearch) -> Option<f64> {
         let row_opacity = written_opacity(i.opacity());
         if row_opacity <= 0.0 {
             return None;
         }
         let plain = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. });
         let brush = match i {
-            AppearanceItem::Stroke(s) => self.brushes.stroke(self.doc, s).map(|b| (s, b)),
+            AppearanceItem::Stroke(s) => self.brushes.stroke(self.doc, s),
             AppearanceItem::Fill(_) => None,
         };
-        if clear_gradient(i.paint()) && brush.as_ref().is_none_or(|(_, b)| !b.has_art()) {
+        let own_art = brush.as_ref().is_some_and(|b| b.has_art());
+        if !own_art && clear_gradient(i.paint()) {
             return vectorcraft_effects::item_paints_without_input(i).then_some(0.0);
         }
-        let opacity = row_opacity * least_stop(i);
-        let faint_brush = brush
-            .as_ref()
-            .is_some_and(|(s, b)| opacity < 1.0 || self.brush_art_matches(n, s, b, |tile| self.holds(&[tile], false, true, translucent)));
-        Some(if faint_brush || (opacity < 1.0 && !plain) { 0.0 } else { opacity })
+        let opacity = if own_art { row_opacity } else { row_opacity * least_stop(i) };
+        let unknown = opacity < 1.0 && (brush.is_some() || !plain) || self.paint_draws(n, i, DrawnPlace::default(), search);
+        Some(if unknown { 0.0 } else { opacity })
+    }
+
+    /// Whether `i`, at `at`, is a stroke that draws the art of its brush. That art leaves out the paint of
+    /// the stroke, but not its opacity.
+    fn draws_brush_art(&self, i: &AppearanceItem, at: DrawnPlace) -> bool {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        !at.in_brush && self.brushes.stroke(self.doc, s).is_some_and(|b| b.has_art())
+    }
+
+    /// Whether the fill or stroke `i`, at `at`, draws anything: not at an opacity written as 0, nor with
+    /// a gradient that is clear all over, unless it draws brush art or its effects paint without it.
+    pub(super) fn item_draws(&self, i: &AppearanceItem, at: DrawnPlace) -> bool {
+        item_paints(i)
+            && written_opacity(i.opacity()) > 0.0
+            && (!clear_gradient(i.paint()) || self.draws_brush_art(i, at) || vectorcraft_effects::item_paints_without_input(i))
+    }
+
+    /// Is `n` itself, a mask on it, or one of its fills, strokes or characters that paint, not opaque?
+    /// The art in `n` and in its patterns and brushes, and the pixels of an image, are left out.
+    fn translucent(&self, n: &Node, at: DrawnPlace) -> bool {
+        let faint_style = |st: &CharStyle| faint(&st.fill, 1.0) || (st.has_stroke() && faint(&st.stroke, st.stroke_layer().opacity));
+        let faint_item = |i: &AppearanceItem| {
+            let paint = if self.draws_brush_art(i, at) { &Paint::None } else { i.paint() };
+            item_paints(i) && faint(paint, i.opacity())
+        };
+        written_opacity(n.opacity) < 1.0
+            || masked(n)
+            || node_appearances(n).any(|ap| ap.items.iter().any(faint_item))
+            || !self.drawn_styles(n, faint_style).is_empty()
     }
 }

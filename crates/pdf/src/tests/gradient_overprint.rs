@@ -939,6 +939,21 @@ fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
     }
 }
 
+/// A gray over other art of the same brush leaves the inks of that art, as CMYK black does there: printed
+/// separations make each paint of the art of an overprinting stroke overprint by itself.
+#[test]
+fn a_gray_over_other_brush_art_leaves_its_inks_as_cmyk_black_does() {
+    let brushed_with = |top: Color| {
+        let art = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(top)))];
+        let d = brushed(Node::group(NodeId(0), art), |st| st.overprint = true);
+        text(&export_with_report(&d, &options()).unwrap())
+    };
+    let gray = brushed_with(Color::gray(0.5));
+    assert!(gray.contains("/OP true") && gray.contains("1 0 0 0 k") && gray.contains("0 0 0 0.5 k"), "{gray}");
+    assert!(!gray.contains("0.5 g"), "{gray}");
+    assert_eq!(gray, brushed_with(Color::cmyk(0.0, 0.0, 0.0, 0.5)));
+}
+
 /// The pieces of a brush stroke, and tiles written one by one, are drawn in one overprinting form. A
 /// gradient there that covers other art sets every process plate, so that art does not show through.
 #[test]

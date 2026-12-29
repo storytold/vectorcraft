@@ -1005,7 +1005,8 @@ fn run_steps(
         {
             c.insert("params".into(), noted);
         }
-        if let Some(live) = live_cmds.as_deref_mut() {
+        // A restoration that was skipped left the selection alone, so Action Studio has nothing of it to play.
+        if step_succeeded && let Some(live) = live_cmds.as_deref_mut() {
             push_live_step(live, &id, &c, rotate_rel, pre_effect_rel);
         }
         resolved.push((c, groups));

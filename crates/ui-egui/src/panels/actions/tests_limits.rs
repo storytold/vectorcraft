@@ -177,6 +177,8 @@ fn recorded_commands_keep_an_action_at_10_000_steps() {
         let find = |select: bool| json!({"minWidth": 0, "select": select});
         assert_eq!(app.run("document.find", find(true)).unwrap_err(), steps, "Find Objects that selects is recorded");
         assert!(app.run("document.find", find(false)).is_ok());
+        assert_eq!(app.run("art.find", json!({"mode": "replace"})).unwrap_err(), steps, "and so is one of Find & Replace Art");
+        assert!(app.run("art.find", json!({"mode": "preview"})).is_ok());
         let batch = json!({"commands": [{"command": "object.move", "params": moved.clone()}]});
         assert_eq!(app.run("command.batch", batch).unwrap_err(), steps, "a batch is recorded");
         assert_eq!(x(&app), 1.0);

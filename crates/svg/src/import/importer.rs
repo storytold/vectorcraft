@@ -1497,11 +1497,12 @@ impl Importer {
             std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
+            std::mem::take(&mut self.filter_metadata),
             std::mem::take(&mut self.filter_sources),
             std::mem::take(&mut self.mask_flags),
             std::mem::take(&mut self.knockouts),
         );
-        super::files::Groups { mixing: self.mixing, clip_paths: self.clip_paths } = self.files.groups(tree);
+        super::files::Groups { mixing: self.mixing, clip_paths: self.clip_paths, filters: self.filter_metadata } = self.files.groups(tree);
         let art = self.group_node(tree.root(), acc, true);
         (
             self.links,
@@ -1517,6 +1518,7 @@ impl Importer {
             self.unpainted,
             self.mixing,
             self.clip_paths,
+            self.filter_metadata,
             self.filter_sources,
             self.mask_flags,
             self.knockouts,
@@ -1552,7 +1554,7 @@ mod tests {
             symbol_suffixes: HashMap::new(),
             pattern_names: HashSet::new(),
             pattern_suffixes: HashMap::new(),
-            filter_metadata: HashMap::new(),
+            filter_metadata: Arc::default(),
             filter_sources: HashMap::new(),
             files: Files::default(),
             image_keys: HashMap::new(),

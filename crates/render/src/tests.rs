@@ -2375,6 +2375,59 @@ fn an_image_masked_by_a_white_shape_draws_as_if_clipped() {
     assert!(img.pixel(30, 50)[1] > 60, "dimmed: {:?}", img.pixel(30, 50));
 }
 
+#[test]
+fn isolation_dim_applies_in_preview_and_outline_modes() {
+    let mut d = Document::new(100.0, 100.0);
+    let bg = rect_node(&mut d, Rect::new(10.0, 10.0, 50.0, 50.0), Paint::solid(Color::BLACK), Paint::None, 1.0);
+    d.insert(Some(d.layers[0].id), usize::MAX, bg).unwrap();
+    let iso = rect_node(&mut d, Rect::new(60.0, 60.0, 90.0, 90.0), Paint::solid(Color::BLACK), Paint::None, 1.0);
+    let iso_id = d.insert(Some(d.layers[0].id), usize::MAX, iso).unwrap();
+
+    let render = |isolation_dim: f32, outline: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), isolated: Some(iso_id), isolation_dim, outline, ..Default::default() };
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts)
+    };
+
+    // Preview mode: 0% hides other art completely, 100% keeps it black, 25% dims strongly.
+    assert_eq!(render(0.0, false).pixel(30, 30), [255, 255, 255, 255], "0% hides other art");
+    assert_eq!(render(1.0, false).pixel(30, 30), [0, 0, 0, 255], "100% shows other art un-dimmed");
+    let quarter = render(0.25, false).pixel(30, 30)[0];
+    assert!(quarter > 170 && quarter < 215, "25% opacity dims over white: {quarter}");
+    assert_eq!(render(0.0, false).pixel(75, 75), [0, 0, 0, 255], "isolated art stays opaque");
+
+    // Outline mode: 0% hides other art's stroke edge, 100% shows it darker than 50%.
+    let o_zero = render(0.0, true).pixel(10, 30)[0];
+    let o_half = render(0.5, true).pixel(10, 30)[0];
+    let o_full = render(1.0, true).pixel(10, 30)[0];
+    assert_eq!(o_zero, 255, "outline 0% hides non-isolated edge");
+    assert!(o_full < o_half && o_half < o_zero, "outline opacity scales smoothly: full={o_full}, half={o_half}, zero={o_zero}");
+}
+
+#[test]
+fn isolation_dim_invalidates_ancestor_effect_raster() {
+    let mut d = Document::new(100.0, 100.0);
+    let gid = d.alloc_id();
+    let group_id = d.insert(Some(d.layers[0].id), usize::MAX, Node::new(gid, NodeKind::Group { children: vec![], clip: false })).unwrap();
+    let sibling = rect_node(&mut d, Rect::new(10.0, 10.0, 50.0, 50.0), Paint::solid(Color::BLACK), Paint::None, 1.0);
+    d.insert(Some(group_id), usize::MAX, sibling).unwrap();
+    let iso = rect_node(&mut d, Rect::new(60.0, 60.0, 90.0, 90.0), Paint::solid(Color::BLACK), Paint::None, 1.0);
+    let iso_id = d.insert(Some(group_id), usize::MAX, iso).unwrap();
+    d.node_mut(group_id).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: "blur.gaussian".into(),
+        params: serde_json::json!({ "radius": 2.0 }),
+        visible: true,
+    });
+
+    let mut renderer = Renderer::new();
+    let half = RenderOptions { background: Some([255, 255, 255, 255]), isolated: Some(iso_id), isolation_dim: 0.5, ..Default::default() };
+    let zero = RenderOptions { isolation_dim: 0.0, ..half.clone() };
+    let first = renderer.render(&d, 100, 100, Affine::IDENTITY, &half);
+    assert!(first.pixel(30, 30)[0] < 200, "50% dims the blurred sibling: {:?}", first.pixel(30, 30));
+    let second = renderer.render(&d, 100, 100, Affine::IDENTITY, &zero);
+    assert_eq!(second.pixel(30, 30), [255, 255, 255, 255], "reused renderer hides the blurred sibling at 0%");
+    assert!(second.pixel(75, 75)[0] < 50, "isolated blurred child stays opaque: {:?}", second.pixel(75, 75));
+}
+
 /// A pixelated image drawn reduced with `image_mips` on takes its nearest full pixel, not a
 /// mip's average.
 #[test]

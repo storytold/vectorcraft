@@ -76,6 +76,8 @@ fn hints_name_keys_as_the_menus_do() {
     assert!(text("zoom").contains(&pretty("Alt+Click")));
     assert!(text("rotate").contains(&pretty("Alt+Click")));
     assert!(text("eyedropper").contains(&pretty("Alt+Click")));
+    let delete = if cfg!(target_os = "macos") { "Cmd+Click to delete one" } else { "Ctrl+Click to delete one" };
+    assert!(text("sharedPoints").contains("Alt+Click to add a point") && text("sharedPoints").contains(delete));
     assert!(text("perspectiveSelection").contains(&pretty("Alt+Drag")) && text("perspectiveSelection").contains("perpendicular"));
     // The place cursor is no tool of the catalog, so it has no hint of its own.
     assert!(text("place").contains(&pretty("Cmd+Shift+/")), "the Search Commands shortcut");
@@ -1286,6 +1288,7 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
 /// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
 #[test]
 fn the_control_slot_follows_the_interpolate_preference() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("directSelection");
@@ -1300,6 +1303,7 @@ fn the_control_slot_follows_the_interpolate_preference() {
 /// the Tool Icons style of its button.
 #[test]
 fn the_control_slot_follows_the_point_options() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("directSelection");

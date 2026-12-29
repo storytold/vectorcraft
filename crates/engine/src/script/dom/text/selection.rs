@@ -196,7 +196,7 @@ pub(in crate::script) fn selects_objects(id: &str, params: &Value, reply: &Value
         "object.clippingMask.editContents" | "object.clippingMask.editMask" => true,
         "object.envelope.editContents" => reply["editing"] == true,
         "layer.target" => !on("preserveSelection"),
-        "document.find" => on("select"),
+        "document.find" | "art.find" => crate::find_selects(id, params),
         "edit.findNext" => reply["selected"] == true,
         // It selects nothing for issues that are artboards.
         "addon.cleanup.show" => reply["ids"].as_array().is_some_and(|ids| !ids.is_empty()),

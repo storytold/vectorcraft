@@ -136,6 +136,39 @@ fn keeps_process_numbers_tells_which_settings_write_cmyk_as_it_is() {
 }
 
 #[test]
+fn separates_images_as_shown_tells_which_settings_give_rgb_images_the_documents_inks() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let separates = |settings: Value| separates_images_as_shown(&d, &serde_json::from_value(settings).unwrap());
+    let own = cms::active_settings().cmyk;
+    assert!(!separates(json!({})), "images stay in RGB without a conversion");
+    assert!(separates(json!({"output": {"conversion": "destination", "destination": &own}})), "the document's own CMYK profile");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}})), "another CMYK profile");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": SRGB}})), "an RGB destination");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": "No Such Profile"}})), "an unusable destination");
+    let mut x1a: PdfSettings = serde_json::from_value(json!({"standard": "pdfX1a"})).unwrap();
+    x1a.compatibility = x1a.standard.version();
+    assert!(separates_images_as_shown(&d, &x1a), "PDF/X-1a converts to the document's inks");
+}
+
+#[test]
+fn converts_profiled_images_tells_when_only_images_with_the_documents_profile_change_their_inks() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let own = cms::active_settings().cmyk;
+    let other = cms::FOGRA52_CMYK;
+    assert_ne!(own, other);
+    for (what, settings, converts) in [
+        ("no conversion", json!({}), false),
+        ("numbers kept for another CMYK profile", json!({"output": {"conversion": "preserveNumbers", "destination": other}}), true),
+        ("numbers kept for the document's own CMYK profile", json!({"output": {"conversion": "preserveNumbers", "destination": &own}}), false),
+        ("every color converted", json!({"output": {"conversion": "destination", "destination": other}}), false),
+        ("an RGB destination", json!({"output": {"conversion": "preserveNumbers", "destination": SRGB}}), false),
+        ("an unusable destination", json!({"output": {"conversion": "preserveNumbers", "destination": "No Such Profile"}}), false),
+    ] {
+        assert_eq!(converts_profiled_images(&d, &serde_json::from_value(settings).unwrap()), converts, "{what}");
+    }
+}
+
+#[test]
 fn printing_tells_which_jobs_keep_process_numbers_and_spot_plates() {
     let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
     let mut set = PrintSettings::default();
@@ -2127,5 +2160,11 @@ fn overprinting_grays_are_black_ink_in_cmyk_files() {
     assert_eq!(painted(&art(ColorMode::Rgb, true), json!({})), device_gray, "an RGB file");
     let to_cmyk = json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}});
     assert_eq!(painted(&art(ColorMode::Rgb, true), to_cmyk), ink, "an RGB document converted to CMYK");
-    assert_eq!(painted(&art(ColorMode::Cmyk, true), json!({"output": {"profiles": "all"}})), [[0, 0]; 2], "tagged colors");
+    let tagged = json!({"output": {"profiles": "all"}});
+    assert_eq!(painted(&art(ColorMode::Cmyk, true), tagged.clone()), [[0, 0]; 2], "tagged colors");
+    // The gray keeps a gray profile there: in CMYK its fills would be `0 0 0 0.5 scn`.
+    let r = standard_pdf(&art(ColorMode::Cmyk, true), tagged);
+    let t = String::from_utf8_lossy(&r.bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(t.contains(" 0.5 scn ") && !t.contains("0 0 0 0.5 scn"), "{t}");
+    assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [1], "one gray profile");
 }

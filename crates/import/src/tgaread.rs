@@ -4,9 +4,20 @@
 //! [`fix_alpha`] gives the decoded image the transparency the file stores. The file is untrusted:
 //! every read is checked.
 
+use std::ops::Range;
+
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::{Source, SourceError};
 
+use super::by_rows::Part;
+use super::load::err;
 use super::window::Window;
+
+/// The size of the header, after which the image's identification and color map come.
+const HEADER: usize = 18;
+
+/// The message for a file that ends before its color map or its image data does.
+const TRUNCATED: &str = "the Targa file is cut short";
 
 /// Does `bytes` start with a Targa header? The fields must hold values the specification defines:
 /// a color map type of 0 or 1; an image type of 1, 2, 3, 9, 10 or 11 (color-mapped, true-color or
@@ -54,8 +65,12 @@ pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
 ///
 /// An Attributes Type of 0 ("no alpha") with attribute bits in the descriptor counts as alpha.
 pub(super) fn fix_alpha(file: Source<'_>, img: &mut image::RgbaImage) -> Result<(), SourceError> {
+    set_alpha(file, attributes_type(file)?, img)
+}
+
+/// [`fix_alpha`] with the Attributes Type `kind`.
+fn set_alpha(file: Source<'_>, kind: Option<u8>, img: &mut image::RgbaImage) -> Result<(), SourceError> {
     let Some(bits) = file.head().get(17).map(|d| d & 0x0f) else { return Ok(()) };
-    let kind = attributes_type(file)?;
     if bits == 0 || matches!(kind, Some(1 | 2)) {
         img.pixels_mut().for_each(|p| p.0[3] = 255);
         return Ok(());
@@ -171,4 +186,122 @@ fn one_bit_alpha(file: Source<'_>, img: &mut image::RgbaImage) -> Result<(), Sou
         }
     }
     Ok(())
+}
+
+/// A Targa file whose rows are read a band at a time: each band is given to the decoder as a Targa file of
+/// that many rows. Run-length encoded image data is read once from start to end to find where each band
+/// starts.
+pub(super) struct Bands<'a> {
+    file: Source<'a>,
+    /// The file's header, without an identification, and its color map.
+    head: Vec<u8>,
+    /// The file's Attributes Type.
+    kind: Option<u8>,
+    /// The image data of each band, from the top of the image.
+    parts: Vec<Part>,
+}
+
+impl<'a> Bands<'a> {
+    /// Those of Targa file `file`, an image of `width` × `height` pixels whose header the decoder read, in
+    /// the parts `bands` from the top of the image.
+    pub(super) fn new(file: Source<'a>, (width, height): (u32, u32), bands: &[Range<u32>]) -> super::Result<Self> {
+        let cut = || err(TRUNCATED);
+        let mut head = file.head().get(..HEADER).ok_or_else(cut)?.to_vec();
+        let [id_len, map_type, image_type, _, _, m0, m1, entry_bits, _, _, _, _, _, _, _, _, depth, descriptor] = *head else {
+            return Err(cut());
+        };
+        let map_at = HEADER as u64 + u64::from(id_len);
+        let entries = if map_type == 1 { u64::from(u16::from_le_bytes([m0, m1])) } else { 0 };
+        let map = file.read_at(map_at, entries * u64::from(entry_bits.div_ceil(8)))?.ok_or_else(cut)?;
+        let data = map_at + map.len() as u64;
+        put(&mut head, 0, [0]);
+        head.extend(map);
+        let size = u64::from(depth.div_ceil(8));
+        let top_down = descriptor & 0x20 != 0;
+        // The rows of each band as the file counts them.
+        let stored = |ys: &Range<u32>| if top_down { ys.clone() } else { height - ys.end..height - ys.start };
+        let row = u64::from(width);
+        let parts = if image_type < 9 {
+            let part =
+                |rows: Range<u32>| Part { before: vec![], data: data + u64::from(rows.start) * row * size..data + u64::from(rows.end) * row * size };
+            bands.iter().map(|ys| part(stored(ys))).collect()
+        } else {
+            let mut packets = Packets { bytes: Window::new(file), at: data, left: 0, repeats: false, size };
+            let mut read = |ys: &Range<u32>| packets.part(u64::from(ys.end - ys.start) * row);
+            if top_down {
+                bands.iter().map(&mut read).collect::<super::Result<_>>()?
+            } else {
+                let mut parts = bands.iter().rev().map(&mut read).collect::<super::Result<Vec<_>>>()?;
+                parts.reverse();
+                parts
+            }
+        };
+        Ok(Self { file, head, kind: attributes_type(file)?, parts })
+    }
+
+    /// Band `n`, `rows` rows high, as a Targa file of its own.
+    pub(super) fn file(&self, n: usize, rows: u32) -> super::Result<Vec<u8>> {
+        let part = self.parts.get(n).ok_or_else(|| err(TRUNCATED))?;
+        let data = self.file.read_at(part.data.start, part.data.end - part.data.start)?.ok_or_else(|| err(TRUNCATED))?;
+        let mut head = self.head.clone();
+        // At most the height the file has, which takes two bytes.
+        put(&mut head, 14, (rows as u16).to_le_bytes());
+        Ok([head, part.before.clone(), data].concat())
+    }
+
+    /// [`fix_alpha`] of `img`, decoded from `band`, a file that [`Self::file`] gave.
+    pub(super) fn fix_alpha(&self, band: &[u8], img: &mut image::RgbaImage) -> Result<(), SourceError> {
+        set_alpha(Source::Borrowed(band), self.kind, img)
+    }
+}
+
+/// Puts `bytes` at `at` in `head`, which reaches past them.
+fn put<const N: usize>(head: &mut [u8], at: usize, bytes: [u8; N]) {
+    if let Some(slot) = head.get_mut(at..at + N) {
+        slot.copy_from_slice(&bytes);
+    }
+}
+
+/// Run-length encoded image data: packets of one byte, which counts up to 128 pixels, and those pixels, or
+/// one pixel that it repeats. A packet may go on in the next row.
+struct Packets<'a> {
+    bytes: Window<'a>,
+    /// Where the next packet is, or the next pixel of the current one.
+    at: u64,
+    /// The pixels left of the current packet.
+    left: u64,
+    /// Does it repeat one pixel?
+    repeats: bool,
+    /// The bytes of a pixel.
+    size: u64,
+}
+
+impl Packets<'_> {
+    /// The part of the data that holds the next `pixels` pixels.
+    fn part(&mut self, mut pixels: u64) -> super::Result<Part> {
+        cancel::check()?;
+        // The rest of a packet that the last band started, as a packet of its own.
+        let before = match u8::try_from(self.left) {
+            Ok(left @ 1..=128) => vec![(left - 1) | if self.repeats { 0x80 } else { 0 }],
+            _ => vec![],
+        };
+        let start = self.at;
+        while pixels > 0 {
+            if self.left == 0 {
+                let packet = self.bytes.byte(self.at)?.ok_or_else(|| err(TRUNCATED))?;
+                self.at += 1;
+                (self.left, self.repeats) = (u64::from(packet & 0x7f) + 1, packet & 0x80 != 0);
+            }
+            let taken = self.left.min(pixels);
+            (self.left, pixels) = (self.left - taken, pixels - taken);
+            if !self.repeats {
+                self.at += taken * self.size;
+            } else if self.left == 0 {
+                self.at += self.size;
+            }
+        }
+        // The next band repeats the pixel of an unfinished packet too.
+        let end = if self.left > 0 && self.repeats { self.at + self.size } else { self.at };
+        Ok(Part { before, data: start..end })
+    }
 }

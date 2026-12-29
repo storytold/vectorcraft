@@ -552,10 +552,21 @@ pub trait Tool: Send {
     fn finish_edit(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Drops the edit [`Tool::editing`] reports without applying it (Escape), and tells whether
+    /// there was one to drop. A tool that cannot drop its edit returns false.
+    fn cancel_edit(&mut self) -> bool {
+        false
+    }
     /// The Shape Builder's planar map of the selection, with the outline edges, and the gap it
     /// closes, when the tool has one. `shapeBuilder.merge` uses it in place of a map of its own
     /// when the map's inputs are the merge's inputs.
     fn shape_builder_map(&self) -> Option<(std::sync::Arc<builder::BuilderMap>, f64)> {
+        None
+    }
+    /// The inputs of [`Tool::shape_builder_map`] with the art they were read from.
+    /// `shapeBuilder.merge` uses them in place of reading the same art again
+    /// ([`builder::ReadArt::leaves_in`]).
+    fn shape_builder_art(&self) -> Option<builder::ReadArt> {
         None
     }
     /// The Shape Builder merge the tool computed on another thread for its last gesture, which

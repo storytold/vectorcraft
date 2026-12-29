@@ -119,6 +119,23 @@ pub struct FlattenOptions {
     /// RGB), so rasterized areas are in process inks alone. Not a preset option.
     #[serde(skip)]
     pub process_images: bool,
+    /// The file holds an opaque image as it is, with an image of the see-through art over a part of
+    /// it, where both have the same colors (PDF export). Not a preset option.
+    #[serde(skip)]
+    pub keeps_images: bool,
+    /// The file's RGB images are in the inks that a rasterized area of a CMYK document has. Only used
+    /// with [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub separates_images: bool,
+    /// The file converts the CMYK images that carry the document's CMYK profile and keeps the ink
+    /// amounts of the ones without a profile, such as a rasterized area. Only used with
+    /// [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub converts_profiled_images: bool,
+    /// The file writes images with more than the second number of pixels per inch at the first. Only
+    /// used with [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub downsamples_images: Option<(f64, f64)>,
     /// The file's colors are RGB, which don't mix with a spot ink on its plates (a PDF whose colors
     /// are converted to RGB), so areas that mix a spot ink with process inks are in process inks
     /// alone. Not a preset option.
@@ -226,6 +243,10 @@ impl FlattenOptions {
             over_white: None,
             ink_images: false,
             process_images: false,
+            keeps_images: false,
+            separates_images: false,
+            converts_profiled_images: false,
+            downsamples_images: None,
             process_mixes: false,
             discards_overprints: false,
             converts_spots: false,

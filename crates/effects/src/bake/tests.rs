@@ -1860,7 +1860,7 @@ fn an_instances_shape_art_and_bent_art_hold_no_pathfinder_effect() {
 
     let d = doc_with_united_instance(vec![]);
     let hook = |n: &Node| crate::outline_object(Some(&d), n);
-    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None };
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None, axes: None };
     let content = [Arc::new(d.node(NodeId(900)).unwrap().clone())];
     let bent = vectorcraft_doc::live::envelope_expand(&content, &kind, 50.0, Some(&hook));
     let mut paths = 0;
@@ -8068,6 +8068,108 @@ fn objects_outside_symbols_share_the_limit_on_copies() {
     assert_eq!(lost, 1);
 }
 
+/// The clipping path of an object whose copies do not fit clips without the effect that makes them, as
+/// the object is drawn, so that a writer does not make them for the region. That is so for a clip group,
+/// for one in an opacity mask that two objects share, and in the art of an instance that does not fit.
+/// The effects of the clipped art stay.
+#[test]
+fn clipping_paths_lose_the_copies_that_do_not_fit() {
+    const COPIES: usize = 50;
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let clipped = |id: u64| {
+        let mut n = Node::group(NodeId(id), vec![Arc::new(copied_square(id + 1, COPIES)), Arc::new(copied_square(id + 2, COPIES))]);
+        n.set_clips(true);
+        n
+    };
+    let mut d = doc_with(clipped(900));
+    let layer = d.layers[0].id;
+    let mask = Arc::new(clipped(910));
+    for (i, id) in [920, 921].into_iter().enumerate() {
+        let mut n = masked_square(id, Node::clone(&mask), false);
+        n.appearance = copied_square(id, COPIES).appearance;
+        n.extras_mut().mask.as_mut().unwrap().art = mask.clone();
+        d.insert(Some(layer), 1 + i, n).unwrap();
+    }
+    add_symbol(&mut d, "S", clipped(930));
+    let mut copied = instance(940, "S", craft_geom::Affine::IDENTITY);
+    copied.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": COPIES})));
+    d.insert(Some(layer), 3, copied).unwrap();
+    let region = |clip: &Node| crate::clip_outline(clip.clipping_path().unwrap()).unwrap().0.bounding_box();
+
+    let (whole, lost, _) = baked_within(&d, 10_000);
+    assert_eq!(lost, 0);
+    assert!(region(whole.node(NodeId(900)).unwrap()).width() > square.width() + 1.0, "the copies clip when they fit");
+
+    let (short, lost, _) = baked_within(&d, 10);
+    assert_eq!(lost, 4);
+    let mask_of = |id| short.node(NodeId(id)).unwrap().extras().mask.as_ref().unwrap().art.clone();
+    let (first, second) = (mask_of(920), mask_of(921));
+    assert!(Arc::ptr_eq(&first, &second), "the objects still share the mask");
+    for clip in [short.node(NodeId(900)).unwrap(), &first, &short.symbols[0].art] {
+        assert!(near_rect(region(clip), square), "{:?}", region(clip));
+        assert!(makes_copies(&clip.children().unwrap()[1]), "the clipped art keeps its effect");
+    }
+
+    // The writer that takes this document bakes the art of its symbols and masks later.
+    let before = made::LIMIT.replace(10);
+    let baked = bake_document(&d);
+    made::LIMIT.set(before);
+    let baked = baked.expect("the limit changes the clip group");
+    assert!(near_rect(region(baked.node(NodeId(900)).unwrap()), square));
+    assert_eq!(baked.symbols[0].art, d.symbols[0].art);
+    assert_eq!(baked.node(NodeId(920)).unwrap().extras().mask.as_ref().unwrap().art, mask);
+}
+
+#[test]
+fn pattern_tile_clips_without_copies_that_do_not_fit() {
+    let area = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = doc_with(Node::path(NodeId(900), shapes::rectangle(area), Appearance::basic(paint, Paint::None, 0.0)));
+    let art = Node::path(NodeId(913), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::default_art());
+    let tile = Node::new(NodeId(911), NodeKind::Group { children: vec![Arc::new(copied_square(912, 50)), Arc::new(art)], clip: true });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let region = |d: &Document| {
+        let clip = d.patterns[0].art[0].clipping_path().unwrap();
+        crate::clip_outline(clip).unwrap().0.bounding_box()
+    };
+    let (full, lost, _) = baked_within(&d, 1_000);
+    assert_eq!(lost, 0);
+    assert!(region(&full).width() > area.width());
+    let (short, lost, _) = baked_within(&d, 10);
+    assert!(lost > 0);
+    assert!(near_rect(region(&short), area));
+}
+
+#[test]
+fn inline_symbol_keeps_its_size_when_its_clip_shrinks() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let path = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
+    let mut oval = Node::path(NodeId(913), shapes::ellipse(Rect::new(0.0, 0.0, 30.0, 30.0)), Appearance::default_art());
+    oval.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
+    let top = path(914, Rect::new(0.0, 24.0, 40.0, 30.0));
+    let mut clip = Node::group(NodeId(912), vec![Arc::new(oval), top]);
+    clip.extras_mut().clip_intersect = true;
+    let covered = path(915, Rect::new(0.0, 0.0, 80.0, 30.0));
+    let art = Node::new(NodeId(911), NodeKind::Group { children: vec![Arc::new(clip), covered], clip: true });
+
+    let mut d = doc_with(copied_square(900, 50));
+    add_symbol(&mut d, "S", art);
+    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+    text.runs.push(TextRun::inline(InlineArt::new("S"), CharStyle::default()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, Node::new(NodeId(920), NodeKind::Text(Box::new(text.clone())))).unwrap();
+
+    let inline = |d: &Document, text: &TextObject| d.inline_resolved(text).runs[1].inline.as_ref().unwrap().bounds.unwrap();
+    let before = inline(&d, &text);
+    let (short, lost, _) = baked_within(&d, 10);
+    assert!(lost > 0);
+    assert!(short.symbol_art_bounds("S").unwrap().width() < before.width());
+    let NodeKind::Text(written) = &short.node(NodeId(920)).unwrap().kind else { panic!("expected inline type") };
+    assert_eq!(inline(&short, written), before);
+}
+
 /// A symbol instance's copies use the instance allowance even inside a plain object's scope. The
 /// original opacity mask of a top-level instance uses the plain-object allowance.
 #[test]
@@ -8293,16 +8395,19 @@ fn a_clipping_path_with_copying_descendants_stops_before_making_copies() {
     made::Counts::default().put_back();
 }
 
-/// A clip group outside symbols stays as it is when the copies of its clipping path do not fit.
+/// The clipping path of a clip group outside symbols clips without its copies when they do not fit.
 #[test]
 fn copies_of_a_clipping_path_outside_symbols_stop_at_the_limit() {
     let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
     let mut clip = Node { appearance: Appearance::default().into(), ..square(901) };
     clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
     let d = doc_with(Node::new(NodeId(900), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(902))], clip: true }));
-    for (limit, left) in [(1_000, 0), (10, 1)] {
+    for (limit, width, left) in [(1_000, 60.0, 0), (10, 10.0, 1)] {
         let (out, lost, _) = baked_within(&d, limit);
-        assert_eq!((out.node(NodeId(900)) == d.node(NodeId(900)), lost), (left == 1, left), "with a limit of {limit}");
+        let clip = out.node(NodeId(900)).unwrap().clipping_path().unwrap();
+        let region = crate::clip_outline(clip).unwrap().0.bounding_box();
+        assert!((region.width() - width).abs() < 1e-6, "with a limit of {limit}: {region:?}");
+        assert_eq!((makes_copies(clip), lost), (false, left), "with a limit of {limit}");
     }
 }
 

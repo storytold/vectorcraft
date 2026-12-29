@@ -1,0 +1,1 @@
+A perspective grid that a file stores and this version can't read stays in the document. Opening the file warns with the cause, and `perspective.grid.get` returns it in `unreadable`. The perspective commands and tools and the script methods that need the grid give the same message as an error. A grid preset or Define Grid replaces the stored grid in one undo step.

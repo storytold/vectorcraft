@@ -190,26 +190,31 @@ fn live_node<'a>(s: &'a Session, last: &LastRepeater) -> Option<&'a Arc<Node>> {
 }
 
 /// Which settings [`crate::Prefs::repeater_last_settings`] supplies to the next make without
-/// `data`: equal keys mean the same settings, or the defaults both times. A frontend that keeps
+/// `data`, and which object [`crate::Prefs::repeater_create_mode`] has it fill: equal keys mean the
+/// same settings, or the defaults both times, and the same mode. A frontend that keeps
 /// the result of [`crate::cmd::can_make_repeater`] checks again when the key changes.
 #[derive(Clone, Debug, Default)]
 pub struct RepeaterStartKey {
     node: Weak<Node>,
     /// The stored settings while the document no longer holds the Repeater.
     geometry: Weak<RepeaterGrid>,
+    create_mode: String,
 }
 
 impl PartialEq for RepeaterStartKey {
     fn eq(&self, other: &Self) -> bool {
-        self.node.ptr_eq(&other.node) && self.geometry.ptr_eq(&other.geometry)
+        self.node.ptr_eq(&other.node) && self.geometry.ptr_eq(&other.geometry) && self.create_mode == other.create_mode
     }
 }
 
 /// The [`RepeaterStartKey`] of the next make in `s`.
 pub fn repeater_start_key(s: &Session) -> RepeaterStartKey {
-    let Some(last) = preferred(s) else { return RepeaterStartKey::default() };
-    match live_node(s, last) {
-        Some(node) => RepeaterStartKey { node: Arc::downgrade(node), geometry: Weak::new() },
-        None => RepeaterStartKey { node: Weak::new(), geometry: Arc::downgrade(&last.geometry) },
+    let mut key = RepeaterStartKey { create_mode: s.prefs.repeater_create_mode.clone(), ..Default::default() };
+    if let Some(last) = preferred(s) {
+        match live_node(s, last) {
+            Some(node) => key.node = Arc::downgrade(node),
+            None => key.geometry = Arc::downgrade(&last.geometry),
+        }
     }
+    key
 }

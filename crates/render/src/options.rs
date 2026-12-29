@@ -199,10 +199,13 @@ pub struct RenderOptions {
     /// representations consistently.
     pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group, layer or single object. Everything around
-    /// it draws dimmed ([`ISOLATION_DIM`]), except while an opacity mask is edited.
+    /// it draws dimmed ([`Self::isolation_dim`]), except while an opacity mask is edited.
     pub isolated: Option<NodeId>,
+    /// Opacity (`0.0..=1.0`) for artwork outside the isolated container when [`Self::isolated`] is
+    /// `Some`. Defaults to [`ISOLATION_DIM`] (`0.5`). Applies in both Preview and Outline modes.
+    pub isolation_dim: f32,
     /// Screen view with [`Self::isolated`]: the art that clipping paths hide of the isolated object
-    /// draws dimmed ([`ISOLATION_DIM`]) over the page.
+    /// draws dimmed ([`Self::isolation_dim`]) over the page.
     pub clipped_art_in_isolation: bool,
     /// Outline the clipping paths when [`Self::clipped_art_in_isolation`] shows the art they hide.
     pub clipped_art_outlines: bool,
@@ -428,6 +431,7 @@ impl Default for RenderOptions {
             isolated: None,
             clipped_art_in_isolation: false,
             clipped_art_outlines: false,
+            isolation_dim: ISOLATION_DIM,
             precise: false,
             supersample: false,
             fine_images: false,

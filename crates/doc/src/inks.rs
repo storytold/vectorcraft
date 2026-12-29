@@ -8,7 +8,7 @@ use std::sync::Arc;
 use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
 use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 
 use crate::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeKind};
 
@@ -182,7 +182,8 @@ pub struct SpotInks {
 
 impl SpotInks {
     /// The spot inks of `doc` among the stops of gradient `g`, side by side or not, so they still
-    /// serve once the stops are moved; `None` when it has fewer than two.
+    /// serve once the stops are moved; `None` when it has fewer than two and mixes no tints of one
+    /// ([`Gradient::mixes_inks`]).
     pub fn of(doc: &Document, g: &Gradient) -> Option<Self> {
         Self::among(g, doc.color_mode == ColorMode::Cmyk, |name| spot_color(doc, name))
     }
@@ -199,7 +200,7 @@ impl SpotInks {
                 inks.push((name.clone(), color));
             }
         }
-        (inks.len() > 1).then_some(Self { inks, cmyk })
+        (inks.len() > 1 || g.mixes_inks()).then_some(Self { inks, cmyk })
     }
 
     /// Whether the document draws the mixed gradient in CMYK ink planes.
@@ -220,12 +221,32 @@ impl SpotInks {
 }
 
 /// Gradient `g` as `doc` shows it, with two spot inks side by side printed over each other
-/// ([`SpotInks`]); `None` when it shows as it is.
+/// and tints mixed as their ink is defined ([`SpotInks`]); `None` when it shows as it is.
 pub fn shown_gradient(doc: &Document, g: &Gradient) -> Option<Gradient> {
-    if !g.links_two_inks() {
+    shown_gradient_in(doc, g, false)
+}
+
+/// [`shown_gradient`], or for the art of an opacity mask when `in_mask`. The canvas takes a mask from
+/// the colors on screen, so its art in a CMYK document mixes two inks as an RGB document does.
+pub fn shown_gradient_in(doc: &Document, g: &Gradient, in_mask: bool) -> Option<Gradient> {
+    if !g.mixes_inks() {
         return None;
     }
-    SpotInks::of(doc, g)?.mixed(g)
+    SpotInks::among(g, doc.color_mode == ColorMode::Cmyk && !in_mask, |name| spot_color(doc, name))?.mixed(g)
+}
+
+/// Gradient `g` as the ink planes of a CMYK document draw it, for output that mixes display colors
+/// ([`Gradient::with_ink_curves`]), two spot inks side by side printed over each other
+/// ([`shown_gradient`]). `None` in an RGB document, for a freeform gradient, which draws from its
+/// points, and without stops. The art of an opacity mask isn't drawn in inks ([`shown_gradient_in`]).
+pub fn ink_ramp(doc: &Document, g: &Gradient) -> Option<Gradient> {
+    if doc.color_mode != ColorMode::Cmyk || g.kind == GradientKind::Freeform || g.stops.is_empty() {
+        return None;
+    }
+    let cms = vectorcraft_color::cms::active();
+    let intent = cms.settings().intent;
+    let mixed = shown_gradient(doc, g);
+    Some(mixed.as_ref().unwrap_or(g).with_ink_curves(|c| cms.to_cmyk(c, intent)))
 }
 
 /// `g` with its gradient as [`shown_gradient`] gives it.

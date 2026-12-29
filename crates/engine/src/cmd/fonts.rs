@@ -3162,9 +3162,10 @@ fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A count of the changes of the fonts every open document may draw in (Refresh Font List) and of
-/// the Language packs its type may hyphenate with, in every session of the process. A document whose
-/// [`vectorcraft_doc::Document::type_measured`] is another value has type laid out in other fonts or
-/// with other packs ([`Session::poll_fonts`]). It starts at 1, so 0 stays "not measured yet".
+/// the Language packs and hyphenation exceptions its type may hyphenate with, in every session of the
+/// process. A document whose [`vectorcraft_doc::Document::type_measured`] is another value has type laid
+/// out in other fonts or with other packs or exceptions ([`Session::poll_fonts`]). It starts at 1, so 0
+/// stays "not measured yet".
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// [`GENERATION`] now, one more once the first scan of the installed fonts ends that type was laid
@@ -3173,8 +3174,8 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire).wrapping_add(vectorcraft_text::FontDb::global().late_scans())
 }
 
-/// The fonts every document may draw in changed: every open document's type is measured again
-/// ([`Session::poll_fonts`]).
+/// The fonts every document may draw in or the hyphenation exceptions changed: every open document's type
+/// is measured again ([`Session::poll_fonts`]).
 pub(crate) fn fonts_changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }

@@ -1006,9 +1006,11 @@ fn between_slices_every_change_is_refused_and_readers_see_the_committed_art() {
         ("command.batch", json!({"commands": []})),
         ("effect.apply", json!({})),
         ("script.run", json!({"source": "1"})),
+        ("art.find", json!({"mode": "replace"})),
     ] {
         assert!(matches!(s.execute(id, &p), Err(EngineError::Busy)), "{id}");
     }
+    assert_eq!(s.execute("art.find", &json!({"mode": "preview"})).unwrap()["count"], json!(1), "a find that does not select only reads");
     assert!(matches!(s.begin_interaction("x"), Err(EngineError::Busy)));
     assert!(matches!(s.edit("x", |_, _| Ok(())), Err(EngineError::Busy)));
     assert!(matches!(s.preview("shape.rectangle", &rect(1)), Err(EngineError::Busy)));
