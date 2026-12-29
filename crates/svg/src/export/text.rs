@@ -683,8 +683,14 @@ impl Writer<'_> {
         if let Some((path, start)) = on_path {
             return self.text_on_path(n, t, lay, path, start);
         }
-        self.note_fonts(t, lay);
         let lines = text_lines(t, lay, self.opts.fewer_tspans);
+        if !self.opts.fewer_tspans
+            && let Some(why) = layout_spacing_outlines(t, lay, &lines)
+        {
+            self.warn(why);
+            return self.text_outlines(n, t, lay);
+        }
+        self.note_fonts(t, lay);
         // `drawn` holds the styles the layout draws the text in: Shrink Text to Fit scales its sizes, explicit leading and baseline shifts.
         let fitted = (lay.fit_scale != 1.0).then(|| vectorcraft_text::scaled(t, lay.fit_scale));
         let drawn = fitted.as_ref().unwrap_or(t);
@@ -1440,10 +1446,10 @@ struct Segment {
     x: f64,
     y: f64,
     text: String,
-    /// The width a reader gives the segment (tracking included). On a line that is justified or
-    /// set with Mojikumi (unless `fewer`), that is the width without justification and Mojikumi
-    /// ([`reader_advances`]), for horizontally scaled type also without its last character's
-    /// kerning against the character after it ([`end_segment`]); elsewhere, the laid-out width.
+    /// The width a reader gives the segment (tracking included). On a line that is justified, set
+    /// with Mojikumi or spaced by the layout ([`layout_spaces`]) (unless `fewer`), that is the width
+    /// without that spacing ([`reader_advances`]), for horizontally scaled type also without its last
+    /// character's kerning against the character after it ([`end_segment`]); elsewhere, the laid-out width.
     advance: f64,
     /// The next segment needs its own position (after a tab, a word space of a justified line, or
     /// the next segment starts with a character the layout draws elsewhere than a reader would).
@@ -1543,7 +1549,8 @@ fn repeat_widen(g: &vectorcraft_text::PositionedGlyph, cluster: &str) -> f64 {
 /// caps are upper case. Unless `fewer`, a line that is justified or composed with Mojikumi also
 /// starts a new segment at each character the layout draws elsewhere than a reader continuing
 /// the segment would ([`reader_advances`]): a Justify All line's letter gaps, the gaps between
-/// the characters of a justified Japanese line, and the spacing Mojikumi changes. Text with Insert
+/// the characters of a justified Japanese line, and the spacing Mojikumi changes. Type the layout
+/// spaces itself ([`layout_spaces`]) does so on every line, its list markers included. Text with Insert
 /// Aki or Tsume does so on every line, with `fewer` too.
 fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -> Vec<Line> {
     let plain = t.plain_text();
@@ -1551,6 +1558,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     let (mut kerned, mut unkerned) = (None, None);
     // Insert Aki and Tsume move characters from where a reader draws them, with `fewer` too.
     let aki = t.runs.iter().any(|r| r.style.aki_left != 0.0 || r.style.aki_right != 0.0 || r.style.tsume != 0.0);
+    let own_spacing = !fewer && layout_spaces(t, lay);
     for line in &lay.lines {
         let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
@@ -1561,7 +1569,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // where a reader draws them, on every line (Block's word gap among them).
         let spaced = !fewer && !t.layout_justification(style).desired_is_default();
         let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
-        let reader = if aki || split_words || spaced || (!fewer && mojikumi) {
+        let reader = if aki || split_words || spaced || own_spacing || (!fewer && mojikumi) {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
         } else {
             None
@@ -1574,7 +1582,10 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         let mut cluster = None;
         // A list marker's glyphs write its characters and then a tab (glyph `i` of the layout).
         let source = |i: usize, g: &vectorcraft_text::PositionedGlyph| {
-            lay.marker_text(i)
+            own_spacing
+                .then(|| marker_character(t, lay, i))
+                .flatten()
+                .or_else(|| lay.marker_text(i))
                 .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") })
         };
         let mut glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
@@ -1633,6 +1644,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
                     let before = if before.is_finite() { before } else { 0.0 };
                     (g.advance - before, g.origin.x + before)
                 }
+                None if own_spacing && g.len == 0 => (added_advance(t, g, &run.style, lay, line.glyph_start + k), g.origin.x),
                 None => (g.advance, g.origin.x),
             };
             let repeat = shown_repeat(lay, line.glyph_start + k, g);
@@ -1666,8 +1678,11 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             };
             let y = g.origin.y;
             let fresh = std::mem::take(&mut after_inline) || turned || scale != 1.0 || segs.last().is_some_and(|last| last.scale != 1.0);
-            // The layout draws the character elsewhere than a reader continuing the line would.
+            let marker = lay.marker_of(line.glyph_start + k).is_some();
+            // The layout draws the character elsewhere than a reader continuing the line would. A marker's
+            // glyph without characters of its own is part of the marker, which its first glyph writes whole.
             let moved = reader.is_some()
+                && !(marker && piece.is_empty())
                 && segs.last().is_some_and(|last| (x - pen).abs() > PLACE_TOLERANCE || (g.origin.y - last.y).abs() > PLACE_TOLERANCE);
             pen = x + advance;
             // A glyph at another height starts a segment: Character Alignment moves a run's characters
@@ -1676,12 +1691,21 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             // A list marker is a segment of its own, and so is the text after it. In horizontally
             // scaled type a tab is a segment apart from the characters before it, so a reader
             // stretching those characters to their width (`textLength`) stretches them alone.
-            let marker = lay.marker_of(line.glyph_start + k).is_some();
+            // A reader would kern the characters of a marker that the layout spaces itself.
+            let apart = own_spacing && marker && !piece.is_empty() && piece != "\t";
             let tab_apart = piece == "\t" && (run.style.h_scale - run.style.v_scale).abs() > 1e-9;
             match segs.last_mut() {
                 // The character a repeat mark is drawn as is a segment of its own, stretched to its width.
                 Some(last)
-                    if last.run == g.run && !last.brk && !fresh && !moved && level && last.marker == marker && !tab_apart && repeat.is_none() =>
+                    if last.run == g.run
+                        && !last.brk
+                        && !fresh
+                        && !moved
+                        && !apart
+                        && level
+                        && last.marker == marker
+                        && !tab_apart
+                        && repeat.is_none() =>
                 {
                     last.text.push_str(&piece);
                     last.advance += advance;
@@ -1689,7 +1713,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
                 }
                 last => {
                     if let Some(last) = last {
-                        last.brk |= turned || moved || last.marker != marker;
+                        last.brk |= turned || moved || apart || last.marker != marker;
                         end_segment(last, tail, t, lay, &mut unkerned);
                     }
                     let lines = drawn_by.get(k).copied();
@@ -1707,6 +1731,101 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         }
     }
     lines
+}
+
+/// Whether the layout spaces the characters of `t` by itself on every line, where a reader has only
+/// the font's own widths and kerning: whole-point advances (System Layout on or Fractional Widths
+/// off) and Optical kerning, which a kerning value replaces in all but the list markers.
+fn layout_spaces(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    t.whole_widths().is_some()
+        || t.runs.iter().any(|r| !r.text.is_empty() && r.style.optical_kerning && r.style.kerning.is_none())
+        || lay.markers.iter().any(|m| layout_spaces_marker(t, lay, m))
+}
+
+/// [`layout_spaces`] for the characters of list marker `m`, which has no kerning value
+/// ([`vectorcraft_doc::text::ParaList::marker_style`]).
+fn layout_spaces_marker(t: &TextObject, lay: &vectorcraft_text::TextLayout, m: &vectorcraft_text::ListMarker) -> bool {
+    let run = lay.glyphs.get(m.glyphs.start).and_then(|g| t.runs.get(g.run));
+    t.whole_widths().is_some() || run.is_some_and(|r| r.style.optical_kerning)
+}
+
+/// Why type `t`, laid out as `lay` and written as `lines`, must be outlines when the layout spaces its
+/// characters: placed one at a time, they would leave gaps or darken overlaps in an underline or
+/// strikethrough, or lose the glyphs a list marker is drawn with. `None` when a reader draws it as the
+/// layout does.
+fn layout_spacing_outlines(t: &TextObject, lay: &vectorcraft_text::TextLayout, lines: &[Line]) -> Option<&'static str> {
+    if !layout_spaces(t, lay) {
+        return None;
+    }
+    if lines.iter().any(|line| breaks_decorations(t, line)) {
+        return Some(
+            "underlined or struck-through type with System Layout on, Fractional Widths off or Optical kerning is outlined to preserve its decoration bars",
+        );
+    }
+    let joined = |m: &vectorcraft_text::ListMarker| layout_spaces_marker(t, lay, m) && marker_characters(t, lay, m).is_none();
+    lay.markers.iter().any(joined).then_some(
+        "type with joined letters in its list numbers and System Layout on, Fractional Widths off or Optical kerning is outlined to keep its look",
+    )
+}
+
+/// The one character glyph `i` of `lay` draws of its list marker, which the layout spaces itself. `None`
+/// for the marker's tab and for any other glyph.
+fn marker_character<'a>(t: &TextObject, lay: &'a vectorcraft_text::TextLayout, i: usize) -> Option<&'a str> {
+    let m = lay.marker_of(i).filter(|m| layout_spaces_marker(t, lay, m))?;
+    marker_characters(t, lay, m)?.into_iter().find_map(|(j, c)| (j == i).then_some(c))
+}
+
+/// The glyphs of list marker `m` (their places in `lay`), its tab left out, each with the character it
+/// draws. `None` when a reader would not draw the characters with the same glyphs one at a time: the
+/// font joins them or draws one by those beside it.
+fn marker_characters<'a>(t: &TextObject, lay: &vectorcraft_text::TextLayout, m: &'a vectorcraft_text::ListMarker) -> Option<Vec<(usize, &'a str)>> {
+    let glyphs: Vec<usize> = m.glyphs.clone().filter(|&j| j != m.tab).collect();
+    let chars: Vec<&str> = m.text.char_indices().filter_map(|(at, c)| m.text.get(at..at + c.len_utf8())).collect();
+    let alone = |(&j, c): (&usize, &&str)| {
+        lay.glyphs.get(j).is_some_and(|g| {
+            let mut shown = t.runs.get(g.run).map(|r| shown_text(c, &r.style)).unwrap_or_default();
+            shown.pop().filter(|_| shown.is_empty()).zip(FontDb::global().face_by_id(g.font_id)).is_some_and(|(c, face)| face.glyph_for(c) == g.gid)
+        })
+    };
+    (glyphs.len() == chars.len() && glyphs.iter().zip(&chars).all(alone)).then(|| glyphs.into_iter().zip(chars).collect())
+}
+
+/// Whether adjacent segments in `line` of `t` leave a gap or overlap in an underline or strikethrough
+/// that continues across them. A reader draws each bar as far as its segment's own characters reach.
+/// Overlapping bars can darken unless both fills are opaque solids. Tabs and inline graphics can
+/// interrupt a bar.
+fn breaks_decorations(t: &TextObject, line: &Line) -> bool {
+    line.segs.windows(2).any(|pair| {
+        let [a, b] = pair else { return false };
+        if a.marker || b.marker || a.text.ends_with('\t') {
+            return false;
+        }
+        let runs = t.runs.get(a.run..=b.run).unwrap_or_default();
+        let Some((first, last)) = runs.first().zip(runs.last()) else { return false };
+        let (first, last) = (&first.style, &last.style);
+        let continues = (first.underline && last.underline) || (first.strikethrough && last.strikethrough);
+        if !continues || runs.iter().any(|r| r.inline.is_some()) {
+            return false;
+        }
+        let gap = b.x - (a.x + a.advance * a.scale);
+        gap > PLACE_TOLERANCE
+            || (gap < -PLACE_TOLERANCE
+                && !first.fill.is_none()
+                && !last.fill.is_none()
+                && !(matches!(first.fill, Paint::Solid { .. }) && matches!(last.fill, Paint::Solid { .. })))
+    })
+}
+
+/// The advance a reader gives glyph `g`, glyph `i` of `lay`, that the layout adds in a run of style
+/// `st`: its own width and, unless it is a list marker's
+/// ([`vectorcraft_doc::text::ParaList::marker_style`]), the run's letter spacing. A marker's tab keeps
+/// the gap it takes, and a marker written whole its laid-out width.
+fn added_advance(t: &TextObject, g: &vectorcraft_text::PositionedGlyph, st: &CharStyle, lay: &vectorcraft_text::TextLayout, i: usize) -> f64 {
+    match lay.marker_of(i) {
+        Some(m) if i == m.tab || !layout_spaces_marker(t, lay, m) => g.advance,
+        Some(_) => g.width,
+        None => g.width + letter_spacing(st, lay),
+    }
 }
 
 /// Ends segment `seg` of horizontally scaled type (or a glyph Glyph Scaling scales), which a reader stretches to its width
@@ -1737,9 +1856,9 @@ thread_local! {
 
 /// The advance a reader of live SVG text gives each character cluster of `t` and how far from
 /// its pen it draws the cluster's first glyph, keyed by the cluster's byte offset: `t` laid out
-/// as point type (which isn't justified) without Mojikumi, scaled as `t`'s layout `lay` is by
-/// Shrink Text to Fit. Without `kerning`, the font's pair kerning is left out (as manual
-/// kerning leaves it out). When that leaves `t` as it is, its glyphs are read from `lay`, which
+/// as point type (which isn't justified) without Mojikumi, whole-point advances or Optical kerning,
+/// scaled as `t`'s layout `lay` is by Shrink Text to Fit. Without `kerning`, the font's pair kerning
+/// is left out (as manual kerning leaves it out). When that leaves `t` as it is, its glyphs are read from `lay`, which
 /// is `t`'s layout, instead of laying it out again.
 fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: bool) -> HashMap<usize, (f64, f64)> {
     // Mojikumi that spaces none of the characters sets them as Mojikumi None does.
@@ -1754,8 +1873,13 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         // A reader spaces words and letters as the font does.
         p.justification = vectorcraft_doc::JustificationOptions::default();
     }
+    // It advances by the font's own widths and kerns the pairs the font does.
+    if set.whole_widths().is_some() {
+        set.set_whole_widths(false, true);
+    }
     let turned = !lay.vertical && set.runs.iter().any(|r| r.style.rotation != 0.0);
     for r in &mut set.runs {
+        r.style.optical_kerning = false;
         if !kerning {
             r.style.kerning.get_or_insert(0.0);
         }
@@ -1766,8 +1890,8 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         r.style.aki_right = 0.0;
         r.style.tsume = 0.0;
     }
-    // The Aki and Tsume taken off are part of what the source spacing is kept for: the letters `t`
-    // sets apart stay apart without them, and spacing that `t` no longer uses does not come back.
+    // The Aki, Tsume and Optical kerning taken off are part of what the source spacing is kept for:
+    // the letters `t` sets apart stay apart without them, and spacing that `t` no longer uses does not come back.
     if set.source_spacing.is_some() && set.runs != t.runs {
         let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
         set.keep_source_spacing(None, separate);
@@ -1786,11 +1910,29 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         &relaid.glyphs
     };
     let mut out: HashMap<usize, (f64, f64)> = HashMap::new();
+    let mut lengths: HashMap<usize, usize> = HashMap::new();
     for g in glyphs.iter().filter(|g| g.len > 0) {
         let (advance, _) = out.entry(g.byte).or_insert((0.0, (g.xf.translation().x - g.origin.x) * lay.fit_scale));
         *advance += g.advance * lay.fit_scale;
+        lengths.insert(g.byte, g.len);
     }
+    // Characters that only one of the two layouts joins (the letters of a ligature in type whose spacing
+    // sets them apart): each cluster `t` draws has the advance of its own glyphs.
+    let mut own: HashMap<usize, (f64, f64)> = HashMap::new();
+    for g in lay.glyphs.iter().filter(|g| g.len > 0 && lengths.get(&g.byte) != Some(&g.len)) {
+        let spacing = t.runs.get(g.run).map_or(0.0, |r| letter_spacing(&r.style, lay));
+        let (advance, _) = own.entry(g.byte).or_insert((spacing, 0.0));
+        *advance += if g.scale > 0.0 { g.width / g.scale } else { g.width };
+    }
+    out.extend(own);
     out
+}
+
+/// The tracking and manual kerning that a reader adds after each character of a run in style `st` of
+/// type laid out as `lay`, in text space.
+fn letter_spacing(st: &CharStyle, lay: &vectorcraft_text::TextLayout) -> f64 {
+    let spacing = (st.tracking + st.kerning.unwrap_or(0.0)) / 1000.0 * st.size * lay.fit_scale * vectorcraft_text::spacing_scale(st, false);
+    if spacing.is_finite() { spacing } else { 0.0 }
 }
 
 /// One line of bidirectional type, written as one text chunk.
