@@ -258,6 +258,33 @@ impl LockedArtboards<'_> {
     pub fn holds_id(&self, id: NodeId) -> bool {
         !self.rects.is_empty() && self.symbols.document().layer_object(id).is_some_and(|n| self.holds(n))
     }
+    /// The first `most` objects on a locked artboard among `rows` and, at any depth, in the layers
+    /// and sublayers among them ([`LockedArtboards::holds_id`]).
+    pub fn held_in(&self, rows: &[NodeId], most: usize) -> Vec<NodeId> {
+        let mut held = vec![];
+        if self.is_empty() {
+            return held;
+        }
+        for id in rows {
+            let Some(row) = self.symbols.document().node(*id) else { continue };
+            let mut left = vec![row];
+            while let Some(n) = left.pop() {
+                if held.len() >= most {
+                    return held;
+                }
+                if n.is_layer() {
+                    left.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
+                    continue;
+                }
+                // A row inside a group is on the artboards its group is on.
+                let on = if n.id == *id { self.holds_id(*id) } else { self.holds(n) };
+                if on {
+                    held.push(n.id);
+                }
+            }
+        }
+        held
+    }
 }
 
 /// [`Document::retired_artboard_id`]: not document content, so two documents are equal whatever it

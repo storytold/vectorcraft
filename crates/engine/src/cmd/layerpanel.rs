@@ -12,7 +12,7 @@ use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::buildcmds::LivePaintMove;
-use super::layer::{MAX_ROWS, NewLayers, can_leave, row_roots, rows_param};
+use super::layer::{MAX_ROWS, NewLayers, can_leave, refuse_on_locked_artboard, row_roots, rows_param};
 use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, object_param, ok, switch_or};
 use crate::EngineError;
 
@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
             has_doc,
             flatten
         ),
@@ -484,6 +484,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let others: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && l.visible && !l.is_template()).map(|l| l.id).collect();
     let hidden: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && !l.visible && !l.is_template()).map(|l| l.id).collect();
+    refuse_on_locked_artboard(d, &hidden, C)?;
     s.edit("Flatten Artwork", |d, sel| {
         // Hidden layers are discarded with their guides.
         d.remove_many(&hidden)?;

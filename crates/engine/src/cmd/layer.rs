@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Selection",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} delete rows: layers, sublayers, groups or objects with what they hold (default: the highlighted rows, else the current layer). The last layer stays → {deleted}",
+            "{ids?|id?} delete rows: layers, sublayers, groups or objects with what they hold (default: the highlighted rows, else the current layer). The last layer stays. An object among them on a locked artboard is an error, and nothing is deleted → {deleted}",
             has_doc,
             delete_rows
         ),
@@ -656,6 +656,20 @@ fn new_sublayer(s: &mut Session, p: &Value) -> Result<Value> {
     add_layer(s, p, C, "New Sublayer", |_| Ok((Some(parent), index)))
 }
 
+/// The error of a deletion of an object on a locked artboard.
+pub(crate) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+
+/// Refuses command `cmd`, which deletes `rows` with what they hold, when an object among that is on
+/// a locked artboard. The error lists the first 20 such objects.
+pub(super) fn refuse_on_locked_artboard(d: &Document, rows: &[NodeId], cmd: &str) -> Result<()> {
+    let held = d.locked_artboards().held_in(rows, 20);
+    if held.is_empty() {
+        return Ok(());
+    }
+    let list = held.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
+    Err(bad(cmd, format!("{ON_LOCKED_ARTBOARD}: {list}")))
+}
+
 fn delete_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = rows_param(s, p, "layer.delete")?;
     let st = s.doc()?;
@@ -667,6 +681,7 @@ fn delete_rows(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.layers.iter().all(|l| listed.contains(&l.id)) {
         return Err(EngineError::Other("a document needs at least one layer".into()));
     }
+    refuse_on_locked_artboard(&st.doc, &ids, "layer.delete")?;
     s.edit("Delete Selection", |d, sel| {
         // The guides on the deleted layers go with them.
         d.remove_many(&ids)?;

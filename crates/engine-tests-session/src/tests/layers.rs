@@ -1129,6 +1129,45 @@ fn delete_and_duplicate_rows() {
     assert_eq!(s.doc().unwrap().current_layer(), Some(layer), "the current layer moves on");
 }
 
+/// Deleting a layer, a sublayer, a group, a member of a group or an object, and flattening away a
+/// hidden layer, is refused while the art is on a locked artboard, and nothing changes. A layer
+/// with art on unlocked artboards only goes, and so does the refused one once the artboard is
+/// unlocked.
+#[test]
+fn deleting_rows_keeps_the_art_on_a_locked_artboard() {
+    let mut s = session();
+    let (layer, sub, a, g, b, c) = tree(&mut s);
+    run(&mut s, "artboard.new", json!({"x": 1000, "y": 0, "width": 200, "height": 200}));
+    let hidden = id(&run(&mut s, "layer.new", json!({"top": true})));
+    let kept = rect(&mut s, 150.0);
+    let off = id(&run(&mut s, "layer.new", json!({"top": true})));
+    rect(&mut s, 1050.0);
+    let other = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "layer.setProps", json!({"ids": [hidden.0], "visible": false}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": true}));
+    let (before, steps) = (format!("{:?}", s.doc().unwrap().doc.layers), undos(&s));
+    for (command, params, held) in [
+        ("layer.delete", json!({"ids": [layer.0]}), vec![c, a, g]),
+        ("layer.delete", json!({"ids": [sub.0, off.0]}), vec![a, g]),
+        ("layer.delete", json!({"ids": [g.0]}), vec![g]),
+        ("layer.delete", json!({"ids": [b.0]}), vec![b]),
+        ("layer.delete", json!({"ids": [hidden.0]}), vec![kept]),
+        ("layer.flatten", json!({"id": other.0}), vec![kept]),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        let list = held.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
+        assert!(e.ends_with(&format!("on a locked artboard: {list}")), "{command} {params}: {e}");
+        assert_eq!((format!("{:?}", s.doc().unwrap().doc.layers), undos(&s)), (before.clone(), steps), "{command} {params}");
+    }
+    run(&mut s, "layer.delete", json!({"ids": [off.0]}));
+    assert!(s.doc().unwrap().doc.node(off).is_none());
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": false}));
+    run(&mut s, "layer.delete", json!({"ids": [layer.0, hidden.0]}));
+    let left: Vec<NodeId> = s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect();
+    assert_eq!(left, [other]);
+}
+
 #[test]
 fn collect_merge_flatten_and_reverse() {
     let mut s = session();
