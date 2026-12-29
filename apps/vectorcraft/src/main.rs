@@ -44,6 +44,8 @@ mod display_profile;
 mod gpu;
 mod hang_watch;
 mod launch_profile;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod linux_malloc;
 #[cfg(target_os = "linux")]
 mod linux_stylus;
 mod logging;
@@ -865,6 +867,9 @@ fn main() -> std::process::ExitCode {
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
     vectorcraft_render::follow_installed_memory();
+    // Before any thread starts: glibc's limit on memory arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_malloc::install();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);
