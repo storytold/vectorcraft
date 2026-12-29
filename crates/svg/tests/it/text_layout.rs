@@ -1896,9 +1896,12 @@ fn spacing_in_uniformly_scaled_type_takes_the_scale() {
     }
 }
 
+/// A named setting of a type object.
+type Setting = (&'static str, fn(&mut TextObject));
+
 /// The spacing that is the layout's own on every line: whole-point advances, also ones that Scale Text
 /// Attributes made another width, and Optical kerning.
-const LAYOUT_SPACING: [(&str, fn(&mut TextObject)); 5] = [
+const LAYOUT_SPACING: [Setting; 5] = [
     ("System Layout", |t| t.system_layout = true),
     ("Fractional Widths off", |t| t.fractional_widths = false),
     ("wider points", |t| (t.fractional_widths, t.whole_width) = (false, 1.3)),
