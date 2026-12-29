@@ -2666,7 +2666,8 @@ fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
         let objects = back.layers[0].children().unwrap();
         let read = if in_mask { gradient(&objects[0].extras().mask.as_ref().unwrap().art) } else { gradient(&objects[1]) };
         let Paint::Gradient(g) = read else { panic!("a gradient") };
-        (g.swatch.is_some(), warnings.iter().filter(|w| *w == writer::MASK_SWATCH).count())
+        // The reader names a gradient without a swatch after its own definition.
+        (g.swatch.as_deref() == Some("Ramp"), warnings.iter().filter(|w| *w == writer::MASK_SWATCH).count())
     };
     assert_eq!(linked(false), (true, 0), "on the page");
     assert_eq!(linked(true), (false, 1), "in the mask");
