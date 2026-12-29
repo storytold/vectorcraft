@@ -48,12 +48,14 @@ pub fn with_pictures(code: &str, urls: &[String]) -> Result<String, String> {
         let Some(url) = number.and_then(|n| urls.get(n.checked_sub(1)?)) else { continue };
         let at = link.range_value();
         let (Some(start), Some(end)) = (at.start.checked_sub(head), at.end.checked_sub(head)) else { continue };
+        let (quote, entity) = if code.as_bytes().get(end) == Some(&b'\'') { ('\'', "&apos;") } else { ('"', "&quot;") };
+        let url = url.replace(quote, entity);
         length += url.len();
         // A name can be written any number of times.
         if length > 2 * SvgFilter::MAX_WITH_PICTURES {
             break;
         }
-        edits.push((start, end, url.clone()));
+        edits.push((start, end, url));
     }
     let whole = edited(code, edits).ok_or("give one <filter> element")?;
     within_size(&whole)?;
@@ -78,7 +80,7 @@ mod tests {
     #[test]
     fn a_filters_code_names_its_long_pictures() {
         let long = format!("data:image/png;base64,{}", "A".repeat(SvgFilter::MAX_XML));
-        let short = "data:image/png;base64,BBBB";
+        let short = "data:image/png;name=it's&amp;mine;base64,BBBB";
         let (code, urls) = without_pictures(&filter(&long, short));
         assert_eq!(code, filter("picture-1", "picture-2"));
         assert_eq!(urls, [long.clone(), short.to_string()]);
@@ -86,6 +88,10 @@ mod tests {
             (code, filter(&long, short)),
             (filter("picture-2", "picture-1"), filter(short, &long)),
             (filter("picture-2", "picture-2"), filter(short, short)),
+            (
+                "<filter><feImage href='picture-2'/></filter>".into(),
+                "<filter><feImage href='data:image/png;name=it&apos;s&amp;mine;base64,BBBB'/></filter>".into(),
+            ),
             (filter("picture-0", "picture-3"), filter("picture-0", "picture-3")),
         ] {
             assert_eq!(with_pictures(&edit, &urls), Ok(whole), "{edit}");

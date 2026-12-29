@@ -955,6 +955,22 @@ fn style_rules_match_beside_art_of_zero_size() {
     }
 }
 
+#[test]
+fn split_style_sheets_warn_when_zero_size_edits_can_change_matches() {
+    let warning = "style rules may not apply beside art of zero size: the style sheet can't be moved into the elements";
+    let nested = r#"<svg id="n" width="0" height="20"><rect width="8" height="8"/></svg>"#;
+    for (rule, width, expected) in [
+        (r##"use[href="#n"] + rect{fill:red}"##, 0, vec![warning]),
+        ("svg + use + rect{fill:red}", 20, vec![warning]),
+        ("rect{fill:red!important}", 0, vec![]),
+    ] {
+        let text = svg(&format!(
+            r##"<style>{rule}<!-- split -->rect{{stroke:red}}</style>{nested}<use href="#n" width="{width}"/><rect width="4" height="4"/>"##
+        ));
+        assert_eq!(open(&text, &[]).warnings, expected, "{rule}");
+    }
+}
+
 /// A link to the whole file the `<use>` is in leads back to art around it, also from another file.
 #[test]
 fn a_link_to_the_whole_file_around_it_is_left_out() {

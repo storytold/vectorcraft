@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use super::super::budget::{XLINK_NS, link_target, svg_name, value};
-use super::{Edits, Wrap, XNode, id_styles, roxmltree, rules_reach_styles};
+use super::{Edits, Wrap, XNode, has_attribute_selectors, id_styles, roxmltree, rules_reach_styles};
 
 /// The elements of an SVG that draw nothing for their size ([`ZeroSize::find`]).
 pub(super) struct ZeroSize<'a, 'i> {
@@ -107,8 +107,12 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
         if left_out {
             warnings.push("copies of an SVG of zero size were left out: its elements nest too deeply".into());
         }
-        let has_sheet = || xml.descendants().any(|n| n.tag_name().name() == "style");
-        let reaches = rules_reach_styles(xml) || !wraps.is_empty() && has_sheet();
+        let wraps_with_sheet = !wraps.is_empty() && xml.descendants().any(|n| n.tag_name().name() == "style");
+        let reaches = wraps_with_sheet || rules_reach_styles(xml);
+        let preserves = reaches && id_styles::can_preserve(svg, xml);
+        if reaches && !preserves && (wraps_with_sheet || has_attribute_selectors(xml)) {
+            warnings.push("style rules may not apply beside art of zero size: the style sheet can't be moved into the elements".into());
+        }
         // An element can start where another one ends: the ends go before what other groups put there, and
         // the starts after it.
         edits.id_edits.splice(0..0, wraps.iter().map(|w| (w.range.end..w.range.end, w.close.clone())));
@@ -116,7 +120,7 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             let tag = w.open.strip_suffix('>').unwrap_or(&w.open);
             (w.range.start..w.range.start, format!("{tag} style=\"display:none!important\">"))
         }));
-        reaches && id_styles::can_preserve(svg, xml)
+        preserves
     }
 }
 
