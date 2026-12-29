@@ -347,15 +347,16 @@ impl StackDialog for MissingFontsDialog {
                     let mut wanted = None;
                     for f in fonts.iter() {
                         let (note, tone) = crate::find_font::font_note(f);
-                        let name = format!("{} {}{note}", f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
-                        Text::new(name).tone(tone).show(ui);
+                        let (family, style) = (f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
+                        Text::new(format!("{family} {style}{note}")).tone(tone).show(ui);
                         let files = found.of(f);
                         for file in files {
                             let path = file.as_str().unwrap_or_default();
                             let label = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
                             let was = checked.contains(file);
                             let mut on = was;
-                            Checkbox::new(Bind::bound(&mut on)).label(label).id_salt(path.to_string()).show(ui);
+                            // One file can hold several of the fonts, and is then listed under each.
+                            Checkbox::new(Bind::bound(&mut on)).label(label).id_salt((family, style, path)).show(ui);
                             if on != was {
                                 choose(chosen, &mut checked, file, on);
                             }

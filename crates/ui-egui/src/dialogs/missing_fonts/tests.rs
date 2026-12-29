@@ -383,7 +383,8 @@ fn files_go_with_their_fonts_by_name() {
 }
 
 /// A search's answer and a pass that draws the dialog each index the results once, however many
-/// fonts are missing. A file found for two fonts is chosen once.
+/// fonts are missing. A file found for two fonts is chosen once, and the dialog draws a checkbox for
+/// it under each: two checkboxes with one id would fail the pass.
 #[test]
 fn the_results_are_indexed_once_for_all_fonts() {
     let font = |i: usize| json!({"family": format!("Family {i}"), "style": "Regular"});
