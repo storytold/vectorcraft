@@ -27,6 +27,8 @@ pub(crate) struct WrapRefreshBudget {
     first: usize,
     again: usize,
     skipped: bool,
+    /// Type in stored art kept its shapes ([`Self::keep_shapes`]).
+    kept: bool,
     pass: Pass,
 }
 
@@ -45,7 +47,7 @@ enum Pass {
 
 impl WrapRefreshBudget {
     pub(crate) fn new() -> Self {
-        Self { first: edit_limit(), again: MAX_WRAP_WORK, skipped: false, pass: Pass::Edit }
+        Self { first: edit_limit(), again: MAX_WRAP_WORK, skipped: false, kept: false, pass: Pass::Edit }
     }
 
     /// The budget of one refresh after measuring type.
@@ -59,9 +61,20 @@ impl WrapRefreshBudget {
         Self { first: 0, again: 0, ..Self::new() }
     }
 
-    /// The warning for a follow-up pass that did not fit.
+    /// The warning for type that kept its shapes, or for a follow-up pass that did not fit.
     pub(crate) fn warning(&self) -> Option<&'static str> {
-        self.skipped.then_some(NOT_WRAPPED_AGAIN)
+        if self.kept { Some(KEPT_SHAPES) } else { self.skipped.then_some(NOT_WRAPPED_AGAIN) }
+    }
+
+    /// The work left for the first pass of the next refresh.
+    pub(super) fn left(&self) -> usize {
+        self.first
+    }
+
+    /// Record that type in stored art keeps the shapes it has, as wrapping it again takes more work than is
+    /// [`Self::left`].
+    pub(super) fn keep_shapes(&mut self) {
+        self.kept = true;
     }
 
     pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
@@ -112,7 +125,11 @@ impl WrapRefreshBudget {
     /// Whether the refreshes after an edit of `before` to `doc` fit in one budget. They can write the
     /// art of a symbol being edited back, and reflow its layer, a second time.
     pub(crate) fn fits(before: &Document, doc: &Document) -> bool {
-        let limit = fit_limit();
+        Self::fits_within(before, doc, fit_limit())
+    }
+
+    /// [`Self::fits`] with room for `limit` work.
+    pub(super) fn fits_within(before: &Document, doc: &Document, limit: usize) -> bool {
         let (mut budget, mut doc) = (Self { first: limit, ..Self::new() }, doc.clone());
         let editing = doc.symbol_edit.is_some();
         (!editing || super::symboledit::sync(before, &mut doc, &mut budget).is_ok())
@@ -150,7 +167,7 @@ impl Pass {
 
 /// The work that [`WrapRefreshBudget::fits`] has room for.
 #[cfg(not(test))]
-fn fit_limit() -> usize {
+pub(super) fn fit_limit() -> usize {
     MAX_WRAP_WORK
 }
 
@@ -169,7 +186,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn fit_limit() -> usize {
+pub(super) fn fit_limit() -> usize {
     FIT_LIMIT.with(|c| c.get())
 }
 

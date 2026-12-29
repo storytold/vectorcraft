@@ -729,14 +729,13 @@ pub(crate) fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wr
 
 /// Does stored art `art` have the very wrap objects and area type that `before` has?
 pub(crate) fn same_stored_wrap_inputs(before: &Arc<Node>, art: &Arc<Node>) -> bool {
-    fn roots(root: &Arc<Node>) -> &[Arc<Node>] {
-        if matches!(root.kind, NodeKind::Group { clip: false, .. }) {
-            root.children().map_or(&[][..], Vec::as_slice)
-        } else {
-            std::slice::from_ref(root)
-        }
-    }
-    vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(art))
+    vectorcraft_doc::text::same_wrap_inputs(stored_wrap_stack(before), stored_wrap_stack(art))
+}
+
+/// The objects of stored art `root` that wrap one another as those of a layer do: the members of a plain
+/// group, or the art itself.
+pub(crate) fn stored_wrap_stack(root: &Arc<Node>) -> &[Arc<Node>] {
+    if matches!(root.kind, NodeKind::Group { clip: false, .. }) { root.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(root) }
 }
 
 fn refresh_stored_backdrops(
@@ -894,7 +893,7 @@ fn resolve_tile_wrap(children: Vec<Arc<Node>>, wrap: &mut WrapRefreshBudget) -> 
     Ok(Arc::unwrap_or_clone(stack).children_mut().map(std::mem::take).unwrap_or_default())
 }
 
-fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+pub(crate) fn refresh_stored_wrap(art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
     let group = matches!(art.kind, NodeKind::Group { clip: false, .. });
     Ok(wrap.resolve(&art, group)?.unwrap_or(art))
 }

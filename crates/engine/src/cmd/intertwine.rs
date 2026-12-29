@@ -530,7 +530,7 @@ impl SettledWraps {
             roots.extend(outermost_wrap_with(d, g).filter(|around| *around != g).map(|around| (around, false)));
         }
         roots.extend(freed_roots(d, self.freed));
-        if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots) }
+        if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, super::textwrap::fit_limit()) }
     }
 }
 
@@ -625,8 +625,13 @@ fn outermost_wrap_with(d: &Document, id: NodeId) -> Option<NodeId> {
 /// compound paths, where the type below did not wrap around their own outlines, or made them of brushed
 /// paths or gradient meshes.
 pub(crate) fn fit_freed_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    fit_freed_wraps_within(before, d, ids, super::textwrap::fit_limit())
+}
+
+/// [`fit_freed_wraps`] with room for `limit` work.
+pub(super) fn fit_freed_wraps_within(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>, limit: usize) -> Result<()> {
     let roots = freed_roots(d, ids);
-    if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots) }
+    if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, limit) }
 }
 
 /// `join` puts the objects `ids` in one group or compound path, which it returns, where the last of them
@@ -711,20 +716,20 @@ struct PlainWrap {
     root: usize,
 }
 
-/// Drop the wraps of `roots` in the order of [`plain_wrap_order`] until the refresh fits. Each root
-/// is marked true when it is a group that its member replaces. Keep wraps that already had area
+/// Drop the wraps of `roots` in the order of [`plain_wrap_order`] until the refresh fits in `limit`. Each
+/// root is marked true when it is a group that its member replaces. Keep wraps that already had area
 /// type below them with the same kind and options and an outline at least as large before the edit. Keep
 /// the original wraps if the refresh still exceeds the budget after all candidates are gone.
-fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]) -> Result<()> {
+fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)], limit: usize) -> Result<()> {
     use super::textwrap::WrapRefreshBudget;
 
-    if WrapRefreshBudget::fits(before, d) {
+    if WrapRefreshBudget::fits_within(before, d, limit) {
         return Ok(());
     }
     // A Shaper Group that a shape left still has the outline it had with that shape. The edit makes the
     // group again, or removes an empty one, before the type is laid out, so that is done here in a copy.
     let mut settled = d.clone();
-    if super::shaper::refresh(before, &mut settled)? && WrapRefreshBudget::fits(before, &settled) {
+    if super::shaper::refresh(before, &mut settled)? && WrapRefreshBudget::fits_within(before, &settled, limit) {
         return Ok(());
     }
     let mut order = plain_wrap_order(before, &settled, roots)?;
@@ -735,7 +740,7 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]
     let fits_without = |count: usize| -> Result<bool> {
         let mut trial = settled.clone();
         drop_plain_wraps(&mut trial, &order[..count])?;
-        Ok(WrapRefreshBudget::fits(before, &trial))
+        Ok(WrapRefreshBudget::fits_within(before, &trial, limit))
     };
     // A longer prefix can expose costlier wraps. This tries up to 32 prefixes in order, then uses
     // logarithmically many trials by doubling and narrowing the interval.

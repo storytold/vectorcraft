@@ -26469,6 +26469,12 @@ The same limits apply to the other Global Edit members that get the art of an ex
 clip group does not count what it clips. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
 VectorCraft's own.
 
+`symbol.delete` also changes the art of other symbols, pattern tiles, brushes, graph designs and opacity masks that place the symbol. Area type
+there wraps again around the art that takes the place of an instance, and no longer around an instance that is deleted. The art
+that takes the place of an instance there loses its text wrap options under the same limit. When wrapping the type is
+too much work without them too, all options stay, the type keeps the shapes it had, and the reply has the warning "Text Wrap
+kept its saved shapes because rebuilding them would copy too many outlines." These rules are VectorCraft's own.
+
 `object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
 give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
 The group's options replace those that a member has, because type uses the options of the outermost object; when the
