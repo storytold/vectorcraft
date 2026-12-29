@@ -1438,6 +1438,36 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
+/// The canvas of a CMYK document draws the Gray, RGB or Lab color of a colorized image in the inks it
+/// separates into, and the pixels have the color of those inks, tinted or, where the image is
+/// partly clear, thinned over the paper.
+#[test]
+fn a_colorized_image_of_a_cmyk_document_has_the_color_of_its_inks() {
+    for color in [Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0), Color::lab(50.0, 60.0, 40.0)] {
+        for opaque in [false, true] {
+            let mut doc = Document::new_with_mode(200.0, 100.0, ColorMode::Cmyk);
+            let mut n = colorized_image(&mut doc, (3, 1), vec![0, 128, 255], &Paint::solid(color), (10.0, 10.0));
+            n.extras_mut().colorize_opaque = opaque;
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, n).unwrap();
+            let text = String::from_utf8(write(&doc).bytes).unwrap();
+            let images = rasters(&text);
+            assert_eq!(images.len(), 1, "{color:?}, opaque {opaque}");
+            let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+            let samples: Vec<u8> =
+                hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+            let shown = |c: Color| c.separated().to_rgb().map(|v| v.clamp(0.0, 1.0) * 255.0);
+            let half = 127.0 / 255.0;
+            // A tint of the color, or half of its inks on the paper.
+            let middle = shown(if opaque { color.tinted(half) } else { color.separated().tinted(half) });
+            let expected: Vec<f32> = shown(color).into_iter().chain(middle).chain([255.0; 3]).collect();
+            assert_eq!(samples.len(), expected.len());
+            let close = samples.iter().zip(&expected).all(|(s, e)| (f32::from(*s) - e).abs() <= 2.0);
+            assert!(close, "{color:?}, opaque {opaque}: {samples:?}, expected {expected:?}");
+        }
+    }
+}
+
 /// An opaque colorized image takes its tints from the numbers the image stores, not from the
 /// colors its profile shows them in: the ProPhoto RGB gray 109, sRGB 128, gives a tint of 146 of
 /// 255. A pixel half transparent shows that tint half over paper.

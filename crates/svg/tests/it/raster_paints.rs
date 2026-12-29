@@ -12,7 +12,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_svg::{ExportOptions, ImageMode, SHARED_IMAGE_SIZE, export_full, import};
 use vectorcraft_testkit::format::base64_decode;
-use vectorcraft_testkit::raster::{assert_similar, render_artboard, render_region};
+use vectorcraft_testkit::raster::{assert_similar, channel_diff, render_artboard, render_region};
 
 /// Red at the top left, blue at the bottom right, a half-transparent green at the top right.
 fn freeform() -> Paint {
@@ -608,6 +608,59 @@ fn turned_type_on_a_path_shares_a_freeform_tile_at_the_same_size() {
     }
     let svg = export_full(&d, &ExportOptions::default(), None).svg;
     assert_eq!(svg.matches("<pattern ").count(), 1);
+}
+
+/// A rectangle filled with a freeform gradient of `colors`, from left to right.
+fn freeform_between(colors: [Color; 2]) -> Node {
+    let points = [40.0, 160.0].into_iter().zip(colors).map(|(x, c)| FreeformPoint::new(Point::new(x, 80.0), c)).collect();
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+    g.set_freeform(Freeform { points, ..Default::default() });
+    let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 140.0));
+    Node::path(NodeId(0), shape, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0))
+}
+
+/// The canvas of a CMYK document draws the colors of a freeform gradient in the inks they separate
+/// into, and so do the pixels of its image.
+#[test]
+fn a_freeform_gradient_of_a_cmyk_document_looks_as_on_the_canvas() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for colors in
+        [[red, blue], [Color::gray(0.5), blue], [Color::gray(0.2), Color::gray(0.7)], [Color::lab(50.0, 60.0, 40.0), Color::lab(60.0, -40.0, 30.0)]]
+    {
+        let mut d = doc_with(freeform_between(colors));
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let written = render_artboard(&import(&export_full(&d, &ExportOptions::default(), None).svg).unwrap());
+        let canvas = render_artboard(&d);
+        for x in [44, 100, 156] {
+            let (got, want) = (written.pixel(x, 80), canvas.pixel(x, 80));
+            assert!(channel_diff(got, want) <= 12, "{colors:?} at {x}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// The art of an opacity mask is drawn in screen colors, so a symbol with a freeform gradient has one
+/// definition for a mask and one for the page of a CMYK document. Gradients of CMYK colors, which
+/// show the same in both, share one.
+#[test]
+fn a_symbol_with_a_freeform_gradient_is_written_in_inks_and_in_screen_colors() {
+    let gray = Color::gray(0.5);
+    let ink = Color::cmyk(0.2, 0.6, 0.0, 0.1);
+    for (color, shown) in [(gray, vec![gray.separated(), gray]), (ink, vec![ink])] {
+        let mark = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut d = doc_with(mark.clone());
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(freeform_between([color; 2])) });
+        let page = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 160.0));
+        let mut masked = Node::path(d.alloc_id(), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mark, true)));
+        d.insert(d.default_layer(), 1, masked).unwrap();
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        let pixels: Vec<_> = svg.split("<symbol ").skip(1).map(|s| png_of(s).get_pixel(10, 10).0).collect();
+        assert_eq!(pixels.len(), shown.len(), "{color:?}");
+        for (got, want) in pixels.into_iter().zip(shown) {
+            assert!(channel_diff(got, want.to_rgba8(1.0)) <= 1, "{color:?}: {got:?}, not {want:?}");
+        }
+    }
 }
 
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
