@@ -127,13 +127,14 @@ mod tests {
     /// document's title and the brush or symbol picked in a panel do not.
     #[test]
     fn the_key_changes_with_each_definition_that_art_draws_by_name() {
+        type Change = (&'static str, fn(&mut Document));
         let mut doc = Document::new(100.0, 100.0);
         doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: square(1, 10.0) });
         doc.patterns.push(PatternDef::new("Checks", vec![square(2, 10.0)]));
         let ink = Swatch { name: "Ink One".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: false };
         doc.swatches.push(ink);
         let first = DefinitionsKey::of(&doc);
-        let edits: [(&str, fn(&mut Document)); _] = [
+        let edits: [Change; _] = [
             ("symbol art", |d| d.symbols[0].art = square(1, 20.0)),
             ("pattern art", |d| d.patterns[0].art = vec![square(2, 20.0)]),
             ("spot flag", |d| d.swatch_mut("Ink One").unwrap().spot = true),
