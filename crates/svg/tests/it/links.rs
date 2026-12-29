@@ -1,5 +1,5 @@
 //! Links (`<a xlink:href>`, <https://www.w3.org/TR/SVG2/linking.html#Links>) in exported SVG: none is
-//! inside another, and each object leads to the innermost link around it.
+//! inside another, and each object leads to the innermost link around it. Import reads them back.
 
 use std::sync::Arc;
 
@@ -393,6 +393,29 @@ fn a_linked_instance_warns_only_about_flattened_group_links_its_elements_inherit
         let Output { svg, warnings, .. } = export_full(&d, &ExportOptions::default(), None);
         assert_eq!(leads(&svg), [[OUTER]], "{svg}");
         assert_eq!(warnings.iter().any(|w| w.starts_with(NESTED_LINKS)), own.is_empty(), "{own:?}: {warnings:?}");
+    }
+}
+
+/// Import takes the plain `href` of an element before its `xlink:href`, in either order, and no `href` of
+/// another namespace (<https://www.w3.org/TR/SVG2/linking.html#XLinkRefAttrs>).
+#[test]
+fn import_takes_the_plain_href_in_any_order() {
+    let (plain, xlink) = (format!(r#"href="{INNER}""#), format!(r#"xlink:href="{OUTER}""#));
+    let other = r#"my:href="https://example.com/other""#;
+    for (links, url) in [
+        (format!("{xlink} {plain}"), Some(INNER)),
+        (format!("{plain} {xlink}"), Some(INNER)),
+        (xlink.clone(), Some(OUTER)),
+        (format!("{other} {xlink}"), Some(OUTER)),
+        (format!("{other} {plain}"), Some(INNER)),
+        (other.to_string(), None),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:my="https://example.com/my" width="100" height="40"><script {links}/><a {links}><rect width="20" height="20"/></a></svg>"#
+        );
+        let d = import(&svg).unwrap();
+        assert_eq!(urls(&d), Vec::from_iter(url), "{links}");
+        assert_eq!(d.svg_scripts, Vec::from_iter(url), "{links}");
     }
 }
 

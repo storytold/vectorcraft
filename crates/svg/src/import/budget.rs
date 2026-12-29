@@ -224,8 +224,8 @@ pub(super) fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
     n.attributes().find(|a| a.name() == name && reads_namespace(a.namespace())).map(|a| a.value())
 }
 
-/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`,
-/// whichever comes first.
+/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`, in
+/// either order.
 pub(super) fn link<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
     given(None).or_else(|| given(Some(XLINK_NS)))
@@ -239,6 +239,14 @@ pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
 /// The id the link of `n` refers to, as usvg reads it.
 pub(super) fn shown_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     Some(svgtypes::IRI::from_str(link_of(n)?).ok()?.0)
+}
+
+/// The id of the element whose text `<tref>` `n` shows. usvg reads this link in another way than
+/// [`link`]: an `xlink:href` wins, and without one an `href` in any namespace counts.
+pub(super) fn tref_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    // test-lint: allow foreign-href usvg reads the href of a <tref> in any namespace
+    let link = n.attribute((XLINK_NS, "href")).or_else(|| n.attribute("href"))?;
+    Some(svgtypes::IRI::from_str(link).ok()?.0)
 }
 
 /// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
@@ -648,8 +656,7 @@ impl<'a, 'i> Measure<'a, 'i> {
 
     /// The bytes of text `<tref>` `r` shows.
     fn tref(&mut self, r: XNode<'a, 'i>) -> u64 {
-        let link = r.attribute((XLINK_NS, "href")).or_else(|| r.attribute("href"));
-        let Some(target) = link.and_then(|l| svgtypes::IRI::from_str(l).ok()).and_then(|iri| self.ids.get(iri.0).copied()) else { return 0 };
+        let Some(target) = tref_id(r).and_then(|id| self.ids.get(id).copied()) else { return 0 };
         *self.tref_text.entry(target.id()).or_insert_with(|| {
             target.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|t| t.len() as u64).fold(0, u64::saturating_add)
         })
