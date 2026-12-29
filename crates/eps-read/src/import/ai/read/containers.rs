@@ -1715,7 +1715,7 @@ impl<'a> Reader<'a> {
     /// Apply the visible ones of `effects` that reshape paths to the geometry of path `n` → how its gradients follow each. The
     /// points that each takes or makes count toward [`Reader::reshaped_points`], at least [`INCOMPLETE_EFFECT_POINTS`] for one
     /// that can't be applied in full. That one alone is left out, with a warning, and those after it apply to the path without
-    /// it, as in a drawing. The first one past the limit of points is left out with all later ones of the import.
+    /// it. The first one past the limit of points is left out with all later ones of the import.
     fn reshape_path(&mut self, n: &mut Arc<Node>, effects: &[Effect]) -> Vec<vectorcraft_effects::Carry> {
         let NodeKind::Path { path, .. } = &n.kind else { return vec![] };
         if !vectorcraft_effects::has_geometry(effects) {
