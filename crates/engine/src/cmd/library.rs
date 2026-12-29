@@ -2014,16 +2014,19 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
         };
         let differ = s.libraries.changed_in_file(at)?;
         if !differ.is_empty() {
-            let others = if differ.iter().any(|item| item != at && open_to_edit(s, item)) {
-                ". Other items open for editing were changed or deleted there too"
-            } else {
-                ""
-            };
+            let others = differ.iter().any(|item| item != at && open_to_edit(s, item));
             for item in &differ {
                 end_edits(s, &item.library, Some(&item.item));
             }
-            let why = "the item was changed or deleted in the library's file: save the document to a file of its own to keep it";
-            return Err(bad(C, format!("{why}{others}")));
+            return Err(if others {
+                bad(
+                    C,
+                    "the item was changed or deleted in the library's file: save the document to a file of its own to keep it. \
+                     Other items open for editing were changed or deleted there too",
+                )
+            } else {
+                bad(C, "the item was changed or deleted in the library's file: save the document to a file of its own to keep it")
+            });
         }
         s.libraries.change(&at.library, |lib| {
             match new {

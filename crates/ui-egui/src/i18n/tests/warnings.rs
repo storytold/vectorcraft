@@ -589,6 +589,12 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("metafile", "character spacing was not applied"),
         ("svg", "colors that can't be read were left out: {named}"),
         ("svg", "colors that can't be read were left out: {named} and others"),
+        ("svg", "a stroke scaled more in one direction than in the other came in with one width, the mean of the two: {names}"),
+        ("svg", "{n} strokes scaled more in one direction than in the other came in with one width each, the mean of the two: {names}"),
+        ("svg", "CSS variables without a usable value were left out: {names}"),
+        ("svg", "CSS variables without a usable value were left out: {names} and others"),
+        ("svg", "CSS variables set on or around a <use> don't change what it shows: {names}"),
+        ("svg", "CSS variables set on or around a <use> don't change what it shows: {names} and others"),
         ("text-import", "the Word document's drawn shapes were left out"),
     ];
     for (krate, warning) in listed {
