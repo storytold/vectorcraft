@@ -365,7 +365,8 @@ pub(crate) fn expand_transparent_image_patterns_noting(
             }
             let which = |d: &Document, i: &AppearanceItem| transparent_pattern_paint(d, l, i, see_through, colorize, levels, false);
             let definitions = Definitions::of(d);
-            let Some(art) = expand_patterns_where(d, l, which, budget - made.get()) else { return Ok(None) };
+            // The writer of a fill that stays warns about what it writes for it.
+            let Some(art) = expand_patterns_where(d, l, which, budget - made.get(), &mut PatternsKept::default()) else { return Ok(None) };
             // The copies of the shape's other items count too.
             let count = art.count_with_masks();
             if count > budget - made.get() || !copies_in_tiles_fit(&art) {
@@ -663,6 +664,42 @@ fn blended(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal
 }
 
+/// Why the tiles of a pattern fill aren't made ([`pattern_tiles`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoTiles {
+    /// They would hold more objects than the caller has room for.
+    Budget,
+    /// The tile positions exceed the fill's limit ([`PatternDef::exceeds_tile_limit`]), or the tiles
+    /// exceed the artwork limit ([`MAX_TILE_WORK`]).
+    Limit,
+    /// They hold art that can't be placed as the canvas draws it.
+    Art,
+}
+
+/// Why pattern fills stay that [`expand_patterns_where`] was to expand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PatternsKept {
+    /// A fill exceeded the tile position limit or the artwork limit ([`MAX_TILE_WORK`]).
+    pub over_limit: bool,
+    /// The tiles of one hold art that can't be placed as the canvas draws it, such as a symbol instance in a
+    /// scaled pattern.
+    pub unplaced_art: bool,
+}
+
+impl PatternsKept {
+    /// Take the reason into account, and give it back.
+    fn note(&mut self, reason: NoTiles) -> NoTiles {
+        self.over_limit |= reason == NoTiles::Limit;
+        self.unplaced_art |= reason == NoTiles::Art;
+        reason
+    }
+
+    /// These reasons and those of `other`.
+    pub fn union(self, other: Self) -> Self {
+        Self { over_limit: self.over_limit || other.over_limit, unplaced_art: self.unplaced_art || other.unplaced_art }
+    }
+}
+
 /// The engine's `expand_patterns` for only the pattern fills `which` picks: the others stay like the other
 /// items, as does a pattern fill whose tiles would take the tiles of `l` past `budget` objects or
 /// whose tiles have a stroke that cannot be outlined for placement. When Transform effects place the
@@ -670,21 +707,28 @@ fn blended(n: &Node) -> bool {
 /// ([`expanded_image`]), and `l` or the fill stays when its copies do not fit. A
 /// path that live-effect plug-ins paint is expanded piece by piece ([`expand_pieces`]).
 /// Adds patterns and swatches to `d` that the returned art names, and removes them on `None`.
-/// Callers that discard the art can remove them with [`Definitions`].
-pub fn expand_patterns_where(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
+/// Callers that discard the art can remove them with [`Definitions`]. `kept` records tile limits and
+/// tile art that can't be placed for the selected fills.
+pub fn expand_patterns_where(
+    d: &mut Document,
+    l: &Node,
+    which: impl Fn(&Document, &AppearanceItem) -> bool,
+    budget: usize,
+    kept: &mut PatternsKept,
+) -> Option<Node> {
     let definitions = Definitions::of(d);
     let art = if vectorcraft_render::effects::has_painted_effects(l) {
         expand_pieces(d, l, budget, |d, piece, room| {
             // A refused piece can stay beside pieces that expand.
             let definitions = Definitions::of(d);
-            let art = expand_piece_patterns(d, piece, &which, room);
+            let art = expand_piece_patterns(d, piece, &which, room, kept);
             if art.is_none() {
                 definitions.restore(d);
             }
             art
         })
     } else {
-        expand_piece_patterns(d, l, &which, budget)
+        expand_piece_patterns(d, l, &which, budget, kept)
     };
     if art.is_none() {
         definitions.restore(d);
@@ -693,7 +737,13 @@ pub fn expand_patterns_where(d: &mut Document, l: &Node, which: impl Fn(&Documen
 }
 
 /// [`expand_patterns_where`] of a path with no live-effect plug-in that paints what it returns.
-fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
+fn expand_piece_patterns(
+    d: &mut Document,
+    l: &Node,
+    which: &dyn Fn(&Document, &AppearanceItem) -> bool,
+    budget: usize,
+    kept: &mut PatternsKept,
+) -> Option<Node> {
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some() && which(d, i))
     {
@@ -703,7 +753,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         // The opacity mask of `l`, and the group that its transparency can need.
         let around = l.count_with_masks().saturating_sub(l.count()) + usize::from(blended(l));
         let room = budget.saturating_sub(around);
-        let placed = expanded_image(d, &image, room, |d, art| expand_piece_patterns(d, art, which, room))?;
+        let placed = expanded_image(d, &image, room, |d, art| expand_piece_patterns(d, art, which, room, kept))?;
         return Some(stand_in(d, l, placed));
     }
     let images = item_images(l, |i| pattern_fill(d, i).is_some() && which(d, i));
@@ -741,15 +791,13 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
         let image = image_at(&images, at).filter(|_| !full);
         let definitions = Definitions::of(d);
-        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room)));
+        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room, kept)));
         full |= image.is_some() && placed.is_none() && budget < usize::MAX;
         let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
             let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;
-            let Some(t) = pattern_tiles(d, &def, xf, bounds, room) else {
-                full = true;
-                return None;
-            };
-            (!t.is_empty()).then_some((f, fl, t, def))
+            let t = pattern_tiles(d, &def, xf, bounds, room).map_err(|reason| kept.note(reason));
+            full |= matches!(t, Err(NoTiles::Budget));
+            t.ok().filter(|t| !t.is_empty()).map(|t| (f, fl, t, def))
         });
         let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, &t, &def)));
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
@@ -781,63 +829,64 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
 /// stretches or shears them, the strokes (brushed ones included) and geometry effects of their
 /// paths and opacity masks become filled art and their live shapes become plain paths first. The
 /// same happens when it scales art with geometry effects (Roughen's detail, for one, is per inch
-/// and does not scale). No tiles when it turns, flips, stretches or shears art with raster or 3D
+/// and does not scale). [`NoTiles::Art`] when it turns, flips, stretches or shears art with raster or 3D
 /// effects or with a geometry effect on a group or type, or scales art with a geometry effect on a
 /// group or type, which the canvas draws turned or scaled with the tile and live effects would
 /// not, and when it does more than move art that holds a symbol instance, whose strokes the canvas
 /// draws scaled with the tile and an instance does not scale. Random Transform effects and brushes
 /// that vary at random in the art are baked first ([`seeds_baked`], [`random_brushes_baked`]).
-/// A stroke that cannot be outlined for placement also yields no tiles, and so do tiles that would
-/// hold more than [`MAX_TILE_WORK`] objects and points. The patterns in the art that are drawn in one
-/// paint for their depth keep it ([`tile_depth::keep_depth`](crate::tile_depth::keep_depth)).
-/// `None` when the tiles would hold more than `budget` objects.
-fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> Option<Vec<Node>> {
-    if !moves_only(xf) && def.art.iter().any(|a| has_instances(a)) {
-        return Some(vec![]);
+/// A stroke that cannot be outlined for placement gives [`NoTiles::Art`] too. The patterns in the art that
+/// are drawn in one paint for their depth keep it ([`tile_depth::keep_depth`](crate::tile_depth::keep_depth)).
+/// [`NoTiles::Budget`] when the tiles would hold more than `budget` objects, and [`NoTiles::Limit`]
+/// when the tile positions or artwork exceed their limits. An empty result is valid, for example
+/// when `xf` can't be inverted.
+fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> std::result::Result<Vec<Node>, NoTiles> {
+    if !xf.inverse().is_finite() {
+        return Ok(vec![]);
     }
-    let Some(def) = seeds_baked(d, def) else {
-        return Some(vec![]);
-    };
+    if !moves_only(xf) && def.art.iter().any(|a| has_instances(a)) {
+        return Err(no_art(def, xf, bounds));
+    }
+    let stored = def;
+    let def = seeds_baked(d, stored).ok_or_else(|| no_art(stored, xf, bounds))?;
     let brushes = vectorcraft_brush::library(d);
-    let Some(def) = random_brushes_baked(d, &brushes, def) else {
-        return Some(vec![]);
-    };
+    let def = random_brushes_baked(d, &brushes, def).ok_or_else(|| no_art(stored, xf, bounds))?;
     let def = &*def;
     let per_tile = def.art.iter().map(|a| a.count_with_masks()).sum::<usize>();
     let count = def.offsets_covering(xf.inverse().transform_rect_bbox(bounds)).len();
     if count.saturating_mul(per_tile) > budget {
-        return None;
+        return Err(NoTiles::Budget);
     }
-    if !def.copies_fit(count) {
-        return Some(vec![]);
+    if !def.copies_fit(count) || (count == 0 && def.exceeds_tile_limit(xf, bounds)) {
+        return Err(NoTiles::Limit);
     }
     let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() };
     if scales_evenly(xf) && (moves_only(xf) || !def.art.iter().any(|a| has_geometry_effects(a))) {
         let mut tiles = def.instances_in_with(xf, bounds, scaling);
         keep_depth(d, &mut tiles);
-        return Some(tiles);
+        return Ok(tiles);
     }
     if def.art.iter().any(|a| has_unbakeable_effects(a)) {
-        return Some(vec![]);
+        return Err(NoTiles::Art);
     }
     let placed = Scaling { patterns: true, ..Scaling::default() };
     let mut tiles = def.instances_in_with(Affine::IDENTITY, xf.inverse().transform_rect_bbox(bounds), placed);
     // Outlined strokes and effects can make more objects than the art had.
     let (mut left, mut work) = (budget, MAX_TILE_WORK);
     for t in &mut tiles {
-        let Some(art) = prepared(d, &brushes, t) else {
-            return Some(vec![]);
-        };
-        *t = art;
-        left = left.checked_sub(t.count_with_masks())?;
-        let Some(rest) = work.checked_sub(art_size(t)) else {
-            return Some(vec![]);
-        };
-        work = rest;
+        *t = prepared(d, &brushes, t).ok_or(NoTiles::Art)?;
+        left = left.checked_sub(t.count_with_masks()).ok_or(NoTiles::Budget)?;
+        work = work.checked_sub(art_size(t)).ok_or(NoTiles::Limit)?;
         place_art(t, xf, scaling);
     }
     keep_depth(d, &mut tiles);
-    Some(tiles)
+    Ok(tiles)
+}
+
+/// Classify a failure to place tile art by checking the coverage ranges without enumerating offsets.
+/// An exceeded tile position limit takes precedence over [`NoTiles::Art`].
+fn no_art(def: &PatternDef, xf: Affine, bounds: Rect) -> NoTiles {
+    if def.exceeds_tile_limit(xf, bounds) { NoTiles::Limit } else { NoTiles::Art }
 }
 
 /// Pattern `def` with each path in its art (opacity masks included) that has a random Transform

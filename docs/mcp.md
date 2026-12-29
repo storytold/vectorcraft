@@ -16342,8 +16342,11 @@ with the art of their opacity masks, when a group or type in its art has a
 Transform effect set to Random, when the pattern is scaled, rotated, reflected, stretched or sheared and its art holds
 a symbol instance (the canvas scales the instance's strokes with the tile), and when the pattern is rotated,
 reflected, stretched or sheared, or scaled while its art has geometry effects, and its art has raster or 3D effects,
-or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. A path in a compound
-shape keeps its gradient and pattern fills, which the compound shape does not paint. The geometry effects of a gradient or pattern fill (such as Offset Path)
+or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. `warning` reports
+when the tile limits are exceeded, when some tile art can't be expanded, or when a geometry effect can't be applied
+in full. Expand reports an error with the reason when nothing else changes. A fill with a noninvertible pattern
+transform draws no tiles and stays live without a tile warning. A path in a compound shape keeps its gradient and pattern
+fills, which the compound shape does not paint. The geometry effects of a gradient or pattern fill (such as Offset Path)
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
 stay live. `object.expand.info` answers which options have something to expand in the selection

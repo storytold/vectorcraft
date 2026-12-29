@@ -666,6 +666,7 @@ fn expand_keeps_the_failing_pattern_and_expands_the_fill_above_it() {
 
     let result = s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).unwrap();
 
+    assert_eq!(result["warningDetails"], json!([crate::cmd::expand::TILE_ART_LEFT]));
     let id = NodeId(result["ids"][0].as_u64().unwrap());
     let mut patterns = vec![];
     s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {

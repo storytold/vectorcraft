@@ -1978,7 +1978,7 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
 }
 
 /// A pattern fill whose tiles would hold more than 10,000,000 objects and points stays a pattern fill,
-/// however few objects the tiles are, and Expand reports that it has nothing to expand.
+/// however few objects the tiles are, and Expand reports why.
 #[test]
 fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     let mut s = session();
@@ -1990,7 +1990,7 @@ fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(art)];
     let undo = s.doc().unwrap().history.undo.len();
     let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
-    assert_eq!(error.to_string(), crate::cmd::expand::NOTHING_TO_EXPAND);
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
@@ -2859,7 +2859,8 @@ fn a_turned_pattern_whose_tiles_have_effects_it_cannot_bake_stays_live() {
             Ok(())
         })
         .unwrap();
-        assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "group {group}: nothing to expand");
+        let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED, "group {group}");
         assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     }
 }
@@ -3375,8 +3376,15 @@ fn a_scaled_pattern_whose_tiles_hold_a_symbol_stays_live() {
         run(&mut s, "paint.setStroke", json!({"none": true}));
         if scaled {
             run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [2, 0, 0, 2, 0, 0]}));
-            assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
+            let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+            assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED);
             assert!(matches!(node(&s, NodeId(id)).appearance.fill_paint(), Paint::Pattern { .. }));
+            // At a tiny scale the pattern exceeds the tile limit. At zero scale it draws nothing.
+            for (scale, reason) in [(1e-20_f64, crate::cmd::expand::TILES_OVER_LIMIT), (0.0, crate::cmd::expand::NOTHING_TO_EXPAND)] {
+                run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+                let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+                assert_eq!(error.to_string(), reason);
+            }
             continue;
         }
         let before = render(&s);
@@ -3505,10 +3513,12 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.options", json!({"name": "Dots", "width": 0.1, "height": 0.1}));
-    // Fill alone: nothing to expand, and the live rectangle is left as it was.
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    // Fill alone changes nothing, and the live rectangle is left as it was.
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).kind, NodeKind::Path { live: Some(_), .. }));
-    run(&mut s, "object.expand", json!({}));
+    let out = run(&mut s, "object.expand", json!({}));
+    assert_eq!(out["warningDetails"], json!([crate::cmd::expand::TILES_LEFT]));
     let n = selected(&s);
     assert!(matches!(n.kind, NodeKind::Path { live: None, .. }), "Object still expands the rectangle");
     assert!(matches!(n.appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
@@ -3516,7 +3526,8 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [1e-20, 0, 0, 1e-20, 0, 0]}));
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
 }
 
