@@ -11,6 +11,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 use kurbo::PathEl;
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
+use vectorcraft_doc::inks::shown_rgb8;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
@@ -1058,13 +1059,13 @@ impl<'a> Scene<'a> {
     fn paint_rgb(&mut self, p: &Paint) -> Option<[u8; 3]> {
         match p {
             Paint::None => None,
-            Paint::Solid { color, .. } => Some(rgb_of(color)),
+            Paint::Solid { color, .. } => Some(shown_rgb8(self.doc, color)),
             Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g) => None,
             Paint::Gradient(g) => Some(self.gradient_rgb(g)),
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
                 let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
-                Some(first.map_or([128; 3], |c| rgb_of(&c)))
+                Some(first.map_or([128; 3], |c| shown_rgb8(self.doc, &c)))
             }
         }
     }
@@ -1074,7 +1075,7 @@ impl<'a> Scene<'a> {
         self.warn("gradients are written as one colour, the average of their stops");
         let stops = &g.gradient.stops;
         let n = stops.len().max(1) as f64;
-        let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
+        let sum = stops.iter().map(|s| shown_rgb8(self.doc, &s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
         sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8)
     }
 
@@ -1824,12 +1825,6 @@ impl<'a> Scene<'a> {
         let prefix = if converted { "cmyk-" } else { "" };
         Ok((DxfImage { name: format!("{prefix}{key}.{}", self.o.raster.extension()), bytes }, size))
     }
-}
-
-/// Colour `c` in 8-bit RGB.
-fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    [r, g, b]
 }
 
 #[cfg(test)]

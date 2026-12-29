@@ -1150,6 +1150,34 @@ fn a_gradient_takes_the_average_of_its_stops() {
     assert_eq!(plot(&d, &opts(&d)).pens, [[128, 0, 128]]);
 }
 
+/// A CMYK document draws a solid color, a gradient's stops, the art of a pattern and the points of a
+/// gradient mesh in the inks they separate into, and the pens have the colors those show.
+#[test]
+fn the_pens_of_a_cmyk_document_have_the_colors_its_inks_show() {
+    let (gray, blue, red, green) = (Color::gray(0.5), Color::rgb8(0, 0, 255), Color::rgb8(255, 0, 0), Color::rgb8(0, 255, 0));
+    let mut g = vectorcraft_color::GradientPaint::new(Default::default());
+    // One color, so that the average is that color's.
+    g.gradient.stops.iter_mut().for_each(|s| s.color = red);
+    let mut d = doc_with(|d| {
+        let mesh = vectorcraft_doc::live::GradientMesh::from_surface(2, 2, &|u, v| Point::new(150.0 + u * 30.0, 10.0 + v * 30.0), &|_, _| green);
+        let mut with = |x: f64, paint: Paint| Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), Appearance::basic(paint, Paint::None, 1.0));
+        let solid = with(10.0, Paint::solid(gray));
+        let gradient = with(50.0, Paint::Gradient(Box::new(g)));
+        let pattern = with(100.0, vectorcraft_doc::pattern::pattern_paint("tiles"));
+        vec![solid, gradient, pattern, Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
+    });
+    let art = filled(&mut d, rect(0.0, 0.0, 5.0, 5.0), blue);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tiles", vec![Arc::new(art)]));
+    let rgb8 = |c: Color| {
+        let [r, g, b, _] = c.to_rgba8(1.0);
+        [r, g, b]
+    };
+    let colors = [gray, red, blue, green];
+    assert_eq!(plot(&d, &opts(&d)).pens, colors.map(rgb8));
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    assert_eq!(plot(&d, &opts(&d)).pens, colors.map(|c| rgb8(c.separated())));
+}
+
 /// A white to black gradient with both stops at 0% opacity.
 fn clear_gradient() -> vectorcraft_color::GradientPaint {
     let mut g = vectorcraft_color::GradientPaint::new(Default::default());
