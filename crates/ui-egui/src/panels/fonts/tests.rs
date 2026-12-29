@@ -220,6 +220,86 @@ fn font_sources_shows_the_list_when_it_is_read_and_invalidates_it_after_an_updat
     assert_ne!(panel.app().font_downloads.list_version(), version);
 }
 
+/// Font Sources over `store`, with its list read.
+fn font_sources(store: Arc<FakeStore>, jobs: &Arc<ManualJobs>) -> Panel {
+    let mut panel = Panel::new(app(store, jobs.clone()), crate::tests::picks::dialogs);
+    crate::menus::invoke(&mut panel.app(), sources::CMD, Value::Null);
+    panel.frame();
+    assert!(jobs.run_all() > 0);
+    panel.frame();
+    panel.frame();
+    panel
+}
+
+/// Closes Font Sources during an update of the sources. `seen_running` says that a tick ran during the update.
+fn update_ends_after_font_sources_closed(seen_running: bool) {
+    let folder = Folder::new("font-sources-closed");
+    let store = store(&folder);
+    store.allow_downloads(true).unwrap();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut panel = font_sources(store, &jobs);
+    let version = panel.app().font_downloads.list_version();
+    panel.click("Update sources");
+    if seen_running {
+        tick(&mut panel.app());
+    }
+    panel.click("Close");
+    panel.frame();
+    if seen_running {
+        tick(&mut panel.app());
+        assert!(matches!(panel.app().fonts_panel.model, Model::Open(_)), "the update goes on");
+        assert_eq!(panel.app().font_downloads.list_version(), version);
+    }
+
+    assert!(jobs.run_all() > 0);
+    tick(&mut panel.app());
+    assert_ne!(panel.app().font_downloads.list_version(), version);
+    assert!(!panel.app().fonts_panel.is_busy(), "the update ended");
+}
+
+#[test]
+fn an_update_of_the_sources_that_ends_after_font_sources_closed_is_taken_up() {
+    update_ends_after_font_sources_closed(true);
+}
+
+/// The update starts and ends between two frames' ticks.
+#[test]
+fn an_update_of_the_sources_that_no_tick_saw_running_is_taken_up() {
+    update_ends_after_font_sources_closed(false);
+}
+
+#[test]
+fn font_sources_says_why_an_update_failed_that_ended_after_it_closed() {
+    let folder = Folder::new("font-sources-failed");
+    let store = store(&folder);
+    store.allow_downloads(true).unwrap();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut panel = font_sources(store.clone(), &jobs);
+    panel.click("Update sources");
+    panel.click("Close");
+    panel.frame();
+    tick(&mut panel.app());
+
+    store.allow_downloads(false).unwrap();
+    assert!(jobs.run_all() > 0);
+    store.allow_downloads(true).unwrap();
+    for _ in 0..2 {
+        tick(&mut panel.app());
+        assert!(matches!(panel.app().fonts_panel.model, Model::Open(_)), "nobody saw the failure");
+    }
+
+    crate::menus::invoke(&mut panel.app(), sources::CMD, Value::Null);
+    panel.frame();
+    panel.frame();
+    let why = |panel: &Panel| panel.texts().iter().any(|(text, _)| text.contains("downloading fonts is turned off"));
+    assert!(why(&panel), "{:?}", panel.texts());
+    tick(&mut panel.app());
+    panel.click("Close");
+    panel.frame();
+    tick(&mut panel.app());
+    assert!(matches!(panel.app().fonts_panel.model, Model::Closed));
+}
+
 #[test]
 fn opening_font_sources_without_a_window_leaves_the_model_closed() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
