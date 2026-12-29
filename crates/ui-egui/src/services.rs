@@ -162,9 +162,9 @@ pub struct Services {
     pub save_write: Option<SaveWriteFn>,
     pub save_stream: Option<SaveStreamFn>,
     /// Open a file (or a folder) in the system's default app for it (desktop: Edit Original, Show
-    /// Package). Without it (the web) those answer with an error.
+    /// Package, View PDF after Saving). Without it (the web) Edit Original and Show Package answer with an error.
     pub open_file: Option<RevealFn>,
-    /// Open a `file:` URL of a file the app wrote (View PDF after Saving, Save for Web's and SVG
+    /// Open a `file:` URL of a file the app wrote (Save for Web's and SVG
     /// Options' Show in Browser) in the web browser (desktop). The UI runtime's link
     /// opener opens only `http`, `https` and `mailto` links. Without it the URL goes to egui like
     /// any other link.
