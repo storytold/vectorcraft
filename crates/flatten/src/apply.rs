@@ -6537,6 +6537,12 @@ pub fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &FlattenOptio
     Ok(out)
 }
 
+/// Whether solid paint `p`, in any color model and with or without a swatch, shows as white in 8 bits per
+/// channel, the depth that the luminance of an opacity mask is taken at.
+fn shows_white(p: &Paint) -> bool {
+    p.color().is_some_and(|c| c.to_rgb().iter().all(|v| *v >= 254.5 / 255.0))
+}
+
 /// Whether an enabled solid white rectangular mask leaves full coverage.
 /// With Clip on, the rectangle must cover the element's reach.
 fn mask_leaves_full_coverage(mask: &vectorcraft_doc::OpacityMask, reach: Rect) -> bool {
@@ -6549,12 +6555,7 @@ fn mask_leaves_full_coverage(mask: &vectorcraft_doc::OpacityMask, reach: Rect) -
             i.visible() && (!i.paint().is_none() || !i.effects().is_empty() || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
         });
     let Some(AppearanceItem::Fill(fill)) = items.next() else { return false };
-    if items.next().is_some()
-        || !(fill.opacity >= 1.0
-            && fill.blend == BlendMode::Normal
-            && fill.effects.is_empty()
-            && matches!(&fill.paint, Paint::Solid { color, swatch: None, tint } if *color == Color::WHITE && *tint >= 1.0))
-    {
+    if items.next().is_some() || !(fill.opacity >= 1.0 && fill.blend == BlendMode::Normal && fill.effects.is_empty() && shows_white(&fill.paint)) {
         return false;
     }
     let NodeKind::Path { path, live: None, guide: false, .. } = &art.kind else { return false };
@@ -8050,23 +8051,29 @@ mod tests {
         let element = Rect::new(20.0, 20.0, 40.0, 40.0);
         let partial = Rect::new(25.0, 25.0, 35.0, 35.0);
         let full = element.inflate(2.0, 2.0);
+        let white = Paint::solid(Color::WHITE);
+        let swatch = Paint::Solid { color: Color::WHITE, swatch: Some("Paper".into()), tint: 0.5 };
         for (knockout, opacity, mask, erases) in [
             (true, 0.0, None, true),
-            (true, 1.0, Some((partial, true)), true),
-            (true, 1.0, Some((partial, false)), false),
-            (true, 1.0, Some((full, true)), false),
+            (true, 1.0, Some((partial, true, white.clone())), true),
+            (true, 1.0, Some((partial, false, white.clone())), false),
+            (true, 1.0, Some((full, true, white)), false),
+            (true, 1.0, Some((full, true, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)))), false),
+            (true, 1.0, Some((full, true, Paint::solid(Color::gray(0.0)))), false),
+            (true, 1.0, Some((full, true, swatch)), false),
+            (true, 1.0, Some((full, true, Paint::solid(Color::gray(0.1)))), true),
+            (true, 1.0, Some((full, true, Paint::solid(Color::cmyk(0.0, 0.0, 0.5, 0.0)))), true),
             (false, 0.0, None, false),
         ] {
             let mut d = Document::new(100.0, 100.0);
             d.page_knockout = knockout;
-            let mut square =
-                |bounds, color| Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
-            let mut clip = square(Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+            let mut square = |bounds, paint| Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(paint, Paint::None, 0.0));
+            let mut clip = square(Rect::new(0.0, 0.0, 60.0, 60.0), Paint::solid(Color::BLACK));
             clip.set_clipping_path(true);
-            let mut art = square(element, Color::BLACK);
+            let mut art = square(element, Paint::solid(Color::BLACK));
             art.opacity = opacity;
-            if let Some((bounds, mask_clip)) = mask {
-                art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(bounds, Color::WHITE), mask_clip)));
+            if let Some((bounds, mask_clip, paint)) = mask.clone() {
+                art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(bounds, paint), mask_clip)));
             }
             let layer = Arc::make_mut(&mut d.layers[0]);
             let id = layer.id;
@@ -8074,6 +8081,46 @@ mod tests {
             layer.set_clips(true);
 
             assert_eq!(clear_art_erases_clip_paint(&d, id), erases, "{knockout}, {opacity}, {mask:?}");
+        }
+    }
+
+    /// In a knockout group, the art below shows through an image with see-through pixels or a color mask,
+    /// not through an opaque one. A piece of a mesh-warped image hides all inside its outline, unless its
+    /// opacity and mask define its knockout shape.
+    #[test]
+    fn see_through_images_show_the_art_below_them_in_a_knockout_group() {
+        let d = Document::new(100.0, 100.0);
+        let image = |key: &str, alpha: u8| {
+            let mut bytes = std::io::Cursor::new(vec![]);
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, alpha])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let pixels = Some(Arc::new(ImageBlob::png(bytes.into_inner())));
+            let (link, placement) = (None, Default::default());
+            let image = ImageObject { key: key.into(), width: 2, height: 2, xf: Affine::IDENTITY, link, placement, pixels };
+            Node::new(NodeId(1), NodeKind::Image(Box::new(image)))
+        };
+        let mut color_masked = image("opaque", 255);
+        color_masked.extras_mut().color_mask = Some(Box::new(serde_json::from_value(json!({"key": "masked", "from": "opaque"})).unwrap()));
+        let mut masked = image("see-through", 128);
+        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let outline = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), white);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(outline, true)));
+        let mut piece = masked.clone();
+        piece.extras_mut().warp_piece = true;
+        let mut shaped = piece.clone();
+        shaped.knockout_shape = true;
+
+        let (o, pixels) = (FlattenOptions::default(), SeeThroughPixels::default());
+        // Whether some art shows through each, and whether it hides only as far as it paints too.
+        for (case, n, shows, shows_as_far_as_see_through) in [
+            ("opaque", image("opaque", 255), false, false),
+            ("see-through", image("see-through", 128), true, true),
+            ("color mask", color_masked, true, true),
+            ("opacity mask", masked, true, false),
+            ("warped piece", piece, false, false),
+            ("warped piece with a knockout shape", shaped, true, true),
+        ] {
+            assert_eq!(element_shows_below(&d, &n, &o, &pixels), shows, "{case}");
+            assert_eq!(knocked_out_art_shows(&d, &n, &o, &pixels), shows_as_far_as_see_through, "{case}");
         }
     }
 

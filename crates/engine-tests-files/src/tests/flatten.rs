@@ -3109,7 +3109,8 @@ fn flat_art_of_a_see_through_fill_shows_the_art_below_it_on_a_knockout_page() {
 }
 
 /// On a knockout page, art at 50% opacity in an isolated group is one element with that group, so the art
-/// below shows through it. Without `preserveAlpha` its flat art has the colors of both.
+/// below shows through it. Without `preserveAlpha` its flat art has the colors of both, also when it
+/// flattens apart from the art below, which is in a group with Knockout Group off.
 #[test]
 fn flat_art_in_an_isolated_group_shows_the_art_below_it_on_a_knockout_page() {
     let _settings = settings_lock();
@@ -3118,17 +3119,17 @@ fn flat_art_in_an_isolated_group_shows_the_art_below_it_on_a_knockout_page() {
         d.page_knockout = true;
         let blue = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#0000ff", 1.0);
         let red = solid_art(d, Rect::new(60.0, 60.0, 160.0, 90.0), "#ff0000", 0.5);
-        ids = vec![blue.id.0, red.id.0];
+        ids = vec![blue.id, red.id];
+        let mut below = Node::group(d.alloc_id(), vec![Arc::new(blue)]);
+        below.knockout = vectorcraft_doc::Knockout::Off;
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(red)]);
         group.isolate = true;
-        vec![Arc::new(blue), Arc::new(group)]
+        vec![Arc::new(below), Arc::new(group)]
     });
-    let before = picture(&s);
-    let [over_blue, alone] = [(80.0, 75.0), (140.0, 75.0)].map(|(x, y)| pixel(&before, Point::new(x, y)));
+    let [over_blue, alone] = [(80.0, 75.0), (140.0, 75.0)].map(|(x, y)| pixel(&picture(&s), Point::new(x, y)));
     assert_ne!(over_blue, alone, "the blue art shows through the group");
-    flatten(&mut s, json!({"ids": ids, "preserveAlpha": false}));
-    assert!(!exists(&s, ids[1]), "the see-through art is flattened");
-    assert_same_colors(&before, &picture(&s), &[(30.0, 50.0), (80.0, 75.0), (140.0, 75.0)], "isolated group");
+    // On the blue art, the red art over it, and the red art alone.
+    assert_flattens(&mut s, &ids, &ids[1..], false, &[(30.0, 50.0), (80.0, 75.0), (140.0, 75.0)], "isolated group");
 }
 
 /// In a knockout group, see-through art whose opacity defines its knockout shape shows the selected art
