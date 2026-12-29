@@ -287,6 +287,10 @@ impl<'a> Drawn<'a> {
     }
 }
 
+/// How many spot plates that only Registration prints on ([`Spots::other_spots`]) one image holds beside
+/// the four process plates.
+const MAX_OTHERS: usize = MAX_PLATES - cms::PROCESS_PLATES.len();
+
 /// The spot inks some art is painted with.
 #[derive(Default)]
 pub struct Spots {
@@ -343,8 +347,7 @@ impl Spots {
         let mut other_spots: Vec<String> = vec![];
         if found.registration {
             let unused = separate.into_iter().flatten().filter(|name| !found.inks.contains(*name) && spot_color(d, name).is_some());
-            // This many are more than an image holds.
-            other_spots.extend(unused.take(MAX_PLATES).cloned());
+            other_spots.extend(unused.cloned());
         }
         let separate = separate.filter(|s| found.inks.is_subset(s));
         if found.needs_plates && separate.is_none() {
@@ -353,8 +356,7 @@ impl Spots {
         let overprints = separate.filter(|_| found.overprints).map(|s| DiscardWhite::printing(d, |name| s.contains(name)));
         let Found { inks, image_plates, symbols, patterns, needs_plates, process_plates, overprinting_plates, registration, .. } = found;
         let inks: Vec<String> = inks.into_iter().collect();
-        // One image holds the four process plates and those of the other spot inks.
-        let fits = inks.len() <= MAX_PLATES && other_spots.len() + cms::PROCESS_PLATES.len() <= MAX_PLATES;
+        let fits = inks.len() <= MAX_PLATES;
         let spots = Spots {
             inks,
             symbols,
@@ -402,9 +404,10 @@ impl Spots {
     }
 
     /// How many images the art's raster effects make at most: each ink's, the process colors', the
-    /// opacity mask's, and that of Registration and the swatches named like a process ink.
+    /// opacity mask's, and those of Registration and the swatches named like a process ink.
     pub fn images(&self) -> u32 {
-        u32::try_from(self.inks.len()).unwrap_or(u32::MAX).saturating_add(2 + u32::from(self.fixes_process()))
+        let fixed = if self.fixes_process() { self.other_spots.len().div_ceil(MAX_OTHERS).max(1) } else { 0 };
+        u32::try_from(self.inks.len().saturating_add(fixed)).unwrap_or(u32::MAX).saturating_add(2)
     }
 
     pub fn inks(&self) -> impl Iterator<Item = &str> {
@@ -463,8 +466,7 @@ impl Spots {
                 };
             }
         }
-        let others = self.other_spots.iter().map(|name| (name.clone(), every_plate.clone())).collect();
-        Some(Plates { spots, fixed: Some(FixedPlates { process, overprinting, others }) })
+        Some(Plates { spots, fixed: Some(FixedPlates { process, overprinting, others: self.other_spots.clone(), every_plate }) })
     }
 
     /// `art` with `d`'s resources, where the paints that knock out print nothing on the plate of `ink`:
@@ -1212,14 +1214,16 @@ struct FixedPlates {
     /// How much of each of those overprints: of that part and the art's process ink the larger prints,
     /// not the sum.
     overprinting: [Vec<u8>; 4],
-    /// The spot plates with nothing else of the art, by name.
-    others: Vec<(String, Vec<u8>)>,
+    /// The spot plates with nothing else of the art, by name, and the [`coverage`] of each of them.
+    others: Vec<String>,
+    every_plate: Vec<u8>,
 }
 
 impl FixedPlates {
-    /// The image that prints these amounts over the process colors `px` of the same art, which it
-    /// leaves only the rest of each process ink in. `None` when an image can't be made.
-    fn over(self, px: &mut InkPixels) -> Option<ImageBlob> {
+    /// The images that print these amounts over the process colors `px` of the same art, which it
+    /// leaves only the rest of each process ink in: one, and another for each [`MAX_OTHERS`] spot plates
+    /// that the first has no room for. `None` when an image can't be made.
+    fn over(self, px: &mut InkPixels) -> Option<Vec<ImageBlob>> {
         let (width, height) = px.size();
         let samples = px.alpha().len();
         let within = |mut cover: Vec<u8>, alpha: &[u8]| {
@@ -1230,19 +1234,30 @@ impl FixedPlates {
         let process = self.process.map(|cover| within(cover, px.alpha()));
         let overprinting = self.overprinting.map(|cover| within(cover, px.alpha()));
         px.leave_room(&process, &overprinting);
-        let mut plates: Vec<InkPlate> =
-            cms::PROCESS_PLATES.into_iter().zip(process).map(|(name, data)| InkPlate { name: name.to_owned(), cmyk: [0.0; 4], data }).collect();
-        plates.extend(self.others.into_iter().map(|(name, cover)| InkPlate { name, cmyk: [0.0; 4], data: within(cover, px.alpha()) }));
-        ImageBlob::separated_tiff(&Separated::new(width, height, plates)?, None, &[])
+        let every_plate = within(self.every_plate, px.alpha());
+        let image = |process: [Vec<u8>; 4], others: &[String]| {
+            let process = cms::PROCESS_PLATES.into_iter().map(str::to_owned).zip(process);
+            let others = others.iter().map(|name| (name.clone(), every_plate.clone()));
+            let plates = process.chain(others).map(|(name, data)| InkPlate { name, cmyk: [0.0; 4], data }).collect();
+            ImageBlob::separated_tiff(&Separated::new(width, height, plates)?, None, &[])
+        };
+        let mut others = self.others.chunks(MAX_OTHERS);
+        let mut images = vec![image(process, others.next().unwrap_or_default())?];
+        for others in others {
+            vectorcraft_doc::cancel::check().ok()?;
+            images.push(image(std::array::from_fn(|_| vec![0; samples]), others)?);
+        }
+        Some(images)
     }
 
     fn is_blank(&self) -> bool {
-        self.process.iter().chain(self.others.iter().map(|(_, cover)| cover)).flatten().all(|c| *c == 0)
+        // A process plate without a swatch of its own holds what `every_plate` does.
+        self.process.iter().flatten().all(|c| *c == 0)
     }
 }
 
 /// The images of raster effects that keep spot inks, as a group: the process colors at the bottom,
-/// then each ink of `plates` multiplied over them, and an image with plates of its own for what
+/// then each ink of `plates` multiplied over them, and images with plates of their own for what
 /// Registration and the swatches named like a process ink print. Art in one solid ink
 /// only needs that ink's image. Where the art is see-through, the images are opaque and an opacity
 /// mask holds the art's alpha: multiplied over the process colors alone, an ink leaves what is below
@@ -1261,9 +1276,9 @@ pub fn group(
     let fixed = match fixed.filter(|fixed| !fixed.is_blank()) {
         Some(fixed) => {
             let Process::Inks(px) = &mut process else { return None };
-            Some(fixed.over(px)?)
+            fixed.over(px)?
         }
-        None => None,
+        None => vec![],
     };
     let (width, height) = process.size()?;
     let alpha = process.alpha();
@@ -1272,7 +1287,7 @@ pub fn group(
         craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok().map(ImageBlob::png)
     };
     let alone = match &plates[..] {
-        _ if fixed.is_some() => false,
+        _ if !fixed.is_empty() => false,
         [] if !keeps_process => return None,
         // Nothing but that ink, solid wherever the art is: no process ink, and no paper white to
         // knock out what is below.
@@ -1302,7 +1317,7 @@ pub fn group(
         }
         children.push(Arc::new(node));
     }
-    if let Some(blob) = fixed {
+    for blob in fixed {
         let mut node = place(d, blob);
         node.blend = BlendMode::Multiply;
         children.push(Arc::new(node));
