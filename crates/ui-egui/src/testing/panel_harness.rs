@@ -35,8 +35,8 @@ pub fn previews_of(panel: &mut Panel, color: Color) -> usize {
     shapes.iter().filter(shows).count()
 }
 
-/// One frame of `panel`: how many pictures it draws whose texture has a name starting with `name`, and how many whose
-/// texture is freed.
+/// One frame of `panel`: how many times it draws a texture with a name starting with `name`, and how many times one of
+/// any name that is already freed.
 pub fn drawn_pictures(panel: &mut Panel, name: &str) -> (usize, usize) {
     vectorcraft_ui_dialogs::graphics::begin_frame();
     let shapes = panel.clipped_shapes();

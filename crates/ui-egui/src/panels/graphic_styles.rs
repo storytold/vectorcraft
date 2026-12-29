@@ -1473,7 +1473,9 @@ mod tests {
                 let app = panel.app();
                 let doc = Arc::clone(&app.session.active().unwrap().doc);
                 assert!(object_preview(&app, &ctx, &doc.graphic_styles[0], 0, Preview::Square, 32).is_some());
-                assert_eq!(large(), Some(app.session.active().unwrap().uid));
+                let uid = app.session.active().unwrap().uid;
+                retain_open(&ctx, &[uid]);
+                assert_eq!(large(), Some(uid), "another document closed");
             }
             {
                 let mut app = panel.app();
@@ -1602,7 +1604,8 @@ mod tests {
         let rev = |app: &VectorcraftApp, panel: &mut GraphicStylesPanel, i: usize, preview: Preview| {
             let d = doc(app);
             let looks = look_hashes(panel, app);
-            style_thumbs(app, &d, &looks, preview, STYLE_THUMBS).revision(&(0, d.graphic_styles[i].name.clone()), &request)
+            let thumbs = style_thumbs(app, &d, &looks, preview, STYLE_THUMBS);
+            thumbs.revision(&(thumbs.uid, d.graphic_styles[i].name.clone()), &request)
         };
         app.session.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
         app.session.execute("graphicStyle.new", &json!({"name": "Red"})).unwrap();
