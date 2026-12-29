@@ -19748,6 +19748,24 @@ fn a_listed_style_keeps_the_brush_of_its_stroke() {
     }
 }
 
+/// A listed style without an effect and a fill keeps its stroke's Art brush at the style's settings.
+#[test]
+fn a_listed_style_read_in_part_keeps_its_art_brush_settings() {
+    let (def, _) = ribbon_with(&[]);
+    let (_, style) = ribbon_with(&[(4, "1")]);
+    let gradient = "0 Bb\n2 (Absent) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n0 1 Xd";
+    let style =
+        style.replace("0 0 0 0 k\n0 0 Xd", gradient).replace(";\n%AI9_EndArtStyles", &format!("{};\n%AI9_EndArtStyles", unread_effect("Relief")));
+    let body = format!("{def}{style}%AI9_BeginArtStyleList\n(Inked)\n%AI9_EndArtStyleList\n");
+    let (styles, note) = style_note(&body, crate::import::GRAPHIC_STYLES_IN_PART);
+    let [inked] = styles.as_slice() else { panic!("{styles:?}") };
+    assert!(inked.appearance.fill().is_none());
+    let stroke = inked.appearance.stroke().expect("the style's stroke");
+    assert_eq!(stroke.brush.as_deref(), Some("Ribbon"));
+    assert_eq!(serde_json::Value::Object(stroke.brush_options.clone()), serde_json::json!({"flip_along": true}));
+    assert!(note.as_ref().is_some_and(|n| n.ends_with(": `Inked` (Relief, a fill)")), "{note:?}");
+}
+
 /// A listed style's stroke whose arrowhead symbol the file doesn't hold comes in without that head and
 /// with the one on its other end.
 #[test]
@@ -19759,6 +19777,21 @@ fn a_listed_style_without_an_arrowhead_symbol_keeps_the_stroke() {
     let [arrowed] = styles.as_slice() else { panic!("{styles:?}") };
     let stroke = arrowed.appearance.stroke().expect("the style's stroke");
     assert_eq!((stroke.width, stroke.start_arrow.is_some(), stroke.end_arrow.is_some()), (2.0, false, true));
+    assert_eq!(stroke.arrow_scale, (100.0, 50.0));
+    assert!(note.as_ref().is_some_and(|n| n.ends_with(": `Arrowed` (an arrowhead)")), "{note:?}");
+}
+
+/// A head that only a listed style read in part names is read, beside one whose scale is out of range.
+#[test]
+fn a_listed_style_with_an_out_of_range_arrowhead_keeps_the_other_head() {
+    let entries = format!("5000 /Real (BSArrowBeginScale) ,\n/GObjRef : (Wedge) /SymbolArt ; (BSArrowBeginSymbol) ,\n{END_WEDGE}");
+    let wedge = symbols(&symbol("Wedge", WEDGE_ART, 5));
+    let body = format!("{wedge}{}", styles_and_list(&[arrow_style("Arrowed", &entries, 2.0)], &["Arrowed"]));
+    let (styles, note) = style_note(&body, crate::import::GRAPHIC_STYLES_IN_PART);
+    let [arrowed] = styles.as_slice() else { panic!("{styles:?}") };
+    let stroke = arrowed.appearance.stroke().expect("the style's stroke");
+    assert!(stroke.start_arrow.is_none());
+    assert!(matches!(&stroke.end_arrow, Some(vectorcraft_doc::Arrowhead::Custom(h)) if h.name == "Wedge"));
     assert_eq!(stroke.arrow_scale, (100.0, 50.0));
     assert!(note.as_ref().is_some_and(|n| n.ends_with(": `Arrowed` (an arrowhead)")), "{note:?}");
 }
@@ -19798,6 +19831,21 @@ fn a_listed_style_with_unread_pattern_operands_is_left_out() {
         let warning = library.warning.expect("a warning on the style");
         assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("`Stacked`"), "{warning}");
     }
+}
+
+/// A listed style whose only filter is a pattern fill that isn't read is left out with the pattern
+/// warning.
+#[test]
+fn a_listed_style_with_only_an_unread_pattern_fill_has_a_pattern_warning() {
+    let fill = fill_filter("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0] p");
+    let def = format!("/KnownStyle :\n(Tiled) /Name ,\n/ActiveStyle :\n{fill};\n");
+    let parsed = crate::import::ai::style::art_styles(def.as_bytes());
+    let part = parsed["Tiled"].partial.as_deref().expect("the partial style");
+    assert!(part.pattern_left_out);
+    let body = format!("{DOTS}{}", styles_and_list(&[def], &["Tiled"]));
+    let (styles, warning) = style_note(&body, crate::import::GRAPHIC_STYLE_LOOK_UNREAD);
+    assert!(styles.is_empty(), "{styles:?}");
+    assert!(warning.as_ref().is_some_and(|w| w.contains("`Tiled`") && crate::is_graphic_style_tile_loss(w)), "{warning:?}");
 }
 
 /// When none of the listed styles is read, the note that names them is there too, so writing the file

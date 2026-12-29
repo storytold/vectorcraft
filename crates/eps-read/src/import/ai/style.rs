@@ -334,6 +334,7 @@ pub(super) const AN_ARROWHEAD: &str = "an arrowhead";
 /// The parts a style goes without, in the order they were found, each once.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PartNames {
+    /// Names in insertion order. Use [`Self::add`] to add them.
     pub names: Vec<String>,
     seen: HashSet<String>,
 }
@@ -2526,9 +2527,15 @@ impl Builder<'_> {
         self.filters.iter().enumerate().filter(|(i, f)| f.parent == Some(parent) && !self.skip.contains(i)).map(|(i, _)| i).collect()
     }
 
-    /// The filters in the style's first one, `root`, or that one alone when it holds no others.
+    /// The filters in `root`, or the standalone filter, excluding skipped filters.
     fn top(&self, root: usize) -> Vec<usize> {
-        if self.filters[root].compound { self.children(root) } else { vec![root] }
+        if self.skip.contains(&root) {
+            Vec::new()
+        } else if self.filters[root].compound {
+            self.children(root)
+        } else {
+            vec![root]
+        }
     }
 
     /// What the effects among `kids`, the filters of one fill or stroke, could change: its own paint,

@@ -940,21 +940,22 @@ impl<'a> Reader<'a> {
     /// [`Reader::arrowheads`] ([`crate::import::ai::arrowhead::head`]), each symbol once. Called
     /// when the styles are read and again when the symbols have all been read ([`Self::check_symbols`]),
     /// for a file that defines its symbols after its styles: a name with no symbol read yet is
-    /// left for then.
-    pub(super) fn read_arrowheads(&mut self) {
+    /// left for then. `listed`: those that the parts read of the listed styles name too
+    /// ([`crate::import::ai::style::ArtStyle::partial`]).
+    pub(super) fn read_arrowheads(&mut self, listed: bool) {
         use crate::import::ai::style::StyleItem;
-        for st in self.styles.values() {
-            for item in &st.items {
-                let StyleItem::Stroke { arrows: Some(arrows), .. } = item else { continue };
-                for name in arrows.symbols() {
-                    if self.arrowheads.contains_key(name) {
-                        continue;
-                    }
-                    let symbol = self.symbol_names.get(name).and_then(|named| self.doc.symbols.iter().find(|s| &s.name == named));
-                    if let Some(s) = symbol {
-                        let head = crate::import::ai::arrowhead::head(name, &s.art).map(Arc::new);
-                        self.arrowheads.insert(name.to_string(), head);
-                    }
+        let partial = self.style_list.iter().filter(|_| listed).filter_map(|raw| self.styles.get(&self.names.quiet(raw))?.partial.as_deref());
+        let items = self.styles.values().flat_map(|st| &st.items).chain(partial.flat_map(|rest| &rest.style.items));
+        for item in items {
+            let StyleItem::Stroke { arrows: Some(arrows), .. } = item else { continue };
+            for name in arrows.symbols() {
+                if self.arrowheads.contains_key(name) {
+                    continue;
+                }
+                let symbol = self.symbol_names.get(name).and_then(|named| self.doc.symbols.iter().find(|s| &s.name == named));
+                if let Some(s) = symbol {
+                    let head = crate::import::ai::arrowhead::head(name, &s.art).map(Arc::new);
+                    self.arrowheads.insert(name.to_string(), head);
                 }
             }
         }

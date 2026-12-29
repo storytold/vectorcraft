@@ -172,7 +172,7 @@ impl<'a> Reader<'a> {
                 self.painted_patterns.extend(painted);
                 let writer = crate::import::ai::style::StyleWriter { own: self.symbols_own_size, clockwise_scribbles: self.clockwise_scribbles() };
                 self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi, writer);
-                self.read_arrowheads();
+                self.read_arrowheads(false);
             }
             return Ok(());
         }

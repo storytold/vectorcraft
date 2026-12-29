@@ -1046,7 +1046,7 @@ pub fn graphic_styles(
     }
     let mut r = read_definitions(data, mode, names.encoding, large_canvas, false);
     // No layer checks the symbols here: the heads of those defined after the styles.
-    r.read_arrowheads();
+    r.read_arrowheads(true);
     let space = match visible_space {
         Some(page) => page * Affine::scale(r.large_canvas.unwrap_or(1.0)),
         None => r.ensure_space(),
@@ -2354,12 +2354,15 @@ impl<'a> Reader<'a> {
     /// The patterns the file's art styles paint with, by their names in the file.
     pub(super) fn style_patterns(&self) -> impl Iterator<Item = &String> {
         use crate::import::ai::style::StyleItem;
-        self.styles.values().flat_map(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten())).filter_map(|i| {
-            match i {
+        let partial = self.style_list.iter().filter_map(|raw| Some(&self.styles.get(&self.names.quiet(raw))?.partial.as_ref()?.style));
+        self.styles
+            .values()
+            .chain(partial)
+            .flat_map(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten()))
+            .filter_map(|i| match i {
                 StyleItem::Pattern { name, .. } | StyleItem::Stroke { pattern: Some((name, ..)), .. } => Some(name),
                 _ => None,
-            }
-        })
+            })
     }
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
@@ -2594,7 +2597,7 @@ impl<'a> Reader<'a> {
     /// ([`part_of_art_style`]); `losses` says what it goes without. `None`, with the reason in `losses`,
     /// for a style that isn't read at all and for one with a pattern that isn't read whole.
     fn listed_appearance(&self, name: &str, st: &ArtStyle, space: Affine, brushes: &OwnBrushes, losses: &mut StyleLosses) -> Option<Appearance> {
-        let patterned = st.patterned() || st.partial.as_ref().is_some_and(|rest| rest.pattern_left_out);
+        let patterned = st.patterned() || st.partial.as_ref().is_some_and(|rest| rest.pattern_left_out || rest.style.patterned());
         let scribbled = st.scribbled_pattern();
         if patterned && (scribbled || !st.plain) {
             let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
@@ -2933,6 +2936,7 @@ impl<'a> Reader<'a> {
         if super::assets::apply(&mut self.doc, &self.assets, &held) {
             self.warn(super::assets::CUT);
         }
+        self.read_arrowheads(true);
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote. The importer makes the type in them at the same scale.
