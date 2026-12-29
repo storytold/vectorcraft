@@ -19,7 +19,7 @@ use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, PlacedDocument};
 
-use super::{holds_copying_effects, item_effects, makes_copies};
+use super::{item_effects, makes_copies};
 use crate::reshape::{geometry_copies, geometry_makes_copies};
 
 thread_local! {
@@ -48,42 +48,119 @@ pub(super) fn noting_left<T>(bake: impl FnOnce() -> T) -> (T, bool) {
 
 /// Takes the effects that make copies out of the clipping paths in baked document `d`. After a bake that
 /// `places` symbols, for a writer that draws the instances left in `d` from their symbols, also out of
-/// those in opacity masks, symbols and pattern tiles. Any other bake leaves those to the one after it.
+/// those in opacity masks, symbols and pattern tiles. Any other bake leaves those to the one after it. The
+/// Repeats in clipping paths stay: [`drop_clip_repeats`] takes their instances out when they do not fit.
 pub(super) fn drop_clip_copies(d: &mut Document, places: bool) {
-    let mut clips = Clips { masks: places, seen: HashMap::new() };
+    drop_from_clips(d, places, Dropped::EFFECTS);
+}
+
+/// Leaves one instance of each Repeat in the clipping paths of `d`, those in its opacity masks, symbols and
+/// pattern tiles too. The effects in them stay.
+pub(super) fn drop_clip_repeats(d: &mut Document) {
+    drop_from_clips(d, true, Dropped { effects: false, repeats: true });
+}
+
+/// Takes `dropped` out of the clipping paths in the layers of `d`, and when `resources` is on out of those in
+/// its opacity masks, symbols and pattern tiles too.
+fn drop_from_clips(d: &mut Document, resources: bool, dropped: Dropped) {
+    let mut clips = Clips::new(resources, dropped);
     for layer in &mut d.layers {
         clips.settle(layer);
     }
-    if !places {
+    if !resources {
         return;
     }
-    // Type that shows a symbol inline keeps its layout.
-    let before = d.symbols.iter().any(|s| clips.settled(&s.art, false).is_some()).then(|| d.clone());
-    for symbol in &mut d.symbols {
-        clips.settle(&mut symbol.art);
-    }
-    if let Some(before) = before {
-        d.keep_inline_sizes_of(&before);
-    }
-    for tile in d.patterns.iter_mut().flat_map(|p| &mut p.art) {
-        clips.settle(tile);
-    }
+    clips.settle_resources(d, &|_, _| true);
 }
 
-/// Removes copying effects from the clipping paths of one piece of art.
-pub(super) fn drop_art_clip_copies(n: &Node) -> Option<Node> {
-    Clips { masks: false, seen: HashMap::new() }.make(n, false)
+/// Removes copying effects from the clipping paths of one piece of art, and with `masks` from those in its
+/// opacity masks. `None` when it has none.
+pub(super) fn drop_art_clip_copies(n: &Node, masks: bool) -> Option<Node> {
+    Clips::new(masks, Dropped::EFFECTS).make(n, false)
 }
 
-/// Clipping path `clip` without the effects that make copies, in it and in its members.
+/// Clipping path `clip` without the effects that make copies, in it and in its members, and with one
+/// instance of each Repeat.
 pub fn clip_without_copies(clip: &Node) -> Node {
-    Clips { masks: false, seen: HashMap::new() }.make(clip, true).unwrap_or_else(|| clip.clone())
+    Clips::new(false, Dropped::ALL).make(clip, true).unwrap_or_else(|| clip.clone())
 }
 
 /// `n` with every clipping path in it as [`clip_without_copies`] gives it, those in its opacity masks
 /// too. `None` when they make no copies.
 pub fn clips_without_copies(n: &Node) -> Option<Node> {
-    Clips { masks: true, seen: HashMap::new() }.make(n, false)
+    Clips::new(true, Dropped::ALL).make(n, false)
+}
+
+/// Does clipping path `clip` make copies, by an effect or a Repeat in it?
+fn clip_makes_copies(clip: &Node) -> bool {
+    holds(clip, &|n| makes_copies(n) || repeats(n))
+}
+
+/// Does `n` or an object in it, shown or hidden, match `wants`?
+fn holds(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
+    wants(n) || n.children().into_iter().flatten().any(|c| holds(c, wants))
+}
+
+/// Is `n` a Repeat whose instances no other limit counts? Those of a distorted Repeater take from what
+/// Repeaters may generate.
+fn repeats(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if !r.distorted())
+}
+
+/// Opens the groups and layers in `n` whose clipping paths make copies, so that they show all their
+/// members. `opened` takes the holder and its path and returns the replacement path.
+/// Returns whether any clips opened.
+pub fn open_copied_clips(n: &mut Arc<Node>, opened: &dyn Fn(&Node, &Node) -> Node) -> bool {
+    if !holds(n, &|n| n.clipping_path().is_some_and(|clip| clip_makes_copies(clip))) {
+        return false;
+    }
+    let n = Arc::make_mut(n);
+    // A Repeat with one instance makes no copies.
+    let copied = n.clipping_path().is_some_and(|clip| {
+        let mut copying = false;
+        objects_drawn(None, clip, true, &mut copying);
+        copying
+    });
+    let at = n.clipping_path_index().filter(|_| copied);
+    if let Some(at) = at {
+        if let Some(mut member) = n.clipping_path().map(|clip| opened(n, clip))
+            && let Some(clip) = n.children_mut().and_then(|children| children.get_mut(at))
+        {
+            member.set_clipping_path(false);
+            *clip = Arc::new(member);
+        }
+        n.set_clips(false);
+    }
+    let mut any = at.is_some();
+    for c in n.children_mut().into_iter().flatten() {
+        any |= open_copied_clips(c, opened);
+    }
+    any
+}
+
+/// `d` with `layers` in place of its own, to measure its art in with [`open_copied_clips`] applied to the
+/// layers, the symbols and the placed files. Type that shows a symbol inline keeps its layout.
+pub fn layers_with_open_clips(d: &Document, layers: &[Arc<Node>], opened: &dyn Fn(&Node, &Node) -> Node) -> Document {
+    let mut out = d.clone();
+    out.layers = layers.to_vec();
+    let mut out = out.with_placed_art().into_owned();
+    for layer in &mut out.layers {
+        open_copied_clips(layer, opened);
+    }
+    let before = out.clone();
+    let mut symbols = false;
+    for symbol in &mut out.symbols {
+        symbols |= open_copied_clips(&mut symbol.art, opened);
+    }
+    if symbols {
+        out.keep_inline_sizes_of(&before);
+    }
+    for (key, mut art) in out.placed_art() {
+        if open_copied_clips(&mut art, opened) {
+            out.set_placed_art(&key, art);
+        }
+    }
+    out
 }
 
 /// `d` to measure its objects in, with every clipping path as [`clip_without_copies`] gives it: those of
@@ -104,7 +181,13 @@ pub fn measured_layers_without_clip_copies(d: &Document, layers: &[Arc<Node>]) -
 
 /// Checks whether the clipping path copies in `d` with `layers` exceed the generated object limit.
 pub fn clip_copies_pass_limit(d: &Document, layers: &[Arc<Node>]) -> bool {
-    ClipCopies::measured(d, layers) > super::made::limit()
+    ClipCopies::measured(d, layers, false) > super::made::limit()
+}
+
+/// [`clip_copies_pass_limit`] of what measuring the size of a file of `layers` looks into: no hidden objects,
+/// except where a blend can show them, no top-level template layers and no pattern tiles.
+pub fn sized_clip_copies_pass_limit(d: &Document, layers: &[Arc<Node>]) -> bool {
+    ClipCopies::measured(d, layers, true) > super::made::limit()
 }
 
 /// `d` with `layers` in place of its own and every clipping path as [`clip_without_copies`] gives it, those
@@ -113,28 +196,49 @@ pub fn layers_without_clip_copies(d: &Document, layers: &[Arc<Node>]) -> Documen
     let mut out = d.clone();
     out.layers = layers.to_vec();
     let mut out = out.with_placed_art().into_owned();
-    drop_clip_copies(&mut out, true);
-    drop_file_clip_copies(&mut out);
+    drop_from_clips(&mut out, true, Dropped::ALL);
+    Clips::new(true, Dropped::ALL).settle_files(&mut out);
     out
 }
 
-/// Whether the clipping paths in the placed files of prepared document `d` make more copies than the limit
-/// on generated objects, those of a file counted wherever the export draws it. A writer makes them as it
-/// draws the art of the files. `masks`: whether an export that places no symbols writes opacity masks.
+/// The resources that placed files use if their clipping paths exceed the copy limit.
+/// `masks`: whether an export that places no symbols writes opacity masks.
 /// `enter_layer` is called for each top-level layer before it is looked into.
-pub(super) fn files_pass_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> bool {
-    ClipCopies::written_in_files(d, masks, enter_layer) > super::made::limit()
+pub(super) fn file_clips_over_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> Option<FileClipResources> {
+    let mut tiles = FileTiles::default();
+    let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
+    copies.counted = Counted::Files;
+    (copies.written(enter_layer) > super::made::limit()).then(|| FileClipResources {
+        symbols: copies.file_symbols.into_iter().map(str::to_owned).collect(),
+        patterns: copies.patterns.into_iter().filter(|(_, own)| *own).map(|(name, _)| name.to_owned()).collect(),
+    })
 }
 
-/// Takes the effects that make copies out of the clipping paths in the placed files of prepared document
-/// `d`, for whatever draws or measures the files in `d`.
-pub(super) fn drop_file_clip_copies(d: &mut Document) {
-    let mut clips = Clips { masks: true, seen: HashMap::new() };
-    for (key, art) in d.placed_art() {
-        if let Some(art) = clips.settled(&art, false) {
-            d.set_placed_art(&key, art);
-        }
+/// Whether the Repeats in the clipping paths of document `d`, without those in its placed files, make more
+/// instances than the limit on generated objects, those of a symbol counted wherever the export draws it. A
+/// writer makes them again for each clip group. `masks` and `enter_layer` are as in [`file_clips_over_limit`].
+pub(super) fn repeats_pass_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> bool {
+    // Counting lays out the Repeats around the clip groups, which most documents can do without.
+    if !d.any_node(|n| n.clipping_path().is_some_and(|clip| holds(clip, &repeats))) {
+        return false;
     }
+    let mut tiles = FileTiles::default();
+    let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
+    copies.counted = Counted::Repeats;
+    copies.written(enter_layer) > super::made::limit()
+}
+
+pub(super) struct FileClipResources {
+    symbols: HashSet<String>,
+    patterns: HashSet<String>,
+}
+
+/// Takes the effects that make copies, and the instances of Repeats after the first, out of the clipping
+/// paths in the placed files of prepared document `d`, for whatever draws or measures the files in `d`.
+pub(super) fn drop_file_clip_copies(d: &mut Document, resources: &FileClipResources) {
+    let mut clips = Clips::new(true, Dropped::ALL);
+    clips.settle_resources(d, &|pattern, name| if pattern { resources.patterns.contains(name) } else { resources.symbols.contains(name) });
+    clips.settle_files(d);
 }
 
 /// A cached count and whether it reached the drawing depth limit.
@@ -170,9 +274,21 @@ impl FileTiles {
     }
 }
 
+/// The clipping paths whose copies [`ClipCopies`] counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    /// Those of the document and of its placed files.
+    All,
+    /// Those in the placed files.
+    Files,
+    /// Those of the document that hold a Repeat.
+    Repeats,
+}
+
 /// Counts the copies that the clipping paths of a document make each time all of it is drawn.
 struct ClipCopies<'a, 'tiles> {
     d: &'a Document,
+    counted: Counted,
     file_tiles: &'tiles mut FileTiles,
     /// The art of each symbol, by name: that of the first symbol of the name.
     art: HashMap<&'a str, &'a Arc<Node>>,
@@ -182,6 +298,7 @@ struct ClipCopies<'a, 'tiles> {
     /// or key and whether clipping paths outside placed files count there. The masks are held so that no
     /// other takes their address.
     symbols: HashMap<(&'a str, bool), DrawnCount>,
+    file_symbols: HashSet<&'a str>,
     masks: HashMap<(*const Node, bool), (Arc<Node>, DrawnCount)>,
     files: HashMap<String, DrawnCount>,
     /// The patterns found so far and the tiles still to count.
@@ -191,6 +308,8 @@ struct ClipCopies<'a, 'tiles> {
     tile_depth: u32,
     /// Whether an export writes opacity masks, when only what it writes counts ([`super::written_layers`]).
     written: Option<bool>,
+    /// Whether only what the size of a file is measured by counts ([`sized_clip_copies_pass_limit`]).
+    sized: bool,
     layers: Option<super::WrittenLayers>,
     /// How many files `d` is placed in.
     files_around: usize,
@@ -211,16 +330,19 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
     fn new(d: &'a Document, file_tiles: &'tiles mut FileTiles, written: Option<bool>, files_around: usize, level: usize) -> Self {
         Self {
             d,
+            counted: Counted::All,
             file_tiles,
             art: d.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect(),
             tiles: d.patterns.iter().rev().map(|p| (p.name.as_str(), &p.art[..])).collect(),
             symbols: HashMap::new(),
+            file_symbols: HashSet::new(),
             masks: HashMap::new(),
             files: HashMap::new(),
             patterns: HashSet::new(),
             pending_tiles: VecDeque::new(),
             tile_depth: 0,
             written,
+            sized: false,
             layers: None,
             files_around,
             level,
@@ -228,25 +350,24 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         }
     }
 
-    /// The copies in `d` with `layers` as its layers, those in hidden objects too.
-    fn measured(d: &'a Document, layers: &[Arc<Node>]) -> usize {
+    /// The copies in `d` with `layers` as its layers, those in hidden objects too unless `sized`.
+    fn measured(d: &'a Document, layers: &[Arc<Node>], sized: bool) -> usize {
         let mut tiles = FileTiles::default();
         let mut copies = ClipCopies::new(d, &mut tiles, None, 0, 0);
-        let sum = copies.sum(layers, true);
+        copies.sized = sized;
+        let sum = copies.sum(layers.iter().filter(|layer| !sized || !layer.is_template()), true);
         copies.with_tiles(sum, None).saturating_add(tiles.total())
     }
 
-    /// The copies in the placed files of `d` that an export writes ([`files_pass_limit`]).
-    fn written_in_files(d: &'a Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> usize {
-        let mut tiles = FileTiles::default();
-        let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
+    /// The copies that an export writes.
+    fn written(&mut self, enter_layer: &dyn Fn(&Node)) -> usize {
         let mut sum = 0_usize;
-        for layer in &d.layers {
+        for layer in &self.d.layers {
             enter_layer(layer);
-            copies.set_layers(super::written_layers());
-            sum = sum.saturating_add(copies.within(layer, false));
+            self.set_layers(super::written_layers());
+            sum = sum.saturating_add(self.within(layer, self.counted != Counted::Files));
         }
-        copies.with_tiles(sum, None).saturating_add(tiles.total())
+        self.with_tiles(sum, None).saturating_add(self.file_tiles.total())
     }
 
     fn set_layers(&mut self, layers: Option<super::WrittenLayers>) {
@@ -296,10 +417,10 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         art.into_iter().fold(0, |sum, n| sum.saturating_add(self.within(n, own)))
     }
 
-    /// Whether the export draws nothing of `n`.
+    /// Whether the export, or the measure of its size, draws nothing of `n`.
     fn leaves_out(&self, n: &Node) -> bool {
         if self.written.is_none() {
-            return false;
+            return self.sized && !n.visible && !super::IN_BLEND.get();
         }
         // The steps of a blend can show its hidden members.
         let in_blend = super::IN_BLEND.get();
@@ -336,10 +457,13 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         } else {
             None
         };
-        let clip = n.clipping_path().filter(|clip| own && holds_copying_effects(clip));
+        let clip = n.clipping_path().filter(|clip| own && self.counts(clip));
         let copies = clip.map_or(0, |clip| {
+            if self.counted == Counted::Repeats {
+                return repeated_objects(self.d, clip);
+            }
             let mut copying = false;
-            let count = objects_drawn(self.d, clip, &mut copying);
+            let count = objects_drawn(Some(self.d), clip, true, &mut copying);
             if copying { count } else { 0 }
         });
         for paint in super::drawn_paints(n, super::IN_BLEND.get(), self.written.is_none()) {
@@ -361,7 +485,8 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         if copies == 0 {
             return 0;
         }
-        let repeated = repeat.filter(|_| self.written.is_none()).map_or(1, |r| r.instances(Some(self.d)));
+        // A Repeat that places no instances counts its source once, as a crop of an object in it does.
+        let repeated = repeat.filter(|_| self.written.is_none()).map_or(1, |r| r.instances(Some(self.d)).max(1));
         copies.saturating_mul(repeated).saturating_mul(geometry_copies(&n.appearance.effects))
     }
 
@@ -389,7 +514,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
 
     fn pattern(&mut self, name: &str, own: bool) {
         let depth = self.tile_depth + 1;
-        if self.written.is_some() && depth > MAX_TILE_DEPTH {
+        if self.sized || self.written.is_some() && depth > MAX_TILE_DEPTH {
             return;
         }
         let Some((&name, _)) = self.tiles.get_key_value(name).filter(|_| self.layers.is_none_or(|l| l.tiles)) else { return };
@@ -413,6 +538,9 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
 
     fn symbol(&mut self, name: &str, own: bool) -> usize {
         let Some((&name, &art)) = self.art.get_key_value(name) else { return 0 };
+        if own && self.counted == Counted::Files && self.level < MAX_DRAWN_DEPTH {
+            self.file_symbols.insert(name);
+        }
         let key = (name, own);
         if let Some(copies) = self.reuse(self.symbols.get(&key).copied()) {
             return copies;
@@ -424,7 +552,15 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         count.copies
     }
 
+    /// Can clipping path `clip` make copies that count?
+    fn counts(&self, clip: &Node) -> bool {
+        if self.counted == Counted::Repeats { holds(clip, &repeats) } else { clip_makes_copies(clip) }
+    }
+
     fn file(&mut self, p: &PlacedDocument) -> usize {
+        if self.counted == Counted::Repeats {
+            return 0;
+        }
         // A placement with an empty frame draws nothing.
         if self.written.is_some() && self.d.mounted_placement(p).is_some_and(|read| p.art_xf(read.frame).is_none()) {
             return 0;
@@ -448,6 +584,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         }
         // An unmounted file uses its own resources.
         let mut nested = ClipCopies::new(&read.doc, self.file_tiles, self.written, self.files_around + 1, self.level);
+        nested.sized = self.sized;
         nested.layers = self.layers;
         nested.tile_depth = self.tile_depth;
         let sum = nested.shown(read.shown_art(), true);
@@ -457,21 +594,38 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
     }
 }
 
-/// Counts objects in `n`, including copies from effects on objects, fills and strokes, and from Repeats.
-/// Records whether the outline uses a copying effect.
-fn objects_drawn(d: &Document, n: &Node, copying: &mut bool) -> usize {
-    let copies = n.appearance.items.iter().map(|item| geometry_copies(item_effects(item)) - 1);
+/// Counts objects in `n`, including copies from Repeats and, with `effects`, from effects on objects, fills
+/// and strokes. Records whether the outline uses a counted effect that copies or a Repeat with more than one
+/// instance.
+fn objects_drawn(d: Option<&Document>, n: &Node, effects: bool, copying: &mut bool) -> usize {
+    let made = |list: &[Effect]| if effects { geometry_copies(list) } else { 1 };
+    let copies = n.appearance.items.iter().map(|item| made(item_effects(item)) - 1);
     let rows = copies.fold(1, usize::saturating_add);
-    let own = geometry_copies(&n.appearance.effects);
+    let own = made(&n.appearance.effects);
     *copying |= rows > 1 || own > 1;
-    let count = |sum: usize, c: &Arc<Node>| sum.saturating_add(objects_drawn(d, c, copying));
-    let members = if vectorcraft_doc::live::is_live(n) {
-        n.children().into_iter().flatten().fold(rows, count)
-    } else {
-        crate::clip_members(n).map(|(_, c)| c).fold(rows, count)
-    };
-    let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(Some(d)) } else { 1 };
+    let members = outline_members(n).fold(rows, |sum, c| sum.saturating_add(objects_drawn(d, c, effects, copying)));
+    let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(d) } else { 1 };
+    *copying |= repeated > 1 && repeats(n);
     members.saturating_mul(repeated).saturating_mul(own)
+}
+
+/// Counts the objects in the instances of the Repeats in clipping path `n` that have more than one, without
+/// the copies that effects make: baking counts those.
+fn repeated_objects(d: &Document, n: &Node) -> usize {
+    if let NodeKind::Repeat(r) = &n.kind
+        && repeats(n)
+        && r.instances(Some(d)) > 1
+    {
+        return objects_drawn(Some(d), n, false, &mut false);
+    }
+    outline_members(n).fold(0, |sum, c| sum.saturating_add(repeated_objects(d, c)))
+}
+
+/// The members of clipping path `n` that shape its outline.
+fn outline_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let live = vectorcraft_doc::live::is_live(n);
+    let sources = n.children().filter(|_| live).into_iter().flatten();
+    sources.chain(crate::clip_members(n).filter(move |_| !live).map(|(_, c)| c))
 }
 
 /// The objects looked into so far, each by its address and whether it is part of a clipping path, with
@@ -480,7 +634,22 @@ fn objects_drawn(d: &Document, n: &Node, copying: &mut bool) -> usize {
 struct Clips {
     /// Whether to look into opacity masks.
     masks: bool,
+    dropped: Dropped,
     seen: HashMap<(*const Node, bool), Settled>,
+}
+
+/// What [`Clips`] takes out of clipping paths.
+#[derive(Clone, Copy)]
+struct Dropped {
+    /// The effects that make copies.
+    effects: bool,
+    /// The instances of each Repeat after the first.
+    repeats: bool,
+}
+
+impl Dropped {
+    const EFFECTS: Self = Self { effects: true, repeats: false };
+    const ALL: Self = Self { effects: true, repeats: true };
 }
 
 /// An object looked into, and what takes its place when it changes.
@@ -490,14 +659,39 @@ struct Settled {
 }
 
 impl Clips {
+    fn new(masks: bool, dropped: Dropped) -> Self {
+        Self { masks, dropped, seen: HashMap::new() }
+    }
+
     fn settle(&mut self, n: &mut Arc<Node>) {
         if let Some(settled) = self.settled(n, false) {
             *n = settled;
         }
     }
 
-    /// `n` without the effects that make copies in its clipping paths, or in all of it when it is part of
-    /// one (`clipping`). `None` when it has none.
+    fn settle_files(&mut self, d: &mut Document) {
+        for (key, art) in d.placed_art() {
+            if let Some(art) = self.settled(&art, false) {
+                d.set_placed_art(&key, art);
+            }
+        }
+    }
+
+    fn settle_resources(&mut self, d: &mut Document, includes: &dyn Fn(bool, &str) -> bool) {
+        let before = d.symbols.iter().any(|s| includes(false, &s.name) && self.settled(&s.art, false).is_some()).then(|| d.clone());
+        for symbol in d.symbols.iter_mut().filter(|s| includes(false, &s.name)) {
+            self.settle(&mut symbol.art);
+        }
+        if let Some(before) = before {
+            d.keep_inline_sizes_of(&before);
+        }
+        for tile in d.patterns.iter_mut().filter(|p| includes(true, &p.name)).flat_map(|p| &mut p.art) {
+            self.settle(tile);
+        }
+    }
+
+    /// `n` without what [`Self::dropped`] takes out of its clipping paths, or of all of it when it is part of
+    /// one (`clipping`). `None` when it stays as it is.
     fn settled(&mut self, n: &Arc<Node>, clipping: bool) -> Option<Arc<Node>> {
         // Most objects hold no others and are not in a clipping path, so they are not noted.
         if !clipping && n.children().is_none_or(Vec::is_empty) && (!self.masks || n.extras().mask.is_none()) {
@@ -513,8 +707,17 @@ impl Clips {
     }
 
     fn make(&mut self, n: &Node, clipping: bool) -> Option<Node> {
+        if clipping
+            && self.dropped.repeats
+            && repeats(n)
+            && let NodeKind::Repeat(r) = &n.kind
+        {
+            let mut one = n.clone();
+            one.kind = r.first_instance();
+            return Some(self.make(&one, true).unwrap_or(one));
+        }
         let mut out = None;
-        if clipping && makes_copies(n) {
+        if clipping && self.dropped.effects && makes_copies(n) {
             let plain = |effects: &mut Vec<Effect>| effects.retain(|e| !geometry_makes_copies(from_ref(e)));
             let appearance = &mut out.get_or_insert_with(|| n.clone()).appearance;
             plain(&mut appearance.effects);

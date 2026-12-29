@@ -1798,7 +1798,8 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fits = vec![];
     // One renderer measures every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
-    let art = d.without_template_sublayers();
+    let without_templates = d.without_template_sublayers();
+    let art = vectorcraft_render::encode::sized_document(&without_templates);
     for i in unlocked {
         let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
         if let Some(b) = renderer.art_bounds_on(&art, was) {
@@ -1807,6 +1808,7 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     drop(art);
+    drop(without_templates);
     if fits.is_empty() {
         return Err(EngineError::Other("no artwork".into()));
     }

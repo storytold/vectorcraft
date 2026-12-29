@@ -1776,6 +1776,105 @@ fn artboard_bounds_hold_a_kept_mask_with_its_brush_art() {
     assert_eq!(beside.iter().flatten().collect::<Vec<_>>(), [&whole], "an artboard with the copies: {beside:?}");
 }
 
+/// A document whose clipping paths make too many copies is sized with them open. An unpainted path adds
+/// nothing itself, and one that paints counts with its copies.
+#[test]
+fn a_size_with_open_clips_holds_the_members_and_the_painted_copies() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 15, "copies": 2}), visible: true };
+    for (look, picked, want) in [
+        (Appearance::default(), false, Rect::new(20.0, 0.0, 30.0, 10.0)),
+        (Appearance::default(), true, Rect::new(0.0, 0.0, 40.0, 10.0)),
+        (black.clone(), false, Rect::new(0.0, 0.0, 40.0, 10.0)),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        clip.appearance.effects.push(copies.clone());
+        clip.set_clipping_path(true);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), black.clone());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        group.set_clips(true);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        assert!(opened_for_size(&d, &d.layers, &|_| picked).is_none(), "the copies fit");
+        assert_eq!(shown_art_bounds(&with_clips_opened(&d, &d.layers, &|_| picked)), Some(want), "picked: {picked}");
+    }
+}
+
+#[test]
+fn a_size_with_open_clips_keeps_the_copies_that_the_holder_paints() {
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    for layer in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 15, "copies": 2}),
+            visible: true,
+        });
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(12.0, 0.0, 20.0, 10.0)), Appearance::default_art());
+        let children = vec![Arc::new(clip), Arc::new(member)];
+        let holder = if layer {
+            let holder = Arc::make_mut(&mut d.layers[0]);
+            *holder.children_mut().unwrap() = children;
+            holder
+        } else {
+            let group = Arc::new(Node::group(d.alloc_id(), children));
+            let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+            children.push(group);
+            Arc::make_mut(children.last_mut().unwrap())
+        };
+        holder.appearance = stroke.clone().into();
+        holder.set_clips(true);
+        let opened = with_clips_opened(&d, &d.layers, &|_| false);
+        let bounds = shown_art_bounds(&opened).unwrap();
+        assert!(bounds.x0 < 1.0 && bounds.x1 > 39.0, "{bounds:?}");
+    }
+}
+
+#[test]
+fn a_picked_unpainted_clip_is_measured_by_its_region() {
+    let mut d = Document::new(200.0, 200.0);
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), stroke);
+    square.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 15, "copies": 2}),
+        visible: true,
+    });
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+    clip.set_clipping_path(true);
+    let id = clip.id;
+    let mut holder = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+    holder.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, holder).unwrap();
+
+    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == id);
+    let bounds = shown_art_bounds(&opened).unwrap();
+    assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 40.0).abs() < 1e-6, "{bounds:?}");
+}
+
+/// A clipping path that clips to where its members overlap, picked for a size, counts by that region.
+#[test]
+fn a_size_with_open_clips_holds_the_overlap_of_a_picked_path() {
+    let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5, "copies": 1}), visible: true };
+    let mut d = Document::new(200.0, 200.0);
+    let mut square = |x| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 10.0)), Appearance::default());
+    let (mut first, second, member) = (square(0.0), square(40.0), square(45.0));
+    first.appearance.effects.push(copies);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+    clip.extras_mut().clip_intersect = true;
+    clip.set_clipping_path(true);
+    let picked = clip.id;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+    group.set_clips(true);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == picked);
+    let region = opened.node(picked).and_then(|n| n.geometric_bounds()).unwrap();
+    assert!((region.x0 - 40.0).abs() < 1e-6 && (region.x1 - 55.0).abs() < 1e-6, "{region:?}");
+}
+
 #[test]
 fn art_bounds_end_at_a_clipping_layers_clip() {
     let mut d = Document::new(40.0, 30.0);

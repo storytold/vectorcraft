@@ -24,8 +24,8 @@ mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub use left_clips::{
-    clip_copies_pass_limit, clip_without_copies, clips_without_copies, layers_without_clip_copies, measured_layers_without_clip_copies,
-    measured_without_clip_copies,
+    clip_copies_pass_limit, clip_without_copies, clips_without_copies, layers_with_open_clips, layers_without_clip_copies,
+    measured_layers_without_clip_copies, measured_without_clip_copies, open_copied_clips, sized_clip_copies_pass_limit,
 };
 
 use std::borrow::Cow;
@@ -2909,7 +2909,7 @@ fn starts_hidden(n: &Node) -> bool {
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`]. What does not fit in a hidden object leaves the shown art around it as it is made.
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
-    if starts_hidden(n) { made::omitted(|| bake_shown_or_hidden(d, n)) } else { bake_shown_or_hidden(d, n) }
+    if starts_hidden(n) { made::omitted(n, || bake_shown_or_hidden(d, n)) } else { bake_shown_or_hidden(d, n) }
 }
 
 /// [`bake_object`] once a hidden `n` is counted apart.
@@ -2925,7 +2925,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
     // Inside an object the export leaves out, effects are baked but no instance is placed.
     if !UNWRITTEN.with(|c| c.get()) && unwritten(n) {
         UNWRITTEN.with(|c| c.set(true));
-        let out = made::omitted(|| bake_node(d, n));
+        let out = made::omitted(n, || bake_node(d, n));
         UNWRITTEN.with(|c| c.set(false));
         return out;
     }
@@ -5045,7 +5045,7 @@ pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) ->
 /// Bakes art for export and drops live copies from its clipping paths after a refusal.
 pub fn bake_art_for_export_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) -> Option<Node> {
     let (baked, refused) = left_clips::noting_left(|| bake_art_within(doc, n, left));
-    if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n)) {
+    if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n), false) {
         return Some(cleaned);
     }
     baked
@@ -5260,15 +5260,21 @@ fn bake_all(
     NESTED_DROPPED.with(|c| c.set(0));
     // Before anything is baked, as the art of a file is taken in by what is baked around it. A caller that
     // takes the files' art itself draws none from here.
-    if (files.is_some() || written.is_some())
-        && let Cow::Owned(d) = &mut placed
-    {
-        let past = left_clips::files_pass_limit(d, files.unwrap_or_default(), &enter_layer);
-        if let Some(first) = d.layers.first() {
+    if files.is_some() || written.is_some() {
+        let masks = files.unwrap_or_default();
+        // Baking leaves a Repeat without effects live, and a writer makes its instances for each clip group.
+        let repeats = left_clips::repeats_pass_limit(&placed, masks, &enter_layer);
+        let file_resources = if matches!(placed, Cow::Owned(_)) { left_clips::file_clips_over_limit(&placed, masks, &enter_layer) } else { None };
+        if let Some(first) = placed.layers.first() {
             enter_layer(first);
         }
-        if past {
-            left_clips::drop_file_clip_copies(d);
+        if repeats {
+            left_clips::drop_clip_repeats(placed.to_mut());
+        }
+        if let Some(resources) = &file_resources {
+            left_clips::drop_file_clip_copies(placed.to_mut(), resources);
+        }
+        if repeats || file_resources.is_some() {
             crate::note_incomplete_effect();
             count_left_out();
             count_left_out_art();

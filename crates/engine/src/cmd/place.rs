@@ -1418,45 +1418,11 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
 /// Opens groups and layers in `n` whose clipping paths make copies so they show all their members.
 /// Keeps each path as an ordinary member in place without its copies. Returns whether there were any.
 fn open_copied_clips(n: &mut Arc<Node>) -> bool {
-    if !vectorcraft_render::effects::holds_copying_effects(n) {
-        return false;
-    }
-    let n = Arc::make_mut(n);
-    let copied = |n: &Node| n.clipping_path().is_some_and(|clip| vectorcraft_render::effects::holds_copying_effects(clip));
-    let at = n.clipping_path_index().filter(|_| copied(n));
-    if let Some(at) = at {
-        if let Some(children) = n.children_mut() {
-            let mut clip = vectorcraft_render::effects::clip_without_copies(&children[at]);
-            clip.set_clipping_path(false);
-            children[at] = Arc::new(clip);
-        }
-        n.set_clips(false);
-    }
-    let mut opened = at.is_some();
-    for c in n.children_mut().into_iter().flatten() {
-        opened |= open_copied_clips(c);
-    }
-    opened
+    vectorcraft_render::effects::open_copied_clips(n, &|_, clip| vectorcraft_render::effects::clip_without_copies(clip))
 }
 
 /// The warning for a frame measured with clipping paths open ([`on_artboard`]).
 const OPENED_CLIP_BOUNDS: &str = "Placement bounds were approximated with clipping paths open because their copies exceeded the object limit";
-
-/// Opens copying clips in the symbols and placed files used to measure placement.
-fn open_clip_resources(doc: &Document, layers: &[Arc<Node>]) -> Document {
-    let mut doc = doc.clone();
-    doc.layers = layers.to_vec();
-    let mut doc = doc.with_placed_art().into_owned();
-    for symbol in &mut doc.symbols {
-        open_copied_clips(&mut symbol.art);
-    }
-    for (key, mut art) in doc.placed_art() {
-        if open_copied_clips(&mut art) {
-            doc.set_placed_art(&key, art);
-        }
-    }
-    doc
-}
 
 /// Opens copying clips in the art and resources used to measure a placement.
 struct PlacementMeasure {
@@ -1465,7 +1431,8 @@ struct PlacementMeasure {
 
 impl PlacementMeasure {
     fn new(doc: &Document, layers: &[Arc<Node>], past: bool) -> Self {
-        Self { opened: past.then(|| open_clip_resources(doc, layers)) }
+        use vectorcraft_render::effects::{clip_without_copies, layers_with_open_clips};
+        Self { opened: past.then(|| layers_with_open_clips(doc, layers, &|_, clip| clip_without_copies(clip))) }
     }
 
     fn art(&self, n: &Arc<Node>) -> Arc<Node> {

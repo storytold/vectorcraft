@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
 use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::without_lobe_fallback;
@@ -329,7 +329,56 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
 /// that hold them read: for a caller that has emptied them, or that draws `doc` as it is.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
+    shown_art_bounds(&sized_document(doc))
+}
+
+/// `doc` as the size of its output is measured: as it is drawn ([`Document::with_open_fills_hidden`]), and
+/// as [`opened_for_size`] gives it when its clipping paths make too many copies.
+pub fn sized_document(doc: &Document) -> Cow<'_, Document> {
     let drawn = doc.with_open_fills_hidden();
+    match opened_for_size(&drawn, &drawn.layers, &|_| false) {
+        Some(opened) => Cow::Owned(opened),
+        None => drawn,
+    }
+}
+
+/// `doc` with `layers` in place of its own, to measure the size of a file of them in, when the copies that
+/// its clipping paths make do not fit in the limit on generated objects
+/// ([`crate::effects::sized_clip_copies_pass_limit`]). Measuring the clip groups would make them again for
+/// each one. The clip groups and clipping layers with such a path are open there, so that the size holds all
+/// that an output draws with the copies or without them. The path itself is hidden, but one that paints or
+/// whose holder paints keeps its place and its copies. A picked path without paint or a retained path
+/// that clips by overlap is measured by its clipping outline. `None` when the copies fit.
+pub fn opened_for_size(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node) -> bool) -> Option<Document> {
+    crate::effects::sized_clip_copies_pass_limit(doc, layers).then(|| with_clips_opened(doc, layers, picked))
+}
+
+/// [`opened_for_size`] of a document whose copies do not fit.
+fn with_clips_opened(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node) -> bool) -> Document {
+    crate::effects::layers_with_open_clips(doc, layers, &|holder, clip| {
+        let paint = clip.clip_paint();
+        let paints = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+        let picked = picked(clip);
+        let holder_paints = holder.appearance.items.iter().any(crate::effects::draws);
+        if paints || picked || holder_paints {
+            if !clip.clips_by_overlap() && (paints || !picked) {
+                return clip.clone();
+            }
+            let Some((path, rule)) = crate::effects::clip_outline(clip) else {
+                return Node { visible: false, ..Node::path(clip.id, craft_geom::PathData::default(), Appearance::default()) };
+            };
+            let mut region = Node::path(clip.id, craft_geom::PathData::from_bezpath(&path), Appearance::default());
+            if let NodeKind::Path { rule: fill_rule, .. } = &mut region.kind {
+                *fill_rule = rule;
+            }
+            return region;
+        }
+        Node { visible: false, ..crate::effects::clip_without_copies(clip) }
+    })
+}
+
+/// [`art_bounds_as_held`] of `drawn`, which [`sized_document`] gives.
+fn shown_art_bounds(drawn: &Document) -> Option<Rect> {
     let symbols = drawn.symbol_boxes();
     let layers = || drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)));
     crate::brush_fx::without_points(|| fx::sharing_live_brushes(layers))
@@ -351,10 +400,10 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 /// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
 /// measures it. The layers count as one measurement ([`fx::brush_art_bounds_each`]).
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let drawn = doc.with_open_fills_hidden();
+    let drawn = sized_document(doc);
     let symbols = drawn.symbol_boxes();
     fx::brush_art_bounds_each(&symbols, |brush_art| {
-        drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
+        drawn.layers.iter().fold(shown_art_bounds(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
     })
 }
 

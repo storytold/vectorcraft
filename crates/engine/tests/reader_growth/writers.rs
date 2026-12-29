@@ -431,6 +431,74 @@ fn copied_clipping_paths_past_the_limit_open_for_placing() {
     }
 }
 
+/// The page and the crops of an export hold all the clipped art when the copies of the clipping path do not
+/// fit, and a clipping path exported itself keeps the box of its copies.
+#[test]
+fn copied_clipping_paths_past_the_limit_open_for_page_and_crop_sizes() {
+    let _one = measuring();
+    set_up();
+    let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 15, "copies": 2}), visible: true };
+    let mut ids = vec![];
+    let d = holding(|d| {
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
+        clip.set_clipping_path(true);
+        clip.appearance.effects.push(effect);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 100.0, 30.0)), Appearance::default());
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let member = Node { appearance: Appearance { items: vec![fill], ..Appearance::default() }.into(), ..member };
+        ids.extend([clip.id, member.id]);
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        ids.push(clipped.id);
+        clipped
+    });
+    let [clip, member, clipped] = ids[..] else { panic!("three objects") };
+    let (shown, whole) = (Rect::new(20.0, 20.0, 60.0, 30.0), Rect::new(20.0, 20.0, 100.0, 30.0));
+    let page = || fileio::export_art_bounds(&d, "svg");
+    assert_eq!((page(), with_max_generated(2, page)), (Some(shown), Some(whole)));
+
+    let mut s = Session::new();
+    s.add_document(d.clone(), None);
+    for (id, past) in [(clip, shown), (member, whole), (clipped, whole)] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let crop = || fileio::selection_doc(s.doc().unwrap(), "document.exportSelection", "svg").unwrap().1;
+        assert_eq!((crop(), with_max_generated(2, crop)), (shown, past), "object {}", id.0);
+    }
+    // The picture in a CSS rule is as wide as the crop.
+    let mut rule = || s.execute("css.selection", &json!({"ids": [clipped.0], "rasterize": true})).unwrap()["css"].to_string();
+    let (fits, past) = (rule(), with_max_generated(2, &mut rule));
+    assert!(fits.contains("width: 40px"), "{fits}");
+    assert!(past.contains("width: 80px"), "{past}");
+}
+
+#[test]
+fn fit_to_art_opens_copying_clips_for_all_requested_artboards() {
+    let _one = measuring();
+    set_up();
+    let whole = Rect::new(20.0, 20.0, 100.0, 30.0);
+    let d = holding(|d| {
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": 2}), visible: true });
+        let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(whole), paint);
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let side = Rect::new(75.0, 10.0, 125.0, 60.0);
+    for (limit, expected) in [(MAX_GENERATED, [Rect::new(20.0, 20.0, 40.0, 30.0), side]), (2, [whole; 2])] {
+        let mut s = Session::new();
+        s.add_document(d.clone(), None);
+        s.execute("artboard.new", &json!({"x": 75, "y": 10, "width": 50, "height": 50})).unwrap();
+        with_max_generated(limit, || {
+            assert_eq!(s.doc().unwrap().any_art_to_fit(&[1]), limit == 2);
+            s.execute("artboard.fitToArt", &json!({"indices": [0, 1]})).unwrap();
+        });
+        let artboards = &s.doc().unwrap().doc.artboards;
+        assert_eq!([artboards[0].rect, artboards[1].rect], expected, "limit {limit}");
+    }
+}
+
 /// EPS and EMF export write the art of each tile again. A fill whose tiles hold too much is written as
 /// one color.
 #[test]
