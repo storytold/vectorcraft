@@ -479,8 +479,9 @@ private editing data. VectorCraft:
   there with attributes the text document does
   not hold, type in the opacity masks of symbols' art, type in the pattern tiles of a large canvas, in patterns that an envelope distorts and in art cut to a
   clipping object, type in the art of a symbol instance that is in perspective or has geometry effects, color adjustments
-  or effects on a fill or stroke of its own (type without a thread, outside live objects and nested symbols, stays type in the art of an instance on the layers, a
-  large canvas aside, that has only color adjustments and Transforms that move it without copies), mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
+  or effects on a fill or stroke of its own (type without a thread, outside live objects and nested symbols, stays type
+  in the art of an instance on the layers, a large canvas aside, that has only color adjustments and Transforms that
+  move it without copies), mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of
   type on a path, threads whose frames differ in orientation, type, stories and gradients of type past the sizes VectorCraft's reader reads, and
   type with inline graphics or ruby, gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted

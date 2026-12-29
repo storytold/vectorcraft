@@ -289,6 +289,40 @@ fn outlined_type_of_nested_and_hidden_symbol_art_gives_the_warning() {
     }
 }
 
+/// A color adjustment makes outlines of the type of an instance whose type isn't put back, which gives the
+/// warning: type in a nested symbol, and that of an instance in a symbol's art or a pattern's tile.
+#[test]
+fn type_that_a_color_adjustment_makes_outlines_of_gives_the_warning() {
+    let adjusted = || vec![fx("adjust.brightnessContrast", serde_json::json!({"brightness": 40.0}))];
+    for place in ["a nested symbol", "a symbol's art", "a pattern's tile"] {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        let plain = label(&mut doc, 20.0, 90.0, "Plain");
+        doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(plain), dynamic: false });
+        let mut inner = instance(&mut doc, "Inner", Affine::IDENTITY);
+        if place != "a nested symbol" {
+            inner.appearance.effects = adjusted();
+        }
+        if place == "a pattern's tile" {
+            let mut tile = vectorcraft_doc::PatternDef::new("Labels", vec![Arc::new(inner)]);
+            tile.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+            doc.patterns.push(tile);
+            let fill = FillLayer::new(Paint::Pattern { pattern: "Labels".into(), xf: Affine::IDENTITY });
+            let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 150.0)), vec![AppearanceItem::Fill(fill)]);
+            put(&mut doc, n);
+        } else {
+            let art = group(&mut doc, vec![inner], false);
+            doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(art), dynamic: false });
+            let mut outer = instance(&mut doc, "Outer", Affine::IDENTITY);
+            if place == "a nested symbol" {
+                outer.appearance.effects = adjusted();
+            }
+            put(&mut doc, outer);
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{place}: {:?}", out.warnings);
+    }
+}
+
 #[test]
 fn outlined_type_gives_the_warning_when_a_pattern_instance_shares_its_id() {
     let mut doc = one_swatch_document(300.0, 200.0);
