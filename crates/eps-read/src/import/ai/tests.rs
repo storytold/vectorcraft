@@ -8691,6 +8691,8 @@ fn legacy_type_in_a_cmap_that_cannot_be_read_is_left_out_with_a_warning() {
     }
     let shown = typed("GBT-H", "AB");
     assert_eq!(legacy_read(&on_hidden_lines(&shown)).warnings, Vec::<String>::new());
+    let invisible = point_type("3 Tr", "AB").replace("/_Helvetica", "/_Test-W3-GBT-H");
+    assert_eq!(legacy_read(&invisible).warnings, Vec::<String>::new());
     assert_eq!(legacy_read(&(shown + &typed("H", "F|"))).warnings, [UNREAD_CMAP]);
 }
 

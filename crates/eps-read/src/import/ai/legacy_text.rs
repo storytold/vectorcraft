@@ -1532,7 +1532,8 @@ impl Reader<'_> {
         let decoded = match &self.type_state.unread_cmap {
             Some(cmap) => {
                 let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
-                t.unread_cmap |= left_out;
+                // Render mode 3 paints nothing and doesn't clip.
+                t.unread_cmap |= left_out && self.type_state.render != 3;
                 text
             }
             None => self.type_state.decode(&bytes),
