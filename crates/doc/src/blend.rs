@@ -5990,18 +5990,13 @@ enum Along {
 /// How many stretches [`uneven_reach`] measures when steps can fall anywhere between the keys.
 const STRETCHES: usize = 1000;
 
-/// The anchor work above which [`miter_tips_box`] bounds miters from the prepared keys.
+/// The anchor work in one blend above which [`miter_tips_box`] bounds miters from the prepared keys.
 const MITER_ANCHOR_WORK: usize = 4_000_000;
-
-/// The stroke rows with a miter join.
-fn miter_rows(ap: &Appearance) -> impl Iterator<Item = &AppearanceItem> {
-    ap.items.iter().filter(|item| matches!(item, AppearanceItem::Stroke(s) if s.join == LineJoin::Miter))
-}
 
 /// Whether a stroke of `a` or `b` has a miter join. The steps between the two have only the joins of these
 /// strokes.
 fn joins_miter(a: &Appearance, b: &Appearance) -> bool {
-    miter_rows(a).chain(miter_rows(b)).next().is_some()
+    a.items.iter().chain(&b.items).any(|item| matches!(item, AppearanceItem::Stroke(s) if s.join == LineJoin::Miter))
 }
 
 /// Whether the control polygons of contours `p` and `q` run the same way leg by leg. Every contour between
@@ -6013,8 +6008,8 @@ fn same_corners(p: &SubPath, q: &SubPath) -> bool {
     }
     let same_way = |(u, v): (Vec2, Vec2)| {
         let (lu, lv) = (u.hypot(), v.hypot());
-        if lu <= 1e-9 || lv <= 1e-9 {
-            return lu <= 1e-9 && lv <= 1e-9;
+        if lu == 0.0 || lv == 0.0 {
+            return lu == 0.0 && lv == 0.0;
         }
         u.dot(v) > 0.0 && u.cross(v).abs() <= 1e-9 * lu * lv
     };
@@ -6059,23 +6054,25 @@ fn moves_anchors(matches: &BlendPairMatches) -> bool {
 }
 
 /// Whether steps between `a` and `b` can have mitered corners that neither object has ([`MiterPath`]).
-/// `round`: a stroke with a miter join goes along the paths of the groups that hold the two. `reordered`:
-/// the contours can pair in another order than their anchors have, by the picked or the stored starts
-/// ([`BlendSpec::starts`], [`moves_anchors`]).
-fn may_change_miters(a: &Node, b: &Node, round: bool, reordered: bool) -> bool {
+/// `round`: a stroke with a miter join goes along the paths of the groups that hold the two. `in_shape`: the
+/// two are in a compound shape, whose strokes are the only ones drawn. `reordered`: the contours can pair in
+/// another order than their anchors have, by the picked or the stored starts ([`BlendSpec::starts`],
+/// [`moves_anchors`]).
+fn may_change_miters(a: &Node, b: &Node, round: bool, in_shape: bool, reordered: bool) -> bool {
     if let Some((clip, pairs)) = member_pairing(a, b) {
-        if blends_as_compound_shape(a, b) {
-            return false;
-        }
-        let round = !clip && (round || joins_miter(&group_appearance(a, b), &group_appearance(b, a)));
+        let shape = in_shape || blends_as_compound_shape(a, b);
+        let own = !in_shape && joins_miter(&group_appearance(a, b), &group_appearance(b, a));
+        // No stroke of a group round a compound shape goes along the members.
+        let round = !clip && (own || (round && shape == in_shape));
         let shown = if clip { 1 } else { pairs.len() };
         // A member without a counterpart keeps its corners.
         return pairs.into_iter().take(shown).any(|(i, j)| {
             let members = i.and_then(|i| member_node(a, i)).zip(j.and_then(|j| member_node(b, j)));
-            members.is_some_and(|(x, y)| may_change_miters(x, y, round, reordered))
+            members.is_some_and(|(x, y)| may_change_miters(x, y, round, shape, reordered))
         });
     }
-    if !supplies_point_paint(a) || !supplies_point_paint(b) || !(round || joins_miter(&a.appearance, &b.appearance)) {
+    let mitered = round || (!in_shape && joins_miter(&a.appearance, &b.appearance));
+    if !supplies_point_paint(a) || !supplies_point_paint(b) || !mitered {
         return false;
     }
     let (x, y) = (contours(a), contours(b));
@@ -6101,9 +6098,9 @@ impl MiterPath<'_> {
         self.groups.iter().copied().chain(self.own.then_some(self.paths)).map(|pair| (&*pair.a.appearance, &*pair.b.appearance))
     }
 
-    /// The anchors that one step is measured at, once for each stroke row with a miter join.
+    /// The anchors that one step is measured at, once for each row of the appearances that the step takes.
     fn anchor_work(&self) -> usize {
-        let rows = self.appearance_pairs().map(|(a, b)| miter_rows(a).count().max(miter_rows(b).count())).fold(0usize, usize::saturating_add);
+        let rows = self.appearance_pairs().map(|(a, b)| a.items.len().max(b.items.len())).fold(0usize, usize::saturating_add);
         let anchors = self.contours.a.iter().map(|contour| contour.anchors.len()).fold(0usize, usize::saturating_add);
         anchors.saturating_mul(rows.max(1))
     }
@@ -6171,7 +6168,10 @@ impl MiterPath<'_> {
                 if appearance_stacks_match(a, b) {
                     a.items.iter().zip(&b.items).map(|(x, y)| miter_envelope_radius([x, y])).fold(0.0, f64::max)
                 } else {
-                    miter_envelope_radius(a.items.iter().chain(&b.items))
+                    // The top strokes interpolate, and the steps copy the other rows.
+                    let top = [a, b].into_iter().filter_map(|ap| ap.items.iter().rfind(|item| !item.is_fill()));
+                    let rows = a.items.iter().chain(&b.items).map(|item| miter_envelope_radius([item]));
+                    rows.fold(miter_envelope_radius(top), f64::max)
                 }
             })
             .fold(0.0, f64::max);
@@ -6183,19 +6183,22 @@ impl MiterPath<'_> {
     }
 }
 
-/// Bound the miters of a stroke pairing, including hidden rows.
+/// Bound the miters of a stroke pairing. A step can take the weight, the width profile, the alignment and the
+/// limit from different strokes, and the weight of a hidden one too. 0 when no shown stroke has a miter join
+/// or none has paint.
 fn miter_envelope_radius<'a>(items: impl IntoIterator<Item = &'a AppearanceItem>) -> f64 {
     let (mut width, mut profile, mut part, mut limit) = (0.0_f64, 0.0_f64, 0.5, 0.0_f64);
-    let mut miter = false;
+    let (mut miter, mut paint) = (false, false);
     for item in items {
         let AppearanceItem::Stroke(s) = item else { continue };
         (width, profile, limit) = (width.max(s.width), profile.max(s.profile_max()), limit.max(s.miter_limit));
         if s.align == StrokeAlign::Outside {
             part = 1.0;
         }
-        miter |= s.join == LineJoin::Miter;
+        miter |= s.visible && s.join == LineJoin::Miter;
+        paint |= !s.paint.is_none();
     }
-    if miter { width * profile * part * limit } else { 0.0 }
+    if miter && paint { width * profile * part * limit } else { 0.0 }
 }
 
 /// The tips of miters, of which only the corners of the hull are kept when there are many. The hull has the
@@ -6246,11 +6249,12 @@ impl Tips {
         if (most * 0.5).sin() * limit < 1.0 {
             return;
         }
-        let length = x.side.max(y.side) * (1.0 / (least * 0.5).sin()).min(limit);
+        // The extra hundredth covers a weight that changes up to a switch of the join inside the stretch.
+        let length = 1.01 * x.side.max(y.side) * (1.0 / (least * 0.5).sin()).min(limit);
         if let (Some(u), Some(v)) = (x.out, y.out)
             && sweep <= 0.02
         {
-            self.add([x.at, y.at].into_iter().flat_map(|at| [at + u * (1.01 * length), at + v * (1.01 * length)]));
+            self.add([x.at, y.at].into_iter().flat_map(|at| [at + u * length, at + v * length]));
         } else {
             self.add_octagon(x.at, length);
             self.add_octagon(y.at, length);
@@ -6260,20 +6264,23 @@ impl Tips {
 
 impl Lerp {
     /// List the pairs of paths in this pair whose steps can have miters that the keys do not have.
-    /// `groups` are the pairs of groups round this one with miter joins, and `rings` is
-    /// [`BlendSpec::rings`]. Ring steps have no paint outside their paths.
-    fn miter_paths<'a>(&'a self, groups: &[&'a Self], rings: bool, out: &mut Vec<MiterPath<'a>>) {
-        let miters = joins_miter(&self.a.appearance, &self.b.appearance);
+    /// `groups` are the pairs of groups round this one with miter joins. In a compound shape (`in_shape`), only
+    /// the strokes of the shape are drawn. `rings` is [`BlendSpec::rings`]: ring steps have no paint outside
+    /// their paths.
+    fn miter_paths<'a>(&'a self, groups: &[&'a Self], in_shape: bool, rings: bool, out: &mut Vec<MiterPath<'a>>) {
+        let miters = !in_shape && joins_miter(&self.a.appearance, &self.b.appearance);
         match &self.shape {
-            Shape::Group { children, clip } if !blends_as_compound_shape(&self.a, &self.b) => {
-                // The clipping paths are the first pair, and no group's stroke goes along them.
-                let mut round = if *clip { Vec::new() } else { groups.to_vec() };
+            Shape::Group { children, clip } => {
+                let shape = in_shape || blends_as_compound_shape(&self.a, &self.b);
+                // The clipping paths are the first pair. No stroke of a group round them or round a compound
+                // shape goes along the members.
+                let mut round = if *clip || shape != in_shape { Vec::new() } else { groups.to_vec() };
                 if miters && !*clip {
                     round.push(self);
                 }
                 let shown = if *clip { 1 } else { children.len() };
                 for child in children.iter().take(shown) {
-                    child.miter_paths(&round, rings, out);
+                    child.miter_paths(&round, shape, rings, out);
                 }
             }
             Shape::Path { pair, .. } if self.heads_from.is_none() => {
@@ -6287,24 +6294,27 @@ impl Lerp {
     }
 }
 
-/// Bounds the step miters of `pair`, using the prepared keys when anchor work exceeds the budget.
-/// `steps` is the number of steps, or `None` for steps anywhere between the keys. `measure` is as in
-/// [`uneven_reach`].
+/// Bounds the step miters of `pair`, using the prepared keys when the anchor work exceeds what is `left` of
+/// [`MITER_ANCHOR_WORK`], and takes the work from it. `steps` is the number of steps, or `None` for steps
+/// anywhere between the keys. `measure` is as in [`uneven_reach`].
 fn miter_tips_box(
     mut pair: Lerp,
     spec: &BlendSpec,
     railed: bool,
     steps: Option<usize>,
+    left: &mut usize,
     measure: &impl Fn(&Node, bool) -> Option<Rect>,
 ) -> Option<Rect> {
     pair.set_stroke_edges(spec.stroke_edges && !single_strokes());
     let mut paths = Vec::new();
-    pair.miter_paths(&[], spec.rings, &mut paths);
+    pair.miter_paths(&[], false, spec.rings, &mut paths);
     let anchors = paths.iter().map(MiterPath::anchor_work).fold(0usize, usize::saturating_add);
     let work = anchors.saturating_mul(steps.unwrap_or(STRETCHES));
+    let rest = left.checked_sub(work);
+    *left = rest.unwrap_or(*left);
     let mut tips = Tips::new();
     for path in &paths {
-        if work > MITER_ANCHOR_WORK {
+        if rest.is_none() {
             path.add_key_envelope(&mut tips);
             continue;
         }
@@ -6344,13 +6354,14 @@ pub(crate) fn uneven_reach(
     // Set up the rail and step positions once, when a pair needs room.
     let drawn = OnceCell::new();
     let stored = stored_matches(keys, spec);
+    let mut left = MITER_ANCHOR_WORK;
     let mut reach = None;
     for (i, (pair, boxes)) in keys.windows(2).zip(painted.windows(2)).enumerate() {
         let ([a, b], [Some(first), Some(second)]) = (pair, boxes) else { continue };
         let excess = walk.between(a, b, around);
         let starts = (spec.start(i), spec.start(i + 1));
         let matches = stored(i);
-        let miters = may_change_miters(a, b, false, starts != (None, None) || matches.is_some_and(moves_anchors));
+        let miters = may_change_miters(a, b, false, false, starts != (None, None) || matches.is_some_and(moves_anchors));
         if excess.is_none() && !miters {
             continue;
         }
@@ -6376,7 +6387,7 @@ pub(crate) fn uneven_reach(
             reach = craft_geom::union_opt(reach, uneven_pair_reach((*first, *second), excess, spec, rail.is_some(), steps));
         }
         if miters && steps != Some(0) {
-            let tips = miter_tips_box(matched_pair(a, b, starts, matches).0, spec, rail.is_some(), steps, measure);
+            let tips = miter_tips_box(matched_pair(a, b, starts, matches).0, spec, rail.is_some(), steps, &mut left, measure);
             reach = craft_geom::union_opt(reach, tips);
         }
     }
@@ -21836,11 +21847,17 @@ mod tests {
         let triangle = |half: f64| polygon(&[(0.0, 0.0), (half, 20.0), (-half, 20.0)], Color::BLACK);
         let (sharp, blunt) = (triangle(2.0), triangle(20.0));
         let framed = |n: &Node| mitered(group_of(vec![n.clone()]), 20.0, 4.0);
+        let shape = |n: &Node| {
+            let mut shape = framed(n);
+            shape.extras_mut().compound_shape = true;
+            shape
+        };
         let spec = BlendSpec { spacing: BlendSpacing::Steps(19), ..Default::default() };
         let d = crate::Document::new(100.0, 100.0);
         let symbols = d.symbol_boxes();
         let turned = |n: &Node| n.bounds_in_frame(&symbols, craft_geom::rotate_deg(45.0), true).expect("the object has bounds");
         let rows = [
+            ("compound shapes", shape(&sharp), shape(&blunt)),
             ("one weight", mitered(sharp.clone(), 20.0, 4.0), mitered(blunt.clone(), 20.0, 4.0)),
             ("two weights", mitered(sharp.clone(), 40.0, 4.0), mitered(blunt.clone(), 4.0, 4.0)),
             ("group strokes", framed(&sharp), framed(&blunt)),
