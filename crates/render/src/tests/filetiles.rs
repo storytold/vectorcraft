@@ -831,6 +831,34 @@ fn a_cmyk_image_past_the_limit_shows_its_own_pixels() {
     assert_eq!(decode_failures(), before);
 }
 
+#[test]
+fn cmyk_tiles_show_through_the_embedded_profile() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let active = Arc::new(Cms::new(&ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
+    let inks = ink_pattern(35);
+    let [mut large, whole] = [None, Some((144.0, 144.0))].map(|ppi| {
+        let mut d = document(Vec::new());
+        d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+        d.images.insert("large".into(), ImageBlob::cmyk_tiff_with_icc_at(&inks, Some(&icc), ppi).unwrap());
+        let id = image_id(&d);
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        d
+    });
+    cms::with_active(active, || {
+        let opts = RenderOptions { image_mips: false, ..hard_pixels() };
+        let shown = view(&large, 1.0, 980, &opts);
+        let key = blobs::blob_key_with(&large.images["large"], true).0;
+        let tile = images::ImageKey { tile: Some((0, 0)), own_grid: true, ..key };
+        assert!(blobs::lookup(&tile, false).is_some());
+        assert!(near(&shown, &drawn_whole(&whole, 1.0, 980, &opts)));
+        let id = image_id(&large);
+        large.node_mut(id).unwrap().extras_mut().embedded_profile = false;
+        assert!(!near(&shown, &view(&large, 1.0, 980, &opts)));
+    });
+}
+
 /// A first tile read rejects a short compressed strip even when its byte range fits in the file.
 #[test]
 fn a_first_cmyk_tile_read_without_mips_refuses_a_short_strip() {
@@ -856,6 +884,9 @@ fn a_first_cmyk_tile_read_without_mips_refuses_a_short_strip() {
     let key = tile_key(&intact);
     let _ = view(&intact, 1.0, 0, &opts);
     assert!(blobs::lookup(&key, false).is_some(), "the first tile was read");
+    let intact_blob = &intact.images["large"];
+    let (w, h) = with_allowance(ALLOWANCE, || reduced_size(&intact_blob.bytes)).unwrap();
+    assert_eq!(blobs::blob_key(intact_blob).2, Some((u16::try_from(w).unwrap(), u16::try_from(h).unwrap())));
 
     let tiff = craft_tiff::Tiff::parse(&file).unwrap();
     let ifd = &tiff.ifds[0];
@@ -924,6 +955,25 @@ fn the_inks_of_a_cmyk_image_past_the_limit_are_found_for_its_pixels() {
         assert!(ink::sized_key_inks(&tile, Some(&blob), (1024, 1024), &tile).is_err());
         assert!(DecodeFailures::since(before).no_room_for(&blob));
     });
+}
+
+#[test]
+fn a_darkened_cmyk_copy_matches_the_darkened_whole_image() {
+    let side = 400;
+    let inks = vectorcraft_doc::cmyk::Inks::new(side, side, [59, 131, 203, 41].repeat((side * side) as usize)).unwrap();
+    let darkened = |blob: &ImageBlob| {
+        let (key, pm) = blobs::blob_pixmap(blob, false).unwrap();
+        let (_, dark) = ink::ink_image(&key, &pm, Ink::Display.darkened(0.25), Some(blob), false).unwrap();
+        assert_ne!(pm.data()[0], dark.data()[0]);
+        dark
+    };
+    let large = ImageBlob::cmyk_tiff(&inks).unwrap();
+    let whole = ImageBlob::cmyk_tiff_at(&inks, Some((144.0, 144.0))).unwrap();
+    let shown = with_allowance(ALLOWANCE, || darkened(&large));
+    let want = darkened(&whole);
+    assert_eq!(u32::from(want.width()), side);
+    assert!(shown.width() < want.width());
+    assert_eq!(shown.data(), &want.data()[..shown.data().len()]);
 }
 
 /// Finding whether a CMYK image is black and white looks at the pixels its inks show.

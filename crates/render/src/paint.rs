@@ -773,19 +773,12 @@ fn ink_reduction(bytes: &[u8]) -> Option<Reduction> {
     if drawn_format(bytes) != Some(craft_image_codecs::Format::Tiff) {
         return None;
     }
-    let allowance = vectorcraft_doc::raster_allowance(bytes);
-    if vectorcraft_doc::cmyk::tiff_band_metadata_bytes(bytes)? > allowance {
-        return None;
-    }
     let (size, past) = vectorcraft_doc::cmyk::tiff_inks_past(bytes, 8, allowance())?;
     if !past && size.0.max(size.1) <= u32::from(u16::MAX) {
         return None;
     }
     let rows = InkRows::open(bytes).filter(|rows| rows.size() == size)?;
-    let scratch = rows.held().saturating_add(rows.pixels_at_once() * 4);
-    if scratch > allowance {
-        return None;
-    }
+    let scratch = rows.held();
     // The inks are read at this size too while the pixels are held ([`crate::ink::sized_key_inks`]).
     let whole = allowance_for(bytes);
     let to = fitted_dims(size.0, size.1, whole.saturating_sub(scratch).max(whole / 2) / 2)?;
@@ -1099,12 +1092,10 @@ fn read_row(
     Ok(())
 }
 
-/// The tiles `tiles` (how many times the image is halved, and the tile's column and row) of
-/// [`TILE`](crate::images::TILE) pixels a side of the image `bytes`, in that order: each pixel is the mean
-/// of the block of the image's pixels it covers, recolored by `recolor` and colorized with `tint` before
-/// that. The rows are read from the top of the image to the end of the last tile, and only one is held at
-/// a time. `None` when the image isn't one that is [`drawn_in_tiles`], when a row can't be read, when there
-/// is no room for the tiles, or after a cancel.
+/// Reads the requested tiles in order for images other than CMYK TIFFs ([`decode_ink_tiles`]).
+/// Each tile is up to [`TILE`](crate::images::TILE) pixels a side, and each pixel averages its block
+/// after recoloring and colorizing. Reads one row at a time through the last tile. `None` when the
+/// image isn't [`drawn_in_tiles`], a row can't be read, the tiles don't fit, or reading is canceled.
 pub(crate) fn decode_tiles(
     bytes: &[u8],
     tiles: &[(u8, (u32, u32))],
@@ -1437,7 +1428,8 @@ pub fn decode_pixmap(bytes: &[u8]) -> Option<vello_cpu::Pixmap> {
 
 /// Decode encoded image bytes into a premultiplied pixmap (shrunk to fit a pixmap's sides), or say
 /// why there are no pixels. An image that takes more than the allowance as RGBA is decoded at
-/// [`reduced_size`] when it has one; a failure is counted in [`decode_failures`].
+/// [`reduced_size`] when it has one. This does not read inks ([`decode_inks`] does). A failure is
+/// counted in [`decode_failures`].
 pub(crate) fn decode_pixmap_or_why(bytes: &[u8]) -> Result<vello_cpu::Pixmap, Undecoded> {
     counted(match decode_or_reduction(bytes, None) {
         Ok(img) => decoded_pixmap(img).ok_or(Undecoded::Unreadable),
@@ -2035,8 +2027,7 @@ mod tests {
         let inks = vectorcraft_doc::cmyk::Inks::new(100, 1, [201, 37, 118, 64].repeat(100)).unwrap();
         let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
         vectorcraft_doc::with_max_raster_alloc(799, || {
-            let rows = InkRows::open(&blob.bytes).unwrap();
-            assert!(rows.held() <= 799 && rows.held() + rows.pixels_at_once() * 4 > 799);
+            assert!(InkRows::open(&blob.bytes).is_none());
             assert_eq!(reduced_size(&blob.bytes), None);
         });
     }

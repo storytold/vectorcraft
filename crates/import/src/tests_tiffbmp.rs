@@ -120,23 +120,30 @@ fn a_cmyk_tiff_past_the_limit_is_placed_as_it_is() {
     use tiff::encoder::{TiffEncoder, colortype::CMYK8};
     use vectorcraft_doc::cancel;
 
-    let mut file = std::io::Cursor::new(Vec::new());
-    let mut encoder = TiffEncoder::new(&mut file).unwrap();
-    let mut image = encoder.new_image::<CMYK8>(64, 64).unwrap();
-    image.rows_per_strip(8).unwrap();
-    image.write_data(&[64, 96, 128, 32].repeat(64 * 64)).unwrap();
-    let file = file.into_inner();
-    vectorcraft_doc::with_max_raster_alloc(8_000, || {
-        let rows = vectorcraft_doc::cmyk::InkRows::open(&file).unwrap();
-        assert!(rows.held() + rows.pixels_at_once() * 4 <= 8_000);
-    });
-    let open = || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file).map(|image| (image, super::load::size_note(&file))));
-    let (placed, note) = open().unwrap();
-    assert_eq!((placed.width, placed.height, placed.blob.is_cmyk(), note), (64, 64, true, None));
-    assert_eq!(placed.blob.bytes.as_slice(), file);
-    let token = cancel::CancelToken::new();
-    token.cancel();
-    assert!(matches!(cancel::scope(&token, None, open), Err(super::EngineError::Cancelled)));
+    for strip_rows in [8, 24] {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<CMYK8>(64, 64).unwrap();
+        image.rows_per_strip(strip_rows).unwrap();
+        image.write_data(&[64, 96, 128, 32].repeat(64 * 64)).unwrap();
+        let file = file.into_inner();
+        vectorcraft_doc::with_max_raster_alloc(8_000, || {
+            let rows = vectorcraft_doc::cmyk::InkRows::open(&file).unwrap();
+            if strip_rows == 8 {
+                assert!(rows.held() <= 8_000);
+            } else {
+                assert!(rows.pixels_at_once() < 64 * u64::from(strip_rows));
+            }
+            assert!(vectorcraft_render::reduced_size(&file).is_some());
+        });
+        let open = || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file).map(|image| (image, super::load::size_note(&file))));
+        let (placed, note) = open().unwrap();
+        assert_eq!((placed.width, placed.height, placed.blob.is_cmyk(), note), (64, 64, true, None));
+        assert_eq!(placed.blob.bytes.as_slice(), file);
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        assert!(matches!(cancel::scope(&token, None, open), Err(super::EngineError::Cancelled)));
+    }
 }
 
 #[test]

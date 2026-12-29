@@ -77,7 +77,13 @@ impl FileImage<'_> {
         let bytes = &self.blob.bytes;
         let made: Vec<InkTile> = if sizes.inks {
             let lut = ink::key_lut(&self.key)?;
-            decode_ink_tiles(bytes, missing, (&self.recolor, early), &lut, with_inks, self.size.is_some())?
+            let made = decode_ink_tiles(bytes, missing, (&self.recolor, early), &lut, with_inks, self.size.is_some())?;
+            if self.size.is_none()
+                && let (Ok(w), Ok(h)) = (u16::try_from(sizes.reduced.0), u16::try_from(sizes.reduced.1))
+            {
+                images::remember_size(self.blob, (w, h));
+            }
+            made
         } else {
             decode_tiles(bytes, missing, &self.recolor, early)?.into_iter().map(|shown| InkTile { shown, inks: None }).collect()
         };
@@ -774,11 +780,7 @@ fn read_tiles(
         largest * copies
     };
     let with_inks = file.paints_inks(f, sizes, look);
-    let inks = match (with_inks, tiles_held) {
-        (false, _) => 0,
-        (true, true) => largest,
-        (true, false) => pixel_bytes(whole) + largest,
-    };
+    let inks = if with_inks && !tiles_held { pixel_bytes(whole) } else { 0 };
     let converted = converted.saturating_add(inks);
     let room = decode_room();
     let window_cost = window_bytes(window, tiles_held);
