@@ -13,7 +13,7 @@
 //! The row's place, its size and the preference are VectorCraft's own.
 
 use craft::behavior::overlay::{Align, Side};
-use craft::behavior::{DisplayOrder, IconId, ItemSource};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Proposal};
 use craft::font_manager::glyphs::{GlyphCell, glyph_painter};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::IconButton;
@@ -25,7 +25,7 @@ use craft::ui::runtime::env::{Direction, Env, Label};
 use craft::ui::style::SurfaceKind;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use craft_geom::Point;
-use egui::{Pos2, Rect, Ui};
+use egui::{Pos2, Rect, Ui, Vec2};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_text::FontDb;
 
@@ -70,6 +70,24 @@ fn side(sel: Rect, vertical: bool, task_bar: Option<Rect>, direction: Direction)
     }
 }
 
+/// The nearest part of the canvas that can hold the whole row without crossing the task bar.
+fn clear_bounds(bounds: Rect, anchor: Rect, task_bar: Rect, row: Vec2, gap: f32) -> Option<Rect> {
+    let bar = task_bar.expand(gap).intersect(bounds);
+    if !bar.is_positive() || !anchor.expand2(row + Vec2::splat(gap)).intersects(bar) {
+        return Some(bounds);
+    }
+    let center = anchor.center();
+    [
+        Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), bar.top())),
+        Rect::from_min_max(egui::pos2(bounds.left(), bar.bottom()), bounds.max),
+        Rect::from_min_max(bounds.min, egui::pos2(bar.left(), bounds.bottom())),
+        Rect::from_min_max(egui::pos2(bar.right(), bounds.top()), bounds.max),
+    ]
+    .into_iter()
+    .filter(|safe| safe.width() >= row.x && safe.height() >= row.y)
+    .min_by(|a, b| a.distance_sq_to_pos(center).total_cmp(&b.distance_sq_to_pos(center)).then_with(|| b.area().total_cmp(&a.area())))
+}
+
 /// The cells of the row as a tile source: a cell's position is its key.
 struct Cells(usize);
 
@@ -108,7 +126,6 @@ pub(super) fn alternates_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canv
     if !sel.intersects(space.view.rect) {
         return;
     }
-    let place = Place::anchored(Anchor::Rect(sel), side(sel, vertical, task_bar, Env::of(ui).direction), Align::Center);
     let bounds = super::clear_of_scroll_bars(app, ui, space.view.rect).shrink(4.0);
     // A canvas this small has no room for the row.
     if !bounds.is_positive() {
@@ -117,34 +134,49 @@ pub(super) fn alternates_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canv
     let source = found.source();
     let (family, style) = (found.face().family.clone(), found.face().style.clone());
     let ctx = ui.ctx().clone();
-    let (mut pick, mut more) = (None, false);
-    let _ = Popover::new(tl!("Character Alternates"), Bind::given(true))
+    let popover = || Popover::new(tl!("Character Alternates"), Bind::given(true));
+    let row = |ui: &mut Ui| {
+        let (mut pick, mut more) = (None, false);
+        let _ = Bar::new(Label::Empty, BarKind::Tool).surface(SurfaceKind::Floating).show(ui, |ui, _| {
+            let grid = TileGrid::<usize>::new(tl!("Character Alternates"))
+                .thumb_size(ThumbSize::Small)
+                .caption(CaptionPlace::None)
+                .card_columns(found.count())
+                .natural_height(true)
+                .activate(ActivateOn::Click)
+                .show_items(ui, &Cells(found.count()), &mut |key, _| {
+                    let cell = GlyphCell::Glyph(found.gid(*key).unwrap_or_default());
+                    Tile::new(found.tip(*key)).thumb(ThumbAspect::SQUARE, glyph_painter(&ctx, &source, &family, &style, cell))
+                });
+            for event in grid.response.events {
+                if let CollectionEvent::Activate(key) = event {
+                    pick = Some(key);
+                }
+            }
+            if found.more {
+                let tip = tl!("Show all alternates in the Glyphs panel");
+                more = IconButton::new(IconId::new("chevron_right")).label(tip).tooltip(tip).show(ui).response().clicked();
+            }
+        });
+        (pick, more)
+    };
+    let env = Env::of(ui);
+    let bounds = if let Some(bar) = task_bar.filter(|_| vertical) {
+        let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+        let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+        let size = popover().measure_in(&room, Proposal::Ideal, |ui, _| row(ui));
+        let Some(safe) = clear_bounds(bounds, sel, bar, size, env.tokens.space.gap.section) else { return };
+        safe
+    } else {
+        bounds
+    };
+    let place = Place::anchored(Anchor::Rect(sel), side(sel, vertical, task_bar, env.direction), Align::Center);
+    let shown = popover()
         .overlay(|_| Overlay::floating().modeless().bounds(bounds).place(place))
         .dismiss(Dismiss::new().outside(Outside::Keep))
         .escape(false)
-        .show(ui, |ui, _| {
-            let _ = Bar::new(Label::Empty, BarKind::Tool).surface(SurfaceKind::Floating).show(ui, |ui, _| {
-                let grid = TileGrid::<usize>::new(tl!("Character Alternates"))
-                    .thumb_size(ThumbSize::Small)
-                    .caption(CaptionPlace::None)
-                    .card_columns(found.count())
-                    .natural_height(true)
-                    .activate(ActivateOn::Click)
-                    .show_items(ui, &Cells(found.count()), &mut |key, _| {
-                        let cell = GlyphCell::Glyph(found.gid(*key).unwrap_or_default());
-                        Tile::new(found.tip(*key)).thumb(ThumbAspect::SQUARE, glyph_painter(&ctx, &source, &family, &style, cell))
-                    });
-                for event in grid.response.events {
-                    if let CollectionEvent::Activate(key) = event {
-                        pick = Some(key);
-                    }
-                }
-                if found.more {
-                    let tip = tl!("Show all alternates in the Glyphs panel");
-                    more = IconButton::new(IconId::new("chevron_right")).label(tip).tooltip(tip).show(ui).response().clicked();
-                }
-            });
-        });
+        .show(ui, |ui, _| row(ui));
+    let Some((pick, more)) = shown.inner else { return };
     if let Some(i) = pick {
         found.pick(app, i);
     } else if more {

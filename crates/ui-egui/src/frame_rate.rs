@@ -69,6 +69,7 @@ mod tests {
     fn run(r: &mut FrameRate, mut t: f64, dt: f64, secs: f64, work: f64) -> (f64, f64) {
         let mut fps = 0.0;
         let end = t + secs;
+        #[allow(clippy::while_float, reason = "the tests give a few seconds of frames")]
         while t < end {
             fps = r.frame(t, work);
             t += dt;

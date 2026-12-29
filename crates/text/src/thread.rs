@@ -4,10 +4,13 @@
 //! testing need nothing special; after an edit the engine joins the slices and re-distributes them
 //! with [`distribute`].
 
+use std::collections::HashSet;
+
 use vectorcraft_doc::text::ListCounts;
-use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, ParaStyle, PolytonicEnds, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 
 use crate::edit::{floor_char, normalize, runs_len};
+use crate::hyphen::{Language, has_polytonic_letter};
 use crate::{FontDb, layout};
 
 /// The story: every frame's runs joined in thread order.
@@ -15,6 +18,22 @@ pub fn story(frames: &[&TextObject]) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = frames.iter().flat_map(|f| f.runs.iter().cloned()).collect();
     normalize(&mut runs);
     runs
+}
+
+/// Every frame's ruby in story byte coordinates.
+pub fn story_ruby(frames: &[&TextObject]) -> Vec<RubySpan> {
+    let mut offset = 0;
+    let mut ruby = Vec::new();
+    for frame in frames {
+        let len = runs_len(&frame.runs);
+        ruby.extend(frame.ruby.iter().filter(|r| r.start < r.end && r.end <= len).map(|r| RubySpan {
+            start: r.start + offset,
+            end: r.end + offset,
+            ..r.clone()
+        }));
+        offset += len;
+    }
+    ruby
 }
 
 /// The story's paragraph styles, one per story paragraph. A frame whose slice ends inside a
@@ -61,11 +80,23 @@ pub fn story_paras_restyled(frames: &[&TextObject], later_wins: &[bool], earlier
     out
 }
 
+/// How many paragraph breaks `runs` hold.
+fn paragraph_breaks(runs: &[TextRun]) -> usize {
+    runs.iter().map(|r| r.text.bytes().filter(|&b| b == b'\n').count()).sum()
+}
+
 /// Paragraph styles of the slice `runs` of a story starting at story paragraph `first`.
 fn slice_paras(paras: &[ParaStyle], first: usize, runs: &[TextRun]) -> Vec<ParaStyle> {
-    let n = 1 + runs.iter().map(|r| r.text.bytes().filter(|&b| b == b'\n').count()).sum::<usize>();
+    let n = 1 + paragraph_breaks(runs);
     let fallback = paras.last().cloned().unwrap_or_default();
     (first..first + n).map(|i| paras.get(i).cloned().unwrap_or_else(|| fallback.clone())).collect()
+}
+
+/// The byte boundary after the text this frame renders, including a following area-type
+/// break space or paragraph break. Unlike redistribution, this does not move a ruby base
+/// across the boundary: characters already rendered must not be recovered as overflow.
+pub fn shown_bytes(db: &FontDb, frame: &TextObject) -> usize {
+    fit(db, frame).0
 }
 
 /// How many bytes of `probe`'s runs fit in it (whole lines; a following break space or paragraph
@@ -337,18 +368,23 @@ fn rtl_end(runs: &[TextRun]) -> usize {
     end
 }
 
-/// A frame's share of a story: its runs, its paragraphs' styles (one per paragraph) and the
+/// A frame's share of a story: its runs, ruby, paragraphs' styles (one per paragraph) and the
 /// numbered list paragraphs counted before its first one, at level 1 and at the levels past it
 /// ([`TextObject::list_count`], [`TextObject::list_level_counts`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slice {
     pub runs: Vec<TextRun>,
     pub paras: Vec<ParaStyle>,
+    /// Ruby rebased to this frame's text.
+    pub ruby: Vec<RubySpan>,
     pub list_count: u32,
     pub list_level_counts: Vec<u32>,
     /// The first paragraph continues from the frame before
     /// ([`TextObject::first_para_continues`]).
     pub continues: bool,
+    /// Whether the first and the last paragraph are in polytonic Greek, their parts in other frames
+    /// counted ([`TextObject::polytonic_ends`]).
+    pub polytonic_ends: PolytonicEnds,
 }
 
 impl Slice {
@@ -394,6 +430,72 @@ pub fn continued(frames: &[&TextObject]) -> Vec<bool> {
         .collect()
 }
 
+/// The paragraphs of the text of `runs`, by index, whose Greek holds a letter that only polytonic
+/// spelling has ([`has_polytonic_letter`]). One pass over the runs, and none past their languages
+/// when no run is in Greek. Neighboring Greek runs are read as one text, as the layout reads them.
+fn polytonic_paragraphs<'a>(runs: impl Iterator<Item = &'a TextRun> + Clone) -> HashSet<usize> {
+    let greek = |r: &TextRun| Language::from_tag(r.style.language.as_deref()).is_greek();
+    let mut found = HashSet::new();
+    if !runs.clone().any(greek) {
+        return found;
+    }
+    let mut paragraph = 0;
+    let mut stretch = String::new();
+    let mut end_stretch = |stretch: &mut String, paragraph: usize| {
+        if has_polytonic_letter(stretch) {
+            found.insert(paragraph);
+        }
+        stretch.clear();
+    };
+    for r in runs {
+        let greek = greek(r);
+        for (k, piece) in r.text.split('\n').enumerate() {
+            if k > 0 {
+                end_stretch(&mut stretch, paragraph);
+                paragraph += 1;
+            }
+            if greek {
+                stretch.push_str(piece);
+            } else if !piece.is_empty() {
+                end_stretch(&mut stretch, paragraph);
+            }
+        }
+    }
+    end_stretch(&mut stretch, paragraph);
+    found
+}
+
+/// [`TextObject::polytonic_ends`] of each of `frames`, the frames of a thread in order, from the
+/// text they hold.
+pub fn polytonic_ends(frames: &[&TextObject]) -> Vec<PolytonicEnds> {
+    let polytonic = polytonic_paragraphs(frames.iter().flat_map(|f| &f.runs));
+    let mut first = 0;
+    frames
+        .iter()
+        .map(|f| {
+            let last = first + paragraph_breaks(&f.runs);
+            let ends = PolytonicEnds { first: polytonic.contains(&first), last: polytonic.contains(&last) };
+            first = last;
+            ends
+        })
+        .collect()
+}
+
+/// [`TextObject::polytonic_ends`] of a copy of `frame` that holds only `head`, the start of its
+/// text: the paragraph `head` ends in keeps the spelling it has in the whole text of `frame`.
+pub fn polytonic_ends_of_head(frame: &TextObject, head: &[TextRun]) -> PolytonicEnds {
+    let ends = frame.polytonic_ends;
+    let last = paragraph_breaks(head);
+    let marked = (last == 0 && ends.first) || (last == paragraph_breaks(&frame.runs) && ends.last);
+    PolytonicEnds { first: ends.first, last: marked || polytonic_paragraphs(frame.runs.iter()).contains(&last) }
+}
+
+/// Whether text put at the end of a frame is in one paragraph with text of `later`, the frames
+/// after it that keep their text: the first character they hold is not a paragraph break.
+pub fn joins_later<'a>(later: impl IntoIterator<Item = &'a TextObject>) -> bool {
+    later.into_iter().flat_map(|t| &t.runs).find_map(|r| r.text.bytes().next()).is_some_and(|b| b != b'\n')
+}
+
 /// The story `runs` (with paragraph styles `paras`, one per story paragraph; empty = each
 /// frame's own) split across `frames` in order (the last frame takes any overflow). Empty slices
 /// keep one empty run carrying the style at the split, so typing there has a style. A paragraph
@@ -428,9 +530,70 @@ pub fn distribute_continuing_levels(
     runs: &[TextRun],
     paras: &[ParaStyle],
     continued: bool,
+    counts: ListCounts,
+) -> Vec<Slice> {
+    distribute_ruby(db, frames, (runs, paras, &[]), StoryPlace { continued, ..Default::default() }, counts)
+}
+
+/// Where a fragment stands in its story: whether its first paragraph continues from the text before
+/// it, and whether its first and last paragraphs are in polytonic Greek by text around the fragment.
+/// The default is a whole story.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StoryPlace {
+    pub continued: bool,
+    pub polytonic_ends: PolytonicEnds,
+}
+
+impl StoryPlace {
+    /// The place of the text of `frames`, neighbors in one thread.
+    pub fn of(frames: &[&TextObject]) -> Self {
+        Self {
+            continued: frames.first().is_some_and(|t| t.first_para_continues),
+            polytonic_ends: PolytonicEnds {
+                first: frames.first().is_some_and(|t| t.polytonic_ends.first),
+                last: frames.last().is_some_and(|t| t.polytonic_ends.last),
+            },
+        }
+    }
+}
+
+/// Distribute copied story text with its annotations. Ruby base characters stay together when
+/// they would otherwise straddle a frame boundary; the last frame keeps any overflow.
+pub fn distribute_fragment(db: &FontDb, frames: &[&TextObject], fragment: &TypeFragment, place: StoryPlace, counts: ListCounts) -> Vec<Slice> {
+    distribute_ruby(db, frames, (&fragment.runs, &fragment.paras, &fragment.ruby), place, counts)
+}
+
+fn ruby_slice(ruby: &[RubySpan], start: usize, end: usize) -> Vec<RubySpan> {
+    ruby.iter()
+        .filter(|r| start <= r.start && r.start < r.end && r.end <= end)
+        .map(|r| RubySpan { start: r.start - start, end: r.end - start, ..r.clone() })
+        .collect()
+}
+
+fn distribute_ruby(
+    db: &FontDb,
+    frames: &[&TextObject],
+    (runs, paras, ruby): (&[TextRun], &[ParaStyle], &[RubySpan]),
+    place: StoryPlace,
     mut counts: ListCounts,
 ) -> Vec<Slice> {
     let story_len = runs_len(runs);
+    let mut polytonic = polytonic_paragraphs(runs.iter());
+    if place.polytonic_ends.first {
+        polytonic.insert(0);
+    }
+    if place.polytonic_ends.last {
+        polytonic.insert(paragraph_breaks(runs));
+    }
+    // A split must be a character boundary, including when a fragment bypasses story_ruby.
+    // Discard malformed annotations before either layout or redistribution reads them.
+    let ruby = if ruby.is_empty() {
+        Vec::new()
+    } else {
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        ruby.iter().filter(|r| r.start < r.end && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)).cloned().collect()
+    };
+    let ruby = ruby.as_slice();
     let mut story_rest = Rest { runs, run: 0, skip: 0, raw: true, len: story_len };
     // Where the story's right-to-left text ends ([`rtl_end`]), read once, for type on a path.
     let story_rtl_end = std::cell::OnceCell::new();
@@ -438,10 +601,13 @@ pub fn distribute_continuing_levels(
     let mut used_up: Option<TextRun> = None;
     let mut out = Vec::with_capacity(frames.len());
     let mut next_para = 0;
-    let mut continues = continued;
+    let mut continues = place.continued;
     let mut want = MIN_MEASURE;
     for (i, f) in frames.iter().enumerate() {
         let first_para = next_para;
+        // A frame is measured with whole paragraphs of the rest: with the fragment's last one, or up
+        // to a paragraph break, with no text in the last one.
+        let mut polytonic_ends = PolytonicEnds { first: polytonic.contains(&next_para), last: place.polytonic_ends.last };
         let empty_story: [TextRun; 1];
         let rest = match used_up.clone() {
             Some(empty) => {
@@ -453,6 +619,7 @@ pub fn distribute_continuing_levels(
         let len = rest.len;
         let own = [f.para.clone()];
         let (paras, first_para) = if paras.is_empty() { (&own[..], 0) } else { (paras, first_para) };
+        let offset = story_len - len;
         let n = if i + 1 == frames.len() {
             len
         } else {
@@ -460,13 +627,17 @@ pub fn distribute_continuing_levels(
             let mut base = copy_to_measure(f);
             base.runs = Vec::new();
             base.paras = Vec::new();
+            // The share it takes isn't the text its file laid out: it is composed.
+            base.source_lines = None;
             let probe = |runs: Vec<TextRun>| {
                 let mut probe = copy_to_measure(&base);
                 let styles = slice_paras(paras, first_para, &runs);
+                probe.ruby = ruby_slice(ruby, offset, offset + runs_len(&runs));
                 probe.runs = runs;
                 probe.set_paragraph_styles(styles);
                 probe.set_list_counts(counts);
                 probe.first_para_continues = continues;
+                probe.polytonic_ends = polytonic_ends;
                 probe
             };
             // The rest is the story after its first `story_len - len` bytes.
@@ -476,6 +647,16 @@ pub fn distribute_continuing_levels(
                     && *story_rtl_end.get_or_init(|| rtl_end(runs)) <= story_len.saturating_sub(len));
             fit_rest(db, probe, f, rest, want, no_rtl)
         };
+        // Do not orphan the part of a reading whose base would move into the next frame.
+        let mut n = n;
+        while let Some(before) =
+            ruby.iter().filter(|r| r.start < offset + n && offset + n < r.end && r.end <= story_len).map(|r| r.start.saturating_sub(offset)).min()
+        {
+            if before >= n {
+                break;
+            }
+            n = before;
+        }
         want = n.saturating_mul(2).max(MIN_MEASURE);
         let mut head = rest.slice(0, n);
         if head.is_empty() {
@@ -490,11 +671,20 @@ pub fn distribute_continuing_levels(
         }
         let head_paras = slice_paras(paras, first_para, &head);
         next_para += head_paras.len().saturating_sub(1);
+        polytonic_ends.last = polytonic.contains(&next_para);
         let next_counts = count_list_paragraphs(&head, &head_paras, counts);
         let starts_continued = continues;
         continues = continues_after(head.iter().rev().find_map(|r| r.text.bytes().last()), continues);
         let (list_count, list_level_counts) = counts.parts();
-        out.push(Slice { runs: head, paras: head_paras, list_count, list_level_counts, continues: starts_continued });
+        out.push(Slice {
+            ruby: ruby_slice(ruby, offset, offset + n),
+            runs: head,
+            paras: head_paras,
+            list_count,
+            list_level_counts,
+            continues: starts_continued,
+            polytonic_ends,
+        });
         counts = next_counts;
     }
     out

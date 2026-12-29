@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Acc, Brackets, COMPOUND, Lexer, LineBreaks, Read, Sig, T, Token, catalog, directives, exact_unquote, for_in, goes_on_after, goes_on_with, is,
-    member_mark, unquote, word,
+    Acc, Brackets, COMPOUND, Lexer, LineBreaks, Read, Sig, T, Token, catalog, directives, ends_bare_declaration, exact_unquote, for_in,
+    goes_on_after, goes_on_with, is, member_mark, unquote, word,
 };
 
 /// The names that give variables values the analysis doesn't read: a `with` statement makes an
@@ -151,6 +151,8 @@ struct Declarations<'s, 'a, 'l> {
     function: Option<usize>,
     /// The bracket depth of the `var` statement being read.
     var_depth: Option<usize>,
+    /// This token ends a declaration of the name before it without a value ([`ends_bare_declaration`]).
+    bare_var: bool,
     /// `name =` was read, and the first token of the value is next (`true`: after `new`). As in
     /// [`Analyzer::assignment`], that token doesn't start or end a `var` statement.
     assign: Option<bool>,
@@ -226,6 +228,7 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
         h4: None,
         function: None,
         var_depth: None,
+        bare_var: false,
         assign: None,
         bodies: vec![],
         untracked: None,
@@ -266,7 +269,7 @@ impl<'s> Declarations<'s, '_, '_> {
     }
 
     fn token(&mut self, t: Sig<'s>) {
-        let [h0, h1, _] = self.h;
+        let [h0, h1, h2] = self.h;
         self.unread_binding(&t);
         if !t.is("]")
             && let Some(key) = self.keys.last_mut()
@@ -274,6 +277,8 @@ impl<'s> Declarations<'s, '_, '_> {
             key.tokens = key.tokens.saturating_add(1);
             key.first = key.first.or(Some(t.kind));
         }
+        // Read before `t` closes a bracket or ends the `var` statement, as in [`Analyzer::token`].
+        self.bare_var = ends_bare_declaration(&t, h0, h1, h2, self.var_depth == Some(self.depth()));
         // As in [`Analyzer::token`], a line break ends a `var` statement when it is outside the
         // statement's brackets, and the tokens on either side of it don't go on with the expression.
         if t.nl && self.var_depth == Some(self.depth()) && !goes_on_after(h0) && !goes_on_with(&t) {
@@ -332,10 +337,14 @@ impl<'s> Declarations<'s, '_, '_> {
                 self.assign = Some(true);
             }
         } else {
-            if t.word("var") {
+            if t.word("var") && !member_mark(h0) && !is(h0, "@") {
                 self.var_depth = Some(depth);
             }
             if (t.is(";") || for_in(&t, h0, h1)) && self.var_depth == Some(depth) {
+                self.var_depth = None;
+            }
+            // A `var` followed by `:` is an object key.
+            if t.is(":") && word(h0, "var") && !member_mark(h1) && !is(h1, "@") {
                 self.var_depth = None;
             }
             if t.is("=") && h0.is_some_and(|s| s.kind == T::Ident) && !member_mark(h1) && !is(h1, "@") {
@@ -385,8 +394,9 @@ impl<'s> Declarations<'s, '_, '_> {
             ident(h1, h2)
         } else if word(h0, "delete") {
             ident(Some(*t), h0)
-        } else if let Some(name) = ident(h0, h1).filter(|_| !t.is(".") && !t.is("[") && !t.is("=") && !key) {
-            // `local` used as a value, or changed by a compound or update operator.
+        } else if let Some(name) = ident(h0, h1).filter(|_| !t.is(".") && !t.is("[") && !t.is("=") && !key && !self.bare_var) {
+            // `local` used as a value, or changed by a compound or update operator, not named again by a
+            // `var` without a value.
             Some(name)
         } else if is(h0, "[") {
             // `local[k]`: a key that is not one string or number literal may name any method.

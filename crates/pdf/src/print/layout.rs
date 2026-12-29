@@ -7,11 +7,15 @@
 //! tiling, the whole printed area (the artboard grown by its bleed and marks) from its top-left
 //! corner, of which each page shows one tile.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_doc::marks::{PrinterMarks, outset};
 use vectorcraft_doc::range::parse_range;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use super::{Emulsion, Orientation, PrintArtboards, PrintScaling, PrintSettings};
 use crate::PdfError;
@@ -31,6 +35,8 @@ pub(crate) struct Layout {
     pub tile: Option<(usize, usize)>,
     /// The page size in points (turned when transverse).
     pub size: (f64, f64),
+    /// The imageable area in page space.
+    pub imageable: Rect,
     /// How the paper is turned.
     pub orientation: Orientation,
     /// Horizontal and vertical scale (1 = 100%).
@@ -67,14 +73,86 @@ pub struct TileGrid {
     pub printed: Vec<usize>,
     /// Every tile as `[x0, y0, x1, y1]` in document space, across then down.
     pub tiles: Vec<[f64; 4]>,
+    /// The paper's unprintable edges before its turns, `[left, top, right, bottom]` (pt).
+    #[serde(skip)]
+    pub edges: [f64; 4],
 }
 
-/// Calls `f` with the bounds of each object of `n` that prints: visible, not on a template
-/// layer and not a guide (layers are already picked by the Print Layers option). Symbol
-/// instances are measured by their art from `symbols`. A box grows by the room brush art can
-/// paint past the brushed strokes of the object and of the objects in it
-/// ([`vectorcraft_brush::reach_within`]).
-fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
+/// Most objects and anchors made to measure the brush art of one job. The objects past it are measured
+/// with the room for that art.
+const MAX_BRUSH_ART: usize = 20 * vectorcraft_effects::MAX_LOOKED_AT;
+
+/// What measures the art that prints.
+struct Measure<'a> {
+    doc: &'a Document,
+    symbols: SymbolBoxes<'a>,
+    /// Symbol boxes with room for brush art ([`SymbolBoxes::with_brush_art`]).
+    roomy: SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// What is left of [`MAX_BRUSH_ART`].
+    left: Cell<usize>,
+    /// The brush art measured, by the object's address: each object is measured once for all the
+    /// artboards.
+    measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
+    /// The document holds a placed file.
+    has_placed: bool,
+}
+
+impl<'a> Measure<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            symbols: doc.symbol_boxes(),
+            roomy: doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
+            brushes: Default::default(),
+            left: Cell::new(MAX_BRUSH_ART),
+            measured: Default::default(),
+            has_placed: doc.has_placed(),
+        }
+    }
+
+    /// The box of the brush art that the brushed strokes of `n` and of the objects in it draw. `Some(None)`
+    /// when they draw none, and `None` when it can't be measured. `n` is held in the document.
+    fn brush_art(&self, n: &Node) -> Option<Option<Rect>> {
+        if let Some(art) = self.measured.borrow().get(&std::ptr::from_ref(n)) {
+            return *art;
+        }
+        let most = self.left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
+        let mut left = most;
+        let mut brush = |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brushes.box_along(&self.symbols, path, st, left);
+        let art = vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush);
+        self.left.set(self.left.get().saturating_sub(most - left));
+        self.measured.borrow_mut().insert(n, art);
+        art
+    }
+
+    /// The box of the brush art of `n` when `n` shows a placed file, itself, in an object in it or through a
+    /// symbol. The room that [`printed`] gives has none for the brushes of such a file. `None` without brush art
+    /// and where it can't be measured.
+    fn placed_brush_art(&self, n: &Node) -> Option<Rect> {
+        if !self.has_placed {
+            return None;
+        }
+        let mut shows = false;
+        n.walk(&mut |n| shows |= matches!(n.kind, NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. }));
+        shows.then(|| self.brush_art(n)).flatten().flatten()
+    }
+
+    /// The glyphs of unprojected text can draw past the box of its frame or path.
+    fn glyphs(&self, n: &Node) -> Option<Rect> {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        if n.projection().is_some() {
+            return None;
+        }
+        vectorcraft_effects::glyphs_box(&self.symbols, t, n.appearance.outset())
+    }
+}
+
+/// Calls `f` with each object of `n` that prints, its box and that box with the room brush art can
+/// paint past its brushed strokes and those of the objects in it ([`vectorcraft_brush::reach_within`]):
+/// visible, not on a template layer and not a guide (layers are already picked by the Print
+/// Layers option). Symbol instances are measured by their art.
+fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
     if !n.visible {
         return;
     }
@@ -82,36 +160,221 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
         NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. } => {}
         NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false } => {
             for c in children {
-                printed(c, symbols, f);
+                printed(c, measure, f);
             }
         }
         _ => {
-            if let Some(b) = n.visual_bounds_with(symbols) {
-                let reach = vectorcraft_brush::reach_within(n);
-                f(if reach > 0.0 { b.inflate(reach, reach) } else { b });
+            if let Some(b) = n.visual_bounds_with(&measure.symbols) {
+                let reach = vectorcraft_brush::reach_within(&measure.roomy, n);
+                let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
+                f(n, b, if reach > 0.0 { room.inflate(reach, reach) } else { room });
             }
         }
     }
 }
 
-/// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
-/// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
-pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
-    let symbols = doc.symbol_boxes().with_brush_art();
+/// Does the box `b` of an object, which can have no area, reach into the region `r`?
+fn overlaps(b: Rect, r: Rect) -> bool {
+    b.intersect(r).area() > 0.0 || r.contains_rect(b)
+}
+
+/// Is a visible effect on `n` or on an object in it, or on one of their fills and strokes?
+fn has_effects(n: &Node) -> bool {
     let mut any = false;
-    for l in &doc.layers {
-        printed(l, &symbols, &mut |b| any |= b.intersect(r).area() > 0.0 || r.contains_rect(b));
-    }
+    n.walk(&mut |n| any |= has_own_effects(n));
     any
 }
 
-/// The bounds of all the art that prints, with the brush art it paints. The box of a symbol
-/// instance whose art holds brushed strokes grows as in [`has_art`].
+/// Is a visible effect on `n` itself, or on one of its fills and strokes?
+fn has_own_effects(n: &Node) -> bool {
+    let items = n.appearance.items.iter().flat_map(|item| item.effects());
+    n.appearance.effects.iter().chain(items).any(|e| e.visible)
+}
+
+/// Is there art that prints in `r`, the art brushes draw included?
+pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
+    let measure = Measure::new(doc);
+    doc.layers.iter().any(|l| covers(&measure, l, r))
+}
+
+/// Does the box of `n`, or of an object in it, reach into `r`, the art brushes draw included? The room
+/// for brush art tells which objects to measure it for, and stands in for it where it can't be
+/// measured.
+fn covers(measure: &Measure, n: &Node, r: Rect) -> bool {
+    let hit = |b: Rect| overlaps(b, r);
+    let mut any = false;
+    printed(n, measure, &mut |n, b, room| {
+        any = any
+            || hit(b)
+            || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit)))
+            || measure.placed_brush_art(n).is_some_and(hit)
+            || measure.glyphs(n).is_some_and(hit);
+    });
+    any
+}
+
+/// Finds the regions that no art prints in, for Skip Blank Artboards.
+struct Blanks<'a> {
+    doc: &'a Document,
+    measure: Measure<'a>,
+    /// The objects left to look at. Those past them count as drawing.
+    left: usize,
+}
+
+impl<'a> Blanks<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self { doc, measure: Measure::new(doc), left: vectorcraft_effects::MAX_LOOKED_AT }
+    }
+
+    /// Does no art draw in `r`? [`has_art`] can count art there that draws nothing, such as fully
+    /// transparent art. No ink prints for it, so `r` is blank.
+    fn is_blank(&mut self, r: Rect) -> bool {
+        let doc = self.doc;
+        !doc.layers.iter().any(|l| self.draws(l, r))
+    }
+
+    /// Does `n` draw in `r`, where its opacity mask can show it?
+    fn draws(&mut self, n: &Node, r: Rect) -> bool {
+        if !n.visible || n.opacity <= 0.0 || n.is_template() {
+            return false;
+        }
+        let Some(mask) = self.mask_box(n) else { return self.draws_unmasked(n, r) };
+        let shown = mask.intersect(r);
+        shown.area() > 0.0 && self.draws_unmasked(n, shown)
+    }
+
+    /// The box that the opacity mask of `n` hides everything outside of: that of a filled path or
+    /// compound path in an enabled mask with Clip on and Invert Mask off. `None` without such a mask,
+    /// and where strokes, effects or a projection can put the mask's art or `n` in another place.
+    fn mask_box(&self, n: &Node) -> Option<Rect> {
+        let mask = n.extras().mask.as_deref().filter(|m| m.clip && !m.invert && !m.disabled)?;
+        let art = &mask.art;
+        let plain = matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+            && art.appearance.painted_strokes().next().is_none()
+            && !has_own_effects(art);
+        if !plain || has_own_effects(n) || n.projection().is_some() {
+            return None;
+        }
+        art.visual_bounds_with(&self.measure.symbols)
+    }
+
+    /// [`Self::draws`] without the opacity mask of `n` itself. The members of layers and groups are
+    /// looked at one by one, inside their clipping path. A symbol instance or live object draws
+    /// wherever its box is.
+    fn draws_unmasked(&mut self, n: &Node, r: Rect) -> bool {
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
+            return self.reaches(n, r) && self.art_draws(n);
+        };
+        // Effects can move the members or spread clipped art past them, so art with those draws
+        // anywhere in the box of the layer or group.
+        let lists = || n.appearance.items.iter().map(|item| item.effects()).chain([&n.appearance.effects]);
+        if lists().any(|fx| vectorcraft_effects::has_geometry(fx)) || (n.clips() && has_effects(n)) {
+            return self.reaches(n, r) && self.art_draws(n);
+        }
+        // Its raster effects paint past the members, so members that far from `r` count.
+        let spreads = lists().flatten().any(|e| e.visible);
+        let bounds = if spreads { n.visual_bounds_with(&self.measure.roomy).unwrap_or_default() } else { Rect::ZERO };
+        let spread = lists().map(|fx| vectorcraft_effects::outset(fx, bounds, n.id.0)).fold(0.0, f64::max);
+        let r = r.inflate(spread, spread);
+        // The fills and strokes of the layer or group paint the shapes of its members, or of its
+        // clipping path, where those draw nothing themselves, and strokes reach past the shapes.
+        if n.appearance.paints_members() {
+            let shapes = if n.clips() { children.get(..1).unwrap_or_default() } else { children.as_slice() };
+            // A visible, unpainted member lets art_draws check each container fill or stroke.
+            let member = Node::path(n.id, Default::default(), Appearance::default());
+            let mut container = Node::group(n.id, vec![Arc::new(member)]);
+            if n.appearance.items.iter().any(|item| {
+                let mut item = item.clone();
+                item.effects_mut().clear();
+                container.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+                if !container.appearance.paints_members() {
+                    return false;
+                }
+                // The brush art of the paint follows the shapes, whose lengths and corners set its room.
+                let mut styled = n.clone();
+                styled.appearance = container.appearance.clone();
+                let reach = vectorcraft_brush::reach(&self.measure.roomy, &styled);
+                shapes.iter().any(|c| self.member_paint_reaches(c, &container.appearance, reach, r)) && self.art_draws(&container)
+            }) {
+                return true;
+            }
+        }
+        let clip_at = n.clipping_path_index();
+        let r = match n.clipping_path() {
+            Some(clip) => {
+                // The clipping path draws only the parts it paints as a clip.
+                let paint = clip.clip_paint();
+                // The document doesn't hold these objects, so what is measured by their addresses
+                // isn't kept.
+                let measured = self.measure.measured.take();
+                let painted = [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.draws(p, r));
+                self.measure.measured.replace(measured);
+                if painted {
+                    return true;
+                }
+                let Some(shown) = clip.clip_box(Some(&self.measure.roomy)).map(|b| b.intersect(r)).filter(|b| b.area() > 0.0) else {
+                    return false;
+                };
+                shown
+            }
+            None => r,
+        };
+        let members = || children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at).map(|(_, c)| c);
+        // Some effects of the layer or group draw where its members draw nothing.
+        members().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members().any(|c| covers(&self.measure, c, r)))
+    }
+
+    /// Does the box of `n`, or what its effects paint past it, reach into `r`?
+    fn reaches(&self, n: &Node, r: Rect) -> bool {
+        use vectorcraft_effects::preview;
+        let shown = preview::Measure { preview: true, glyphs: false };
+        let painted = || preview::bounds_in_with(&self.measure.roomy, n, Affine::IDENTITY, shown);
+        covers(&self.measure, n, r) || (has_effects(n) && painted().is_some_and(|b| overlaps(b, r)))
+    }
+
+    /// Does the container's paint `ap` on `c` reach into `r`, including its brush art?
+    fn member_paint_reaches(&self, c: &Node, ap: &Appearance, reach: f64, r: Rect) -> bool {
+        if !c.visible || c.is_template() || c.is_guide() || matches!(c.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) {
+            return false;
+        }
+        match &c.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if !c.clips() => {
+                children.iter().any(|c| self.member_paint_reaches(c, ap, reach, r))
+            }
+            _ => c
+                .painted_by_container(ap, Some(&self.measure.roomy))
+                .or_else(|| c.visual_bounds_with(&self.measure.roomy))
+                .is_some_and(|b| overlaps(b.inflate(reach, reach), r)),
+        }
+    }
+
+    fn art_draws(&mut self, n: &Node) -> bool {
+        let Self { doc, measure, left } = self;
+        vectorcraft_effects::art_draws(doc, n, false, left, &mut |path, st, left| measure.brushes.art_along(doc, path, st, left))
+    }
+
+    /// Do raster effects of the layer or group `n` draw where its art doesn't?
+    fn effects_draw(&mut self, n: &Node) -> bool {
+        vectorcraft_effects::raster_effects_draw(self.doc, n, false, &mut self.left, &mut |_, _, _| None)
+    }
+}
+
+/// The bounds of all the art that prints, with the brush art it paints.
 fn art_bounds(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let measure = Measure::new(doc);
     let mut all: Option<Rect> = None;
     for l in &doc.layers {
-        printed(l, &symbols, &mut |b| all = Some(all.map_or(b, |a| a.union(b))));
+        printed(l, &measure, &mut |n, b, room| {
+            let brush = (room != b).then(|| measure.brush_art(n));
+            let b = measure.glyphs(n).map_or(b, |ink| b.union(ink));
+            let b = measure.placed_brush_art(n).map_or(b, |art| b.union(art));
+            let b = match brush {
+                Some(Some(Some(art))) => b.union(art),
+                Some(None) => b.union(room),
+                _ => b,
+            };
+            all = Some(all.map_or(b, |a| a.union(b)));
+        });
     }
     all
 }
@@ -130,7 +393,8 @@ pub(crate) fn regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option
     };
     let mut out: Vec<(Option<usize>, Rect)> = picked.into_iter().filter_map(|i| Some((Some(i), doc.artboards.get(i)?.rect))).collect();
     if set.skip_blank {
-        out.retain(|(_, r)| has_art(doc, *r));
+        let mut blanks = Blanks::new(doc);
+        out.retain(|(_, r)| !blanks.is_blank(*r));
         if out.is_empty() {
             return Err(PdfError::BadSetting("nothing to print: every artboard picked is blank".into()));
         }
@@ -197,15 +461,39 @@ fn print_scale(set: &PrintSettings, marks: &PrinterMarks, bleed: [f64; 4], image
     match set.scaling {
         PrintScaling::None => Some((1.0, 1.0)),
         PrintScaling::Fit => {
-            // The largest scale whose artboard with its bleed and marks fits: the marks reach
-            // further when a larger scale grows the bleed.
-            let fit = |s: f64| {
-                let (_, most) = reach_around(marks, bleed, (s, s));
-                ((imageable.width() - most[2] - most[3]) / r.width()).min((imageable.height() - most[0] - most[1]) / r.height())
+            // Bleed scales with the art. Fitting their combined size gives an upper bound;
+            // the marks can only make the printed area larger.
+            let width = imageable.width();
+            let height = imageable.height();
+            let mut high = (width / (r.width() + bleed[2] + bleed[3])).min(height / (r.height() + bleed[0] + bleed[1]));
+            if !(high.is_finite() && high > 0.0) {
+                return None;
+            }
+            if !marks.any() {
+                return Some((high, high));
+            }
+            let fits = |s: f64| {
+                let (_, reach) = reach_around(marks, bleed, (s, s));
+                r.width() * s + reach[2] + reach[3] <= width && r.height() * s + reach[0] + reach[1] <= height
             };
-            let first = fit(1.0);
-            let s = if first <= 1.0 { first } else { fit(first) };
-            (s.is_finite() && s > 0.0).then_some((s, s))
+            if fits(high) {
+                return Some((high, high));
+            }
+            // At positive scales the marks' reach cannot shrink as the bleed grows. Keep the
+            // best feasible scale so a fit never crops the art or leaves room it could use.
+            let mut low = 0.0_f64;
+            for _ in 0..64 {
+                let candidate = low.midpoint(high);
+                if candidate <= low || candidate >= high {
+                    break;
+                }
+                if fits(candidate) {
+                    low = candidate;
+                } else {
+                    high = candidate;
+                }
+            }
+            (low > 0.0).then_some((low, low))
         }
         _ => Some((set.scale.width / 100.0, set.scale.height / 100.0)),
     }
@@ -224,11 +512,15 @@ pub(crate) fn region_scale(doc: &Document, set: &PrintSettings, r: Rect) -> Opti
         false => set.orientation.landscape(),
     };
     let paper = if landscape { (ph, pw) } else { (pw, ph) };
-    let m = set.margin;
-    let imageable = Rect::new(m, m, paper.0 - m, paper.1 - m);
-    if imageable.width() < 1.0 || imageable.height() < 1.0 {
+    // The imageable area as `layout` finds it: the device's edges on the page as it prints, turned
+    // back onto the paper.
+    let (turn, page_size) = turns(set, paper, !set.auto_rotate && set.orientation.flipped());
+    let e = set.insets(landscape != set.transverse);
+    let page_imageable = Rect::new(e[0], e[1], page_size.0 - e[2], page_size.1 - e[3]);
+    if page_imageable.width() < 1.0 || page_imageable.height() < 1.0 {
         return None;
     }
+    let imageable = turn.inverse().transform_rect_bbox(page_imageable);
     let marks = crate::printer_marks(&set.marks);
     print_scale(set, &marks, crate::page_bleed(&set.bleed, doc), imageable, r)
 }
@@ -267,10 +559,22 @@ pub(crate) fn layout(
             false => set.orientation,
         };
         let paper = if orientation.landscape() { (ph, pw) } else { (pw, ph) };
-        let m = set.margin;
-        let imageable = Rect::new(m, m, paper.0 - m, paper.1 - m);
-        if imageable.width() < 1.0 || imageable.height() < 1.0 {
-            return Err(PdfError::BadSetting(format!("margin: a {m} pt margin leaves no imageable area on the paper")));
+        let flipped = !set.auto_rotate && orientation.flipped();
+        let (turn, page_size) = turns(set, paper, flipped);
+        let page = Rect::new(0.0, 0.0, page_size.0, page_size.1);
+        // The device's unprintable edges are on the page as it prints; the art is laid out on the
+        // paper before its turns, so the imageable area is turned back onto it.
+        let page_edges = set.insets(orientation.landscape() != set.transverse);
+        let page_imageable = Rect::new(page_edges[0], page_edges[1], page_size.0 - page_edges[2], page_size.1 - page_edges[3]);
+        let imageable = turn.inverse().transform_rect_bbox(page_imageable);
+        // The edges on the paper before its turns, `[left, top, right, bottom]`.
+        let edges = [imageable.x0, imageable.y0, paper.0 - imageable.x1, paper.1 - imageable.y1];
+        if page_imageable.width() < 1.0 || page_imageable.height() < 1.0 {
+            let m = set.margin;
+            return Err(PdfError::BadSetting(match set.imageable {
+                None => format!("margin: a {m} pt margin leaves no imageable area on the paper"),
+                Some(_) => "the PPD's imageable area leaves no room on the paper".to_string(),
+            }));
         }
         let Some(scale) = print_scale(set, &marks, bleed, imageable, r) else {
             return Err(PdfError::BadSetting(format!("{what} doesn't fit the paper with its bleed and marks")));
@@ -278,9 +582,6 @@ pub(crate) fn layout(
         let (bleed_s, most) = reach_around(&marks, bleed, scale);
         let size = (r.width() * scale.0, r.height() * scale.1);
         let extent = (most[2] + size.0 + most[3], most[0] + size.1 + most[1]);
-        let flipped = !set.auto_rotate && orientation.flipped();
-        let (turn, page_size) = turns(set, paper, flipped);
-        let page = Rect::new(0.0, 0.0, page_size.0, page_size.1);
         let bleed_box = outset(r, bleed);
         let place_at = |trim: Rect| {
             Affine::translate(trim.origin().to_vec2()) * Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate(-r.origin().to_vec2())
@@ -297,6 +598,7 @@ pub(crate) fn layout(
             artboard,
             tile,
             size: page_size,
+            imageable: page_imageable,
             orientation,
             scale,
             view,
@@ -364,8 +666,8 @@ pub(crate) fn layout(
         let step = (tile.0 - o, tile.1 - o);
         // The tile origin's page starts the grid: its imageable area's corner is the origin's point
         // (a full page's imageable area is inside the margin).
-        let inside = if set.scaling == PrintScaling::TileFull { m } else { 0.0 };
-        let start = origin.map(|(ox, oy)| (most[2] + ox * scale.0 - inside, most[0] + oy * scale.1 - inside));
+        let inside = if set.scaling == PrintScaling::TileFull { (edges[0], edges[1]) } else { (0.0, 0.0) };
+        let start = origin.map(|(ox, oy)| (most[2] + ox * scale.0 - inside.0, most[0] + oy * scale.1 - inside.1));
         let (first_x, cols) = span(start.map(|s| s.0), extent.0, tile.0, step.0, o);
         let (first_y, rows) = span(start.map(|s| s.1), extent.1, tile.1, step.1, o);
         let grid = (start.map_or(0.0, |s| s.0) + first_x * step.0, start.map_or(0.0, |s| s.1) + first_y * step.1);
@@ -398,7 +700,7 @@ pub(crate) fn layout(
             pages.push(base(view, Some(w), place, area, trim, boxes(view, trim), Some((t, count)), vec![]));
         }
         let tiles = (0..count).map(|t| from_doc.transform_rect_bbox(window(t))).map(|b| [b.x0, b.y0, b.x1, b.y1]).collect();
-        grids.push(TileGrid { artboard, columns: cols, rows, printed: pick.iter().map(|t| t + 1).collect(), tiles });
+        grids.push(TileGrid { artboard, columns: cols, rows, printed: pick.iter().map(|t| t + 1).collect(), tiles, edges });
     }
     if pages.is_empty() {
         return Err(PdfError::BadSetting("nothing to print".into()));

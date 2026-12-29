@@ -7,8 +7,9 @@ use super::dnd::group_of;
 use super::index::SwatchIndex;
 use super::libraries::SwatchLibraries;
 use super::library_panel;
-use super::{View, active_paint, index_of, selected};
+use super::{View, active_paint, index_of, select_swatches, selected};
 use crate::VectorcraftApp;
+use crate::panels::popup_view;
 
 /// The selected swatches and groups that can be deleted: every color group in the document and
 /// every swatch that `Swatch::is_reserved` does not reserve (None and Registration). Names the
@@ -49,6 +50,44 @@ fn mergeable_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Ve
     sel.iter().filter(|n| index.swatch(&st.doc, n).is_some_and(|w| w.paint.color().is_some())).cloned().collect()
 }
 
+/// Solid non-reserved swatch names (deduped in selection and group order) that `Make Gradient`
+/// turns into evenly spaced stops for the selected names `sel`. Selected color groups expand to
+/// their solid swatches. Returns an empty list when fewer than two solid swatches qualify.
+pub(super) fn gradient_swatches_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Vec<String> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let is_solid = |name: &str| index.swatch(&st.doc, name).is_some_and(|s| !s.is_reserved() && s.paint.color().is_some());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for name in sel {
+        let mut expanded = false;
+        for g in index.groups(&st.doc, name) {
+            expanded = true;
+            for w in &g.swatches {
+                if is_solid(&w.name) && seen.insert(w.name.clone()) {
+                    out.push(w.name.clone());
+                }
+            }
+        }
+        if !expanded && is_solid(name) && seen.insert(name.clone()) {
+            out.push(name.clone());
+        }
+    }
+    if out.len() >= 2 { out } else { vec![] }
+}
+
+/// Runs `swatch.makeGradient` for `targets` and posts the confirmation toast on success.
+pub(super) fn run_make_gradient(app: &mut VectorcraftApp, targets: Vec<String>) -> Result<Value, String> {
+    if targets.len() < 2 {
+        return Ok(Value::Null);
+    }
+    let res = app.run("swatch.makeGradient", json!({ "names": targets }));
+    if res.is_ok() {
+        app.session
+            .toast(vectorcraft_engine::cmd::toast::Toast::new(tl!("Gradient added to the Swatches"), vectorcraft_engine::cmd::toast::Level::Success));
+    }
+    res
+}
+
 /// The first selected colour group (Ungroup Color Group).
 pub(super) fn selected_group(app: &VectorcraftApp, sel: &[String]) -> Option<String> {
     if sel.is_empty() {
@@ -73,7 +112,20 @@ pub(super) fn sole_group(app: &VectorcraftApp, sel: &[String]) -> Option<String>
 
 /// Edit or Apply Color Group: Recolor Artwork on colour group `group` (and the selected art).
 pub(super) fn edit_group(app: &mut VectorcraftApp, group: &str) {
-    app.run("ui.recolorDialog", json!({ "group": group })).ok();
+    crate::panels::run_or_report(app, "ui.recolorDialog", json!({ "group": group }));
+}
+
+/// Add to Library: color group `group` as a color theme of the current library. A group the library
+/// cannot hold (no color, or more than 5) is refused in the status bar, which also names the theme
+/// the library already keeps these colors as.
+pub(super) fn add_to_library(app: &mut VectorcraftApp, group: &str) {
+    match app.run("library.add", json!({ "kind": "colorTheme", "colorGroup": group })) {
+        Ok(r) if r["existing"] == true => {
+            app.status(format!("The library already has these colors as `{}`", r["name"].as_str().unwrap_or_default()));
+        }
+        Ok(_) => {}
+        Err(e) => app.status(e),
+    }
 }
 
 /// Delete `names` (swatches and colour groups) after asking, or at once with `now` (Alt-click).
@@ -108,7 +160,7 @@ pub(super) fn duplicate(app: &mut VectorcraftApp, names: &[String]) {
             .map(|r| r["results"].as_array().cloned().unwrap_or_default())
     };
     match made {
-        Ok(made) => app.ui.swatches_panel.set_swatches(made.iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect()),
+        Ok(made) => select_swatches(app, made.iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect()),
         Err(e) => app.status(e),
     }
 }
@@ -116,7 +168,8 @@ pub(super) fn duplicate(app: &mut VectorcraftApp, names: &[String]) {
 /// The colour group the selection points at: the last selected group, or the group of the last
 /// selected swatch.
 fn target_group(app: &VectorcraftApp, sel: &[String]) -> Option<String> {
-    group_of(&app.session.active()?.doc, sel.last()?)
+    let doc = &app.session.active()?.doc;
+    sel.last().and_then(|name| group_of(doc, name)).or_else(|| super::open_group_name(app).map(str::to_owned))
 }
 
 /// New Swatch from the active paint (a color goes into the selected color group), for a click
@@ -127,7 +180,7 @@ pub(super) fn new_swatch(app: &mut VectorcraftApp, sel: &[String], m: Mods) {
     let group = paint.color().and_then(|_| target_group(app, sel));
     let (spot, global) = (m.cmd && !m.shift, m.cmd && m.shift);
     if !m.alt {
-        app.run("ui.newSwatch", json!({"spot": spot, "global": global, "group": group})).ok();
+        crate::panels::run_or_report(app, "ui.newSwatch", json!({"spot": spot, "global": global, "group": group}));
         return;
     }
     let mut params = crate::panels::swatch_paint_params(&paint);
@@ -170,10 +223,12 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         cmd("newColorGroup"),
         cmd("duplicate"),
         cmd("merge"),
+        cmd("makeGradient"),
         cmd("delete"),
         cmd("editGroup"),
         cmd("ungroup"),
         cmd("groupOptions"),
+        cmd("addToLibrary"),
         cmd("selectUnused"),
         cmd("addUsedColors"),
         cmd("addSelectedColors"),
@@ -187,6 +242,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         cmd("showFind"),
         cmd("showRecent"),
+        cmd("groupFolders"),
         PanelRow::Separator,
         cmd("options"),
         cmd("spotColors"),
@@ -197,7 +253,16 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     rows
 }
 
-/// The enabled and checked state of the menu's rows.
+/// The rows of the panel's menu in a Fill/Stroke chip pop-up, which set what the pop-up shows: its view, Show Find
+/// Field and Show Recent Colors. The footer has its Show Swatch Kinds.
+pub(crate) fn popup_menu_rows() -> Vec<PanelRow> {
+    let row = |command| PanelRow::Command(popup_view::command(command));
+    let mut rows: Vec<PanelRow> = View::ALL.iter().map(|(v, _)| row(view_ref(*v))).collect();
+    rows.extend([PanelRow::Separator, row(CommandRef::new(id("showFind"))), row(CommandRef::new(id("showRecent")))]);
+    rows
+}
+
+/// The enabled and checked state of the menu's rows, and of [`popup_menu_rows`].
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let sel = selected(app);
     let index = if sel.is_empty() { Default::default() } else { index_of(app) };
@@ -207,10 +272,12 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let enabled = [
         ("duplicate", opts.is_some()),
         ("merge", mergeable_in(app, &index, &sel).len() > 1),
+        ("makeGradient", gradient_swatches_in(app, &index, &sel).len() >= 2),
         ("delete", !del.is_empty()),
         ("editGroup", group.is_some()),
         ("ungroup", group.is_some()),
         ("groupOptions", sole_group(app, &sel).is_some()),
+        ("addToLibrary", sole_group(app, &sel).is_some()),
         ("addSelectedColors", art_selected),
         ("options", opts.is_some()),
         ("spotColors", doc),
@@ -220,18 +287,31 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     }
     states.set(CommandRef::new(id("showFind")), CommandState::new().checked(app.ui.swatches_panel.show_find));
     states.set(CommandRef::new(id("showRecent")), CommandState::new().checked(app.ui.swatches_show_recent_colors));
+    let folders = CommandState::new().checked(app.session.prefs.swatch_group_folders).icon("dc-folder");
+    states.set(CommandRef::new(id("groupFolders")), folders);
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(v == app.ui.swatches_view));
     }
+    let popup = &app.ui.popup_views.swatches;
+    let mut popup_row = |command, label, on| {
+        states.set(popup_view::command(command), CommandState::new().title(crate::i18n::t(label)).checked(on));
+    };
+    for (v, label) in View::ALL {
+        popup_row(view_ref(v), label, v == popup.view);
+    }
+    popup_row(CommandRef::new(id("showFind")), "Show Find Field", popup.show_find);
+    popup_row(CommandRef::new(id("showRecent")), "Show Recent Colors", app.ui.swatches_popup_show_recent_colors);
     let names = [
         ("newSwatch", "New Swatch…"),
         ("newColorGroup", "New Color Group…"),
         ("duplicate", "Duplicate Swatch"),
         ("merge", "Merge Swatches"),
+        ("makeGradient", "Make Gradient"),
         ("delete", "Delete Swatch"),
         ("editGroup", "Edit or Apply Color Group…"),
         ("ungroup", "Ungroup Color Group"),
         ("groupOptions", "Color Group Options…"),
+        ("addToLibrary", "Add to Library"),
         ("selectUnused", "Select All Unused"),
         ("addUsedColors", "Add Used Colors"),
         ("addSelectedColors", "Add Selected Colors"),
@@ -239,6 +319,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("sortByKind", "Sort by Kind"),
         ("showFind", "Show Find Field"),
         ("showRecent", "Show Recent Colors"),
+        ("groupFolders", "Open Swatch Color Groups as Folders"),
         ("options", "Swatch Options…"),
         ("spotColors", "Spot Colors…"),
     ];
@@ -246,9 +327,15 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     crate::panels::name_rows(states, names.into_iter().map(|(row, label)| (CommandRef::new(id(row)), label)).chain(views));
 }
 
-/// Runs panel menu row `id` (`ui.swatches.<row>`); `None` for another panel's id.
+/// Runs panel menu row `id` (`ui.swatches.<row>`), for the pop-up with the param `popup` true; `None` for another
+/// panel's id.
 pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result<Value, String>> {
     let row = row.strip_prefix(ROW)?.strip_prefix('.')?;
+    popup_view::run(app, params, |app| run_row(app, row, params)).unwrap_or_else(|e| Some(Err(e)))
+}
+
+/// [`run`] for the settings in place, the panel's or the pop-up's.
+fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result<Value, String>> {
     let sel = selected(app);
     let (del, opts, group) = (deletable(app, &sel), editable(app, &sel), selected_group(app, &sel));
     let done = Ok(Value::Null);
@@ -263,6 +350,10 @@ pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option
             None => done,
         },
         "merge" => app.run("swatch.merge", json!({ "names": mergeable(app, &sel) })),
+        "makeGradient" => {
+            let targets = gradient_swatches_in(app, &index_of(app), &sel);
+            run_make_gradient(app, targets)
+        }
         "delete" => {
             if !del.is_empty() {
                 delete(app, del, false);
@@ -283,9 +374,15 @@ pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option
             Some(g) => app.run("ui.colorGroupOptions", json!({ "group": g })),
             None => done,
         },
+        "addToLibrary" => {
+            if let Some(g) = sole_group(app, &sel) {
+                add_to_library(app, &g);
+            }
+            done
+        }
         "selectUnused" => app.run("swatch.unused", json!({})).map(|r| {
             let names = r["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            app.ui.swatches_panel.set_swatches(names);
+            select_swatches(app, names);
             r
         }),
         "addUsedColors" => app.run("swatch.addUsedColors", json!({})),
@@ -302,6 +399,10 @@ pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option
         "showRecent" => {
             app.ui.swatches_show_recent_colors = !app.ui.swatches_show_recent_colors;
             done
+        }
+        "groupFolders" => {
+            let on = !app.session.prefs.swatch_group_folders;
+            crate::prefs_dialog::moved::set(app, "swatchGroupFolders", on)
         }
         "options" => match opts {
             Some(n) => app.run("ui.swatchOptions", json!({ "name": n })),

@@ -67,11 +67,12 @@ fn exec(size: u32, input: &Path, output: &Path) -> Vec<String> {
 
 /// The entry runs the CLI with the size, the document and the PNG to write, as a file manager
 /// does: with no environment, and the PNG is the first artboard at that size, drawn by the
-/// renderer that embeds a native file's preview.
+/// renderer that embeds a native file's preview (the document is saved without one).
 #[test]
 fn the_thumbnailer_entry_writes_the_first_artboard() {
     let dir = tmp();
     let doc = document(dir.path(), "wide.vectorcraft", 200, 100);
+    without_preview(&doc);
     let out = dir.path().join("wide.png");
     let command = exec(128, &doc, &out);
     assert_eq!(command[0], entry("TryExec"));
@@ -97,6 +98,13 @@ fn the_thumbnailer_entry_covers_the_native_types() {
         PACKAGE.contains(r#"install -Dm644 "$HERE/$APP_ID.thumbnailer" "$STAGE/usr/share/thumbnailers/$APP_ID.thumbnailer""#),
         "package.sh doesn't install the entry"
     );
+}
+
+/// `path`'s document saved again without the preview native saves embed by default.
+fn without_preview(path: &Path) {
+    let doc = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
+    assert!(vectorcraft_format::preview(&std::fs::read(path).unwrap()).is_some(), "the CLI's save embeds a preview");
+    std::fs::write(path, vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::default()).unwrap()).unwrap();
 }
 
 /// `path`'s document saved again with a `width`×`height` preview of opaque red embedded.

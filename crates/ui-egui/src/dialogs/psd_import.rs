@@ -1,30 +1,39 @@
-//! PSD Import Options: opening a PSD or PSB file with two or more layers or with slices, or
-//! placing one without Link, asks whether its layers become objects or one flat image, whether
-//! hidden layers come in, and whether its slices come in (Import Slices, offered only for a file
-//! with slices)
+//! PSD Import Options appears when opening a PSD or PSB file with two or more layers, slices,
+//! or layer comps (including unreadable comps), or when placing such a file without Link. The
+//! dialog asks whether layers become objects or one flat image and whether hidden layers come
+//! in. It offers Layer Comp with comments when the file lists comps and Import Slices when the
+//! file has slices
 //! (<https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html>).
 //! A linked file shows its flat image, so placing with Link doesn't ask. The two-layer threshold,
-//! the starting choices, Import Slices applying to both conversions and remembering the choices
-//! are VectorCraft's own.
+//! the starting choices, Last Document State as the first Layer Comp entry and the starting one,
+//! Layer Comp applying to Convert Layers to Objects only, Import Slices applying to both
+//! conversions and remembering the choices are VectorCraft's own.
+//! When the comps can't be read, a note says that the layers come in as the file stores them.
 //!
-//! Fields: `convert` (`objects` | `flatten`), `hiddenLayers` and `importSlices`, and `hasSlices`,
-//! which no row shows and which enables Import Slices. The file, its name and path and the other
-//! `file.place` params stay with the dialog's OK, which opens or places the file with `layers`,
-//! `hiddenLayers` and (for a file with slices) `importSlices`, and remembers the choices for the
-//! next file; errors keep the dialog open.
+//! Fields: `layerComp` (`""` for Last Document State, else a comp's id), `convert` (`objects` |
+//! `flatten`), `hiddenLayers` and `importSlices`, and `hasSlices`, which no row shows and which
+//! enables Import Slices. The file, its name and path and the other `file.place` params stay with
+//! the dialog's OK, which opens or places the file with `layers`, `hiddenLayers`, (for a comp)
+//! `layerComp` and (for a file with slices) `importSlices`, and remembers the choices but the comp
+//! for the next file; errors keep the dialog open.
 //!
 //! PLAN: no `pump`: `open_held`'s `ok` closure runs the import, so fl.A9's `psd_import::pump`
 //! line has no work to call.
 
 use std::sync::Arc;
 
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, Politeness, Show as _, announce};
+use craft::ui::display::Text;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_doc::source::Source as FileSource;
+use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile, PsdLayerComp, PsdSource};
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, other_place_params, place_source, with_file};
+use super::import_opens::Held;
+use super::import_pdf::{PlaceSource, next_token, other_place_params, place_source, with_file};
+use crate::placing::{ReadOrigin, on_disk_to_ask};
 use crate::{VectorcraftApp, io};
 
 pub const KIND: &str = "psdImport";
@@ -34,19 +43,57 @@ const MIN_LAYERS: usize = 2;
 
 /// What the dialog's OK needs besides its values.
 struct Source {
-    /// Whether the file is placed (the `file.place` params in `place`) rather than opened.
-    place: Option<Value>,
     name: String,
     path: Option<String>,
-    file: Arc<DialogFile>,
+    target: Target,
     has_slices: bool,
 }
 
-/// The rows of the dialog, over the `summary` line of the file's size and layer count.
-fn params(summary: &str) -> Vec<Param> {
+/// What the dialog's OK does with its file.
+enum Target {
+    /// Opens the bytes of the file.
+    Open(Arc<Vec<u8>>),
+    /// Opens the file that was left on disk.
+    OpenOnDisk(Arc<OpenFile>),
+    /// Places the file, which was this when it was read or opened, with these `file.place` params.
+    Place(Value, Held, ReadOrigin),
+}
+
+/// The rows of the dialog, over the `summary` line of the file's size and layer count, with Layer
+/// Comp and the chosen comp's comments for a file that lists `comps`.
+fn params(summary: &str, comps: &Arc<[PsdLayerComp]>, comps_error: bool, token: u64) -> Vec<Param> {
     let option = |id: &str, label: &'static str| (id.to_string(), label.into());
+    let entries = std::iter::once(option("", tl!("Last Document State")))
+        .chain(comps.iter().map(|c| (c.id.to_string(), Label::from(c.name.clone()))))
+        .collect();
+    let has_comps = !comps.is_empty();
+    let comps = Arc::clone(comps);
     vec![
         Param::read_only_text("summary", "", summary.to_string()).full_width(),
+        Param::read_only_text("compsError", "", tl!("This file's layer comps can't be read: its layers come in as the file stores them."))
+            .full_width()
+            .shown(comps_error),
+        Param::new("layerComp", tl!("Layer Comp"), ParamKind::choice(entries, Some(String::new())))
+            .enabled_when("convert", "objects")
+            .shown(has_comps),
+        Param::custom("compComments", tl!("Comments"), move |ui, fields, _| {
+            let chosen = fields.text("layerComp").unwrap_or_default();
+            let comment = chosen.parse::<i64>().ok().and_then(|id| comps.iter().find(|c| c.id == id)).map_or("", |c| c.comment.as_str());
+            // The comments change while the focus stays on Layer Comp, so a change is announced.
+            let shown_for = egui::Id::unique(("psdImport.compComments", token));
+            let before = ui.ctx().data(|d| d.get_temp::<String>(shown_for));
+            // A measuring pass draws without announcing, so it leaves the change to the pass that shows it.
+            if before.as_deref() != Some(chosen) && !craft::ui::runtime::measure::active(ui.ctx()) {
+                if before.is_some() {
+                    let message = if comment.is_empty() { tl!("No comments") } else { comment };
+                    announce(ui.ctx(), message, Politeness::Polite);
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(shown_for, chosen.to_string()));
+            }
+            Text::new(comment.to_string()).show(ui)
+        })
+        .on_set(|_, _, _| Err("the comments are read from the file".into()))
+        .shown(has_comps),
         Param::new(
             "convert",
             tl!("Layers"),
@@ -62,19 +109,85 @@ fn params(summary: &str) -> Vec<Param> {
 }
 
 /// The dialog over its values.
-fn build<'b>(fields: &'b mut DialogFields, placing: bool, summary: &str) -> ParamDialog<'b> {
+fn build<'b>(
+    fields: &'b mut DialogFields,
+    placing: bool,
+    summary: &str,
+    comps: &Arc<[PsdLayerComp]>,
+    comps_error: bool,
+    token: u64,
+) -> ParamDialog<'b> {
     let title = if placing { tl!("Place PSD") } else { tl!("PSD Import Options") };
-    ParamDialog::new(KIND, title, params(summary)).values(Bind::bound(fields))
+    ParamDialog::new(KIND, title, params(summary, comps, comps_error, token)).values(Bind::bound(fields))
 }
 
-/// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a PSD or PSB file with [`MIN_LAYERS`] layers or more, or with slices; false when they aren't
+/// What the dialog asks about a PSD or PSB file.
+struct Question {
+    info: fileio::PsdInfo,
+    comps: Vec<PsdLayerComp>,
+    /// The layer comps can't be read.
+    comps_error: bool,
+}
+
+/// The question [`offer`] asks about `file`; `None` when there is none, or the file can't be read any
+/// further, which opening it reports.
+fn question(source: FileSource<'_>) -> Option<Question> {
+    let file = PsdSource::from(source);
+    let info = fileio::psd_info(&file);
+    let comps = fileio::psd_layer_comps(&file);
+    file.check().ok()?;
+    let info = info.ok()?;
+    let (comps, comps_error) = match comps {
+        Ok(comps) if info.layers > 0 => (comps, false),
+        Err(_) if info.layers > 0 => (vec![], true),
+        // A file without layers opens as its merged image, which no comp changes.
+        Ok(_) | Err(_) => (vec![], false),
+    };
+    let asks = info.layers >= MIN_LAYERS || info.slices > 0 || !comps.is_empty() || comps_error;
+    let question = asks.then_some(Question { info, comps, comps_error });
+    source.finish().ok()?;
+    question
+}
+
+/// Whether [`offer`] or [`offer_on_disk`] asks about `file`.
+pub(super) fn asks(file: FileSource<'_>) -> bool {
+    question(file).is_some()
+}
+
+/// [`offer`] of `file`, opened at `path` and left on disk, to open it. The dialog's OK reads it.
+pub(super) fn offer_on_disk(app: &mut VectorcraftApp, path: &str, file: &Arc<OpenFile>) -> bool {
+    let Some(question) = question(FileSource::File(file)) else { return false };
+    ask(app, path, Some(path.to_string()), question, Target::OpenOnDisk(Arc::clone(file)))
+}
+
+/// Open `file` (or place it with the `file.place` params `place`) through the dialog when it
+/// is a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
+/// comps, or with unreadable layer comps. Returns false for other files
 /// (the loader then opens or places the file, or says why it can't).
-pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    let Ok(info) = fileio::psd_info(bytes) else { return false };
-    if info.layers < MIN_LAYERS && info.slices == 0 {
-        return false;
-    }
+pub fn offer(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>) -> bool {
+    offer_read(app, name, file, (path, ReadOrigin::default()), place)
+}
+
+/// [`offer`] of a file at `path` that was `origin` when it was read.
+fn offer_read(
+    app: &mut VectorcraftApp,
+    name: &str,
+    file: FileBytes<'_>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<&Value>,
+) -> bool {
+    let Some(question) = question(FileSource::Borrowed(file.bytes())) else { return false };
+    let target = match place {
+        Some(params) => Target::Place(params.clone(), Held::Bytes(file.to_shared()), origin),
+        None => Target::Open(file.to_shared()),
+    };
+    ask(app, name, path, question, target)
+}
+
+/// Opens the dialog with `question` about the file `name` at `path`; its OK does `target`.
+fn ask(app: &mut VectorcraftApp, name: &str, path: Option<String>, question: Question, mut target: Target) -> bool {
+    let Question { info, comps, comps_error } = question;
+    let comps: Arc<[PsdLayerComp]> = comps.into();
     let (layers, hidden, slices) = last_choices(app);
     let has_slices = info.slices > 0;
     let mut fields = DialogFields::new();
@@ -82,18 +195,20 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
     fields.set("hiddenLayers", FieldValue::Bool(hidden));
     fields.set("importSlices", FieldValue::Bool(slices));
     fields.set("hasSlices", FieldValue::Bool(has_slices));
+    fields.set("layerComp", FieldValue::Text(String::new()));
     let summary = format!("{} × {} px · {} {}", info.width, info.height, crate::i18n::colon(tl!("Layers")), info.layers);
-    let placing = place.is_some();
-    let drawing = place.and_then(|params| crate::place::import_options_drawing(app, params));
-    let source = Source {
-        place: place.map(|p| other_place_params(p, &["layers", "hiddenLayers", "importSlices"])),
-        name: name.to_string(),
-        path,
-        file: DialogFile::new(bytes.to_vec()),
-        has_slices,
+    let (placing, drawing) = match &mut target {
+        Target::Place(params, ..) => {
+            let drawing = crate::place::import_options_drawing(app, params);
+            *params = other_place_params(params, &["layers", "hiddenLayers", "layerComp", "importSlices"]);
+            (true, drawing)
+        }
+        Target::Open(_) | Target::OpenOnDisk(_) => (false, None),
     };
+    let token = next_token();
+    let source = Source { name: name.to_string(), path, target, has_slices };
     let ctx = app.ui_ctx.clone().unwrap_or_default();
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary)).held_ok();
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary, &comps, comps_error, token)).held_ok();
     open_held(app, dialog, move |app, result| {
         crate::place::check_import_options_drawing(app, drawing)?;
         confirm(app, &source, result)
@@ -102,14 +217,29 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
 }
 
 /// `file.place` with params `p` asks first (true) when they embed a PSD or PSB file (`link: false`,
-/// or the file's bytes) and give no `layers`.
+/// or the file's bytes) and give no `layers`. A large file stays on disk while the dialog asks.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     let embedded = p.get("path").is_none() || p.get("link").and_then(Value::as_bool) == Some(false);
     if !embedded || p.get("layers").is_some() {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else { return false };
-    offer(app, &name, &bytes, path, Some(p))
+    let wanted = |ext: &str| matches!(ext, "psd" | "pdd" | "psb");
+    if p.get("path").and_then(Value::as_str).is_some_and(|path| !wanted(&fileio::extension(path))) {
+        return false;
+    }
+    let is_psd = |name: &str, head: &[u8]| fileio::detect(name, head).is_some_and(|f| wanted(f.id));
+    if let Some((path, file, origin)) = on_disk_to_ask(app, p, is_psd) {
+        if let Some(question) = question(file.source()) {
+            return ask(app, &path, Some(path.clone()), question, Target::Place(p.clone(), file, origin));
+        }
+        if file.source().finish().is_ok() {
+            return false;
+        }
+    }
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, wanted) else {
+        return false;
+    };
+    offer_read(app, &name, (&bytes).into(), (path, origin), Some(p))
 }
 
 /// The PSD Import Options chosen last (layers, hidden layers, slices), at first Convert Layers to
@@ -158,13 +288,26 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
     let layers = fields.text("convert") != Some("flatten");
     let import_hidden = fields.bool("hiddenLayers").unwrap_or(false);
     let hidden = layers && import_hidden;
+    // The comp chosen, with Convert Layers to Objects; Last Document State gives none.
+    let comp = fields.text("layerComp").filter(|id| layers && !id.is_empty()).and_then(|id| id.parse::<i64>().ok());
     // Import Slices is a choice only for a file with slices; otherwise the one made last stays.
     let has_slices = source.has_slices;
     let slices = if has_slices { fields.bool("importSlices").unwrap_or(true) } else { last_choices(app).2 };
     app.ui.psd_import = json!({ "layers": layers, "hiddenLayers": import_hidden, "importSlices": slices });
-    match &source.place {
-        Some(place) => {
-            let mut p = with_file(place, source.path.as_deref(), &source.name, &source.file);
+    let open_params = || {
+        let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
+        if let Some(comp) = comp {
+            p["layerComp"] = json!(comp);
+        }
+        if has_slices {
+            p["importSlices"] = json!(slices);
+        }
+        p
+    };
+    match &source.target {
+        Target::Place(place, file, origin) => {
+            // A file on disk has a path.
+            let mut p = with_file(place, source.path.as_deref(), &source.name, file.source().head());
             p["layers"] = json!(layers);
             if layers || has_slices {
                 // Layers and slices are always embedded; a file from bytes may carry the Place dialog's
@@ -174,190 +317,105 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if hidden {
                 p["hiddenLayers"] = json!(true);
             }
+            if let Some(comp) = comp {
+                p["layerComp"] = json!(comp);
+            }
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
-            crate::place::run_for_user(app, &p).map(|_| ())
+            crate::place::run_from_dialog(app, &p, source.path.as_deref(), file.clone(), origin)
         }
-        None => {
-            let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
-            if has_slices {
-                p["importSlices"] = json!(slices);
-            }
-            io::open_document(app, &source.name, &source.file.bytes, source.path.clone(), &p).map(|_| ())
-        }
+        Target::OpenOnDisk(file) => io::open_document_on_disk(app, &source.name, file, &open_params()).map(|_| ()),
+        Target::Open(bytes) => io::open_document(app, &source.name, bytes, source.path.clone(), &open_params()).map(|_| ()),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use vectorcraft_engine::Session;
     use vectorcraft_engine::doc::NodeKind;
 
     use super::super::text_import::test_support as host;
     use super::*;
 
-    /// A PSD file of three layers, the middle one hidden, written by `document.export`.
-    fn layered() -> Vec<u8> {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
-        let back = s.doc().unwrap().doc.layers[0].id.0;
-        s.execute("layer.setProps", &json!({"id": back, "name": "Back"})).unwrap();
-        for (name, color) in [("Back", "#ff0000"), ("Middle", "#00ff00"), ("Front", "#0000ff")] {
-            if name != "Back" {
-                s.execute("layer.new", &json!({ "name": name })).unwrap();
-            }
-            s.execute("paint.setFill", &json!({ "color": color })).unwrap();
-            s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
-        }
-        let middle = s.doc().unwrap().doc.layers[1].id.0;
-        s.execute("layer.setProps", &json!({"id": middle, "visible": false})).unwrap();
-        let r = s.execute("document.export", &json!({"format": "psd", "hiddenLayers": true})).unwrap();
-        vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
-    }
-
-    fn set(app: &VectorcraftApp, k: &str, v: Value) {
-        host::set(app, KIND, k, v);
-    }
-
-    fn layer_names(app: &VectorcraftApp) -> Vec<(String, bool)> {
-        app.session.doc().unwrap().doc.layers.iter().map(|l| (l.name.clone().unwrap_or_default(), l.visible)).collect()
-    }
+    include!("../tests/support/dialogs/psd_import/tests.rs");
 
     /// The options of a Place dialog that places without Link or with it.
     fn place_options(link: bool, show_import_options: bool) -> crate::place::PlaceOptions {
         crate::place::PlaceOptions { link, template: false, replace: false, show_import_options }
     }
 
+    /// OK places the layers of the file the dialog read, also when the file was replaced since.
     #[test]
-    fn opening_a_layered_file_asks_for_the_import_options() {
-        let psd = layered();
+    fn ok_places_the_file_the_dialog_read_when_it_was_replaced() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-replaced");
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        std::fs::write(&path, layered()).unwrap();
         let mut app = host::app();
-        io::open_bytes(&mut app, "poster.psd", &psd, None).unwrap();
-        let f = host::fields(&app, KIND);
-        assert_eq!((&f["convert"], &f["hiddenLayers"], &f["hasSlices"]), (&json!("objects"), &json!(false), &json!(false)));
-        assert!(app.session.active().is_none(), "nothing opens before OK");
-        // Layers as objects, hidden ones left out.
-        host::confirm(&mut app, KIND).unwrap();
-        assert!(!host::is_open(&app, KIND));
-        assert_eq!(layer_names(&app), [("Back".to_string(), true), ("Front".to_string(), true)]);
-        // With Import Hidden Layers the hidden layer comes in hidden.
-        io::open_bytes(&mut app, "poster.psd", &psd, None).unwrap();
-        set(&app, "hiddenLayers", json!(true));
-        host::confirm(&mut app, KIND).unwrap();
-        assert_eq!(layer_names(&app), [("Back".to_string(), true), ("Middle".to_string(), false), ("Front".to_string(), true)]);
-        // Flatten opens one image, and the next file starts from the choices made last.
-        io::open_bytes(&mut app, "poster.psd", &psd, None).unwrap();
-        assert_eq!(host::fields(&app, KIND)["hiddenLayers"], true, "remembered");
-        set(&app, "convert", json!("flatten"));
-        host::confirm(&mut app, KIND).unwrap();
-        let st = app.session.doc().unwrap();
-        assert_eq!(st.doc.layers.len(), 1);
-        assert!(matches!(st.doc.layers[0].children().map(Vec::as_slice), Some([one]) if matches!(one.kind, NodeKind::Image(_))));
-        io::open_bytes(&mut app, "poster.psd", &psd, None).unwrap();
-        assert_eq!(host::fields(&app, KIND)["convert"], "flatten");
-    }
-
-    #[test]
-    fn files_with_fewer_than_two_layers_open_without_asking() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
-        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
-        let one = s.execute("document.export", &json!({"format": "psd"})).unwrap();
-        let flat = s.execute("document.export", &json!({"format": "psd", "layers": false})).unwrap();
-        for r in [one, flat] {
-            let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
-            let mut app = host::app();
-            io::open_bytes(&mut app, "one.psd", &bytes, None).unwrap();
-            assert!(!host::is_open(&app, KIND));
-            assert!(app.session.active().is_some());
-        }
-    }
-
-    #[test]
-    fn normal_psd_place_options_wait_for_the_original_drawing() {
-        let mut app = host::app();
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        let encoded = vectorcraft_format::base64_encode(&layered());
-        let params = json!({"name": "poster.psd", "dataBase64": encoded, "at": [50, 50]});
-        assert_eq!(crate::place::run_for_user(&mut app, &params).unwrap()["dialog"], KIND);
-        set(&app, "convert", json!("flatten"));
-        app.run("file.new", json!({"width": 300, "height": 150})).unwrap();
-        let error = host::confirm(&mut app, KIND).expect_err("the other drawing must not receive the file");
-        assert!(error.contains("original drawing"), "{error}");
-        assert!(app.session.active().unwrap().history.undo.is_empty());
-        assert_eq!(host::fields(&app, KIND)["convert"], "flatten");
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        host::confirm(&mut app, KIND).unwrap();
-        let st = app.session.active().unwrap();
-        assert!(matches!(st.doc.layers[0].children().map(Vec::as_slice), Some([node]) if matches!(node.kind, NodeKind::Image(_))));
-    }
-
-    #[test]
-    fn placing_without_link_asks_and_places_the_layers_as_a_group() {
-        let b64 = vectorcraft_format::base64_encode(&layered());
-        let mut app = host::app();
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
         app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        let r = crate::place::run_for_user(&mut app, &json!({"name": "poster.psd", "dataBase64": b64, "at": [50, 50]})).unwrap();
-        assert_eq!(r["dialog"], KIND);
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false})).unwrap();
         assert!(host::is_open(&app, KIND));
-        host::confirm(&mut app, KIND).unwrap();
-        assert!(!host::is_open(&app, KIND));
-        let st = app.session.doc().unwrap();
-        let [id] = st.selection.objects[..] else { panic!("one object is selected") };
-        let g = st.doc.node(id).unwrap();
-        assert!(matches!(g.kind, NodeKind::Group { .. }));
-        let names: Vec<&str> = g.children().unwrap().iter().filter_map(|c| c.name.as_deref()).collect();
-        assert_eq!(names, ["Back", "Front"]);
-        // Flatten places the merged image.
-        crate::place::run_for_user(&mut app, &json!({"name": "poster.psd", "dataBase64": b64})).unwrap();
-        set(&app, "convert", json!("flatten"));
+        std::fs::write(&path, b"another file").unwrap();
         host::confirm(&mut app, KIND).unwrap();
         let st = app.session.doc().unwrap();
-        let [id] = st.selection.objects[..] else { panic!("one object is selected") };
-        assert!(matches!(st.doc.node(id).unwrap().kind, NodeKind::Image(_)));
+        let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+        assert_eq!(st.doc.node(id).unwrap().children().unwrap().len(), 2, "the two visible layers");
     }
 
-    /// The OK of the dialog a drop on a canvas opened places in the document the file was dropped
-    /// on, made active again, even when another document became active meanwhile; it doesn't
-    /// place when that document has been reverted or closed since.
+    /// A file larger than the dialog holds in memory asks and is placed from disk, and is never read whole. One
+    /// that changes while its dialog is open is not placed.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_dropped_files_ok_places_in_the_document_it_was_dropped_on() {
-        use crate::place::{DropAt, DropTarget};
-        let psd = layered();
+    fn a_large_file_is_placed_from_disk() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-large");
+        // The reader stops at the end of the merged image, before the bytes that make the file large.
+        let mut large = layered();
+        large.resize(crate::placing::MAX_HELD as usize + 1, 0);
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        std::fs::write(&path, &large).unwrap();
         let mut app = host::app();
-        for _ in 0..2 {
-            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        }
-        let drop_on_first = |app: &mut VectorcraftApp| {
-            app.session.set_active(0);
-            let st = app.session.doc().unwrap();
-            let target = DropTarget::Place(DropAt { doc: st.uid, reverts: st.reverts, at: craft_geom::Point::new(50.0, 50.0), embed: true });
-            crate::place::drop_files(app, vec![(target, ("poster.psd".into(), None, psd.clone()))]);
-            assert!(host::is_open(app, KIND));
-            // Another document becomes active while the dialog is open.
-            app.session.set_active(1);
-        };
-        let objects =
-            |app: &VectorcraftApp, i: usize| app.session.documents()[i].doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum::<usize>();
-        drop_on_first(&mut app);
+        app.services.read = Some(Box::new(|_| panic!("the file is read in parts")));
+        app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let place = json!({"path": path, "link": false});
+        crate::place::run_for_user(&mut app, &place).unwrap();
         host::confirm(&mut app, KIND).unwrap();
-        assert!(!host::is_open(&app, KIND));
-        assert_eq!((objects(&app, 0), objects(&app, 1)), (1, 0), "placed in the document it was dropped on");
-        assert_eq!(app.session.active_index(), Some(0), "which is active again");
-        // Reverted meanwhile: the dialog stays open with the reason, and nothing is placed.
-        drop_on_first(&mut app);
-        let first = app.session.documents()[0].uid;
-        app.session.document_mut(first).unwrap().reverts += 1;
-        assert!(host::confirm(&mut app, KIND).is_err());
+        let st = app.session.doc().unwrap();
+        let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+        assert_eq!(st.doc.node(id).unwrap().children().unwrap().len(), 2, "the two visible layers");
+        let placed = st.doc.node_count();
+
+        crate::place::run_for_user(&mut app, &place).unwrap();
+        std::fs::write(&path, layered()).unwrap();
+        let changed = vectorcraft_doc::source::SourceError::Changed.to_string();
+        let refused = host::confirm(&mut app, KIND).err();
+        assert!(refused.unwrap_or_else(|| app.ui.status.clone()).contains(&changed), "{}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().doc.node_count(), placed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn placing_a_large_psd_that_was_replaced_asks_about_the_replacement() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-replaced-on-disk");
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        let replacement = dir.join("replacement.psd");
+        let original = dir.join("original.psd");
+        let mut large = layered();
+        large.resize(crate::placing::MAX_HELD as usize + 1, 0);
+        std::fs::write(&path, &large).unwrap();
+        std::fs::write(&replacement, layered()).unwrap();
+        let mut app = host::app();
+        app.services.open_source = Some(Box::new(move |p| {
+            let file = OpenFile::open(std::path::Path::new(p)).unwrap();
+            std::fs::rename(p, &original).unwrap();
+            std::fs::rename(&replacement, p).unwrap();
+            Ok(file)
+        }));
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false})).unwrap();
         assert!(host::is_open(&app, KIND));
-        assert_eq!((objects(&app, 0), objects(&app, 1)), (1, 0));
-        // Closed meanwhile.
-        host::cancel(&app, KIND);
-        drop_on_first(&mut app);
-        app.session.close_document(0);
-        assert!(host::confirm(&mut app, KIND).is_err());
-        assert_eq!(objects(&app, 0), 0);
     }
 
     #[test]
@@ -407,141 +465,15 @@ mod tests {
             assert_eq!(visible(&n), [true, false, true]);
         }
         app.ui.psd_import = json!({"layers": false, "hiddenLayers": true});
-        assert!(place_two(&mut app, false).iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
+        let placed = place_two(&mut app, false);
+        assert_eq!(placed.len(), 2);
+        assert!(placed.iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
         // Placed with Link, the files keep their flat images.
         app.ui.psd_import = json!({"layers": true, "hiddenLayers": false});
-        assert!(place_two(&mut app, true).iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
+        let linked = place_two(&mut app, true);
+        assert_eq!(linked.len(), 2);
+        assert!(linked.iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// `psd` with a slices resource (1050, version 6) holding one user slice over its top-left
-    /// 10 × 10 px, named "cell".
-    fn sliced(psd: &[u8]) -> Vec<u8> {
-        let ustr = |s: &str| -> Vec<u8> {
-            let units: Vec<u16> = s.encode_utf16().collect();
-            let mut b = (units.len() as u32).to_be_bytes().to_vec();
-            b.extend(units.iter().flat_map(|u| u.to_be_bytes()));
-            b
-        };
-        let mut data = 6u32.to_be_bytes().to_vec();
-        data.extend([0u8; 16]);
-        data.extend(ustr(""));
-        data.extend(1u32.to_be_bytes());
-        // ID, group ID, origin (made by the user), name, type (Image), left, top, right, bottom.
-        data.extend([1u32, 0, 2].iter().flat_map(|v| v.to_be_bytes()));
-        data.extend(ustr("cell"));
-        data.extend([1u32, 0, 0, 10, 10].iter().flat_map(|v| v.to_be_bytes()));
-        // URL, target, message, alt text, cell text is HTML, cell text, alignments, color.
-        for _ in 0..4 {
-            data.extend(ustr(""));
-        }
-        data.push(0);
-        data.extend(ustr(""));
-        data.extend([0u8; 12]);
-        let u32_at = |at: usize| u32::from_be_bytes(psd[at..at + 4].try_into().unwrap()) as usize;
-        let colors = 26 + 4 + u32_at(26);
-        let len = u32_at(colors);
-        let mut block = b"8BIM".to_vec();
-        block.extend(1050u16.to_be_bytes());
-        block.extend([0, 0]);
-        block.extend((data.len() as u32).to_be_bytes());
-        block.extend(&data);
-        block.resize(block.len().next_multiple_of(2), 0);
-        let mut out = psd[..colors].to_vec();
-        out.extend(((len + block.len()) as u32).to_be_bytes());
-        out.extend(&psd[colors + 4..colors + 4 + len]);
-        out.extend(block);
-        out.extend(&psd[colors + 4 + len..]);
-        out
-    }
-
-    fn slice_names(app: &VectorcraftApp) -> Vec<String> {
-        app.session.doc().unwrap().doc.slices.iter().map(|s| s.options.name.clone()).collect()
-    }
-
-    #[test]
-    fn a_file_with_slices_asks_with_import_slices_on_either_conversion() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
-        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
-        let r = s.execute("document.export", &json!({"format": "psd"})).unwrap();
-        // One layer: without slices it opens at once, with them it asks.
-        let psd = sliced(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap());
-        let mut app = host::app();
-        io::open_bytes(&mut app, "one.psd", &psd, None).unwrap();
-        let f = host::fields(&app, KIND);
-        assert_eq!((&f["hasSlices"], &f["importSlices"]), (&json!(true), &json!(true)));
-        // Flatten keeps Import Slices: the choice is offered, and the merged image opens with the slice.
-        set(&app, "convert", json!("flatten"));
-        set(&app, "importSlices", json!(true));
-        host::confirm(&mut app, KIND).unwrap();
-        assert_eq!(slice_names(&app), ["cell"]);
-        // Left off, the slice stays out, and the next file starts from that choice.
-        io::open_bytes(&mut app, "one.psd", &psd, None).unwrap();
-        set(&app, "importSlices", json!(false));
-        host::confirm(&mut app, KIND).unwrap();
-        assert!(slice_names(&app).is_empty());
-        io::open_bytes(&mut app, "one.psd", &psd, None).unwrap();
-        assert_eq!(host::fields(&app, KIND)["importSlices"], false, "remembered");
-        // A layered file without slices takes no Import Slices choice and keeps the one made last.
-        host::cancel(&app, KIND);
-        io::open_bytes(&mut app, "poster.psd", &layered(), None).unwrap();
-        assert_eq!(host::fields(&app, KIND)["hasSlices"], false);
-        assert!(host::try_set(&app, KIND, "importSlices", json!(true)).is_err(), "the row takes no input");
-        host::confirm(&mut app, KIND).unwrap();
-        assert_eq!(app.ui.psd_import["importSlices"], json!(false));
-    }
-
-    #[test]
-    fn placing_a_sliced_file_without_link_brings_its_slices_with_the_art() {
-        let b64 = vectorcraft_format::base64_encode(&sliced(&layered()));
-        let mut app = host::app();
-        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        crate::place::run_for_user(&mut app, &json!({"name": "poster.psd", "dataBase64": b64, "at": [50, 50]})).unwrap();
-        assert_eq!(host::fields(&app, KIND)["importSlices"], true);
-        host::confirm(&mut app, KIND).unwrap();
-        let st = app.session.doc().unwrap();
-        assert_eq!(st.doc.slices.len(), 1);
-        assert_eq!(st.doc.slices[0].rect, craft_geom::Rect::new(40.0, 40.0, 50.0, 50.0));
-        // Several files placed together take the choice made last.
-        let mut q = json!({});
-        app.ui.psd_import = json!({"layers": true, "importSlices": false});
-        queue_options(&app, &mut q);
-        assert_eq!(q["importSlices"], json!(false));
-    }
-
-    #[test]
-    fn placing_with_show_import_options_off_takes_the_last_choices() {
-        let b64 = vectorcraft_format::base64_encode(&sliced(&layered()));
-        let mut app = host::app();
-        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        // The file's bytes carry the Place dialog's Link, which they have no file for.
-        let place = |app: &mut VectorcraftApp, slices: Option<bool>| {
-            let mut p = json!({"name": "poster.psd", "dataBase64": b64, "link": true, "showImportOptions": false});
-            if let Some(s) = slices {
-                p["importSlices"] = json!(s);
-            }
-            crate::place::run_for_user(app, &p).unwrap();
-            assert!(!host::is_open(app, KIND), "placed without asking");
-            let st = app.session.doc().unwrap();
-            let [id] = st.selection.objects[..] else { panic!("one object is selected") };
-            (st.doc.node(id).unwrap().kind.clone(), st.doc.slices.len())
-        };
-        // At first, Convert Layers to Objects with Import Slices.
-        let (kind, slices) = place(&mut app, None);
-        assert!(matches!(kind, NodeKind::Group { .. }));
-        assert_eq!(slices, 1);
-        // An `importSlices` the params give is kept.
-        let (kind, slices) = place(&mut app, Some(false));
-        assert!(matches!(kind, NodeKind::Group { .. }));
-        assert_eq!(slices, 1, "no new slice");
-        // Then the choices made last.
-        app.ui.psd_import = json!({"layers": false, "importSlices": false});
-        let (kind, slices) = place(&mut app, None);
-        assert!(matches!(kind, NodeKind::Image(_)));
-        assert_eq!(slices, 1, "no new slice");
-        let (_, slices) = place(&mut app, Some(true));
-        assert_eq!(slices, 2, "the given importSlices brings the slice in");
     }
 
     #[test]
@@ -602,19 +534,5 @@ mod tests {
         }
         assert!(host::is_open(&app, KIND), "the clicked file asks");
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn scripted_places_and_places_that_give_layers_dont_ask() {
-        let b64 = vectorcraft_format::base64_encode(&layered());
-        let mut app = host::app();
-        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        // `file.place` run as a command places at once, as before.
-        let r = crate::place::run(&mut app, &json!({"name": "poster.psd", "dataBase64": b64})).unwrap();
-        assert!(!host::is_open(&app, KIND));
-        assert_eq!(r["format"], "psd");
-        // The user's place with `layers` given doesn't ask either.
-        crate::place::run_for_user(&mut app, &json!({"name": "poster.psd", "dataBase64": b64, "layers": false})).unwrap();
-        assert!(!host::is_open(&app, KIND));
     }
 }

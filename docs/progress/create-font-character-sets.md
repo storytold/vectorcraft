@@ -1,0 +1,1 @@
+Create Font checks coverage for built-in Latin, Greek, Cyrillic and digit character sets and for custom sets saved with the document, lists each set's coverage, and adds every missing glyph artboard in one undo step.

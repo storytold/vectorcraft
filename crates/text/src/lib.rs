@@ -12,62 +12,127 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod bitmap;
+mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
+mod coverage;
 pub mod craft_fonts;
 pub mod edit;
 pub mod embed;
 mod features;
 mod file_font;
+mod fitted;
+#[cfg(not(target_arch = "wasm32"))]
+mod font_folder;
 mod fontdb;
+mod glyph_needs;
 mod harakat;
 pub mod hyphen;
 mod justify;
 mod kashida;
 mod kept;
 mod layout;
+pub mod letter_shapes;
 pub mod retype;
+mod sfnt;
 mod shape;
+mod shaper_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
 mod svg_glyph;
+mod table_order;
 #[cfg(any(test, feature = "test-fonts"))]
 pub mod test_fonts;
 pub mod thread;
 
 pub use bitmap::GlyphImage;
-pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
-pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
+pub use by_run::ByRun;
+pub use context_alternates::{
+    ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, glyph_drawn_at, is_alternate_feature,
+    shaped_features,
+};
+pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, FOLDER_FONTS, INTERFACE_FACES, LANGUAGE_NAME_FACES, PACKED_FONTS, PackedFace, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
+/// The shared craft-fonts manifest reader, also used by the web font loader.
+pub use craft_fonts_build::parse_manifest as parse_font_manifest;
 pub use features::{
-    EXTRA_FEATURES, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES, OtFeatures, explicit_ligatures, ligatures_suppressed_by,
+    EXTRA_FEATURES, FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES,
+    OtFeatures, explicit_ligatures, ligatures_suppressed_by,
 };
-pub use file_font::{FILE_FONT_UPEM, FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, build_file_font};
+pub use file_font::{
+    FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
+    build_merged_file_font, can_write_file_advance, can_write_file_glyph, separate_file_font_names,
+};
+pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
-    CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES,
-    GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LentCompositeFonts,
-    MAX_FILE_FACES, OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution,
-    SubstitutionKind, UnloadedFile, WantedFont, WantedFonts, app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,
-    set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs,
-    user_font_dirs,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DecorationMetrics, DocumentFont, DocumentFontFile,
+    FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
+    GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
+    LentCompositeFonts, LigatureText, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
+    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
+    TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
+    is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
+    set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
+    user_font_dirs, with_deep_stack,
 };
-pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
+pub use glyph_needs::GlyphNeeds;
+pub use hyphen::{
+    hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
+};
+pub use justify::is_format_control;
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 use std::sync::Arc;
 pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 
-pub use kept::{KeptLayoutsFrame, LayoutStamp, keep_layout, take_kept_layout};
+pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
-pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_with, scaled};
-pub use shape::{aki_space, drawn_chars, inseparable, kinsoku_set_from, line_start_space, repeat_base, spacing_scale};
+pub use layout::{
+    decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+    take_source_composer, uses_shaped_frame,
+};
+pub use shape::{
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
+    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs,
+    upright_spacing_scale,
+};
 pub use vectorcraft_doc::TextObject;
 
 pub use vectorcraft_doc::{AreaFit, FirstBaseline, TextFlow, VerticalAlign};
 
 /// Paragraph composer; stored per text object in [`vectorcraft_doc::ParaStyle::composer`].
 pub use vectorcraft_doc::Composer;
+
+/// The problems found so far with the `fonts` folder that desktop builds read most fonts from: no
+/// folder found, an `id.txt` that is missing or holds another build's id, or a listed file that is
+/// missing, can't be opened, has the wrong size, or contains an unreadable face. Each one is also
+/// logged. Empty before the first font lookup, in builds that compile every face in
+/// (`VECTORCRAFT_EMBED_FONTS=1`), and on the web.
+pub fn font_folder_warnings() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warnings()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
+/// The number of warnings in [`font_folder_warnings`], without allocating or locking. Zero before
+/// the first font lookup, in builds that compile every face in (`VECTORCRAFT_EMBED_FONTS=1`), and on
+/// the web.
+pub fn font_folder_warning_count() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warning_count()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
 
 /// Layout parameters that the document model doesn't store per object (Area Type Options,
 /// composer, OpenType features). [`layout`] takes rows/columns/inset/first baseline from the object.
@@ -97,6 +162,8 @@ pub struct LayoutOptions {
     /// Overrides the object's paragraph composer (`None` = use `ParaStyle::composer`).
     pub composer: Option<Composer>,
     pub features: OtFeatures,
+    /// Keep foreground ink links in generated color glyphs for separation previews.
+    pub color_glyph_ink_links: bool,
 }
 
 impl Default for LayoutOptions {
@@ -114,6 +181,7 @@ impl Default for LayoutOptions {
             fit: AreaFit::None,
             composer: None,
             features: OtFeatures::default(),
+            color_glyph_ink_links: false,
         }
     }
 }
@@ -121,7 +189,9 @@ impl Default for LayoutOptions {
 /// One laid-out glyph.
 #[derive(Clone, Debug)]
 pub struct PositionedGlyph {
-    /// Outline in text space.
+    /// Outline in text space. Its contours run the way the font draws them, except in horizontal
+    /// type with an underline or strikethrough whose glyphs run both ways (`glyf` and `CFF` fonts
+    /// together): there the fewer glyphs are turned round to run as the others do.
     pub outline: BezPath,
     /// Index of the run (`TextObject::runs`) the glyph came from.
     pub run: usize,
@@ -146,6 +216,11 @@ pub struct PositionedGlyph {
     pub xf: Affine,
     /// True when the logical leading edge is the glyph’s right edge.
     pub rtl: bool,
+    /// Vertical type: the glyph stands upright in a cell of its own down the column, which its
+    /// Vertical Scale measures, its tracking and kerning included ([`upright_spacing_scale`]).
+    /// False for a glyph lying on its side, a tate-chu-yoko glyph, a combining mark in another
+    /// glyph's cell and an inline graphic.
+    pub upright: bool,
     /// How much wider than its font draws it the glyph is drawn by its paragraph's Glyph Scaling
     /// (Justification…), Desired and justification together: 1 at 100%. Horizontal Scale isn't
     /// included.
@@ -160,12 +235,14 @@ pub struct PositionedGlyph {
     /// the path ([`GlyphBend`]) so it meets its neighbours, and `xf` is only the straight glyph
     /// nearest it (for the caret, hit testing and tools). `None`: the glyph is drawn through `xf`.
     pub bend: Option<GlyphBend>,
-    /// Font units → font units: `xf * unturned` places the glyph as it would be placed without
-    /// its Character Rotation. The identity for a glyph without one.
+    /// In font units, `xf * unturned` places the glyph without Character Rotation, centered
+    /// in its cell. The identity when the glyph has no rotation.
     pub unturned: Affine,
-    /// Font units: `xf * pivot` is the point its Character Rotation turns it about, its pen
-    /// position after composition spacing adjustments, moved by its baseline shift.
+    /// In font units, `xf * pivot` is the drawn pen before the font's glyph offsets.
+    /// A horizontal cluster carries that pen around its cell center when it turns.
     pub pivot: Point,
+    /// Character Rotation center in font units, including the prospective center at zero rotation.
+    pub turn_center: Point,
     /// A ligature (one glyph that alone stands for several characters, grapheme clusters, of the
     /// text): the caret stop between each two of them, in logical order, as the byte offset of the
     /// later character and how far the caret stands along the glyph's own width ([`Self::width`])
@@ -176,8 +253,10 @@ pub struct PositionedGlyph {
     pub carets: Vec<(usize, f64)>,
     /// The glyph's own width along its advance in text space: its font advance at its size,
     /// Horizontal Scale and glyph scaling, without the tracking, kerning, justification space and
-    /// kashida that [`Self::advance`] includes after it (to its right in horizontal type). The
-    /// advance itself in vertical type.
+    /// kashida that [`Self::advance`] includes after it (to its right in horizontal type). For a
+    /// glyph standing upright in vertical type ([`Self::upright`]), the length of its cell down the
+    /// column with the Proportional Metrics change to it, and for a tate-chu-yoko glyph its advance.
+    /// A turned horizontal glyph takes its share of the rotated cell.
     pub width: f64,
     /// How far right of the left end of its advance the glyph's own width ([`Self::width`]) starts,
     /// in text space: the font's placement of the glyph (`GPOS` x placement), less a leading space
@@ -306,6 +385,10 @@ impl PositionedGlyph {
 pub struct LineInfo {
     /// Automatically detected paragraph base direction.
     pub rtl: bool,
+    /// Whether the line's paragraph runs right to left, in vertical type too, where `rtl` is
+    /// false: the direction an Auto paragraph of point and area type is aligned by. For type on a
+    /// path it is the first paragraph's, and `rtl` aligns the line.
+    pub para_rtl: bool,
     pub baseline: f64,
     /// Left edge of the line content (after alignment).
     pub x0: f64,
@@ -314,10 +397,13 @@ pub struct LineInfo {
     /// The tracking after the line's last character (in `x1` and in its glyph's advance) that the
     /// line's alignment leaves out: the line is aligned as if it ended this much before `x1` (a
     /// centred line is centred and a right-aligned one, or the text after the last tab of
-    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway). 0
-    /// when spaces or a tab typed before a paragraph's end or a forced line break end the line,
-    /// when a hyphen ends it or its last character hangs, in justified lines and lines that push
-    /// characters in, in vertical and right-to-left lines, and in type on a path.
+    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway).
+    /// When spaces typed before a paragraph's end or a forced line break end the line, they count
+    /// less the tracking after the last one (in area type, as far as the frame has room), so this
+    /// is that tracking less their width: usually negative, the line is aligned as if it ended past
+    /// `x1`. 0 when a tab is among those spaces, on a line of only spaces, when a hyphen ends the
+    /// line or its last character hangs, in justified lines and lines that push characters in, in
+    /// vertical and right-to-left lines, and in type on a path.
     pub trailing: f64,
     pub ascent: f64,
     pub descent: f64,
@@ -395,6 +481,9 @@ pub struct TextLayout {
     /// True if area text did not fit its frame (the red overflow "+" marker), or on-path text ran
     /// past the end of the path.
     pub overflow: bool,
+    /// True if Ruby annotations were omitted because their layout work exceeded the safety bound.
+    /// The base text and stored annotations remain available.
+    pub ruby_omitted: bool,
     /// True for type on a path (glyphs have individual `angle`s).
     pub on_path: bool,
     /// Area type: the frame cells text flowed into (one per row/column).
@@ -407,6 +496,10 @@ pub struct TextLayout {
     /// span between the brackets with what hangs outside them ([`Self::fit_scale`]'s first guess
     /// for Dynamic Text). `None` for other type and for a path with no length.
     pub path_fill: Option<(f64, f64)>,
+    /// Type on a path: how far along its path the first glyph starts, as the line is aligned (a
+    /// centred or right-aligned line without the tracking after its last character). `None` for
+    /// other type and for a path with no length.
+    pub path_start: Option<f64>,
     /// Inline graphics, in text order.
     pub inlines: Vec<InlineGlyph>,
     /// List markers, in text order.
@@ -428,10 +521,12 @@ impl Default for TextLayout {
             bounds: Rect::ZERO,
             run_ink_bounds: Vec::new(),
             overflow: false,
+            ruby_omitted: false,
             on_path: false,
             frames: Vec::new(),
             fit_scale: 1.0,
             path_fill: None,
+            path_start: None,
             inlines: Vec::new(),
             markers: Vec::new(),
             repeat_marks: Vec::new(),
@@ -439,7 +534,38 @@ impl Default for TextLayout {
     }
 }
 
+/// The box of glyph `g`'s outline in text space. `None` for a glyph without one.
+fn outline_ink(g: &PositionedGlyph) -> Option<Rect> {
+    (!g.outline.elements().is_empty()).then(|| {
+        #[cfg(any(test, feature = "test-fonts"))]
+        test_fonts::count_ink_outline();
+        g.outline.bounding_box()
+    })
+}
+
+/// The boxes in text space of what glyph `g` draws: its outline, its image and its color art, those
+/// it has.
+fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
+    outline_ink(g).into_iter().chain(glyph_art_ink(g))
+}
+
+/// The boxes in text space of the image and the color art of glyph `g`, those it has.
+pub fn glyph_art_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
+    let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
+    let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
+    [image, colour].into_iter().flatten()
+}
+
 impl TextLayout {
+    /// Whether a line ending at byte `end` of the plain text breaks a word there with a hyphen
+    /// that layout draws: it is not in the text, so its glyph covers no bytes.
+    pub fn hyphenated_at(&self, end: usize) -> bool {
+        self.lines.iter().any(|l| {
+            l.end == end
+                && l.start < end
+                && self.glyphs.get(l.glyph_start..l.glyph_end).is_some_and(|gs| gs.iter().any(|g| g.len == 0 && g.byte == end))
+        })
+    }
     /// The list marker that glyph `i` of [`Self::glyphs`] belongs to, if any.
     pub fn marker_of(&self, i: usize) -> Option<&ListMarker> {
         let at = self.markers.partition_point(|m| m.glyphs.end <= i);
@@ -486,24 +612,52 @@ impl TextLayout {
         self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
         bounds
     }
-    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
-        let outlined = |g: &PositionedGlyph| {
-            (!g.outline.elements().is_empty()).then(|| {
-                #[cfg(any(test, feature = "test-fonts"))]
-                test_fonts::count_ink_outline();
-                g.outline.bounding_box()
-            })
-        };
+    /// The ink of each of the lines' own glyphs in text space, without ruby and inline graphics: what
+    /// a format that writes type as text draws of it. [`Self::ink_bounds`] is one box round it all.
+    pub fn glyph_inks(&self) -> impl Iterator<Item = Rect> {
+        self.glyphs.iter().flat_map(glyph_ink)
+    }
+    /// The ink that [`Self::ink_bounds`] measures as smaller boxes in text space, between which the
+    /// canvas is blank: one for the glyphs of each line, or on a path one for each two glyphs that
+    /// follow each other (for a lone glyph, its own), and one for each ruby glyph and inline
+    /// graphic. The ink of each glyph is grown first by `paint_reach` of its run, how far the paint of
+    /// its characters reaches past it. What a click on letters outside a type area or off a type path
+    /// tests.
+    pub fn ink_boxes(&self, paint_reach: impl Fn(usize) -> f64) -> Vec<Rect> {
+        let painted = |run: usize, ink: Rect| ink.inflate(paint_reach(run), paint_reach(run));
+        let mut out: Vec<Rect> = vec![];
+        // The line and the box of the last glyph with ink, and whether that box is in `out` alone.
+        let mut last: Option<(usize, Rect, bool)> = None;
         for g in &self.glyphs {
-            let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
-            let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            for ink in [outlined(g), image, colour].into_iter().flatten() {
+            let Some(ink) = glyph_ink(g).reduce(|a, b| a.union(b)).map(|ink| painted(g.run, ink)) else { continue };
+            last = Some(match (last, out.last_mut()) {
+                (Some((line, before, alone)), Some(open)) if line == g.line => {
+                    if alone || !self.on_path {
+                        *open = open.union(ink);
+                    } else {
+                        out.push(before.union(ink));
+                    }
+                    (g.line, ink, false)
+                }
+                _ => {
+                    out.push(ink);
+                    (g.line, ink, true)
+                }
+            });
+        }
+        out.extend(self.ruby.iter().filter_map(|g| Some(painted(g.run, outline_ink(g)?))));
+        out.extend(self.inlines.iter().map(|i| i.bounds));
+        out
+    }
+    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
+        for g in &self.glyphs {
+            for ink in glyph_ink(g) {
                 add(g.run, ink);
             }
         }
         // Ruby is covered by its line's ascent, but its ink can overhang sideways past the line.
         for g in &self.ruby {
-            if let Some(ink) = outlined(g) {
+            if let Some(ink) = outline_ink(g) {
                 add(g.run, ink);
             }
         }
@@ -540,18 +694,20 @@ impl TextLayout {
     /// Snap type to the pixel grid (type-optimized anti-aliasing): move each glyph so its pen
     /// position on the baseline lands on a whole device pixel, given `to_device` (text space →
     /// device pixels). Whole baselines and glyph starts keep small type crisp and evenly spaced.
+    /// Round each coordinate to the nearest integer, with half pixels rounding toward positive
+    /// infinity on both sides of zero.
     /// Only text that is neither rotated nor skewed nor on a path is snapped; returns whether
     /// the layout changed.
     pub fn snap_to_pixels(&mut self, to_device: Affine) -> bool {
-        let [a, b, c, d, _, _] = to_device.as_coeffs();
-        if self.on_path || self.vertical || b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-12 || d.abs() < 1e-12 {
+        if self.on_path || self.vertical || !keeps_rows(to_device) {
             return false;
         }
+        let [a, _, _, d, _, _] = to_device.as_coeffs();
         let mut moved = false;
         let mut shifts = vec![];
         for (gi, g) in self.glyphs.iter_mut().enumerate().filter(|(_, g)| g.angle == 0.0) {
             let p = to_device * g.origin;
-            let shift = Vec2::new((p.x.round() - p.x) / a, (p.y.round() - p.y) / d);
+            let shift = Vec2::new(((p.x + 0.5).floor() - p.x) / a, ((p.y + 0.5).floor() - p.y) / d);
             if shift == Vec2::ZERO {
                 continue;
             }
@@ -574,6 +730,18 @@ impl TextLayout {
     }
 }
 
+/// Can [`TextLayout::snap_to_pixels`] move the glyphs of `t`, given `to_device`? Not on a path, in
+/// vertical type, or in type that `to_device` turns or skews.
+pub fn snaps_to_pixels(t: &TextObject, to_device: Affine) -> bool {
+    !t.vertical && !matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }) && keeps_rows(to_device)
+}
+
+/// Does `xf` map rows to rows and columns to columns, without a turn or skew?
+fn keeps_rows(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    b.abs() <= 1e-9 && c.abs() <= 1e-9 && a.abs() >= 1e-12 && d.abs() >= 1e-12
+}
+
 fn dir(angle: f64) -> Vec2 {
     Vec2::new(angle.cos(), angle.sin())
 }
@@ -594,16 +762,39 @@ fn cluster_extent(layout: &TextLayout, glyphs: &[PositionedGlyph], i: usize) -> 
     (left.is_finite() && right.is_finite()).then_some((left, right))
 }
 
+/// One end of the cluster of `glyphs[i]` in horizontal type on a path: the point on the glyphs'
+/// baseline and its direction there, at the end nearer the path's end when `far`, else at the one
+/// nearer its start. Glyphs without an advance (marks) don't measure the cluster while another one
+/// does. An end can lie past the path's: a glyph is set by its middle.
+fn path_cluster_end(glyphs: &[PositionedGlyph], i: usize, far: bool) -> Option<(Point, f64)> {
+    let g = glyphs.get(i)?;
+    let same = |o: &&PositionedGlyph| o.byte == g.byte && o.len == g.len;
+    let before = glyphs.get(..i)?.iter().rev().take_while(same).count();
+    let after = glyphs.get(i..)?.iter().take_while(same).count();
+    let mut wide = glyphs.get(i - before..i + after)?.iter().filter(|o| o.advance > 1e-9);
+    let end = if far { wide.next_back() } else { wide.next() }.unwrap_or(g);
+    Some((end.origin + dir(end.angle) * if far { end.advance } else { 0.0 }, end.angle))
+}
+
 /// Caret for byte offset `byte`, as a (top, bottom) segment in text space. In horizontal type, a
-/// cluster drawn with several glyphs is measured whole ([`cluster_extent`]). Inside a ligature the
-/// caret stands at its caret stops ([`PositionedGlyph::carets`]). Next to a character of a warichu
+/// cluster drawn with several glyphs is measured whole ([`cluster_extent`], [`path_cluster_end`]).
+/// Inside a ligature the caret stands at its caret stops ([`PositionedGlyph::carets`]). Next to a character of a warichu
 /// block the caret spans the band of its block line, as its highlight does.
 pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     let Some(line) = layout.lines.get(layout.line_of(byte)) else {
         return (Point::ZERO, Point::ZERO);
     };
     let glyphs = &layout.glyphs[line.glyph_start..line.glyph_end];
-    let (pos, angle, glyph) = if let Some(i) = glyphs.iter().position(|g| g.byte <= byte && g.byte + g.len > byte) {
+    // On a path, the leading end of a character's whole cluster.
+    let leading = |i: usize| {
+        let g = glyphs.get(i).filter(|g| layout.on_path && !layout.vertical && g.byte == byte && g.carets.is_empty())?;
+        let (pos, angle) = path_cluster_end(glyphs, i, g.rtl)?;
+        Some((pos, angle, Some(g)))
+    };
+    let at = glyphs.iter().position(|g| g.byte <= byte && g.byte + g.len > byte);
+    let (pos, angle, glyph) = if let Some(found) = at.and_then(leading) {
+        found
+    } else if let Some(i) = at {
         let g = &glyphs[i];
         let (origin, advance) = match cluster_extent(layout, glyphs, i) {
             Some((left, right)) => (Point::new(left, g.origin.y), right - left),
@@ -628,8 +819,63 @@ pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     (pos + up * line.ascent, pos - up * line.descent)
 }
 
-/// Byte offset nearest to the text-space point `p` (for clicking/dragging with the Type tool).
+/// At a bidirectional run boundary in horizontal type, on a path too, the logical insertion offset has two
+/// physical positions.
+/// Returns the alternate segment at the preceding cluster's trailing edge, and the direction of the
+/// primary caret (the following cluster). Ordinary caret hit testing and navigation keep using
+/// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret,
+/// nor has a boundary next to a letter hidden before the start of its path.
+/// On a path the segment is turned along the path at the preceding cluster.
+pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Point, Point, bool)> {
+    if layout.vertical {
+        return None;
+    }
+    let line = layout.lines.get(layout.line_of(byte))?;
+    let glyphs = &layout.glyphs[line.glyph_start..line.glyph_end];
+    let after = glyphs.iter().find(|g| g.len > 0 && g.byte == byte)?;
+    let before_index = glyphs.iter().position(|g| g.len > 0 && g.byte + g.len == byte)?;
+    let before = &glyphs[before_index];
+    if after.rtl == before.rtl || after.warichu.is_some() || before.warichu.is_some() {
+        return None;
+    }
+    // A letter hidden before the start of an open path has no edge to stand at.
+    let shown = |of: &PositionedGlyph| glyphs.iter().any(|g| g.byte == of.byte && g.len == of.len && !g.off_path);
+    if !shown(after) || !shown(before) {
+        return None;
+    }
+    let (pos, angle) = if layout.on_path {
+        path_cluster_end(glyphs, before_index, !before.rtl)?
+    } else {
+        let (left, right) = cluster_extent(layout, glyphs, before_index)?;
+        (Point::new(left, before.origin.y) + dir(before.angle) * if before.rtl { 0.0 } else { right - left }, before.angle)
+    };
+    let d = dir(angle);
+    let up = Vec2::new(d.y, -d.x);
+    let top = pos + up * line.ascent;
+    let bottom = pos - up * line.descent;
+    let primary = caret_position(layout, byte);
+    // On a path, marks at different angles can share one end only.
+    if (primary.0 - top).hypot2() < 1e-12 && (primary.1 - bottom).hypot2() < 1e-12 {
+        return None;
+    }
+    Some((top, bottom, after.rtl))
+}
+
+/// Byte offset nearest to the text-space point `p`, without regard to character strokes
+/// ([`hit_byte_of`]).
 pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
+    hit_byte_with(layout, p, |_| 0.0)
+}
+
+/// Byte offset nearest to the text-space point `p` in `t`, laid out as `layout` (for clicking and
+/// dragging with the Type tool). Where lines overlap, a letter's stroke, or its fill when that is a
+/// gradient reaching past its outline, counts as the letter.
+pub fn hit_byte_of(t: &TextObject, layout: &TextLayout, p: Point) -> usize {
+    hit_byte_with(layout, p, |run| t.runs.get(run).map_or(0.0, |r| r.style.stroke_outset().max(r.style.fill.contour_outset())))
+}
+
+/// [`hit_byte`], with `paint_reach` the distance the paint of a run's characters reaches past them.
+fn hit_byte_with(layout: &TextLayout, p: Point, paint_reach: impl Fn(usize) -> f64) -> usize {
     if layout.on_path {
         // The distance from `p` to a glyph's middle, or to one of its inner ligature caret stops
         // when that is nearer (a stop can lie past the glyph's advance).
@@ -684,13 +930,66 @@ pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
         // Vertical distance first (to 1/100 pt), then the nearest column.
         ((dy * 100.0).round(), dx)
     };
-    let Some(li) = (0..layout.lines.len()).min_by(|&a, &b| {
-        let (da, db) = (dist(&layout.lines[a]), dist(&layout.lines[b]));
-        da.0.total_cmp(&db.0).then(da.1.total_cmp(&db.1))
-    }) else {
-        return 0;
+    // With a tight leading the bands of lines overlap: a click on a letter goes to its line, and one
+    // between the letters of a line (on a space) to that line, before the nearest band.
+    let lines = layout.lines.iter().enumerate().map(|(li, l)| (li, line_ink_at(layout, li, p, &paint_reach), dist(l)));
+    let nearest = lines.min_by(|(_, ink_a, a), (_, ink_b, b)| ink_a.cmp(ink_b).then(a.0.total_cmp(&b.0)).then(a.1.total_cmp(&b.1)));
+    nearest.map_or(0, |(li, ..)| byte_near(layout, li, p.x, Some(p.y)))
+}
+
+/// What of a line's letters a point is on, nearest first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LineInk {
+    /// A letter, a ruby letter or an inline graphic.
+    Letter,
+    /// Between two of these, or on the spaces before the first, at the height of one beside the point.
+    Between,
+    Outside,
+}
+
+/// Where `p` (inline/block coordinates, [`TextLayout::logical_point`]) lies on line `li` of type that
+/// is not on a path. A letter counts between the top and the bottom of its ink, and across its ink
+/// and its advance, grown by how far the paint of its run reaches past it (`paint_reach`).
+fn line_ink_at(layout: &TextLayout, li: usize, p: Point, paint_reach: &impl Fn(usize) -> f64) -> LineInk {
+    let Some(line) = layout.lines.get(li) else { return LineInk::Outside };
+    let to_logical = |r: Rect| if layout.vertical { layout.line_xf.inverse().transform_rect_bbox(r) } else { r };
+    let letter = |g: &PositionedGlyph| {
+        let reach = paint_reach(g.run);
+        // The box of the outline's points holds the outline: one wholly above or below `p` needs no
+        // closer measure.
+        let points = (!g.outline.elements().is_empty()).then(|| to_logical(g.outline.control_box()));
+        let clear = |b: &Rect| p.y < b.y0 - reach || p.y > b.y1 + reach;
+        let plain = g.image.is_none() && g.colour.is_none();
+        let ink = match points.filter(clear) {
+            Some(b) if plain => b,
+            _ => glyph_ink(g).map(to_logical).reduce(|a, b| a.union(b))?,
+        };
+        let x = layout.logical_point(g.origin).x;
+        let (left, right) = (x.min(x + g.advance), x.max(x + g.advance));
+        Some(Rect::new(ink.x0.min(left), ink.y0, ink.x1.max(right), ink.y1).inflate(reach, reach))
     };
-    byte_near(layout, li, p.x, Some(p.y))
+    if layout.ruby.iter().filter(|g| g.line == li).filter_map(letter).any(|ink| ink.contains(p)) {
+        return LineInk::Letter;
+    }
+    let range = line.glyph_start..line.glyph_end;
+    let letters = layout.glyphs[range.clone()].iter().filter_map(letter);
+    let inlines = layout.inlines.iter().filter(|i| range.contains(&i.glyph)).map(|i| to_logical(i.bounds));
+    // The letters nearest `p` on its left and on its right, and whether one lies above or below it.
+    let (mut left, mut right, mut over): (Option<Rect>, Option<Rect>, bool) = (None, None, false);
+    for ink in letters.chain(inlines) {
+        if ink.contains(p) {
+            return LineInk::Letter;
+        }
+        if ink.x1 <= p.x {
+            left = left.filter(|l| l.x1 >= ink.x1).or(Some(ink));
+        } else if ink.x0 >= p.x {
+            right = right.filter(|r| r.x0 <= ink.x0).or(Some(ink));
+        } else {
+            over = true;
+        }
+    }
+    let beside = [left, right].into_iter().flatten().any(|ink| (ink.y0..=ink.y1).contains(&p.y));
+    if beside && !over && (line.x0..=line.x1).contains(&p.x) { LineInk::Between } else { LineInk::Outside }
 }
 
 /// Byte offset nearest to `x` on line `li`.
@@ -1054,7 +1353,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
 /// Does paragraph `text` run right to left: its `direction`, else (None) from its first strong
 /// character (numbers and punctuation don't count)?
 pub fn paragraph_is_rtl(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> bool {
-    layout::is_rtl(layout::para_bidi(text, direction).as_ref())
+    layout::is_rtl(layout::para_bidi(text, direction).as_ref(), direction)
 }
 
 /// Is the character at byte `at` of paragraph `text` set right to left: its bidi level is odd, with
@@ -1086,6 +1385,9 @@ pub fn line_metrics(data: &[u8], index: u32) -> Option<(f32, f32, f32, f32)> {
     Some((f32::from(m.units_per_em.max(1)), m.ascent, m.descent, m.leading))
 }
 
+#[cfg(test)]
+#[path = "../build/language_names.rs"]
+mod language_names_build;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

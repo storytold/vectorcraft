@@ -115,9 +115,10 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("xml", "var x = new XML(s);", "var x = new Xml(s);"),
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
     ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
+    ("xmp", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
     ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
-    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
-    ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
+    ("xmp", "var d = new XMPDateTime();", "var d = new Date();"),
+    ("xmp", "XMPUtils.composeArrayItemPath(ns, 'a', 1);", "Utils.composeArrayItemPath(ns, 'a', 1);"),
 ];
 
 #[test]
@@ -214,7 +215,8 @@ fn the_dollar_objects_localize_property_is_not_the_global_localize_function() {
 #[test]
 fn features_are_listed_in_alphabetical_order_of_their_ids() {
     let ids: Vec<&str> = FeatureId::ALL.iter().map(|f| f.id()).collect();
-    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    assert!(ids.len() > 1 && ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    // test-lint: allow all-unguarded ids, asserted above, holds one id for each entry
     assert!(FeatureId::ALL.windows(2).all(|w| w[0] < w[1]), "the enum is declared in the order of its ids");
 }
 
@@ -309,6 +311,24 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
     assert_eq!(includes, [("lib/a.jsxinc", 3, IncludeStatus::NotRead)]);
     assert_eq!(problems(&r), [("unknownDirective", Some(8), Some("#pragma")), ("unknownDirective", Some(9), Some("#!"))]);
     assert_eq!(r.needs, [Need::Language], "VectorCraft runs #targetengine");
+}
+
+#[test]
+fn the_engine_line_is_a_directive_the_language_has() {
+    let r = report("#engine library\nvar a = 1;\n");
+    let directives: Vec<_> = r.directives.iter().map(|d| (d.name, d.value.as_str(), d.line, d.form)).collect();
+    assert_eq!(directives, [("engine", "library", 1, "#")]);
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    assert_eq!(feature(&r, "directive.other").map(|f| f.lines.clone()), Some(vec![1]));
+    assert_eq!(r.needs, [Need::Language]);
+    // A comment whose first word only starts with the name is a comment, as in a run.
+    let r = report("//@engine_version 2\n//@engine2\n//@target_app\nvar a = 1;\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    // A class's private member with the name is not a preprocessor line.
+    let r = report("class Car {\n  #engine = 1;\n}\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert_eq!(problems(&r), [("newerSyntax", Some(1), Some("class")), ("newerSyntax", Some(2), Some("#engine"))]);
 }
 
 #[test]
@@ -534,6 +554,7 @@ fn braced_name_escape_reports_later_syntax_and_member() {
     ] {
         let r = report(src);
         assert!(r.members.iter().all(|m| !m.name.starts_with("app")), "{src:?}: {:?}", r.members);
+        // test-lint: allow all-unguarded a source with no name to report may have no problems at all
         assert!(r.problems.iter().all(|p| p.detail.as_deref().is_none_or(|d| !d.starts_with("\\u{"))), "{src:?}: {:?}", r.problems);
     }
     // In an included file, the report names the file.
@@ -686,6 +707,27 @@ fn export_variables_in_brackets_writes_a_file() {
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
+}
+
+/// A document's `exportPerspectiveGridPreset` writes the file it is given, called directly or by its
+/// name in brackets, and an object of the script's own that defines the method writes nothing.
+/// `importPerspectiveGridPreset` adds to the saved presets, which are kept with the preferences.
+#[test]
+fn perspective_grid_preset_files_reach_outside_the_document() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "app.activeDocument.importPerspectiveGridPreset(f, 'Street');\n",
+        "app.activeDocument.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['exportPerspectiveGridPreset'](f);\n",
+        "var local = {exportPerspectiveGridPreset: function () {}};\n",
+        "local.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['importPerspectiveGridPreset'](f);\n",
+        "var n = app.activeDocument.importPerspectiveGridPreset;\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2, 7][..]));
+    let outside: Vec<_> = r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect();
+    assert_eq!(outside, [("filesWritten", &[3, 4][..]), ("preferences", &[2, 7][..])]);
 }
 
 /// A document's `exportForScreens` writes files into the folder it is given, called directly or by
@@ -979,6 +1021,52 @@ fn a_changed_or_shared_own_save_as_writes_a_file() {
     // before the computed key included.
     let r = report("var f = new File(p);\nvar c = {saveAs: function () {}};\nc.saveAs(f);\nc[k] = w;\nc.saveAs(f);\n");
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 5][..]));
+}
+
+/// A `var` without a value that names the variable again leaves its value as it is (ECMA-262 3rd
+/// edition, section 10.1.3), so its `saveAs` stays the script's own, first, last or in the middle of
+/// the statement, and in a loop. A `for … in` that names it gives it another value, a use as a value
+/// in a call or an array may share it, and a function body's own `var` of that name is another
+/// variable: their calls write a file.
+#[test]
+fn a_var_without_a_value_keeps_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = {saveAs: function () {}}; var b = {saveAs: function () {}}; var c = {saveAs: function () {}};\n",
+        "var d = {saveAs: function () {}}; var e = {saveAs: function () {}}; var g = {saveAs: function () {}};\n",
+        "var a;\n",
+        "a.saveAs(f);\n",
+        "var x = 1, b, y;\n",
+        "b.saveAs(f);\n",
+        "var y = 2, a;\n",
+        "a.saveAs(f);\n",
+        "var z = 3, b\n",
+        "b.saveAs(f);\n",
+        "while (again()) { g.saveAs(f); var g; }\n",
+        "for (var c in o) {}\n",
+        "c.saveAs(f);\n",
+        "function h() { var b; b.saveAs(f); }\n",
+        "var u = use(1, d);\n",
+        "d.saveAs(f);\n",
+        "var v = [1, e];\n",
+        "e.saveAs(f);\n",
+        "use(a);\n",
+        "a.saveAs(f);\n",
+        "var k = {saveAs: function () {}};\n",
+        "configure(options.var, k, 0);\n",
+        "k.saveAs(f);\n",
+        "var m = {saveAs: function () {}};\n",
+        "o.var\n",
+        "m;\n",
+        "m.saveAs(f);\n",
+        "var n = {saveAs: function () {}};\n",
+        "xml.(remember(@var, n, 0));\n",
+        "n.saveAs(f);\n",
+        "var q = {saveAs: function () {}};\n",
+        "var wrapper = {var: 0, q};\n",
+        "q.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[14, 15, 17, 19, 21, 24, 28, 31, 34][..]));
 }
 
 /// A variable assigned in a loop may hold a document when a later iteration calls its `saveAs`,
@@ -2615,7 +2703,9 @@ fn a_value_in_grouping_parentheses_is_what_the_name_holds() {
         "sel.length;\n",
     )
     .to_string();
-    let r = report(&(src + &deep));
+    // A small stack: following the parentheses once per level would overflow it.
+    let checked = std::thread::Builder::new().stack_size(256 << 10).spawn(move || report(&(src + &deep)));
+    let r = checked.unwrap().join().unwrap();
     let (lines, members) = written_lines_and_members(&r);
     assert_eq!(lines, [2, 4, 8, 9, 11, 12, 13, 17]);
     assert_eq!(members, ["app.activeDocument", "app.activeDocument.acmeLayers", "selection", "selection.length"]);

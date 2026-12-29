@@ -1,6 +1,7 @@
 //! Typography tests: rich-text editing, caret navigation, selection, area flow, composer,
 //! hyphenation, OpenType features, area type options.
 
+use super::{LOREM, point};
 use crate::*;
 use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
@@ -206,10 +207,10 @@ fn optical_pair_after_separate_combining_mark_uses_base_outline() {
         }
         layout(db(), &TextObject::point(Point::ZERO, text, style)).glyphs.iter().map(|g| (g.byte, g.advance)).collect::<Vec<_>>()
     };
-    let plain = advances("II", false);
-    let plain_zero = advances("II", true);
-    let accented = advances("I\u{30d}I", false);
-    let accented_zero = advances("I\u{30d}I", true);
+    let plain = advances("To", false);
+    let plain_zero = advances("To", true);
+    let accented = advances("T\u{30d}o", false);
+    let accented_zero = advances("T\u{30d}o", true);
     assert_eq!(accented.len(), 3, "the accent has its own glyph");
     assert_eq!(accented[0].0, accented[1].0, "the base and mark share a cluster");
     assert!((accented[0].1 - accented_zero[0].1).abs() < 0.01, "the base keeps its advance");
@@ -245,6 +246,33 @@ fn optical_pair_after_rtl_separate_mark_uses_base_outline() {
         plain.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>() - plain_zero.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>();
     assert!(plain_correction.abs() > 0.1, "Optical adjusts the unmarked pair");
     assert!((correction - plain_correction).abs() < 0.01, "the marked cluster uses the base outline");
+}
+
+/// Capitals with open sides (the arms of `E`, the bar of `T`, the curves of `S`) keep the font's
+/// spacing under Optical instead of closing almost to touching (#12811), while diagonal capital
+/// pairs still close up.
+#[test]
+fn optical_keeps_open_sided_capitals_at_the_fonts_spacing() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, optical_kerning: true, ..CharStyle::default() };
+    let advances = |text: &str, kerning: Option<f64>| {
+        layout(db(), &TextObject::point(Point::ZERO, text, CharStyle { kerning, ..st.clone() })).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+    };
+    for pair in ["KE", "ER", "RN", "TE", "ES", "ST", "EE", "II"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!((optical[0] - zero[0]).abs() <= 2.0, "{pair} stays within 0.02 em of the font's spacing: {optical:?} {zero:?}");
+    }
+    for pair in ["LT", "FA"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!(optical[0] < zero[0] - 1.0, "{pair} closes up: {optical:?} {zero:?}");
+    }
+    let (optical, zero) = (advances("KERN TEST", None), advances("KERN TEST", Some(0.0)));
+    let (optical_width, zero_width) = (optical.iter().sum::<f64>(), zero.iter().sum::<f64>());
+    assert!(optical_width >= zero_width * 0.99, "KERN TEST is not squeezed: {optical_width} against {zero_width}");
+    let cased =
+        |style: CharStyle| layout(db(), &TextObject::point(Point::ZERO, "kern test", style)).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    assert_eq!(cased(CharStyle { all_caps: true, ..st.clone() }), optical, "All Caps spaces its capitals as typed capitals");
+    let full_size = CharStyle { small_caps: Some(100.0), ..st.clone() };
+    assert_eq!(cased(full_size), optical, "Small Caps at full size spaces its capitals as typed capitals");
 }
 
 /// Optical spaces pairs by the face's own stem spacing (#5336): straight pairs like `nn` keep the
@@ -316,7 +344,7 @@ fn recurring_optical_pairs_have_equal_corrections() {
 #[test]
 fn metrics_pair_survives_transition_to_optical() {
     let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
-    let mut text = TextObject::point(Point::ZERO, "AVV", st);
+    let mut text = TextObject::point(Point::ZERO, "AVl", st);
     let advances = |text: &TextObject| layout(db(), text).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
     let metrics = advances(&text);
     let mut unkerned = text.clone();
@@ -325,11 +353,33 @@ fn metrics_pair_survives_transition_to_optical() {
     edit::style_range(&mut text.runs, 1, 3, |s| s.optical_kerning = true);
     let mixed = advances(&text);
     assert!((mixed[0] - metrics[0]).abs() < 0.01, "the metrics AV pair crosses the mode change");
-    let mut optical = TextObject::point(Point::ZERO, "VV", text.runs[1].style.clone());
+    let mut optical = TextObject::point(Point::ZERO, "Vl", text.runs[1].style.clone());
     let optical_pair = advances(&optical)[0];
     optical.runs[0].style.kerning = Some(0.0);
     assert!((mixed[1] - optical_pair).abs() < 0.01, "the first Optical V keeps its next pair");
     assert!((mixed[1] - advances(&optical)[0]).abs() > 0.1, "Optical corrects the next pair");
+}
+
+/// The pair entering Optical keeps the font's kerning and the pairs after it lose it, also when
+/// the Optical text is only the last two letters: their pair is spaced as it is alone.
+#[test]
+fn last_optical_pair_after_metrics_text_is_spaced_as_it_is_alone() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
+    let advance = |text: &TextObject, at: usize| layout(db(), text).glyphs[at].advance;
+    for text in ["HTo", "AVA"] {
+        let pair = TextObject::point(Point::ZERO, &text[1..], CharStyle { optical_kerning: true, ..st.clone() });
+        let metrics = TextObject::point(Point::ZERO, text, st.clone());
+        let unkerned = TextObject::point(Point::ZERO, text, CharStyle { kerning: Some(0.0), ..st.clone() });
+        assert!((advance(&metrics, 1) - advance(&unkerned, 1)).abs() > 0.1, "{text}: the font kerns the last pair");
+        let mut mixed = metrics.clone();
+        edit::style_range(&mut mixed.runs, 1, 3, |s| s.optical_kerning = true);
+        let (alone, last) = (advance(&pair, 0), advance(&mixed, 1));
+        assert!((last - alone).abs() < 0.01, "{text}: {last} after metrics text, {alone} alone");
+        assert!((advance(&mixed, 0) - advance(&metrics, 0)).abs() < 0.01, "{text}: the pair entering Optical keeps the font's kerning");
+        let mut last_only = metrics.clone();
+        edit::style_range(&mut last_only.runs, 2, 3, |s| s.optical_kerning = true);
+        assert!((advance(&last_only, 1) - advance(&metrics, 1)).abs() < 0.01, "{text}: one Optical letter keeps the font's pair before it");
+    }
 }
 
 #[test]
@@ -505,6 +555,84 @@ fn replace_range_takes_replaced_style_and_normalizes() {
     assert_eq!(runs[0].style.size, 12.0);
 }
 
+/// Type with `text`, its paragraphs' left indents counting up from `first`.
+fn indented(text: &str, first: f64) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle::default());
+    let styles = (0..t.paragraph_count()).map(|i| vectorcraft_doc::ParaStyle { left_indent: first + i as f64, ..Default::default() }).collect();
+    t.set_paragraph_styles(styles);
+    t
+}
+
+#[test]
+fn a_pasted_paragraph_keeps_its_attributes_unless_it_joins_text() {
+    let copied = edit::copy_range(&indented("one\ntwo\nthree", 10.0), 0, 13);
+    // The target's text, the bytes replaced, does its last paragraph go on in the next frame, and
+    // the indents then.
+    for (text, at, continues, want) in [
+        ("", 0..0, false, vec![10.0, 11.0, 12.0]),
+        ("", 0..0, true, vec![10.0, 11.0, 1.0]),
+        ("old", 0..3, false, vec![10.0, 11.0, 12.0]),
+        ("old", 3..3, false, vec![1.0, 11.0, 12.0]),
+        ("old", 0..0, false, vec![10.0, 11.0, 1.0]),
+        ("old", 1..2, false, vec![1.0, 11.0, 1.0]),
+        ("a\nb\nc", 0..4, false, vec![10.0, 11.0, 3.0]),
+        ("a\nb\nc", 1..4, false, vec![1.0, 11.0, 3.0]),
+        ("a\n\nb", 2..2, false, vec![1.0, 10.0, 11.0, 12.0, 3.0]),
+    ] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &copied, continues);
+        let got: Vec<f64> = t.paragraph_styles().iter().map(|p| p.left_indent).collect();
+        assert_eq!(got, want, "{text:?} {at:?} {continues}");
+    }
+    // A word keeps its paragraph's attributes only where no other text is in the paragraph.
+    let word = edit::copy_range(&indented("one\ntwo", 10.0), 4, 6);
+    assert_eq!(word.paras.len(), 1);
+    for (text, at, want) in [("ab", 1..1, 1.0), ("ab", 2..2, 1.0), ("", 0..0, 11.0), ("a\nbc", 0..2, 2.0), ("a\nbc", 1..2, 1.0)] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &word, false);
+        assert_eq!(t.para.left_indent, want, "{text:?} at {at:?}");
+    }
+    // The paragraph after a copied line end is not copied with it.
+    let line = edit::copy_range(&indented("one\ntwo", 10.0), 0, 4);
+    let mut t = indented("", 1.0);
+    edit::paste_range(&mut t, 0, 0, &line, false);
+    assert_eq!(t.paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 1.0]);
+}
+
+#[test]
+fn copied_ruby_goes_where_its_text_is_pasted() {
+    let mut source = TextObject::point(Point::ZERO, "x漢字y", CharStyle::default());
+    source.ruby = vec![vectorcraft_doc::RubySpan::new(1, 7, "かんじ")];
+    assert!(edit::copy_range(&source, 4, 8).ruby.is_empty(), "part of the base text takes no reading");
+    let copied = edit::copy_range(&source, 1, 7);
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    t.ruby = vec![
+        vectorcraft_doc::RubySpan::new(0, 1, "before"),
+        vectorcraft_doc::RubySpan::new(1, 3, "over"),
+        vectorcraft_doc::RubySpan::new(3, 4, "after"),
+    ];
+    edit::paste_range(&mut t, 1, 3, &copied, false);
+    assert_eq!(t.plain_text(), "a漢字d");
+    let ruby: Vec<_> = t.ruby.iter().map(|r| (r.start, r.end, r.text.as_str())).collect();
+    assert_eq!(ruby, [(0, 1, "before"), (1, 7, "かんじ"), (7, 8, "after")]);
+}
+
+#[test]
+fn copies_of_a_storys_frames_join_into_one() {
+    let mut all = vectorcraft_doc::TypeFragment::default();
+    // "two" goes on in the second frame; the third starts a paragraph.
+    for (text, first) in [("", 1.0), ("one\ntw", 10.0), ("o\n", 20.0), ("three", 30.0)] {
+        let mut t = indented(text, first);
+        if text == "three" {
+            t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 5, "3")];
+        }
+        all.append(edit::copy_range(&t, 0, usize::MAX));
+    }
+    assert_eq!(all.text(), "one\ntwo\nthree");
+    assert_eq!(all.paras.iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 11.0, 30.0]);
+    assert_eq!((all.ruby[0].start, all.ruby[0].end), (8, 13));
+}
+
 /// #2119: deleting all of the text with no runs to insert (Backspace over a full selection, an IME
 /// clearing its marked text) keeps the first replaced character's style, not the default one.
 #[test]
@@ -632,6 +760,7 @@ fn text_flow_fills_the_cells_by_columns_or_by_rows() {
         assert_eq!((frame.x0, frame.y0), second, "{flow:?}");
         let line = l.lines.iter().find(|li| li.region == 1).expect("text reaches the second cell");
         assert!(line.x0 >= second.0 - 1e-6 && line.baseline >= second.1, "{flow:?}: {line:?}");
+        // test-lint: allow all-unguarded the line of the second cell found above is one of them
         assert!(l.lines.iter().all(|li| l.lines.iter().all(|m| m.region >= li.region || m.start <= li.start)), "{flow:?}: text runs in cell order");
     }
     // The object's own option lays out the same way.
@@ -768,7 +897,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let unwrapped = layout(db(), &t);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let half = wrapped(Rect::new(150.0, 0.0, 300.0, 200.0).to_path(0.1));
@@ -786,7 +915,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
 fn a_frame_a_wrap_object_covers_overflows_and_a_complex_wrap_shape_is_laid_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let covered = wrapped(Rect::new(-10.0, -10.0, 310.0, 210.0).to_path(0.1));
@@ -957,6 +1086,12 @@ fn indic_language_runs_hyphenate_with_both_composers() {
         ("ml", "കി"),
         ("or", "କି"),
         ("as", "কি"),
+        ("sa", "कि"),
+        ("ne", "कि"),
+        ("kok", "कि"),
+        ("mai", "कि"),
+        ("bho", "कि"),
+        ("ks-Deva", "कि"),
     ] {
         let Some(face) = syllable.chars().next().and_then(|ch| db.face_covering(ch)).filter(|f| syllable.chars().all(|ch| f.covers(ch))) else {
             eprintln!("SKIPPED: indic hyphenation layout {tag}; no installed font covers {syllable}");
@@ -1028,12 +1163,45 @@ fn every_line_composer_balances_ragged_lines() {
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "{justify:?} {direction:?} with burasagari");
         if (justify, direction) == (Justify::Auto, Some(ParaDirection::RightToLeft)) {
             let l = layout(db(), &t);
+            assert_eq!(l.lines.len(), 2);
             assert!(l.lines.iter().all(|li| li.rtl && (li.x1 - w).abs() < 1e-6), "right to left Auto is flush right: {:?}", l.lines);
         }
         // The options override wins over the object's setting.
         let forced = layout_with(db(), &t, &LayoutOptions { composer: Some(Composer::SingleLine), ..Default::default() });
         assert_eq!(line_texts(&t, &forced), greedy);
     }
+}
+
+/// The Balanced composers set ragged lines, the last one too, closer to the same length than
+/// Every-line does, with every line fitting, and in these rectangular frames in as many lines. Justified lines fill the measure
+/// already: they break as Every-line breaks them.
+#[test]
+fn balanced_composer_evens_out_the_line_lengths() {
+    const S: &str = "Destroy all creatures with toughness X or less.";
+    let w = natural_width("Destroy all creatures with toughness X or", 12.0) + 2.0;
+    let spread = |lines: &[String]| {
+        let widths: Vec<f64> = lines.iter().map(|line| natural_width(line.trim_end(), 12.0)).collect();
+        widths.iter().copied().fold(f64::NEG_INFINITY, f64::max) - widths.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    for (text, width) in [(S, w), (COPY, 190.0), (COPY, 310.0)] {
+        for (justify, composer) in [(Justify::Left, Composer::Balanced), (Justify::Center, Composer::StandardBalanced)] {
+            let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
+            t.para.composer = Composer::EveryLine;
+            let every = line_texts(&t, &layout(db(), &t));
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            let balanced = line_texts(&t, &l);
+            assert_eq!(balanced.len(), every.len(), "as many lines: {balanced:?}");
+            assert_eq!(balanced.concat().replace(' ', ""), every.concat().replace(' ', ""), "nothing is lost");
+            assert!(spread(&balanced) < spread(&every), "{width}: {balanced:?} against {every:?}");
+            assert_eq!(l.lines.len(), balanced.len());
+            assert!(l.lines.iter().all(|line| line.x1 - line.x0 <= width + 1e-6), "every line fits");
+        }
+    }
+    let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 190.0, 4000.0), Justify::JustifyLeft);
+    let every = line_texts(&t, &layout(db(), &t));
+    t.para.composer = Composer::Balanced;
+    assert_eq!(line_texts(&t, &layout(db(), &t)), every, "justified");
 }
 
 /// Every-line evens the rag of a long ragged paragraph: the spread of the line ends is no worse
@@ -1113,14 +1281,14 @@ fn each_run_hyphenates_in_its_own_language() {
     let saved_without_one = hyphens(None);
     assert!(saved_without_one > 0, "some words hyphenated");
     assert_eq!(hyphens(Some("en-GB")), saved_without_one);
-    assert_eq!(hyphens(Some("fr")), 0, "French has no break points yet");
+    assert_eq!(hyphens(Some("sv")), 0, "Swedish has no break points");
     assert_eq!(hyphens(Some("ru")), 0, "English words in a Russian run are not hyphenated as English");
     assert_eq!(hyphens(Some("x-from-a-file")), 0, "a tag that isn't known has no hyphenation");
 
-    // both in one paragraph: the English run breaks and the French one doesn't
+    // both in one paragraph: the English run breaks and the Swedish one doesn't
     let mut t = area(&format!("{text} {text}"), style(14.0), frame, Justify::Left);
     t.para.hyphenate = true;
-    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("fr".into()));
+    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("sv".into()));
     let l = layout(db(), &t);
     let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
     assert!(!at.is_empty() && at.iter().all(|b| *b < text.len()), "hyphens only in the English run: {at:?}");
@@ -1130,16 +1298,40 @@ fn each_run_hyphenates_in_its_own_language() {
 /// points with either composer, and not at all with Hyphenate off.
 #[test]
 fn a_russian_run_hyphenates_at_russian_break_points() {
-    let text = "Государственное законодательство регулирует достопримечательности.";
+    breaks_at_the_languages_points("ru-RU", "Государственное законодательство регулирует достопримечательности.");
+}
+
+/// So does a paragraph in each language with bundled patterns, whose long word is wider than the
+/// frame.
+#[test]
+fn bundled_language_runs_hyphenate_with_both_composers() {
+    for (language, text) in [
+        ("fr", "Les mots anticonstitutionnellement longs."),
+        ("es", "Una electroencefalografista internacional."),
+        ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
+        ("da", "En speciallægepraksisplanlægning begynder."),
+        ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+        ("et", "Uus raamatukoguhoidjatele mõeldud."),
+        ("lt", "Tai nebeprisikiškiakopūsteliaujantiesiems skirta."),
+        ("sk", "Pri najneobhospodarovávateľnejšieho poli."),
+        ("sl", "Iz najneprilagodljivejšega kraja."),
+        ("el", "Το ηλεκτροεγκεφαλογράφημα τελείωσε."),
+        ("uk", "Ця електроенцефалографія почалася."),
+    ] {
+        breaks_at_the_languages_points(language, text);
+    }
+}
+
+fn breaks_at_the_languages_points(language: &str, text: &str) {
     let frame = Rect::new(0.0, 0.0, 120.0, 600.0);
-    let st = CharStyle { language: Some("ru-RU".into()), ..style(14.0) };
+    let st = CharStyle { language: Some(language.into()), ..style(14.0) };
     for composer in [Composer::EveryLine, Composer::SingleLine] {
         let mut t = area(text, st.clone(), frame, Justify::JustifyLeft);
         t.para.composer = composer;
         t.para.hyphenate = true;
         let l = layout(db(), &t);
         let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
-        assert!(!at.is_empty(), "{composer:?}: some words hyphenated");
+        assert!(!at.is_empty(), "{language} {composer:?}: some words hyphenated");
         for b in at {
             // The word the hyphen splits, and where in it the line ends.
             let start = text[..b].rfind(' ').map_or(0, |i| i + 1);
@@ -1147,13 +1339,93 @@ fn a_russian_run_hyphenates_at_russian_break_points() {
             let word = &text[start..end];
             let point = text[start..b].chars().count();
             assert!(
-                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some("ru")).contains(&point),
-                "{composer:?}: {word} broken after {point} letters"
+                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some(language)).contains(&point),
+                "{language} {composer:?}: {word} broken after {point} letters"
             );
         }
         t.para.hyphenate = false;
-        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{composer:?}: Hyphenate off");
+        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{language} {composer:?}: Hyphenate off");
     }
+}
+
+/// Justified, hyphenated Greek `text` in a frame as wide as `λέγον-`.
+fn narrow_greek(text: &str, composer: Composer) -> TextObject {
+    let st = CharStyle { language: Some("el".into()), ..style(14.0) };
+    let mut t = area(text, st, Rect::new(0.0, 0.0, natural_width("λέγον-", 14.0) + 1.0, 600.0), Justify::JustifyLeft);
+    t.para.composer = composer;
+    t.para.hyphenate = true;
+    t
+}
+
+/// How many characters of `t` come before its first hyphen.
+fn first_hyphen(t: &TextObject) -> Option<usize> {
+    let at = layout(db(), t).glyphs.iter().find(|g| g.len == 0)?.byte;
+    t.plain_text().get(..at).map(|before| before.chars().count())
+}
+
+/// `λέγοντες`, whose only mark is an acute, breaks as `λέγον-τες` in a paragraph with a polytonic
+/// letter anywhere in its Greek text and as `λέγο-ντες` in any other.
+#[test]
+fn a_greek_paragraph_breaks_its_words_by_one_spelling() {
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        let polytonic = narrow_greek("λέγοντες ἔχοντες", composer);
+        assert_eq!(first_hyphen(&polytonic), Some(5), "{composer:?}: a breathing in the next word");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες έχοντες", composer)), Some(4), "{composer:?}: monotonic");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες\nἔχοντες", composer)), Some(4), "{composer:?}: a breathing in the next paragraph");
+
+        let word = "λέγοντες ".len();
+        let all = polytonic.plain_text().len();
+        // Another size starts another run, which does not change the paragraph's spelling.
+        let mut two_runs = polytonic.clone();
+        edit::style_range(&mut two_runs.runs, word, all, |s| s.size = 13.0);
+        assert_eq!((two_runs.runs.len(), first_hyphen(&two_runs)), (2, Some(5)), "{composer:?}: two runs");
+        // A quotation in another language is no Greek text.
+        let mut quoted = polytonic.clone();
+        edit::style_range(&mut quoted.runs, word, all, |s| s.language = Some("fr".into()));
+        assert_eq!(first_hyphen(&quoted), Some(4), "{composer:?}: tagged French");
+        // A letter and its breathing in two runs.
+        let mut marked = narrow_greek("λέγοντες ε\u{313}χοντες", composer);
+        let mark = word + "ε".len();
+        edit::style_range(&mut marked.runs, mark, mark + "\u{313}".len(), |s| s.tracking = 1.0);
+        assert_eq!((marked.runs.len(), first_hyphen(&marked)), (3, Some(5)), "{composer:?}: the breathing in a run of its own");
+        // Latin between two Greek stretches.
+        let mut mixed = narrow_greek("λέγοντες (vide) ἔχοντες", composer);
+        edit::style_range(&mut mixed.runs, word, word + "(vide) ".len(), |s| s.language = Some("la".into()));
+        assert_eq!((mixed.runs.len(), first_hyphen(&mixed)), (3, Some(5)), "{composer:?}: Greek after another language");
+    }
+}
+
+/// An edit of one word that adds or takes out a paragraph's only polytonic letter changes the breaks
+/// of its other words.
+#[test]
+fn an_edit_changes_the_spelling_of_a_greek_paragraph() {
+    let mut t = narrow_greek("λέγοντες έχοντες", Composer::EveryLine);
+    assert_eq!(first_hyphen(&t), Some(4));
+    let at = "λέγοντες ".len();
+    edit::replace_range(&mut t.runs, at, at + "έ".len(), "ἔ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες ἔχοντες", Some(5)));
+    edit::replace_range(&mut t.runs, at, at + "ἔ".len(), "έ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες έχοντες", Some(4)));
+}
+
+/// A frame of threaded text breaks its first and last paragraphs by the spelling of their parts in
+/// other frames, and the paragraphs between by their own.
+#[test]
+fn a_threaded_frame_takes_the_spelling_of_its_end_paragraphs() {
+    let ends = |text: &str, first: bool, last: bool| {
+        let mut t = narrow_greek(text, Composer::EveryLine);
+        t.polytonic_ends = vectorcraft_doc::PolytonicEnds { first, last };
+        first_hyphen(&t)
+    };
+    assert_eq!(ends("λέγοντες", false, false), Some(4));
+    assert_eq!(ends("λέγοντες", true, false), Some(5));
+    assert_eq!(ends("λέγοντες", false, true), Some(5));
+    // Only the first or the last of two paragraphs has a word that breaks.
+    assert_eq!(ends("λέγοντες\nκαι", false, true), Some(4));
+    assert_eq!(ends("λέγοντες\nκαι", true, false), Some(5));
+    assert_eq!(ends("και\nλέγοντες", true, false), Some(4 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες", false, true), Some(5 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες\nκαι", true, true), Some(4 + "και\n".chars().count()));
 }
 
 #[test]
@@ -1596,7 +1868,7 @@ fn vertical_align_in_a_circle_reflows_and_stays_inside() {
 fn vertical_align_with_text_wrap_flows_again_around_the_object() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 400.0), Justify::Left);
     let obstacle = Rect::new(100.0, 250.0, 200.0, 330.0).to_path(0.1);
-    t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
+    t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
     let top = layout(db(), &t);
     let bottom = layout_with(db(), &t, &valign(VerticalAlign::Bottom));
     assert!(!bottom.overflow);
@@ -1747,7 +2019,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
     let unkerned = pens(&TextObject::point(Point::ZERO, "AVAV", CharStyle { kerning: Some(0.0), ..style(40.0) }));
     assert!((plain[0].2 - unkerned[0].2).abs() > 0.1, "the font kerns A and V: {plain:?} {unkerned:?}");
     type Restyle = fn(&mut CharStyle);
-    let restyles: [(&str, Restyle); 10] = [
+    let restyles: [(&str, Restyle); _] = [
         ("fill", |s| s.fill = Default::default()),
         ("stroke", |s| {
             s.stroke = s.fill.clone();
@@ -1759,7 +2031,6 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
         ("character style", |s| s.style_name = Some("Accent".into())),
         ("leading", |s| s.leading = Some(60.0)),
         ("baseline shift", |s| s.baseline_shift = 5.0),
-        ("rotation", |s| s.rotation = 15.0),
         ("character alignment", |s| s.char_align = vectorcraft_doc::CharAlign::EmBoxCenter),
     ];
     for byte in 0..4 {
@@ -1775,13 +2046,10 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
             }
         }
     }
-    // The V keeps its own baseline shift and rotation.
+    // The V keeps its own baseline shift.
     let l = layout(db(), &avav(1, |s| s.baseline_shift = 5.0));
     let y: Vec<f64> = l.glyphs.iter().map(|g| g.xf.as_coeffs()[5]).collect();
     assert!((y[0] - y[1] - 5.0).abs() < 1e-9 && y[0] == y[2] && y[0] == y[3], "{y:?}");
-    let l = layout(db(), &avav(1, |s| s.rotation = 90.0));
-    assert!(l.glyphs[1].xf.as_coeffs()[1].abs() > l.glyphs[1].xf.as_coeffs()[0].abs(), "the V stands rotated: {:?}", l.glyphs[1].xf);
-    assert_eq!(l.glyphs[0].xf.as_coeffs()[1], 0.0, "the A does not");
     // A V with 60 pt leading on the second line sets that line 60 pt below the first.
     let mut t = TextObject::point(Point::ZERO, "AVAV\nAVAV", style(40.0));
     edit::style_range(&mut t.runs, 6, 7, |s| s.leading = Some(60.0));
@@ -1789,10 +2057,206 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
     assert!((l.lines[1].baseline - l.lines[0].baseline - 60.0).abs() < 1e-9, "{:?}", l.lines);
 }
 
-/// Baseline shift moves a rotated character up from its line by the shift, at any rotation, in
-/// point type and on a slanted path, and leaves its neighbors where they are. It turns about its
-/// pen position moved by the shift (`xf * pivot`), and `xf * unturned` still places the shifted
-/// glyph without its rotation.
+#[test]
+fn turned_letters_and_spaces_take_the_projected_cell() {
+    use vectorcraft_doc::{CharPosition, ScriptMetrics};
+    for (src, position) in [
+        ("V", CharPosition::Normal),
+        (" ", CharPosition::Normal),
+        ("ב", CharPosition::Normal),
+        ("V", CharPosition::Superscript(ScriptMetrics { size: 50.0, position: 30.0 })),
+    ] {
+        let st = CharStyle { v_scale: 125.0, position, ..style(40.0) };
+        let (scale, _) = position.scale_shift(st.size);
+        let flat = layout(db(), &point(src, st.clone()));
+        let g = &flat.glyphs[0];
+        let face = db().face_by_id(g.font_id).unwrap();
+        let center = Point::new(face.advance(g.gid) * 0.5, -face.cap_height() * 0.5);
+        assert!((g.xf * g.turn_center).distance(g.xf * center) < 1e-6);
+        for angle in [30.0_f64, 90.0, -20.0] {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let width = (g.advance * cos).abs() + (st.size * scale * st.v_scale / 100.0 * sin).abs();
+            let t = point(src, CharStyle { rotation: angle, ..st.clone() });
+            let turned = layout(db(), &t);
+            let h = &turned.glyphs[0];
+            assert_eq!(h.rtl, src == "ב");
+            assert!((h.advance - width).abs() < 1e-6, "{src:?}, {angle}: {}", h.advance);
+            assert!((h.width - width).abs() < 1e-6, "{src:?}, {angle}: {}", h.width);
+            let expected = Point::new(h.origin.x + width * 0.5, (g.xf * center).y);
+            assert!((h.xf * h.turn_center).distance(expected) < 1e-6);
+            assert!((h.xf * center).distance(expected) < 1e-6, "{src:?}, {angle}: {:?}", h.xf * center);
+            assert!((h.xf * h.pivot).distance(h.xf * Point::ZERO) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn rotated_clusters_use_their_own_advances() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), ..style(40.0) };
+    let flat = layout(db(), &point("AV", st.clone()));
+    let bare = layout(db(), &point("AV", CharStyle { kerning: Some(0.0), ..st.clone() }));
+    assert!((bare.glyphs[0].advance - flat.glyphs[0].advance).abs() > 0.1);
+    let angle = 30.0_f64;
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let projected = |width: f64| (width * cos).abs() + (st.size * sin).abs();
+    let turned = layout(db(), &point("AV", CharStyle { rotation: angle, ..st.clone() }));
+    for (g, u) in turned.glyphs.iter().zip(&bare.glyphs) {
+        assert!((g.advance - projected(u.advance)).abs() < 1e-6);
+    }
+    let one = layout(db(), &avav(1, |s| s.rotation = 90.0));
+    let flat = layout(db(), &avav(1, |_| {}));
+    assert_eq!(one.glyphs[0].advance, flat.glyphs[0].advance);
+    assert_eq!(one.glyphs[0].xf, flat.glyphs[0].xf);
+    assert!((one.glyphs[1].advance - st.size).abs() < 1e-6);
+    assert!(one.glyphs[1].xf.as_coeffs()[1].abs() > one.glyphs[1].xf.as_coeffs()[0].abs());
+    assert!((one.glyphs[2].origin.x - one.glyphs[1].origin.x - st.size).abs() < 1e-6);
+}
+
+/// The font's pair takes 6 pt off the A's advance and moves the V 10 pt left at 100 pt. Both halves
+/// stay before a turned character, and both are off after one.
+#[test]
+fn a_turned_character_keeps_or_drops_both_halves_of_a_pair() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    // The A's advance, and how far the V's turning center is from the middle of its advance.
+    let set = |turned: std::ops::Range<usize>| {
+        let mut t = point("AV", st.clone());
+        edit::style_range(&mut t.runs, turned.start, turned.end, |s| s.rotation = 90.0);
+        let l = layout(&db, &t);
+        assert_eq!(l.glyphs.len(), 2);
+        let v = &l.glyphs[1];
+        (l.glyphs[0].advance, (v.xf * v.turn_center).x - v.origin.x - v.advance * 0.5)
+    };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    for (turned, advance, shift) in [(0..0, own - 6.0, -10.0), (1..2, own - 6.0, -10.0), (0..1, 100.0, 0.0), (0..2, 100.0, 0.0)] {
+        let (a, v) = set(turned.clone());
+        assert!((a - advance).abs() < 1e-6 && (v - shift).abs() < 1e-6, "{turned:?} turned: {a} and {v}");
+    }
+    // Two pairs with the first V turned: the V and the A after it are no pair, and both pairs stay.
+    let mut t = point("AVAV", st.clone());
+    edit::style_range(&mut t.runs, 1, 2, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 4);
+    let drawn = |i: usize| (l.glyphs[i].xf * l.glyphs[i].turn_center).x - l.glyphs[i].origin.x;
+    assert!((l.glyphs[0].advance - own + 6.0).abs() < 1e-6 && (l.glyphs[2].advance - own + 6.0).abs() < 1e-6);
+    assert!((l.glyphs[1].advance - 100.0).abs() < 1e-6 && (drawn(1) - 40.0).abs() < 1e-6, "{}", drawn(1));
+    assert!((drawn(2) - own * 0.5).abs() < 1e-6 && (drawn(3) - l.glyphs[3].advance * 0.5 + 10.0).abs() < 1e-6, "{} {}", drawn(2), drawn(3));
+}
+
+/// Pair kerning stays the same in text with more turned characters than are shaped at once, and a
+/// turned ß set as SS takes no kerning of its own.
+#[test]
+fn many_turned_characters_keep_the_pairs_before_them() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    let mut t = point("", st.clone());
+    let turned = CharStyle { rotation: 90.0, ..st.clone() };
+    t.runs = (0..200).flat_map(|_| [("A", &st), ("V", &turned)]).map(|(c, s)| TextRun { text: c.into(), style: s.clone(), inline: None }).collect();
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 400);
+    let wrong: Vec<usize> = (0..400).filter(|&i| (l.glyphs[i].advance - if i % 2 == 0 { own - 6.0 } else { 100.0 }).abs() > 1e-6).collect();
+    assert_eq!(wrong, [0usize; 0]);
+    let caps = layout(&db, &point("ß", CharStyle { all_caps: true, ..turned }));
+    assert_eq!(caps.glyphs.len(), 2);
+    assert!((caps.glyphs.iter().map(|g| g.advance).sum::<f64>() - 100.0).abs() < 1e-6);
+}
+
+/// A pair that also lifts its second character by 5 pt at 100 pt lifts it when it turns too.
+#[test]
+fn a_turned_character_keeps_the_rise_of_the_pair_before_it() {
+    use crate::test_fonts::{RAISED_PAIR_FAMILY, raised_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(raised_pair_font().unwrap());
+    let st = CharStyle { font_family: RAISED_PAIR_FAMILY.into(), ..style(100.0) };
+    let center = |text: &str, rotation: f64| {
+        let mut t = point(text, st.clone());
+        let v = text.len() - 1;
+        edit::style_range(&mut t.runs, v, v + 1, |s| s.rotation = rotation);
+        let l = layout(&db, &t);
+        let g = l.glyphs.iter().find(|g| g.byte == v).unwrap();
+        (g.xf * g.turn_center).y
+    };
+    let alone = center("V", 0.0);
+    for rotation in [0.0, 90.0] {
+        let y = center("AV", rotation);
+        assert!((y - alone + 5.0).abs() < 1e-6, "{rotation}: {y} against {alone}");
+    }
+}
+
+/// A character whose glyph depends on the next one (`calt`) keeps that glyph when it turns.
+#[test]
+fn a_turned_character_keeps_its_contextual_glyph() {
+    use crate::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(substitutions_in_text_font().unwrap());
+    let glyphs = |text: &str, rotation: f64| {
+        let mut t = point(text, CharStyle { font_family: SUBSTITUTIONS_IN_TEXT_FAMILY.into(), ..style(40.0) });
+        edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = rotation);
+        layout(&db, &t).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>()
+    };
+    let flat = glyphs("ab", 0.0);
+    assert_eq!(flat.len(), 2);
+    assert_ne!(flat[0], glyphs("a", 0.0)[0], "`calt` changes an a before b");
+    assert_eq!(glyphs("ab", 90.0), flat);
+}
+
+/// A width that a feature other than pair kerning sets counts in the turning center of an unturned
+/// character, which stays where it is as the character starts to turn.
+#[test]
+fn the_turning_center_keeps_the_widths_that_features_set() {
+    use crate::test_fonts::{PROPORTIONAL_PAIR_FAMILY, proportional_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(proportional_pair_font().unwrap());
+    let lay = |proportional_metrics: bool, rotation: f64| {
+        let st = CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics, rotation, ..style(100.0) };
+        layout(&db, &point("AV", st))
+    };
+    let (plain, flat, turned) = (lay(false, 0.0), lay(true, 0.0), lay(true, 1e-6));
+    let (g, h) = (&flat.glyphs[0], &turned.glyphs[0]);
+    assert!((plain.glyphs[0].advance - g.advance - 6.0).abs() < 1e-6, "`palt` narrows the A");
+    let center = g.xf * g.turn_center;
+    assert!((center.x - g.origin.x - g.advance * 0.5).abs() < 1e-6, "{center:?}");
+    assert!(center.distance(h.xf * h.turn_center) < 1e-4, "{center:?}");
+    // Turning the A alone leaves out pair kerning, not the 10 pt that `palt` moves the V.
+    let mut t = point("AV", CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics: true, ..style(100.0) });
+    edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 2);
+    assert!(((l.glyphs[1].xf * Point::ZERO).x - l.glyphs[1].origin.x + 10.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_base_and_its_mark_turn_together() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), kerning: Some(0.0), ..style(40.0) };
+    let mut t = point("x\u{301}", st);
+    let flat = layout(db(), &t);
+    assert_eq!(flat.glyphs.len(), 2);
+    assert!(flat.glyphs.iter().all(|g| g.byte == 0 && g.gid != 0));
+    t.runs[0].style.rotation = 30.0;
+    let turned = layout(db(), &t);
+    assert_eq!(turned.glyphs.len(), 2);
+    let rotation = Affine::rotate(-30.0_f64.to_radians());
+    let delta = |lay: &TextLayout| lay.glyphs[1].xf * Point::ZERO - lay.glyphs[0].xf * Point::ZERO;
+    assert!((delta(&turned) - (rotation * (Point::ZERO + delta(&flat)) - Point::ZERO)).hypot() < 1e-6);
+}
+
+#[test]
+fn vertical_characters_keep_their_advance_when_turned() {
+    let mut t = point("AVあ ", style(40.0));
+    t.vertical = true;
+    let flat = layout(db(), &t);
+    t.runs[0].style.rotation = 30.0;
+    let turned = layout(db(), &t);
+    let advances = |l: &TextLayout| l.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    assert_eq!(advances(&flat), advances(&turned));
+}
+
+/// Baseline shift moves the turned cluster across its line.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
     let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
@@ -1818,8 +2282,16 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
                 assert!((pen(&shifted, byte) - pen(&plain, byte)).hypot() < 1e-6, "on a path {on_path}, {rotation}°: byte {byte} moved");
             }
             let g = shifted.glyphs.iter().find(|g| g.byte == 1).unwrap();
-            let turn_at = g.xf * g.pivot;
-            assert!((turn_at - (v.origin + up * 10.0)).hypot() < 1e-6, "on a path {on_path}, {rotation}°: turns about {turn_at:?}");
+            let face = db().face_by_id(g.font_id).unwrap();
+            let em = style(40.0).size / face.units_per_em();
+            let width = face.advance(g.gid) * em;
+            let cap = face.cap_height() * em * 0.5;
+            let axes = Affine::translate(v.origin.to_vec2()) * Affine::rotate(v.angle);
+            let cell = if rotation == 0.0 { width } else { g.advance };
+            let expected =
+                axes * Affine::translate((cell * 0.5, -10.0 - cap)) * Affine::rotate(-rotation.to_radians()) * Point::new(-width * 0.5, cap);
+            let drawn_pen = g.xf * g.pivot;
+            assert!(drawn_pen.distance(expected) < 1e-6, "on a path {on_path}, {rotation}: {drawn_pen:?} vs {expected:?}");
             let unrotated = layout(db(), &{
                 let mut t = avav(1, |s| s.baseline_shift = 10.0);
                 if on_path {
@@ -1828,7 +2300,10 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
                 t
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
-            let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
+            let along = kurbo::Vec2::new(g.angle.cos(), g.angle.sin());
+            let shift = if rotation == 0.0 { 0.0 } else { (g.advance - width) * 0.5 };
+            let expected = Affine::translate(g.origin - u.origin + along * shift) * u.xf;
+            let (a, b) = ((g.xf * g.unturned).as_coeffs(), expected.as_coeffs());
             let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
             assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
             assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
@@ -1851,6 +2326,83 @@ fn tracking_or_kerning_on_one_character_keeps_the_kerning_before_it() {
     assert!((kerned[1].2 - (unkerned[1].2 + 4.0)).abs() < 1e-9, "{kerned:?} {unkerned:?}");
     assert!((kerned[2].1 - (plain[1].1 + unkerned[1].2 + 4.0)).abs() < 1e-9, "{kerned:?}");
     assert_eq!((kerned[2].2, kerned[3].2), (plain[2].2, plain[3].2), "the A and V after it keep their kerning");
+}
+
+/// Checks that tracking on the first or second letter of the "AVAV" in `plain` (one run), just past
+/// the limit at which it drops standard ligatures, changes that letter's advance by the tracking
+/// and no other: the letter keeps the font's kerning on both of its sides.
+fn assert_tracking_past_the_ligature_limits_keeps_kerning(plain: &TextObject) {
+    let advances = |t: &TextObject| {
+        let mut advances: Vec<(usize, f64)> = layout(db(), t).glyphs.iter().map(|g| (g.byte, g.advance)).collect();
+        advances.sort_by_key(|a| a.0);
+        advances
+    };
+    let restyled = |byte: usize, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = plain.clone();
+        edit::style_range(&mut t.runs, byte, byte + 1, restyle);
+        advances(&t)
+    };
+    let kerned = advances(plain);
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    let first = plain.runs[0].text.find("AVAV").unwrap();
+    for byte in [first, first + 1] {
+        assert_ne!(restyled(byte, &|s| s.kerning = Some(0.0)), kerned, "the font kerns the letter at {byte} with the next");
+        for tracking in [tight - 1.0, loose + 1.0] {
+            let tracked = restyled(byte, &|s| s.tracking = tracking);
+            assert_eq!(tracked.len(), kerned.len());
+            for (own, before) in tracked.iter().zip(&kerned) {
+                let added = if own.0 == byte { tracking / 1000.0 * plain.runs[0].style.size } else { 0.0 };
+                assert_eq!(own.0, before.0);
+                assert!((own.1 - before.1 - added).abs() < 1e-9, "tracking {tracking} on byte {byte}: {tracked:?}, untracked {kerned:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning() {
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&TextObject::point(Point::ZERO, "AVAV", style(100.0)));
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_right_to_left() {
+    // A right-to-left override, which sets the letters after it right to left.
+    let t = TextObject::point(Point::ZERO, "\u{202E}AVAV", style(100.0));
+    let letters: Vec<bool> = layout(db(), &t).glyphs.iter().filter(|g| g.byte >= '\u{202E}'.len_utf8()).map(|g| g.rtl).collect();
+    assert_eq!(letters, [true; 4], "the letters are set right to left");
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_in_vertical_type() {
+    let mut t = TextObject::point(Point::ZERO, "AVAV", style(100.0));
+    t.vertical = true;
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_drops_the_ligatures_of_its_own_characters_only() {
+    let serif = CharStyle { font_family: "Source Serif 4".into(), ..style(20.0) };
+    // Each glyph's source byte and length, in "fifi" with `restyle` on the bytes `range`.
+    let set = |range: std::ops::Range<usize>, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = TextObject::point(Point::ZERO, "fifi", serif.clone());
+        edit::style_range(&mut t.runs, range.start, range.end, restyle);
+        layout(db(), &t).glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>()
+    };
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    for tracking in [tight - 1.0, loose + 1.0] {
+        let track = |s: &mut CharStyle| s.tracking = tracking;
+        assert_eq!(set(0..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first fi");
+        assert_eq!(set(2..4, &track), [(0, 2), (2, 1), (3, 1)], "{tracking} on the second fi");
+        assert_eq!(set(0..1, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first f: no ligature across its end");
+        assert_eq!(set(1..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first i: no ligature across its start");
+        let explicit = |s: &mut CharStyle| {
+            s.tracking = tracking;
+            s.features = vec!["liga".into()];
+        };
+        assert_eq!(set(0..2, &explicit), [(0, 2), (2, 2)], "{tracking} on the first fi with ligatures turned on");
+        assert_eq!(set(0..1, &explicit), [(0, 1), (1, 1), (2, 2)], "{tracking} on an f with ligatures turned on: none across its end");
+    }
 }
 
 #[test]
@@ -1887,6 +2439,7 @@ fn manual_kerning_replaces_both_halves_of_the_fonts_pair_after_it() {
     assert_eq!(set("AV", 1..2), [kerned], "manual kerning on the V keeps the A-V pair");
     assert_eq!(set("HAV", 0..1), [kerned], "manual kerning on the H before them keeps the A-V pair");
     assert_eq!(set("AVAV", 1..4), [kerned, unkerned], "manual kerning from the first V on: the second pair is off");
+    assert_eq!(set("HAV", 1..3), [unkerned], "manual kerning on the last two letters turns off their pair");
     assert_eq!(set("AV\u{301}", 1..4), [kerned], "manual kerning on a V with a combining accent keeps the A-V pair");
     // An ß in All Caps is set as SS: with manual kerning on it, the font's S-S pair is off.
     let caps = |manual: std::ops::Range<usize>| {
@@ -2006,10 +2559,12 @@ fn mojikumi_trim_keeps_a_rotated_opening_bracket_on_its_line() {
         t.para.mojikumi = mojikumi;
         layout(db(), &t)
     };
-    for rotation in [0.0, 45.0, 90.0, -90.0] {
+    for rotation in [0.0_f64, 45.0, 90.0, -90.0] {
         let (plain, trimmed) = (lay(rotation, Mojikumi::None), lay(rotation, Mojikumi::LineEndHalf));
         let (a, b) = (&plain.glyphs[0], &trimmed.glyphs[0]);
-        assert!((a.advance - 20.0).abs() < 0.01 && (b.advance - 10.0).abs() < 0.01, "full-width bracket fixture");
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let width = 20.0 * (cos.abs() + sin.abs());
+        assert!((a.advance - width).abs() < 0.01 && (b.advance - (width - 10.0)).abs() < 0.01, "full-width bracket fixture");
         let shift = b.xf * Point::ZERO - a.xf * Point::ZERO;
         assert!((shift.x + 10.0).abs() < 0.01 && shift.y.abs() < 0.01, "{rotation} degrees: {shift:?}");
     }
@@ -2022,6 +2577,7 @@ fn caret_moves_over_whole_clusters() {
     let s = "กน\u{0E49}\u{0E33}e\u{0301}x";
     let stops: Vec<usize> = std::iter::successors(Some(0), |&i| (i < s.len()).then(|| edit::next_cluster(s, i))).collect();
     assert_eq!(stops, [0, 3, 12, 15, 16]);
+    assert_eq!(edit::cluster_starts(s).collect::<Vec<_>>(), [0, 3, 12, 15]);
     let back: Vec<usize> = std::iter::successors(Some(s.len()), |&i| (i > 0).then(|| edit::prev_cluster(s, i))).collect();
     assert_eq!(back, [16, 15, 12, 3, 0]);
     // Inside a cluster (a caret left there by a click), the arrows go to its edges.
@@ -2152,4 +2708,125 @@ fn glyph_forms_draw_the_fonts_east_asian_forms() {
     let ids: Vec<u32> = layout(db(), &t).glyphs.iter().map(|g| g.gid).collect();
     let (plain, traditional) = (gids("亜", GlyphForm::Default), gids("亜", GlyphForm::Traditional));
     assert_eq!(ids, [plain[0], traditional[0], plain[0]]);
+}
+
+/// Ruby moves by the actual replacement length when endpoints split UTF-8 characters.
+#[test]
+fn replace_text_normalizes_offsets_before_moving_ruby() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut t = TextObject::point(Point::ZERO, "漢字", CharStyle::default());
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "kan")];
+        edit::replace_text(&mut t, start, end, "\n", None);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        let ruby = &t.ruby[0];
+        assert_eq!(&t.plain_text()[ruby.start..ruby.end], "漢");
+    }
+}
+
+#[test]
+fn copied_ruby_ignores_invalid_and_partial_base_ranges() {
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    let valid = vectorcraft_doc::RubySpan::new(1, 3, "reading");
+    t.ruby = vec![valid.clone(), vectorcraft_doc::RubySpan::new(0, 2, "partial"), vectorcraft_doc::RubySpan::new(usize::MAX, 0, "invalid")];
+    let fragment = crate::edit::copy_range(&t, 1, 3);
+    assert_eq!(fragment.text(), "bc");
+    assert_eq!(fragment.ruby, [vectorcraft_doc::RubySpan { start: 0, end: 2, ..valid }]);
+    assert!(crate::edit::copy_range(&t, 2, 2).ruby.is_empty());
+}
+
+/// Copying scales the implicit grid, including the stops beyond an explicit stop.
+#[test]
+fn fragment_scaling_keeps_default_tab_positions() {
+    for explicit in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "\tb\tc\td", style(12.0));
+        if explicit {
+            t.para.tabs.push(vectorcraft_doc::TabStop { position: 20.0, align: Default::default(), leader: String::new(), align_on: '.' });
+        }
+        t.xf = Affine::scale(2.0);
+        let f = edit::copy_range(&t, 0, usize::MAX);
+        let shown = t.fragment_to_document(f.clone());
+        let mut pasted = TextObject::point(Point::ZERO, "", style(12.0));
+        pasted.runs = shown.runs.clone();
+        pasted.set_paragraph_styles(shown.paras.clone());
+        let positions = |t: &TextObject| {
+            layout(db(), t).glyphs.iter().filter(|g| g.len > 0 && (g.byte == 1 || g.byte == 3 || g.byte == 5)).map(|g| g.origin.x).collect::<Vec<_>>()
+        };
+        let original = positions(&t);
+        let copied = positions(&pasted);
+        assert_eq!(original.len(), 3);
+        assert_eq!(copied.len(), original.len());
+        for (a, b) in original.iter().zip(&copied) {
+            assert!((a * 2.0 - b).abs() < 1e-6, "{original:?} -> {copied:?}");
+        }
+        // The implicit interval also controls wrapping, not only final tab placement.
+        pasted.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 140.0, 300.0).to_path(0.1)) };
+        let scaled_lines = layout(db(), &pasted).lines.len();
+        pasted.para.default_tab_interval = None;
+        assert!(scaled_lines > layout(db(), &pasted).lines.len(), "the larger implicit grid wraps sooner");
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}
+
+/// #14504: Scale Text Attributes keeps the shape and the place of characters that a Horizontal Scale
+/// would draw another way than the object's stretch does: the stretch stays on the object. Other
+/// characters take it.
+#[test]
+fn scale_text_attributes_keeps_the_shape_of_turned_characters() {
+    let turned = |rotation: f64| CharStyle { rotation, ..style(40.0) };
+    let mut one = point("Rotate AV", style(40.0));
+    edit::style_range(&mut one.runs, 2, 3, |s| s.rotation = 25.0);
+    let optical = CharStyle { optical_kerning: true, ..style(40.0) };
+    let cases = [
+        ("a quarter turn", point("Rotate AV", turned(90.0)), true),
+        ("a slight turn", point("Rotate AV", turned(-30.0)), true),
+        ("one turned letter", one, true),
+        ("in a frame", area(LOREM, CharStyle { size: 14.0, ..turned(30.0) }, Rect::new(0.0, 0.0, 200.0, 300.0), Justify::Left), true),
+        ("optical kerning", point("Office AVATAR To", optical), true),
+        ("upside down", point("Rotate AV", turned(180.0)), false),
+        ("not turned", point("Rotate AV", style(40.0)), false),
+    ];
+    // Two points of each glyph on the page.
+    let on_page = |t: &TextObject| -> Vec<Point> {
+        layout(db(), t).glyphs.iter().flat_map(|g| [Point::ZERO, Point::new(400.0, 700.0)].map(|p| t.xf * (g.xf * p))).collect()
+    };
+    let mut moved = vec![];
+    for (name, t, keeps) in cases {
+        for xf in [
+            Affine::scale_non_uniform(4.0, 2.0),
+            Affine::rotate(0.4) * Affine::skew(0.3, 0.0) * Affine::scale_non_uniform(-0.9, 1.5),
+            Affine::rotate(0.4) * Affine::scale(1.5),
+        ] {
+            let mut t = TextObject { xf, ..t.clone() };
+            let (before, was) = (on_page(&t), t.style_scale().unwrap());
+            assert_eq!(t.try_scale_text_attributes(), Ok(true), "{name}");
+            let after = on_page(&t);
+            assert_eq!(after.len(), before.len(), "{name}");
+            let apart = before.iter().zip(&after).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+            if apart > 1e-6 {
+                moved.push(format!("{name}, stretched {:.2}: {apart:.3} pt", was.horizontal));
+            }
+            let left = t.style_scale().unwrap();
+            let stretch = if keeps { was.horizontal } else { 1.0 };
+            assert!((left.points - 1.0).abs() < 1e-9, "{name}: the even part goes into the size");
+            if (left.horizontal - stretch).abs() > 1e-9 {
+                moved.push(format!("{name}, stretched {:.2}: {:.2} is left on the object", was.horizontal, left.horizontal));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
+
+    // A run without characters draws nothing, so its rotation doesn't count.
+    let mut t = point("Rotate AV", style(40.0));
+    t.runs.push(TextRun::new("", turned(30.0)));
+    t.xf = Affine::scale_non_uniform(2.0, 1.0);
+    let before = on_page(&t);
+    assert_eq!(t.try_scale_text_attributes(), Ok(true));
+    assert_eq!(t.xf, Affine::IDENTITY, "nothing is left on the object");
+    let after = on_page(&t);
+    assert_eq!(after.len(), before.len());
+    assert!(before.iter().zip(&after).all(|(a, b)| a.distance(*b) < 1e-6), "{before:?} became {after:?}");
 }

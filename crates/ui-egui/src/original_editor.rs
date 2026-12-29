@@ -45,9 +45,14 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
     app.original_editor.choice = app.ui.original_editor.clone();
 }
 
+/// Whether the dialog's choice differs from the saved one, so Preferences' Apply has it to save.
+pub(crate) fn changed(app: &VectorcraftApp) -> bool {
+    app.ui.original_editor != app.original_editor.choice
+}
+
 /// Saves the dialog's choice; returns whether it differs from the saved one.
 pub(crate) fn commit(app: &mut VectorcraftApp) -> bool {
-    let changed = app.ui.original_editor != app.original_editor.choice;
+    let changed = changed(app);
     app.ui.original_editor = app.original_editor.choice.clone();
     changed
 }
@@ -248,6 +253,26 @@ mod tests {
         assert!(legacy.original_editor.path.is_none());
     }
 
+    /// A change of the Edit Original app alone, by Choose… or by PhotoCraft, enables Apply, and Apply saves it.
+    #[test]
+    fn an_editor_change_alone_enables_apply() {
+        let (mut app, picker) = app();
+        let mine = editor("apply");
+        assert!(!prefs_dialog::can_apply(&mut app), "nothing to apply at open");
+        choose(&mut app, &picker, Some(&mine)).unwrap();
+        assert!(prefs_dialog::can_apply(&mut app), "Choose… enables Apply");
+        app.take_prefs_changed();
+        prefs_dialog::apply(&mut app).unwrap();
+        assert_eq!(app.ui.original_editor.path.as_deref(), Some(mine.as_str()), "Apply saves the choice");
+        assert!(app.take_prefs_changed(), "Apply asks the host to persist the choice");
+        assert!(!prefs_dialog::can_apply(&mut app), "nothing left to apply");
+        reset(&mut app);
+        assert!(prefs_dialog::can_apply(&mut app), "PhotoCraft enables Apply");
+        prefs_dialog::apply(&mut app).unwrap();
+        assert!(app.ui.original_editor.path.is_none(), "Apply saves PhotoCraft");
+        assert!(!prefs_dialog::can_apply(&mut app), "nothing left to apply");
+    }
+
     #[test]
     fn original_editor_reset_confirmation_preserves_cancel_and_defers_persistence() {
         let (mut app, picker) = app();
@@ -315,17 +340,18 @@ mod tests {
         // The chosen application is gone: only absence falls through.
         app.original_editor.choice.path = Some(std::env::temp_dir().join("vectorcraft-no-such-editor").to_string_lossy().into_owned());
         commit(&mut app);
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
+        let open = |app: &mut VectorcraftApp, path: &str| crate::io::open_original(app, "links.editOriginal", path);
+        open(&mut app, "/Art/a b.png").unwrap();
         app.session.prefs.edit_original_system_defaults = false;
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
-        crate::io::open_original(&mut app, "/Art/plan.emf").unwrap();
+        open(&mut app, "/Art/a b.png").unwrap();
+        open(&mut app, "/Art/plan.emf").unwrap();
         app.services.open_in_photocraft = Some(Box::new(|_| Ok(false)));
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
+        open(&mut app, "/Art/a b.png").unwrap();
         assert_eq!(*calls.borrow(), ["system", "photocraft", "system", "system"]);
         // A chosen file that is not an application is an error, not a fall through.
         app.original_editor.choice.path = Some(not_an_application("routing"));
         commit(&mut app);
-        assert!(crate::io::open_original(&mut app, "/Art/a b.png").is_err());
+        assert!(open(&mut app, "/Art/a b.png").is_err());
     }
 
     #[test]

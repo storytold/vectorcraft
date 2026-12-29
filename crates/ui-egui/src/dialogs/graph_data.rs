@@ -5,7 +5,7 @@
 //! with a click and edited in the entry box above the sheet: Enter writes the text into the cell and
 //! moves down, Tab off the box moves right, Shift with either the other way, and the arrow keys move
 //! between the sheet's cells. Pasting tab- or line-separated text into the sheet fills the cells from
-//! the picked one. Import Data reads a tab-separated text file, Transpose row/column swaps rows and
+//! the picked one. Import Data reads a text file separated by tabs, semicolons or commas, Transpose row/column swaps rows and
 //! columns, Switch x/y swaps a scatter graph's y and x columns, Cell Style sets the number of
 //! decimals the sheet shows and the width of every column, dragging a column's right edge sets that
 //! column's width (in whole digits, 0 to 20, as Cell Style), and Revert reads the graph's data
@@ -28,7 +28,7 @@ use craft::table::ui::{
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _, WrapWidth};
 use craft::ui::dialog::{
     DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
 };
@@ -67,6 +67,10 @@ const DEFAULT_DECIMALS: u64 = 2;
 const DEFAULT_WIDTH: u64 = 7;
 /// A cell's height on the sheet.
 const ROW_H: f32 = 19.0;
+/// A digit's width on the sheet at 100% zoom.
+const DIGIT_W: f32 = 7.0;
+/// The room between a cell's text and each side of its column at 100% zoom.
+const CELL_PAD: f32 = 5.0;
 
 /// Open Graph Data for the selected graph.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
@@ -192,9 +196,11 @@ impl GridModel for SheetModel<'_> {
         CellAt::new(data_rows(self.sheet) as u32, column as u32)
     }
 
-    fn paint_cell(&self, ui: &mut PaintUi<'_>, rect: egui::Rect, cell: CellAt<u32>, _zoom: f32) {
+    fn paint_cell(&self, ui: &mut PaintUi<'_>, rect: egui::Rect, cell: CellAt<u32>, zoom: f32) {
         let text = shown(&self.cell_text(cell), self.sheet.decimals);
-        ui.draw().text(rect, &TextRun::new(text).role(TypeRole::Mono).elide());
+        // A column too narrow for the full padding keeps room for one digit.
+        let pad = (CELL_PAD * zoom).min((rect.width() - DIGIT_W * zoom) / 2.0).max(0.0);
+        ui.draw().text(rect.shrink2(egui::vec2(pad, 0.0)), &TextRun::new(text).role(TypeRole::Mono).size_scale(zoom).elide());
     }
 
     fn cell_text(&self, cell: CellAt<u32>) -> String {
@@ -252,7 +258,7 @@ pub(crate) fn data_from_grid(grid: &Grid) -> Value {
     vectorcraft_engine::cmd::graph_data_from_grid(grid)
 }
 
-/// Text from a file or the clipboard as cells ([`vectorcraft_engine::cmd::graph_grid_from_text`]).
+/// Text from a file as cells ([`vectorcraft_engine::cmd::graph_grid_from_text`]).
 pub(crate) fn grid_from_text(text: &str) -> Grid {
     vectorcraft_engine::cmd::graph_grid_from_text(text)
 }
@@ -333,9 +339,10 @@ fn replace_grid(sheet: &mut Sheet, g: Grid) {
     sheet.grid = g;
 }
 
-/// Paste: text with tabs or line breaks fills the cells from the cell `at`.
+/// Paste: text with tabs or line breaks fills the cells from the cell `at`
+/// ([`vectorcraft_engine::cmd::graph_block_from_text`]).
 fn paste_block(sheet: &mut Sheet, at: (usize, usize), text: &str) {
-    for (r, row) in grid_from_text(text).into_iter().enumerate() {
+    for (r, row) in vectorcraft_engine::cmd::graph_block_from_text(text, at).into_iter().enumerate() {
         for (c, t) in row.into_iter().enumerate() {
             set_cell_at(sheet, at.0 + r, at.1 + c, &t);
         }
@@ -544,12 +551,12 @@ fn set_col_digits(sheet: &mut Sheet, c: usize, n: u64) {
 
 /// A column `n` digits wide, in points on the sheet.
 fn digits_px(n: u64) -> f32 {
-    (n.min(MAX_WIDTH) as f32 * 7.0 + 10.0).max(12.0)
+    (n.min(MAX_WIDTH) as f32 * DIGIT_W + 2.0 * CELL_PAD).max(12.0)
 }
 
 /// The width in digits nearest to `px` points, within Cell Style's 0 to MAX_WIDTH.
 fn px_digits(px: f32) -> u64 {
-    if px.is_finite() { ((px - 10.0) / 7.0).round().clamp(0.0, MAX_WIDTH as f32) as u64 } else { 0 }
+    if px.is_finite() { ((px - 2.0 * CELL_PAD) / DIGIT_W).round().clamp(0.0, MAX_WIDTH as f32) as u64 } else { 0 }
 }
 
 /// A column's edge dragged: the width the drag gives it in whole digits, on every update and at the commit; a
@@ -597,11 +604,39 @@ fn digits(typed: Option<f64>, max: u64) -> Option<u64> {
     typed.filter(|n| n.is_finite()).map(|n| n.round().clamp(0.0, max as f64) as u64)
 }
 
-/// Draws the entry box with the sheet's buttons, Cell Style and the sheet itself.
+/// The Column Width caption and its field, which sets the width of every column.
+fn column_width(ui: &mut egui::Ui, units: &Units, values: &mut Sheet, lines: &mut Lines) {
+    Text::new(tl!("Column Width:")).show(ui);
+    let field = whole(units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
+    let events = &field.edit.events;
+    if events.began() {
+        lines.width_from = Some((values.width, values.widths.clone()));
+    }
+    if let Some(reason) = events.cancel_reason() {
+        // A user rollback restores Cell Style's width and the columns' own widths; other cancels keep the host's values.
+        if let Some((shown, own)) = lines.width_from.take().filter(|_| matches!(reason, CancelReason::Escape | CancelReason::Blur)) {
+            values.width = shown;
+            values.widths = own;
+        }
+    } else {
+        // A value entered with Enter sets every column, also when it is the width shown. Leaving the
+        // field without a new value keeps the columns' own widths.
+        let typed = digits(events.value().copied().flatten(), MAX_WIDTH);
+        if typed.is_some() || field.edit.submitted {
+            set_width(values, typed.unwrap_or_else(|| width(values)));
+        }
+        if events.ended().is_some() {
+            lines.width_from = None;
+        }
+    }
+}
+
+/// Draws the entry box with the sheet's buttons, Cell Style and the sheet itself. The controls above the sheet take more
+/// lines in a window too narrow for them.
 fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
     let Pane { state, entry, lines, actions, scatter, can_import } = pane;
     let units = Env::of(ui).units();
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
         let edit = TextField::new(tl!("Cell Value"), Bind::bound(&mut entry.text)).submits().show(ui);
         if edit.submitted {
             let step = if edit.submit_mods.shift { CellDirection::Up } else { CellDirection::Down };
@@ -628,40 +663,21 @@ fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
         }
     });
     // Cell Style: decimals shown and the columns' width in digits.
-    Row::new().show(ui, |ui, _| {
-        let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
-        if let Some(on) = on {
-            values.decimals = on.then_some(DEFAULT_DECIMALS);
-        }
-        let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
-            .enabled(values.decimals.is_some())
-            .show(ui);
-        if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
-            values.decimals = Some(n);
-        }
-        Text::new(tl!("Column Width:")).show(ui);
-        let field = whole(&units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
-        let events = &field.edit.events;
-        if events.began() {
-            lines.width_from = Some((values.width, values.widths.clone()));
-        }
-        if let Some(reason) = events.cancel_reason() {
-            // A user rollback restores Cell Style's width and the columns' own widths; other cancels keep the host's values.
-            if let Some((shown, own)) = lines.width_from.take().filter(|_| matches!(reason, CancelReason::Escape | CancelReason::Blur)) {
-                values.width = shown;
-                values.widths = own;
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
+        // Each caption and its field go to the next line together.
+        Row::new().show(ui, |ui, _| {
+            let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
+            if let Some(on) = on {
+                values.decimals = on.then_some(DEFAULT_DECIMALS);
             }
-        } else {
-            // A value entered with Enter sets every column, also when it is the width shown. Leaving the
-            // field without a new value keeps the columns' own widths.
-            let typed = digits(events.value().copied().flatten(), MAX_WIDTH);
-            if typed.is_some() || field.edit.submitted {
-                set_width(values, typed.unwrap_or_else(|| width(values)));
+            let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
+                .enabled(values.decimals.is_some())
+                .show(ui);
+            if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
+                values.decimals = Some(n);
             }
-            if events.ended().is_some() {
-                lines.width_from = None;
-            }
-        }
+        });
+        Row::new().show(ui, |ui, _| column_width(ui, &units, values, lines));
     });
     lines.sync(extent(values, active(state)), values);
     let model = SheetModel { sheet: values, rows: &lines.rows, columns: &lines.columns };
@@ -825,6 +841,8 @@ impl StackDialog for GraphDataDialog {
         Some(fields)
     }
 
+    super::batch::sets_all_or_none!(sheet, state, entry, lines.width_from);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejected = |value: &Value| FieldRefusal::Rejects(value).message(field);
         match field {
@@ -834,10 +852,10 @@ impl StackDialog for GraphDataDialog {
                     _ => None,
                 });
                 let at = at.ok_or_else(|| rejected(&value))?;
-                commit_text(&mut self.sheet, &self.entry);
                 if !select(&mut self.state, at) {
                     return Err(rejected(&value));
                 }
+                commit_text(&mut self.sheet, &self.entry);
                 load(&self.sheet, &self.state, &mut self.entry);
             }
             "entry" => self.entry.text = clean(value.as_str().ok_or_else(|| rejected(&value))?),
@@ -920,6 +938,33 @@ mod tests {
         set_field(&app, "grid", json!([[""], ["", "5", "6"]])).unwrap();
         app.run("document.activate", json!({"index": 1})).unwrap();
         (app, id)
+    }
+
+    /// Graph Data on a two by two sheet, with text typed over the selected cell and not entered yet.
+    fn sheet_with_typed_text() -> VectorcraftApp {
+        let (mut app, id) = app_with("1,2\n3,4", "column");
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        open(&mut app).unwrap();
+        set_field(&app, "entry", json!("typed")).unwrap();
+        app
+    }
+
+    /// A refused batch keeps the typed text in the entry box and out of the cells.
+    #[test]
+    fn a_refused_batch_does_not_enter_the_typed_text() {
+        let app = sheet_with_typed_text();
+        let grid = read(&app, |d| d.sheet.grid.clone());
+        crate::dialogs::batch::refused_in::<GraphDataDialog>(&app, &[("sel", json!([1, 1])), ("width", json!("wide"))]);
+        assert_eq!(read(&app, |d| (d.entry.text.clone(), d.sheet.grid.clone())), ("typed".to_owned(), grid));
+    }
+
+    /// A refused selection keeps the typed text out of the cells.
+    #[test]
+    fn a_refused_selection_does_not_enter_the_typed_text() {
+        let app = sheet_with_typed_text();
+        let grid = read(&app, |d| d.sheet.grid.clone());
+        assert!(set_field(&app, "sel", json!([4_294_967_296_u64, 0])).is_err());
+        assert_eq!(read(&app, |d| (d.entry.text.clone(), d.sheet.grid.clone())), ("typed".to_owned(), grid));
     }
 
     #[test]
@@ -1258,6 +1303,11 @@ mod tests {
             paste_block(&mut d.sheet, active(&d.state), "8\t9\n10\t11\n");
             load(&d.sheet, &d.state, &mut d.entry);
             assert_eq!((cell_of(&d.sheet.grid, 1, 1), cell_of(&d.sheet.grid, 2, 2), d.entry.text.clone()), ("8".into(), "11".into(), "8".into()));
+            // Values with a decimal comma get a point, and labels stay as they are, by the cells they go into.
+            paste_block(&mut d.sheet, (1, 1), "1,5;2\n3;4,5\n");
+            assert_eq!((cell_of(&d.sheet.grid, 1, 1), cell_of(&d.sheet.grid, 2, 2)), ("1.5".into(), "4.5".into()));
+            paste_block(&mut d.sheet, (1, 0), "2,5;2\n3,5;4,5\n");
+            assert_eq!((cell_of(&d.sheet.grid, 2, 0), cell_of(&d.sheet.grid, 2, 1)), ("3,5".into(), "4.5".into()));
             replace_grid(&mut d.sheet, vec![]);
         });
         // Revert reads the graph again.
@@ -1419,6 +1469,92 @@ mod tests {
         }
         edit(&app, |d| set_col_digits(&mut d.sheet, 1, 4));
         assert_eq!(read(&app, |d| (col_digits(&d.sheet, 1), col_digits(&d.sheet, 3))), (4, 7), "a drag after it gives that column its own width");
+    }
+
+    /// A cell's text starts past the gridline before it, clear of the selected cell's border and fill handle. A column
+    /// still holds as many digits as Cell Style gives it, and a column of 0 digits still shows one digit whole.
+    #[test]
+    fn cell_text_stands_clear_of_the_gridlines_and_the_selected_cell() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with(",Alpha,Beta\nQ1,1,8", "column");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        let twenty = "12345678901234567890";
+        // The selected cell is the one before Beta's.
+        set_field(&panel.app(), "grid", json!([["", "Alpha", "Beta"], ["Q1", "1234567", "8"], ["Q2", twenty, "9"]])).unwrap();
+        panel.frame();
+        panel.frame();
+        let cell = |panel: &Panel, text: &str| panel.rect_role(text, Role::GRID_CELL);
+        // The run painted in the cell: the entry box paints the picked cell's text too.
+        let run = |panel: &Panel, text: &str| {
+            let cell = cell(panel, text);
+            let runs: Vec<_> = panel.painted(text).into_iter().filter(|run| cell.contains(run.center())).collect();
+            assert_eq!(runs.len(), 1, "{text:?} is painted once in its cell");
+            runs[0]
+        };
+        for text in ["Alpha", "Beta", "Q1", "Q2", "8", "9"] {
+            let (cell, run) = (cell(&panel, text), run(&panel, text));
+            assert!(run.left() >= cell.left() + 4.0, "{text:?} at {run:?} starts inside its cell {cell:?}");
+        }
+        let handle = craft::behavior::PartKey::new("fill_handle");
+        let handle = panel.part_rect_role("Graph Data", Role::GRID, handle).expect("the selected cell has a fill handle");
+        assert_eq!(handle.center(), cell(&panel, "Alpha").right_bottom(), "the handle is on the cell before Beta's");
+        assert!(run(&panel, "Beta").left() > handle.right(), "Beta's text is clear of the fill handle");
+        // A text cut to its column is narrower than the same text in a column with room for it.
+        let width_at = |panel: &mut Panel, width: u64, text: &str| {
+            set_field(&panel.app(), "width", json!(width)).unwrap();
+            panel.frame();
+            panel.frame();
+            run(panel, text).width()
+        };
+        let whole = width_at(&mut panel, MAX_WIDTH, "1234567");
+        assert_eq!(width_at(&mut panel, 7, "1234567"), whole, "a column of 7 digits holds 7");
+        let one = width_at(&mut panel, MAX_WIDTH, "8");
+        assert!((width_at(&mut panel, MAX_WIDTH, twenty) - 20.0 * one).abs() < 1.0, "a column of 20 digits holds 20");
+        assert_eq!(width_at(&mut panel, 0, "8"), one, "a column of 0 digits shows one whole");
+        let (cell, run) = (cell(&panel, "8"), run(&panel, "8"));
+        assert!(run.left() >= cell.left() + 2.0 && run.right() <= cell.right(), "{run:?} lies in its narrow cell {cell:?}");
+    }
+
+    /// Text and padding scale together: fitting values stay whole, while overflowing values stay elided.
+    #[test]
+    fn cell_text_scales_with_the_sheet_zoom() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with(",Series\nQ1,1", "column");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        let digits = "1234567";
+        let overflow = "123456789012345678901234567890";
+        set_field(&panel.app(), "grid", json!([["", "Series"], ["Q1", digits], ["Q2", "8"], ["Q3", overflow]])).unwrap();
+        let mut full_size = None;
+        for zoom in [1.0, 0.5, 2.0] {
+            edit(&panel.app(), |d| d.state.zoom = zoom);
+            for width in [7, 20, 0] {
+                set_field(&panel.app(), "width", json!(width)).unwrap();
+                panel.frame();
+                panel.frame();
+                let cell = panel.rect_role("8", Role::GRID_CELL);
+                let runs: Vec<_> = panel.painted("8").into_iter().filter(|run| cell.contains(run.center())).collect();
+                assert_eq!(runs.len(), 1, "the digit is drawn once at {zoom} zoom and {width} digits");
+                let run = runs[0];
+                let size = *full_size.get_or_insert(run.size());
+                assert!((run.width() - size.x * zoom).abs() < 1.0, "the digit width scales at {zoom}: {run:?}");
+                // Font metrics round to pixels, so the height follows the zoom without being an exact multiple.
+                assert_eq!(run.height().total_cmp(&size.y), zoom.total_cmp(&1.0), "the digit height follows {zoom}: {run:?}");
+                assert!(cell.contains_rect(run), "the digit stays inside its cell at {zoom}: {run:?}, {cell:?}");
+                assert!(!panel.elided("8"), "one digit stays whole even in a zero-digit column at {zoom}");
+                assert_eq!(panel.elided(digits), width == 0, "seven digits fit a seven-digit column at {zoom}");
+                assert!(panel.elided(overflow), "overflow still elides at {zoom}");
+            }
+        }
     }
 
     /// Leaving Number of Decimals or Column Width on text that is not a number cancels the typing: the decimals go back

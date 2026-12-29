@@ -12,6 +12,8 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use super::{fill_of, is_live_paint, matching, same_candidate, same_paint, same_reference, selectable, stroke_of, walk_selectable_in};
 use crate::Session;
 
+include!("../../tests/support/cmd/select/same_tests.rs");
+
 /// `walk_selectable` as it was before it handed each object its parent.
 fn walk_by_id(d: &Document, iso: Option<NodeId>, mut f: impl FnMut(&Node) -> bool) {
     fn inside(n: &Node, f: &mut impl FnMut(&Node) -> bool) {
@@ -75,49 +77,6 @@ fn same_now(d: &Document, iso: Option<NodeId>, refn: &Node, members: bool, live_
     matching(d, iso, |n, parent| same_candidate(n, parent, live_paint, group, members) && eq(n, refn))
 }
 
-#[track_caller]
-fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
-    s.execute(cmd, &p).unwrap_or_else(|e| panic!("`{cmd}` {p} failed: {e}"))
-}
-
-fn id(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap_or_else(|| panic!("no id in {v}")))
-}
-
-fn sel(s: &mut Session, ids: &[NodeId]) {
-    run(s, "select.set", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
-}
-
-/// A 10 × 10 rectangle at (`x`, `y`) filled with `hex`.
-fn rect(s: &mut Session, x: f64, y: f64, hex: &str) -> NodeId {
-    let r = id(&run(s, "shape.rectangle", json!({"x": x, "y": y, "width": 10.0, "height": 10.0})));
-    run(s, "paint.setFill", json!({"ids": [r.0], "color": hex}));
-    r
-}
-
-/// A compound path of three rectangles at `y`, filled with `hex` → the compound path and its
-/// member paths.
-fn compound(s: &mut Session, y: f64, hex: &str) -> (NodeId, Vec<NodeId>) {
-    let members: Vec<NodeId> = [0.0, 20.0, 40.0].map(|x| rect(s, 300.0 + x, y, hex)).into();
-    sel(s, &members);
-    let c = id(&run(s, "object.compoundPath.make", json!({})));
-    run(s, "paint.setFill", json!({"ids": [c.0], "color": hex}));
-    (c, members)
-}
-
-/// A Live Paint group of two overlapping squares at `y`, its left face red, its middle face blue and
-/// its right face red → the group and its faces.
-fn live_paint(s: &mut Session, y: f64) -> (NodeId, Vec<NodeId>) {
-    let a = id(&run(s, "shape.rectangle", json!({"x": 0.0, "y": y, "width": 100.0, "height": 100.0})));
-    let b = id(&run(s, "shape.rectangle", json!({"x": 50.0, "y": y, "width": 100.0, "height": 100.0})));
-    sel(s, &[a, b]);
-    let g = id(&run(s, "livePaint.make", json!({})));
-    let faces = [(25.0, "#ff0000"), (75.0, "#0000ff"), (125.0, "#ff0000")]
-        .map(|(x, hex)| NodeId(run(s, "livePaint.fill", json!({"group": g.0, "point": [x, y + 50.0], "color": hex}))["face"].as_u64().unwrap()))
-        .into();
-    (g, faces)
-}
-
 /// The objects of [`rich`] that tests pick from.
 struct Rich {
     plain: Vec<NodeId>,
@@ -178,6 +137,70 @@ fn isolate(s: &mut Session, iso: Option<NodeId>) {
     }
 }
 
+#[test]
+fn reselect_source_puts_the_saved_row_back_only_on_the_saved_reference() {
+    let mut s = Session::new();
+    let (reference, reversed, _) = red_and_blue_with_strokes(&mut s);
+    sel(&mut s, &[reference, reversed]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert_eq!(last.reference, Some(reference));
+    assert!(last.appearance_item.is_some(), "the red fill row is saved");
+
+    sel(&mut s, &[reference]);
+    run(&mut s, "object.hide", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert_eq!(s.doc().unwrap().selection.objects, [reference, reversed], "the saved objects come back");
+    // The hidden object is still the first subject, but the command now takes its reference from the
+    // other object, whose stack holds the red fill at row 1.
+    assert_eq!(s.appearance_item(), None, "no row of another object's stack becomes active");
+}
+
+#[test]
+fn reselect_source_drops_the_saved_row_when_another_object_now_shows_the_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let blue = rect(&mut s, 10.0, 10.0, "#0000ff");
+    let reference = rect(&mut s, 30.0, 10.0, "#ff0000");
+    rect(&mut s, 50.0, 10.0, "#ff0000");
+    sel(&mut s, &[reference]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert!(last.appearance_item.is_some(), "the red fill row is saved");
+
+    // The compound path takes the blue path's stack, which has a fill and a stroke in the same order.
+    sel(&mut s, &[blue, reference]);
+    run(&mut s, "object.compoundPath.make", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert_eq!(s.appearance_item(), None, "the compound's blue fill is not the saved red fill row");
+}
+
+#[test]
+fn reselect_source_reads_a_type_path_row_from_the_type_path_stack() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let frame = id(&run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})));
+    run(&mut s, "select.typePath", json!({"ids": [frame.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let last = s.doc().unwrap().last_selection_cmd.clone().unwrap();
+    assert!(last.type_paths);
+    assert!(last.appearance_item.is_some(), "the type path's stroke row is saved");
+
+    // Edit the text object's own stack; the type path's stack keeps its fill and stroke.
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.removeItem", json!({"ids": [frame.0], "index": 0}));
+    assert!(super::restore_reselect_source(&mut s, &last).unwrap());
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    assert_eq!(s.appearance_item(), Some(1), "the saved type path stroke row is active again");
+}
+
 /// The walk visits the objects it visited before, in the same order and with the same objects left
 /// out, and hands each the node that `Document::parent_of` names for it.
 #[test]
@@ -206,6 +229,7 @@ fn the_walk_hands_each_object_the_node_that_holds_it() {
     }
     // Every face, member path and the sublayer's art were visited somewhere above.
     let st = s.doc().unwrap();
+    assert_eq!((r.faces.len(), r.members.len()), (3, 3));
     assert!(r.faces.iter().chain(&r.members).all(|f| st.doc.node(*f).is_some()));
     assert!(st.doc.node(r.sublayer).is_some_and(|n| n.is_layer()));
 }
@@ -244,15 +268,24 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
                     assert!(s.execute(cmd, &json!({})).is_err(), "{cmd} from {from:?} isolating {iso:?}");
                     continue;
                 };
-                let refn = refn.clone();
-                let expected = same_by_id(&st.doc, st.isolation, &refn, members, live_paint, eq);
-                assert_eq!(same_now(&st.doc, st.isolation, &refn, members, live_paint, eq), expected, "{cmd} from {from:?} isolating {iso:?}");
+                // These commands used the compound as their reference when its member was
+                // selected outside compound-path isolation.
+                let refn = st
+                    .doc
+                    .parent_of(refn.id)
+                    .filter(|_| !members)
+                    .and_then(|id| st.doc.node(id))
+                    .filter(|n| matches!(n.kind, NodeKind::Compound { .. }))
+                    .unwrap_or(refn);
+                let expected = same_by_id(&st.doc, st.isolation, refn, members, live_paint, eq);
+                assert_eq!(same_now(&st.doc, st.isolation, refn, members, live_paint, eq), expected, "{cmd} from {from:?} isolating {iso:?}");
                 let before = st.selection.objects.clone();
                 let reply = run(&mut s, cmd, json!({}));
                 let st = s.doc().unwrap();
                 assert_eq!(st.selection.objects, expected, "{cmd} from {from:?} isolating {iso:?}");
                 assert_eq!(reply, json!({"count": expected.len()}));
-                assert_eq!(st.last_selection_cmd, Some((cmd.to_string(), json!({}), before)));
+                let recorded = st.last_selection_cmd.as_ref().unwrap();
+                assert_eq!((recorded.command.as_str(), &recorded.params, &recorded.objects), (cmd, &json!({}), &before));
                 checked += 1;
             }
         }
@@ -265,40 +298,11 @@ fn select_same_takes_the_objects_it_took_when_it_looked_up_parents() {
             let st = s.doc().unwrap();
             assert_eq!(st.selection.objects, expected, "select.color {hex} isolating {iso:?}");
             assert_eq!(reply, json!({"count": expected.len()}));
-            assert_eq!(st.last_selection_cmd.as_ref().map(|(c, p, _)| (c.as_str(), p)), Some(("select.color", &p)));
+            assert_eq!(st.last_selection_cmd.as_ref().map(|last| (last.command.as_str(), &last.params)), Some(("select.color", &p)));
         }
     }
     // Most of the references can be selected in some scope.
     assert!(checked > froms.len() * commands.len(), "{checked} checks");
-}
-
-/// In a damaged document that holds an id twice, the parent that decides whether an object is a
-/// member of a compound path or a face of a Live Paint group is the one that holds the object the
-/// walk is at, not the one that holds the id's first place in the tree.
-#[test]
-fn select_same_reads_the_parent_of_the_object_it_is_at() {
-    for in_live_paint in [false, true] {
-        let mut s = Session::new();
-        run(&mut s, "file.new", json!({"width": 800, "height": 600}));
-        let layer = s.doc().unwrap().doc.layers[0].id;
-        let (_, inner) = if in_live_paint { live_paint(&mut s, 300.0) } else { compound(&mut s, 0.0, "#0000ff") };
-        let from = rect(&mut s, 0.0, 0.0, "#ff0000");
-        // A red rectangle above the others that has the id of a face or member path.
-        let mut copy = s.doc().unwrap().doc.node(from).unwrap().clone();
-        copy.id = inner[0];
-        Arc::make_mut(&mut s.doc_mut().unwrap().doc).insert(Some(layer), usize::MAX, copy).unwrap();
-        let mut commands = vec![("select.same.fillColor", json!({})), ("select.same.fillAndStroke", json!({}))];
-        // Select by Color takes the red faces of a Live Paint group too, so it is tried on the
-        // compound path only.
-        if !in_live_paint {
-            commands.push(("select.color", json!({"fill": "#ff0000"})));
-        }
-        for (cmd, p) in commands {
-            sel(&mut s, &[from]);
-            let reply = run(&mut s, cmd, p);
-            assert_eq!(reply["count"], 2, "{cmd}, Live Paint: {in_live_paint}");
-        }
-    }
 }
 
 /// A document of `n` objects on one layer: red and blue rectangles, one in 25 a compound path of

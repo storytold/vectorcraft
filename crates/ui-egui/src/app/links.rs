@@ -8,7 +8,7 @@ impl VectorcraftApp {
     /// Open a link in the browser (Help → Discord, website, GitHub…).
     pub fn open_url(&mut self, url: &str) {
         self.pending_url = Some(url.to_string());
-        self.ui.status = format!("Opened {url}");
+        self.status(format!("Opened {url}"));
         // The next frame's tick opens it: one asked for in a frame needs another.
         if let Some(ctx) = &self.ui_ctx {
             ctx.request_repaint();
@@ -73,10 +73,15 @@ impl VectorcraftApp {
     /// Linked files another app changed while their document is open: every two seconds, and as
     /// soon as the window comes back to the front, stamp the active document's linked files on a
     /// worker thread and act on the changed ones as Preferences › File Handling › Update Links
-    /// says ([`vectorcraft_engine::link_watch`]). No look starts while a dialog is open, so an
-    /// Ask When Modified question never goes unseen.
+    /// says ([`vectorcraft_engine::link_watch`]). Completed scans wait and no new scan starts while a dialog or popup is
+    /// open, so an Ask When Modified question never replaces another confirmation. A panel in an icon column's flyout
+    /// does not count ([`Self::dialog_has_keys`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn tick_link_updates(&mut self, ctx: &egui::Context, now: f64) {
+        // A scan can finish after another confirmation opens. Keep its result until that dialog or popup closes.
+        if self.dialog_has_keys() {
+            return;
+        }
         if let Some(r) = self.session.poll_link_scan() {
             match r {
                 Ok(r) => {
@@ -95,6 +100,7 @@ impl VectorcraftApp {
                     if n("modified") > 0 {
                         self.status(dialogs::missing_links::changed_on_disk_status(n("modified")));
                     }
+                    self.report_link_scan_warnings(&r);
                 }
                 Err(e) => self.status(e.to_string()),
             }
@@ -103,7 +109,8 @@ impl VectorcraftApp {
         let focused = ctx.input(|i| i.focused);
         let was_focused: bool = ctx.data(|d| d.get_temp(focus_key)).unwrap_or(focused);
         ctx.data_mut(|d| d.insert_temp(focus_key, focused));
-        if self.any_dialog_open() || self.session.active().is_none() {
+        // Applying a completed scan can itself open a question.
+        if self.dialog_has_keys() || self.session.active().is_none() {
             return;
         }
         let last: f64 = ctx.data(|d| d.get_temp(last_key)).unwrap_or(f64::NEG_INFINITY);
@@ -135,66 +142,135 @@ impl VectorcraftApp {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((last + 2.0 - now).clamp(0.0, 2.0)));
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn report_link_scan_warnings(&mut self, result: &serde_json::Value) {
+        self.show_background_warnings(crate::io::save::notes_of(result));
+    }
+
+    /// Shows `notes`, warnings that background work found, in the status bar: the first, with
+    /// " (+N)" for the others, and every one in its hover. They replace the earlier notes, except
+    /// the print failures that pending print batches still track, which follow them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_background_warnings(&mut self, mut notes: Vec<String>) {
+        use crate::io::save::show_with_notes;
+        if let Some(first) = notes.first() {
+            let status = match notes.len() - 1 {
+                0 => first.clone(),
+                more => format!("{first} (+{more})"),
+            };
+            // Pending print batches need the tracked failures and their submission counts.
+            // Rebuild indexes after the warnings.
+            let previous = self.ui.status_notes.take().map(|(_, notes)| notes).unwrap_or_default();
+            let tracked = std::mem::take(&mut self.ui.script_print_failure_notes);
+            let kept: std::collections::BTreeMap<_, _> =
+                tracked.iter().filter_map(|(_, index)| previous.get(*index).map(|note| (*index, note.clone()))).collect();
+            let positions: std::collections::BTreeMap<_, _> = kept
+                .into_iter()
+                .map(|(old, note)| {
+                    let index = notes.len();
+                    notes.push(note);
+                    (old, index)
+                })
+                .collect();
+            // Keep arrival order for the print callback's oldest-failure eviction.
+            let tracked = tracked.into_iter().filter_map(|(id, index)| positions.get(&index).map(|index| (id, *index))).collect();
+            show_with_notes(self, status, notes);
+            self.ui.script_print_failure_notes = tracked;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::VectorcraftApp;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    /// An app whose host opens `file:` URLs by recording them in the returned list.
-    fn app_opening_files() -> (VectorcraftApp, Rc<RefCell<Vec<String>>>) {
-        let opened = Rc::new(RefCell::new(Vec::new()));
-        let seen = Rc::clone(&opened);
-        let services = crate::Services {
-            open_file_url: Some(Box::new(move |url: &str| {
-                seen.borrow_mut().push(url.to_owned());
-                Ok(())
-            })),
-            ..Default::default()
-        };
-        (VectorcraftApp::new(vectorcraft_engine::Session::new(), services), opened)
-    }
-
-    /// The URLs the next frame of `app` asked egui to open.
-    fn opened_in_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()));
-        out.textures_delta.clear();
-        out.platform_output
-            .commands
-            .into_iter()
-            .filter_map(|c| match c {
-                egui::OutputCommand::OpenUrl(open) => Some(open.url),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// A file the app wrote opens through the host once, outside egui's links, which the UI
-    /// runtime's link opener would drop; a web link still goes to egui.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_written_file_opens_through_the_host_and_a_web_link_through_egui() {
-        let (mut app, files) = app_opening_files();
-        let ctx = crate::testing::ui_context();
-
-        app.open_url("FILE:///tmp/out.pdf");
-        assert!(opened_in_frame(&mut app, &ctx).is_empty(), "the file URL is not handed to egui");
-        assert_eq!(*files.borrow(), ["FILE:///tmp/out.pdf"], "the host opens the file URL");
-        assert!(opened_in_frame(&mut app, &ctx).is_empty());
-        assert_eq!(files.borrow().len(), 1, "a frame without a request opens nothing again");
-
-        app.open_link("help.discord");
-        assert_eq!(opened_in_frame(&mut app, &ctx), ["https://discord.gg/artcraft"]);
-        assert_eq!(files.borrow().len(), 1, "a web link does not reach the file opener");
-    }
-
-    /// Without the host's file opener (the web build), a `file:` URL goes to egui as before.
-    #[test]
-    fn without_a_file_opener_a_file_url_goes_to_egui() {
+    fn automatic_link_scan_keeps_every_warning_in_status_notes() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = crate::testing::ui_context();
-        app.open_url("file:///tmp/out.svg");
-        assert_eq!(opened_in_frame(&mut app, &ctx), ["file:///tmp/out.svg"]);
+        let warnings = ["one.tif: The plate names changed", "two.tif: The plate names changed"];
+
+        app.report_link_scan_warnings(&serde_json::json!({ "warnings": warnings }));
+
+        assert_eq!(app.ui.status, "one.tif: The plate names changed (+1)");
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), warnings.map(str::to_owned).to_vec())));
+    }
+
+    /// A scan must not consume failures reported after a pending batch was submitted.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_scan_warnings_preserve_pending_print_failures_until_a_later_batch() {
+        struct Spool;
+        impl crate::print::PrintService for Spool {
+            fn printers(&mut self) -> Vec<crate::print::Printer> {
+                Vec::new()
+            }
+            fn print(&mut self, _: &crate::print::PrintJob) -> Result<String, String> {
+                panic!("jobs use the background submission")
+            }
+            fn scripts_may_print(&self) -> bool {
+                true
+            }
+            fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
+                Some(std::sync::Arc::new(|_| Ok("Sent".into())))
+            }
+        }
+        let services = crate::Services { print: Some(Box::new(Spool)), write_shared: Some(std::sync::Arc::new(|_, _| Ok(()))), ..Default::default() };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        crate::print::send_script_prints(&mut app, Vec::new()).unwrap();
+        // These failures arrived after the successful batch was submitted. An unrelated note
+        // separates them, so preserving the old indexes cannot accidentally pass this test.
+        let failures = ["Printing from a script failed: offline", "Printing from a script failed: stopped"].map(str::to_owned);
+        app.ui.script_print_failures = 2;
+        app.ui.script_print_failure_notes = vec![(1, 2), (2, 0)];
+        app.ui.status_notes = Some(("Earlier".into(), vec![failures[1].clone(), "Old note".into(), failures[0].clone()]));
+        let warnings = serde_json::json!({"warnings": ["one.tif: changed", "two.tif: changed"]});
+        for _ in 0..2 {
+            app.report_link_scan_warnings(&warnings);
+            let notes = &app.ui.status_notes.as_ref().unwrap().1;
+            assert_eq!(&notes[..2], &["one.tif: changed", "two.tif: changed"]);
+            assert_eq!(notes.len(), 4, "repeated scans replace earlier warnings");
+            for (id, index) in &app.ui.script_print_failure_notes {
+                assert_eq!(notes[*index], failures[*id as usize - 1]);
+            }
+            assert_eq!(app.ui.script_print_failure_notes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(&notes[2..], &[failures[1].clone(), failures[0].clone()], "the failure display order stays intact");
+        }
+        crate::background::wait_all(&mut app);
+        assert!(failures.contains(&app.ui.status), "a pending success restores the failure");
+        assert_eq!(app.ui.script_print_failure_notes.len(), 2);
+        // A batch submitted after those failures can still clear both, keeping the scan notes.
+        crate::print::send_script_prints(&mut app, Vec::new()).unwrap();
+        crate::background::wait_all(&mut app);
+        assert!(app.ui.script_print_failure_notes.is_empty());
+        assert_eq!(app.ui.status_notes.as_ref().unwrap().1, ["one.tif: changed", "two.tif: changed"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_scan_without_warnings_keeps_the_current_status_and_notes() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("Current");
+        app.ui.status_notes = Some((app.ui.status.clone(), vec!["Detail".into()]));
+        for result in [serde_json::json!({}), serde_json::json!({"warnings": []}), serde_json::json!({"warnings": [null, 7]})] {
+            app.report_link_scan_warnings(&result);
+            assert_eq!(app.ui.status, "Current");
+            assert_eq!(app.ui.status_notes.as_ref().unwrap().1, ["Detail"]);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_scan_warning_discards_missing_failure_slots_and_unrelated_notes() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        for previous in [None, Some(("Earlier".into(), vec!["Old note".into()]))] {
+            app.ui.status_notes = previous;
+            app.ui.script_print_failure_notes = vec![(1, 3)];
+            app.report_link_scan_warnings(&serde_json::json!({"warnings": ["one.tif: changed"]}));
+            assert_eq!(app.ui.status, "one.tif: changed");
+            assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec!["one.tif: changed".into()])));
+            assert!(app.ui.script_print_failure_notes.is_empty());
+        }
     }
 }

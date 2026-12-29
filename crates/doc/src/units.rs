@@ -37,8 +37,7 @@ impl Unit {
         Unit::Feet,
     ];
     /// The units Preferences › Units › East Asian Type offers: all of [`Unit::ALL`], then Q and
-    /// Ha. Only that preference lists Q and Ha; rulers, documents and the other Units
-    /// preferences stay on [`Unit::ALL`].
+    /// Ha. Type also offers Q; rulers, documents and Stroke stay on [`Unit::ALL`].
     pub const EAST_ASIAN: [Unit; 12] = [
         Unit::Points,
         Unit::Picas,
@@ -370,7 +369,7 @@ fn parse_measure(s: &str, default: Unit) -> Option<f64> {
     let plain = |t: &str| t.trim().chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') && t.trim().parse::<f64>().is_ok();
     if let Some((p, pt)) = s.split_once('p')
         && !p.is_empty()
-        && plain(p)
+        && plain(p.trim().strip_prefix('+').unwrap_or(p.trim()))
         && (pt.is_empty() || plain(pt))
         && !s.ends_with("pt")
         && !s.ends_with("px")

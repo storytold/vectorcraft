@@ -8,19 +8,25 @@ mod curvature;
 mod family;
 mod gesture;
 
-use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use std::collections::{HashMap, HashSet};
+
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, CubicBez, PathData, Point, Rect, SubPath, Vec2};
 use craft_pathops as po;
 use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
+use vectorcraft_brush::Variation;
+use vectorcraft_doc::hit::walk_drawn;
 use vectorcraft_doc::{NodeId, NodeKind};
 
-use crate::{Action, PenPose, Tool, ToolContext};
+use crate::direct::Masks;
+use crate::{Action, PenPose, Tool, ToolContext, drawn};
 
 pub use anchor::AnchorTool;
 pub use curvature::{
-    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_remove, curvature_smooth,
+    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow, curvature_remove,
+    curvature_smooth,
 };
-pub use family::FamilyTool;
+pub use family::{FamilyTool, ease_arc_ends};
 pub use gesture::{GestureTool, can_smooth};
 
 /// Colour of tool feedback (Illustrator's selection blue).
@@ -39,8 +45,11 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
 
-/// The coarsest document-space fit for a fixed Eraser cutter, equal to the closest Simplify slider setting.
-pub const ERASER_MAX_FIT_TOLERANCE: f64 = 1.0 / 32.0;
+/// How near (points) the other end of the path it continues a closing `path.freehand` stroke fitted
+/// at `fidelity` ends on that end: four Fidelities, at least 6 pt and at most 400 pt.
+pub fn closing_reach(fidelity: f64) -> f64 {
+    (fidelity * 4.0).clamp(6.0, 400.0)
+}
 
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;
@@ -92,41 +101,94 @@ pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
     (size + variation * (2.0 * pressure.clamp(0.0, 1.0) - 1.0)).max(MIN_BRUSH_SIZE)
 }
 
+/// The status message when a stroke that varies with pressure could not follow the pen because it
+/// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, install the tablet maker's driver, or turn on Windows Ink in the tablet settings";
+
+/// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
+/// every point (`Some(false)`). Clear it when any point
+/// read less (`Some(true)`). Return no action when the release kept no pressure samples (`None`).
+/// The input comes from [`GestureTool::released_light`].
+pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
+    match released_light? {
+        false => Some(Action::Status(NO_PEN_PRESSURE.into())),
+        true => Some(Action::ClearStatus(NO_PEN_PRESSURE.into())),
+    }
+}
+
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 
-/// The modes the Blob Brush's Size takes (`sizeMode`). The Eraser's Size takes every
-/// [`vectorcraft_brush::Variation`].
-pub const BLOB_SIZE_MODES: [vectorcraft_brush::Variation; 3] =
-    [vectorcraft_brush::Variation::Fixed, vectorcraft_brush::Variation::Pressure, vectorcraft_brush::Variation::StylusWheel];
+/// The least half-length, in points, of the short axis of a Blob Brush tip that `path.blob` paints as
+/// the area between neighboring tips. A thinner sliver is below what uniting those areas resolves.
+pub const MIN_HALF_AXIS: f64 = 0.005;
 
-/// A pen's tilt as a lean on the page (each tilt's tangent) and its angle from upright in degrees,
-/// as Pointer Events' tiltX and tiltY convert to an altitude and an azimuth.
-fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {
-    let [x, y] = tilt.map(|d| f64::from(d).to_radians().tan());
+/// A pen's tilt or rotation, in degrees, as a stroke sends it to its command: to a hundredth. The tip
+/// outlines read it so too ([`pen_controls`], [`pen_bearing`]). A bearing and a rotation make a value
+/// jump at 180°, where a hundredth decides between the two ends of its range.
+pub(crate) fn sent_degrees(v: f32) -> f64 {
+    (f64::from(v) * 100.0).round() / 100.0
+}
+
+/// A pen's pressure or wheel (0..1) as a stroke sends it to its command: to a thousandth. The tip
+/// outlines read it so too ([`pen_controls`]).
+pub(crate) fn sent_fraction(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Does `path.blob` paint a stroke as the area between neighboring tips along it, each at least
+/// twice [`MIN_HALF_AXIS`] thick? `modes`: how the tip's angle, roundness and size vary, Fixed for
+/// Random and for what the pen gave no reading of anywhere along the stroke. It does when the
+/// `roundness` (percent), or the angle of a tip that is not round, follows the pen, and when the size
+/// follows the tilt, bearing or rotation. The drag's outlines read the same rule.
+pub fn blob_paints_between_tips([angle, roundness_mode, size]: [Variation; 3], roundness: f64) -> bool {
+    roundness_mode != Variation::Fixed
+        || (angle != Variation::Fixed && roundness < 100.0)
+        || !matches!(size, Variation::Fixed | Variation::Pressure | Variation::StylusWheel)
+}
+
+/// A pen's `tilt` (tiltX and tiltY in degrees) as a lean on the page (each tilt's tangent) and its
+/// angle from upright in degrees, as Pointer Events' tiltX and tiltY convert to an altitude and an
+/// azimuth.
+fn pen_lean(tilt: [f64; 2]) -> ([f64; 2], f64) {
+    let [x, y] = tilt.map(|d| d.to_radians().tan());
     ([x, y], x.hypot(y).atan().to_degrees())
 }
 
-/// Which way pose `q` leans, in degrees counter-clockwise on the page from leaning to the right,
-/// when it leans 1° or more from upright (`path.eraseRegion` keeps the bearing before a pen
-/// nearer upright than that).
-pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
-    let ([x, y], from_upright) = pen_lean(q.tilt?);
-    (from_upright >= 1.0).then(|| (-y).atan2(x).to_degrees())
+/// How far a pen at `tilt` (tiltX and tiltY in degrees) leans from upright, in degrees.
+pub fn tilt_from_upright(tilt: [f64; 2]) -> f64 {
+    pen_lean(tilt).1
 }
 
-/// The 0..1 that each of the Eraser's variation modes Pressure, Tilt, Bearing, Rotation and Stylus
-/// Wheel reads, in that order, from a pen at `pressure` (0..1) held as `pose`, leaning toward
-/// `bearing` (degrees, from [`pen_bearing`]): 0 gives the value less its variation and 1 the value
-/// plus it, as `path.eraseRegion` reads a stroke's points. Tilt reads 1 upright and 0 lying flat;
+/// Which way a pen at `tilt` (tiltX and tiltY in degrees) leans, in degrees counter-clockwise on the
+/// page from leaning to the right (above −180 up to 180), when it leans 1° or more from upright. A
+/// pen nearer upright leans no way in particular: its bearing is the one before it.
+pub fn tilt_bearing(tilt: [f64; 2]) -> Option<f64> {
+    let ([x, y], from_upright) = pen_lean(tilt);
+    // Leaning straight left is 180°, also where `-y` is -0 and `atan2` gives -180°.
+    (from_upright >= 1.0).then(|| craft_geom::normalize_deg((-y).atan2(x).to_degrees()))
+}
+
+/// Which way pose `q` leans ([`tilt_bearing`]), with its tilt as a stroke sends it
+/// ([`sent_degrees`]).
+pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
+    tilt_bearing(q.tilt?.map(sent_degrees))
+}
+
+/// The 0..1 that each of the Blob Brush's and the Eraser's variation modes Pressure, Tilt, Bearing,
+/// Rotation and Stylus Wheel reads, in that order, from a pen at `pressure` (0..1) held as `pose`,
+/// leaning toward `bearing` (degrees, from [`pen_bearing`]): 0 gives the value less its variation and
+/// 1 the value plus it, as `path.blob` and `path.eraseRegion` read a stroke's points. Tilt reads 1
+/// upright and 0 lying flat;
 /// Bearing and Rotation read ½ plus the angle over 360°, the rotation turned counter-clockwise;
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
+/// Every reading is the rounded one a stroke sends ([`sent_fraction`], [`sent_degrees`]).
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
-    let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
-    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-f64::from(r)) / 360.0);
+    let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - tilt_from_upright(t.map(sent_degrees)) / 90.0);
+    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-sent_degrees(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
-    let wheel = pose.and_then(|q| q.wheel).map_or(0.5, f64::from);
-    [pressure, tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
+    let wheel = pose.and_then(|q| q.wheel).map_or(0.5, |w| sent_fraction(f64::from(w)));
+    [sent_fraction(pressure), tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
 }
 
 /// Create a drawing tool by id (None = not one of ours).
@@ -468,25 +530,25 @@ fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
     v
 }
 
-/// Nearest anchor within `tol`: (path, subpath, anchor).
-pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
-    anchor_in(cx, candidate_paths(cx), p, tol)
-}
-
-/// [`hit_anchor`] on the [`anchor_owners`], selected type on a path's path included.
+/// Nearest anchor within `tol` on the [`anchor_owners`], selected type on a path's path included:
+/// (path, subpath, anchor).
 pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     anchor_in(cx, anchor_owners(cx), p, tol)
 }
 
 /// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor). Type on
-/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]).
+/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]). Each
+/// anchor is picked where the canvas draws it ([`crate::drawn`]); one that a clipping mask hides is
+/// passed over ([`Masks`]).
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
+    let masks = Masks::new(cx);
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
+        let Some(pd) = drawn::anchor_path(cx.doc, id) else { continue };
+        let shows = masks.show(id);
         for (si, ai, a) in pd.anchors() {
             let d = a.p.distance(p);
-            if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
+            if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) && shows(a.p) {
                 best = Some(((id, si, ai), d));
             }
         }
@@ -508,17 +570,77 @@ pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<
 }
 
 /// Nearest point within `tol` on a segment of the first of `ids` that passes there: (path,
-/// subpath, segment, t). Type on a path among `ids` offers its path's segments.
+/// subpath, segment, t). Type on a path among `ids` offers its path's segments. Each segment is
+/// picked where the canvas draws it, on the parts of it that no clipping mask hides ([`Masks`]).
 pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
-    for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
-        if let Some((si, seg, t, _, d)) = pd.nearest(p)
-            && d <= tol
-        {
-            return Some((id, si, seg, t));
+    let masks = Masks::new(cx);
+    ids.into_iter().find_map(|id| {
+        let pd = drawn::anchor_path(cx.doc, id)?;
+        masks.nearest_segment(id, &pd, p, tol).map(|(si, seg, t, _)| (id, si, seg, t))
+    })
+}
+
+/// A segment that [`nearest_segment`] found: its path, subpath and index, the place of the nearest
+/// point on it, and the segment where the canvas draws it.
+pub(crate) struct SegmentHit {
+    pub(crate) id: NodeId,
+    pub(crate) subpath: usize,
+    pub(crate) segment: usize,
+    pub(crate) t: f64,
+    pub(crate) curve: CubicBez,
+}
+
+/// The segment of any of the paths `ids` that passes nearest to `p`, within `tol`; of paths at the
+/// same distance, the first of `ids`. Each path is measured where the canvas draws it
+/// ([`crate::drawn`]), on the parts that no clipping mask hides ([`Masks`]). A path whose nearest
+/// point `usable`, given the segment and the point's place on it, turns down is passed over.
+pub(crate) fn nearest_segment(
+    cx: &ToolContext,
+    ids: impl IntoIterator<Item = NodeId>,
+    p: Point,
+    tol: f64,
+    usable: impl Fn(&CubicBez, f64) -> bool,
+) -> Option<SegmentHit> {
+    let masks = Masks::new(cx);
+    let ranks: HashMap<NodeId, usize> = ids.into_iter().enumerate().map(|(rank, id)| (id, rank)).collect();
+    // The nearest hit, with its distance and its path's place among `ids`.
+    let mut best: Option<(SegmentHit, f64, usize)> = None;
+    let mut measure = |id: NodeId, rank: usize, path: &PathData| {
+        // A path whose control points' box, with its edges, lies out of reach holds no point within
+        // reach.
+        let near = |b: Rect| p.x >= b.x0 - tol && p.x <= b.x1 + tol && p.y >= b.y0 - tol && p.y <= b.y1 + tol;
+        if !path.control_bounds().is_some_and(near) {
+            return;
+        }
+        let Some((subpath, segment, t, d)) = masks.nearest_segment(id, path, p, tol) else { return };
+        if best.as_ref().is_some_and(|(_, nearest, first)| (d, rank) >= (*nearest, *first)) {
+            return;
+        }
+        let Some(curve) = path.subpaths.get(subpath).map(|sp| sp.segment(segment)) else { return };
+        if usable(&curve, t) {
+            best = Some((SegmentHit { id, subpath, segment, t, curve }, d, rank));
+        }
+    };
+    // One walk places each blend once, however many of its keys are among `ids`.
+    let mut walked = HashSet::new();
+    walk_drawn(
+        cx.doc,
+        cx.isolation,
+        |n| ranks.contains_key(&n.id),
+        |n, at_drawn, _| {
+            walked.insert(n.id);
+            if let (Some(rank), Some(path)) = (ranks.get(&n.id), at_drawn.path_data()) {
+                measure(n.id, *rank, path);
+            }
+        },
+    );
+    // The walk leaves out a Shaper Group's original shapes, which can be selected.
+    for (id, rank) in ranks.iter().filter(|(id, _)| !walked.contains(*id)) {
+        if let Some(path) = drawn::path(cx.doc, *id) {
+            measure(*id, *rank, &path);
         }
     }
-    None
+    best.map(|(hit, ..)| hit)
 }
 
 /// Add an anchor where [`hit_segment`] or [`segment_in`] found a segment.
@@ -526,7 +648,7 @@ pub(crate) fn insert_anchor((id, si, seg, t): (NodeId, usize, usize, f64)) -> Ac
     Action::Exec("path.insertAnchor".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t}))
 }
 
-/// Delete the anchor [`hit_anchor`] or [`anchor_in`] found.
+/// Delete the anchor [`hit_owner_anchor`] or [`anchor_in`] found.
 pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
     Action::Exec("path.removeAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai}))
 }
@@ -636,6 +758,7 @@ mod tests {
         for degs in [[210.0, 270.0, 330.0], [180.0, 230.0, 340.0], [150.0, 270.0, 30.0], [100.0, 180.0, 280.0]] {
             let pts: Vec<(Point, bool)> = degs.iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
             let sp = curvature_spline(&pts, false);
+            assert_eq!(sp.segment_count(), 2, "{degs:?}");
             let e = off_circle(&sp, c, 100.0);
             assert!(e < 0.01, "{degs:?}: {:.3}% off the circle", e * 100.0);
         }
@@ -690,7 +813,9 @@ mod tests {
         // A U whose chords meet at about 45° still follows its circle.
         let c = pt(300.0, 300.0);
         let pts: Vec<(Point, bool)> = [225.0, 90.0, 315.0].iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
-        assert!(off_circle(&curvature_spline(&pts, false), c, 100.0) < 0.01);
+        let sp = curvature_spline(&pts, false);
+        assert_eq!(sp.segment_count(), 2);
+        assert!(off_circle(&sp, c, 100.0) < 0.01);
     }
 
     /// Two line segments `(a, b)` and `(c, d)` cross.

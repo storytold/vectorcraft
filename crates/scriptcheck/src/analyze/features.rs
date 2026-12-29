@@ -257,7 +257,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             catalog::WINDOW => self.pending = Pending::Window(line),
             catalog::XMP_FILE => self.acc.feature(FeatureId::XmpFile, line),
             _ if catalog::XMP_LANGUAGE.contains(&n) => self.acc.feature(FeatureId::Xmp, line),
-            _ if catalog::XMP.contains(&n) => self.acc.feature(FeatureId::XmpOther, line),
             _ if catalog::XML.contains(&n) => self.acc.feature(FeatureId::Xml, line),
             _ => {}
         }
@@ -433,6 +432,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.outside(OutsideId::FilesWritten, line, None);
             } else if catalog::DOM_FILE_READS.contains(&name.as_str()) && self.app_call("[]()", h3, self.h4) {
                 self.acc.feature(FeatureId::FileRead, line);
+            } else if name == catalog::DOM_PRESET_IMPORT {
+                self.acc.feature(FeatureId::FileRead, line);
+                self.acc.outside(OutsideId::Preferences, line, None);
             }
             // `app['open'](f)` and `app.documents['index'](0)` give a document, as `app.open(f)` and
             // `app.documents.index(0)` do.
@@ -474,6 +476,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);
+            } else if n == catalog::DOM_PRESET_IMPORT {
+                self.acc.feature(FeatureId::FileRead, line);
+                self.acc.outside(OutsideId::Preferences, line, None);
             } else if n == catalog::EXECUTE {
                 self.acc.feature(FeatureId::FileExecute, line);
                 self.acc.outside(OutsideId::FilesOpened, line, None);
@@ -696,13 +701,18 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         // `$.global.local`, `globalThis.local` or `this.local`: `h2` names the global variable `local`.
         let global_member = h2.is_some_and(|s| self.global_member == Some(s.start));
         let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before, None) != 0).map(|s| s.text);
+        // `var local;` names the variable again without a value, which leaves its value as it is
+        // ([`super::sig::ends_bare_declaration`]). A function body that does not have the name yet
+        // makes a new variable of it ([`Analyzer::declaration_without_value`]).
+        let redeclared = self.bare_var && h0.is_some_and(|s| !self.in_catch(s.text));
         let escape = |writer: &dyn Fn(Option<Sig<'s>>, Option<Sig<'s>>) -> Option<&'s str>| -> Option<&'s str> {
             if word(h0, "delete") {
                 // `delete local…`
                 writer(Some(*t), h0)
             } else if let Some(name) = writer(h0, h1) {
-                // `local` followed by anything but a member, its own assignment or an object key's `:`.
-                (!t.is(".") && !t.is("[") && !t.is("=") && !key).then_some(name)
+                // `local` followed by anything but a member, its own assignment, an object key's `:` or
+                // the end of a `var` without a value.
+                (!t.is(".") && !t.is("[") && !t.is("=") && !key && !redeclared).then_some(name)
             } else if is(h1, ".") && changes && h0.is_some_and(|m| catalog::DOM_FILE_WRITES.contains(&m.text)) {
                 // `local.saveAs = …` or `$.global.local.saveAs = …`
                 writer(h2, if global_member { None } else { h3 })

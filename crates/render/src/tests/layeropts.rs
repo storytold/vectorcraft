@@ -1,5 +1,6 @@
-//! Layer Options on screen: Preview off draws a layer in outline, Dim Images fades its images;
-//! exports (which leave templates out) draw both as they are.
+//! Layer Options on screen: Preview off draws a layer in outline, Dim Images fades the images
+//! of a layer and all the art of a template layer (#11321); exports (which leave templates out)
+//! draw both as they are.
 
 use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
@@ -102,27 +103,182 @@ fn dim_images_fades_only_the_images() {
     assert_eq!(render(&d, true).pixel(65, 25), [255, 0, 0, 255], "exports are not dimmed");
 }
 
-/// #1683: a template layer dims its images by its Dim Images percentage and nothing else: with
-/// the option off they show at full strength, and the layer's paths are never faded.
+/// The part of an image that a clipping path hides, shown in isolation mode
+/// ([`RenderOptions::clipped_art_in_isolation`]), is faded by Dim Images too.
 #[test]
-fn a_template_layer_dims_its_images_by_dim_images() {
-    let template = |dim: Option<u8>| {
+fn dim_images_fades_an_image_shown_outside_its_clipping_path() {
+    for (dim, strength) in [(None, ISOLATION_DIM), (Some(50), 0.5 * ISOLATION_DIM)] {
+        let mut d = doc(|k| {
+            if let NodeKind::Layer { dim_images, .. } = k {
+                *dim_images = dim;
+            }
+        });
+        let (group, clip) = (d.alloc_id(), d.alloc_id());
+        let clip = Node::path(clip, shapes::rectangle(Rect::new(50.0, 10.0, 60.0, 40.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let layer = d.layers[0].id;
+        let members = d.node_mut(layer).unwrap().children_mut().unwrap();
+        let image = members.pop().unwrap();
+        members.push(Arc::new(Node::new(group, NodeKind::Group { children: vec![Arc::new(clip), image], clip: true })));
+        let opts =
+            RenderOptions { background: Some([255, 255, 255, 255]), isolated: Some(group), clipped_art_in_isolation: true, ..Default::default() };
+        let [r, g, ..] = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(75, 25);
+        let want = 255.0 * (1.0 - strength);
+        assert!(r == 255 && (f32::from(g) - want).abs() <= 3.0, "{dim:?}: {g}, want {want}");
+    }
+}
+
+/// #11321: by default Dim Images fades only images (even on a template layer); with Dim All Art
+/// enabled on a template layer, all of its art fades to its Dim Images percentage.
+#[test]
+fn a_template_layer_dims_all_its_art_by_dim_images() {
+    let template = |dim: Option<u8>, all_art: bool| {
         let d = doc(|k| {
-            if let NodeKind::Layer { template, dim_images, .. } = k {
-                (*template, *dim_images) = (true, dim);
+            if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = k {
+                (*template, *dim_images, *dim_all_art) = (true, dim, all_art);
             }
         });
         let img = render(&d, false);
         (img.pixel(65, 25), img.pixel(25, 25))
     };
     let red = [255, 0, 0, 255];
-    assert_eq!(template(None), (red, red), "Dim Images off: as it is");
-    let (image, path) = template(Some(50));
+    assert_eq!(template(None, false), (red, red), "Dim Images off: as it is");
+    assert_eq!(template(None, true), (red, red), "Dim All Art without Dim Images: as it is");
+    let (image, path) = template(Some(50), false);
+    assert!(image[0] == 255 && (120..=135).contains(&image[1]) && image[1] == image[2], "default dims image: {image:?}");
+    assert_eq!(path, red, "default leaves vectors undimmed");
+    let (image, path) = template(Some(50), true);
     assert!(image[0] == 255 && (120..=135).contains(&image[1]) && image[1] == image[2], "half way to white: {image:?}");
-    assert_eq!(path, red, "vector art stays");
-    let (image, _) = template(Some(20));
+    assert!(path[0] == 255 && (120..=135).contains(&path[1]) && path[1] == path[2], "vectors dim too: {path:?}");
+    let (image, path) = template(Some(20), true);
     assert!((198..=210).contains(&image[1]) && image[1] == image[2], "a fifth of its strength: {image:?}");
-    assert_eq!(template(Some(100)), (red, red));
+    assert!((198..=210).contains(&path[1]) && path[1] == path[2], "vectors dim too: {path:?}");
+    assert_eq!(template(Some(100), true), (red, red));
+}
+
+/// Nested template layers with Dim All Art dim to the smallest Dim Images percentage: the inner
+/// layer's group fades by its share of the outer dim, so the art dims once.
+#[test]
+fn nested_template_layers_dim_to_the_smallest_percentage() {
+    let nested = |outer_dim: u8, inner_dim: u8| {
+        let mut d = doc(|k| {
+            if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = k {
+                (*template, *dim_images, *dim_all_art) = (true, Some(outer_dim), true);
+            }
+        });
+        let l = d.layers[0].id;
+        let sub = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(0));
+        let sub_id = d.insert(Some(l), 0, sub).unwrap();
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 60.0, 40.0, 90.0)), red);
+        d.insert(Some(sub_id), 0, sq).unwrap();
+        if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut d.node_mut(sub_id).unwrap().kind {
+            (*template, *dim_images, *dim_all_art) = (true, Some(inner_dim), true);
+        }
+        render(&d, false).pixel(25, 75)
+    };
+    for (outer, inner) in [(50, 30), (30, 50)] {
+        let [r, g, b, _] = nested(outer, inner);
+        assert!(r == 255 && (170..=186).contains(&g) && g == b, "outer {outer}, inner {inner}: {r} {g} {b}");
+    }
+}
+
+/// Mixing non-template image-only Dim Images with a Dim All Art template sublayer (or the reverse)
+/// fades images once to the smallest percentage instead of applying both dims.
+#[test]
+fn mixed_template_and_image_dimming_applies_the_minimum_once() {
+    let check = |outer: (bool, u8), inner: (bool, u8)| {
+        let mut d = doc(|k| {
+            if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = k {
+                (*template, *dim_images, *dim_all_art) = (outer.0, Some(outer.1), outer.0);
+            }
+        });
+        let l = d.layers[0].id;
+        let sub = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(0));
+        let sub_id = d.insert(Some(l), 0, sub).unwrap();
+        if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut d.node_mut(sub_id).unwrap().kind {
+            (*template, *dim_images, *dim_all_art) = (inner.0, Some(inner.1), inner.0);
+        }
+        let mut im = Node::new(
+            NodeId(0),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "red".into(),
+                width: 30,
+                height: 30,
+                xf: Affine::translate((50.0, 60.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        im.id = d.alloc_id();
+        d.insert(Some(sub_id), 0, im).unwrap();
+        render(&d, false).pixel(65, 75)
+    };
+    // 50% target: red halfway to white (~128).
+    let [r, g, b, _] = check((false, 50), (true, 50));
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "image(50) > template(50): {r} {g} {b}");
+    let [r, g, b, _] = check((true, 50), (false, 50));
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "template(50) > image(50): {r} {g} {b}");
+    let [r, g, b, _] = check((true, 50), (false, 80));
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "template(50) > image(80): {r} {g} {b}");
+    // 20% target: red a fifth of its strength (~204).
+    let [r, g, b, _] = check((false, 20), (true, 50));
+    assert!(r == 255 && (198..=212).contains(&g) && g == b, "image(20) > template(50): {r} {g} {b}");
+    let [r, g, b, _] = check((true, 50), (false, 20));
+    assert!(r == 255 && (198..=212).contains(&g) && g == b, "template(50) > image(20): {r} {g} {b}");
+}
+
+/// A template layer's Dim All Art group preserves blend modes against the art below it, both when
+/// the blend mode is on a child and when it is on the template layer itself.
+#[test]
+fn template_layer_preserves_inner_blend_mode() {
+    let check = |on_layer: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let bg = d.layers[0].id;
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let bg_sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red);
+        d.insert(Some(bg), 0, bg_sq).unwrap();
+        let tpl = d.add_layer(Some("Template"));
+        if on_layer {
+            d.node_mut(tpl).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut d.node_mut(tpl).unwrap().kind {
+            (*template, *dim_images, *dim_all_art) = (true, Some(50), true);
+        }
+        let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        let mut sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), blue);
+        if !on_layer {
+            sq.blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        d.insert(Some(tpl), 0, sq).unwrap();
+        // Red (255,0,0) multiplied by Blue (0,0,255) is Black (0,0,0); blended at 50% over Red is (~128,0,0).
+        render(&d, false).pixel(30, 30)
+    };
+    for on_layer in [false, true] {
+        let [r, g, b, _] = check(on_layer);
+        assert!((120..=135).contains(&r) && g <= 5 && b <= 5, "multiply on_layer={on_layer}: {r} {g} {b}");
+    }
+}
+
+/// A template layer with Dim All Art and an effect of its own dims the art produced by the effect.
+#[test]
+fn template_layer_dim_all_art_dims_layer_effect() {
+    let mut d = Document::new(100.0, 100.0);
+    let tpl = d.layers[0].id;
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), red);
+    d.insert(Some(tpl), 0, sq).unwrap();
+    let layer = d.node_mut(tpl).unwrap();
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 40.0}),
+        visible: true,
+    });
+    if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut layer.kind {
+        (*template, *dim_images, *dim_all_art) = (true, Some(50), true);
+    }
+    let [r, g, b, _] = render(&d, false).pixel(60, 20);
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "effect-shifted template art dimmed to 50%: {r} {g} {b}");
 }
 
 /// In Outline view a template layer still draws in Preview, dimmed, so its picture can be traced;

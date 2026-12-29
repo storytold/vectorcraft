@@ -13,8 +13,9 @@
 //! of OpenCutter (<https://github.com/MortyNiners/opencutter>, `src/opencutter/machines/`), and the
 //! CAMEO 5 Alpha rows Silhouette America's specifications of each machine. The Roland GX rows take
 //! their cutting areas from Roland's GX-24 Reference Guide ("Cutting Area") and the GX-640/500/400/300
-//! User's Manual specifications, and the GX-24's widest media from its specification sheet. No row
-//! has been checked on the machine itself ([`Machine::verified`]).
+//! User's Manual specifications, and the GX-24's widest media from its specification sheet. The
+//! Summa rows use normal-mode widths and DM/PL file support from the S Class 2 User's Manual,
+//! §§6.2.2–6.2.5. No row has been checked on the machine itself ([`Machine::verified`]).
 
 use std::ops::RangeInclusive;
 
@@ -106,6 +107,8 @@ pub struct Machine {
     /// The languages it reads; the first is the one a job uses when none is given. Empty: no
     /// program is written for the machine yet, and a job for it is refused.
     pub languages: &'static [Language],
+    /// The extension the machine expects for a cut file, when it differs from the language's.
+    pub file_extension: Option<&'static str>,
     /// The widest media it cuts across, mm; `None` when not published.
     pub media_width_mm: Option<f64>,
     /// The widest media it loads, mm, where that is wider than it cuts ([`Machine::media_width_mm`]);
@@ -197,7 +200,7 @@ const CAMEO3_TOOLS: &[Tool] = &[Tool::AutoBlade, Tool::Ratchet, Tool::DeepCut, T
 const CAMEO4_TOOLS: &[Tool] = &[Tool::AutoBlade, Tool::Ratchet, Tool::DeepCut, Tool::Pen];
 
 const GRAPHTEC_NOTES: &str = "Set the machine's command mode to the language chosen here (GP-GL with 0.1 mm steps). In GP-GL the program can select a tool condition (1 to 8) and set its speed in cm/s, force and acceleration; for the machine to use them, set its cut condition priority to the command rather than the panel. In HP-GL the speed, force and acceleration are set on the machine's panel.";
-const CE_LITE_NOTES: &str = "Match the machine's command mode to the language chosen here. For GP-GL use 0.1 mm steps and set Condition Priority to Program to use the job's tool condition, speed, force and acceleration. For HP-GL use Lower Left origin and set speed, force and acceleration on the machine's panel.";
+const CE_LITE_NOTES: &str = "Match the machine's command mode to the language chosen here. For GP-GL use 0.1 mm steps and set Condition Priority to Program to use the job's tool condition, speed, force and acceleration. For HP-GL use Lower Left origin and set speed, force and acceleration on the machine's panel. Maximum cutting length on roll media is 3 m.";
 const CE_NOTES: &str = "Set the machine's command mode to the language chosen here (GP-GL with 0.1 mm steps) and use Normal mode, which keeps 8 tool conditions. In GP-GL the program can select a tool condition (1 to 8) and set its speed in cm/s, force and acceleration; for the machine to use them, set its cut condition priority to the command rather than the panel. In HP-GL the speed, force and acceleration are set on the machine's panel.";
 
 /// The speeds of a Graphtec cutter whose top speed is 60 cm/s: 1 to 10 cm/s in steps of 1, then
@@ -238,6 +241,7 @@ const fn graphtec(id: &'static str, name: &'static str, width: f64, loads: f64, 
         id,
         name,
         languages: HPGL_GPGL,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: Some(loads),
         media_length_mm: None,
@@ -270,6 +274,7 @@ const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
         id,
         name,
         languages: HPGL,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: None,
         media_length_mm: None,
@@ -281,6 +286,27 @@ const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
         conditions: None,
         verified: false,
         notes: GCC_NOTES,
+    }
+}
+
+/// A Summa S Class 2 preset for making cut files that the machine reads from a USB flash drive.
+const fn summa_s2(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
+    Machine {
+        id,
+        name,
+        languages: DMPL,
+        file_extension: Some("dmp"),
+        media_width_mm: Some(width),
+        media_load_mm: Some(loads),
+        media_length_mm: None,
+        speed: None,
+        force: None,
+        holders: 1,
+        tools: BLADE_PEN,
+        usb: None,
+        conditions: None,
+        verified: false,
+        notes: "Export a DMPL (.dmp) file for the cutter's USB flash drive. Set the tool, force and speed on the cutter. The cutting width is for Normal mode.",
     }
 }
 
@@ -302,6 +328,7 @@ const fn silhouette(
         id,
         name,
         languages,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: None,
         media_length_mm: Some(length),
@@ -323,15 +350,18 @@ const BLADE: &[Tool] = &[Tool::Blade];
 /// The USB vendor id of Roland DG.
 pub const ROLAND_USB_VENDOR: u16 = 0x0b75;
 
-const ROLAND_GX_NOTES: &str = "Speed, force and blade offset are set on the machine's panel. Set the origin on the machine: the cut's lowest point lands level with it. Registration marks are not supported for this machine.";
+const ROLAND_GX24_NOTES: &str = "Speed, force and blade offset are set on the machine's panel. Without registration marks, set the origin on the machine: the cut's lowest point lands level with it. Print and cut takes three 10 mm circles (registration marks roland-3); their positions and the point the cut is measured from have not been checked on the machine.";
+const ROLAND_GX_PRO_NOTES: &str = "Speed, force and blade offset are set on the machine's panel. Without registration marks, set the origin on the machine: the cut's lowest point lands level with it. Print and cut takes four 10 mm circles (registration marks roland-4) with the machine's CROPMARK menu at SENSOR MODE; their positions and the point the cut is measured from have not been checked on the machine.";
 
 /// A Roland GX cutter that cuts at most `width` mm across and loads media up to `loads` mm wide,
 /// with USB product id `product`.
 const fn roland_gx(id: &'static str, name: &'static str, languages: &'static [Language], width: f64, loads: f64, product: u16) -> Machine {
+    let notes = if matches!(languages, [Language::Camm(Camm::Gx24)]) { ROLAND_GX24_NOTES } else { ROLAND_GX_PRO_NOTES };
     Machine {
         id,
         name,
         languages,
+        file_extension: None,
         media_width_mm: Some(width),
         media_load_mm: Some(loads),
         media_length_mm: Some(24_998.0),
@@ -342,7 +372,7 @@ const fn roland_gx(id: &'static str, name: &'static str, languages: &'static [La
         usb: Some((ROLAND_USB_VENDOR, product)),
         conditions: None,
         verified: false,
-        notes: ROLAND_GX_NOTES,
+        notes,
     }
 }
 
@@ -352,11 +382,12 @@ const ALPHA_VENDOR: u16 = 0x3844;
 const ALPHA_NOTES: &str = "Speed 1 to 30 is cm per second: the cutting speeds up to 300 mm/s in the published specifications. The faster sketch-pen speed is not set by the program.";
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 66] = [
+pub static MACHINES: [Machine; 70] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
         languages: HPGL,
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -373,6 +404,7 @@ pub static MACHINES: [Machine; 66] = [
         id: "generic-gpgl",
         name: "Generic GP-GL cutter",
         languages: GPGL,
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -389,6 +421,7 @@ pub static MACHINES: [Machine; 66] = [
         id: "generic-dmpl",
         name: "Generic DMPL cutter",
         languages: DMPL,
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -399,7 +432,7 @@ pub static MACHINES: [Machine; 66] = [
         usb: None,
         conditions: None,
         verified: false,
-        notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked against a published manual: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
+        notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked on a machine: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
     },
     // Appendix A.1 distinguishes the 498 mm cut width from the 478 mm precision-guaranteed width.
     // The roll's 3 m maximum cut does not set the loaded media length used for the HP-GL origin.
@@ -450,6 +483,7 @@ pub static MACHINES: [Machine; 66] = [
         id: "silhouette-curio-2",
         name: "Silhouette Curio 2",
         languages: &[],
+        file_extension: None,
         media_width_mm: None,
         media_load_mm: None,
         media_length_mm: None,
@@ -490,4 +524,8 @@ pub static MACHINES: [Machine; 66] = [
     roland_gx("roland-gx-400", "Roland GX-400", GX_PRO, 1000.0, 1178.0, 0x015f),
     roland_gx("roland-gx-500", "Roland GX-500", GX_PRO, 1195.0, 1372.0, 0x0160),
     roland_gx("roland-gx-640", "Roland GX-640", GX_PRO, 1575.0, 1842.0, 0x0163),
+    summa_s2("summa-s2-75", "Summa S Class 2 75", 742.0, 840.0),
+    summa_s2("summa-s2-120", "Summa S Class 2 120", 1200.0, 1300.0),
+    summa_s2("summa-s2-140", "Summa S Class 2 140", 1350.0, 1450.0),
+    summa_s2("summa-s2-160", "Summa S Class 2 160", 1580.0, 1680.0),
 ];

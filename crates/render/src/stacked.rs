@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use crate::images::ImageKey;
 use crate::placed_document::LayerMode;
@@ -41,13 +41,14 @@ pub(crate) struct StackMemo {
     lut: Option<u64>,
     /// The keys of the images' pixels, bottom first, when all of them are known.
     pub keys: Option<Arc<StackKeys>>,
-    /// Whether every image of the stack is black and white ([`crate::images::bilevel`]).
+    /// Whether every image has binary colorized coverage and, when opaque, binary source alpha
+    /// ([`crate::images::bilevel`]).
     pub bilevel: Option<bool>,
     /// The stamp of the frame in which finding that was past the frame's budget, 0 for none.
     pub deferred: u64,
 }
 
-/// The keys of a stack's pixels, bottom first: each image's decoded pixels and their size, and a
+/// The keys of a stack's pixels, bottom first: each image's source pixels, coverage mode and size, and a
 /// hash of the keys of the images above it (never 0, see [`crate::images::ImageKey::stack`]).
 pub(crate) struct StackKeys {
     pub own: Vec<(ImageKey, (u16, u16))>,
@@ -79,8 +80,9 @@ pub(crate) struct Stacks {
     /// The document's images ([`images_state`]): whether an image takes its colorize paint
     /// depends on its pixels. Checked once a frame: with the stamp of the frame that last checked them.
     images: (u64, u64),
-    /// Templates and guides left out, the objects drawn hidden, and the layer mode.
-    view: (bool, bool, HashSet<NodeId>, LayerMode),
+    /// Templates and guides left out, the objects drawn hidden, the layer mode, and the document's
+    /// color mode, which decides the profile a CMYK image's inks show through.
+    view: (bool, bool, HashSet<NodeId>, LayerMode, ColorMode),
     /// Each stacked image by its address.
     stacks: HashMap<usize, Stack>,
     /// What each stack draws with, by its address ([`Stack::id`]), dropped with the stacks when the
@@ -137,6 +139,7 @@ impl Renderer {
                 && s.view.1 == guides
                 && s.view.2 == f.opts.hidden
                 && s.view.3 == mode
+                && s.view.4 == doc.color_mode
                 && s.layers.len() == doc.layers.len()
                 && s.layers.iter().zip(&doc.layers).all(|(h, l)| std::ptr::eq(h.as_ptr(), Arc::as_ptr(l)))
         };
@@ -151,7 +154,7 @@ impl Renderer {
         };
         if !kept {
             let stacks = find(doc, f.opts, mode);
-            let view = (templates, guides, f.opts.hidden.clone(), mode);
+            let view = (templates, guides, f.opts.hidden.clone(), mode, doc.color_mode);
             let images = (images_state(doc), stamp);
             let layers = doc.layers.iter().map(Arc::downgrade).collect();
             self.stacks = Some(Stacks { layers, images, view, stacks, memo: HashMap::new(), checked: Some(here) });
@@ -191,7 +194,10 @@ impl Renderer {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
             kept &= shown.pixels.is_some() || doc.images.contains_key(&shown.key);
-            own.push(self.stack_member_key(doc, &shown)?);
+            let (mut key, size) = self.stack_member_key(doc, n, &shown)?;
+            // Occlusion depends on source alpha for an opaque member, darkness otherwise.
+            key.tint = n.colorize_opaque().then_some(crate::images::Tint::OPAQUE);
+            own.push((key, size));
         }
         let cmyk = own.iter().any(|(k, _)| k.luts.0 != 0);
         let keys = Arc::new(StackKeys::new(own));
@@ -266,9 +272,9 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
         // clips the stack as a whole (a PDF clips each image of a separation to the page). A
         // clipping path that paints is drawn between them, so it ends the stack.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            let Some((clip, rest)) = children.split_first() else { return };
+            let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             let paint = clip.clip_paint();
-            if paint.fill.is_some() || paint.stroke.is_some() {
+            if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
                 return;
             }
             clips.push(clip.clone());
@@ -278,10 +284,7 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
             clips.pop();
         }
         NodeKind::Image(im)
-            if !n.is_distorted_image()
-                && !n.colorize_overprints()
-                && !n.extras().pixelated
-                && crate::renderer::image_tint(doc, n, Ink::Display).is_some() =>
+            if !n.is_distorted_image() && !n.colorize_overprints() && crate::renderer::image_tint(doc, n, Ink::Display, None).is_some() =>
         {
             out.push(((im.width, im.height, im.xf.as_coeffs().map(f64::to_bits)), clips.clone(), n.clone()));
         }

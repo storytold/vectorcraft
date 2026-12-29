@@ -30,11 +30,10 @@ fn click(t: &mut CurvatureCircleTool, cx: &ToolContext, p: (f64, f64), mods: Mod
     acts
 }
 
-/// The one command `acts` runs, followed by the tool's notice that it drew: the command's params.
+/// The parameters of the drawing command.
 fn params(acts: &[Action]) -> serde_json::Value {
-    let [Action::Exec(c, v), Action::Notify(what)] = acts else { panic!("one command: {acts:?}") };
+    let [Action::Exec(c, v)] = acts else { panic!("one command: {acts:?}") };
     assert_eq!(c, "shape.curvatureCircle");
-    assert_eq!(what, "created");
     v.clone()
 }
 
@@ -82,6 +81,50 @@ fn a_click_on_a_circle_draws_the_circle_that_matches_it() {
     let seg = sp.segment(v["segment"].as_u64().unwrap() as usize);
     let at = craft_geom::ParamCurve::eval(&seg, v["t"].as_f64().unwrap());
     assert!(at.distance(Point::new(300.0, 200.0)) < 1e-6, "{v}");
+}
+
+/// The part of a circle that a clipping mask hides pulls no pointer and takes no click, except in
+/// Outline view, which shows it, in the isolated clip group and while the circle is selected; the
+/// part that shows takes them.
+#[test]
+fn the_part_of_a_path_a_mask_hides_is_passed_over() {
+    // The mask, (400, 400)–(500, 500), shows the upper left quarter of the circle.
+    let (mut d, group, _, art) = doc_with_masked_square();
+    *d.node_mut(art).unwrap().path_data_mut().unwrap() = shapes::ellipse(Rect::new(420.0, 420.0, 580.0, 580.0));
+    let (s, p) = (Selection::default(), paint());
+    let masked = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let outline = ToolContext { outline: true, ..masked };
+    let isolated = ToolContext { isolation: Some(group), ..masked };
+    let mut picked = Selection::default();
+    picked.add(art);
+    let selected = ToolContext { selection: &picked, ..masked };
+    let (hidden, shown) = ((580.0, 500.0), (443.5, 443.5));
+    let mut t = CurvatureCircleTool::default();
+    t.pointer(&masked, &ev(PointerKind::Move, hidden, Mods::default()));
+    assert!(t.overlays(&masked).is_empty(), "{:?}", t.overlays(&masked));
+    assert_eq!(click(&mut t, &masked, hidden, Mods::default()), vec![]);
+    for (c, at) in [(&masked, shown), (&outline, hidden), (&isolated, hidden), (&selected, hidden)] {
+        let v = params(&click(&mut t, c, at, Mods::default()));
+        assert_eq!((&v["id"], v.get("drawn")), (&json!(art.0), None), "{at:?}");
+    }
+}
+
+/// A path that a blend turns is picked, shown and drawn on where the blend draws it.
+#[test]
+fn a_turned_blend_key_is_picked_where_it_is_drawn() {
+    // The oval (60, 90)–(140, 110) is drawn as (90, 60)–(110, 140).
+    let mut d = Document::new(500.0, 500.0);
+    let key = d.alloc_id();
+    add_turned_blend_key(&mut d, Node::path(key, shapes::ellipse(Rect::new(60.0, 90.0, 140.0, 110.0)), Appearance::default_art()));
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = CurvatureCircleTool::default();
+    assert_eq!(click(&mut t, &cx, (140.0, 100.0), Mods::default()), vec![], "only the stored oval passes there");
+    let top = Point::new(100.0, 60.0);
+    let v = params(&click(&mut t, &cx, (top.x, top.y), Mods::default()));
+    assert_eq!((&v["id"], &v["drawn"]), (&json!(key.0), &json!(true)));
+    let touches = |o: &Overlay| matches!(o, Overlay::Line { a, b, .. } if b.distance(top) < 1e-6 && a.distance(Point::new(100.0, 100.0)) < 40.0);
+    assert!(t.overlays(&cx).iter().any(touches), "{:?}", t.overlays(&cx));
 }
 
 /// Shift held at the press puts the circle on the other side of the path, and the preview follows
@@ -134,14 +177,14 @@ fn the_pointer_reaches_a_path_within_5_screen_points() {
     assert_eq!(click(&mut t, &cx, (200.0, 200.0), Mods::default()), vec![]);
     assert!(t.overlays(&cx).is_empty());
     assert_eq!(click(&mut t, &cx, (306.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()).len(), 1);
     let zoomed = ToolContext { zoom: 2.0, ..cx };
     assert_eq!(click(&mut t, &zoomed, (303.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &zoomed, (302.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &zoomed, (302.0, 200.0), Mods::default()).len(), 1);
     // A larger snapping tolerance reaches farther, with Smart Guides off or on.
     for smart_guides in [false, true] {
         let wide = ToolContext { snapping_tolerance: 10.0, smart_guides, ..cx };
-        assert_eq!(click(&mut t, &wide, (309.0, 200.0), Mods::default()).len(), 2, "{smart_guides}");
+        assert_eq!(click(&mut t, &wide, (309.0, 200.0), Mods::default()).len(), 1, "{smart_guides}");
         assert_eq!(click(&mut t, &wide, (311.0, 200.0), Mods::default()), vec![], "{smart_guides}");
     }
 }
@@ -190,7 +233,7 @@ fn the_next_click_passes_over_the_circle_just_drawn() {
     let p = paint();
     let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
     let mut t = CurvatureCircleTool::default();
-    t.notify(&cx, "created");
+    t.drew(&cx, drawn);
     t.pointer(&cx, &ev(PointerKind::Move, (302.0, 200.0), Mods::default()));
     assert_eq!(t.hover.map(|(h, _)| h.id), Some(under));
     assert_eq!(params(&click(&mut t, &cx, (302.0, 200.0), Mods::default()))["id"], json!(under.0));
@@ -213,7 +256,7 @@ fn a_selection_without_the_drawn_circles_makes_them_reachable() {
     let picked = Selection { objects: vec![other], ..Selection::default() };
     for (after, want) in [(&holding, under), (&both, under), (&none, drawn), (&picked, drawn)] {
         let mut t = CurvatureCircleTool::default();
-        t.notify(&ToolContext { smart_guides: false, ..cx(&d, &holding, &p) }, "created");
+        t.drew(&ToolContext { smart_guides: false, ..cx(&d, &holding, &p) }, drawn);
         let cx = ToolContext { smart_guides: false, ..cx(&d, after, &p) };
         assert_eq!(params(&click(&mut t, &cx, (302.0, 200.0), Mods::default()))["id"], json!(want.0), "{:?}", after.objects);
     }
@@ -289,13 +332,13 @@ fn a_drag_draws_nothing() {
     t.pointer(&cx, &ev(PointerKind::Up, (250.0, 200.0), Mods::default()));
     assert!(t.overlays(&cx).is_empty());
     assert_eq!(press(&mut t, (300.0, 202.0)), vec![]);
-    assert_eq!(press(&mut t, (300.0, 201.0)).len(), 2);
+    assert_eq!(press(&mut t, (300.0, 201.0)).len(), 1);
     // A release that far away with no drag before it is not a click either.
     t.pointer(&cx, &ev(PointerKind::Down, (300.0, 200.0), Mods::default()));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, (300.0, 230.0), Mods::default())), vec![]);
 }
 
-/// The tool is in the Ellipse tool's group, after the Circle tool.
+/// The tool is in the Circle tool's group, after the Circle tool.
 #[test]
 fn the_curvature_circle_tool_follows_the_circle_tool() {
     let tool = crate::create(ID);
@@ -317,15 +360,15 @@ fn the_snap_options_set_how_far_the_pointer_reaches() {
     let mut t = CurvatureCircleTool::default();
     assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()), vec![]);
     t.set_option("snapTolerance", &json!(10));
-    assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (308.0, 200.0), Mods::default()).len(), 1);
     t.set_option("snapTolerance", &json!(5));
     t.set_option("snapWithoutGuides", &json!(false));
     assert_eq!(click(&mut t, &cx, (304.0, 200.0), Mods::default()), vec![]);
-    assert_eq!(click(&mut t, &cx, (301.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &cx, (301.0, 200.0), Mods::default()).len(), 1);
     let guides = ToolContext { smart_guides: true, ..cx };
-    assert_eq!(click(&mut t, &guides, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &guides, (304.0, 200.0), Mods::default()).len(), 1);
     let wide = ToolContext { selection_tolerance: 8.0, ..cx };
-    assert_eq!(click(&mut t, &wide, (304.0, 200.0), Mods::default()).len(), 2);
+    assert_eq!(click(&mut t, &wide, (304.0, 200.0), Mods::default()).len(), 1);
     assert_eq!(click(&mut t, &wide, (307.0, 200.0), Mods::default()), vec![]);
 }
 

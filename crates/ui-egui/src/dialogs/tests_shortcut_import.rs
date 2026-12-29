@@ -92,6 +92,23 @@ fn kys_files_open_the_review() {
     assert!(review(&fresh).is_none());
 }
 
+#[test]
+fn files_picked_together_wait_for_each_shortcut_review() {
+    let mut app = app();
+    crate::opening::queue(&mut app, ["First.kys", "Second.kys"].map(|name| (name.to_string(), Some(SET.as_bytes().to_vec()))));
+    assert_eq!(app.opening.queued.len(), 1, "the second file waits for the first review");
+    frame(&mut app);
+    assert_eq!(review(&app).unwrap().0, "First");
+    crate::opening::poll(&mut app);
+    assert_eq!(app.opening.queued.len(), 1, "the file still waits after the review draws");
+
+    app.shortcuts_dialog = None;
+    crate::opening::poll(&mut app);
+    frame(&mut app);
+    assert_eq!(review(&app).unwrap().0, "Second");
+    assert!(app.opening.queued.is_empty());
+}
+
 /// A set dropped on the window opens the review when no document is open, from its path (desktop)
 /// or from its bytes (web).
 #[test]
@@ -216,6 +233,15 @@ fn an_imported_function_key_goes_to_its_target() {
     planned.apply(keymap);
     let f2 = crate::keymap::stored::parse_vc("F2").unwrap();
     assert_eq!(keymap.holder(&f2), Some(crate::keymap::command_of("edit.duplicate")));
+}
+
+/// An earlier answer can name the Type tool's copy of Underline, which the editor does not list: it is Underline.
+#[test]
+fn an_earlier_answer_with_a_type_tool_copy_is_its_app_command() {
+    let read = json!({"entries": [{"name": "Acme Line", "section": ["Menus"], "line": 2, "key": 1000, "target": "typeEditor.underline"}]});
+    let (_, options) = foreign_set(&read);
+    let answers: Vec<_> = options.remembered.into_values().collect();
+    assert_eq!(answers, [Some(crate::keymap::command_of("type.underline"))]);
 }
 
 /// A name of 1,500 characters and 14 repeats of a label stay within what `plan` reads.

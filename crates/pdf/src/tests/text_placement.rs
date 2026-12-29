@@ -112,23 +112,36 @@ fn type3(first: usize, upm: f64) -> Vec<String> {
     vec![font, a, b]
 }
 
-/// A Type 3 font with a ToUnicode CMap.
-fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
+/// A Type 3 font with a ToUnicode CMap. Its `c` is half an em wide and strokes a slanted line with the
+/// pen of the page. Its `d` strokes an `A` of `/F1` ([`page`]) with that pen, in a space twice as wide as
+/// high.
+pub(super) fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
     let s = 1.0 / upm;
     let (h, w) = (upm * 0.5, upm);
     let a = stream("", &format!("{h} 0 0 0 {h} {upm} d1 0 0 {} {} re f", h * 0.8, upm * 0.7));
     let b = stream("", &format!("{w} 0 0 0 {w} {upm} d1 0 0 {} {} re f", w * 0.9, upm * 0.7));
+    let c = stream("", &format!("{h} 0 0 0 {h} {upm} d1 0 0 m {} {} l S", h * 0.8, upm * 0.7));
+    let d = stream("", &format!("{w} 0 0 0 {w} {upm} d1 2 0 0 1 0 0 cm BT /F1 {} Tf 1 Tr (A) Tj ET", upm * 0.7));
     let to_u = stream(
         "",
-        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /T3-UCS def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar\n<61> <0061>\n<62> <0062>\nendbfchar endcmap CMapName currentdict /CMap defineresource pop end end",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /T3-UCS def /CMapType 2 def \
+         1 begincodespacerange <00> <FF> endcodespacerange 4 beginbfchar\n<61> <0061>\n<62> <0062>\n<63> <0063>\n<64> <0064>\n\
+         endbfchar endcmap CMapName currentdict /CMap defineresource pop end end",
     );
     let font = format!(
-        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 {w} {w}] /FontMatrix [{s} 0 0 {s} 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [{h} {w}] /ToUnicode {} 0 R /Resources << >> >>",
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 {w} {w}] /FontMatrix [{s} 0 0 {s} 0 0] \
+         /CharProcs << /a {} 0 R /b {} 0 R /c {} 0 R /d {} 0 R >> \
+         /Encoding << /Type /Encoding /Differences [97 /a /b /c /d] >> /FirstChar 97 /LastChar 100 /Widths [{h} {w} {h} {w}] \
+         /ToUnicode {} 0 R /Resources << /Font << /F1 {} 0 R >> >> >>",
         first + 1,
         first + 2,
-        first + 3
+        first + 3,
+        first + 4,
+        first + 5,
+        first_extra(1) + 2
     );
-    vec![font, a, b, to_u]
+    vec![font, a, b, c, d, to_u]
 }
 
 /// A 300 × 200 pt page drawing `content`, plus `entries` in the page dictionary, with fonts:
@@ -137,7 +150,9 @@ fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
 /// - `/F5`: the same, Identity-V (vertical writing);
 /// - `/F6`: the same with vertical metrics (/W2) and no widths (/W), Identity-V;
 /// - `/T3`, `/T30`: Type 3 fonts of 1000 and of 100 units an em;
-/// - `/HV`: Helvetica, not embedded.
+/// - `/HV`: Helvetica, not embedded;
+///
+/// and the graphics state `/M`, which sets the blend mode Multiply.
 fn page(content: &str, entries: &str) -> Vec<u8> {
     sized_page(300.0, 200.0, content, entries)
 }
@@ -167,11 +182,11 @@ fn sized_page(w: f64, h: f64, content: &str, entries: &str) -> Vec<u8> {
     objs.extend(type3(t3 + 3, 100.0));
     let t3u = t3 + 6;
     objs.extend(type3_with_to_unicode(t3u, 1000.0));
-    let t30u = t3u + 4;
+    let t30u = n + objs.len();
     objs.extend(type3_with_to_unicode(t30u, 100.0));
     let refs: Vec<&str> = objs.iter().map(String::as_str).collect();
     let resources = format!(
-        "/Font << /F1 {} 0 R /F4 {} 0 R /F5 {} 0 R /F6 {} 0 R /T3 {t3} 0 R /T30 {} 0 R /T3U {t3u} 0 R /T30U {t30u} 0 R /HV << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+        "/Font << /F1 {} 0 R /F4 {} 0 R /F5 {} 0 R /F6 {} 0 R /T3 {t3} 0 R /T30 {} 0 R /T3U {t3u} 0 R /T30U {t30u} 0 R /HV << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> /ExtGState << /M << /BM /Multiply >> >>",
         n + 2,
         n + 5,
         n + 6,
@@ -264,7 +279,7 @@ const PARAGRAPH_TEXT: &str = "The quick brown fox jumps over the lazy dog and ru
 /// starts them, the glyphs of each where it draws them.
 #[test]
 fn text_positioning_and_the_ctm_put_type_where_the_file_draws_it() {
-    let lines = ["Line one", "Line two", "Line three"];
+    let lines = ["Line one\nLine two\nLine three"];
     for (content, entries, want) in [
         ("BT /F1 24 Tf 20 50 Td (Hello World) Tj ET", "", &["Hello World"][..]),
         ("BT /F1 1 Tf 24 0 0 24 20 50 Tm (Hello World) Tj ET", "", &["Hello World"]),
@@ -320,7 +335,7 @@ fn character_spacing_in_horizontally_scaled_type_is_the_files_tc() {
     assert_eq!(t.len(), 1);
     assert!(t[0].runs.iter().all(|r| (r.style.h_scale - 80.0).abs() < 1e-6), "{:?}", t[0].runs);
     let tracking: Vec<f64> = t[0].runs.iter().map(|r| r.style.tracking).collect();
-    assert!(tracking.iter().all(|v| (v - 93.75).abs() < 0.5), "{tracking:?}");
+    assert!(!tracking.is_empty() && tracking.iter().all(|v| (v - 93.75).abs() < 0.5), "{tracking:?}");
     assert!(displacement(&bytes) < 0.02);
 }
 
@@ -388,6 +403,28 @@ fn raised_and_lowered_characters_stay_in_their_line_shifted_off_its_baseline() {
     assert_eq!(t[0].runs[0].text, "1");
     assert!((t[0].runs[0].style.baseline_shift - 1.5).abs() < 1e-6, "{:?}", t[0].runs[0].style.baseline_shift);
     assert!(t[0].runs[1..].iter().all(|r| r.style.baseline_shift == 0.0));
+}
+
+/// Slanted type whose widths aren't the font's is spaced by its gaps and its length. A raised glyph is
+/// drawn further along by the slant, which is no part of either: the type is spaced as without the rise.
+#[test]
+fn text_rise_on_slanted_type_is_no_part_of_the_gap_before_it() {
+    let tracking = |rise: &str| {
+        let content = format!("BT /F1 28 Tf 1 0 0.6 1 10 25 Tm [(A) -250] TJ {rise} Ts (A) Tj ET");
+        let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 1", &content);
+        let t = texts(&open_as(&bytes, TextAs::Text));
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["A A"], "{rise}");
+        t[0].runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.tracking)).collect::<Vec<_>>()
+    };
+    let level = tracking("0");
+    assert_eq!(level.len(), 3);
+    // The gap is a quarter em, which is less than Inter's space.
+    assert!((level[1] + 31.0).abs() <= 1.0, "{level:?}");
+    for rise in ["4", "-4"] {
+        let shifted = tracking(rise);
+        assert_eq!(shifted.len(), level.len(), "{rise}");
+        assert!(shifted.iter().zip(&level).all(|(a, b)| (a - b).abs() <= 1.0), "{rise}: {shifted:?}, not {level:?}");
+    }
 }
 
 /// Lines wrapped in a frame (area type, as an editor writes it: each line placed with `T*` or `Td`)
@@ -487,6 +524,182 @@ fn type3_font_with_to_unicode_imports_as_live_text() {
     }
 }
 
+/// How the glyphs of [`type3_letters`] are drawn.
+#[derive(Clone, Copy, Debug)]
+enum Drawn {
+    Path,
+    /// In a glyph space whose y axis points down, which the font's matrix turns up again.
+    YDown,
+    /// By a form named in the font's own resources.
+    Form,
+    /// Stroked with a thick line, whose outer edge is the box.
+    Stroked,
+    /// Stroked with the thinnest line, which adds nothing to the box.
+    Hairline,
+    /// By stroked text in Source Sans 3, whose outer edge is as tall as the box.
+    StrokedText,
+    /// At codes past 64 letters and digits of the font's encoding that have no glyph.
+    HighCodes,
+    /// As a 64 × 64 bitmap, blank around the letter.
+    Bitmap,
+    /// With a margin of half an em all around, as a blurred shadow has.
+    Halo,
+    /// Hung from the baseline, as TeX's extension font draws its radicals.
+    Hung,
+}
+
+/// A 300 × 200 pt page drawing `content` with `/T`, a Type 3 font with a ToUnicode map whose `a` and
+/// `b` are filled boxes as large as Source Sans 3's letters and as far apart, in a glyph space of
+/// `units` an em that `scale` takes to text space.
+fn type3_letters(drawn: Drawn, scale: f64, units: f64, content: &str) -> Vec<u8> {
+    let face = sans();
+    let n = first_extra(1);
+    let k = units / face.units_per_em();
+    let glyph = |c: char| {
+        let b = FontDb::global().outline(&face, face.glyph_for(c)).bounding_box();
+        // Source Sans 3's outlines are y-down.
+        let (x0, y0, x1, y1) = (b.x0 * k, -b.y1 * k, b.x1 * k, -b.y0 * k);
+        let up = format!("{x0} {y0} {} {} re f", x1 - x0, y1 - y0);
+        let art = match drawn {
+            Drawn::Path | Drawn::HighCodes => up.clone(),
+            Drawn::Stroked => {
+                let w = units * 0.1;
+                format!("{w} w {} {} {} {} re S", x0 + w / 2.0, y0 + w / 2.0, x1 - x0 - w, y1 - y0 - w)
+            }
+            Drawn::StrokedText => {
+                // The letter is as much smaller as its stroke is wide.
+                let w = units * 0.1;
+                let size = units * (y1 - y0 - w) / (y1 - y0);
+                format!("BT /S {size} Tf 1 Tr 1 j {w} w 0 {} Td ({c}) Tj ET", y0 + w / 2.0 - y0 * size / units)
+            }
+            Drawn::Hairline => format!("0 w {x0} {y0} {} {} re S", x1 - x0, y1 - y0),
+            Drawn::YDown => format!("{x0} {} {} {} re f", -y1, x1 - x0, y1 - y0),
+            Drawn::Form => format!("/{c} Do"),
+            Drawn::Hung => format!("{x0} {} {} {} re f", y0 - y1, x1 - x0, y1 - y0),
+            Drawn::Halo => format!("{} {} {} {} re f", x0 - units * 0.5, y0 - units * 0.5, x1 - x0 + units, y1 - y0 + units),
+            Drawn::Bitmap => {
+                // Its top row is 48 units above the baseline; a 0 paints.
+                let mut data = String::new();
+                for row in 0..64 {
+                    let y = 47.5 - f64::from(row);
+                    let paints = |x: u32| (y0..y1).contains(&y) && (x0..x1).contains(&(f64::from(x) + 0.5));
+                    let bits = (0..64).fold(0u64, |bits, x| bits << 1 | u64::from(!paints(x)));
+                    data += &format!("{bits:016X}");
+                }
+                format!("q 64 0 0 64 0 -16 cm BI /W 64 /H 64 /IM true /BPC 1 /F /AHx ID {data}> EI Q")
+            }
+        };
+        let w = width(c) * units / 1000.0;
+        (
+            w,
+            stream("", &format!("{w} 0 0 0 {w} {units} d1 {art}")),
+            stream(&format!("/Type /XObject /Subtype /Form /BBox [0 {} {units} {units}]", -units), &up),
+        )
+    };
+    let ((aw, a, a_form), (bw, b, b_form)) = (glyph('a'), glyph('b'));
+    let map = stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <61> <0061> <62> <0062> endbfchar endcmap end end",
+    );
+    let y = if matches!(drawn, Drawn::YDown) { -scale } else { scale };
+    // The codes of the glyphs, their names there, and the encoding that names them.
+    let (first, names, encoding) = match drawn {
+        Drawn::HighCodes => (0xE0, ["agrave", "aacute"], "/WinAnsiEncoding"),
+        _ => (0x61, ["a", "b"], "<< /Type /Encoding /Differences [97 /a /b] >>"),
+    };
+    let codes = |text: &str| text.replace("<61>", &format!("<{first:02X}>")).replace("<62>", &format!("<{:02X}>", first + 1));
+    let map = codes(&map);
+    let content = if first == 0x61 { content.to_string() } else { content.replace("(abab)", "<E0E1E0E1>") };
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 {} {units} {units}] /FontMatrix [{scale} 0 0 {y} 0 0] /CharProcs << /{} {} 0 R /{} {} 0 R >> /Encoding {encoding} /FirstChar {first} /LastChar {} /Widths [{aw} {bw}] /ToUnicode {} 0 R /Resources << /XObject << /a {} 0 R /b {} 0 R >> /Font << /S {} 0 R >> >> >>",
+        -units,
+        names[0],
+        n + 1,
+        names[1],
+        n + 2,
+        first + 1,
+        n + 3,
+        n + 4,
+        n + 5,
+        n + 8
+    );
+    let page = PdfPage { resources: format!("/Font << /T {n} 0 R >>"), ..PdfPage::new(300.0, 200.0, &content) };
+    pdf_with(&[page], &[&font, &a, &b, &map, &a_form, &b_form, &font_file(), &descriptor(n + 6), &simple(n + 7)], None)
+}
+
+/// Type in a Type 3 font is as large as the font draws its letters, whatever the units of its glyph
+/// space (#14326): the same letters as in Source Sans 3 at 20 pt open as they do.
+#[test]
+fn type3_type_is_as_large_as_its_font_draws_it() {
+    // One size for the em and the text space unit, and glyph spaces that need 200 and 2 pt for it.
+    let fonts = [
+        (Drawn::Path, 0.001, 1000.0),
+        (Drawn::Bitmap, 0.025, 40.0),
+        (Drawn::Path, 0.01, 10.0),
+        (Drawn::Path, 0.0001, 1000.0),
+        (Drawn::Path, 1.0, 10.0),
+        (Drawn::Path, 0.01, 1000.0),
+        (Drawn::YDown, 0.01, 10.0),
+        (Drawn::Form, 0.01, 10.0),
+        (Drawn::Stroked, 0.01, 10.0),
+        (Drawn::StrokedText, 0.01, 10.0),
+        (Drawn::Hairline, 0.01, 10.0),
+        (Drawn::HighCodes, 0.01, 10.0),
+        (Drawn::Bitmap, 0.0025, 40.0),
+    ];
+    for content in [
+        "BT /FONT SIZE Tf 20 50 Td (abab) Tj ET",
+        "BT /FONT 1 Tf SIZE 0 0 SIZE 20 50 Tm (abab) Tj ET",
+        "BT /FONT SIZE Tf 50 Tz 5 Ts 20 50 Td (abab) Tj ET",
+        "q 0.5 0 0 0.5 0 0 cm BT /FONT SIZE Tf 0.866 0.5 -0.5 0.866 40 40 Tm (abab) Tj ET Q",
+    ] {
+        let shown = |font: &str, size: f64| content.replace("FONT", font).replace("SIZE", &size.to_string());
+        let ink = |d: &Document| contours(d).into_iter().reduce(|a, b| a.union(b)).expect("the type draws letters");
+        let reference = open_as(&page(&shown("F1", 20.0), ""), TextAs::Text);
+        let want = texts(&reference)[0].runs[0].style.size;
+        for (drawn, scale, units) in fonts {
+            let d = open_as(&type3_letters(drawn, scale, units, &shown("T", 20.0 / (scale * units))), TextAs::Text);
+            let case = format!("{content}: {drawn:?}, {units} units an em at {scale}");
+            assert_eq!(plain(&d), ["abab"], "{case}");
+            let size = texts(&d)[0].runs[0].style.size;
+            // A bitmap's edges are up to a pixel, 1/40 em, off.
+            let near = if matches!(drawn, Drawn::Bitmap) { want * 0.05 } else { want * 1e-3 };
+            assert!((size - want).abs() < near, "{case}: {size} pt, not {want}");
+            assert!(off(ink(&d), ink(&reference)) < near + 0.02, "{case}: {:?}, not {:?}", ink(&d), ink(&reference));
+            if (scale * units - 1.0).abs() < 1e-9 {
+                assert!((size - want).abs() < 1e-6, "{case}: a font whose em is the text space unit keeps its size, not {size}");
+            }
+        }
+    }
+}
+
+/// Type 3 glyphs drawn larger than their text's size on purpose keep it: letters with a blurred
+/// shadow, which advance as the plain ones do, and brackets and radicals of a mathematical font.
+#[test]
+fn type3_shadows_and_tall_brackets_keep_the_size_of_their_text() {
+    let content = "BT /T 20 Tf 20 50 Td (ab) Tj ET";
+    let shadow = type3_letters(Drawn::Halo, 0.001, 1000.0, content);
+    let radicals = type3_letters(Drawn::Hung, 0.003, 1000.0, content);
+    let letters = type3_letters(Drawn::Path, 0.003, 1000.0, content);
+    let brackets = String::from_utf8(letters.clone()).unwrap().replace("<0061>", "<0028>").replace("<0062>", "<0029>").into_bytes();
+    let sizes = |bytes: &[u8]| texts(&open_as(bytes, TextAs::Text)).iter().map(|t| t.runs[0].style.size.round()).collect::<Vec<_>>();
+    assert_eq!(sizes(&letters), [60.0], "letters three times as large");
+    let text = String::from_utf8(letters.clone()).unwrap();
+    let (from, to) = text
+        .split_once("/Widths [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(w, _)| (w, "0 ".repeat(w.len() / 2) + &" ".repeat(w.len() % 2)))
+        .unwrap();
+    let placed = text.replace(&format!("/Widths [{from}]"), &format!("/Widths [{to}]")).into_bytes();
+    let placed = sizes(&placed);
+    assert!(!placed.is_empty() && placed.iter().all(|s| *s == 60.0), "letters without advances: {placed:?}");
+    assert_eq!(sizes(&shadow), [20.0], "a shadow");
+    for (name, bytes) in [("brackets", &brackets), ("radicals", &radicals)] {
+        let sizes = sizes(bytes);
+        assert!(!sizes.is_empty() && sizes.iter().all(|s| *s == 20.0), "{name}: {sizes:?}");
+    }
+}
+
 /// Invisible Type 3 text (mode 3) with ToUnicode imports as searchable text.
 #[test]
 fn type3_invisible_with_to_unicode_imports_as_searchable_text() {
@@ -509,6 +722,10 @@ fn type3_with_actual_text() {
     assert_eq!(t.len(), 1, "Type 3 with ActualText should import as live text");
     assert_eq!(t[0].plain_text(), "XYZ");
 
+    // Two pieces of type on one baseline take a word each.
+    let d = open_as(&page("/Span << /ActualText (XY Z) >> BDC BT /T3U 20 Tf 20 50 Td (a) Tj 150 0 Td (b) Tj ET EMC", ""), TextAs::Text);
+    assert_eq!(plain(&d), ["XY ", "Z"]);
+
     // Empty ActualText suppresses mapped text while keeping both glyphs' artwork.
     let empty = page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");
     let d_empty = open_as(&empty, TextAs::Text);
@@ -516,6 +733,97 @@ fn type3_with_actual_text() {
     let outline_contours = contours(&open_as(&empty, TextAs::Outlines));
     assert_eq!(outline_contours.len(), 2, "The fixture draws two glyph boxes");
     assert_eq!(contours(&d_empty), outline_contours, "Empty ActualText should keep both glyph drawings");
+}
+
+/// A glyph of a Type 3 font drawn again at its place in a span with replacement text comes in as its
+/// art over the type, in its own color and blend mode, and the text stays once. One drawn just as
+/// before adds nothing, unless another glyph was drawn over it in between or it draws lines, whose pen
+/// may be another one.
+#[test]
+fn a_type3_letter_drawn_again_in_an_actual_text_span_comes_in_as_art() {
+    use vectorcraft_color::{BlendMode, Color};
+    let (red, blue) = (Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0)));
+    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    let at = "1 0 0 1 20 50 Tm";
+    for (text, shows, want) in [
+        ("XY", format!("(a) Tj 0 0 1 rg {at} (a) Tj"), vec![(normal, blue)]),
+        ("XY", format!("(a) Tj /M gs {at} (a) Tj"), vec![(multiply, red)]),
+        ("XY", format!("(a) Tj {at} (a) Tj {at} (a) Tj"), vec![]),
+        ("XY", format!("(c) Tj 200 w {at} (c) Tj"), vec![(normal, red)]),
+        ("XY", format!("(ab) Tj {at} (ab) Tj"), vec![]),
+        ("XY", format!("(a) Tj {at} 0 0 1 rg (b) Tj {at} 1 0 0 rg (a) Tj"), vec![(normal, red)]),
+        ("X Y", format!("(a) Tj 0 0 1 rg {at} (a) Tj (b) Tj"), vec![(normal, blue)]),
+    ] {
+        let content = format!("1 0 0 rg /Span << /ActualText ({text}) >> BDC BT /T3U 20 Tf {at} {shows} ET EMC");
+        let d = open_as(&page(&content, ""), TextAs::Text);
+        assert_eq!(plain(&d).concat(), text, "{content}");
+        let (mut art, mut boxes) = (vec![], vec![]);
+        d.walk(|n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                art.push((n.blend, n.appearance.items.first().and_then(|i| i.paint().color())));
+                contours_of(&path.to_bezpath(), &mut boxes);
+            }
+        });
+        assert_eq!(art, want, "{content}");
+        // The box that `a` draws and the line of `c` crosses, 0.4 em by 0.7 em, where the glyph is drawn.
+        assert_eq!(boxes.is_empty(), want.is_empty(), "{content}: {boxes:?}");
+        for b in &boxes {
+            let far = (b.x0 - 20.0).abs().max((b.width() - 8.0).abs()).max((b.height() - 14.0).abs());
+            assert!(far < 0.01, "{content}: {boxes:?}");
+        }
+    }
+}
+
+/// A visible glyph of a Type 3 font after an invisible one of the span, in its font or another, stays on
+/// the page: it takes the text, also after a change of blend mode, or comes in as its art where a path was drawn
+/// after the invisible one, which has the text by then.
+#[test]
+fn a_type3_letter_after_an_invisible_one_in_an_actual_text_span_is_kept() {
+    let at = "1 0 0 1 20 50 Tm";
+    for font in ["/T3U", "/F1"] {
+        // The path between the letters counts too.
+        for (between, art) in [("", 0), ("/M gs", 0), ("ET 0 0 1 1 re f BT", 2)] {
+            let shows = format!("{font} 20 Tf 3 Tr {at} (a) Tj {between} /T3U 20 Tf 0 Tr {at} (a) Tj");
+            let content = format!("1 0 0 rg /Span << /ActualText (X) >> BDC BT {shows} ET EMC");
+            let d = open_as(&page(&content, ""), TextAs::Text);
+            assert_eq!(plain(&d), ["X"], "{content}");
+            assert_eq!(!texts(&d)[0].first_style().fill.is_none(), art == 0, "{content}: the type is visible");
+            let mut paths = 0;
+            d.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+            assert_eq!(paths, art, "{content}");
+        }
+    }
+}
+
+/// A blended glyph of a Type 3 font drawn over itself in one text object of a span replaces it in the file,
+/// which a warning tells that its art doesn't. There is none for an opaque one, or in two text objects.
+#[test]
+fn a_blended_type3_letter_over_itself_in_an_actual_text_span_is_told_with_a_warning() {
+    let show = "/T3U 20 Tf 1 0 0 1 20 50 Tm";
+    for (between, told) in [("/M gs", true), ("0 0 1 rg", false), ("/M gs ET BT", false)] {
+        let content = format!("1 0 0 rg /Span << /ActualText (XY) >> BDC BT {show} (a) Tj {between} {show} (a) Tj ET EMC");
+        let report = import_with_report(&page(&content, ""), &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+        let warnings = report.warnings.iter().filter(|w| *w == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
+        assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
+    }
+}
+
+/// Type that a Type 3 glyph strokes in a stretched space comes in as the outline of its lines, a filled
+/// path. The glyph drawn again with another pen of the page still counts as one that draws lines, so its
+/// art comes in over the type.
+#[test]
+fn a_type3_letter_that_strokes_type_in_a_stretched_space_comes_in_again_with_another_pen() {
+    let at = "1 0 0 1 20 50 Tm";
+    let content = format!("1 0 0 rg /Span << /ActualText (XY) >> BDC BT /T3U 20 Tf {at} (d) Tj 200 w {at} (d) Tj ET EMC");
+    let d = open_as(&page(&content, ""), TextAs::Text);
+    assert_eq!(plain(&d).concat(), "XY");
+    let mut art = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            art.push((is_glyph_line_outlines(n), n.appearance.stroke().is_some()));
+        }
+    });
+    assert_eq!(art, [(true, false)], "the outline of the line round `A`, without a stroke");
 }
 
 /// Invisible Type 3 glyphs in a span whose ActualText is empty are no text: they are left out

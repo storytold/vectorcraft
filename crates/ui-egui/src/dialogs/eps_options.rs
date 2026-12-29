@@ -24,8 +24,8 @@ use craft::ui::style::TypeRole;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::{FlattenOptions, FlattenerPreset, fileio};
 use vectorcraft_eps::{Level, Overprint, Preview};
+use vectorcraft_ui_dialogs::drawing_options::{check_param, choice_param};
 
-use super::dxf_options::{check_param, choice_param};
 use super::export_host::{self, After, Export, Open};
 use super::{flatten, form};
 use crate::{VectorcraftApp, io};
@@ -40,7 +40,8 @@ const FIXED: [&str; 2] = ["preserveAlpha", "preserveOverprints"];
 const FIXED_REASON: &str = "EPS has no alpha transparency, and Overprints sets whether overprints are kept.";
 
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", io::EXPORT_SELECTION];
+const PER_EXPORT: [&str; 9] =
+    ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", "editableEps", io::EXPORT_SELECTION];
 
 /// The options a first EPS Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {
@@ -52,6 +53,7 @@ fn defaults() -> Map<String, Value> {
         ("overprints", json!(Overprint::default().id())),
         ("flattenerPreset", json!(medium)),
         ("includeLinkedFiles", json!(false)),
+        ("editableEps", json!(false)),
         ("thumbnails", json!(true)),
         ("cmykPostScript", json!(true)),
         ("compatibleGradients", json!(false)),
@@ -101,7 +103,9 @@ fn rows(presets: &Arc<[(String, String)]>) -> Vec<Param> {
                     .disabled_text(tl!("Type is written as glyph outlines, which need no fonts.")),
             ),
         Param::section(tl!("Options")),
-        check_param("includeLinkedFiles", tl!("Include Linked Files")),
+        check_param("editableEps", tl!("Editable EPS"))
+            .tooltip(TooltipSpec::new(tl!("Include an editing copy for other applications. Requires one artboard and the whole document."))),
+        check_param("includeLinkedFiles", tl!("Include Linked Files")).beside_previous(),
         check_param("thumbnails", tl!("Include Document Thumbnails")),
         check_param("cmykPostScript", tl!("Include CMYK PostScript in RGB Files")),
         check_param("compatibleGradients", tl!("Compatible Gradient and Gradient Mesh Printing")),

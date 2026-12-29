@@ -12,10 +12,14 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_doc::{Appearance, CharStyle, Document, LAYER_COLORS, LayerColor, MAX_COORD, Node, NodeId, NodeKind, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, TextObject, TextRun};
 
 use super::super::super::{CommandSpec, bad, clock_date, cmd, date_param, has_doc, index_opt, switch_or, text_param};
 use crate::{DocState, Result, Session};
+
+pub use vectorcraft_addons::color::screen_marks::KEY;
+use vectorcraft_addons::color::screen_marks::{COMMAND, owner, positions, tag};
+pub(crate) use vectorcraft_addons::color::screen_marks::{release, retag};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -23,23 +27,14 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Screen Print Marks",
         ["Object", "Plug-ins", "Color Effects"],
         None,
-        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner, and move in past the top or bottom target they would cross; they stay where they are when moving would cross another target or leave the artboard), artboard?: index (default: the active artboard), activeArtboard?: index (the active artboard the journal records for a replay; used when artboard is left out; omitted from recorded actions), allArtboards?: false; null is refused except for time} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. Another artboard's group lying on a copied artboard goes with its own artboard. One undo step, none when the marks come out the same; the selection is kept → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
+        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner, and move in past the top or bottom target they would cross; they stay where they are when moving would cross another target or leave the artboard), artboard?: index (default: the active artboard), activeArtboard?: index (the active artboard the journal records for a replay; used when artboard is left out; omitted from recorded actions), allArtboards?: false; null is refused except for time} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. Another artboard's group lying on a copied artboard goes with its own artboard. One undo step, none when the marks come out the same; the selection is kept. Marks that reach past the document's coordinate limit (4,000,000 pt on a standard canvas, 1,000,000,000 pt on an infinite canvas) are refused → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
         has_doc,
         screen_marks
     )]
 }
 
-/// The command.
-pub const COMMAND: &str = "addon.color.screenMarks";
-
-/// Where a target can go, in the order the command draws them.
-pub const POSITIONS: [&str; 8] = ["topLeft", "top", "topRight", "left", "right", "bottomLeft", "bottom", "bottomRight"];
-/// The targets drawn when `positions` is left out.
-pub const DEFAULT_POSITIONS: [&str; 4] = ["top", "bottom", "left", "right"];
 /// The name of the layer the marks go on, and of each artboard's group.
 pub const LAYER_NAME: &str = "Screen Print Marks";
-/// The object data key that marks the layer (`layer`) and each artboard's group (the artboard's id).
-pub const KEY: &str = "vc-screen-print-marks";
 /// Most spot inks one line names.
 const MAX_INKS: usize = 256;
 
@@ -59,26 +54,6 @@ fn choice(p: &Value, key: &str, options: [&'static str; 2], default: &'static st
         None => Ok(default),
         Some(v) => options.into_iter().find(|o| *o == v).ok_or_else(|| bad(COMMAND, format!("`{key}` must be {} or {}", options[0], options[1]))),
     }
-}
-
-/// The target positions `p` asks for, in [`POSITIONS`] order.
-fn positions(p: &Value) -> Result<Vec<&'static str>> {
-    let asked: Vec<&str> = match p.get("positions") {
-        None => return Ok(POSITIONS.into_iter().filter(|w| DEFAULT_POSITIONS.contains(w)).collect()),
-        Some(Value::Array(a)) => {
-            a.iter().map(|v| v.as_str().ok_or_else(|| bad(COMMAND, "`positions` must be a list of position names"))).collect::<Result<_>>()?
-        }
-        Some(_) => return Err(bad(COMMAND, "`positions` must be a list of position names")),
-    };
-    for (i, w) in asked.iter().enumerate() {
-        if !POSITIONS.contains(w) {
-            return Err(bad(COMMAND, format!("`{w}` is not a position: give {}", POSITIONS.join(", "))));
-        }
-        if asked[..i].contains(w) {
-            return Err(bad(COMMAND, format!("`positions` names `{w}` twice")));
-        }
-    }
-    Ok(POSITIONS.into_iter().filter(|w| asked.contains(w)).collect())
 }
 
 /// The paint of ink `name`: [Registration], or a spot swatch linked to it.
@@ -255,19 +230,9 @@ fn marks_layer(doc: &Document) -> Option<&Arc<Node>> {
     doc.layers.iter().find(|l| tag(l) == Some("layer"))
 }
 
-/// What `n`'s data holds under [`KEY`].
-fn tag(n: &Node) -> Option<&str> {
-    n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == KEY).map(|(_, v)| v.as_str())
-}
-
-/// The id of the artboard marks group `n` belongs to, from its data.
-fn owner(n: &Node) -> Option<u32> {
-    tag(n)?.parse().ok()
-}
-
 /// Each marks group on the marks layer of `d`, with the id of the artboard it belongs to.
 pub(crate) fn managed_owners(d: &Document) -> std::collections::HashMap<NodeId, u32> {
-    marks_layer(d).and_then(|l| l.children()).into_iter().flatten().filter_map(|k| Some((k.id, owner(k)?))).collect()
+    d.screen_print_marks_owners()
 }
 
 /// The id of the marks layer of `d`, when it has one.
@@ -287,43 +252,6 @@ pub(crate) fn copied_owners(d: &Document, locked_and_hidden: bool) -> Vec<(NodeI
     let layer = marks_layer(d).filter(|l| l.rides_with_artboard(locked_and_hidden));
     let kids = layer.and_then(|l| l.children()).into_iter().flatten();
     kids.filter(|k| k.rides_with_artboard(locked_and_hidden)).filter_map(|k| Some((k.id, owner(k)?))).collect()
-}
-
-/// Make copy `n` of an artboard's marks group belong to the artboard copied with it: its data
-/// names artboard `from`, and from now on names `to`. Duplicate Artboards, Alt-drag and paste call
-/// it on each copy they make. → whether `n` was such a group.
-pub(crate) fn retag(n: &mut Node, from: u32, to: u32) -> bool {
-    if owner(n) != Some(from) {
-        return false;
-    }
-    let (from, to) = (from.to_string(), to.to_string());
-    n.edit_attrs(|a| {
-        for (k, v) in a.data.iter_mut() {
-            if k == KEY && *v == from {
-                v.clone_from(&to);
-            }
-        }
-    });
-    true
-}
-
-/// Make the marks groups of the deleted artboards with ids `gone` ordinary art: a file opened
-/// again can give a new artboard one of those ids, and its marks are drawn afresh.
-pub(crate) fn release(d: &mut Document, gone: &std::collections::HashSet<u32>) {
-    // Groups moved off the marks layer keep their tag and count too.
-    let mut groups: Vec<NodeId> = vec![];
-    for l in &d.layers {
-        l.walk(&mut |n: &Node| {
-            if owner(n).is_some_and(|o| gone.contains(&o)) {
-                groups.push(n.id);
-            }
-        });
-    }
-    for id in groups {
-        if let Some(n) = d.node_mut(id) {
-            n.edit_attrs(|a| a.data.retain(|(k, _)| k != KEY));
-        }
-    }
 }
 
 /// Make top-level layer `layer`, which a paste made for a marks group it copied with an artboard,
@@ -443,7 +371,8 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
     let drawn: Vec<Node> = boards.iter().map(|(r, board)| marks.group(*r, *board, &mut || NodeId(0))).collect();
     // Only the stroked targets reach past their paths, by half the target weight. The lines of type
     // have no stroke; their glyphs' ink, underline and strikethrough bars included, is checked as well.
-    let past = |b: Rect, reach: f64| [b.x0 - reach, b.y0 - reach, b.x1 + reach, b.y1 + reach].iter().any(|v| !v.is_finite() || v.abs() > MAX_COORD);
+    let limit = crate::coord_limit();
+    let past = |b: Rect, reach: f64| [b.x0 - reach, b.y0 - reach, b.x1 + reach, b.y1 + reach].iter().any(|v| !v.is_finite() || v.abs() > limit);
     let beyond = |n: &Node| match &n.kind {
         NodeKind::Text(t) => {
             n.geometric_bounds().is_some_and(|b| past(b, 0.0)) || t.ink().flatten().is_some_and(|ink| past(t.xf.transform_rect_bbox(ink), 0.0))
@@ -451,7 +380,7 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
         _ => n.geometric_bounds().is_some_and(|b| past(b, marks.weight / 2.0)),
     };
     if drawn.iter().any(|g| g.children().is_some_and(|kids| kids.iter().any(|k| beyond(k)))) {
-        return Err(bad(C, format!("the marks would reach past the edge of the canvas (±{MAX_COORD} pt)")));
+        return Err(bad(C, format!("the marks would reach past the edge of the canvas (±{limit} pt)")));
     }
     // Each existing group under the artboard it belongs to, worked out once.
     let mut owned: std::collections::HashMap<u32, Vec<&Arc<Node>>> = std::collections::HashMap::new();

@@ -1,6 +1,9 @@
 use super::*;
 use crate::i18n::LangExt as _;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+use vectorcraft_color::Color;
+
+include!("../../tests/support/panels/appearance/tests.rs");
 
 #[test]
 fn halftone_inline_editor_normalizes_stored_style_case() {
@@ -11,18 +14,91 @@ fn halftone_inline_editor_normalizes_stored_style_case() {
     assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
 }
 
-/// A selected rectangle, for the panel's rows and footer.
-fn app_with_a_selected_rectangle() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({ "ids": [id] })).unwrap();
-    app
+/// The row of a new Outline Stroke, Scribble or Convert to Shape edits `onArt` for a path, and for two
+/// paths that differ in their fill. With a group, whose effect doesn't take the option, the row leaves
+/// it out.
+#[test]
+fn the_on_art_row_shows_where_every_selected_object_takes_it() {
+    for effect in ["path.outlineStroke", "stylize.scribble", "convertToShape.ellipse"] {
+        check_on_art_row(effect);
+    }
 }
 
-/// The object the panel lists, as the document holds it now.
-fn node(app: &VectorcraftApp) -> Arc<Node> {
-    first_subject(app).expect("an object")
+fn check_on_art_row(effect: &str) {
+    let mut app = app_with_a_selected_rectangle();
+    let path = node(&app).id.0;
+    let rect =
+        |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let other = rect(&mut app, 60);
+    app.run("paint.setFill", json!({"ids": [other], "color": "#ff0000"})).unwrap();
+    let member = rect(&mut app, 90);
+    let group = app.run("object.group", json!({"ids": [member]})).unwrap()["id"].clone();
+    app.run("effect.apply", json!({"ids": [path, other, group], "effect": effect, "item": null})).unwrap();
+    for (ids, shown) in [(json!([path]), true), (json!([path, other]), true), (json!([path, group]), false)] {
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let mix = mixed(&app);
+        assert_eq!(mix.is_some(), ids.as_array().unwrap().len() > 1, "{ids}");
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        let rows = editor_rows(&app, &e, &row_values(&app, mix.as_ref(), None, 0, &e));
+        assert_eq!(rows.iter().filter(|row| row.key == "onArt").count(), usize::from(shown), "{effect} {ids}");
+    }
+}
+
+/// The checkbox shows off for an effect that stores no `onArt`, and turns the option on and off again.
+/// Two paths, one without the option and one with it off, share the row.
+#[test]
+fn the_on_art_checkbox_edits_an_effect_that_stores_no_option() {
+    let label = "Apply to Fills and Strokes";
+    for effect in ["path.outlineStroke", "stylize.scribble", "convertToShape.ellipse"] {
+        let mut app = app_with_a_selected_rectangle();
+        let path = node(&app).id;
+        let other = app.run("shape.rectangle", json!({"x": 60, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("effect.apply", json!({"ids": [path.0], "effect": effect, "item": null, "defaultOnArt": false})).unwrap();
+        app.run("effect.apply", json!({"ids": [other], "effect": effect, "item": null, "params": {"onArt": false}})).unwrap();
+        let option = |app: &VectorcraftApp, id: NodeId| {
+            let doc = &app.session.active().unwrap().doc;
+            doc.node(id).unwrap().appearance.effects[0].params.get("onArt").cloned()
+        };
+        assert_eq!(option(&app, path), None, "{effect}");
+        app.run("select.set", json!({"ids": [path.0, other]})).unwrap();
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        assert_eq!(row_values(&app, mixed(&app).as_ref(), None, 0, &e).get("onArt"), Some(&json!(false)), "{effect}");
+
+        app.run("select.set", json!({"ids": [path.0]})).unwrap();
+        app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+        let mut panel = Panel::new(app, show);
+        for on in [true, false] {
+            panel.click(label);
+            assert_eq!(option(&panel.app(), path), Some(json!(on)), "{effect}");
+        }
+    }
+}
+
+#[test]
+fn activating_shared_contents_selects_members_of_both_groups() {
+    let mut app = app_with_a_selected_rectangle();
+    let mut members = Vec::new();
+    let mut groups = Vec::new();
+    for x in [0, 50] {
+        let first = app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+        let second = app.run("shape.rectangle", json!({"x": x + 15, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+        members.extend([first, second]);
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        groups.push(app.run("object.group", json!({})).unwrap()["id"].clone());
+    }
+    app.run("select.set", json!({"ids": groups})).unwrap();
+    let owner = node(&app);
+    activate(&mut app, &owner, RowKey::Contents);
+    let mut selected: Vec<_> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, members);
+    // For a group in a compound shape the panel lists the shape, whose members the row selects.
+    app.run("select.set", json!({"ids": groups})).unwrap();
+    app.run("object.compoundShape.make", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [groups[0]]})).unwrap();
+    let owner = node(&app);
+    activate(&mut app, &owner, RowKey::Contents);
+    assert_eq!(json!(app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>()), json!(groups));
 }
 
 /// The panel's picked rows, lead and anchor.
@@ -30,21 +106,6 @@ fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     let app = panel.app();
     let s = &app.ui.appearance_panel.selection;
     (s.items.clone(), s.lead, s.anchor)
-}
-
-/// Every footer action is announced as a button named by its label, and none announces a pressed state: they are
-/// plain actions. Add New Effect announces the menu it opens.
-#[test]
-fn the_footer_actions_are_buttons_without_a_pressed_state() {
-    use craft::ui::contract::{PopupKind, Role};
-
-    let panel = Panel::new(app_with_a_selected_rectangle(), show);
-    for name in ["Add New Stroke", "Add New Fill", "Add New Effect", "Delete Selected Item", "Duplicate Selected Item", "Clear Appearance"] {
-        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
-        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
-    }
-    assert_eq!(panel.popup_kind("Add New Effect"), Some(PopupKind::Menu));
-    assert_eq!(panel.popup_kind("Clear Appearance"), None);
 }
 
 /// Duplicating rows picks the copies, each right above its original, as the Layers panel does:
@@ -427,96 +488,6 @@ fn drops_pick_the_command() {
     assert!(!accepts(&group, &order, None, &drag(&[Contents]), Some(&Contents), 3, false), "where it is");
 }
 
-#[test]
-fn groups_show_a_contents_row_and_type_a_characters_row_in_their_slot() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let a = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
-    let b = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    app.run("object.group", json!({})).unwrap();
-    app.run("appearance.addFill", json!({})).unwrap();
-    app.run("appearance.addStroke", json!({})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let top = |panel: &Panel, name: &str| panel.rect(name).top();
-    assert!(top(&panel, "Stroke:") < top(&panel, "Fill:") && top(&panel, "Fill:") < top(&panel, "Contents"));
-    panel.app().run("appearance.moveItem", json!({"from": "contents", "to": 1})).unwrap();
-    panel.frame();
-    assert!(top(&panel, "Stroke:") < top(&panel, "Contents") && top(&panel, "Contents") < top(&panel, "Fill:"));
-    {
-        let mut app = panel.app();
-        let t = app.run("text.create", json!({"x": 0, "y": 60, "text": "Hi"})).unwrap()["id"].clone();
-        app.run("select.set", json!({"ids": [t]})).unwrap();
-    }
-    panel.frame();
-    assert!(panel.shows("Characters") && !panel.shows("Contents") && !panel.shows("Fill:"));
-    panel.app().run("appearance.addFill", json!({})).unwrap();
-    panel.frame();
-    assert!(top(&panel, "Fill:") < top(&panel, "Characters"));
-}
-
-#[test]
-fn the_characters_fill_chip_applies_a_swatch_to_the_text_or_active_range_and_undo_restores_it() {
-    use craft::ui::contract::Role;
-
-    fn runs(node: &Node) -> Vec<(&str, String, String, f64)> {
-        let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
-        text.runs
-            .iter()
-            .map(|run| {
-                (run.text.as_str(), run.style.fill.color().unwrap().to_hex(), run.style.stroke.color().unwrap().to_hex(), run.style.stroke_width)
-            })
-            .collect()
-    }
-
-    for active_range in [false, true] {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
-        let id = app.run("text.create", json!({"x": 0, "y": 60, "text": "AAA BBB"})).unwrap()["id"].clone();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 7, "fill": "#6224ad", "stroke": "#20a46d", "strokeWidth": 2})).unwrap();
-        app.run("appearance.addFill", json!({})).unwrap();
-        let object_fill = node(&app).appearance.items.iter().rposition(AppearanceItem::is_fill).expect("the new object fill");
-        app.run("appearance.setItem", json!({"id": id, "index": object_fill, "color": "#ec8010"})).unwrap();
-        app.run("swatch.new", json!({"name": "Character blue", "color": "#2979ff"})).unwrap();
-        if active_range {
-            app.select_tool("type");
-            app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-            app.session.set_tool_option("select", &json!({"start": 4, "end": 7}));
-            assert_eq!(super::super::character::text_editing(&app), Some((NodeId(id.as_u64().unwrap()), 4, 7)));
-        }
-
-        let before = node(&app);
-        assert_eq!(runs(&before), [("AAA BBB", "#6224ad".into(), "#20a46d".into(), 2.0)]);
-        assert_eq!(before.appearance.items[object_fill].paint().color().unwrap().to_hex(), "#ec8010");
-        let steps = undo_steps(&app);
-        let mut panel = Panel::new(app, show);
-        assert!(panel.shows_role("Characters", Role::LINK));
-        assert!(panel.shows_role("Characters fill swatch", Role::COLOR_WELL));
-        assert!(panel.shows_role("Fill swatch", Role::COLOR_WELL));
-        assert!(!panel.shows("Character blue"));
-        if active_range {
-            panel.click("Characters fill swatch");
-        } else {
-            panel.double_click("Characters fill swatch");
-        }
-        panel.click("Character blue");
-
-        let mut app = panel.app();
-        let after = node(&app);
-        assert_eq!(after.appearance, before.appearance, "the object fill is unchanged");
-        let expected = if active_range {
-            vec![("AAA ", "#6224ad".into(), "#20a46d".into(), 2.0), ("BBB", "#2979ff".into(), "#20a46d".into(), 2.0)]
-        } else {
-            vec![("AAA BBB", "#2979ff".into(), "#20a46d".into(), 2.0)]
-        };
-        assert_eq!(runs(&after), expected);
-        assert_eq!(undo_steps(&app), steps + 1);
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(node(&app), before);
-    }
-}
-
 /// Add New Fill (button, menu or shortcut) with rows picked: the copy of the active row lands
 /// right above it and is then the only picked row.
 #[test]
@@ -535,54 +506,6 @@ fn add_new_fill_selects_the_new_fill_alone() {
     let sel = current_sel(&app, Some(&*n));
     assert_eq!(sel, Sel::Item(1));
     assert_eq!(selected_items(&app, &n, sel), [1]);
-}
-
-#[test]
-fn images_show_a_contents_row_with_new_fills_and_strokes_below_it() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let mut png = vec![];
-    {
-        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))).into();
-        let (__w, __h) = (__dyn.width(), __dyn.height());
-        let (__layout, __sample, __raw) = match __dyn {
-            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLuma16(b) => (
-                craft_image_codecs::ChannelLayout::Gray,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageLumaA16(b) => (
-                craft_image_codecs::ChannelLayout::GrayA,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgb16(b) => (
-                craft_image_codecs::ChannelLayout::Rgb,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgba16(b) => (
-                craft_image_codecs::ChannelLayout::Rgba,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
-        };
-        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
-        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map(|__b| png.extend_from_slice(&__b))
-    }
-    .unwrap();
-    app.run("file.place", json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
-    let mut panel = Panel::new(app, show);
-    assert!(panel.shows("Contents") && !panel.shows("Fill:") && !panel.shows("Stroke:"));
-    panel.app().run("appearance.addStroke", json!({})).unwrap();
-    panel.frame();
-    assert!(panel.rect("Contents").top() < panel.rect("Stroke:").top());
 }
 
 #[test]
@@ -624,6 +547,43 @@ fn with_nothing_selected_it_lists_what_new_art_gets() {
     let shown = panel.shows(&want);
     crate::i18n::set_current(crate::i18n::Lang::EN);
     assert!(shown, "no {want:?}");
+}
+
+/// In a CMYK document the object's thumbnail and its Fill and Stroke swatches show out-of-gamut RGB and Lab paints as
+/// their nearest CMYK reproduction, a gradient's stops included; the object keeps the paints it has. An RGB document's
+/// panel shows them as they are.
+#[test]
+fn a_cmyk_documents_object_rows_show_printable_colors() {
+    let blue = Color::rgb8(0, 0, 255);
+    let lab = vectorcraft_color::cms::lab::srgb_to_lab([0.0, 1.0, 0.0]);
+    let green = Color::lab(lab.l, lab.a, lab.b);
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": crate::panels::color_json(&green), "keepModel": true})).unwrap();
+    let paints = |app: &VectorcraftApp| node(app).appearance.items.iter().map(|it| it.paint().clone()).collect::<Vec<_>>();
+    let stored = paints(&app);
+    assert_eq!(stored.iter().filter_map(Paint::color).collect::<Vec<_>>(), [blue, green]);
+    let mut panel = Panel::new(app, show);
+    // The fill shows in the thumbnail and its swatch, the stroke in its swatch alone.
+    let printable = assert_shown_printable(&mut panel, blue, 2);
+    assert_shown_printable(&mut panel, green, 1);
+    assert_eq!(panel.value("Fill swatch"), Some(crate::panels::srgba(&printable).to_hex()), "the swatch reads the color it shows");
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its paints");
+
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#0000ff"}]);
+    panel.app().run("paint.setFill", json!({"gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let stored = paints(&panel.app());
+    let Paint::Gradient(gradient) = &stored[0] else { panic!("a gradient fill") };
+    assert_eq!(gradient.gradient.stops[1].color, blue);
+    assert_shown_printable(&mut panel, blue, 2);
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its gradient");
+
+    panel.app().run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    panel.app().run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    panel.app().run("paint.setStroke", json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(previews_of(&mut panel, blue), 2, "an RGB document shows the fill itself");
+    assert_eq!(previews_of(&mut panel, Color::rgb8(0, 255, 0)), 1, "an RGB document shows the stroke itself");
 }
 
 /// #4174: two circles with different fills and the same stroke, effect and opacity list the
@@ -672,44 +632,6 @@ fn a_mixed_selection_lists_what_its_objects_share() {
 }
 
 #[test]
-fn a_mixed_selection_reorders_its_identical_object_effect_lists() {
-    let mut app = app_with_a_selected_rectangle();
-    let a = node(&app).id;
-    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    app.run("paint.setFill", json!({"ids": [b], "color": "#ff0000"})).unwrap();
-    app.run("select.set", json!({"ids": [a.0, b]})).unwrap();
-    for effect in ["distort.twist", "distort.roughen"] {
-        app.run("effect.apply", json!({"effect": effect, "item": null})).unwrap();
-    }
-    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
-    let order = |app: &VectorcraftApp| {
-        [a, NodeId(b)]
-            .map(|id| app.session.active().unwrap().doc.node(id).unwrap().appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>())
-    };
-    let before = order(&app);
-    let undo = steps(&app);
-    let mut panel = Panel::new(app, show);
-    assert!(panel.shows("Mixed Appearances"));
-    let drag = |panel: &mut Panel| {
-        let from = crate::panels::tests_appearance::row_spot(panel, &effect_row_label("distort.roughen"));
-        let above = panel.rect(&effect_row_label("distort.twist"));
-        panel.drag_between(from, egui::pos2(from.x, above.top() + 1.0), egui::Modifiers::NONE);
-    };
-    drag(&mut panel);
-    {
-        let mut app = panel.app();
-        assert_eq!(order(&app), [vec!["distort.roughen", "distort.twist"], vec!["distort.roughen", "distort.twist"]]);
-        assert_eq!(steps(&app), undo + 1);
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(order(&app), before);
-        app.run("effect.apply", json!({"ids": [b], "effect": "stylize.feather", "item": null})).unwrap();
-    }
-    let before = order(&panel.app());
-    drag(&mut panel);
-    assert_eq!(order(&panel.app()), before, "a common prefix does not make both lists reorderable");
-}
-
-#[test]
 fn a_mixed_selection_reorders_shared_stroke_effects_at_different_item_indices() {
     let mut app = app_with_a_selected_rectangle();
     let a = node(&app).id;
@@ -745,7 +667,7 @@ fn fresh_summary(app: &mut VectorcraftApp) -> Arc<Summary> {
     let s = summary(app).unwrap();
     assert!(app.canvas.appearance_summary.as_ref().is_some_and(|held| Arc::ptr_eq(held, &s)), "the cache holds it");
     assert_eq!(s.label, object_label(app), "the kind label");
-    let parts = |m: &Mixed| (m.shared.clone(), m.transparency, m.fills_differ);
+    let parts = |m: &Mixed| (m.shared.clone(), m.transparency, m.fills_differ, m.edit_rows);
     assert_eq!(s.mixed(app).map(parts), mixed(app).as_ref().map(parts), "the mixed summary");
     s
 }
@@ -800,56 +722,22 @@ fn the_selection_summary_is_reused_until_the_document_or_its_subjects_change() {
     assert!(fresh_summary(&mut app).mixed(&app).is_some_and(|m| !m.transparency), "the first document's again");
 }
 
-/// A fill row held across File › Revert and released on Duplicate Selected Item leaves the restored object's
-/// appearance as it is; the same drag started after the revert still duplicates the row.
-#[test]
-fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
-    use craft::ui::runtime::drag;
-
-    let mut app = app_with_a_selected_rectangle();
-    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-    let id = app.session.active().unwrap().selection.objects[0];
-    let folder = vectorcraft_testkit::TempDir::new("appearance-rows-revert");
-    let path = folder.join("drawing.vectorcraft");
-    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
-    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-    let items = |panel: &Panel| node(&panel.app()).appearance.items.len();
-
-    let mut panel = Panel::new(app, show);
-    let hold = |panel: &mut Panel| {
-        let (from, to) = (panel.rect("Fill").center(), panel.rect("Duplicate Selected Item").center());
-        panel.drag_hold_between(from, to);
-    };
-    hold(&mut panel);
-    assert!(drag::mark(panel.ctx()).is_some(), "Duplicate Selected Item takes rows of the current contents");
-    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
-    panel.app().run("select.set", json!({ "ids": [id.0] })).unwrap();
-    panel.frame();
-    let before = items(&panel);
-    assert!(drag::mark(panel.ctx()).is_none(), "the footer refuses rows of the contents File › Revert replaced");
-    panel.release();
-    assert_eq!(items(&panel), before, "the stale row duplicates nothing");
-
-    hold(&mut panel);
-    panel.release();
-    assert_eq!(items(&panel), before + 1, "a drag started after the revert still duplicates the row");
-}
-
 /// A floating group at the narrowest panel width shows the "Stroke:" and "Fill:" links whole, as wide as a wide group
 /// shows them: the stroke weight beside them is a small field inside the panel, and the stroke and fill swatches still
-/// stand in one column.
+/// stand in one column, in points and in millimeters.
 #[test]
 fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
-    use crate::panel_docking::PANEL_MIN_WIDTH;
+    use crate::panel_docking::APPEARANCE_MIN_WIDTH;
     use crate::tests::panel_harness::{Place, floated};
     let one = |shown: &crate::tests::panel_harness::Shown, name: &str, width: f32| {
         let rects = shown.rects(name);
         assert_eq!(rects.len(), 1, "one {name:?} at {width} pt: {rects:?}");
         rects[0]
     };
-    let links = |width: f32| {
-        let shown = floated(app_with_a_selected_rectangle(), "appearance", "en", Place::Floating(width), &["Stroke:", "Fill:"]);
+    let links = |width: f32, unit: &str| {
+        let mut app = app_with_a_selected_rectangle();
+        app.session.prefs.units_stroke = unit.into();
+        let shown = floated(app, "appearance", "en", Place::Floating(width), &["Stroke:", "Fill:"]);
         let [stroke, fill] = ["Stroke:", "Fill:"].map(|name| one(&shown, name, width).width());
         let [stroke_well, fill_well] = ["Stroke swatch", "Fill swatch"].map(|name| one(&shown, name, width).left());
         assert!((stroke_well - fill_well).abs() < 0.5, "the swatches stand at {stroke_well} and {fill_well} pt at {width} pt");
@@ -857,10 +745,18 @@ fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
         assert!(shown.body.contains_rect(weight), "the weight field {weight:?} stands inside the panel {:?} at {width} pt", shown.body);
         ([stroke, fill], format!("stroke swatch at {stroke_well} pt, weight {weight:?}"))
     };
-    let (wide, _) = links(400.0);
-    let (narrow, row) = links(PANEL_MIN_WIDTH);
-    for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
-        assert!(narrow[at] >= wide[at] - 0.5, "{name:?} is {} pt wide at {PANEL_MIN_WIDTH} pt and {} pt at 400 pt ({row})", narrow[at], wide[at]);
+    // Millimeters give the weight field its widest values ("352.7778 mm").
+    for unit in ["points", "millimeters"] {
+        let (wide, _) = links(400.0, unit);
+        let (narrow, row) = links(APPEARANCE_MIN_WIDTH, unit);
+        for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
+            assert!(
+                narrow[at] >= wide[at] - 0.5,
+                "{name:?} is {} pt wide at {APPEARANCE_MIN_WIDTH} pt and {} pt at 400 pt in {unit} ({row})",
+                narrow[at],
+                wide[at]
+            );
+        }
     }
 }
 
@@ -888,15 +784,179 @@ fn first_subject_is_the_node_the_document_holds() {
     assert!(first_subject(&app).is_none(), "nothing selected");
 }
 
+#[test]
+fn the_displayed_compound_contents_row_targets_its_members() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let other = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [first, other]})).unwrap();
+    app.run("object.compoundShape.make", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    let shown = node(&app);
+    activate(&mut app, &shown, RowKey::Contents);
+    let selection = &app.session.active().unwrap().selection.objects;
+    assert_eq!(selection, &[NodeId(first), NodeId(other)]);
+}
+
+#[test]
+fn a_compound_members_panel_names_and_redefines_the_compounds_style() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let member = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [first, member]})).unwrap();
+    let owner = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("graphicStyle.new", json!({"name": "Fancy", "id": owner})).unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    let label = format!("{} Fancy", crate::i18n::colon(tl!(node(&app).kind_label())));
+    let panel = Panel::new(app, show);
+    assert!(panel.shows(&label), "no {label:?}");
+
+    let mut app = panel.app();
+    app.run("paint.setFill", json!({"color": "#cc3300", "ids": [owner]})).unwrap();
+    assert!(app.session.graphic_style_of(NodeId(owner)).is_some_and(|(_, linked)| !linked));
+    let command = menu_rows(&app)
+        .into_iter()
+        .find_map(|row| match row {
+            PanelRow::Command(c) if c.id == "graphicStyle.redefine" => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(command.params, CommandRef::new("graphicStyle.redefine").params);
+    let mut states = CommandStates::new();
+    menu_states(&app, &mut states);
+    assert!(states.get(&command).is_some_and(CommandState::is_enabled));
+    app.run(&command.id, command.params).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.graphic_style("Fancy").unwrap().appearance.fill_paint(), node(&app).appearance.fill_paint());
+    assert!(app.session.graphic_style_of(NodeId(owner)).is_some_and(|(_, linked)| linked));
+    assert!(app.session.graphic_style_of(NodeId(member)).is_none());
+    assert_eq!(st.selection.objects, [NodeId(member)]);
+}
+
+#[test]
+fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
+    for command in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app_with_a_selected_rectangle();
+        let first = node(&app).id.0;
+        let member = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [first, member]})).unwrap();
+        let owner = app.run(command, json!({})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [owner]})).unwrap();
+        app.run("appearance.addStroke", json!({})).unwrap();
+        let row = node(&app).appearance.items.iter().rposition(|item| !item.is_fill()).unwrap();
+        app.run("stroke.set", json!({"item": row, "weight": 7})).unwrap();
+        let member_appearance = app.session.active().unwrap().doc.node(NodeId(member)).unwrap().appearance.clone();
+
+        app.run("select.set", json!({"ids": [member]})).unwrap();
+        assert_eq!(node(&app).id, NodeId(owner), "the panel shows the compound's rows");
+        app.run("appearance.setActiveItem", json!({"index": row})).unwrap();
+        assert_eq!(app.session.appearance_item(), Some(row));
+        assert_eq!(crate::panels::current_stroke(&app).unwrap().width, 7.0);
+        app.run("stroke.set", json!({"weight": 13})).unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects, [NodeId(member)], "the member stays selected");
+        assert_eq!(st.doc.node(NodeId(member)).unwrap().appearance, member_appearance);
+        assert_eq!(node(&app).appearance.stroke_at(Some(row)).unwrap().width, 13.0);
+        assert_eq!(crate::panels::current_stroke(&app).unwrap().width, 13.0);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(node(&app).appearance.stroke_at(Some(row)).unwrap().width, 7.0);
+
+        app.run("appearance.addFill", json!({})).unwrap();
+        let fill = node(&app).appearance.items.iter().rposition(|item| item.is_fill()).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": fill})).unwrap();
+        app.run("paint.setFill", json!({"color": "#cc3300"})).unwrap();
+        let paint = crate::panels::current_paints(&app).0;
+        assert_eq!(paint.color().map(|color| color.to_hex()), Some("#cc3300".into()));
+        assert_eq!(node(&app).appearance.fill_at(Some(fill)).unwrap().paint, paint);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects, [NodeId(member)]);
+        assert_eq!(st.doc.node(NodeId(member)).unwrap().appearance, member_appearance);
+
+        let lower = node(&app).appearance.items.iter().position(|item| item.is_fill()).unwrap();
+        assert_ne!(lower, fill, "the compound has two independently editable fills");
+        select_row(&mut app, Sel::ItemOpacity(fill));
+        let shown = node(&app);
+        assert_eq!(current_sel(&app, Some(&shown)), Sel::ItemOpacity(fill));
+        set_active(&mut app, Sel::Item(fill));
+        app.ui.appearance_panel.selection =
+            Selection::new(vec![RowKey::Item(lower), RowKey::Item(fill)], Some(RowKey::Item(fill)), Some(RowKey::Item(lower)));
+        assert_eq!(selected_items(&app, &shown, current_sel(&app, Some(&shown))), [lower, fill]);
+        let source = app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [source], "color": "#0084ff"})).unwrap();
+        app.run("select.set", json!({"ids": [member]})).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": lower})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": source, "apply": {"appearance": {"fill": {"overprint": false}}}})).unwrap();
+        let shown = node(&app);
+        assert_eq!(shown.appearance.fill_at(Some(lower)).unwrap().paint.color().map(|c| c.to_hex()), Some("#0084ff".into()));
+        assert_eq!(shown.appearance.fill_at(Some(fill)).unwrap().paint, paint);
+        app.run("appearance.reduceToBasic", json!({})).unwrap();
+        let basic = node(&app);
+        assert_eq!(basic.appearance.items.iter().filter(|item| item.is_fill()).count(), 1);
+        assert_eq!(basic.appearance.fill_paint().color().map(|c| c.to_hex()), Some("#0084ff".into()));
+    }
+}
+
+/// The fills of `id` as hex colors, bottom first.
+fn fill_colors(app: &VectorcraftApp, id: u64) -> Vec<String> {
+    let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+    n.appearance.items.iter().filter(|it| it.is_fill()).filter_map(|it| it.paint().color().map(|c| c.to_hex())).collect()
+}
+
+/// Two objects, the upper one selected first: the panel lists its rows, and a row's eye, Duplicate and Delete change that
+/// row and the equal one of the object below, plain objects and compound members alike.
+#[test]
+fn row_edits_follow_the_listed_object_when_it_paints_above_the_others() {
+    for compound in [false, true] {
+        let mut app = app_with_a_selected_rectangle();
+        let mut objects = Vec::new();
+        for (x, fills) in [(0, &["#ff0000", "#0000ff"][..]), (50, &["#0000ff"][..])] {
+            let mut rect = |x: i32| app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 10, "height": 15})).unwrap()["id"].as_u64().unwrap();
+            let (member, other) = (rect(x), rect(x + 15));
+            let owner = if compound {
+                app.run("select.set", json!({"ids": [member, other]})).unwrap();
+                app.run("object.compoundShape.make", json!({})).unwrap()["id"].as_u64().unwrap()
+            } else {
+                member
+            };
+            app.run("appearance.clear", json!({"ids": [owner]})).unwrap();
+            app.run("appearance.removeItem", json!({"ids": [owner], "indices": [0, 1]})).unwrap();
+            for (index, color) in fills.iter().enumerate() {
+                app.run("appearance.addFill", json!({"ids": [owner]})).unwrap();
+                app.run("appearance.setItem", json!({"ids": [owner], "index": index, "color": color})).unwrap();
+            }
+            objects.push((member, owner));
+        }
+        let [(below, below_owner), (above, above_owner)] = objects[..] else { panic!("two objects") };
+        app.run("select.set", json!({"ids": [above, below]})).unwrap();
+        assert_eq!(node(&app).id.0, above_owner, "the panel lists the object selected first");
+        let visible = |app: &VectorcraftApp, id: u64| {
+            let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+            n.appearance.items.iter().map(vectorcraft_doc::AppearanceItem::visible).collect::<Vec<_>>()
+        };
+
+        toggle_eye(&mut app, RowKey::Item(0), false);
+        assert_eq!((visible(&app, below_owner), visible(&app, above_owner)), (vec![true, false], vec![false]), "compound: {compound}");
+        app.run("edit.undo", json!({})).unwrap();
+
+        select_row(&mut app, Sel::Item(0));
+        let listed = node(&app);
+        duplicate_selected(&mut app, Some(&listed), Sel::Item(0)).unwrap();
+        assert_eq!(fill_colors(&app, below_owner), ["#ff0000", "#0000ff", "#0000ff"], "compound: {compound}");
+        assert_eq!(fill_colors(&app, above_owner), ["#0000ff", "#0000ff"], "compound: {compound}");
+        app.run("edit.undo", json!({})).unwrap();
+
+        select_row(&mut app, Sel::Item(0));
+        let listed = node(&app);
+        delete_selected(&mut app, Some(&listed), Sel::Item(0)).unwrap();
+        assert_eq!(fill_colors(&app, below_owner), ["#ff0000"], "compound: {compound}");
+        assert!(fill_colors(&app, above_owner).is_empty(), "compound: {compound}");
+    }
+}
+
 /// The effects of the selected objects, by object.
 fn effects_of_selection(app: &VectorcraftApp) -> Vec<Vec<Effect>> {
     let st = app.session.active().unwrap();
     st.selection.subjects().iter().map(|id| st.doc.node(*id).unwrap().appearance.effects.clone()).collect()
-}
-
-/// The undo steps of the active document.
-fn undo_steps(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().history.undo.len()
 }
 
 /// A Style picked in a Warp effect's editor changes the applied Warp to that style in place, as its dialog's OK does:
@@ -1156,4 +1216,106 @@ fn a_plug_in_parameter_named_texture_path_has_an_editor_row() {
     app.run("plugin.remove", json!({"id": "test.ui.pathkey"})).unwrap();
     assert!(keys.iter().any(|k| k == "on"), "{keys:?}");
     assert!(keys.iter().any(|k| k == "texturePath"), "{keys:?}");
+}
+
+/// Frame rows retain editable item opacity while refusing object opacity and unsupported effects.
+#[test]
+fn type_path_review_panel_exposes_only_supported_edits() {
+    let mut app = app_with_a_selected_rectangle();
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow"})).unwrap();
+    app.run("graphicStyle.redefine", json!({"name": "Default Graphic Style"})).unwrap();
+    let id = app.run("text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.typePath", json!({"ids": [id]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("paint.default", json!({})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Item(0));
+    let n = node(&app);
+    let mut rows = StackRows::new(Some(&n), &app.session.new_art(), None, &app.ui.appearance_panel.open);
+    assert!(rows.keys().contains(&RowKey::Opacity));
+    rows.restrict_type_path();
+    assert!(!rows.keys().contains(&RowKey::Opacity));
+    assert!(rows.keys().contains(&RowKey::ItemOpacity(0)));
+    let before = app.session.doc().unwrap().doc.clone();
+    toggle_eye(&mut app, RowKey::Effect(0), false);
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    toggle_eye(&mut app, RowKey::Item(0), false);
+    assert_ne!(app.session.doc().unwrap().doc, before);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Fill:"));
+    assert!(panel.shows_role("Fill:", craft::ui::contract::Role::LINK));
+    assert_eq!(panel.count_named("Opacity:"), 1, "only the open fill row exposes opacity");
+    let effect = effect_row_label("stylize.dropShadow");
+    assert!(panel.shows_role(&effect, craft::ui::contract::Role::TREE_ITEM));
+    assert!(!panel.shows_role(&effect, craft::ui::contract::Role::LINK));
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Type"));
+}
+
+#[test]
+fn aligned_eye_edits_the_displayed_group_without_changing_its_selected_child() {
+    let mut app = app_with_a_selected_rectangle();
+    let child = node(&app).id.0;
+    let sibling = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [child, sibling]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("appearance.addFill", json!({"id": group})).unwrap();
+    app.run("appearance.setItem", json!({"id": group, "index": 0, "color": "#ffffff"})).unwrap();
+    let eye_enabled = |app: &VectorcraftApp| {
+        let node = node(app);
+        let mix = mixed(app);
+        let rows = panel_rows(app, Some(&node), &app.session.new_art(), mix.as_ref(), mix.as_ref().is_none_or(|m| m.edit_rows));
+        let fill = rows.keys().iter().position(|row| *row == RowKey::Item(0)).expect("shared fill");
+        rows.toggle_enabled(fill, &EYE)
+    };
+    app.run("select.set", json!({"ids": [child, group]})).unwrap();
+    let child_appearance = app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance.clone();
+    assert_eq!(node(&app).id.0, group.as_u64().unwrap(), "the displayed stack belongs to the effective group");
+    assert!(eye_enabled(&app));
+    assert!(node(&app).appearance.items[0].visible());
+    app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).unwrap();
+    assert!(!node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
+    app.run("select.set", json!({"ids": [group, child]})).unwrap();
+    assert!(eye_enabled(&app));
+    toggle_eye(&mut app, RowKey::Item(0), true);
+    assert!(node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
+}
+
+#[test]
+fn review_appearance_summary_follows_the_target_circle_with_the_same_subject() {
+    let mut app = app_with_a_selected_rectangle();
+    let member = node(&app).id.0;
+    let other = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [member, other]})).unwrap();
+    let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    let ordinary = fresh_summary(&mut app);
+    assert_eq!(node(&app).id.0, compound);
+    // Keep the revision and subject ID fixed to check the cache's selection key.
+    app.session.active_mut().unwrap().selection.target = Some(NodeId(member));
+    let targeted = fresh_summary(&mut app);
+    assert_eq!(node(&app).id.0, member);
+    assert_ne!(targeted.label, ordinary.label);
+    assert!(Arc::ptr_eq(&targeted, &fresh_summary(&mut app)));
+    app.session.active_mut().unwrap().selection.target = None;
+    assert_eq!(fresh_summary(&mut app).label, ordinary.label);
+}
+
+#[test]
+fn review_type_path_eyes_use_frame_rows_when_the_text_stacks_differ() {
+    let mut app = app_with_a_selected_rectangle();
+    let ids =
+        [0, 50].map(|x| app.run("text.create", json!({"x": x, "y": 25, "text": "Hi", "area": {"width": 40, "height": 60}})).unwrap()["id"].clone());
+    app.run("appearance.addFill", json!({"id": ids[1]})).unwrap();
+    app.run("select.typePath", json!({"ids": ids})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    assert!(stacks_differ(&app));
+    assert!(can_edit_rows(&app));
+    toggle_eye(&mut app, RowKey::Item(0), false);
+    for id in ids {
+        app.run("select.typePath", json!({"ids": [id]})).unwrap();
+        assert!(!node(&app).appearance.items[0].visible());
+    }
 }

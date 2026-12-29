@@ -1,27 +1,40 @@
 //! The art a 3D effect builds its solids from when its object, or a member of its group, shows art
 //! it does not hold as paths: a symbol instance its symbol's art placed by the instance, a blend its
-//! key objects and steps, a clipping group (or a layer with a clipping mask) its art inside the
-//! clipping path. Each becomes a plain group of that art, keeping its transparency, so the solids
+//! key objects and steps, an envelope its bent art, a repeat its copies, a gradient mesh the
+//! flat-colored pieces Expand cuts it into, an Intertwine its members with the parts raised over
+//! others, a placed document the art of its file inside its crop, a clipping group (or a layer with a
+//! clipping mask) its art inside the clipping path, a compound shape the area its members make, in
+//! its own paint. Each becomes a plain group of that art, keeping its transparency, so the solids
 //! build from what the object shows. Images build no solid: they are traced first.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind};
+use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::intertwine::tier_areas;
+use vectorcraft_doc::live::PlacementCharges;
+use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::placed_document::BrushOwners;
+use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, PlacedDocument, RepeatKind, SymbolBoxes};
+use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
-use super::{MAX_MEMBERS, Scope, geometry, is_container, members, profile, region, reshape_members, solid_paints};
-use crate::{GeomContext, is_geometry};
+use super::{Adrift, MAX_MEMBERS, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
+use crate::geometry::ANCHOR_WORK;
+use crate::{GeomContext, is_geometry, is_pathfinder};
 
-/// The deepest nesting of symbol instances, blends and clipping groups resolved for one 3D effect.
+/// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
 const MAX_DEPTH: usize = 64;
 
 /// The most objects resolving one 3D effect's art may visit or make: every object listed (hidden
-/// ones and guides included), every symbol instance, blend and clipping group resolved, every blend
-/// step made and every object cut to a clipping path. A symbol that holds instances of another
-/// repeats that symbol's art at every level, so art with few visible objects can still take this
-/// many steps.
+/// ones and guides included), every object resolved ([`resolves`]), every blend step, bent object of
+/// an envelope, copy of a repeat, piece of a gradient mesh and member of an Intertwine made (with the
+/// copies of members it raises), every object of a placed document's art, in the files placed in it
+/// too, and every object cut to a clipping path. A symbol that holds instances of another repeats
+/// that symbol's art at every level, so art with few visible objects can still take this many steps.
 pub(super) const MAX_WORK: usize = 1 << 18;
 
 /// The most times resolving one 3D effect's art may cut an image's frame to a clipping path to
@@ -42,9 +55,118 @@ pub(crate) fn image_refusal(label: &str) -> String {
     format!("{label} can't build a solid from an image: trace it first with Object › Image Trace › Make.")
 }
 
-/// Is `n` a symbol instance, a blend or a clipping group or layer?
+/// [`image_refusal`] for an image in the art of the placed file `file`.
+fn placed_image_refusal(label: &str, file: &str) -> String {
+    format!(
+        "{label} can't build a solid from an image in the placed document \"{file}\": trace it first with Object › Image Trace › Make in that file."
+    )
+}
+
+/// The quads each side of a gradient mesh's patch is cut into for its pieces, as Expand cuts it.
+const MESH_SUBDIVISION: usize = 8;
+
+/// Is `n` a live object whose evaluated art a 3D effect builds solids from: a blend, an envelope, a
+/// repeat, a gradient mesh, an Intertwine or a placed document? Not a placed document that Outline
+/// mode shows as its box crossed from corner to corner ([`vectorcraft_doc::placed_document::Crossed`]):
+/// that box is no art of its file.
+pub(crate) fn resolves_live(n: &Node) -> bool {
+    match n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Mesh(_) | NodeKind::Intertwine { .. } => true,
+        NodeKind::PlacedDocument(_) => !vectorcraft_doc::placed_document::crossed(),
+        _ => false,
+    }
+}
+
+/// Does `n` show a placed document ([`any_placed_document`])? No placed document of a document without
+/// images has a file, so none counts there.
+pub fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
+    !symbols.document().images.is_empty() && any_placed_document(symbols, n, &mut |_| true)
+}
+
+/// Is `test` true of a placed document that `n` holds, in it, in the opacity masks of the objects in
+/// it, or in the art of the symbols they show? In an envelope whose Distort Pattern Fills makes tiles
+/// part of its art, the art of the patterns that objects paint with counts too. Patterns that the
+/// tiles paint with stay fills, so their art does not, unless another such envelope around that one
+/// makes their tiles part of its art.
+pub fn any_placed_document(symbols: &SymbolBoxes, n: &Node, test: &mut dyn FnMut(&PlacedDocument) -> bool) -> bool {
+    /// Whether `around` is the first or the largest number given for `name`.
+    fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
+        let rises = most.get(name).is_none_or(|m| *m < around);
+        if rises {
+            most.insert(name, around);
+        }
+        rises
+    }
+    // The symbols and the patterns walked, with the most such envelopes around them so far: fewer
+    // make no more tiles part of the art.
+    let (mut seen, mut patterns) = (HashMap::new(), HashMap::new());
+    // The objects left, each with how many envelopes around it have still to make tiles of its fills.
+    let mut left = vec![(n, 0usize)];
+    while let Some((n, around)) = left.pop() {
+        let mut inside = around;
+        let mut symbol = |name: &str| {
+            if let Some(s) = symbols.symbol(name)
+                && rises(&mut seen, &s.name, around)
+            {
+                left.push((&s.art, around));
+            }
+        };
+        match &n.kind {
+            NodeKind::PlacedDocument(p) if test(p) => return true,
+            NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
+            // A symbol whose art holds an instance of itself in an envelope would count without end.
+            // Envelopes in symbols nest past the depth of one symbol's art, up to the drawn depth.
+            NodeKind::Envelope { options, .. } if options.patterns() => inside = (around + 1).min(vectorcraft_doc::depth::MAX_DRAWN_DEPTH),
+            _ => {}
+        }
+        if inside > 0 {
+            for paint in node_paints(n).chain(override_paints(n)) {
+                if let Paint::Pattern { pattern, .. } = paint
+                    && rises(&mut patterns, pattern, inside)
+                    && let Some(def) = symbols.document().pattern(pattern)
+                {
+                    left.extend(def.art.iter().map(|a| (&**a, inside - 1)));
+                }
+            }
+        }
+        if let Some(m) = &n.extras().mask {
+            // An envelope bends a linked mask with the object and leaves an unlinked one as it is.
+            left.push((&m.art, if m.linked { around } else { 0 }));
+        }
+        left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside)));
+    }
+    false
+}
+
+/// `doc` as commands give it to the 3D effects of `nodes`: with the files of its placed documents
+/// read and their resources added ([`Document::with_placed_art`]) when one of `nodes` shows a
+/// placed document, so that the solids build from its art and their faces find its patterns. The
+/// colors of that art link to the swatches of its file
+/// ([`Document::separate_placed_swatches`]), not to different ones of `doc` with the same names, and
+/// the brushed strokes in its symbols and patterns name that file ([`BrushOwners`]).
+/// Drawing uses the files read already ([`Document::with_read_resources`]) and does not call this.
+pub fn three_d_document<'d, 'n>(doc: &'d Document, nodes: impl IntoIterator<Item = &'n Node>) -> Cow<'d, Document> {
+    let symbols = doc.symbol_boxes();
+    if !nodes.into_iter().any(|n| shows_placed_document(&symbols, n)) {
+        return Cow::Borrowed(doc);
+    }
+    let mut own = doc.clone();
+    own.separate_placed_swatches();
+    let _brushes = BrushOwners::name();
+    Cow::Owned(own.with_placed_art().into_owned())
+}
+
+/// Is `n` a symbol instance, a live object [`resolves_live`] takes, a clipping group or layer or a
+/// compound shape?
 pub(crate) fn resolves(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. }) || n.clips()
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n) || n.clips() || n.is_compound_shape()
+}
+
+/// Is `n` a compound shape with paint of its own, which builds from the area of its members? One
+/// without paint builds from the members in their own paint.
+fn builds_area(n: &Node) -> bool {
+    n.is_compound_shape() && n.appearance.items.iter().any(crate::paints)
 }
 
 /// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
@@ -55,37 +177,202 @@ fn needs(n: &Node) -> bool {
             return true;
         }
         if is_container(n) {
-            stack.extend(kids(n).iter().filter(|c| c.visible).map(|c| &**c));
+            stack.extend(n.editing_children().iter().filter(|c| c.visible).map(|c| &**c));
         }
     }
     false
 }
 
-/// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
-/// is a symbol instance, a blend or a clipping group, otherwise a group with `n`'s id, appearance
-/// and transparency holding that art (a symbol instance's symbol art from `doc`). An error names
-/// what can't be resolved: an image, a missing symbol, art nested or numbering past the limits, or
-/// a clipping path too complex to cut the art with. `label` is the effect's name. The art is cut
-/// for the solid effect `n` carries ([`resolve_for`]).
-pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
-    let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
-    resolve_for(doc, n, label, every_fill)
+/// The fewest objects that [`Resolver::list`] counts of `members`, `depth` levels into the contents
+/// of an envelope, once the envelope is evaluated, and whether each member leaves at least one.
+/// Counting stops past [`MAX_MEMBERS`]. Members that may leave none are not counted: hidden ones,
+/// guides, those with effects of their own or that paint nothing, type, symbol instances, clipping
+/// paths and compound shapes with paint of their own, and those deeper than [`MAX_DEPTH`]. The limit
+/// on the work bounds what these make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
+/// blend, whose copies can be turned or scaled: only Specified Steps blends keep their steps then,
+/// and a Repeater, laid out again, isn't counted.
+pub(super) fn fewest_objects(doc: Option<&Document>, members: &[Arc<Node>], depth: usize, placed: bool) -> (usize, bool) {
+    let (mut fewest, mut every) = (0usize, true);
+    for n in members {
+        let here = if !n.visible || n.is_guide() || has_effects(n) || depth > MAX_DEPTH { 0 } else { fewest_of(doc, n, depth, placed) };
+        fewest = fewest.saturating_add(here);
+        every &= here > 0;
+        if fewest > MAX_MEMBERS {
+            break;
+        }
+    }
+    (fewest, every)
 }
 
-/// [`resolve`] for the 3D effect that builds from `n`: `every_fill` for Rotate, which turns every
-/// fill, so each fill a clipping path cuts keeps its own place among the strokes. Otherwise the
-/// effect builds from the top fill, and the fills cut go together in the top fill's place.
-pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool) -> Result<Cow<'a, Node>, String> {
-    if !needs(n) {
-        return Ok(Cow::Borrowed(n));
+/// [`fewest_objects`] for the visible object `n` without effects.
+fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> usize {
+    let inside = |members: &[Arc<Node>], placed| fewest_objects(doc, members, depth + 1, placed);
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => usize::from(n.appearance.items.iter().any(crate::paints)),
+        NodeKind::Repeat(r) => match (&r.kind, inside(r.repeated(), true)) {
+            // A Repeater may place one source at a time.
+            (RepeatKind::Repeater(_), (_, true)) if !placed => r.instances(doc),
+            (RepeatKind::Repeater(_), _) | (_, (0, _)) => 0,
+            (_, (each, _)) => r.instances(doc).saturating_mul(each),
+        },
+        NodeKind::Blend { children, spec } => {
+            let (keys, every) = inside(children, true);
+            let keeps_steps = !placed || matches!(spec.spacing, BlendSpacing::Steps(_));
+            if !every || !keeps_steps || keys > MAX_MEMBERS {
+                return keys;
+            }
+            vectorcraft_doc::blend::blend_steps(children, spec).into_iter().fold(keys, usize::saturating_add)
+        }
+        // Each patch gives at least one piece.
+        NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
+        NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
+        // The clipping path is no object of its own.
+        _ if n.clips() => {
+            let (below, above) = kids(n).split_at(n.clipping_path_index().unwrap_or_default());
+            inside(below, placed).0.saturating_add(inside(above.get(1..).unwrap_or_default(), placed).0)
+        }
+        // Its members can leave no area.
+        _ if builds_area(n) => 0,
+        // A Shaper group's original shapes are not drawn.
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(n.editing_children(), placed).0,
+        _ => 0,
     }
-    let mut r = Resolver { doc, label, every_fill, leaves: 0, work: 0, cuts: 0, shown: None };
-    let children = r.content(n, 0);
+}
+
+/// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
+/// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
+/// that art (a symbol instance's symbol art from `doc`). A Shaper group becomes a plain group
+/// without its original shapes, which are not drawn, so the first piece of the art made from it is
+/// not taken for them. An error names what can't be resolved: an image, a missing symbol, a placed
+/// document whose file isn't read, art nested or numbering past the limits, or a clipping path too
+/// complex to cut the art with. `label` is the effect's name. The art is cut for the solid effect `n`
+/// carries ([`resolve_for`]).
+pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
+    resolve_for(doc, n, label, carried_solid(n))
+}
+
+/// The id and parameters of a 3D effect.
+type Fx<'a> = (&'a str, &'a serde_json::Value);
+
+/// The Extrude & Bevel, Inflate or Rotate effect `n` carries.
+fn carried_solid(n: &Node) -> Option<Fx<'_>> {
+    super::solid(&n.appearance.effects).map(|(_, fx)| (fx.id.as_str(), &fx.params))
+}
+
+/// [`resolve`] for the 3D effect `fx` that builds from `n`, `None` for the Revolve it carries.
+/// Rotate turns every fill, so each fill a clipping path cuts keeps its own place among the strokes. The other
+/// effects build from the top fill, and the fills cut go together in the top fill's place. The
+/// Pathfinder effects of a symbol instance do nothing on it, so the group holds them hidden: they
+/// keep their places in the list, by which callers name the 3D effect.
+pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
+    resolve_with(doc, n, label, fx, false)
+}
+
+/// [`resolve`] for the meshes of the solids, with the gradients of the art placed where it is
+/// painted without the 3D effect ([`mesh_paint::settled`]).
+pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
+    let resolved = resolve_with(doc, n, label, carried_solid(n), true)?;
+    Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
+}
+
+/// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
+/// is set. Type in it that an envelope has bent is joined into one object first
+/// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend.
+fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
+    match bent_type::joined(n) {
+        Some(joined) => resolve_plain(doc, &joined, label, fx, place).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, fx, place),
+    }
+}
+
+fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
+    if !needs(n) {
+        return Ok(without_originals(n));
+    }
+    let _shapes = crate::TypeOnOnePath::enter();
+    let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
+    let unmounted = doc.is_some_and(|d| shows_placed_document(&d.symbol_boxes(), n));
+    let resolver = |room| Resolver {
+        host: doc,
+        unmounted,
+        mounted: None,
+        label,
+        every_fill,
+        place,
+        room,
+        leaves: 0,
+        work: 0,
+        nodes: Default::default(),
+        cuts: 0,
+        apart: false,
+        shown: None,
+        file: None,
+    };
+    let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
+    let charges = PlacementCharges::now();
+    let mut r = resolver(room);
+    // The effect builds from the outlines of the objects, not from the faces that 3D effects in them draw.
+    let mut children = crate::group::keeping_three_d_members(|| r.content(n, 0));
+    // Are the solids of the pieces, after the geometry effects before the 3D effect, past the limits
+    // of one object? The shapes are only measured here, so they take nothing from a limit on the
+    // objects of the result: those the solids are built from do.
+    let past = |kids: &[Arc<Node>]| {
+        let Some(fx) = fx else { return false };
+        let measured = PlacementCharges::now();
+        let shapes = members_apart(&Node::group(n.id, kids.to_vec()), label, room).map(|mut shapes| {
+            let effects = &n.appearance.effects;
+            let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
+            carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
+            shapes
+        });
+        measured.take_back();
+        shapes.is_ok_and(|shapes| carried::past_limits(fx, &shapes))
+    };
+    let refused = match &children {
+        Ok(kids) => r.apart && past(kids),
+        Err(_) => r.apart,
+    };
+    if refused {
+        // Art past the limits with its copies apart may fit them with the copies as one outline.
+        charges.take_back();
+        // The resources of the placed files added for the first try serve this one too.
+        r = Resolver { unmounted: r.unmounted, mounted: r.mounted.take(), ..resolver(room.none()) };
+        children = crate::group::keeping_three_d_members(|| r.content(n, 0));
+    }
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
     let mut out = n.clone();
+    out.extras_mut().shaper = None;
+    out.extras_mut().compound_shape = false;
     out.kind = NodeKind::Group { children: children?, clip: false };
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
+            e.visible = false;
+        }
+    }
     Ok(Cow::Owned(out))
+}
+
+/// `n`, or when it is a Shaper group a plain group of the shapes it draws.
+fn without_originals(n: &Node) -> Cow<'_, Node> {
+    if n.extras().shaper.is_none() {
+        return Cow::Borrowed(n);
+    }
+    let mut out = n.clone();
+    out.extras_mut().shaper = None;
+    if let Some(children) = out.children_mut() {
+        *children = n.editing_children().to_vec();
+    }
+    Cow::Owned(out)
+}
+
+/// `art`, the art a 3D effect of `n` built from [`resolve_for`]'s group, without the Pathfinder
+/// effects of a symbol instance, which that group holds hidden.
+pub(crate) fn without_instance_pathfinder(n: &Node, mut art: Node) -> Node {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        art.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    }
+    art
 }
 
 #[cfg(test)]
@@ -95,18 +382,35 @@ thread_local! {
 }
 
 struct Resolver<'a> {
-    doc: Option<&'a Document>,
+    /// The document the art is in.
+    host: Option<&'a Document>,
+    /// Does the art show a placed document whose resources [`Self::mount`] has still to look for?
+    unmounted: bool,
+    /// `host` with the resources of its placed files that it lacks, once [`Self::mount`] has added
+    /// them.
+    mounted: Option<Document>,
     label: &'a str,
     /// Does each fill a clipping path cuts become a piece of its own ([`resolve_for`])?
     every_fill: bool,
+    /// Are the gradients of art a clipping path cuts placed before the cut ([`resolve_placed`])?
+    place: bool,
+    /// The most shapes the copies of one Transform effect in a clipping group are cut as, each with
+    /// its own paints ([`carried::reshape`]).
+    room: Room,
     /// The objects other than groups and layers kept so far, counted against [`MAX_MEMBERS`].
     leaves: usize,
     /// The objects visited or made so far, counted against [`MAX_WORK`].
     work: usize,
+    /// The symbol art in the members drawn on a plane ([`Self::draw_on_plane`]).
+    nodes: crate::reshape::SymbolNodes,
     /// The image frames cut to clipping paths so far, counted against [`MAX_IMAGE_CUTS`].
     cuts: usize,
+    /// Was a Transform effect's copy cut as a shape of its own?
+    apart: bool,
     /// Inside clipping groups, what their clipping paths show together.
     shown: Option<Shown>,
+    /// Inside the art of a placed document, the name of its file, for the refusal of an image there.
+    file: Option<String>,
 }
 
 /// The clipping paths around the art being listed, outermost first, with the box of what they
@@ -118,17 +422,65 @@ struct Shown {
 }
 
 impl Resolver<'_> {
-    /// Count `steps` more objects visited or made, or an error past [`MAX_WORK`].
+    /// The document that the symbols of the art are looked up in. The art of a placed document names
+    /// the resources of its file under names of their own, so they are never taken for those of the
+    /// host, nor those of the host for the file's, whichever art is being resolved.
+    fn doc(&self) -> Option<&Document> {
+        self.mounted.as_ref().or(self.host)
+    }
+
+    /// Before a live object that can hold a placed document is evaluated: add the resources of the
+    /// placed files read already to [`Self::doc`] when the art shows one, once for all the art. No
+    /// file is read for it.
+    fn mount(&mut self) {
+        if std::mem::take(&mut self.unmounted) {
+            self.mounted = self.host.and_then(Document::with_read_resources);
+        }
+    }
+
+    /// Count `steps` more objects visited or made, or an error past [`MAX_WORK`] or when they do not
+    /// fit the steps left for all 3D geometry ([`spend_face_work`], an object counted as a face).
     fn spend(&mut self, steps: usize) -> Result<(), String> {
         self.work = self.work.saturating_add(steps);
-        if self.work > MAX_WORK {
+        if self.work > MAX_WORK || !spend_face_work(steps) {
             return Err(self.too_much_work());
         }
         Ok(())
     }
 
+    /// Count `anchors` anchors just made among the steps left for all 3D geometry, or an error when
+    /// they do not fit.
+    fn spend_anchors(&self, anchors: usize) -> Result<(), String> {
+        if spend_geometry_work(anchors.saturating_mul(ANCHOR_WORK)) { Ok(()) } else { Err(self.too_much_work()) }
+    }
+
+    /// Count cutting `area` to `clip` among the steps left for all 3D geometry before it is done
+    /// ([`spend_boolean_work`]), or an error when it does not fit.
+    fn spend_cut(&self, area: &PathData, clip: &PathData) -> Result<(), String> {
+        if spend_boolean_work([area, clip]) { Ok(()) } else { Err(self.too_much_work()) }
+    }
+
+    /// Count `shapes` more shapes that Transform effects' copies are cut as, or an error past
+    /// [`MAX_MEMBERS`].
+    fn count_apart(&mut self, shapes: usize) -> Result<(), String> {
+        self.apart |= shapes > 0;
+        self.leaves = self.leaves.saturating_add(shapes);
+        if self.leaves > MAX_MEMBERS {
+            return Err(self.too_many());
+        }
+        Ok(())
+    }
+
     fn too_much_work(&self) -> String {
-        format!("{} can't build solids from this art: its symbol instances, blends and clipping groups hold too many objects", self.label)
+        format!("{} can't build solids from this art: its symbol instances, live objects and clipping groups hold too many objects", self.label)
+    }
+
+    /// The error for an image in the art, which names the placed file that holds it.
+    fn no_images(&self) -> String {
+        match &self.file {
+            Some(file) => placed_image_refusal(self.label, file),
+            None => image_refusal(self.label),
+        }
     }
 
     /// `f` run on the art of `c`. The effects of an object or group can move its art into a clip,
@@ -156,7 +508,7 @@ impl Resolver<'_> {
             return Ok(true);
         }
         if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
-            return Err(image_refusal(self.label));
+            return Err(self.no_images());
         }
         let clips = shown.clips.clone();
         let mut left = PathData::single(SubPath::polyline(&corners, true));
@@ -170,6 +522,7 @@ impl Resolver<'_> {
                 return Err(self.too_much_work());
             }
             self.spend(1)?;
+            self.spend_cut(&left, &clip.0)?;
             left =
                 po::try_boolean(&left, FillRule::NonZero, &clip.0, clip.1, po::BoolOp::Intersect, CUT_PRECISION).map_err(|_| self.too_complex())?;
             if left.subpaths.iter().all(|s| s.area().abs() <= SHOWN_AREA) {
@@ -179,8 +532,36 @@ impl Resolver<'_> {
         Ok(false)
     }
 
-    /// The art `n`, a symbol instance, a blend, a clipping group or layer, or a group holding one,
-    /// shows, as the members of a plain group.
+    /// Draw `member`, a group of the flat art of a symbol instance with the instance's geometry
+    /// effects, on the plane of `h`. The live art and symbol art in it are counted before they are made,
+    /// as [`Self::content`] counts those of a member that is on no plane, out of what [`MAX_WORK`] has
+    /// left, and an error is given for art past a limit and for a placed document whose file isn't read.
+    fn draw_on_plane(&mut self, member: &mut Node, h: craft_geom::Homography) -> Result<(), String> {
+        self.mount();
+        let doc = self.doc();
+        // Its geometry effects may leave fewer objects, so only without them do these count.
+        if !has_effects(member) {
+            let fewest = fewest_objects(doc, kids(member), 0, false).0;
+            if self.leaves.saturating_add(fewest) > MAX_MEMBERS {
+                return Err(self.too_many());
+            }
+        }
+        if let Some(file) = unread_file(doc, member, &mut HashSet::new(), 0) {
+            return Err(unread(self.label, &file));
+        }
+        let mut left = MAX_WORK.saturating_sub(self.work);
+        self.nodes.restart_with(left as u64);
+        let nodes = &self.nodes;
+        let drawn =
+            vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::draw_instance_on_plane(doc, member, h, nodes), 0));
+        self.work = MAX_WORK - left;
+        if drawn.is_some_and(|(complete, _)| complete) { Ok(()) } else { Err(self.too_much_work()) }
+    }
+
+    /// The art `n`, an object that [`resolves`] takes or a group holding one, shows, as the members
+    /// of a plain group. Type that an envelope bends is one object in it ([`bent_type::joined`]). The
+    /// copies of a blend and of a repeat hold their envelopes as they are, and each is bent when it is
+    /// listed.
     fn content(&mut self, n: &Node, depth: usize) -> Result<Vec<Arc<Node>>, String> {
         let label = self.label;
         if depth > MAX_DEPTH {
@@ -189,8 +570,8 @@ impl Resolver<'_> {
         self.spend(1)?;
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                let missing = || format!("{label} can't build a solid from the instance of symbol \"{symbol}\": the symbol's art isn't available");
-                let doc = self.doc.ok_or_else(missing)?;
+                let missing = || missing_symbol(label, symbol);
+                let doc = self.doc().ok_or_else(missing)?;
                 let sym = doc.symbols.iter().find(|s| s.name == *symbol).ok_or_else(missing)?;
                 // Counted before the art is placed, so a symbol past the limit is never copied:
                 // first its own objects, which the instance's overrides keep, then the most
@@ -198,12 +579,29 @@ impl Resolver<'_> {
                 if self.work.saturating_add(sym.art.count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
-                let art = vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, n);
-                let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+                let anchors = anchors_to_place(&sym.art);
+                self.spend_anchors(anchors)?;
+                let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+                let slices = doc.symbol_slice_map(symbol, *xf);
+                let most = slices.as_ref().map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
                     return Err(self.too_much_work());
                 }
-                let placed = doc.place_symbol_art(symbol, &art, *xf).ok_or_else(missing)?;
+                let mut placed = doc.place_symbol_art(symbol, &art, *xf).ok_or_else(missing)?;
+                // The guides place a copy of an object that crosses them in each cell it reaches,
+                // with the masks that move with it. The copies past the first count once they are made.
+                if slices.is_some() {
+                    self.spend_anchors(anchors_to_place(&placed).saturating_sub(anchors))?;
+                }
+                // A member in perspective shows on its plane, its own geometry effects applied first
+                // ([`Self::list`] leaves them out). An instance with a 3D effect of its own, a member or
+                // the one the solid is made for, has the solid of its flat art.
+                if let Some(h) = n.projection().filter(|_| depth > 0 && !crate::live::makes_solid(n)) {
+                    let mut member = Node::group(n.id, vec![Arc::new(placed)]);
+                    member.appearance.effects = crate::reshape::geometry_effects(n).into_iter().cloned().collect();
+                    self.draw_on_plane(&mut member, h)?;
+                    placed = member;
+                }
                 Ok(self.list(&[Arc::new(placed)], depth + 1)?.0)
             }
             NodeKind::Blend { children, spec } => {
@@ -213,15 +611,60 @@ impl Resolver<'_> {
                     return Err(self.too_many());
                 }
                 self.spend(made)?;
-                let steps: Vec<Arc<Node>> = crate::expand_live(self.doc, n).into_iter().map(Arc::new).collect();
+                self.mount();
+                let steps: Vec<Arc<Node>> = crate::expand_live(self.doc(), n).into_iter().map(Arc::new).collect();
+                self.spend_anchors(anchors_of(&steps))?;
                 Ok(self.list(&steps, depth + 1)?.0)
             }
+            NodeKind::Mesh(m) => {
+                // Each piece builds a solid of its own, so a mesh of more pieces than are left is
+                // refused before they are all cut. The quads they are cut from count before that among
+                // the steps left for all 3D geometry.
+                let room = MAX_MEMBERS.saturating_sub(self.leaves);
+                let patches = (m.rows as usize).saturating_mul(m.cols as usize).min(room);
+                if !spend_face_work(patches.saturating_mul(MESH_SUBDIVISION * MESH_SUBDIVISION)) {
+                    return Err(self.too_much_work());
+                }
+                let pieces = m.pieces_within(MESH_SUBDIVISION, room).ok_or_else(|| self.too_many())?;
+                self.spend(pieces.len())?;
+                let pieces: Vec<Arc<Node>> = vectorcraft_doc::live::mesh_piece_nodes(m, pieces).into_iter().map(Arc::new).collect();
+                Ok(self.list(&pieces, depth + 1)?.0)
+            }
+            NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+                // Counted before the copies are made, as a blend's steps are. An envelope makes those
+                // of the repeats and blends in it as it bends them.
+                let made = match &n.kind {
+                    NodeKind::Repeat(r) => r.instances(self.doc()),
+                    NodeKind::Envelope { content, .. } => fewest_objects(self.doc(), content, 0, false).0,
+                    _ => 0,
+                };
+                if self.leaves.saturating_add(made) > MAX_MEMBERS {
+                    return Err(self.too_many());
+                }
+                self.evaluated(n, depth)
+            }
+            NodeKind::PlacedDocument(p) => {
+                let Some(read) = p.art_read(self.doc()).0.filter(|read| !read.is_preview()) else {
+                    return Err(unread(label, p.link.name()));
+                };
+                // Counted before the art or the resources of the file are copied. The files placed
+                // in it are placed documents in that art, counted in turn.
+                if self.work.saturating_add(read.shown_art().count_with_masks()) > MAX_WORK {
+                    return Err(self.too_much_work());
+                }
+                let outer = self.file.replace(p.link.name().to_string());
+                let art = self.evaluated(n, depth);
+                self.file = outer;
+                art
+            }
             _ if n.clips() => {
-                let Some((first, rest)) = kids(n).split_first() else { return Ok(vec![]) };
+                let Some((first, rest)) = vectorcraft_doc::split_clipping_path(kids(n)) else { return Ok(vec![]) };
                 if clip_nested_past(first, MAX_DEPTH.saturating_sub(depth)) {
                     return Err(self.too_deep());
                 }
                 let clip = Arc::new(clip_area(first));
+                // The unions the area takes count before they are made; one that does not fit fails here.
+                self.spend_anchors(clip.0.anchor_count())?;
                 // An image wholly outside what the clips around it show together draws nothing and
                 // is left out.
                 let here = clip.0.bounds().unwrap_or(Rect::ZERO);
@@ -230,25 +673,64 @@ impl Resolver<'_> {
                 inner_shown.bounds = inner_shown.bounds.intersect(here);
                 inner_shown.clips.push(clip.clone());
                 self.shown = Some(inner_shown);
-                let listed = self.list(rest, depth + 1);
+                let rest: Vec<Arc<Node>> = rest.cloned().collect();
+                let listed = self.list(&rest, depth + 1);
                 self.shown = outer;
                 let (inner, _) = listed?;
                 let mut out = vec![];
                 for c in &inner {
-                    if let Some(c) = self.clipped(c, &clip, depth + 1)? {
+                    let placed = self.place.then(|| mesh_paint::settled(c)).flatten();
+                    if let Some(c) = self.clipped(placed.as_ref().unwrap_or(c), &clip, depth + 1)? {
                         out.push(Arc::new(c));
                     }
                 }
                 Ok(out)
             }
-            _ => Ok(self.list(kids(n), depth + 1)?.0),
+            // One path of the shape's area in its own paint, inside the shape's transparency, which
+            // the group around it takes.
+            _ if builds_area(n) => {
+                // Its own objects count before they are combined. The art of the symbols among them
+                // takes at most what the limit has left.
+                self.spend(n.count_with_masks())?;
+                self.mount();
+                // Combining the members leaves out an instance without art, which would build an area
+                // the shape does not have.
+                if let Some(symbol) = symbol_without_art(self.doc(), n) {
+                    return Err(missing_symbol(label, symbol));
+                }
+                let room = MAX_WORK.saturating_sub(self.work);
+                let (area, made) = crate::group::compound_shape_area_within(self.doc(), n, room).ok_or_else(|| self.uncombined())?;
+                self.spend(made)?;
+                if area.is_empty() {
+                    return Ok(vec![]);
+                }
+                let area = shape(n, area, FillRule::NonZero, n.appearance.items.clone());
+                Ok(self.list(&[Arc::new(area)], depth + 1)?.0)
+            }
+            _ => Ok(self.list(n.editing_children(), depth + 1)?.0),
         }
     }
 
-    /// The visible members of `children` as plain art: images refused, guides left out, symbol
-    /// instances, blends and clipping groups resolved into groups with their transparency and
-    /// geometry effects, groups holding them rebuilt. Also whether any member changed: a group
-    /// whose members did not is kept as it is. Each object is visited once.
+    /// The art that live object `n` evaluates to, listed. Evaluation takes no more objects than
+    /// [`MAX_WORK`] has left, and reserves them before it makes them where it can. They and their
+    /// anchors count among the steps left for all 3D geometry.
+    fn evaluated(&mut self, n: &Node, depth: usize) -> Result<Vec<Arc<Node>>, String> {
+        self.mount();
+        let mut left = MAX_WORK.saturating_sub(self.work);
+        let art = crate::live::expand_live_charged(self.doc(), n, &mut left);
+        spend_face_work((MAX_WORK - left).saturating_sub(self.work));
+        self.work = MAX_WORK - left;
+        let art = art.ok_or_else(|| self.too_much_work())?.into_iter();
+        let art: Vec<Arc<Node>> = art.map(|n| Arc::new(bent_type::joined(&n).unwrap_or(n))).collect();
+        self.spend_anchors(anchors_of(&art))?;
+        Ok(self.list(&art, depth + 1)?.0)
+    }
+
+    /// The visible members of `children` as plain art: images refused, guides and the original
+    /// shapes of a Shaper group among them left out, objects that [`resolves`] takes resolved into
+    /// groups with their transparency and geometry effects, groups holding them rebuilt. Also whether
+    /// any member changed: a group whose members did not is kept as it is. Each object is visited
+    /// once.
     fn list(&mut self, children: &[Arc<Node>], depth: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         let mut out = Vec::with_capacity(children.len());
         let mut changed = false;
@@ -265,11 +747,16 @@ impl Resolver<'_> {
                     changed = true;
                     continue;
                 }
-                return Err(image_refusal(self.label));
+                return Err(self.no_images());
             }
             if resolves(c) {
                 let kids = self.inside(c, |r| r.content(c, depth))?;
-                out.push(Arc::new(with_effects(wrap(c, kids), c)));
+                let mut shown = with_effects(wrap(c, kids), c);
+                if c.projection().is_some() && !crate::live::makes_solid(c) {
+                    // Its art is on its plane, with its geometry effects applied.
+                    shown.appearance.effects.retain(|e| !is_geometry(&e.id));
+                }
+                out.push(Arc::new(shown));
                 changed = true;
                 continue;
             }
@@ -283,7 +770,7 @@ impl Resolver<'_> {
                     out.push(c.clone());
                     continue;
                 }
-                let (kids, inner) = self.inside(c, |r| r.list(kids(c), depth + 1))?;
+                let (kids, inner) = self.inside(c, |r| r.list(c.editing_children(), depth + 1))?;
                 if inner {
                     out.push(Arc::new(with_effects(wrap(c, kids), c)));
                     changed = true;
@@ -303,6 +790,10 @@ impl Resolver<'_> {
 
     fn too_complex(&self) -> String {
         format!("{}: the clipping path is too complex to cut the art with", self.label)
+    }
+
+    fn uncombined(&self) -> String {
+        format!("{} can't build solids from this art: the members of a compound shape are too complex to combine", self.label)
     }
 
     fn too_many(&self) -> String {
@@ -330,17 +821,26 @@ impl Resolver<'_> {
                 if nested_past(n, MAX_DEPTH.saturating_sub(depth)) {
                     return Err(self.too_deep());
                 }
-                let mut shapes = members(n, self.label)?;
-                reshape_members(n, &n.appearance.effects, &mut shapes);
+                let mut shapes = members_apart(n, self.label, self.room)?;
+                carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+                carried::pin_frames(&mut shapes);
+                // Copies cut as shapes of their own count beside the objects counted already.
+                self.count_apart(shapes.iter().filter(|s| s.is_copy).count())?;
                 let mut cut = vec![];
-                for s in shapes {
-                    if let Some(c) = self.clipped(&shape(n, s.path, s.rule, s.items), clip, depth + 1)? {
+                for mut s in shapes {
+                    let one_color = if self.place { s.in_one_color() } else { Adrift::default() };
+                    let fit = s.gradient_box().filter(|_| self.place);
+                    if let Some(b) = fit {
+                        mesh_paint::before_cut(&mut s.items, b);
+                    }
+                    let whole = one_color.on(mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit, s.whole));
+                    if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
                     }
                 }
                 kids = nest(n, cut, 0);
             } else {
-                for c in n.children().into_iter().flatten() {
+                for c in n.editing_children() {
                     if !c.visible || c.is_guide() {
                         continue;
                     }
@@ -366,42 +866,134 @@ impl Resolver<'_> {
         if self.leaves > MAX_MEMBERS {
             return Err(self.too_many());
         }
-        let path = geometry(&path, &n.appearance.effects, &GeomContext::of(n));
+        let mut shapes = vec![carried::profile_of(n, path, rule, items)];
+        carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
+        carried::pin_frames(&mut shapes);
+        let more = made.saturating_mul(shapes.len().saturating_sub(1));
+        self.count_apart(more)?;
+        self.spend(more)?;
         let cut = |area: &PathData, rule: FillRule| -> Result<Option<PathData>, String> {
+            self.spend_cut(area, &clip.0)?;
             let inside =
                 po::try_boolean(area, rule, &clip.0, clip.1, po::BoolOp::Intersect, po::DEFAULT_PRECISION).map_err(|_| self.too_complex())?;
             Ok(inside.bounds().is_some().then_some(inside))
         };
-        let fills: Vec<AppearanceItem> = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).cloned().collect();
-        // Every fill paints the same area: it is cut once.
-        let mut fill_area: Option<Option<PathData>> = None;
         let mut pieces = vec![];
-        for (k, item) in items.iter().enumerate() {
-            match item {
-                AppearanceItem::Fill(_) if self.every_fill || Some(k) == top_fill => {
-                    let area = match &fill_area {
-                        Some(area) => area.clone(),
-                        None => fill_area.insert(cut(&path, rule)?).clone(),
-                    };
-                    if let Some(area) = area {
-                        let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
-                        pieces.push(Arc::new(shape(n, area, FillRule::NonZero, painted)));
+        for mut art in shapes {
+            let one_color = if self.place { art.in_one_color() } else { Adrift::default() };
+            let fit = art.gradient_box().filter(|_| self.place);
+            if let Some(b) = fit {
+                mesh_paint::before_cut(&mut art.items, b);
+            }
+            let (path, rule, items) = (&art.path, art.rule, &art.items);
+            // The cut leaves an area to fill without the outline that a contour gradient, or one
+            // along or across a stroke, follows.
+            let whole = |item: &AppearanceItem| if self.place { mesh_paint::traced(item, &art) } else { None };
+            let fills: Vec<AppearanceItem> = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).cloned().collect();
+            // Every fill paints the same area: it is cut once.
+            let mut fill_area: Option<Option<PathData>> = None;
+            for (k, item) in items.iter().enumerate() {
+                match item {
+                    AppearanceItem::Fill(_) if self.every_fill || Some(k) == top_fill => {
+                        let area = match &fill_area {
+                            Some(area) => area.clone(),
+                            None => fill_area.insert(cut(path, rule)?).clone(),
+                        };
+                        if let Some(area) = area {
+                            let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
+                            let piece = shape(n, area, FillRule::NonZero, painted);
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit, whole(item)))));
+                        }
                     }
-                }
-                AppearanceItem::Fill(_) => {}
-                AppearanceItem::Stroke(s) => {
-                    let (outline, outline_rule) = region(&path, rule, item);
-                    if let Some(area) = cut(&outline, outline_rule)? {
-                        let mut fill = FillLayer::new(s.paint.clone());
-                        fill.opacity = s.opacity;
-                        fill.blend = s.blend;
-                        pieces.push(Arc::new(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)])));
+                    AppearanceItem::Fill(_) => {}
+                    AppearanceItem::Stroke(s) => {
+                        let (outline, outline_rule) = region(path, rule, item);
+                        if let Some(area) = cut(&outline, outline_rule)? {
+                            let mut fill = FillLayer::new(s.paint.stroke_as_fill());
+                            fill.opacity = s.opacity;
+                            (fill.blend, fill.darkened) = (s.blend, s.darkened);
+                            let piece = shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]);
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit.map(|b| s.paint_bounds(b)), whole(item)))));
+                        }
                     }
                 }
             }
         }
         Ok((!pieces.is_empty()).then(|| wrap(n, pieces)))
     }
+}
+
+/// The anchors that placing `n` itself moves: its own ([`Node::own_anchors`]) and those of the areas
+/// where it is drawn over other members of an Intertwine group ([`tier_areas`]).
+fn placed_anchors(n: &Node) -> usize {
+    tier_areas(n).fold(n.own_anchors(), |sum, (_, area)| sum.saturating_add(area.anchor_count()))
+}
+
+/// The anchors of every object in the symbol art `art` ([`placed_anchors`]), with those in the art of
+/// the opacity masks that placing it moves ([`MaskScope::moves`]). An unlinked mask stays where it is,
+/// and every instance shares its art.
+fn anchors_to_place(art: &Node) -> usize {
+    sum_within(art, MaskScope::default(), &mut |_| false, &placed_anchors)
+}
+
+/// Count the anchors that placing the symbol art of `n` moves among the steps left for all 3D geometry
+/// before the art is placed, as [`Resolver::content`] counts those of an instance it lists. `false` when
+/// they do not fit. An object other than a symbol instance counts nothing.
+pub(crate) fn spend_symbol_anchors(doc: Option<&Document>, n: &Node) -> bool {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return true };
+    let art = doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)).map(|s| &s.art);
+    art.is_none_or(|art| spend_geometry_work(anchors_to_place(art).saturating_mul(ANCHOR_WORK)))
+}
+
+/// Count the anchors that the 9-slice guides of the symbol of `n` added in `placed`, its art as the
+/// guides placed it, past those [`spend_symbol_anchors`] counted: a copy of an object that crosses the
+/// guides in each cell it reaches, with the opacity masks that move with it. `false` when they do not
+/// fit. A symbol without guides, or an object other than a symbol instance, counts nothing.
+pub(crate) fn spend_sliced_anchors(doc: Option<&Document>, n: &Node, placed: &Node) -> bool {
+    let (NodeKind::SymbolInstance { symbol, .. }, Some(doc)) = (&n.kind, doc) else { return true };
+    if doc.symbol_nine_slice(symbol).is_none() {
+        return true;
+    }
+    let Some(sym) = doc.symbols.iter().find(|s| s.name == *symbol) else { return true };
+    let more = anchors_to_place(placed).saturating_sub(anchors_to_place(&sym.art));
+    spend_geometry_work(more.saturating_mul(ANCHOR_WORK))
+}
+
+/// The steps of 3D geometry one object counts as when a Transform effect moves or copies it, as many
+/// as a face.
+const OBJECT_WORK: usize = 32;
+
+/// The steps of 3D geometry ([`spend_geometry_work`]) that moving or copying `n` once with a Transform
+/// effect counts as: its objects and their anchors, with those in the art of the opacity masks that
+/// move with it, as [`anchors_to_place`] takes them.
+pub(crate) fn placing_work(n: &Node) -> usize {
+    let work = |c: &Node| placed_anchors(c).saturating_mul(ANCHOR_WORK).saturating_add(OBJECT_WORK);
+    sum_within(n, MaskScope::default(), &mut |_| false, &work)
+}
+
+/// The anchors of every object in `made`, the copies that a live object made ([`placed_anchors`]), with
+/// those in the art of their opacity masks. The copies of a repeat each hold the art of an unlinked
+/// mask, which counts for each; art that copies share counts once.
+fn anchors_of(made: &[Arc<Node>]) -> usize {
+    let mut seen = HashSet::new();
+    let mut first = |art: &Arc<Node>| seen.insert(Arc::as_ptr(art));
+    made.iter().fold(0, |sum, n| sum.saturating_add(sum_within(n, MaskScope::default(), &mut first, &placed_anchors)))
+}
+
+/// What `each` gives for every object in `n`, which is in the scope `outer`, and in the art of its
+/// opacity masks, together: the masks that move with it, and the others whose art `unlinked` takes.
+fn sum_within(n: &Node, outer: MaskScope, unlinked: &mut dyn FnMut(&Arc<Node>) -> bool, each: &dyn Fn(&Node) -> usize) -> usize {
+    let scope = outer.at(n);
+    let mut sum = each(n);
+    if let Some(m) = &n.extras().mask
+        && (scope.moves(m) || unlinked(&m.art))
+    {
+        sum = sum.saturating_add(sum_within(&m.art, scope.mask_art(), unlinked, each));
+    }
+    for c in n.children().into_iter().flatten() {
+        sum = sum.saturating_add(sum_within(c, scope, unlinked, each));
+    }
+    sum
 }
 
 /// The area clipping path `first` keeps, as the renderer clips by it ([`crate::clip_outline`]): a
@@ -444,8 +1036,9 @@ fn has_effects(n: &Node) -> bool {
 }
 
 /// Does the group `n` hold shown objects nested more than `levels` deep in groups and layers?
-/// Only the members [`members`] walks are followed: hidden members are skipped, and the paths of
-/// a compound path are one shape. Walked without recursion.
+/// Only the members [`super::members`] walks are followed: hidden members and the original shapes of a
+/// Shaper group are skipped, and the paths of a compound path are one shape. Walked without
+/// recursion.
 fn nested_past(n: &Node, levels: usize) -> bool {
     let mut stack = vec![(n, 0usize)];
     while let Some((n, level)) = stack.pop() {
@@ -453,14 +1046,14 @@ fn nested_past(n: &Node, levels: usize) -> bool {
             return true;
         }
         if level == 0 || is_container(n) {
-            stack.extend(kids(n).iter().filter(|c| c.visible).map(|c| (&**c, level + 1)));
+            stack.extend(n.editing_children().iter().filter(|c| c.visible).map(|c| (&**c, level + 1)));
         }
     }
     false
 }
 
 /// Does the clipping path `n` reach objects nested more than `levels` deep along the members that
-/// [`Node::clip_shapes`] visits: the first member of a clipping group, the shown members of other
+/// [`Node::clip_shapes`] visits: the clipping path of a clipping group, the shown members of other
 /// groups and layers (not a group's shaper), and every member of a live object. Walked without
 /// recursion.
 fn clip_nested_past(n: &Node, levels: usize) -> bool {
@@ -470,7 +1063,9 @@ fn clip_nested_past(n: &Node, levels: usize) -> bool {
             return true;
         }
         match &n.kind {
-            NodeKind::Group { children, clip: true } => stack.extend(children.first().map(|c| (&**c, level + 1))),
+            NodeKind::Group { children, clip: true } => {
+                stack.extend(vectorcraft_doc::clipping_path_in(children).and_then(|k| children.get(k)).map(|c| (&**c, level + 1)))
+            }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let skip = usize::from(n.extras().shaper.is_some());
                 stack.extend(children.iter().skip(skip).filter(|c| c.visible).map(|c| (&**c, level + 1)));
@@ -482,9 +1077,59 @@ fn clip_nested_past(n: &Node, levels: usize) -> bool {
     false
 }
 
-/// The members of `n`, none for an object without members.
+fn missing_symbol(label: &str, symbol: &str) -> String {
+    format!("{label} can't build a solid from the instance of symbol \"{symbol}\": the symbol's art isn't available")
+}
+
+/// The refusal of a placed document whose file, named `file`, isn't read.
+fn unread(label: &str, file: &str) -> String {
+    format!(
+        "{label} can't build a solid from the placed document \"{file}\": its file isn't read. Relink or update it in the Links panel, or place fewer files inside one another."
+    )
+}
+
+/// The name of a file that isn't read, or is shown by its saved preview, of a placed document that `n`
+/// shows, also in the art of its symbol instances and of its other placed documents. `seen` holds the
+/// names of the symbols and the keys of the files looked into already.
+fn unread_file(doc: Option<&Document>, n: &Node, seen: &mut HashSet<String>, depth: usize) -> Option<String> {
+    if !n.visible || n.is_guide() || depth > MAX_DEPTH {
+        return None;
+    }
+    let art = match &n.kind {
+        NodeKind::PlacedDocument(p) if p.is_unread(doc) => return Some(p.link.name().to_string()),
+        NodeKind::PlacedDocument(p) if !vectorcraft_doc::placed_document::crossed() && seen.insert(format!("file {}", p.key)) => {
+            p.art_read(doc).0.map(|read| read.shown_art().clone())
+        }
+        NodeKind::SymbolInstance { symbol, .. } if seen.insert(format!("symbol {symbol}")) => {
+            doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)).map(|s| s.art.clone())
+        }
+        _ => None,
+    };
+    // An instance shows the root of its symbol's art also when that is hidden.
+    let members = art.as_deref().map_or_else(|| kids(n), kids);
+    let own = art.as_deref().filter(|art| kids(art).is_empty());
+    own.into_iter().chain(members.iter().map(|c| &**c)).find_map(|c| unread_file(doc, c, seen, depth + 1))
+}
+
+/// The symbol of a visible instance among the members of `n`, at any depth, that `doc` does not hold.
+fn symbol_without_art<'a>(doc: Option<&Document>, n: &'a Node) -> Option<&'a str> {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !doc.is_some_and(|d| d.symbols.iter().any(|s| s.name == *symbol))
+        {
+            return Some(symbol);
+        }
+        stack.extend(kids(n).iter().filter(|c| c.visible).map(|c| &**c));
+    }
+    None
+}
+
+/// The members of `n`, none for an object without members. The original shapes a Shaper group keeps
+/// as its first member are left out: they are not drawn, so they make no solid.
 fn kids(n: &Node) -> &[Arc<Node>] {
-    n.children().map_or(&[], Vec::as_slice)
+    let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
+    n.children().and_then(|ch| ch.get(sources..)).unwrap_or_default()
 }
 
 /// A path of `n`'s id on `path`, painted by `items` under `rule`.
@@ -496,12 +1141,15 @@ fn shape(n: &Node, path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -
     piece
 }
 
-/// A plain group of `children` with `n`'s id, visibility, opacity, blending mode and opacity mask.
+/// A plain group of `children` with `n`'s id, name, transparency and sampling exclusion.
 fn wrap(n: &Node, children: Vec<Arc<Node>>) -> Node {
     let mut g = Node::group(n.id, children);
     g.name = n.name.clone();
     g.opacity = n.opacity;
     g.blend = n.blend;
+    if n.extras().exclude_effect_paint {
+        g.extras_mut().exclude_effect_paint = true;
+    }
     if let Some(mask) = &n.extras().mask {
         g.extras_mut().mask = Some(mask.clone());
     }
@@ -509,7 +1157,7 @@ fn wrap(n: &Node, children: Vec<Arc<Node>>) -> Node {
 }
 
 /// `g`, the group `n` was resolved into, with `n`'s appearance: a 3D effect's group reshapes its
-/// members with its geometry effects ([`members`]), which read its stroke as they do when `n` is
+/// members with its geometry effects ([`super::members`]), which read its stroke as they do when `n` is
 /// drawn. A group's own fills and strokes build no solid.
 fn with_effects(mut g: Node, n: &Node) -> Node {
     g.appearance = n.appearance.clone();

@@ -1,7 +1,7 @@
 //! Raster export: render a document region with [`RasterExportOptions`] (resolution, background,
 //! anti-aliasing) and encode it as PNG ([`png`]: resolution in `pHYs`, Adam7 interlacing), JPEG
-//! ([`jpeg`]: RGB, CMYK or grey, progressive, resolution and colour profile), lossless or lossy WebP, or
-//! a palette image ([`quantize`]) as PNG-8 or [`gif`], [`tiff`] (RGB, CMYK or grey, LZW, either byte
+//! ([`jpeg`]: RGB, CMYK or grey, progressive, resolution and colour profile), lossless or lossy WebP,
+//! lossless JPEG XL, or a palette image ([`quantize`]) as PNG-8 or [`gif`], [`tiff`] (RGB, CMYK or grey, LZW, either byte
 //! order, the profile), [`bmp`] (1–32 bits, RLE) or [`tga`]; [`web`] adds what Save for Web optimises
 //! further (web snap, colour table edits, lossy GIF, comments); [`psd`] writes layered bitmaps.
 
@@ -16,11 +16,17 @@ pub mod tga;
 pub mod tiff;
 pub mod web;
 
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
+use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+use crate::effects::stroke::without_lobe_fallback;
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
 /// A raster file format.
@@ -29,6 +35,8 @@ pub enum RasterFormat {
     Png,
     Jpeg,
     WebP,
+    /// Lossless JPEG XL.
+    Jxl,
     /// Indexed PNG: a palette of up to 256 colours.
     Png8,
     Gif,
@@ -70,6 +78,9 @@ pub struct RasterExportOptions {
     /// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black: pure CMYK
     /// black (K alone at 100%) becomes RGB black in RGB raster exports (document values unchanged).
     pub rich_black: bool,
+    /// JPEG, TIFF, WebP and PSD: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes
+    /// in a JPEG. The other formats leave it out.
+    pub xmp: Option<String>,
 }
 
 impl Default for RasterExportOptions {
@@ -89,6 +100,7 @@ impl Default for RasterExportOptions {
             tga: tga::TgaOptions::default(),
             psd: psd::PsdOptions::default(),
             rich_black: false,
+            xmp: None,
         }
     }
 }
@@ -97,6 +109,27 @@ impl RasterExportOptions {
     /// Pixels per point.
     pub fn scale(&self) -> f64 {
         self.ppi / 72.0
+    }
+
+    /// Pixel size of `region` exported as `format`, or an error when it is larger than this
+    /// computer can export: more than [`crate::raster_size`] allows, or, for a grayscale TIFF, which
+    /// is drawn in tiles past that size, more than the file or the memory beside `held` bytes of
+    /// other files of the same export holds.
+    pub fn pixel_size(&self, region: Rect, format: RasterFormat, held: u64) -> Result<(u32, u32), String> {
+        let scale = self.scale();
+        let (w, h) = crate::region_pixels(region, scale);
+        if scale.is_finite() && self.tiled(format, w, h) {
+            crate::options::check_tiled_size(w, h, held)?;
+            tiff::check_gray_size(w, h, &self.tiff)?;
+            return Ok((w, h));
+        }
+        crate::raster_size(region, scale)
+    }
+
+    /// Is an image of `w` × `h` pixels drawn in tiles and written as they come
+    /// ([`tiff::export_gray`])?
+    pub fn tiled(&self, format: RasterFormat, w: u32, h: u32) -> bool {
+        format == RasterFormat::Tiff && self.tiff.color_model == jpeg::ColorModel::Gray && crate::options::needs_tiles(w, h)
     }
 
     /// What the renderer draws for `format`: template layers and guides left out, over the background
@@ -112,6 +145,7 @@ impl RasterExportOptions {
             precise: true,
             // Shapes meeting edge to edge leave no seam (#983).
             supersample: true,
+            rasterize_bands: true,
             rich_black: self.rich_black,
             ..Default::default()
         }
@@ -129,9 +163,10 @@ impl RasterExportOptions {
                     jpeg::ColorModel::Cmyk => jpeg::separated(img),
                     model => jpeg::screen_pixels(img, model == jpeg::ColorModel::Gray),
                 };
-                jpeg::encode(&px, img.width, img.height, self.quality, Some(self.ppi), &self.jpeg)
+                self.encode_jpeg(&px, img.width, img.height)
             }
-            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc),
+            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc, self.xmp.as_deref()),
+            RasterFormat::Jxl => jxl(img),
             RasterFormat::Png8 | RasterFormat::Gif => {
                 let ix = quantize::quantize(&img.to_straight(), img.width, img.height, &self.palette);
                 match format {
@@ -139,10 +174,19 @@ impl RasterExportOptions {
                     _ => png::encode_indexed(&ix, &png::PngOptions { ppi: Some(self.ppi), interlaced: self.interlaced }),
                 }
             }
-            RasterFormat::Tiff => tiff::encode(img, self.ppi, &self.tiff),
+            RasterFormat::Tiff => tiff::encode(img, self.ppi, self.xmp.as_deref(), &self.tiff),
             RasterFormat::Bmp => bmp::encode(&img.to_straight(), img.width, img.height, self.ppi, &self.bmp, &self.palette),
             RasterFormat::Tga => tga::encode(&img.to_straight(), img.width, img.height, &self.tga),
-            RasterFormat::Psd => psd::encode(img, self.ppi, &self.psd),
+            RasterFormat::Psd => psd::encode(img, self.ppi, self.xmp.as_deref(), &self.psd),
+        }
+    }
+
+    /// The samples `px` (see [`jpeg::encode`]) as a JPEG with these settings and [`Self::xmp`].
+    fn encode_jpeg(&self, px: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let file = jpeg::encode(px, width, height, self.quality, Some(self.ppi), &self.jpeg)?;
+        match &self.xmp {
+            Some(xmp) => jpeg::with_xmp(file, xmp),
+            None => Ok(file),
         }
     }
 
@@ -157,19 +201,29 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
+        psd::export(self, doc, region, opts)
+    }
+
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
-    /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`psd::export`]).
+    /// Callers check the size first ([`RasterExportOptions::pixel_size`]). A CMYK JPEG or TIFF is
+    /// drawn as ink amounts ([`Renderer::render_region_inks`]); a PSD with its layers
+    /// ([`Self::export_psd`]); a large grayscale TIFF in tiles.
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
-            return psd::export(self, doc, region, opts);
+            return self.export_psd(doc, region, opts).map(|(file, _)| file);
+        }
+        let (w, h) = crate::region_pixels(region, opts.scale());
+        if opts.tiled(format, w, h) {
+            return tiff::export_gray(self, doc, region, opts);
         }
         if opts.cmyk(format) {
-            let (w, h) = crate::region_pixels(region, opts.scale());
             let inks = self.render_region_inks(doc, region, opts.scale(), &opts.render_options(format));
             return match format {
-                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, &opts.tiff),
-                _ => jpeg::encode(&inks, w, h, opts.quality, Some(opts.ppi), &opts.jpeg),
+                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, opts.xmp.as_deref(), &opts.tiff),
+                _ => opts.encode_jpeg(&inks, w, h),
             };
         }
         let img = self.render_region_with(doc, region, opts.scale(), &opts.render_options(format));
@@ -192,14 +246,15 @@ pub fn on_white(p: &[u8; 4]) -> [u8; 3] {
 
 /// WebP: lossless (`VP8L`) when `lossy_quality` is `None`, else lossy (`VP8 `, with an `ALPH`
 /// chunk when some pixels are not opaque) at that quality 0–100. With `embed_icc` the file is
-/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk.
-pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -> Result<Vec<u8>, String> {
+/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk; with `xmp` it is extended too
+/// and holds that packet in an `XMP ` chunk.
+pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool, xmp: Option<&str>) -> Result<Vec<u8>, String> {
     let icc = if embed_icc {
         Some(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).map_err(|e| format!("WebP colour profile: {e}"))?.to_vec())
     } else {
         None
     };
-    let src = craft_image_codecs::Image::from_raw(
+    let mut src = craft_image_codecs::Image::from_raw(
         img.width,
         img.height,
         craft_image_codecs::ChannelLayout::Rgba,
@@ -208,6 +263,7 @@ pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -
     )
     .map_err(|e| format!("WebP encoding failed: {e}"))?
     .with_icc(icc);
+    src.meta.xmp = xmp.map(str::to_string);
     let opts = craft_image_codecs::EncodeOptions {
         webp_lossless: lossy_quality.is_none(),
         webp_quality: lossy_quality.unwrap_or(100).min(100),
@@ -219,6 +275,18 @@ pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -
         return Err("WebP encoding failed: the image is too large for lossy WebP: lower the resolution or choose Lossless".into());
     }
     Ok(file)
+}
+
+/// JPEG XL: lossless, 8 bits a channel with straight alpha. A file without a colour profile is sRGB,
+/// which the pixels are.
+fn jxl(img: &Rendered) -> Result<Vec<u8>, String> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    if img.width.min(img.height) < 2 {
+        return Err(format!("JPEG XL encoding failed: {} × {} pixels is too small", img.width, img.height));
+    }
+    Image::from_raw(img.width, img.height, ChannelLayout::Rgba, SampleType::U8, img.to_straight())
+        .and_then(|src| encode(&src, Format::Jxl, &EncodeOptions::default()))
+        .map_err(|e| format!("JPEG XL encoding failed: {e}"))
 }
 
 /// The largest first-partition size a VP8 key frame's 19-bit size field holds (RFC 6386 §9.1).
@@ -248,21 +316,170 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// Bounds of the art an export draws: visible objects off template layers (guides left out),
 /// each measured by [`crate::effect_bounds`]: with its strokes and its effects (the effects of
 /// groups, layers, type and images included), symbol instances by their art, and a Shaper group
-/// without effects of its own by the art it shows. `None` when nothing would be drawn.
+/// without effects of its own by the art it shows. Type, in groups, symbols and live objects too, is
+/// measured by the outlines of its letters and their strokes instead of its layout box, so blank
+/// type adds nothing. A layer's own fills, strokes and effects are measured without its template
+/// sublayers ([`Document::without_template_sublayers`]). A brushed stroke is measured by its width,
+/// and in a blend, envelope or repeat by its brush art too: [`output_bounds`] holds all brush art.
+/// `None` when nothing would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    art_bounds_as_held(&doc.without_template_sublayers())
 }
 
-/// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
+/// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
+/// that hold them read: for a caller that has emptied them, or that draws `doc` as it is.
+pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    let layers = || drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)));
+    crate::brush_fx::without_points(|| fx::sharing_live_brushes(layers))
+}
+
+/// [`art_bounds_as_held`] without the brush art of the objects in live objects and symbols either:
+/// each brushed stroke is measured by its width, as [`crate::effect_bounds_without_brush_art`]
+/// measures it. The page of a file that writes plain paths.
+pub fn plain_art_bounds_as_held(doc: &Document) -> Option<Rect> {
+    crate::brush_fx::without_brush_art(|| art_bounds_as_held(doc))
+}
+
+/// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
+/// the size of its art. `None` when nothing would be drawn.
+pub fn output_bounds(doc: &Document) -> Option<Rect> {
+    output_bounds_as_held(&doc.without_template_sublayers())
+}
+
+/// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
+/// measures it. The layers count as one measurement ([`fx::brush_art_bounds_each`]).
+pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    fx::brush_art_bounds_each(&symbols, |brush_art| {
+        drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
+    })
+}
+
+/// [`output_bounds`] of `doc` with the placed files its art shows read first
+/// ([`crate::placed_document::read_drawn_files`]), as drawing the output reads them: the page of an
+/// export is then the same before and after the document is drawn.
+pub fn read_output_bounds(doc: &Document) -> Option<Rect> {
+    let doc = &*doc.without_template_sublayers();
+    crate::placed_document::read_drawn_files(doc);
+    output_bounds_as_held(doc)
+}
+
+/// [`read_output_bounds`] of `doc` with the art of its template sublayers ([`output_bounds_as_held`]),
+/// whose files are read too: the effects of the layers around them take in that art.
+pub fn read_output_bounds_as_held(doc: &Document) -> Option<Rect> {
+    crate::placed_document::read_drawn_files(&template_sublayers_drawn(doc));
+    output_bounds_as_held(doc)
+}
+
+/// The keys of the placed documents that count when [`read_output_bounds`] and
+/// [`read_output_bounds_as_held`] measure `doc`, without those placed in their files: the drawn ones,
+/// and the hidden ones in visible objects that are measured with all their members, as a group with
+/// a Transform effect is, and in the art of the brushes drawn with. No file is opened.
+pub fn measured_placed_keys(doc: &Document) -> HashSet<String> {
+    /// The outermost visible objects in `n` that are measured with the hidden objects in them.
+    fn whole<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+        let Some(children) = n.children().filter(|_| n.visible) else { return };
+        if keeps_undrawn(n) {
+            out.push(n);
+        } else {
+            children.iter().for_each(|c| whole(c, out));
+        }
+    }
+    let doc = &*template_sublayers_drawn(doc);
+    let mut kept = vec![];
+    doc.layers.iter().for_each(|l| whole(l, &mut kept));
+    placed_keys(doc, &kept)
+}
+
+/// The keys of all the placed documents that the objects of `doc` hold, the hidden ones and those in
+/// the art of their brushes included, as an export's crop counts them
+/// ([`crate::output_bounds`]). No file is opened.
+pub fn held_placed_keys(doc: &Document) -> HashSet<String> {
+    placed_keys(doc, &doc.layers.iter().map(Arc::as_ref).collect::<Vec<_>>())
+}
+
+/// The keys of the placed documents that `doc` draws and of all those in the objects `whole` of it.
+fn placed_keys(doc: &Document, whole: &[&Node]) -> HashSet<String> {
+    let mut placed = crate::placed_document::drawn_placements(doc, None, true);
+    placed.extend(vectorcraft_brush::brush_dependencies(doc, whole));
+    let mut keys: HashSet<String> = placed.into_iter().map(|p| p.key).collect();
+    for n in whole {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            if let NodeKind::PlacedDocument(p) = &c.kind {
+                keys.insert(p.key.clone());
+            }
+        });
+    }
+    keys
+}
+
+/// `doc` with its template sublayers as layers that are drawn.
+fn template_sublayers_drawn(doc: &Document) -> Cow<'_, Document> {
+    let template_sublayer = |n: &Node| n.is_template() && !doc.layers.iter().any(|l| l.id == n.id);
+    if !doc.any_node(template_sublayer) {
+        return Cow::Borrowed(doc);
+    }
+    let mut shown = doc.clone();
+    shown.edit_nodes_where(template_sublayer, |n| {
+        if let NodeKind::Layer { template, .. } = &mut n.kind {
+            *template = false;
+        }
+    });
+    Cow::Owned(shown)
+}
+
+/// The slices of `doc` as laid out and numbered ([`Document::slice_layout`]). With Clip to Artboard
+/// off, the auto slices cover what web output draws ([`slice_reach`]). A placed file counts with its
+/// brush art once it is read: [`output_slice_layout`] reads the files first.
+pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout(slice_reach)
+}
+
+/// The art of `doc` that the auto slices of [`slice_layout`] cover with Clip to Artboard off:
+/// [`output_bounds`] of the document without its opacity-mask or symbol editing layer.
+pub fn slice_reach(doc: &Document) -> Option<Rect> {
+    measured_for_slices(doc, output_bounds)
+}
+
+/// [`slice_layout`] as web output cuts it, without the temporary opacity-mask or symbol editing
+/// layer. The placed files its art shows are read before measurement so the slices match the output.
+pub fn output_slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.without_edit_modes().slice_layout(|d| measured_for_slices(d, read_output_bounds))
+}
+
+/// `measure` of `doc` without its opacity-mask or symbol editing layer. Strokes met while measuring
+/// count for no export warning: what is written may not show them.
+fn measured_for_slices(doc: &Document, measure: impl FnOnce(&Document) -> Option<Rect>) -> Option<Rect> {
+    let uncut = uncut_strokes();
+    let bounds = without_lobe_fallback(|| measure(&doc.without_edit_modes()));
+    restore_uncut_strokes(uncut);
+    bounds
+}
+
+/// The bounds of `objects` together, each measured on its own as [`output_bounds`] measures a layer:
+/// what an export draws of it ([`drawn_bounds`]) and its brush art. Symbol instances are measured by
+/// their art in `symbols`. `None` when nothing would be drawn.
+pub fn output_bounds_of(symbols: &SymbolBoxes, objects: &[Arc<Node>]) -> Option<Rect> {
+    fx::brush_art_bounds_each(symbols, |brush_art| {
+        let measured = |n: &Arc<Node>| craft_geom::union_opt(drawn_bounds(symbols, n), brush_art(n));
+        fx::sharing_live_brushes(|| objects.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured(n))))
+    })
+}
+
+/// The first artboard (else the art, [`read_output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
-/// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has
+/// thumbnail `vectorcraft-cli thumbnail` writes for file managers. It shows at most
+/// [`crate::PICTURE_ART`] of the art that live objects and effects make. `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
-    let r = doc.artboards.first().map(|a| a.rect).or_else(|| art_bounds(doc))?;
+    let r = doc.artboards.first().map(|a| a.rect).or_else(|| read_output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
-    Some(Renderer::new().render_region(doc, r, scale, false))
+    let opts = RenderOptions { made_art: Some(crate::PICTURE_ART), ..crate::renderer::region_options(false) };
+    Some(Renderer::new().render_region_with(&doc.without_template_sublayers(), r, scale, &opts))
 }
 
 /// [`first_artboard`] as a PNG.
@@ -271,35 +488,621 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 }
 
 /// Bounds of the art an export draws ([`art_bounds`]) that is on artboard rectangle `rect`: each
-/// object of a layer or sublayer whose drawn bounds overlap `rect`, with all of its bounds; a group
-/// or a clipping layer counts as one object. `None` when no object overlaps `rect`.
+/// object of a layer or sublayer whose drawn bounds overlap `rect`, with all of its bounds. A group
+/// counts as one object, and so does a clipping layer without a Pathfinder effect. Each piece a
+/// layer's Pathfinder effect makes counts as one object, each contour on its own when the piece is a
+/// path or compound path without effects. Each contour of a clipping layer's clip is tested
+/// separately too.
+/// A layer with both a Pathfinder effect and a geometry effect, and a clipping layer with a Pathfinder
+/// effect and any other effect, is tested by the objects of its evaluated art, where it draws them,
+/// each with the shadow, glow or blur of the layer around it. Retained objects stay whole. Such a
+/// layer or a copy that carries its own effects counts as one object when an effect draws across or
+/// around its whole art: Crop Marks, Radial Blur, an SVG filter with a filter to draw, or Rasterize
+/// with a white background and Create Clipping Mask off. A clipping layer and each of its copies
+/// also count as one object with any other Rasterize or pixel filter of their own. For a layer that
+/// does not clip, those effects reach past each object. The geometry effects of a layer without a
+/// Pathfinder effect are not measured, nor are the other effects of a layer that does not clip and
+/// has no Pathfinder effect with a geometry effect. `None` when no object overlaps `rect`.
+/// Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
+/// The bounds of an object, piece or contour hold the brush art its brushed strokes draw, as
+/// [`output_bounds`] measures it, and it is on `rect` when that art alone overlaps it. A member that
+/// a Pathfinder effect takes draws none: the pieces do. A clip with effects that draws brush art is
+/// not split into its contours.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
-    art_bounds_on_with(doc, rect, None)
+    art_bounds_on_with(doc, rect, None, false)
+}
+
+/// Is there art on one of the artboard rectangles `rects` ([`art_bounds_on`])? Brush art is no longer
+/// made once an object on a rectangle is found.
+pub fn has_art_on_any(doc: &Document, rects: impl IntoIterator<Item = Rect>) -> bool {
+    let mut renderer = Renderer::new();
+    rects.into_iter().any(|rect| {
+        renderer.check_outside(doc);
+        art_bounds_on_with(doc, rect, Some(&mut renderer), true).is_some()
+    })
+}
+
+/// The brush art bounds of the objects a renderer measured, by address (`Renderer::pass_brushes`).
+pub(crate) type KeptBrushArt = crate::PtrMap<usize, (Arc<Node>, Option<Rect>)>;
+
+/// Measures brush art for a pass over one artboard, each object once for all artboards of a renderer.
+struct BrushArt<'a> {
+    measure: &'a dyn Fn(&Node) -> Option<Rect>,
+    /// Starts and ends measuring the contours of a path ([`fx::with_brush_art_bounds`]).
+    contours: &'a dyn Fn(Option<&Node>),
+    kept: &'a RefCell<KeptBrushArt>,
+    /// Set once no more brush art is needed.
+    done: &'a Cell<bool>,
+}
+
+impl BrushArt<'_> {
+    fn of(&self, n: &Node) -> Option<Rect> {
+        if self.done.get() { None } else { (self.measure)(n) }
+    }
+
+    /// [`Self::of`] `a`, kept by its address with the object, which holds that address.
+    fn held(&self, a: &Arc<Node>) -> Option<Rect> {
+        if self.done.get() {
+            return None;
+        }
+        let key = Arc::as_ptr(a) as usize;
+        if let Some((node, b)) = self.kept.borrow().get(&key)
+            && Arc::ptr_eq(node, a)
+        {
+            return *b;
+        }
+        let b = (self.measure)(a);
+        self.kept.borrow_mut().insert(key, (a.clone(), b));
+        b
+    }
+}
+
+/// What [`art_bounds_on`] measures objects with. Without `brushes`, a brushed stroke is measured by
+/// its width.
+#[derive(Clone, Copy)]
+struct Measures<'a, 'd> {
+    symbols: &'a SymbolBoxes<'d>,
+    brushes: Option<&'a BrushArt<'a>>,
+}
+
+impl Measures<'_, '_> {
+    fn brush_art(self, n: &Node) -> Option<Rect> {
+        self.brushes.and_then(|b| b.of(n))
+    }
+
+    /// [`drawn_bounds_with`] of `n` and its brush art.
+    fn drawn(self, n: &Node, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+        let brush_art = match held {
+            Some(a) if renderer.is_some() => self.brushes.and_then(|b| b.held(a)),
+            _ => self.brush_art(n),
+        };
+        craft_geom::union_opt(drawn_bounds_with(self.symbols, n, held, renderer), brush_art)
+    }
+
+    /// `b`, the bounds of `n` without its brush art, grown to it.
+    fn grown(self, b: Option<Rect>, n: &Node) -> Option<Rect> {
+        craft_geom::union_opt(b, self.brush_art(n))
+    }
+
+    /// The brush art that `clip` paints as a clipping object.
+    fn clip_brush_art(self, clip: &Node) -> Option<Rect> {
+        self.brushes.and_then(|b| fx::clip_brush_art_bounds(clip, |part| b.of(part)))
+    }
+
+    /// [`piece_bounds`] of `c`, whose contours' brush art has the random values it has in the whole
+    /// path. `measure` measures the brush art of each part once.
+    fn piece_bounds(self, c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &mut dyn FnMut(&Node) -> Option<Rect>) -> Option<Rect> {
+        let parts = contour_parts(c);
+        let brushes = self.brushes.filter(|_| parts.len() > 1);
+        if let Some(brushes) = brushes {
+            (brushes.contours)(Some(c));
+        }
+        let b = part_bounds(c, &parts, keep, measure);
+        if let Some(brushes) = brushes {
+            (brushes.contours)(None);
+        }
+        b
+    }
 }
 
 impl crate::Renderer {
     /// [`art_bounds_on`], its 3D art measured as this renderer draws and keeps it
-    /// (`Renderer::bounds_of`): a pass over each artboard builds each solid once. What it
-    /// keeps is measured with the document's symbol boxes as it first measured them, and found by
-    /// the objects' addresses: give each document its own renderer.
+    /// (`Renderer::bounds_of`): a pass over each artboard builds each solid once. The painted
+    /// objects' bounds in a layer's evaluated Pathfinder and geometry art, and the objects' brush art
+    /// bounds, are also kept for the pass. What it keeps is measured with the document's symbol boxes
+    /// and brushes as it first measured them, and found by the objects' addresses: give each document
+    /// its own renderer. Kept bounds are measured again when placed files are read or let go, fonts
+    /// change, plug-ins change, or stroke trimming changes.
     pub fn art_bounds_on(&mut self, doc: &Document, rect: Rect) -> Option<Rect> {
-        art_bounds_on_with(doc, rect, Some(self))
+        self.check_outside(doc);
+        art_bounds_on_with(doc, rect, Some(self), false)
+    }
+
+    /// Drops the kept bounds that a change outside `doc` makes stale.
+    fn check_outside(&mut self, doc: &Document) {
+        self.check_reads_and_fonts();
+        self.check_trim_lobes();
+        if crate::effects::plugin_revision() != self.plugin_revision {
+            self.check_plugins(doc);
+        }
     }
 }
 
-fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+/// [`art_bounds_on`] through `renderer`. With `first`, brush art is made only until an object on `rect`
+/// is found, so only whether the result is `None` counts, and the renderer keeps bounds that may lack
+/// brush art.
+fn art_bounds_on_with(doc: &Document, rect: Rect, renderer: Option<&mut crate::Renderer>, first: bool) -> Option<Rect> {
+    crate::brush_fx::without_points(|| art_on(doc, rect, renderer, first))
+}
+
+fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>, first: bool) -> Option<Rect> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
-    fn on(symbols: &SymbolBoxes, n: &Arc<Node>, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
-        match &n.kind {
-            NodeKind::Layer { template: false, clip: false, children, .. } if n.visible => {
-                children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, on(symbols, c, rect, renderer.as_deref_mut())))
+    /// The bounds of a piece whole when `keep` keeps any of its painted `boxes`.
+    fn keep_piece(boxes: &[Rect], keep: &mut dyn FnMut(Rect) -> Option<Rect>) -> Option<Rect> {
+        if boxes.iter().any(|&b| keep(b).is_some()) { boxes.iter().copied().reduce(|a, b| a.union(b)) } else { None }
+    }
+    fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {
+        // Generated placement groups carry their container's or copied object's ID and paint only their children.
+        matches!(n.kind, NodeKind::Group { clip: false, .. })
+            && n.id == parent
+            && !n.appearance.effects.iter().any(|e| e.visible)
+            && !n.appearance.items.iter().any(crate::effects::draws)
+    }
+    /// Is layer `n` tested by the objects of its evaluated art: does it have a Pathfinder effect, and
+    /// with it a geometry effect or, when it clips, any other effect?
+    fn tests_evaluated_art(n: &Node) -> bool {
+        let clips = n.clips();
+        let tests = |id: &str| if clips { !crate::effects::is_pathfinder(id) } else { crate::effects::is_geometry(id) };
+        crate::effects::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && tests(&e.id))
+    }
+    /// Does an effect around the whole art of `n`, a layer or a copy of one, draw across or around
+    /// that art: Crop Marks, Radial Blur, an SVG filter with a filter to draw, or an unclipped white
+    /// Rasterize image? For a clipping layer and its copies, any other Rasterize or pixel filter
+    /// counts too.
+    fn draws_around_whole(n: &Node, clips: bool) -> bool {
+        use crate::effects::{CROP_MARKS, PixelFx, RasterFx, SVG_FILTER};
+
+        let whole = |fx: &RasterFx| match fx {
+            RasterFx::Rasterize(r) => r.white && !r.clipping_mask,
+            RasterFx::Pixel(filter) => matches!(filter, PixelFx::Svg(_) | PixelFx::RadialBlur { .. }),
+            _ => false,
+        };
+        // The drawn raster stack tells whether an SVG filter effect draws.
+        let other = |id: &str| {
+            id != SVG_FILTER
+                && !crate::effects::is_pathfinder(id)
+                && !crate::effects::is_geometry(id)
+                && !crate::effects::is_adjustment(id)
+                && !fx::paints_near_each_object(id)
+        };
+        let around = crate::effects::outer_effects(n);
+        fx::drawn_raster_effects(around, n.id.0).iter().any(whole)
+            || around.iter().any(|e| e.visible && (e.id == CROP_MARKS || (clips && other(&e.id))))
+    }
+    /// Is `n` a copy that the Transform effect of layer `layer` made, in the layer's evaluated art,
+    /// with the raster effects listed before that effect (`carried`)? The copies of a clipping layer
+    /// that its Pathfinder effect leaves clipping clip too.
+    fn is_carrying_copy(n: &Node, layer: vectorcraft_doc::NodeId, carried: bool) -> bool {
+        carried && matches!(n.kind, NodeKind::Group { .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::draws)
+    }
+    /// Bounds of an evaluated object's painting contents: containers with paint of their own are
+    /// measured whole, and unpainted result pieces are left out.
+    fn painting_bounds(m: Measures, c: &Arc<Node>) -> Option<Rect> {
+        if !c.visible || c.is_guide() || !crate::bounds::result_piece_paints(c) {
+            return None;
+        }
+        match &c.kind {
+            NodeKind::Layer { template: true, .. } => None,
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::draws) => m.drawn(c, Some(c), None),
+            NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } if !fx::has_object_fx(c) => {
+                children.iter().skip(usize::from(c.extras().shaper.is_some())).fold(None, |acc, c| craft_geom::union_opt(acc, painting_bounds(m, c)))
             }
-            _ => drawn_bounds_with(symbols, n, Some(n), renderer).filter(|b| b.x0 < rect.x1 && b.x1 > rect.x0 && b.y0 < rect.y1 && b.y1 > rect.y0),
+            _ => m.drawn(c, Some(c), None),
+        }
+    }
+    #[derive(Default)]
+    struct MemberLookup {
+        members: Arc<[Arc<Node>]>,
+        retained: std::collections::HashSet<*const Node>,
+        copies: bool,
+        /// Each copy carries the raster effects listed before the Transform effect of the source, the
+        /// layer being measured. The copies of a layer in it are measured with their effects.
+        carried: bool,
+        /// Shared by the layer being measured and the copies in it.
+        budget: fx::SideBudget,
+    }
+    type Members = std::collections::HashMap<*const Node, Rc<MemberLookup>>;
+    // Clipping art needs no member lookup; other art shares one lookup across all placements of each source.
+    // `measured`: `source` is the layer being measured, not a layer in it.
+    fn evaluated_members(symbols: &SymbolBoxes, art: &Node, source: &Node, measured: bool, cache: &mut Members) -> Rc<MemberLookup> {
+        if art.clips() {
+            return Rc::new(MemberLookup::default());
+        }
+        cache
+            .entry(std::ptr::from_ref(source))
+            .or_insert_with(|| {
+                let members = crate::bounds::container_result_members(symbols.document(), source)
+                    .unwrap_or_else(|| source.children().cloned().unwrap_or_default())
+                    .into();
+                let retained = source.children().into_iter().flatten().map(Arc::as_ptr).collect();
+                let copies = crate::effects::geometry_makes_copies(&source.appearance.effects);
+                let carried = measured && crate::effects::outer_effects(source).len() < source.appearance.effects.len();
+                Rc::new(MemberLookup { members, retained, copies, carried, budget: fx::SideBudget::default() })
+            })
+            .clone()
+    }
+    fn is_clip_placement(clip: &Node) -> bool {
+        is_placement(clip, clip.id)
+            && clip.children().is_some_and(|children| {
+                children
+                    .iter()
+                    .filter(|c| c.visible)
+                    .all(|c| c.id == clip.id && (matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || is_clip_placement(c)))
+            })
+    }
+    fn clip_placement_bounds(m: Measures, clip: &Node, paints_strokes: bool, keep: &mut dyn FnMut(Rect) -> Option<Rect>) -> Option<Rect> {
+        if let NodeKind::Group { children, clip: false } = &clip.kind
+            && is_placement(clip, clip.id)
+        {
+            return children
+                .iter()
+                .filter(|c| c.visible)
+                .fold(None, |acc, c| craft_geom::union_opt(acc, clip_placement_bounds(m, c, paints_strokes, keep)));
+        }
+        // The evaluated clipping object determines whether its placements paint strokes.
+        let pieces = if paints_strokes { m } else { Measures { brushes: None, ..m } };
+        pieces.piece_bounds(clip, keep, &mut |p| {
+            if paints_strokes { m.grown(fx::plain_cull_bounds(m.symbols, p), p) } else { p.geometric_bounds_with(m.symbols) }
+        })
+    }
+    fn on_members(
+        m: Measures,
+        art: &Node,
+        source: &Node,
+        members: &[Arc<Node>],
+        lookup: &MemberLookup,
+        cache: &mut Members,
+        keep_boxes: &mut dyn FnMut(&[Rect]) -> Option<Rect>,
+    ) -> Option<Rect> {
+        let symbols = m.symbols;
+        if art.clips() {
+            let keep = &mut |b| keep_boxes(&[b]);
+            let clip = art.clipping_path();
+            // The clipping object's stroke, a type frame's paint and their effects paint outside the
+            // clip; a path's stroke without effects is already in each contour's bounds, and type's
+            // contours are its glyphs.
+            fn has_effects(c: &Node) -> bool {
+                c.appearance.effects.iter().any(|e| e.visible)
+                    || c.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
+                    || c.children().into_iter().flatten().any(|c| c.visible && has_effects(c))
+            }
+            let paint = clip.map(|c| c.clip_paint()).unwrap_or_default();
+            let stroke = paint.stroke.filter(|c| has_effects(c) || crate::node_checks::holds_type(c));
+            let painted = [paint.background, stroke]
+                .iter()
+                .flatten()
+                .fold(None, |acc, c| craft_geom::union_opt(acc, fx::export_cull_bounds(symbols, c).and_then(&mut *keep)));
+            // Art that clips draws only inside its clipping path: each contour of that path is tested on its own.
+            let contours = match clip {
+                Some(clip) if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !crate::effects::needs_bake(clip) => {
+                    m.piece_bounds(clip, keep, &mut |p| m.grown(fx::plain_cull_bounds(symbols, p), p))
+                }
+                // A copied result path's placement group keeps the evaluated clip's ID; an authored group keeps its clip-aware measure.
+                Some(clip) if is_clip_placement(clip) && !crate::effects::needs_bake(clip) => {
+                    clip_placement_bounds(m, clip, clip.clip_paint().stroke.is_some(), keep)
+                }
+                Some(clip) => {
+                    let mask = crate::effects::clip_outline(clip).map(|(outline, rule)| {
+                        let mut mask = Node::path(clip.id, craft_geom::PathData::from_bezpath(&outline), Default::default());
+                        if let NodeKind::Path { rule: fill_rule, .. } = &mut mask.kind {
+                            *fill_rule = rule;
+                        }
+                        mask
+                    });
+                    match m.clip_brush_art(clip) {
+                        // The brush art is measured for the whole clip, so the region is too.
+                        Some(art) => keep(mask.and_then(|mask| mask.geometric_bounds_with(symbols)).map_or(art, |region| region.union(art))),
+                        None => mask.and_then(|mask| piece_bounds(&mask, keep, &mut |p| p.geometric_bounds_with(symbols))),
+                    }
+                }
+                None => None,
+            };
+            return craft_geom::union_opt(contours, painted);
+        }
+        let mut remaining = members;
+        art.children().into_iter().flatten().fold(None, |acc, c| {
+            // Geometry keeps result members in order, including pieces that share a source ID.
+            // Each placement starts that sequence again. A member and its traps share an ID, so
+            // pointer identity before geometry tells which objects stayed whole.
+            let carrying = is_carrying_copy(c, source.id, lookup.carried);
+            if carrying || is_placement(c, art.id) {
+                let bounds = if !lookup.copies || (carrying && draws_around_whole(c, source.clips())) {
+                    m.drawn(c, None, None).and_then(|b| keep_boxes(&[b]))
+                } else {
+                    // Effects near each piece reach past that piece within its copy.
+                    let reach = fx::reach_on_sides(symbols, c);
+                    let budget = &lookup.budget;
+                    let bounds = on_members(m, c, source, members, lookup, cache, &mut |boxes| keep_boxes(&reach.of(boxes, budget)));
+                    reach.filled(budget).fold(bounds, |acc, boxes| craft_geom::union_opt(acc, keep_boxes(&boxes)))
+                };
+                return craft_geom::union_opt(acc, bounds);
+            }
+            let member =
+                if members.len() == 1 && art.id == members[0].id && matches!(members[0].kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    members.first()
+                } else if c.id == source.id && matches!(source.kind, NodeKind::Layer { .. }) {
+                    // A layer's generated paint carries the layer's ID, never a member's ID.
+                    None
+                } else {
+                    remaining.iter().position(|m| m.id == c.id).map(|i| {
+                        let member = &remaining[i];
+                        remaining = &remaining[i + 1..];
+                        member
+                    })
+                };
+            if !crate::bounds::result_piece_paints(c) {
+                return acc;
+            }
+            let keep = &mut |b| keep_boxes(&[b]);
+            // Only a copying layer splits a path's same-ID group into placements. Without copies,
+            // the group holds one object's appearance rows and is measured whole.
+            if let Some(member) = member
+                && matches!(member.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                && is_placement(c, member.id)
+            {
+                let bounds = if lookup.copies {
+                    on_members(m, c, source, std::slice::from_ref(member), lookup, cache, keep_boxes)
+                } else {
+                    m.drawn(c, None, None).and_then(&mut *keep)
+                };
+                return craft_geom::union_opt(acc, bounds);
+            }
+            let bounds = match &c.kind {
+                NodeKind::Layer { template: true, .. } => None,
+                NodeKind::Layer { .. } if !c.visible => None,
+                NodeKind::Layer { .. }
+                    if c.appearance.items.iter().any(crate::effects::draws)
+                        || c.appearance.effects.iter().any(|e| e.visible && !crate::effects::is_geometry_only(&e.id)) =>
+                {
+                    m.drawn(c, Some(c), None).and_then(&mut *keep)
+                }
+                NodeKind::Layer { clip: false, .. } => {
+                    let source = member.map_or(c.as_ref(), |m| m.as_ref());
+                    let members = evaluated_members(symbols, c, source, false, cache);
+                    on_members(m, c, source, &members.members, &members, cache, keep_boxes)
+                }
+                NodeKind::Group { .. } if c.appearance.items.iter().any(crate::effects::draws) => m.drawn(c, Some(c), None).and_then(&mut *keep),
+                NodeKind::Path { .. } | NodeKind::Compound { .. } if member.is_some_and(|m| lookup.retained.contains(&Arc::as_ptr(m))) => {
+                    m.drawn(c, None, None).and_then(&mut *keep)
+                }
+                NodeKind::Path { .. } | NodeKind::Compound { .. } => m.piece_bounds(c, keep, &mut |p| m.drawn(p, None, None)),
+                NodeKind::Group { clip: false, .. } if !fx::has_object_fx(c) => painting_bounds(m, c).and_then(&mut *keep),
+                _ => on(m, c, keep, None),
+            };
+            craft_geom::union_opt(acc, bounds)
+        })
+    }
+    /// The painted boxes of each piece in `art`, the evaluated art of layer `n`.
+    fn evaluated_pieces(m: Measures, art: &Node, n: &Node) -> Arc<[Vec<Rect>]> {
+        let symbols = m.symbols;
+        let mut pieces = Vec::new();
+        let mut cache = Members::new();
+        let members = evaluated_members(symbols, art, n, true, &mut cache);
+        // The raster effects that no copy carries stay on the art and paint around all of it.
+        let reach = fx::reach_on_sides(symbols, art);
+        // Each painted object keeps its own bounds, inside placement groups and non-clipping layers too.
+        let _ = on_members(m, art, n, &members.members, &members, &mut cache, &mut |boxes| {
+            let boxes = reach.of(boxes, &members.budget);
+            if !boxes.is_empty() {
+                pieces.push(members.budget.keep(boxes));
+            }
+            None
+        });
+        pieces.extend(reach.filled(&members.budget).map(|boxes| members.budget.keep(boxes)));
+        pieces.into()
+    }
+    fn on(mut m: Measures, n: &Arc<Node>, keep: &mut dyn FnMut(Rect) -> Option<Rect>, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+        let symbols = m.symbols;
+        // The objects of a fully transparent layer are measured without the brush art, as they are in `output_bounds`.
+        if n.opacity <= 0.0 {
+            m.brushes = None;
+        }
+        match &n.kind {
+            NodeKind::Layer { template: false, clip, children, .. } if n.visible && (!*clip || tests_evaluated_art(n)) => {
+                // Each painted object in the layer's evaluated art is tested where the layer draws it.
+                if tests_evaluated_art(n) {
+                    let key = Arc::as_ptr(n) as usize;
+                    if let Some(r) = renderer.as_deref_mut()
+                        && let Some((node, pieces, live)) = r.pass_pieces.get(&key)
+                        && Arc::ptr_eq(node, n)
+                        && live.take_again()
+                    {
+                        return pieces.iter().filter_map(|boxes| keep_piece(boxes, keep)).reduce(|a, b| a.union(b));
+                    }
+                    // Such effects can draw between the pieces and around an empty result.
+                    if draws_around_whole(n, *clip) {
+                        let (bounds, live) = fx::LiveBrushes::taken(|| m.drawn(n, Some(n), renderer.as_deref_mut()));
+                        if let Some(r) = renderer {
+                            let pieces: Arc<[Vec<Rect>]> = bounds.into_iter().map(|b| vec![b]).collect();
+                            r.pass_pieces.insert(key, (n.clone(), pieces, live));
+                        }
+                        return bounds.and_then(keep);
+                    }
+                    let doc = symbols.document();
+                    let evaluate = || crate::effects::drawn_container(Some(doc), n);
+                    let (art, solids) = crate::effects::counting_three_d_members(|| crate::effects::measuring_three_d_members(evaluate));
+                    if let Some(r) = renderer.as_deref_mut() {
+                        r.stats.three_d_built += solids;
+                    }
+                    if let Some(art) = art {
+                        let art = crate::effects::without_carried_marks(&art);
+                        let (pieces, live) = fx::LiveBrushes::taken(|| evaluated_pieces(m, &art, n));
+                        let bounds = pieces.iter().filter_map(|boxes| keep_piece(boxes, keep)).reduce(|a, b| a.union(b));
+                        if let Some(r) = renderer {
+                            r.pass_pieces.insert(key, (n.clone(), pieces, live));
+                        }
+                        return bounds;
+                    }
+                }
+                if *clip {
+                    return m.drawn(n, Some(n), renderer).and_then(keep);
+                }
+                let items = match renderer.as_deref_mut() {
+                    _ if !crate::effects::has_pathfinder(n) => None,
+                    Some(r) => Some(r.live_expanded(symbols, n, true)),
+                    None => crate::bounds::container_result_members(symbols.document(), n).map(Arc::new),
+                };
+                let Some(items) = items else {
+                    return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, on(m, c, keep, renderer.as_deref_mut())));
+                };
+                // Only the members the Pathfinder result keeps draw their brush art.
+                let kept: HashSet<*const Node> = items.iter().map(Arc::as_ptr).collect();
+                let members = children.iter().fold(None, |acc, c| {
+                    let m = Measures { brushes: m.brushes.filter(|_| kept.contains(&Arc::as_ptr(c))), ..m };
+                    craft_geom::union_opt(acc, on(m, c, keep, renderer.as_deref_mut()))
+                });
+                // Each Pathfinder piece is tested against `rect` on its own, as the members are.
+                let mut measure = |p: &Node| {
+                    let b = if fx::export_measures_paint(symbols, p) { fx::export_cull_bounds(symbols, p) } else { fx::cull_bounds(symbols, p) };
+                    m.grown(b, p)
+                };
+                crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, m.piece_bounds(c, keep, &mut measure)))
+            }
+            // The clip region and each object a clipping layer's Pathfinder result draws are tested
+            // against `rect` on their own, measured as `drawn_bounds_with` measures the layer.
+            NodeKind::Layer { template: false, clip: true, .. } if n.visible && crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
+                let items = match renderer.as_deref_mut() {
+                    Some(r) => r.live_expanded(symbols, n, true),
+                    None => match crate::bounds::container_result_members(symbols.document(), n) {
+                        Some(items) => Arc::new(items),
+                        None => return m.drawn(n, Some(n), None).and_then(keep),
+                    },
+                };
+                let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
+                // Reuse the contour-aware clip measure even when no result piece paints. A mask that the
+                // result keeps draws its brush art as a piece.
+                let plain = Measures { brushes: None, ..m };
+                let shown = on_members(plain, n, n, &[], &MemberLookup::default(), &mut Members::new(), &mut |boxes| keep_piece(boxes, keep));
+                let mask = n.clipping_path();
+                crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(shown, |acc, c| {
+                    // Retained masks keep their contour measure and their painted effects and descendants.
+                    // Other retained artwork is still measured as one object.
+                    let raster = |e: &vectorcraft_doc::Effect| e.visible && !crate::effects::is_geometry_only(&e.id);
+                    let paints_effects =
+                        c.appearance.effects.iter().any(raster) || c.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(raster));
+                    // Container paint includes descendant strokes and effects even when its own
+                    // appearance is empty. As for other retained containers, omit blank descendants.
+                    let whole = paints_effects || matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+                    let kept_mask = mask.is_some_and(|mask| Arc::ptr_eq(mask, c));
+                    // A mask that draws brush art is measured as a piece, which holds that art.
+                    let b = if kept_mask && (whole || m.brush_art(c).is_none()) {
+                        let contours = crate::effects::clip_outline(c).and_then(|(outline, _)| {
+                            let mask = Node::path(c.id, craft_geom::PathData::from_bezpath(&outline), Default::default());
+                            let stroke = c.appearance.outset();
+                            piece_bounds(&mask, keep, &mut |p| p.geometric_bounds_with(symbols).map(|b| b.inflate(stroke, stroke)))
+                        });
+                        let painted = if whole {
+                            let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
+                            m.drawn(&painted, Some(&painted), renderer.as_deref_mut()).and_then(&mut *keep)
+                        } else {
+                            None
+                        };
+                        craft_geom::union_opt(contours, painted)
+                    } else if !kept_mask && retained.contains(&Arc::as_ptr(c)) {
+                        let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
+                        m.drawn(&painted, Some(&painted), renderer.as_deref_mut()).and_then(&mut *keep)
+                    } else {
+                        m.piece_bounds(c, keep, &mut |p| m.grown(fx::export_cull_bounds(symbols, p), p))
+                    };
+                    craft_geom::union_opt(acc, b)
+                })
+            }
+            _ => m.drawn(n, Some(n), renderer).and_then(keep),
         }
     }
     let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, on(&symbols, l, rect, renderer.as_deref_mut())))
+    let done = Cell::new(false);
+    let mut keep = |b: Rect| {
+        let on = b.x0 < rect.x1 && b.x1 > rect.x0 && b.y0 < rect.y1 && b.y1 > rect.y0;
+        done.set(done.get() || (first && on));
+        on.then_some(b)
+    };
+    let kept = RefCell::new(renderer.as_deref_mut().map(|r| std::mem::take(&mut r.pass_brushes)).unwrap_or_default());
+    // The layers count as one measurement, as in `output_bounds`.
+    let layers = || {
+        fx::with_brush_art_bounds(&symbols, |measure, contours| {
+            let brushes = BrushArt { measure, contours, kept: &kept, done: &done };
+            let measures = Measures { symbols: &symbols, brushes: Some(&brushes) };
+            doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, on(measures, l, &mut keep, renderer.as_deref_mut())))
+        })
+    };
+    let bounds = fx::sharing_live_brushes(layers);
+    if let Some(r) = renderer {
+        r.pass_brushes = kept.into_inner();
+    }
+    bounds
+}
+
+/// Bounds of the parts of `c`, an object in a Pathfinder effect's result, that `keep` keeps, each part
+/// measured by `measure`: each contour of a path or compound path without effects is a part of its
+/// own, and any other object is one part.
+fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &mut dyn FnMut(&Node) -> Option<Rect>) -> Option<Rect> {
+    part_bounds(c, &contour_parts(c), keep, measure)
+}
+
+/// [`piece_bounds`] of `c` with its [`contour_parts`].
+fn part_bounds(c: &Node, parts: &[Node], keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &mut dyn FnMut(&Node) -> Option<Rect>) -> Option<Rect> {
+    if parts.len() < 2 {
+        return measure(c).and_then(keep);
+    }
+    parts.iter().fold(None, |acc, p| craft_geom::union_opt(acc, measure(p).and_then(&mut *keep)))
+}
+
+/// The contours of `c`, a path or compound path without effects, each as an object of its own. Empty
+/// for any other object and for a path with one contour.
+fn contour_parts(c: &Node) -> Vec<Node> {
+    fn with_kind(n: &Node, kind: NodeKind) -> Node {
+        Node {
+            id: n.id,
+            name: n.name.clone(),
+            visible: n.visible,
+            locked: n.locked,
+            opacity: n.opacity,
+            blend: n.blend,
+            isolate: n.isolate,
+            knockout: n.knockout,
+            knockout_shape: n.knockout_shape,
+            appearance: n.appearance.clone(),
+            kind,
+            bbox_angle: n.bbox_angle,
+            extras: n.extras.clone(),
+        }
+    }
+    fn contour(path: &Node, sp: &craft_geom::SubPath) -> Option<Node> {
+        let NodeKind::Path { rule, clipping, guide, .. } = &path.kind else { return None };
+        Some(with_kind(
+            path,
+            NodeKind::Path { path: craft_geom::PathData::single(sp.clone()), rule: *rule, live: None, clipping: *clipping, guide: *guide },
+        ))
+    }
+    let has_effects =
+        c.appearance.effects.iter().any(|e| e.visible) || c.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
+    match &c.kind {
+        _ if has_effects => vec![],
+        NodeKind::Path { path, .. } if path.subpaths.len() > 1 => path.subpaths.iter().filter_map(|sp| contour(c, sp)).collect(),
+        NodeKind::Compound { children, rule } if children.iter().all(|p| p.path_data().is_some()) => children
+            .iter()
+            .flat_map(|p| p.path_data().into_iter().flat_map(|d| &d.subpaths).map(move |sp| (p, sp)))
+            .filter_map(|(p, sp)| contour(p, sp).map(|part| with_kind(c, NodeKind::Compound { children: vec![Arc::new(part)], rule: *rule })))
+            .collect(),
+        _ => vec![],
+    }
 }
 
 /// Bounds of what an export draws of object `n` ([`art_bounds`]): `None` when `n` is hidden, a
@@ -307,55 +1110,109 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
 /// except in a group or layer with effects of its own that keep all its members (`without_undrawn`
 /// lists them). Symbol instances are measured by their art in `symbols`.
 pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    drawn_bounds_with(symbols, n, None, None)
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+    fx::sharing_live_brushes(|| drawn_bounds_with(symbols, n, None, None))
+}
+
+/// [`drawn_bounds`] of `n` with type measured by its layout box, with room for the miters of its
+/// strokes, and with room for the brush art in live objects: the frame of a placed file. A placed file
+/// keeps the size it had when it was placed, and its art is scaled from this frame to that size each
+/// time it is read.
+pub fn drawn_layout_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    drawn_bounds_as(symbols, n, None, None, false)
 }
 
 /// [`drawn_bounds`] of `n` (`held`: `n` as held in its document, which `renderer` keeps what it
 /// measures by).
-fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    drawn_bounds_as(symbols, n, held, renderer, true)
+}
+
+/// [`drawn_bounds_with`], with type measured by its letters and the brush art in live objects by what
+/// it paints, or else both with the room culling leaves.
+fn drawn_bounds_as(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    held: Option<&Arc<Node>>,
+    mut renderer: Option<&mut crate::Renderer>,
+    letters: bool,
+) -> Option<Rect> {
+    let piece = |c: &Node| if letters { fx::export_cull_bounds(symbols, c) } else { fx::effect_cull_bounds(symbols, c) };
+    let clip = || if letters { fx::export_clip_bounds(symbols, n) } else { fx::plain_cull_bounds(symbols, n) };
     if !n.visible {
         return None;
     }
     match &n.kind {
         NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => None,
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => children
-            .iter()
-            .skip(usize::from(n.extras().shaper.is_some()))
-            .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))),
-        _ => match (without_undrawn(n), held, renderer) {
-            // A new object, measured once a pass by the one it was made from.
-            (Some(kept), Some(a), Some(r)) => {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => {
+            let members = children
+                .iter()
+                .skip(usize::from(n.extras().shaper.is_some()))
+                .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_as(symbols, c, Some(c), renderer.as_deref_mut(), letters)));
+            // A Pathfinder result can draw past the visible members.
+            if crate::effects::has_pathfinder(n) {
+                let items = match (renderer.as_deref_mut(), held) {
+                    (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                    _ => match crate::bounds::container_result_members(symbols.document(), n) {
+                        Some(items) => Arc::new(items),
+                        None => return members,
+                    },
+                };
+                crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, piece(&crate::bounds::painted_result_art(symbols.document(), c))))
+            } else {
+                members
+            }
+        }
+        NodeKind::Layer { clip: true, .. } if crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
+            let items = match (renderer.as_deref_mut(), held) {
+                (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                _ => match crate::bounds::container_result_members(symbols.document(), n) {
+                    Some(items) => Arc::new(items),
+                    None => return clip(),
+                },
+            };
+            crate::bounds::clipping_result_bounds_with(symbols, n, &items, clip(), |c| {
+                let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
+                drawn_bounds_as(symbols, &painted, Some(&painted), renderer.as_deref_mut(), letters)
+            })
+        }
+        _ => {
+            let kept = without_undrawn(n);
+            // The renderer keeps the room it leaves for type and for the brush art in live objects to
+            // cull by. An export's box ends where the letters and their strokes do, and that brush art.
+            let letters = letters && fx::export_measures_paint(symbols, kept.as_ref().unwrap_or(n));
+            let measure = |kept: Option<&Node>, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>| match kept.unwrap_or(n) {
+                drawn if letters => fx::export_cull_bounds(symbols, drawn),
+                drawn => crate::bounds::effect_bounds_with(symbols, drawn, held.filter(|_| kept.is_none()), renderer),
+            };
+            // A new object, type and brushed live art, measured once a pass by the object held in the
+            // document.
+            if let (Some(a), Some(r)) = (held, renderer.as_deref_mut())
+                && (letters || kept.is_some())
+            {
                 let key = Arc::as_ptr(a) as usize;
-                if let Some((node, b)) = r.pass_bounds.get(&key)
+                if let Some((node, b, live)) = r.pass_bounds.get(&key)
                     && Arc::ptr_eq(node, a)
+                    && live.take_again()
                 {
                     return *b;
                 }
-                let b = crate::bounds::effect_bounds_with(symbols, &kept, None, Some(r));
-                r.pass_bounds.insert(key, (a.clone(), b));
-                b
+                let (b, live) = fx::LiveBrushes::taken(|| measure(kept.as_ref(), held, Some(&mut *r)));
+                r.pass_bounds.insert(key, (a.clone(), b, live));
+                return b;
             }
-            (Some(kept), _, renderer) => crate::bounds::effect_bounds_with(symbols, &kept, None, renderer),
-            (None, held, renderer) => crate::bounds::effect_bounds_with(symbols, n, held, renderer),
-        },
+            measure(kept.as_ref(), held, renderer)
+        }
     }
 }
 
 /// `n`, a group or layer that doesn't clip, without the hidden objects, guides and template layers
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
-/// or is anything else. A Shaper group keeps all its members, and so does a group or layer with a
-/// visible geometry, Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its
-/// own visible fills or strokes.
+/// or is anything else. One whose own effects read them ([`fx::keeps_undrawn`]) keeps all its members.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    use crate::effects;
-    let keeps_all = n.extras().shaper.is_some()
-        || effects::has_geometry(&n.appearance.effects)
-        || effects::has_pathfinder(n)
-        || effects::has_crop_marks(n)
-        || effects::has_revolve(n)
-        || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
-    if keeps_all || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+    if keeps_undrawn(n) {
         return None;
     }
     let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();
@@ -381,6 +1238,11 @@ fn without_undrawn(n: &Node) -> Option<Node> {
     Some(out)
 }
 
+/// Whether `n` is measured with the hidden objects in it ([`without_undrawn`]).
+fn keeps_undrawn(n: &Node) -> bool {
+    fx::keeps_undrawn(n) || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. })
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -395,5 +1257,7 @@ mod tests_psd;
 mod tests_tga;
 #[cfg(test)]
 mod tests_tiff;
+#[cfg(test)]
+mod tests_type_bounds;
 #[cfg(test)]
 mod tests_web;

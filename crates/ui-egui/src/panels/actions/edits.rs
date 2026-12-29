@@ -1,8 +1,12 @@
 //! The Actions panel's edit commands. Each one checks its params and the app's limits, then makes
-//! one [`ActionList`](craft::automation::actions::ActionList) call; the list keeps names unique and
-//! the order of its sets.
+//! one [`ActionList`](craft::automation::actions::ActionList) call. The list keeps set names unique
+//! and the order of its sets; the commands keep action names unique ([`model::action_name_taken`]).
 
 use std::collections::BTreeSet;
+pub(crate) use vectorcraft_ui_dialogs::panels::actions::edits::select_object_params;
+pub use vectorcraft_ui_dialogs::panels::actions::edits::{
+    ACTION_OPTIONS, INSERT_MENU_ITEM, INSERT_SELECT_OBJECT, INSERT_STOP, NEW_ACTION, SELECT_OBJECT_STEP,
+};
 
 use craft::automation::actions::{Action, ActionColor, ActionListError, ActionStep};
 use craft::automation::ui::actions::{ActionSelection, ActionsWords, LibraryPrompt};
@@ -40,24 +44,12 @@ type Place = (usize, usize, Option<usize>);
 pub const INCLUDE_STEPS: &str = "ui.action.stepsIncluded";
 /// The command that renames an action ([`rename_action`]).
 pub const RENAME_ACTION: &str = "ui.action.rename";
-/// The command that makes an action and records into it ([`new_action`]).
-pub const NEW_ACTION: &str = "ui.action.new";
-/// The command that changes an action's name, function key and color ([`action_options`]).
-pub const ACTION_OPTIONS: &str = "ui.action.options";
 /// The command behind the panel menu's Button Mode ([`button_mode`]).
 pub const BUTTON_MODE: &str = "ui.action.buttonMode";
-/// The command that inserts a stop ([`insert_stop`]).
-pub const INSERT_STOP: &str = "ui.action.insertStop";
-/// The command that inserts a menu item's command as a step ([`insert_menu_item`]).
-pub const INSERT_MENU_ITEM: &str = "ui.action.insertMenuItem";
 /// The command that inserts a Select Path step ([`insert_select_path`]).
 pub const INSERT_SELECT_PATH: &str = "ui.action.insertSelectPath";
 /// The command id of a Select Path step, with {id, fingerprint} as its params.
 pub const SELECT_PATH_STEP: &str = "select.storedPath";
-/// The command a Select Object step runs, with {note, caseSensitive, wholeWord} as its params.
-pub const SELECT_OBJECT_STEP: &str = "select.byNote";
-/// The command that inserts a Select Object step ([`insert_select_object`]).
-pub const INSERT_SELECT_OBJECT: &str = "ui.action.insertSelectObject";
 /// The command that deletes one step of an action ([`delete_step`]).
 pub const DELETE_STEP: &str = "ui.action.deleteStep";
 /// The command that moves one step of an action ([`move_step`]).
@@ -71,15 +63,12 @@ pub const RESET: &str = "ui.actionSet.reset";
 /// The command that deletes every action set in the panel ([`clear`]).
 pub const CLEAR: &str = "ui.actionSet.clear";
 
-/// The longest note a Select Object step searches for, in bytes, as `select.byNote` takes it.
-const MAX_SELECT_NOTE: usize = 1024;
-
 fn index(p: &Value, key: &str) -> Option<usize> {
     p.get(key).and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
 }
 
 /// The refusal text of a list edit; a taken name has the command surface's own words.
-fn list_error(e: ActionListError) -> String {
+pub(super) fn list_error(e: ActionListError) -> String {
     match e {
         ActionListError::NameTaken(_) => "an action with this name already exists".into(),
         e => e.to_string(),
@@ -113,10 +102,8 @@ fn select(app: &mut VectorcraftApp, flat: usize, step: Option<usize>) {
     let set = app.ui.actions.set_of(flat).map(str::to_string);
     let panel = &mut app.ui.actions_panel;
     panel.selected_sets = set.iter().cloned().collect();
-    if step.is_some()
-        && let Some(action) = app.ui.actions.action(flat)
-    {
-        panel.expanded.insert(action.name.clone());
+    if step.is_some() {
+        panel.set_expanded(&app.ui.actions, flat, true);
     }
     panel.selected = Some(match step {
         Some(step) => ActionSelection::Step(flat, step),
@@ -125,16 +112,21 @@ fn select(app: &mut VectorcraftApp, flat: usize, step: Option<usize>) {
     app.ui.action_set = set;
 }
 
-/// Renames the action at `flat`; a recording into it and the panel's expansion follow the name.
+/// Renames the action at `flat`, unless another action has the name; a recording into it and the
+/// panel's expansion follow the name.
 fn rename(app: &mut VectorcraftApp, flat: usize, name: &str) -> Result<(), String> {
+    let name = name.trim();
     let old = app.ui.actions.action(flat).map(|a| a.name.clone()).ok_or("no such action")?;
-    app.ui.actions.rename(flat, name, |_, _, _| {}).map_err(list_error)?;
-    let new = app.ui.actions.action(flat).map_or_else(|| name.to_string(), |a| a.name.clone());
-    if app.ui.recording_into.as_deref() == Some(old.as_str()) {
-        app.ui.recording_into = Some(new.clone());
+    if model::action_name_taken(&app.ui.actions, flat, name) {
+        return Err(list_error(ActionListError::NameTaken(name.to_string())));
     }
-    if app.ui.actions_panel.expanded.remove(&old) {
-        app.ui.actions_panel.expanded.insert(new);
+    // An empty name is refused before the panel's expansion moves to it.
+    if !name.is_empty() {
+        app.ui.actions_panel.rename_expanded(&app.ui.actions, flat, name);
+    }
+    app.ui.actions.rename(flat, name, |_, _, _| {}).map_err(list_error)?;
+    if app.ui.recording_into.as_deref() == Some(old.as_str()) {
+        app.ui.recording_into = Some(name.to_string());
     }
     Ok(())
 }
@@ -249,6 +241,44 @@ pub(super) fn follow_step_dialogs(app: &VectorcraftApp, set: usize, action: usiz
     });
 }
 
+/// The steps that a command's `{set, action?, step?}` params name: every step of a set, every step of one action, or one
+/// step.
+pub(super) struct StepTargets {
+    pub(super) set: usize,
+    /// The set's name.
+    pub(super) name: String,
+    /// The index of the action in its set.
+    pub(super) action: Option<usize>,
+    pub(super) step: Option<usize>,
+    /// The list indexes of the actions the steps are in.
+    pub(super) targets: Vec<usize>,
+}
+
+impl StepTargets {
+    /// An error for an index past the last set, action or step, one that is not a whole number, and `step` without
+    /// `action`.
+    pub(super) fn of(app: &VectorcraftApp, p: &Value) -> Result<Self, String> {
+        let set = index(p, "set").ok_or("no such action set")?;
+        let action = if p.get("action").is_some() { Some(index(p, "action").ok_or("no such action")?) } else { None };
+        let step = if p.get("step").is_some() { Some(index(p, "step").ok_or("no such action step")?) } else { None };
+        if step.is_some() && action.is_none() {
+            return Err("no such action step".into());
+        }
+        let name = set_named(app, set)?;
+        let members = model::members(&app.ui.actions, &name);
+        let targets = match action {
+            None => members,
+            Some(at) => vec![*members.get(at).ok_or("no such action")?],
+        };
+        if let Some(step) = step
+            && targets.first().is_none_or(|&flat| step >= app.ui.actions.step_count(flat))
+        {
+            return Err("no such action step".into());
+        }
+        Ok(Self { set, name, action, step, targets })
+    }
+}
+
 /// `{set, action?, step?, included, others?}` includes or excludes all steps of a set, all steps
 /// of one action, or one step. With `step` and `others: true`, leaves that step as it was and
 /// applies `included` to the other steps of its action. Invalid indexes change nothing. So does an
@@ -256,27 +286,14 @@ pub(super) fn follow_step_dialogs(app: &VectorcraftApp, set: usize, action: usiz
 /// Actions… reads, counting the steps that the recording in progress adds to the set; it is an
 /// error. A change that leaves the file as large or makes it smaller is never refused.
 pub fn include_steps(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let set = index(p, "set").ok_or("no such action set")?;
     let included = p.get("included").and_then(Value::as_bool).ok_or("included must be true or false")?;
     let others = match p.get("others") {
         None => false,
         Some(Value::Bool(value)) => *value,
         _ => return Err("others must be true or false".into()),
     };
-    let action = if p.get("action").is_some() { Some(index(p, "action").ok_or("no such action")?) } else { None };
-    let step = if p.get("step").is_some() { Some(index(p, "step").ok_or("no such action step")?) } else { None };
-    if (step.is_some() && action.is_none()) || (others && step.is_none()) {
-        return Err("no such action step".into());
-    }
-    let name = set_named(app, set)?;
-    let members = model::members(&app.ui.actions, &name);
-    let targets: Vec<usize> = match action {
-        None => members.clone(),
-        Some(at) => vec![*members.get(at).ok_or("no such action")?],
-    };
-    if let (Some(&flat), Some(si)) = (targets.first().filter(|_| action.is_some()), step)
-        && si >= app.ui.actions.step_count(flat)
-    {
+    let StepTargets { set, name, action, step, targets } = StepTargets::of(app, p)?;
+    if others && step.is_none() {
         return Err("no such action step".into());
     }
     // The exclusions each action gets, worked out before any of them changes.
@@ -486,11 +503,18 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 
 /// `ui.action.insertMenuItem {set?, action?, step?, command, params?}`: inserts the command of a
 /// menu item as a step, without running it. `command` and `params` (default: `{}`) are those of a
-/// menu item that can be a step ([`crate::menus::insertable_items`]); the step plays as the item
-/// runs. An Object › Align item's step holds the params that clicking the item sends now
+/// menu item that can be a step ([`crate::menus::insertable_items`]); Collect for Export inserts
+/// `assets.add` with the item's params, without the click's panel reveal. An Object › Align item's
+/// step holds the params that clicking the item sends now
 /// ([`crate::panels::align::menu_align_params`]), and an Effect › Pathfinder item's step holds the
-/// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]), so
-/// a later change of either does not change the step. A View menu item that the app runs itself
+/// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]).
+/// A command that journals `trimInnerStrokeLobes` holds the setting in force at insertion too, an
+/// Ungroup step holds `includeClipGroups` as General › Ungroup Keeps Clipping Masks sets it then,
+/// an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
+/// the Shapes When Releasing a Repeater sets it then, and a Convert to Artboards step holds `offset` as
+/// General › Artboards › Convert to Artboards Offset sets it then. An Effect › Path › Outline Stroke step holds
+/// `defaultOnArt: true`, as the journal records it. The step keeps these values for playback.
+/// A View or Window menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
 /// item has, a param of another type, params that are not an object, or a place [`insert_stop`]
@@ -510,11 +534,32 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
     if !items.iter().any(|item| item.command == command && item.params == params) {
         return Err("no menu item that can be inserted runs this command".into());
     }
-    let params = match command {
+    let mut params = match command {
         "object.align" => crate::panels::align::menu_align_params(app, params),
         "effect.apply" => crate::dialogs::pathfinder_options::menu_effect_params(app, params),
         _ => params,
     };
+    if vectorcraft_engine::TRIM_PARAM_COMMANDS.contains(&command)
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("trimInnerStrokeLobes").or_insert_with(|| json!(vectorcraft_render::effects::stroke::trims_inner_lobes()));
+    }
+    if command == "object.ungroup"
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("includeClipGroups").or_insert_with(|| json!(!app.session.prefs.ungroup_keeps_clipping_masks));
+    }
+    if command == "object.repeat.release"
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("selectShapesOnly").or_insert_with(|| json!(app.session.prefs.repeater_release_selects_shapes));
+    }
+    if command == "artboard.convertToArtboards"
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("offset").or_insert_with(|| json!(app.session.prefs.convert_to_artboards_offset));
+    }
+    vectorcraft_engine::cmd::set_new_effect_step_defaults(command, &mut params);
     insert(app, p, ActionStep::new(command, params))
 }
 
@@ -534,33 +579,6 @@ pub fn insert_select_path(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let st = app.session.active().ok_or("no document open")?;
     let params = vectorcraft_engine::stored_path_step(st)?;
     insert(app, p, ActionStep::new(SELECT_PATH_STEP, params))
-}
-
-/// The note, Case Sensitive and Whole Word in a Select Object step's params, the note without its
-/// leading and trailing spaces. Case Sensitive and Whole Word may be left out. No note, an empty
-/// note or one longer than 1,024 bytes, a value of another type, or params that are not an object
-/// is an error.
-pub(crate) fn select_object_params(p: &Value) -> Result<(String, bool, bool), String> {
-    if !p.is_object() {
-        return Err("`params` must be an object".into());
-    }
-    let key = "note";
-    let note = match p.get(key) {
-        None | Some(Value::Null) => "",
-        Some(v) => v.as_str().ok_or_else(|| format!("`{key}` must be a string"))?,
-    }
-    .trim();
-    if note.is_empty() {
-        return Err("the note is empty".into());
-    }
-    if note.len() > MAX_SELECT_NOTE {
-        return Err("the note is longer than 1,024 bytes".into());
-    }
-    let flag = |key: &str| match p.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(v) => v.as_bool().ok_or_else(|| format!("`{key}` must be true or false")),
-    };
-    Ok((note.to_string(), flag("caseSensitive")?, flag("wholeWord")?))
 }
 
 /// `ui.action.insertSelectObject {set?, action?, step?, note, caseSensitive?, wholeWord?}`: inserts
@@ -835,6 +853,16 @@ pub fn delete_sets(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     Ok(json!({ "deleted": at.len() }))
 }
 
+/// Copies one step with its flags and gives the copy its own art marks.
+pub(super) fn duplicate_step(app: &mut VectorcraftApp, action: usize, step: usize) -> Result<(), String> {
+    let source = app.ui.actions.action(action).ok_or("no such action")?;
+    let mut copy = source.steps.get(step).cloned().ok_or("no such action step")?;
+    vectorcraft_engine::action_art::rename_marks(&mut copy.params)?;
+    app.ui.actions.duplicate_step(action, step).map_err(list_error)?;
+    app.ui.actions.replace_step(action, step + 1, copy).map_err(list_error)?;
+    Ok(())
+}
+
 /// `ui.actionSet.duplicate {set?: index, action?: index}`: copies the action at index `action`
 /// of set `set` into the same set, right after the original; without `action`, copies set `set`
 /// with all its actions to right after the original set (default: the current set). The copy is
@@ -984,6 +1012,7 @@ pub fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         for action in &mut defaults.actions {
             action.set = action.set.as_deref().map(|set| model::free_set_name(&app.ui.actions, set));
         }
+        model::give_free_action_names(&app.ui.actions, &mut defaults.actions);
         app.ui.actions.reset(defaults, true, |_, _| {});
         return Ok(json!({ "changed": true, "mode": "append", "set": first }));
     }

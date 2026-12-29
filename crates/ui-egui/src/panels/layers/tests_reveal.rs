@@ -3,7 +3,6 @@
 
 use craft::behavior::{EditEvent, Mixed, SelectionChange};
 use craft::keymap::{CommandRef, Mods};
-use craft::layers::ui::filter::FilterObject;
 use craft::layers::ui::panel::{LayerColumn, LayerDrop, LayerMove, LayerPosition, LayerSelect, LayersEvent};
 use craft::layers::ui::tree::{LayerRowKey, LayerTree};
 use craft::ui::contract::ReorderMove;
@@ -15,48 +14,16 @@ use vectorcraft_engine::{LayersReveal, Session};
 
 use super::tests::{listed_ids, nested, rows_of, two_rects, undo_len};
 use super::*;
+use std::sync::Arc;
+use vectorcraft_doc::NodeKind;
+use vectorcraft_ui_dialogs::panels::layers::controls::new_layer_unlisted;
 
-/// One pass of the panel in a 300 × 800 window, one second after the previous one.
-fn pass(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    pass_then(app, ctx, |_| ());
-}
-
-/// [`pass`], then `read` at the end of the pass: what it returns.
-fn pass_then<T>(app: &mut VectorcraftApp, ctx: &egui::Context, read: impl FnOnce(&egui::Context) -> T) -> T {
-    let time = ctx.input(|i| i.time) + 1.0;
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 800.0));
-    let mut read = Some(read);
-    let mut got = None;
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
-        show(app, ui);
-        got = read.take().map(|read| read(ui.ctx()));
-    });
-    out.textures_delta.clear();
-    got.expect("the pass ran")
-}
+include!("../../tests/support/panels/layers/tests_reveal.rs");
 
 /// The uploads of document `uid`'s Layers thumbnails in one [`pass`]. The store counts the uploads of the frame that
 /// runs, so they are read at the end of the pass, before the next frame starts.
 fn pass_uploads(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64) -> usize {
     pass_then(app, ctx, |ctx| stored(ctx, uid).1)
-}
-
-/// The active document's pending reveal request.
-fn reveal_of(app: &VectorcraftApp) -> Option<LayersReveal> {
-    app.session.active().and_then(|st| st.layers_reveal)
-}
-
-/// The panel options of the app.
-fn options(app: &mut VectorcraftApp) -> &mut PanelOptions {
-    &mut app.ui.layers_panel
-}
-
-fn is_open(app: &VectorcraftApp, id: NodeId) -> bool {
-    app.session.active().is_some_and(|st| st.layers_open.contains(id))
-}
-
-fn parent(app: &VectorcraftApp, id: NodeId) -> Option<NodeId> {
-    app.session.active().and_then(|st| st.doc.parent_of(id))
 }
 
 fn node_count(app: &VectorcraftApp) -> usize {
@@ -167,6 +134,23 @@ fn menu_command(app: &VectorcraftApp, command: &str) -> CommandRef {
     row.expect("the panel menu has the command")
 }
 
+/// Show Opacity is checked while it is on and is kept with the UI state.
+#[test]
+fn show_opacity_is_checked_and_kept_with_the_ui_state() {
+    let (mut app, _, _) = two_rects();
+    app.run("ui.layers.showOpacity", json!({"on": true})).unwrap();
+    let row = menu_command(&app, "ui.layers.showOpacity");
+    assert_eq!(row.params, json!({"on": false}));
+    assert_eq!(menu_states(&app).get(&row).unwrap().is_checked(), Some(true));
+
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    let back: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
+    assert!(back.layers_panel.show_opacity);
+    assert_eq!(saved["layers_panel"].as_object_mut().unwrap().remove("showOpacity"), Some(json!(true)));
+    let old: crate::UiState = serde_json::from_value(saved).unwrap();
+    assert!(!old.layers_panel.show_opacity, "options saved without it");
+}
+
 /// Presses the footer's Locate: runs the command its pick gives.
 fn footer_locate(app: &mut VectorcraftApp) {
     let (id, params) = controls::footer_pick(&doc_layers(app), controls::LOCATE, Mods::NONE).expect("Locate runs a command");
@@ -245,7 +229,7 @@ fn rename_opens_the_name_field_of_the_selected_object() {
     pass(&mut app, &ctx);
     assert_eq!(app.ui.layers_ui.rename, None, "the panel took the rename request");
     assert_eq!(reveal_of(&app), None, "and the reveal request");
-    apply(&mut app, LayersEvent::rename(row(a), "Sun"));
+    apply(&mut app, LayersEvent::rename(LayerRowKey::Layer(row(a)), "Sun"));
     assert_eq!(name(&app), "Sun");
     assert_eq!(undo_len(&app), steps + 1, "one undo step");
     app.session.execute("edit.undo", &json!({})).unwrap();
@@ -403,17 +387,6 @@ fn drops_into_art_of_a_locked_sublayer_are_refused() {
     assert_eq!(undo_len(&app), history + 1);
 }
 
-/// In isolation mode the rows outside the isolated art are no longer highlighted.
-#[test]
-fn isolation_drops_highlights_outside_the_isolated_art() {
-    let (mut app, [_, sub, _, b, _, c]) = nested();
-    let ctx = crate::testing::ui_context();
-    app.session.execute("layer.highlight", &json!({"ids": [c.0, b.0], "mode": "set"})).unwrap();
-    app.session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
-    pass(&mut app, &ctx);
-    assert_eq!(rows_of(&app), [b], "the rectangle on Layer 1, outside the sublayer, is let go");
-}
-
 /// In isolation mode Rename and the rows opened around a located object stay inside the isolated row.
 #[test]
 fn isolation_keeps_rename_and_locate_to_the_rows_listed() {
@@ -437,27 +410,6 @@ fn isolation_keeps_rename_and_locate_to_the_rows_listed() {
     open_around(&mut app, &doc, &[b]);
     assert!(is_open(&app, g), "the group inside the sublayer opens");
     assert!(!is_open(&app, layer), "the layer around the sublayer stays closed");
-}
-
-/// In isolation mode, with no row highlighted, Delete Selection and the trash do not delete the current layer when it is
-/// outside the isolated art, where the panel does not list it.
-#[test]
-fn isolation_keeps_delete_to_the_rows_listed() {
-    let (mut app, [layer, sub, g, b, a, c]) = nested();
-    app.session.execute("object.isolate", &json!({"id": g.0})).unwrap();
-    let st = app.session.active_mut().unwrap();
-    st.layer_rows = vec![c];
-    let current = st.current_layer().unwrap();
-    assert!([layer, sub].contains(&current), "the current layer holds the isolated group");
-    let err = app.run("ui.layerDelete", json!({})).unwrap_err();
-    assert!(err.contains("the object is outside the isolated group"), "{err}");
-    let doc = &app.session.active().unwrap().doc;
-    assert!([layer, sub, g, b, a, c].iter().all(|id| doc.node(*id).is_some()), "nothing was deleted");
-    app.session.active_mut().unwrap().layer_rows = vec![b];
-    app.run("ui.layerDelete", json!({})).unwrap();
-    let doc = &app.session.active().unwrap().doc;
-    assert!(doc.node(b).is_none(), "a highlighted row inside the isolated group is deleted");
-    assert!(doc.node(a).is_some() && doc.node(c).is_some());
 }
 
 /// In isolation mode New Layer and New Sublayer are off, and `ui.newLayer` is an error, while the layer they make would
@@ -528,87 +480,6 @@ fn isolation_keeps_the_panel_menu_to_the_rows_listed() {
     assert!(rows_of(&app).is_empty(), "the sublayer holding the group is not highlighted");
 }
 
-/// OK in Delete Selection's question deletes nothing when isolation mode started while it asked and a row it asked
-/// about is outside the isolated art, and rows given outside it, as rows dropped on the trash are, are not deleted
-/// either.
-#[test]
-fn isolation_keeps_a_confirmed_delete_to_the_rows_listed() {
-    let (mut app, [_, sub, g, _, a, c]) = nested();
-    let uid = app.session.active().unwrap().uid;
-    app.session.active_mut().unwrap().layer_rows = vec![sub];
-    assert!(app.run("ui.layerDelete", json!({})).unwrap().is_null(), "it asks first");
-    app.session.execute("object.isolate", &json!({"id": g.0})).unwrap();
-    let ok = json!({"ids": [sub.0], "doc": uid, "confirmed": true});
-    let err = app.run("ui.layerDelete", ok.clone()).unwrap_err();
-    assert!(err.contains("the object is outside the isolated group"), "{err}");
-    assert!(app.session.active().unwrap().doc.node(sub).is_some(), "nothing was deleted");
-    let err = app.run("ui.layerDelete", json!({"ids": [c.0]})).unwrap_err();
-    assert!(err.contains("the object is outside the isolated group"), "{err}");
-    assert!(app.session.active().unwrap().doc.node(c).is_some(), "the rectangle outside the group stays");
-    // OK with no rows given deletes the highlighted rows the panel lists, inside the sublayer.
-    app.session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
-    app.session.active_mut().unwrap().layer_rows = vec![a, c];
-    app.run("ui.layerDelete", json!({"doc": uid, "confirmed": true})).unwrap();
-    let doc = &app.session.active().unwrap().doc;
-    assert!(doc.node(a).is_none() && doc.node(c).is_some(), "only the row inside the sublayer is deleted");
-    app.session.execute("object.exitIsolation", &json!({"all": true})).unwrap();
-    app.run("ui.layerDelete", ok).unwrap();
-    assert!(app.session.active().unwrap().doc.node(sub).is_none());
-}
-
-#[test]
-fn delete_selection_approval_does_not_remove_restored_layer_art() {
-    let (app, [_, sub, _, _, art, _]) = nested();
-    let mut app = crate::testing::windowed(app);
-    let file = std::env::temp_dir().join(format!("vectorcraft-layer-delete-revert-{}.vectorcraft", std::process::id()));
-    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
-    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
-    app.run("file.saveAs", json!({"path": file.to_string_lossy()})).unwrap();
-    let st = app.session.active().unwrap();
-    let (uid, reverts) = (st.uid, st.reverts);
-
-    app.run("layer.setProps", json!({"id": sub.0, "name": "Edited sublayer"})).unwrap();
-    assert!(app.run("ui.layerDelete", json!({"ids": [sub.0]})).unwrap().is_null());
-    app.run("file.revert", json!({"confirmed": true})).unwrap();
-    let _ = std::fs::remove_file(file);
-    let st = app.session.active().unwrap();
-    assert_eq!((st.uid, st.reverts), (uid, reverts + 1));
-    assert_eq!(st.doc.node(sub).unwrap().name.as_deref(), Some("Sub"));
-    assert!(st.doc.node(art).is_some());
-    let undo = undo_len(&app);
-
-    let confirm = craft::ui::dialog::dialog_id(crate::dialogs::confirm::KIND);
-    crate::tests::picks::answer_dialog(&mut app, confirm, &[], true);
-    let st = app.session.active().unwrap();
-    assert!(st.doc.node(sub).is_some() && st.doc.node(art).is_some(), "old approval cannot delete restored artwork");
-    assert_eq!(undo_len(&app), undo);
-    assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
-
-    assert!(app.run("ui.layerDelete", json!({"ids": [sub.0]})).unwrap().is_null());
-    crate::tests::picks::answer_dialog(&mut app, confirm, &[], true);
-    let st = app.session.active().unwrap();
-    assert!(st.doc.node(sub).is_none() && st.doc.node(art).is_none(), "a fresh confirmation still deletes the requested layer");
-}
-
-/// A document put in isolation mode opens its isolated row at once, and showing the documents again opens nothing.
-#[test]
-fn isolation_opens_the_isolated_row_of_each_document() {
-    let (mut app, [_, _, g, ..]) = nested();
-    let ctx = crate::testing::ui_context();
-    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    pass(&mut app, &ctx);
-    app.session.execute("document.activate", &json!({"index": 0})).unwrap();
-    app.session.active_mut().unwrap().layers_open.set(g, false);
-    app.session.execute("object.isolate", &json!({"id": g.0})).unwrap();
-    assert!(is_open(&app, g), "the isolated group's row opens with the isolation");
-    app.session.active_mut().unwrap().layers_open.set(g, false);
-    app.session.execute("document.activate", &json!({"index": 1})).unwrap();
-    pass(&mut app, &ctx);
-    app.session.execute("document.activate", &json!({"index": 0})).unwrap();
-    pass(&mut app, &ctx);
-    assert!(!is_open(&app, g), "a row closed in isolation mode stays closed");
-}
-
 /// In isolation mode an Alt-drag of the isolated row onto itself has no place to drop and copies nothing, and a guide
 /// dragged since before isolation mode began goes to no layer outside the isolated art.
 #[test]
@@ -670,80 +541,6 @@ fn with_show_layers_only_locate_object_becomes_locate_layer() {
     app.session.active_mut().unwrap().layer_rows = vec![];
     menu_run(&mut app, "layer.locate", json!({"layersOnly": true})).unwrap();
     assert_eq!(rows_of(&app), vec![sub]);
-}
-
-/// Locate Layer or Locate Object run again on the row it already highlighted reveals that row again, once per Locate.
-#[test]
-fn a_repeated_locate_reveals_the_row_it_already_highlighted() {
-    let (mut app, [layer, sub, g, b, _, _]) = nested();
-    let ctx = crate::testing::ui_context();
-    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
-
-    options(&mut app).layers_only = true;
-    app.session.execute("layer.locate", &json!({"layersOnly": true})).unwrap();
-    assert_eq!(reveal_of(&app), Some(LayersReveal::Row(sub)));
-    pass(&mut app, &ctx);
-    assert_eq!(rows_of(&app), vec![sub]);
-    app.session.active_mut().unwrap().layers_open.set(layer, false);
-    app.session.execute("layer.locate", &json!({"layersOnly": true})).unwrap();
-    assert_eq!(reveal_of(&app), Some(LayersReveal::Row(sub)), "the highlighted row is asked for again");
-    pass(&mut app, &ctx);
-    assert!(is_open(&app, layer), "the layer around the sublayer opens again");
-    app.session.active_mut().unwrap().layers_open.set(layer, false);
-    pass(&mut app, &ctx);
-    assert!(!is_open(&app, layer), "a pass without a Locate opens nothing");
-
-    options(&mut app).layers_only = false;
-    app.session.execute("layer.locate", &json!({})).unwrap();
-    pass(&mut app, &ctx);
-    assert_eq!(rows_of(&app), vec![b]);
-    for id in [sub, g] {
-        app.session.active_mut().unwrap().layers_open.set(id, false);
-    }
-    app.session.execute("layer.locate", &json!({})).unwrap();
-    assert_eq!(reveal_of(&app), Some(LayersReveal::Row(b)));
-    pass(&mut app, &ctx);
-    assert!(is_open(&app, layer) && is_open(&app, sub) && is_open(&app, g), "the layers and group around the object open again");
-    assert_eq!(rows_of(&app), vec![b]);
-}
-
-/// A layer of `n` groups of one path each, with only the layer open, as a document opens → (app, layer, the paths in
-/// stacking order, so the first is in the bottom row). The path in group `i` is named `Path {i}`.
-fn groups_of_one(n: usize) -> (VectorcraftApp, NodeId, Vec<NodeId>) {
-    use craft_geom::{Rect, shapes};
-    use vectorcraft_doc::Appearance;
-    let mut d = Document::new(1000.0, 1000.0);
-    let mut groups = vec![];
-    let mut paths = vec![];
-    for i in 0..n {
-        let r = Rect::new(0.0, i as f64, 1.0, i as f64 + 1.0);
-        let mut path = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default());
-        path.name = Some(format!("Path {i}"));
-        paths.push(path.id);
-        groups.push(Arc::new(Node::group(d.alloc_id(), vec![Arc::new(path)])));
-    }
-    *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = groups;
-    let layer = d.layers[0].id;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.add_document(d, None);
-    (app, layer, paths)
-}
-
-/// Without Locate Selected Objects (the default), an object selected outside the panel leaves the open rows as they
-/// were; the request is taken and ignored. (The scroll offset is the framework panel's.)
-#[test]
-fn without_the_option_a_selection_leaves_the_rows_and_the_scroll_as_they_were() {
-    let (mut app, layer, paths) = groups_of_one(500);
-    let ctx = crate::testing::ui_context();
-    pass(&mut app, &ctx);
-    app.session.execute("select.set", &json!({"ids": [paths[0].0]})).unwrap();
-    assert_eq!(reveal_of(&app), Some(LayersReveal::Selected(paths[0])));
-    for _ in 0..2 {
-        pass(&mut app, &ctx);
-    }
-    assert_eq!(reveal_of(&app), None, "the pass took the request");
-    let group = parent(&app, paths[0]).unwrap();
-    assert!(is_open(&app, layer) && !is_open(&app, group));
 }
 
 /// With Locate Selected Objects on, an object selected outside the panel is located as Locate Object locates it: the
@@ -885,25 +682,6 @@ fn with_the_option_a_selection_made_during_a_drag_is_located_when_it_ends() {
     assert_eq!(listed_ids(&app).len(), 7, "Sub and the group open on the copy's row");
 }
 
-/// With Locate Selected Objects on, art selected outside the panel in another layer is located as the art, not as its
-/// active layer. (The scroll offset is the framework panel's.)
-#[test]
-fn with_the_option_the_located_object_is_revealed_instead_of_its_active_layer() {
-    let (mut app, layer, paths) = groups_of_one(500);
-    options(&mut app).locate_selected = true;
-    app.session.execute("layer.new", &json!({})).unwrap();
-    assert_ne!(app.session.active().unwrap().current_layer(), Some(layer));
-    let ctx = crate::testing::ui_context();
-    pass(&mut app, &ctx);
-    app.session.execute("select.set", &json!({"ids": [paths[0].0]})).unwrap();
-    assert_eq!(app.session.active().unwrap().current_layer(), Some(layer), "the path's layer is the active one");
-    assert_eq!(reveal_of(&app), Some(LayersReveal::Selected(paths[0])), "the art, not the layer");
-    for _ in 0..4 {
-        pass(&mut app, &ctx);
-    }
-    assert!(is_open(&app, parent(&app, paths[0]).unwrap()), "the group opens");
-}
-
 /// With Locate Selected Objects and Show Layers Only on, art selected outside the panel has no row, so the request
 /// is for the layer that the selection makes the active one.
 #[test]
@@ -928,37 +706,6 @@ fn with_the_option_and_show_layers_only_the_active_layer_is_revealed() {
     assert_eq!(reveal_of(&app), Some(LayersReveal::Selected(NodeId(bottom))));
     assert_eq!(reveal_for(&mut app), Some(bottom_layer), "the panel reveals the active layer");
     assert_eq!(reveal_of(&app), None, "the panel took the request");
-}
-
-/// With Locate Selected Objects on, art selected outside the panel that Show Layers Only or the filter leaves without a
-/// row opens nothing, so its group stays closed once the panel lists every row again. Art the filter keeps has its
-/// group opened.
-#[test]
-fn with_the_option_art_the_panel_does_not_list_opens_nothing() {
-    let (mut app, _, paths) = groups_of_one(500);
-    options(&mut app).locate_selected = true;
-    let ctx = crate::testing::ui_context();
-    let open = |app: &VectorcraftApp, i: usize| is_open(app, parent(app, paths[i]).unwrap());
-    let locate = |app: &mut VectorcraftApp, i: usize| {
-        app.session.execute("select.set", &json!({"ids": [paths[i].0]})).unwrap();
-        for _ in 0..4 {
-            pass(app, &ctx);
-        }
-    };
-    pass(&mut app, &ctx);
-    options(&mut app).layers_only = true;
-    locate(&mut app, 0);
-    options(&mut app).layers_only = false;
-    pass(&mut app, &ctx);
-    assert!(!open(&app, 0), "Show Layers Only: the group stays closed");
-    // The panel's filter, of the one type it offers (Objects).
-    app.ui.layers_ui.filter = LayersUi::default().filter;
-    app.ui.layers_ui.filter.objects = vec![FilterObject::Text];
-    locate(&mut app, 1);
-    assert!(!open(&app, 1), "a filter that leaves the path out: the group stays closed");
-    app.ui.layers_ui.filter.objects = vec![FilterObject::Paths];
-    locate(&mut app, 2);
-    assert!(open(&app, 2), "a filter that keeps the path: the group opens");
 }
 
 /// Selecting art on the canvas makes its layer the active one and asks to reveal it, but not while a row is

@@ -1,41 +1,55 @@
 //! Dimension Tool Options, the tool's control strip, and the Properties panel's Dimension section.
 //! Dialog values are drafts until Save, which sets the style of new dimensions.
 use crate::chrome::rank;
-use crate::edits::{EditPath, apply_edits};
-use crate::font_menu::{picker_settings, store_picker_settings};
-use crate::panels::{live_run, stroke};
+use crate::dialogs::tool_options::{ToolRows, set_options};
+use crate::edits::apply_number;
+use crate::font_library::LibraryFonts;
+use crate::font_menu::{self, picker_settings, store_picker_settings};
+use crate::panels::properties::{RowEdits, range_message};
+use crate::panels::{color_key, live_run, srgba, stroke};
 use crate::{VectorcraftApp, i18n};
+use craft::behavior::{ColumnWidth, Proposal};
 use craft::color_ui::ui::{ColorPickerDialog, ColorPickerResult};
-use craft::font_manager::picker::{FontFilters, FontPicker, FontPickerSettings};
+use craft::font_manager::picker::{FamilySet, FontFilters, FontPicker, FontPickerSettings};
 use craft::theme::variant::Tone;
 use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Segmented, Swatch};
 use craft::ui::contract::overlay::{Dismiss, Outside};
-use craft::ui::contract::{Bind, EditResponse, Entry, FieldLabelRole, Overlay, Props as _, Show as _, ShowContainer as _, SideLabel};
+use craft::ui::contract::{
+    Bind, EditResponse, Entry, FieldLabelRole, LeastWidth, Overlay, POPOVER_PAD, Props as _, Show as _, ShowContainer as _, SideLabel, WrapWidth,
+    pad_of,
+};
 use craft::ui::dialog::{
     DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
 };
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::form::Field;
-use craft::ui::layout_components::Row;
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
-use craft::ui::patterns::form_dialogs::{FormCx, FormDialog, FormOutput, HostRequests, ResetFooter, ResetPick};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, FormCx, FormDialog, FormOutput, HostRequests, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::{ColorRequest, HostAnswer};
 use craft::ui::sections::GroupBox;
 use craft::ui::style::TypeRole;
-use craft::ui::text::{NumberField, TextField};
+use craft::ui::text::{NumberField, NumberOutput, TextField};
 use egui::{Rect, Ui};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
-use vectorcraft_doc::dimension::{ArrowStyle, DimensionOptions};
-use vectorcraft_doc::{Arrowhead, NodeId};
+use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
+use vectorcraft_color::cms;
+use vectorcraft_doc::dimension::{ArrowStyle, DimensionInk, DimensionInks, DimensionOptions};
+use vectorcraft_doc::{Arrowhead, ColorMode, Document, NodeId};
+use vectorcraft_engine::cmd::colormgmt::doc_cms;
+use vectorcraft_engine::cmd::{dimension_cmyk_ink, dimension_option_paint};
 use vectorcraft_text::FontDb;
 
 /// The key of the Tool Options dialog: its id on the host and the name `ui.dialog.set` and the control channel know it by.
@@ -84,8 +98,17 @@ const ALIGNMENTS: Choices = &[("left", "Left"), ("center", "Center"), ("right", 
 const SCALES: [&str; 11] = ["1:1", "1:2", "1:5", "1:10", "1:20", "1:50", "1:100", "1:200", "2:1", "5:1", "10:1"];
 /// The kinds of dimension the strip switches between: (`mode` value, label).
 const MODES: [(&str, &str); 3] = [("linear", "Linear"), ("angular", "Angular"), ("radial", "Radial")];
+/// The floating strip's hint for each kind of dimension: linear, angular, radial.
+const HINTS: [&str; 3] = [
+    "Drag out from a segment, or click two points, then click to place.",
+    "Drag out from a corner, or click two straight lines, then click to place.",
+    "Drag out from a circle or arc for its radius, inwards for its diameter.",
+];
 /// Where the floating strip sits from the canvas corner.
 const STRIP_OFFSET: egui::Vec2 = egui::vec2(24.0, 24.0);
+
+/// The columns of the dialog's fields.
+const FIELD_PAIR: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
 
 /// The option a number field edits.
 type NumSlot = fn(&mut DimensionOptions) -> &mut f64;
@@ -119,41 +142,75 @@ struct Tint {
     name: &'static str,
     key: &'static str,
     slot: fn(&mut DimensionOptions) -> &mut [u8; 3],
+    ink: fn(&DimensionInks) -> Option<DimensionInk>,
 }
-const LINE_TINT: Tint = Tint { name: "Line Color", key: "lineColor", slot: |o| &mut o.line_color };
-const EXTENSION_TINT: Tint = Tint { name: "Extension Line Color", key: "extensionColor", slot: |o| &mut o.extension_color };
-const TEXT_TINT: Tint = Tint { name: "Text Color", key: "textColor", slot: |o| &mut o.text_color };
+const LINE_TINT: Tint = Tint { name: "Line Color", key: "lineColor", slot: |o| &mut o.line_color, ink: |inks| inks.line };
+const EXTENSION_TINT: Tint =
+    Tint { name: "Extension Line Color", key: "extensionColor", slot: |o| &mut o.extension_color, ink: |inks| inks.extension };
+const TEXT_TINT: Tint = Tint { name: "Text Color", key: "textColor", slot: |o| &mut o.text_color, ink: |inks| inks.text };
 const TINTS: [Tint; 3] = [LINE_TINT, EXTENSION_TINT, TEXT_TINT];
 
-/// Which of the two kinds of line a row edits.
-#[derive(Clone, Copy)]
-enum Line {
-    Dimension,
-    Extension,
-}
-
-/// What the rows report to their caller.
+/// What the rows report to their caller, and whether they draw colors as a CMYK document prints them.
 #[derive(Default)]
 struct Edited {
-    /// A control other than a number field changed a value.
+    /// The active document is in CMYK mode, so the swatches draw the colors the dimension paints with.
+    cmyk: bool,
+    /// The fields of a part stand one to a line at any width.
+    one_column: bool,
+    inks: DimensionInks,
+    /// A control other than a number field or the Scale field changed a value.
     set: bool,
+    /// What the number fields and the Scale field reported.
+    typed: RowEdits,
     /// The number fields' edits of the pass, with the number each one edits.
     numbers: Vec<(NumSlot, EditResponse<Option<f64>>)>,
     /// A swatch asked for a colour picker.
     pick: Option<ColorRequest>,
 }
 
-/// The Properties section's colour picker and the swatch, document and dimension it edits.
+/// The colour picker of the Properties panel's Dimension or Tool Options section, and the swatch, document and style it
+/// edits.
 #[derive(Clone, Debug)]
 pub(crate) struct Pick {
     /// The open colour picker.
     pub id: DialogId,
     /// The key of the swatch that asked.
     pub key: String,
-    /// The document and loaded contents that contain the dimension.
+    /// The document and loaded contents that were active when the picker opened.
     pub document: (u64, u64),
-    /// The dimension the colour goes to.
-    pub target: NodeId,
+    /// The dimension the colour goes to, or `None` for the style of new dimensions.
+    pub target: Option<NodeId>,
+    /// The ink the picker's swatches preview; `pump` keeps its profiles those of the document.
+    pub ink: PickedInk,
+}
+
+/// The saved ink of the swatch a Properties picker opened on, and the profiles of the document it opened in, which the
+/// picker's swatches draw through while another document is active.
+#[derive(Clone, Debug)]
+pub(crate) struct PickedInk {
+    saved: Option<DimensionInk>,
+    profiles: Arc<RwLock<Arc<cms::Cms>>>,
+}
+
+impl PickedInk {
+    fn new(saved: Option<DimensionInk>, doc: &Document) -> Self {
+        PickedInk { saved, profiles: Arc::new(RwLock::new(doc_cms(doc))) }
+    }
+
+    /// The color a swatch showing `color` draws: the paint the dimension takes from it in its document.
+    pub(super) fn printed(&self, color: Srgba) -> Srgba {
+        let profiles = self.profiles.read().unwrap_or_else(PoisonError::into_inner).clone();
+        cms::with_active(profiles, || printed_picker_color(color, self.saved))
+    }
+
+    /// Takes the profiles `doc` has now; whether they changed.
+    fn follow(&self, doc: &Document) -> bool {
+        let now = doc_cms(doc);
+        let mut profiles = self.profiles.write().unwrap_or_else(PoisonError::into_inner);
+        let changed = !Arc::ptr_eq(&profiles, &now);
+        *profiles = now;
+        changed
+    }
 }
 
 /// The Tool Options dialog: a draft of the style that Save files for the app to set on the tool. Its body takes
@@ -167,13 +224,18 @@ pub(crate) struct DimensionDialog {
     /// The settings the app holds, to tell when the picker changed them.
     font_stored: FontPickerSettings,
     filters: FontFilters,
+    /// The user's font library, whose filters the family picker offers. `pump` keeps it current.
+    library: Arc<LibraryFonts>,
     requests: HostRequests,
     held: HeldAnswer<DimensionOptions>,
+    document: Option<(u64, u64)>,
+    /// The active document is in CMYK mode, so the swatches draw the colors the dimension paints with. `pump` keeps it current.
+    cmyk: bool,
 }
 
 impl DimensionDialog {
-    /// The dialog over `style`, with the family picker's settings as the app holds them.
-    fn new(style: DimensionOptions, font: FontPickerSettings) -> Self {
+    /// The dialog over `style`, tied to the document it opened for and its color mode.
+    fn new(style: DimensionOptions, font: FontPickerSettings, library: Arc<LibraryFonts>, document: Option<(u64, u64)>, cmyk: bool) -> Self {
         DimensionDialog {
             id: dialog_id(KIND),
             draft: style.clone(),
@@ -181,8 +243,11 @@ impl DimensionDialog {
             font_stored: font.clone(),
             font,
             filters: FontFilters::default(),
+            library,
             requests: HostRequests::new(),
             held: HeldAnswer::new(),
+            document,
+            cmyk,
         }
     }
 
@@ -227,6 +292,8 @@ impl StackDialog for DimensionDialog {
         serde_fields(&self.draft)
     }
 
+    super::batch::sets_all_or_none!(draft);
+
     /// For `ui.dialog.set`, as the Arrow Style menu sets them: an `arrowStyle` set alone draws that style's own head,
     /// and a built-in head set as `arrowHead` sets both values of its Arrow Style entry (`tick` with no `arrowHead` for
     /// `Slash`, `filled` with `Barbed` for `Barbed`). The default style has no `arrowHead` field and still takes one.
@@ -264,7 +331,9 @@ impl StackDialog for DimensionDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<DimensionOptions>> {
-        let DimensionDialog { draft, opened, font, filters, requests, held, .. } = self;
+        let DimensionDialog { draft, opened, font, filters, library, requests, held, cmyk, .. } = self;
+        let cmyk = *cmyk;
+        let sets: Vec<_> = library.family_sets().collect();
         let finish = held.is_accepted();
         let reset = ResetFooter::new(ui, None, true);
         let refused = held.refusal().map(|(reason, at)| (reason.clone(), at.clone()));
@@ -283,7 +352,7 @@ impl StackDialog for DimensionDialog {
             if finish && !measure::active(ui.ctx()) {
                 form.request_close_as(CloseReason::Activated);
             }
-            dialog_rows(ui, form, o, font, filters, refused.as_ref())
+            dialog_rows(ui, form, o, &mut FontList { settings: &mut *font, filters: &mut *filters, sets: &sets }, refused.as_ref(), cmyk)
         });
         let FormOutput { closed, picked, requests: filed, .. } = shown;
         requests.extend(filed);
@@ -311,9 +380,10 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         app.run("tool.select", json!({"tool":"selection"}))?;
         app.run("tool.select", json!({"tool":"dimension"}))?;
     }
-    let style = app.session.tool_options_of("dimension")["style"].clone();
-    let o: DimensionOptions = serde_json::from_value(style).unwrap_or_default();
-    let dialog = DimensionDialog::new(o, picker_settings(app));
+    let o = new_style(app);
+    let document = app.session.active().map(|state| (state.uid, state.reverts));
+    let library = crate::font_library::fonts(app);
+    let dialog = DimensionDialog::new(o, picker_settings(app), library, document, crate::panels::color::cmyk_document(app));
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|host| host.open(dialog));
     Ok(json!({"dialog":KIND}))
@@ -321,18 +391,38 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Runs once a frame: sets the tool's style from a Save the dialog filed and answers it, keeps the family picker's
 /// settings, and applies the colour the Properties section's picker answered.
-pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
+/// Keeps the dialog's color mode and font library current and requests a repaint when one of them changes.
+pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     let id = dialog_id(KIND);
+    let cmyk = crate::panels::color::cmyk_document(app);
+    let library = app.font_library.current();
     let (filed, font) = dialogs.with(|host| match host.get_mut_by_id::<DimensionDialog>(id) {
-        Some(dialog) => (dialog.held.take(), dialog.font_change()),
+        Some(dialog) => {
+            if dialog.cmyk != cmyk {
+                dialog.cmyk = cmyk;
+                ctx.request_repaint();
+            }
+            if !Arc::ptr_eq(&dialog.library, library) {
+                dialog.library = Arc::clone(library);
+                library.keep_known_sets(&mut dialog.filters.sets);
+                ctx.request_repaint();
+            }
+            let document = dialog.document;
+            (dialog.held.take().map(|style| (style, document)), dialog.font_change())
+        }
         None => (None, None),
     });
     if let Some((before, after)) = font {
         store_picker_settings(app, &before, after);
     }
-    if let Some(style) = filed {
-        let answer = app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from);
+    if let Some((style, document)) = filed {
+        let active = app.session.active().map(|state| (state.uid, state.reverts));
+        let answer = if app.session.prefs.dimension_options_per_document && document != active {
+            Err(Label::from("The active document changed. Reopen Dimension Tool Options to save its measurements."))
+        } else {
+            app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from)
+        };
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<DimensionDialog>(id) {
                 dialog.held.answer(answer);
@@ -340,6 +430,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
         });
     }
     let Some(pick) = app.object_dialogs.dimension.clone() else { return };
+    if let Some(source) = app.session.documents().iter().find(|st| st.uid == pick.document.0)
+        && pick.ink.follow(&source.doc)
+    {
+        ctx.request_repaint();
+    }
     let Some(finished) = dialogs.with(|host| host.take_by_id::<ColorPickerDialog>(pick.id)) else { return };
     app.object_dialogs.dimension = None;
     let Some(ColorPickerResult { picked, .. }) = finished.ok() else { return };
@@ -351,11 +446,28 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
         app.status(tl!("The document was reverted. Reopen this dialog to continue."));
         return;
     }
-    if let Some(mut o) = options_of(app, pick.target)
+    let style = match pick.target {
+        Some(id) => options_of(app, id),
+        None => Some(new_style(app)),
+    };
+    if let Some(mut o) = style
         && set_color(&mut o, &pick.key, picked.color)
     {
-        update(app, pick.target.0, &o);
+        match pick.target {
+            Some(id) => update(app, id.0, &o),
+            None => {
+                if let Err(e) = save_tool_style(app, "dimension", Map::from_iter([(STYLE.into(), json!(o))])) {
+                    app.status(e);
+                }
+            }
+        }
     }
+}
+
+/// The style of new dimensions.
+fn new_style(app: &vectorcraft_ui_dialogs::VectorcraftApp) -> DimensionOptions {
+    let style = app.session().tool_options_of("dimension")["style"].clone();
+    serde_json::from_value(style).unwrap_or_default()
 }
 
 /// The built-in stroke arrowhead `value` names. Only a short name is read: a draft may hold anything.
@@ -371,63 +483,186 @@ fn read(o: &DimensionOptions) -> Result<(), String> {
 /// Writes `color` into the colour the swatch `key` edits; whether `key` names one.
 fn set_color(o: &mut DimensionOptions, key: &str, color: Srgba) -> bool {
     let Some(tint) = TINTS.iter().find(|tint| tint.key == key) else { return false };
-    let Rgba([r, g, b, _]) = color.to_rgba();
-    *(tint.slot)(o) = [r, g, b];
+    *(tint.slot)(o) = option_bytes(color);
     true
+}
+
+fn option_bytes(color: Srgba) -> [u8; 3] {
+    let Rgba([r, g, b, _]) = color.to_rgba();
+    [r, g, b]
+}
+
+pub(super) fn printed_picker_color(color: Srgba, ink: Option<DimensionInk>) -> Srgba {
+    let rgb = option_bytes(color);
+    if let Some(ink) = ink.filter(|ink| ink.option == rgb && dimension_cmyk_ink(ink.color)) {
+        return srgba(&ink.color);
+    }
+    let settings = color_key();
+    CMYK_SWATCHES.with_borrow_mut(|colors| {
+        if colors.len() >= CMYK_SWATCH_CACHE_MAX && !colors.contains_key(&(settings, rgb)) {
+            colors.clear();
+        }
+        *colors.entry((settings, rgb)).or_insert_with(|| dimension_option_paint(rgb, ColorMode::Cmyk).color().map_or(color, |paint| srgba(&paint)))
+    })
 }
 
 /// Runs `dimension.update` with the whole style, or reports why it is not one.
 fn update(app: &mut VectorcraftApp, id: u64, o: &DimensionOptions) {
     let ran = read(o).and_then(|()| app.run("dimension.update", json!({"ids":[id],"options":o})).map(drop));
     if let Err(e) = ran {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
-/// The rows of the dialog's body, in the order the sections have always shown them. Returns whether the draft can be
-/// saved.
+/// What the dialog's family picker draws with.
+struct FontList<'a> {
+    settings: &'a mut FontPickerSettings,
+    filters: &'a mut FontFilters,
+    sets: &'a [FamilySet<'a>],
+}
+
+/// The fields of one part of a dimension's style, under the heading `title`.
+struct Part {
+    title: &'static str,
+    rows: fn(&mut Ui, &mut DimensionOptions, &mut Edited, &mut FontList<'_>),
+}
+
+const UNITS_AND_SCALE: &str = "Units & Scale";
+
+/// The parts of a dimension's style, for the dialog and the Properties panel's Tool Options section.
+const PARTS: [Part; 4] = [
+    Part { title: UNITS_AND_SCALE, rows: |ui, o, e, _| units_fields(ui, o, e) },
+    Part { title: "Dimension Lines", rows: |ui, o, e, _| line_fields(ui, o, e) },
+    Part { title: "Extension Lines", rows: |ui, o, e, _| extension_fields(ui, o, e) },
+    Part { title: "Dimension Text", rows: text_fields },
+];
+
+fn units_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    field_grid(ui, tl!("Units & Scale"), e.one_column, |ui| {
+        units_row(ui, o, e);
+        precision_row(ui, o, e);
+        scale_rows(ui, o, e);
+    });
+    e.set |= check_row(ui, "Hide Units", &mut o.hide_units);
+}
+
+fn line_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    field_grid(ui, tl!("Dimension Lines"), e.one_column, |ui| {
+        number_row(ui, o, e, LINE_WEIGHT);
+        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.line_type);
+        arrow_style_row(ui, o, e);
+        number_row(ui, o, e, ARROW_SCALE);
+        captioned_color_row(ui, o, e, LINE_TINT);
+    });
+}
+
+fn extension_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    field_grid(ui, tl!("Extension Lines"), e.one_column, |ui| {
+        number_row(ui, o, e, EXTENSION_WEIGHT);
+        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type);
+        number_row(ui, o, e, EXTENSION_OFFSET);
+        number_row(ui, o, e, EXTENSION_LENGTH);
+        captioned_color_row(ui, o, e, EXTENSION_TINT);
+    });
+    e.set |= check_row(ui, "Hide Extension Lines", &mut o.hide_extensions);
+}
+
+fn text_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, font: &mut FontList<'_>) {
+    field_grid(ui, tl!("Dimension Text"), e.one_column, |ui| {
+        font_rows(ui, o, e, font);
+        number_row(ui, o, e, FONT_SIZE);
+        captioned_color_row(ui, o, e, TEXT_TINT);
+        e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
+        number_row(ui, o, e, TEXT_OFFSET);
+        e.set |= choose(ui, "Alignment", ALIGNMENTS, &mut o.text_alignment);
+    });
+}
+
+/// The option that holds the style of new dimensions.
+const STYLE: &str = "style";
+
+/// Saves the style of new dimensions, including measurement fields only when they changed.
+fn save_tool_style(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, tool: &str, mut values: Map<String, Value>) -> Result<(), String> {
+    const MEASUREMENT_KEYS: [&str; 3] = ["units", "precision", "scale"];
+    let current = json!(new_style(app));
+    if let Some(style) = values.get_mut(STYLE).and_then(Value::as_object_mut)
+        && MEASUREMENT_KEYS.iter().all(|&key| style.get(key) == current.get(key))
+    {
+        for key in MEASUREMENT_KEYS {
+            style.remove(key);
+        }
+    }
+    set_options(app, tool, values)
+}
+
+/// The style of new dimensions as one value of a Tool Options section, which [`tool_style`] draws.
+pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp) -> ToolRows {
+    let mut fields = DialogFields::new();
+    fields.set(STYLE, FieldValue::Json(json!(new_style(app))));
+    ToolRows::new(Vec::new(), fields, save_tool_style)
+}
+
+/// Draws the style of new dimensions that `fields` hold as the dialog's fields, in a section for each part, and returns
+/// what they reported. A swatch opens a color picker, whose color [`pump`] saves.
+pub(crate) fn tool_style(app: &mut VectorcraftApp, ui: &mut Ui, fields: &mut DialogFields) -> RowEdits {
+    let Some(FieldValue::Json(style)) = fields.get(STYLE) else { return RowEdits::default() };
+    let mut o: DimensionOptions = serde_json::from_value(style.clone()).unwrap_or_default();
+    let mut edited = Edited { cmyk: crate::panels::color::cmyk_document(app), one_column: true, ..Edited::default() };
+    let mut hold = font_menu::hold(app);
+    let before = hold.settings.clone();
+    let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added, &hold.library);
+    let mut font = FontList { settings: &mut hold.settings, filters: &mut hold.filters, sets: &sets };
+    for part in PARTS {
+        crate::panels::section(tl!(part.title)).show(ui, |ui, _| (part.rows)(ui, &mut o, &mut edited, &mut font));
+    }
+    hold.store(app, &before);
+    fields.set(STYLE, FieldValue::Json(json!(o)));
+    let Edited { cmyk, inks, set, mut typed, pick, .. } = edited;
+    if let Some(request) = pick {
+        open_picker(app, request, None, &inks, cmyk);
+    }
+    typed.committed |= set;
+    typed
+}
+
+/// Opens the color picker that `request` asks for, over the color of the dimension `target` or of new dimensions.
+fn open_picker(app: &mut VectorcraftApp, request: ColorRequest, target: Option<NodeId>, inks: &DimensionInks, cmyk: bool) {
+    let Some(source) = app.session.active() else { return };
+    let Some(dialogs) = app.dialogs() else { return };
+    let document = (source.uid, source.reverts);
+    let key = request.key.clone();
+    let saved = TINTS.iter().find(|tint| tint.key == key).and_then(|tint| (tint.ink)(inks));
+    let ink = PickedInk::new(saved, &source.doc);
+    let preview = super::color_picker::SwatchPreview::Dimension(Some(ink.clone()));
+    let picker = super::color_picker::with_swatch_view(app, ColorPickerDialog::from_request(request), cmyk, None, preview);
+    let id = dialogs.with(|host| host.open(picker));
+    app.object_dialogs.dimension = Some(Pick { id, key, document, target, ink });
+}
+
+/// The rows of the dialog's body, in a box for each part of a dimension, with the colors drawn as [`Edited::cmyk`]
+/// says. Returns whether the draft can be saved.
 fn dialog_rows(
     ui: &mut Ui,
     form: &mut FormCx<'_, '_>,
     o: &mut DimensionOptions,
-    font: &mut FontPickerSettings,
-    filters: &mut FontFilters,
+    font: &mut FontList<'_>,
     refused: Option<&(Label, DimensionOptions)>,
+    cmyk: bool,
 ) -> bool {
     for answer in form.take_answers() {
         if let HostAnswer::Color { key, color, .. } = answer {
             set_color(o, &key, color);
         }
     }
-    let mut edited = Edited::default();
-    let e = &mut edited;
-    GroupBox::new(tl!("Units & Scale"), None).show(ui, |ui, _| {
-        Row::new().wrap(true).show(ui, |ui, _| {
-            units_row(ui, o, e);
-            precision_row(ui, o, e);
+    let mut edited = Edited { cmyk, ..Edited::default() };
+    for part in PARTS {
+        GroupBox::new(tl!(part.title), None).show(ui, |ui, _| {
+            (part.rows)(ui, o, &mut edited, font);
+            if part.title == UNITS_AND_SCALE {
+                Text::new(tl!("Drawing : real size — 1:10 labels 1 unit on the page as 10.")).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+            }
         });
-        scale_row(ui, o);
-        Text::new(tl!("Drawing : real size — 1:10 labels 1 unit on the page as 10.")).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
-    });
-    GroupBox::new(tl!("Dimension Lines"), None).show(ui, |ui, _| {
-        line_row(ui, o, e, Line::Dimension, true);
-        Row::new().wrap(true).show(ui, |ui, _| {
-            arrow_style_row(ui, o, e);
-            number_row(ui, o, e, ARROW_SCALE);
-        });
-    });
-    GroupBox::new(tl!("Extension Lines"), None).show(ui, |ui, _| {
-        line_row(ui, o, e, Line::Extension, true);
-        Row::new().wrap(true).show(ui, |ui, _| {
-            number_row(ui, o, e, EXTENSION_OFFSET);
-            number_row(ui, o, e, EXTENSION_LENGTH);
-        });
-        e.set |= check_row(ui, "Hide Extension Lines", &mut o.hide_extensions);
-    });
-    GroupBox::new(tl!("Dimension Text"), None).show(ui, |ui, _| {
-        font_rows(ui, o, font, filters);
-        text_rows(ui, o, e, true);
-    });
+    }
     if let Some(request) = edited.pick {
         form.requests().request_color(request);
     }
@@ -450,6 +685,17 @@ fn dialog_rows(
         Notice::new(Tone::Bad, reason.clone()).layout(NoticeLayout::Inline).show(ui);
     }
     read(o).is_ok()
+}
+
+/// The fields of the box `title`, two to a line, or one to a line with `one_column` or where the window is too narrow
+/// for two. The captions one above another share a label column.
+fn field_grid(ui: &mut Ui, title: &'static str, one_column: bool, mut fields: impl FnMut(&mut Ui)) {
+    let columns = if one_column { &FIELD_PAIR[..1] } else { &FIELD_PAIR[..] };
+    FieldGroup::new(title).show(ui, |ui, _| {
+        Row::new().wrap_width(WrapWidth::Room).show(ui, |ui, _| {
+            Grid::new(columns).cells(CellAlign::Top).show(ui, |ui, _| fields(ui));
+        });
+    });
 }
 
 /// A labelled dropdown over `choices`, whose values are the serde names of `slot`'s type; whether it changed `slot`.
@@ -480,14 +726,15 @@ fn check_row(ui: &mut Ui, label: &'static str, value: &mut bool) -> bool {
 /// edits go to `e`, for a caller that applies gestures itself.
 fn number_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, num: Num) {
     let value = *(num.slot)(o);
-    let mut edit = None;
+    let mut out = None;
     // A field whose visible label repeats another's carries its line in its name, so the label only describes it.
     let role = if num.name == num.label { FieldLabelRole::Names } else { FieldLabelRole::Describes };
     Field::new(tl!(num.label)).side(SideLabel::new().role(role)).show(ui, |ui, _| {
         let field = NumberField::new(tl!(num.name), Bind::given(Some(value))).range(num.min..=num.max).unit(num.unit).fixed_decimals(2);
-        edit = Some(field.show(ui).edit);
+        out = Some(field.show(ui));
     });
-    if let Some(edit) = edit {
+    if let Some(NumberOutput { edit, out_of_range, .. }) = out {
+        e.typed.note(&edit.events, edit.unparsed, out_of_range);
         if let Some(Some(v)) = edit.events.landed().copied() {
             *(num.slot)(o) = v;
         }
@@ -495,13 +742,31 @@ fn number_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, num: Num) {
     }
 }
 
-/// A colour swatch over the colour `tint` names; a click asks for a picker through `e`.
+/// How many option colors [`CMYK_SWATCHES`] holds before it starts again.
+const CMYK_SWATCH_CACHE_MAX: usize = 64;
+
+thread_local! {
+    /// The display colors of the CMYK paints of option colors, by color settings key and option color.
+    static CMYK_SWATCHES: RefCell<HashMap<(u64, [u8; 3]), Srgba>> = RefCell::default();
+}
+
+/// A colour swatch over the colour `tint` names; a click asks for a picker through `e`. With [`Edited::cmyk`] the
+/// swatch draws the color `dimension.update` paints the option color with under the current color settings
+/// ([`dimension_option_paint`]: its CMYK conversion, black as K only). Artwork drawn before a color settings change
+/// keeps its inks until the dimension is drawn again. The swatch still reports and picks the stored RGB color.
 fn color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) {
     let [r, g, b] = *(tint.slot)(o);
-    let swatch = Swatch::new(tl!(tint.name), Srgba::from(Rgba::rgb(r, g, b))).picker(tint.key).show(ui);
+    let stored = Srgba::from(Rgba::rgb(r, g, b));
+    let drawn = if e.cmyk { printed_picker_color(stored, (tint.ink)(&e.inks)) } else { stored };
+    let swatch = Swatch::new(tl!(tint.name), stored).drawn(drawn).picker(tint.key).show(ui);
     if let Some(request) = swatch.pick_color {
         e.pick = Some(request);
     }
+}
+
+/// A [`color_row`] after the caption Color, for the dialog.
+fn captioned_color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) {
+    Field::new(tl!("Color")).side(SideLabel::new().role(FieldLabelRole::Describes)).show(ui, |ui, _| color_row(ui, o, e, tint));
 }
 
 fn units_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
@@ -519,36 +784,28 @@ fn precision_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     }
 }
 
-/// The drawing:real scale as text with the presets beside it, and Hide Units.
-fn scale_row(ui: &mut Ui, o: &mut DimensionOptions) {
+/// The drawing:real scale as text, and the presets.
+fn scale_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     let presets: Vec<Entry<String>> = SCALES.iter().map(|&scale| Entry::new(scale.to_owned(), scale)).collect();
-    Row::new().wrap(true).show(ui, |ui, _| {
-        Field::new(tl!("Scale")).show(ui, |ui, _| {
-            TextField::new(tl!("Scale"), Bind::bound(&mut o.scale)).show(ui);
-        });
-        if let Some(scale) =
-            Select::new(tl!("Scale Presets"), Bind::given(o.scale.clone()), &presets).placeholder(tl!("Presets")).show(ui).events.committed().cloned()
-        {
-            o.scale = scale;
-        }
-        check_row(ui, "Hide Units", &mut o.hide_units);
+    Field::new(tl!("Scale")).show(ui, |ui, _| {
+        let edit = TextField::new(tl!("Scale"), Bind::bound(&mut o.scale)).show(ui);
+        e.typed.note(&edit.events, edit.unparsed, None);
     });
+    let mut picked = None;
+    Field::new(tl!("Presets")).side(SideLabel::new().role(FieldLabelRole::Describes)).show(ui, |ui, _| {
+        let select = Select::new(tl!("Scale Presets"), Bind::given(o.scale.clone()), &presets).placeholder(tl!("Presets"));
+        picked = select.show(ui).events.committed().cloned();
+    });
+    if let Some(scale) = picked {
+        o.scale = scale;
+        e.set = true;
+    }
 }
 
-/// The weight and colour of `line`, and its type when `full`.
-fn line_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, line: Line, full: bool) {
-    let (weight, tint) = match line {
-        Line::Dimension => (LINE_WEIGHT, LINE_TINT),
-        Line::Extension => (EXTENSION_WEIGHT, EXTENSION_TINT),
-    };
+/// The weight and color of a line, for the Properties section.
+fn line_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, weight: Num, tint: Tint) {
     Row::new().wrap(true).show(ui, |ui, _| {
         number_row(ui, o, e, weight);
-        if full {
-            e.set |= match line {
-                Line::Dimension => choose(ui, "Line Type", LINE_TYPES, &mut o.line_type),
-                Line::Extension => choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type),
-            };
-        }
         color_row(ui, o, e, tint);
     });
 }
@@ -582,18 +839,21 @@ fn arrow_style_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 }
 
 /// The dimension text's family and style.
-fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontPickerSettings, filters: &mut FontFilters) {
+fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, font: &mut FontList<'_>) {
     let catalog = FontDb::global().catalog();
     Field::new(tl!("Font Family")).show(ui, |ui, _| {
         let before = o.font_family.clone();
         let picked = FontPicker::new(tl!("Font Family"), Bind::bound(&mut o.font_family), catalog)
-            .settings(Bind::bound(&mut *font))
-            .filters(Bind::bound(&mut *filters))
+            .settings(Bind::bound(&mut *font.settings))
+            .filters(Bind::bound(&mut *font.filters))
+            .sets(font.sets)
+            .properties(true)
             .preview_text("123.45")
             .show(ui)
             .picked_style;
         if o.font_family != before || picked.is_some() {
             o.font_style = picked.unwrap_or_else(|| "Regular".to_owned());
+            e.set = true;
         }
     });
     let styles = FontDb::global().styles(&o.font_family);
@@ -601,34 +861,28 @@ fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontPickerSetting
     Field::new(tl!("Font Style")).show(ui, |ui, _| {
         if let Some(style) = Select::new(tl!("Font Style"), Bind::given(o.font_style.clone()), &entries).show(ui).events.committed().cloned() {
             o.font_style = style;
+            e.set = true;
         }
     });
 }
 
-/// The text's size and colour, its position (with its offset when `full`) and its alignment.
-fn text_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, full: bool) {
-    Row::new().wrap(true).show(ui, |ui, _| {
-        number_row(ui, o, e, FONT_SIZE);
-        color_row(ui, o, e, TEXT_TINT);
-    });
-    Row::new().wrap(true).show(ui, |ui, _| {
-        e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
-        if full {
-            number_row(ui, o, e, TEXT_OFFSET);
-        }
-    });
+/// The text's size and color, its position and its alignment, for the Properties section.
+fn text_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    line_row(ui, o, e, FONT_SIZE, TEXT_TINT);
+    e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
     e.set |= choose(ui, "Alignment", ALIGNMENTS, &mut o.text_alignment);
 }
 
 /// The kind of dimension the tool makes, as a row of segments; a change cancels previews and unfinished picks, which
-/// reselecting the tool does. The current kind reports nothing when clicked.
-fn mode_control(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// reselecting the tool does. The current kind reports nothing when clicked. The floating strip, the Control bar and
+/// the Contextual Task Bar show it.
+pub(crate) fn mode_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mode = app.session.tool_options()["mode"].as_str().unwrap_or("linear").to_owned();
     let entries: Vec<Entry<String>> = MODES.iter().map(|&(id, label)| Entry::new(id.to_owned(), tl!(label).to_owned())).collect();
     if let Some(picked) = Segmented::new(tl!("Dimension Type"), Bind::given(mode), &entries).show(ui).events.committed().cloned()
         && let Err(e) = select_mode(app, &picked)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -643,7 +897,7 @@ fn options_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     if Button::new(tl!("Tool Options…")).show(ui).clicked()
         && let Err(e) = open(app)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -662,23 +916,46 @@ pub fn floating(app: &mut VectorcraftApp, ui: &mut Ui, area: Rect) {
     if app.session.tool_id() != "dimension" || app.any_dialog_open() {
         return;
     }
+    let across = (area.width() - STRIP_OFFSET.x).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
     Popover::new(tl!("Dimension Tool"), Bind::given(true))
         .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + STRIP_OFFSET))
+        .max_width(LeastWidth::Points(across))
         .dismiss(Dismiss::new().outside(Outside::Keep))
         .escape(false)
         .show(ui, |ui, _| {
             Text::new(tl!("Dimension Tool")).show(ui);
-            Row::new().show(ui, |ui, _| {
+            let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+            let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+            let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
+            let available = (area.width() - STRIP_OFFSET.x - padding).max(0.0);
+            let mut controls = |ui: &mut Ui| {
                 mode_control(app, ui);
                 options_button(app, ui);
-            });
-            let hint = match app.session.tool_options()["mode"].as_str().unwrap_or("linear") {
-                "angular" => "Drag out from a corner, or click two straight lines, then click to place.",
-                "radial" | "radius" | "diameter" => "Drag out from a circle or arc for its radius, inwards for its diameter.",
-                _ => "Drag out from a segment, or click two points, then click to place.",
             };
-            Text::new(tl!(hint)).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+            let controls_width = Row::new().measure_in(&room, Proposal::Ideal, |ui, _| controls(ui)).x;
+            if controls_width > available {
+                Stack::new().show(ui, |ui, _| controls(ui));
+            } else {
+                Row::new().show(ui, |ui, _| controls(ui));
+            }
+            let hint = match app.session.tool_options()["mode"].as_str().unwrap_or("linear") {
+                "angular" => HINTS[1],
+                "radial" | "radius" | "diameter" => HINTS[2],
+                _ => HINTS[0],
+            };
+            // The hint line is as wide as the widest of the three unwrapped hints, measured in an invisible room as large
+            // as the window, and at most the room the canvas leaves, where a longer hint wraps.
+            let widest = HINTS.iter().map(|h| hint_text(h).measure_in(&room, Proposal::Ideal).x).fold(0.0, f32::max);
+            let width = LeastWidth::Points(widest.ceil().min(available.floor()).min(f32::from(u16::MAX)) as u16);
+            Stack::new().width(width).show(ui, |ui, _| {
+                hint_text(hint).show(ui);
+            });
         });
+}
+
+/// The floating strip's `hint` line.
+fn hint_text(hint: &'static str) -> Text {
+    Text::new(tl!(hint)).role(TypeRole::Caption).shade(Shade::Faint)
 }
 
 /// The style of the dimension `id`, if it is one.
@@ -699,52 +976,53 @@ pub fn selected(app: &VectorcraftApp) -> Option<(u64, DimensionOptions)> {
 pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((id, o)) = selected(app) else { return };
     let mut next = o.clone();
-    let mut edited = Edited::default();
+    let cmyk = crate::panels::color::cmyk_document(app);
+    let inks = app
+        .session
+        .active()
+        .and_then(|state| state.doc.node(NodeId(id)))
+        .and_then(|node| node.extras().dimension.as_deref())
+        .map_or_else(DimensionInks::default, |dimension| dimension.inks);
+    let mut edited = Edited { cmyk, inks, ..Edited::default() };
     let e = &mut edited;
     crate::panels::section(tl!("Dimension")).show(ui, |ui, _| {
         units_row(ui, &mut next, e);
         precision_row(ui, &mut next, e);
-        line_row(ui, &mut next, e, Line::Dimension, false);
+        line_row(ui, &mut next, e, LINE_WEIGHT, LINE_TINT);
         arrow_style_row(ui, &mut next, e);
-        crate::panels::section(tl!("Extension Lines")).show(ui, |ui, _| line_row(ui, &mut next, e, Line::Extension, false));
-        crate::panels::section(tl!("Dimension Text")).show(ui, |ui, _| text_rows(ui, &mut next, e, false));
+        crate::panels::section(tl!("Extension Lines")).show(ui, |ui, _| line_row(ui, &mut next, e, EXTENSION_WEIGHT, EXTENSION_TINT));
+        crate::panels::section(tl!("Dimension Text")).show(ui, |ui, _| text_rows(ui, &mut next, e));
     });
     if edited.set {
         update(app, id, &next);
     }
     // A scrub or a wheel run is one undo step: the whole style runs with the number it edits.
     for (slot, response) in &edited.numbers {
-        // PLAN: the sheet names `EditPath::Preview { label, cmd }`; widgets-w13's `EditPath::Preview` has no fields, so
-        // the closure names the command through `live_run`.
-        apply_edits(app, response, EditPath::Preview, |app, value: &Option<f64>, live| {
-            let Some(value) = *value else { return };
+        apply_number(app, response, |app, value, live| {
             let mut style = o.clone();
             *slot(&mut style) = value;
             match read(&style) {
                 Ok(()) => live_run(app, "Update Dimensions", "dimension.update", json!({"ids":[id],"options":style}), live),
-                Err(e) => app.ui.status = e,
+                Err(e) => app.status(e),
             }
         });
     }
-    if let Some(request) = edited.pick
-        && let Some(document) = app.session.active().map(|st| (st.uid, st.reverts))
-        && let Some(dialogs) = app.dialogs()
-    {
-        let key = request.key.clone();
-        let picker = ColorPickerDialog::from_request(request).swatch_view(super::color_picker::swatch_view(app));
-        let picker = dialogs.with(|host| host.open(picker));
-        app.object_dialogs.dimension = Some(Pick { id: picker, key, document, target: NodeId(id) });
+    if let Some(alert) = &edited.typed.out_of_range {
+        app.status(range_message(alert, &Env::of(ui)));
+    }
+    if let Some(request) = edited.pick {
+        open_picker(app, request, Some(NodeId(id)), &edited.inks, cmyk);
     }
     Row::new().show(ui, |ui, _| {
         if Button::new(tl!("Apply to All")).show(ui).clicked()
             && let Err(e) = app.run("dimension.applyToAll", json!({"id":id}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
         if Button::new(tl!("Set as Default")).show(ui).clicked()
             && let Err(e) = app.run("tool.setOption", json!({"tool":"dimension","values":{"style":o}}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
     });
 }
@@ -755,7 +1033,6 @@ mod tests {
     use craft::ui::runtime::env::WindowKey;
     use craft::ui::shell::WindowDialogs;
     use craft::ui::testing::Fixture;
-    use std::cell::RefCell;
     use std::rc::Rc;
 
     /// The app in a `Fixture`, after its first frame: the window's dialog host exists from then on.
@@ -786,6 +1063,25 @@ mod tests {
 
     fn saved_style(app: &Rc<RefCell<VectorcraftApp>>) -> DimensionOptions {
         serde_json::from_value(app.borrow().session.tool_options_of("dimension")["style"].clone()).unwrap()
+    }
+
+    #[test]
+    fn dimension_tool_options_refuse_to_save_into_another_open_document() {
+        let (app, fx) = driven();
+        {
+            let mut app = app.borrow_mut();
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("prefs.set", json!({"key": "dimensionOptionsPerDocument", "value": true})).unwrap();
+        }
+        let host = WindowDialogs::of(fx.ctx(), &WindowKey::main());
+        let id = reopen(&app, &host);
+        host.with(|h| h.get_mut_by_id::<DimensionDialog>(id).unwrap().draft.precision = 4);
+        app.borrow_mut().session.add_document(vectorcraft_doc::Document::new(200.0, 200.0), None);
+        assert!(!save(&app, &host, fx.ctx(), id));
+        let app = app.borrow();
+        let documents = app.session.documents();
+        assert_eq!(documents.len(), 2);
+        assert!(documents.iter().all(|state| state.doc.dimension_measurement.is_none()));
     }
 
     #[test]
@@ -839,39 +1135,317 @@ mod tests {
         }
     }
 
+    /// Both Dimension pickers preview the paint made from the bytes they store, using a working profile other than sRGB.
     #[test]
-    fn canceled_properties_choices_preserve_the_dimension_and_undo_history() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
+    fn line_color_pickers_draw_a_cmyk_documents_swatches_as_they_print() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+        use vectorcraft_color::cms::{DISPLAY_P3, GENERIC_CMYK};
 
-        for name in ["Units", "Precision", "Arrow Style"] {
-            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-            let id = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].as_u64().unwrap();
-            app.run("select.set", json!({"ids": [id]})).unwrap();
-            let original = app.session.active().unwrap().doc.clone();
-            let revision = app.session.active().unwrap().revision;
-            let undo = app.session.active().unwrap().history.undo.len();
-            let mut panel = Panel::new(app, properties_section);
-            panel.room(egui::vec2(600.0, 1000.0));
-            panel.click_role(name, Role::COMBO_BOX);
-            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
-            {
-                let app = panel.app();
-                let state = app.session.active().unwrap();
-                assert_eq!(state.doc, original);
-                assert_eq!(state.revision, revision);
-                assert_eq!(state.history.undo.len(), undo);
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            properties_section(app, ui);
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
             }
-            panel.click_role(name, Role::COMBO_BOX);
-            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-            assert_ne!(panel.app().session.active().unwrap().doc, original, "an accepted {name} choice changes the dimension");
-            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
-            panel.app().run("edit.undo", json!({})).unwrap();
-            assert_eq!(panel.app().session.active().unwrap().doc, original);
+            super::super::host::pump(app, ui.ctx());
+            super::super::color_picker::pump(app, ui.ctx());
+            pump(app, ui.ctx());
         }
+
+        if !crate::testing::in_own_process("dialogs::dimension::tests::line_color_pickers_draw_a_cmyk_documents_swatches_as_they_print") {
+            return;
+        }
+        let swatch = vectorcraft_color::Color::lab(36.0, 72.0, -102.0);
+        for options in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("edit.colorSettings", json!({"rgb": DISPLAY_P3, "cmyk": GENERIC_CMYK, "intent": "relative", "bpc": true})).unwrap();
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+            let Rgba([r, g, b, _]) = srgba(&swatch).to_rgba();
+            app.run("swatch.new", json!({"name": "Vivid", "color": crate::panels::color_json(&swatch), "keepModel": true})).unwrap();
+            let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].clone();
+            let selected = if options { json!([]) } else { json!([made]) };
+            app.run("select.set", json!({"ids": selected})).unwrap();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(1000.0, 1400.0));
+            if options {
+                open(&mut panel.app()).unwrap();
+                panel.frame();
+            }
+            panel.click("Line Color");
+            panel.frame();
+            let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+            let picker = dialogs.with(|h| h.get::<ColorPickerDialog>().map(StackDialog::id)).expect("the Color Picker opens");
+            dialogs.with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+            panel.frame();
+            panel.frame();
+            let paint = dimension_option_paint([r, g, b], ColorMode::Cmyk).color().unwrap();
+            assert_eq!(previews_of(&mut panel, paint), 1, "the swatch previews the paint Dimension saves");
+            panel.click("Vivid");
+            assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+            // The picker pump forwards the answer after the parent has drawn its first frame.
+            panel.frame();
+            panel.frame();
+            let app = panel.app();
+            if options {
+                let draft = dialogs.with(|h| h.get::<DimensionDialog>().unwrap().draft.line_color);
+                assert_eq!(draft, [r, g, b]);
+            } else {
+                let id = NodeId(made.as_u64().unwrap());
+                let state = app.session.active().unwrap();
+                let dimension = state.doc.node(id).unwrap().extras().dimension.as_deref().unwrap();
+                assert_eq!(dimension.options.line_color, [r, g, b]);
+                assert_eq!(dimension.inks.line, Some(DimensionInk { option: [r, g, b], color: paint }));
+            }
+        }
+    }
+
+    /// A Properties picker opened in one CMYK drawing keeps drawing its swatches through that drawing's profile when
+    /// another drawing with a different one comes in front, a swatch in the dimension's saved ink included, and
+    /// follows a change of its own drawing's profile. The test runs in its own process to isolate the active color
+    /// settings.
+    #[test]
+    fn dimension_properties_picker_draws_swatches_through_its_source_drawings_profile() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+        use vectorcraft_color::{Color, cms::FOGRA52_CMYK};
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            properties_section(app, ui);
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            super::super::host::pump(app, ui.ctx());
+            super::super::color_picker::pump(app, ui.ctx());
+            pump(app, ui.ctx());
+        }
+
+        if !crate::testing::in_own_process(
+            "dialogs::dimension::tests::dimension_properties_picker_draws_swatches_through_its_source_drawings_profile",
+        ) {
+            return;
+        }
+        let vivid = [3, 7, 250];
+        let displayed = |paint: Color| Color::from_hex(&srgba(&paint).to_hex()).unwrap();
+        for line in [[0, 0, 0], vivid] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+            app.run("document.activate", json!({"index": 0})).unwrap();
+            app.run("edit.assignProfile", json!({"cmyk": FOGRA52_CMYK})).unwrap();
+            app.run("swatch.new", json!({"name": "Vivid", "color": "#0307fa", "keepModel": true})).unwrap();
+            let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0], "options": {"lineColor": line}})).unwrap()["id"].clone();
+            app.run("select.set", json!({"ids": [made]})).unwrap();
+            let paint = dimension_option_paint(vivid, ColorMode::Cmyk).color().unwrap();
+            let own = displayed(paint);
+
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(1000.0, 1400.0));
+            panel.click("Line Color");
+            panel.frame();
+            let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+            let picker = dialogs.with(|h| h.get::<ColorPickerDialog>().map(StackDialog::id)).expect("the Color Picker opens");
+
+            panel.app().run("document.activate", json!({"index": 1})).unwrap();
+            let front = displayed(dimension_option_paint(vivid, ColorMode::Cmyk).color().unwrap());
+            let own_ink_in_front = displayed(paint);
+            assert!(own.to_hex() != front.to_hex() && own.to_hex() != own_ink_in_front.to_hex(), "the two profiles print the color differently");
+            dialogs.with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+            panel.frame();
+            panel.frame();
+            assert!(panel.shows("Vivid"), "the opening drawing's swatch is listed");
+            let previews = [own, front, own_ink_in_front].map(|color| previews_of(&mut panel, color));
+            assert_eq!(previews, [1, 0, 0], "another drawing in front, line color {line:?}");
+
+            // Without its own profile, the opening drawing prints through the one the other drawing uses.
+            panel.app().run("document.activate", json!({"index": 0})).unwrap();
+            panel.app().run("select.set", json!({"ids": []})).unwrap();
+            panel.app().run("edit.assignProfile", json!({"cmyk": null})).unwrap();
+            panel.frame();
+            panel.frame();
+            let now = if line == vivid { own_ink_in_front } else { front };
+            let previews = [own, now].map(|color| previews_of(&mut panel, color));
+            assert_eq!(previews, [0, 1], "after a profile change, line color {line:?}");
+        }
+    }
+
+    /// The Properties panel and Dimension Tool Options draw the dimension's paint in CMYK and the stored RGB in RGB
+    /// mode. The test runs in its own process to isolate the active color settings.
+    #[test]
+    fn color_swatches_draw_a_cmyk_documents_colors_as_they_print() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            properties_section(app, ui);
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+        }
+
+        if !crate::testing::in_own_process("dialogs::dimension::tests::color_swatches_draw_a_cmyk_documents_colors_as_they_print") {
+            return;
+        }
+        let vivid = vectorcraft_color::Color::rgb8(3, 7, 250);
+        for (mode, options) in [("cmyk", false), ("cmyk", true), ("rgb", false), ("rgb", true)] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+            let style = DimensionOptions { line_color: [3, 7, 250], extension_color: [3, 7, 250], text_color: [3, 7, 250], ..Default::default() };
+            app.run("tool.setOption", json!({"tool": "dimension", "values": {"style": style}})).unwrap();
+            let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].clone();
+            app.run("dimension.update", json!({"ids": [made], "options": style})).unwrap();
+            let selected = if options { json!([]) } else { json!([made]) };
+            app.run("select.set", json!({"ids": selected})).unwrap();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(1000.0, 1400.0));
+            if options {
+                open(&mut panel.app()).unwrap();
+            }
+            panel.frame();
+            panel.frame();
+            if mode == "cmyk" {
+                let paint = dimension_option_paint([3, 7, 250], ColorMode::Cmyk).color().unwrap();
+                assert_ne!(paint.to_rgba8(1.0), vivid.to_rgba8(1.0));
+                assert_eq!(previews_of(&mut panel, paint), 3);
+                assert_eq!(previews_of(&mut panel, vivid), 0);
+            } else {
+                assert_eq!(previews_of(&mut panel, vivid), 3, "an RGB document's swatches draw the stored color");
+            }
+            let app = panel.app();
+            let stored = match options {
+                true => app.dialogs().unwrap().with(|h| h.get::<DimensionDialog>().map(|d| d.draft.clone())).expect("the dialog is open"),
+                false => options_of(&app, NodeId(made.as_u64().unwrap())).expect("the dimension's style"),
+            };
+            assert_eq!((stored.line_color, stored.extension_color, stored.text_color), ([3, 7, 250], [3, 7, 250], [3, 7, 250]), "{mode}");
+        }
+    }
+
+    /// Open Dimension Tool Options swatches follow the dimension's paint when the document changes to CMYK.
+    /// The test runs in its own process to isolate the active color settings.
+    #[test]
+    fn tool_options_swatches_follow_a_color_mode_change() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            pump(app, ui.ctx());
+        }
+
+        if !crate::testing::in_own_process("dialogs::dimension::tests::tool_options_swatches_follow_a_color_mode_change") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
+        let style = DimensionOptions { line_color: [3, 7, 250], extension_color: [3, 7, 250], text_color: [3, 7, 250], ..Default::default() };
+        app.run("tool.setOption", json!({"tool": "dimension", "values": {"style": style}})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(1000.0, 1400.0));
+        open(&mut panel.app()).unwrap();
+        panel.frame();
+        let vivid = vectorcraft_color::Color::rgb8(3, 7, 250);
+        assert_eq!(previews_of(&mut panel, vivid), 3, "an RGB document's swatches draw the stored color");
+        panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        panel.frame();
+        assert!(panel.next_frame_asked(), "the color mode change requests a frame to redraw the swatches");
+        panel.frame();
+        let paint = dimension_option_paint([3, 7, 250], ColorMode::Cmyk).color().unwrap();
+        assert_ne!(paint.to_rgba8(1.0), vivid.to_rgba8(1.0));
+        assert_eq!(previews_of(&mut panel, paint), 3);
+        assert_eq!(previews_of(&mut panel, vivid), 0);
+    }
+
+    /// After a rendering intent change, Dimension Tool Options draws the color new dimensions are painted with
+    /// and refreshes the cached swatch color. The test runs in its own process to isolate the active color settings.
+    #[test]
+    fn cmyk_swatches_follow_a_rendering_intent_change() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+        use vectorcraft_color::cms::{GENERIC_CMYK, SRGB};
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            pump(app, ui.ctx());
+        }
+
+        if !crate::testing::in_own_process("dialogs::dimension::tests::cmyk_swatches_follow_a_rendering_intent_change") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("edit.colorSettings", json!({"rgb": SRGB, "cmyk": GENERIC_CMYK, "intent": "relative", "bpc": true})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        let red = [204, 64, 64];
+        let style = DimensionOptions { line_color: red, ..Default::default() };
+        app.run("tool.setOption", json!({"tool": "dimension", "values": {"style": style}})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(1000.0, 1400.0));
+        open(&mut panel.app()).unwrap();
+        panel.frame();
+        let relative = dimension_option_paint(red, ColorMode::Cmyk).color().unwrap();
+        assert_eq!(previews_of(&mut panel, relative), 1);
+
+        panel.app().run("edit.colorSettings", json!({"intent": "perceptual"})).unwrap();
+        let perceptual = dimension_option_paint(red, ColorMode::Cmyk).color().unwrap();
+        assert_ne!(relative.to_rgba8(1.0), perceptual.to_rgba8(1.0));
+        assert_eq!(previews_of(&mut panel, perceptual), 1);
+        assert_eq!(previews_of(&mut panel, relative), 0);
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("edit.colorSettings", json!({"rgb": SRGB, "cmyk": GENERIC_CMYK, "intent": "relative", "bpc": true})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0], "options": style})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [made]})).unwrap();
+        let mut properties = Panel::new(app, properties_section);
+        assert_eq!(previews_of(&mut properties, relative), 1);
+        properties.app().run("edit.colorSettings", json!({"intent": "perceptual"})).unwrap();
+        assert_eq!(previews_of(&mut properties, relative), 1, "the selected dimension keeps its saved ink");
+        assert_eq!(previews_of(&mut properties, perceptual), 0);
+    }
+
+    /// A CMYK document's black swatches draw the dimension's K-only paint. The test runs in its own process to
+    /// isolate the active color settings.
+    #[test]
+    fn black_swatches_of_a_cmyk_document_draw_k_only() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+
+        if !crate::testing::in_own_process("dialogs::dimension::tests::black_swatches_of_a_cmyk_document_draw_k_only") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [made]})).unwrap();
+        let stored = vectorcraft_color::Color::BLACK;
+        let rich = crate::panels::color::printable_color(true, stored);
+        let paint = dimension_option_paint([0, 0, 0], ColorMode::Cmyk).color().unwrap();
+        let invalid = DimensionInk { option: [0, 0, 0], color: vectorcraft_color::Color::rgb8(255, 0, 0) };
+        assert_eq!(printed_picker_color(srgba(&stored), Some(invalid)), srgba(&paint));
+        let mut panel = Panel::new(app, properties_section);
+        panel.room(egui::vec2(1000.0, 1400.0));
+        panel.frame();
+        assert_ne!(paint.to_rgba8(1.0), stored.to_rgba8(1.0));
+        assert_ne!(paint.to_rgba8(1.0), rich.to_rgba8(1.0), "K only draws differently from rich black");
+        assert_eq!(previews_of(&mut panel, paint), 3, "the Line, Extension Line and Text Color swatches draw K only");
+        assert_eq!(previews_of(&mut panel, stored), 0);
+        assert_eq!(previews_of(&mut panel, rich), 0);
+    }
+
+    #[test]
+    fn dimension_properties_reports_a_clamped_line_weight() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::text::TextWords;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [made]})).unwrap();
+        let mut panel = Panel::new(app, properties_section);
+        panel.type_into("Line Weight", "200");
+
+        let env = Env::of_root(panel.ctx());
+        let words = env.words::<TextWords>();
+        let end = |value| words.range_end.fill(&[("n", &env.units().number(value, 2..=2)), ("unit", "pt")]);
+        let expected = words.range_value.fill(&[("low", &end(0.1)), ("high", &end(100.0))]);
+        assert_eq!(selected(&panel.app()).unwrap().1.line_weight, 100.0);
+        assert_eq!(panel.app().ui.status, expected);
     }
 
     #[test]
@@ -1011,6 +1585,22 @@ mod tests {
         assert!(fields(id).get("arrowHead").is_none());
     }
 
+    /// A refused batch keeps a stroke arrowhead, which setting its Arrow Style again would clear.
+    #[test]
+    fn a_refused_batch_keeps_the_arrowhead() {
+        let (app, fx) = driven();
+        let ctx = fx.ctx().clone();
+        let host = WindowDialogs::of(&ctx, &WindowKey::main());
+        let id = reopen(&app, &host);
+        host.with(|h| h.set_json_field(&ctx, id, "arrowHead", json!("Barbed"))).unwrap();
+        host.with(|h| {
+            let dialog = h.get_mut_by_id::<DimensionDialog>(id).unwrap();
+            let before = dialog.draft.clone();
+            crate::dialogs::batch::refused(dialog, &[("scale", json!("1:10")), ("arrowHead", json!("Nope"))]);
+            assert_eq!(dialog.draft, before);
+        });
+    }
+
     /// The Arrow Style list names each arrowhead once, with the four older styles first, and each
     /// stroke arrowhead keeps Filled as its `arrowStyle`.
     #[test]
@@ -1025,5 +1615,110 @@ mod tests {
         let drawn: Vec<_> = choices.iter().map(|c| format!("{:?}", c.drawn())).collect();
         assert_eq!(drawn.iter().collect::<std::collections::HashSet<_>>().len(), drawn.len(), "{drawn:?}");
         assert!(choices[4..].iter().all(|c| c.style == ArrowStyle::Filled && c.head.is_some()));
+    }
+
+    /// The strip's frame and hint lines for each kind of dimension on `area`.
+    fn strip_frames(area: Rect) -> Vec<(&'static str, Rect, Vec<Rect>)> {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("tool.select", json!({"tool":"dimension"})).unwrap();
+        let mut panel = Panel::showing(app, move |app, ui| floating(app, ui, area));
+        panel.room(egui::vec2(1200.0, 800.0));
+        let mut frames = Vec::new();
+        for (mode, hint) in [("linear", HINTS[0]), ("angular", HINTS[1]), ("radial", HINTS[2])] {
+            panel.app().run("tool.setOption", json!({"tool":"dimension","values":{"mode":mode}})).unwrap();
+            panel.frame();
+            panel.frame();
+            let lines = panel.texts().into_iter().filter(|(text, _)| hint.contains(text.as_str()) && text.len() > 1).map(|(_, r)| r).collect();
+            frames.push((mode, panel.rect_role("Dimension Tool", Role::DIALOG), lines));
+        }
+        frames
+    }
+
+    #[test]
+    fn a_narrow_dimension_strip_wraps_the_options_button_and_keeps_it_usable() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use std::cell::Cell;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+        let wide = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let area = Rc::new(Cell::new(wide));
+        let seen = Rc::clone(&area);
+        let mut panel = Panel::showing(app, move |app, ui| floating(app, ui, seen.get()));
+        panel.frame();
+        let mode = |panel: &Panel| panel.rect("Linear").union(panel.rect("Radial"));
+        let modes = mode(&panel);
+        let options = panel.rect("Tool Options…");
+        assert!(modes.center().y == options.center().y, "the controls share the wide row");
+        let both = modes.union(options).width();
+        let one = modes.width().max(options.width());
+        let padding = (modes.left() - panel.rect_role("Dimension Tool", Role::DIALOG).left()) * 2.0;
+        let enough_for_one = STRIP_OFFSET.x + padding + one;
+        let enough_for_both = padding + both;
+        assert!(enough_for_one < enough_for_both, "the fixture has room to exercise wrapping");
+        let narrow = Rect::from_min_size(wide.min, egui::vec2(enough_for_one.midpoint(enough_for_both), wide.height()));
+        area.set(narrow);
+        panel.frame();
+        panel.frame();
+
+        let modes = mode(&panel);
+        let options = panel.rect("Tool Options…");
+        assert!(narrow.contains_rect(modes), "the chooser fits its canvas: {modes:?} in {narrow:?}");
+        assert!(narrow.contains_rect(options), "the options button fits its canvas: {options:?} in {narrow:?}");
+        assert!(options.top() >= modes.bottom(), "the options button wraps below the chooser: {options:?}, {modes:?}");
+        panel.click("Tool Options…");
+        assert!(panel.app().any_dialog_open(), "the wrapped button still opens the options");
+    }
+
+    /// The floating strip keeps its size when the kind of dimension changes its hint.
+    #[test]
+    fn floating_strip_keeps_its_size_across_kinds() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let frames = strip_frames(area);
+        let (_, first, _) = &frames[0];
+        for (mode, frame, lines) in &frames {
+            assert!(!lines.is_empty(), "{mode} shows its hint");
+            assert_eq!(frame.size(), first.size(), "{mode}: the strip keeps the size it has for linear ({frames:?})");
+        }
+    }
+
+    /// The strip keeps its size on a canvas with just enough room for the widest hint.
+    #[test]
+    fn floating_strip_keeps_its_size_on_narrow_canvases() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let wide = strip_frames(area);
+        let mut narrow = area;
+        narrow.max.x = STRIP_OFFSET.x + wide[0].1.width().ceil();
+        for (mode, frame, lines) in strip_frames(narrow) {
+            assert!(!lines.is_empty(), "{mode} shows its hint");
+            assert_eq!(frame.size(), wide[0].1.size(), "{mode} keeps the strip size on a narrow canvas");
+        }
+    }
+
+    /// On a canvas too narrow for the widest hint, the linear strip still fits inside the canvas.
+    #[test]
+    fn floating_linear_strip_fits_canvas_narrower_than_widest_hint() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let wide = strip_frames(area);
+        let linear_hint = wide[0].2[0].width();
+        let widest_hint = wide.iter().flat_map(|(_, _, lines)| lines).map(Rect::width).fold(0.0, f32::max);
+        assert!(linear_hint < widest_hint);
+        let available = wide[0].1.width() - (widest_hint - linear_hint) / 2.0;
+        let mut narrow = area;
+        narrow.max.x = STRIP_OFFSET.x + available;
+        let frames = strip_frames(narrow);
+        let (_, first, _) = &frames[0];
+        for (mode, frame, lines) in &frames {
+            assert!(!lines.is_empty(), "{mode} shows its hint");
+            assert!(frame.width() <= available && narrow.contains_rect(*frame), "the {mode} strip {frame:?} fits inside {narrow:?}");
+            assert_eq!(frame.min.x, first.min.x, "{mode} keeps the left edge of the linear strip");
+            assert_eq!(frame.max.x, first.max.x, "{mode} keeps the right edge of the linear strip");
+        }
     }
 }

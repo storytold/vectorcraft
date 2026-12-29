@@ -7,12 +7,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use craft::ui::dialog::{DialogResult, RecoveredDocument, RecoveryAnswer, RecoveryChoice, RecoveryDialog, StartupStage};
+use craft::ui::dialog::{DialogResult, PromptChoice, RecoveredDocument, RecoveryAnswer, RecoveryDialog, StandardPrompt, StartupStage};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::recovery::{self, RecoveryStore};
 
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
+
+/// The shared recovery dialog always offers Discard. Never show that action for a read-only
+/// draft. Keep a distinct result type so another prompt can't answer this one.
+pub(crate) struct CopyPrompt(StandardPrompt);
+crate::dialogs::confirm::wrapped_dialog!(CopyPrompt, StandardPrompt, "recoveryCopy");
 
 /// The timer's state.
 #[derive(Default)]
@@ -23,6 +28,16 @@ pub struct Timer {
     last: Option<f64>,
     /// When the heartbeat was last refreshed (app time, s).
     beat: f64,
+    /// The documents (by uid) whose copies another app removed, to write again.
+    lost: Vec<u64>,
+    /// The documents (by uid) a round left out while the installed fonts were still being read, to
+    /// copy before the next round, or once they are no longer being written.
+    pub(crate) left_out: Vec<u64>,
+    /// The documents (by uid) of `left_out` whose copy no longer waits for the fonts: they waited a
+    /// round, and were being written when the next one was due.
+    overdue: Vec<u64>,
+    /// The documents (by uid) that a round has left out so: the rounds after it don't.
+    waited: Vec<u64>,
     /// The recovery folders that failure messages named, latest last, at most [`NAMED`]: replies to
     /// automation clients hide those outside their read roots.
     pub named: Vec<String>,
@@ -34,6 +49,8 @@ pub struct Timer {
     pub(crate) offered: Vec<Value>,
     /// The documents restored so far in this question round, with their notes ([`finish`]).
     restored: Vec<(String, Vec<String>)>,
+    /// Nonfatal housekeeping notes from listing and acting on the copies.
+    warnings: Vec<String>,
     /// The errors of the copies that failed so far in this round.
     errors: Vec<String>,
     /// How many copies were discarded so far in this round.
@@ -51,11 +68,12 @@ struct LinkQuestions {
 /// How many recovery folders [`Timer::named`] keeps.
 const NAMED: usize = 8;
 
-/// Each frame: the startup question once no other dialog is open, the timer and the heartbeat
-/// (`now`: app time in seconds) → in how many seconds they want the next frame (none while Data Recovery is off).
+/// Each frame: the startup question once no other dialog or popup is open (a panel in an icon column's flyout does not
+/// count, [`VectorcraftApp::dialog_has_keys`]), the timer and the heartbeat (`now`: app time in seconds) → in how many
+/// seconds they want the next frame (none while Data Recovery is off).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     // A modal already open at launch (the Safe Mode choice) is answered first.
-    if !app.recovery.checked && !app.any_dialog_open() {
+    if !app.recovery.checked && !app.dialog_has_keys() {
         app.recovery.checked = true;
         offer(app);
     }
@@ -63,17 +81,36 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     if !(0.0..recovery::HEARTBEAT_EVERY).contains(&(now - app.recovery.beat)) {
         app.recovery.beat = now;
         // Copies another app removed while this one's timers were paused (it took this one for
-        // gone) are written again at once.
+        // gone) are written again, once copies can be made.
         let lost = recovery::heartbeat(&mut app.session);
-        if !lost.is_empty()
+        app.recovery.lost.extend(lost);
+    }
+    if !(app.recovery.lost.is_empty() && app.recovery.left_out.is_empty()) && !app.session.plugin_calls_open() {
+        let waiting = waiting_for_fonts(app);
+        // One whose save or last copy is still being written stays listed until that ends: [`write`]
+        // starts no copy of it meanwhile.
+        let writable = |uid: &mut u64| !app.background.running_for(*uid);
+        // A copy that is gone was made already: writing it again doesn't wait for the fonts, and
+        // neither does an overdue one.
+        let mut ready: Vec<u64> = app.recovery.lost.extract_if(.., writable).collect();
+        let overdue = &app.recovery.overdue;
+        ready.extend(app.recovery.left_out.extract_if(.., |uid| (!waiting.contains(uid) || overdue.contains(uid)) && writable(uid)));
+        if !ready.is_empty()
             && let Some(store) = recovery::store(&app.session)
         {
-            write(app, &store, |uid| lost.contains(&uid));
+            write(app, &store, |uid| ready.contains(&uid), &ready);
         }
     }
     let interval = f64::from(app.session.prefs.autosave_interval.max(1)) * 60.0;
     let next = app.recovery.last.map(|t| t + interval - now)?;
     Some(next.min(app.recovery.beat + recovery::HEARTBEAT_EVERY - now).max(1.0))
+}
+
+/// Sets whether the launch has looked for copies left behind, so a test can hold the look back while it sets the
+/// window up and let the next [`frame`] look then.
+#[cfg(test)]
+pub(crate) fn set_checked(app: &mut VectorcraftApp, checked: bool) {
+    app.recovery.checked = checked;
 }
 
 /// Ask about the copies a crash left behind, if any, one Recover Documents dialog per copy. → whether it
@@ -82,7 +119,18 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
     if recovery::store(&app.session).is_none() {
         return false;
     }
-    let Ok(r) = app.session.execute("file.recovery.list", &json!({})) else { return false };
+    let r = match app.session.execute("file.recovery.list", &json!({})) {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("Could not check for recovered documents: {e}");
+            app.status(crate::i18n::msg("Could not check for recovered documents. Check the Data Recovery folder in Preferences."));
+            return false;
+        }
+    };
+    app.recovery.warnings = warnings(&r).collect();
+    if let Some(first) = app.recovery.warnings.first() {
+        app.status(first.clone());
+    }
     // Neither this app's own nor kept by another VectorCraft that is running.
     let left: Vec<Value> = r["copies"].as_array().into_iter().flatten().filter(|c| c["open"] == false && c["running"] == false).cloned().collect();
     if left.is_empty() {
@@ -95,11 +143,15 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
 /// Start a recovery copy of every document that needs one when the interval has passed since the
 /// last (the first call only starts the clock) → how many were started. While a plug-in run holds
 /// the documents ([`vectorcraft_engine::cmd::plugin::FilterRun::begin_calls`]) the round waits for
-/// it to end, since its edits are undone when it fails or is canceled.
+/// it to end, since its edits are undone when it fails or is canceled. A document with type laid out
+/// while the installed fonts are still being read ([`recovery::waits_for_fonts`]) is copied once they
+/// have been ([`frame`]), or by the next round if they still have not; the others don't wait for it.
 pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     let prefs = &app.session.prefs;
     let Some(store) = recovery::store(&app.session).filter(|_| prefs.autosave_recovery) else {
         app.recovery.last = None;
+        app.recovery.left_out.clear();
+        app.recovery.overdue.clear();
         return 0;
     };
     let interval = f64::from(prefs.autosave_interval.max(1)) * 60.0;
@@ -113,21 +165,36 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
             return 0;
         }
     }
-    write(app, &store, |_| true)
+    // One that a round has left out doesn't wait again: reading the fonts may never end.
+    let (overdue, waiting): (Vec<u64>, Vec<u64>) = waiting_for_fonts(app).into_iter().partition(|uid| app.recovery.waited.contains(uid));
+    app.recovery.waited.extend(&waiting);
+    // One left out before whose save or last copy is still being written gets no copy in this round
+    // either: it stays listed for [`frame`].
+    app.recovery.left_out.retain(|uid| app.background.running_for(*uid));
+    app.recovery.overdue = app.recovery.left_out.iter().copied().filter(|uid| overdue.contains(uid)).collect();
+    app.recovery.left_out.extend(waiting);
+    write(app, &store, |_| true, &overdue)
+}
+
+/// The documents (by uid) that need a copy and wait for the installed fonts to get it.
+fn waiting_for_fonts(app: &VectorcraftApp) -> Vec<u64> {
+    app.session.documents().iter().filter(|st| recovery::waits_for_fonts(&app.session, st)).map(|st| st.uid).collect()
 }
 
 /// Start a recovery copy of every document that needs one and `pick` picks (by uid) → how many
-/// were started. None while a plug-in run holds the documents ([`tick`]).
-fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn(u64) -> bool) -> usize {
+/// were started. None while a plug-in run holds the documents ([`tick`]). The `overdue` ones don't
+/// wait for the installed fonts ([`recovery::round_jobs`]).
+fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn(u64) -> bool, overdue: &[u64]) -> usize {
     if app.session.plugin_calls_open() {
         return 0;
     }
     recovery::forget_clean(&mut app.session);
     // The folder `store` writes to, named in a failure even when the preference changes meanwhile.
     let place = recovery::folder(&app.session);
-    let jobs = match recovery::jobs(&mut app.session, store) {
-        // A document whose save or last copy is still being written waits for the next round.
-        Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.busy_with(j.uid)).collect::<Vec<_>>(),
+    let jobs = match recovery::round_jobs(&mut app.session, store, overdue) {
+        // A document whose save or last copy is still being written waits for the next round. One whose save
+        // is only queued does not: a dialog or a drag can hold that save back.
+        Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.running_for(j.uid)).collect::<Vec<_>>(),
         Err(e) => {
             failed(app, place.as_ref(), &e.to_string());
             return 0;
@@ -227,18 +294,33 @@ fn named(app: &mut VectorcraftApp, folder: &str) {
     }
 }
 
-/// Answers for the copy the open dialog asks about (`Timer::offered[0]`): Recover restores it, Discard deletes
-/// it, and Escape or the close action keeps it and every later copy for the next launch. The next copy is asked
-/// about after each answer, and [`finish`] reports once none is left.
-fn answered(app: &mut VectorcraftApp, answer: DialogResult<RecoveryChoice>) {
+fn warnings(reply: &Value) -> impl Iterator<Item = String> + '_ {
+    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(crate::i18n::msg)
+}
+
+enum Action {
+    Recover,
+    Discard,
+    Skip,
+    Cancel,
+}
+
+/// Skip advances one copy without touching it. Escape or closing keeps all remaining copies.
+fn answered(app: &mut VectorcraftApp, answer: Action) {
     if app.recovery.offered.is_empty() {
         return;
     }
     let copy = app.recovery.offered.remove(0);
     let discard = match answer {
-        DialogResult::Ok(RecoveryChoice { answer: RecoveryAnswer::Recover, .. }) => false,
-        DialogResult::Ok(RecoveryChoice { answer: RecoveryAnswer::Discard, .. }) => true,
-        _ => {
+        Action::Recover => false,
+        Action::Discard if copy["copyOnly"] != true => true,
+        Action::Skip | Action::Discard => {
+            if !ask(app) {
+                finish(app);
+            }
+            return;
+        }
+        Action::Cancel => {
             app.recovery.offered.clear();
             return finish(app);
         }
@@ -246,6 +328,12 @@ fn answered(app: &mut VectorcraftApp, answer: DialogResult<RecoveryChoice>) {
     let id = if discard { "file.recovery.discard" } else { "file.recovery.restore" };
     match app.run(id, json!({ "file": copy["file"] })) {
         Ok(r) => {
+            // Each reply repeats the warning about an area that can't be checked.
+            for warning in warnings(&r) {
+                if !app.recovery.warnings.contains(&warning) {
+                    app.recovery.warnings.push(warning);
+                }
+            }
             if discard {
                 app.recovery.discarded += 1;
             }
@@ -270,24 +358,34 @@ fn answered(app: &mut VectorcraftApp, answer: DialogResult<RecoveryChoice>) {
 /// the copy left out, then its other warnings, each named with its document's title when more than one was
 /// restored. Hovering the message lists them all. The questions about the documents' linked files are asked one
 /// document at a time ([`ask_next`]). When a copy can't be restored, the status bar shows the error, and its hover
-/// lists the count and the notes of the documents that were restored.
+/// lists the count and the notes of the documents that were restored. After copies were only discarded, it shows how
+/// many were, followed by the first warning. The hover also lists the warnings from looking for the copies and
+/// cleaning up after them.
 fn finish(app: &mut VectorcraftApp) {
     let (opened, errors, discarded) =
         (std::mem::take(&mut app.recovery.restored), std::mem::take(&mut app.recovery.errors), std::mem::take(&mut app.recovery.discarded));
+    let warnings = std::mem::take(&mut app.recovery.warnings);
     if opened.is_empty() && errors.is_empty() {
         if discarded > 0 {
-            app.status(recovered_status(true, discarded));
+            let summary = recovered_status(true, discarded);
+            let status = match warnings.first() {
+                Some(first) => crate::i18n::fmt("{path}: {e}", &[("path", &summary), ("e", first)]),
+                None => summary,
+            };
+            crate::io::show_with_notes(app, status, warnings);
+        } else if let Some(first) = warnings.first() {
+            app.status(first.clone());
         }
         return ask_next(app);
     }
     let summary = recovered_status(false, opened.len());
     let titled = opened.len() > 1;
     let restored = !opened.is_empty();
-    let notes: Vec<String> = opened
+    let notes: Vec<String> = warnings
         .into_iter()
-        .flat_map(|(title, notes)| {
+        .chain(opened.into_iter().flat_map(|(title, notes)| {
             notes.into_iter().map(move |n| if titled { crate::i18n::fmt("{path}: {e}", &[("path", &title), ("e", &n)]) } else { n })
-        })
+        }))
         .collect();
     if errors.is_empty() {
         let status = match notes.first() {
@@ -300,7 +398,8 @@ fn finish(app: &mut VectorcraftApp) {
         if restored {
             crate::io::show_with_notes(app, e, std::iter::once(summary).chain(notes).collect());
         } else {
-            app.status(e);
+            let listed = std::iter::once(e.clone()).chain(notes).collect();
+            crate::io::show_with_notes(app, e, listed);
         }
     }
     ask_next(app);
@@ -309,7 +408,22 @@ fn finish(app: &mut VectorcraftApp) {
 /// Each pass: takes the answer of the Recover Documents dialog, then asks the linked-file questions that wait.
 pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     // Taken before acting: answering runs commands, which must not run inside the host.
-    let answer = app.dialogs().and_then(|d| d.with(|h| h.take::<RecoveryDialog>()));
+    let answer = app.dialogs().and_then(|d| {
+        d.with(|h| {
+            if let Some(result) = h.take::<CopyPrompt>() {
+                return Some(match result {
+                    DialogResult::Ok(a) if a.choice == PromptChoice::Proceed => Action::Recover,
+                    DialogResult::Ok(a) if a.choice == PromptChoice::Alternate => Action::Skip,
+                    _ => Action::Cancel,
+                });
+            }
+            h.take::<RecoveryDialog>().map(|r| match r {
+                DialogResult::Ok(a) if a.answer == RecoveryAnswer::Recover => Action::Recover,
+                DialogResult::Ok(a) if a.answer == RecoveryAnswer::Discard => Action::Discard,
+                _ => Action::Cancel,
+            })
+        })
+    });
     if let Some(answer) = answer {
         answered(app, answer);
     }
@@ -319,6 +433,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
 /// Enqueues the dialog for the first copy still to ask about → whether there was one and a window to show it.
 fn ask(app: &VectorcraftApp) -> bool {
     let (Some(copy), Some(dialogs)) = (app.recovery.offered.first(), app.dialogs()) else { return false };
+    if copy["copyOnly"] == true {
+        let title = copy["title"].as_str().unwrap_or_default();
+        let question = crate::i18n::fmt("Open a recovered copy of “{title}”?", &[("title", title)]);
+        let prompt = StandardPrompt::custom(question)
+            .paragraph(tl!("The original will stay in place and may be offered again. Use Save As to keep your changes."))
+            .button(PromptChoice::Proceed, tl!("Open a Copy"))
+            .button(PromptChoice::Alternate, tl!("Skip"))
+            .button(PromptChoice::Cancel, tl!("Cancel"));
+        dialogs.with(|h| h.enqueue(StartupStage::Recovery, CopyPrompt(prompt)));
+        return true;
+    }
     // The store's clock stamped the copy: the page's on the web, where the document clock reads none.
     let now = recovery::store(&app.session).and_then(|store| store.now()).and_then(|t| u64::try_from(t).ok()).unwrap_or(0);
     let age = copy["saved"].as_u64().map_or(Duration::ZERO, |saved| Duration::from_secs(now.saturating_sub(saved)));
@@ -341,10 +466,11 @@ fn restored_notes(app: &mut VectorcraftApp, r: &Value) -> (String, Vec<String>) 
     (r["title"].as_str().unwrap_or_default().to_string(), notes)
 }
 
-/// With no dialog open and no copy left to ask about: the questions about the linked files of the next restored
-/// document that is still open, with that document made the current one (the answers change it).
+/// With no dialog or popup open (a panel in an icon column's flyout does not count) and no copy left to ask about: the
+/// questions about the linked files of the next restored document that is still open, with that document made the
+/// current one (the answers change it).
 pub(crate) fn ask_next(app: &mut VectorcraftApp) {
-    while app.recovery.offered.is_empty() && !app.any_dialog_open() && !app.recovery.links.is_empty() {
+    while app.recovery.offered.is_empty() && !app.dialog_has_keys() && !app.recovery.links.is_empty() {
         let q = app.recovery.links.remove(0);
         let Some(i) = app.session.documents().iter().position(|st| st.uid == q.uid) else { continue };
         crate::chrome::show_document(app, i);

@@ -16,6 +16,7 @@ use craft_geom::{Affine, FillRule, PathData, Point, SubPath};
 use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Symbol, SymbolRegistration};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd};
@@ -99,10 +100,15 @@ pub struct Read {
 
 /// The heads of document `doc`: one per symbol, up to [`MAX_HEADS`] (see the module docs).
 pub fn heads_of(doc: &Document) -> Read {
+    vectorcraft_render::effects::stroke::with_trim_inner_lobes(false, || heads_with_lobes(doc))
+}
+
+/// Convert the document's symbols while keeping the inner lobes of its strokes.
+fn heads_with_lobes(doc: &Document) -> Read {
     let mut d = doc.clone();
     let brushes = vectorcraft_brush::library(&d);
     let mut out = Read::default();
-    for (i, sym) in doc.symbols.iter().enumerate() {
+    for (i, sym) in doc.listed_symbols().enumerate() {
         if i >= MAX_HEADS {
             out.skipped.push((sym.name.clone(), format!("only the first {MAX_HEADS} symbols are read")));
             continue;
@@ -159,15 +165,17 @@ fn art_anchors(n: &Node) -> usize {
 }
 
 /// The art of symbol `sym` of `d` with every geometry effect in it applied (its objects', fills',
-/// strokes' and groups'), as the canvas draws it: the art baked as for export, on a copy of `d`.
+/// strokes' and groups'), as an instance draws it on the canvas: the art with a visible root
+/// ([`root_shown`]), baked as for export on a copy of `d`.
 fn baked_art(d: &Document, sym: &Symbol) -> Node {
+    let art = root_shown(&sym.art);
     // A plain new layer, so the file's own layers' effects stay out of the art.
     let mut tmp = d.clone();
     tmp.layers = Document::new(1.0, 1.0).layers;
-    let Some(children) = tmp.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return (*sym.art).clone() };
-    *children = vec![sym.art.clone()];
+    let Some(children) = tmp.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return Arc::unwrap_or_clone(art) };
+    *children = vec![art.clone()];
     let baked = vectorcraft_render::effects::bake_document(&tmp);
-    baked.as_ref().and_then(|b| b.layers.first()?.children()?.first().map(|c| (**c).clone())).unwrap_or_else(|| (*sym.art).clone())
+    baked.as_ref().and_then(|b| b.layers.first()?.children()?.first().map(|c| (**c).clone())).unwrap_or_else(|| Arc::unwrap_or_clone(art))
 }
 
 /// The shapes a symbol's art paints, up to [`MAX_ART_ANCHORS`] anchors in all.
@@ -177,7 +185,7 @@ struct Shapes {
     anchors: usize,
     /// More anchors were asked for than fit; the shapes past the limit were not made.
     too_detailed: bool,
-    /// A clip group's art could not be combined or clipped, so a shape it paints is missing.
+    /// A stroke outline or clip group operation failed, leaving a painted shape missing.
     failed: bool,
 }
 
@@ -234,17 +242,19 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             fills(n, out);
             // The outline holds a copy of the path for each fill too, which adds nothing new.
-            if let Some(o) = super::pathops::outline_strokes(d, brushes, n) {
-                fills_in(&o, out);
+            match super::pathops::try_outline_strokes_with_retry(d, brushes, n) {
+                Ok((Some(o), _)) => fills_in(&o, out),
+                Ok((None, _)) => {}
+                Err(_) => out.failed = true,
             }
         }
         NodeKind::Group { children, clip: true } => {
-            let Some((clip, rest)) = children.split_first() else { return };
+            let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             clip_paint(clip).iter().for_each(|part| painted(d, brushes, part, out));
             // Nothing to clip by hides the clipped art, as on the canvas.
             let Some((outline, rule)) = vectorcraft_render::effects::clip_outline(clip) else { return };
             let mut inside = Shapes { anchors: out.anchors, ..Default::default() };
-            rest.iter().for_each(|c| painted(d, brushes, c, &mut inside));
+            rest.for_each(|c| painted(d, brushes, c, &mut inside));
             inside.anchors -= out.anchors;
             out.push_clipped(inside, &PathData::from_bezpath(&outline), rule);
         }
@@ -259,7 +269,7 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
 /// path gives neither.
 fn clip_paint(clip: &Node) -> Vec<Node> {
     let paint = clip.clip_paint();
-    [paint.fill, paint.stroke].into_iter().flatten().collect()
+    [paint.background, paint.fill, paint.stroke].into_iter().flatten().collect()
 }
 
 /// The areas the shown paths and gradient meshes in `n` (an outlined stroke) fill, clipped by its
@@ -272,11 +282,11 @@ fn fills_in(n: &Node, out: &mut Shapes) {
     match &n.kind {
         NodeKind::Mesh(_) => mesh_area(n, out),
         NodeKind::Group { children, clip: true } => {
-            let Some((clip, rest)) = children.split_first() else { return };
+            let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             clip_paint(clip).iter().for_each(|part| fills_in(part, out));
             let Some((outline, rule)) = vectorcraft_render::effects::clip_outline(clip) else { return };
             let mut inside = Shapes { anchors: out.anchors, ..Default::default() };
-            rest.iter().for_each(|c| fills_in(c, &mut inside));
+            rest.for_each(|c| fills_in(c, &mut inside));
             inside.anchors -= out.anchors;
             out.push_clipped(inside, &PathData::from_bezpath(&outline), rule);
         }
@@ -457,7 +467,8 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
         std::fs::create_dir_all(&*dir).map_err(|e| super::fileio::naming_in_error(bad(C, format!("{dir}: {e}")), &dir))?;
     }
     // Made only when no file is there, also when another run makes one at the same moment.
-    let bytes = vectorcraft_format::save_file(&starter());
+    let doc = starter();
+    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
     let created = match crate::file_access::unconfined(|| super::fileio::write_new_file(&path, &bytes)) {
         Ok(()) => true,
         Err(_) if std::path::Path::new(&path).exists() => false,

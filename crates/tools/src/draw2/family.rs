@@ -14,12 +14,19 @@
 //! the skew of the horizontal (rectangular) or radial (polar) dividers, and X and C lower and raise
 //! that of the vertical or concentric ones.
 //! Escape cancels the drag and puts back the options its keys and modifiers changed.
+//!
+//! With the Arc tool's `join` option on ([`crate::join_ends`]), an open arc drawn from an end of an open
+//! path continues that path, and one drawn onto an end joins or closes it. A click on an end holds it: the
+//! arc follows the pointer, and the next press places its other end (Escape drops it). An arc drawn from its
+//! center (Alt) joins only where the pointer ends it, and one kept square with Shift only where it starts.
 
-use craft_geom::Point;
+use craft_geom::{BezPath, PathData, Point, shapes};
 use serde_json::{Value, json};
 
 use crate::guides::{DrawSnap, Leave};
-use crate::shape::{box_params, turned_box};
+use crate::join_ends::{self, JoinEnds};
+use crate::select::past_mark;
+use crate::shape::{box_params, perspective_plane_shown, turned_box, turned_ends};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// How much ↑ or ↓ changes the arc's slope while it is dragged out.
@@ -32,6 +39,8 @@ pub struct FamilyTool {
     id: &'static str,
     start: Option<Point>,
     last: Point,
+    /// Where the pointer was at the last drag event, before snapping: the size label goes by it.
+    raw: Point,
     mods: Mods,
     began: bool,
     pub closed: bool,
@@ -68,6 +77,8 @@ pub struct FamilyTool {
     /// its own). The Reference Point is `reference`.
     pub grid_size: (f64, f64),
     snap: DrawSnap,
+    /// The Arc tool's Join to Open Path Ends, and the path ends the arc being drawn is on.
+    join: JoinEnds,
     /// The options a drag's keys and modifiers change, as they were when the drag began: Escape
     /// puts them back.
     before_drag: Option<DragOptions>,
@@ -98,6 +109,7 @@ impl FamilyTool {
             id,
             start: None,
             last: Point::ZERO,
+            raw: Point::ZERO,
             mods: Mods::default(),
             began: false,
             closed: false,
@@ -121,6 +133,7 @@ impl FamilyTool {
             fill: false,
             grid_size: (100.0, 100.0),
             snap: DrawSnap::default(),
+            join: JoinEnds::default(),
             before_drag: None,
         }
     }
@@ -275,21 +288,20 @@ impl FamilyTool {
                 }
                 (format!("shape.{}", self.id), params)
             }
-            // The arc: its box along the Constrain Angle's axes, with the reference point taken in
-            // that box and turned out onto the page; the arc turns about it.
+            // The arc: from the start (or, with Alt, the point opposite the second end across the
+            // start) to the pointer (with Shift, the square's corner), in the drag's direction,
+            // along the Constrain Angle's axes. The first end is turned out onto the page and the
+            // second keeps its offset from it upright; the arc turns about the first end, which
+            // puts the second on the pointer or the square's corner.
             _ => {
-                let (r, axes) = turned_box(start, p, m, base);
-                let r = r.abs();
-                let (w, h) = (r.width().max(1e-9), r.height().max(1e-9));
-                let rp = craft_geom::reference_point(craft_geom::Rect::new(0.0, 0.0, w, h), self.reference.min(8));
-                let local = Point::new(r.x0 + rp.x, r.y0 + rp.y);
-                let anchor = axes.map_or(local, |a| a * local);
+                let ((a, b), axes) = turned_ends(start, p, m, base);
+                let first = axes.map_or(a, |x| x * a);
+                let second = first + (b - a);
                 let mut params = json!({
-                    "x": anchor.x,
-                    "y": anchor.y,
-                    "lengthX": w,
-                    "lengthY": h,
-                    "reference": self.reference,
+                    "x1": first.x,
+                    "y1": first.y,
+                    "x2": second.x,
+                    "y2": second.y,
                     "baseAlong": self.base_along,
                     "slope": self.slope,
                     "closed": self.closed,
@@ -302,23 +314,124 @@ impl FamilyTool {
             }
         }
     }
+
+    /// Whether the arc being drawn can join open paths: an open arc, off the perspective grid's planes.
+    fn can_join(&self, cx: &ToolContext) -> bool {
+        self.id == "arc" && self.join.on() && !self.closed && !perspective_plane_shown(cx)
+    }
+
+    /// Where an arc from `s` ends with the pointer at `raw`, which the snap puts at `snapped`: on the path
+    /// end there, if the arc joins it.
+    fn land(&mut self, cx: &ToolContext, s: Point, (raw, snapped): (Point, Point), m: Mods) -> Point {
+        self.join.leave();
+        if !self.can_join(cx) || m.shift || m.space {
+            return snapped;
+        }
+        match self.join.land(cx, (!m.alt).then_some(s), (raw, snapped), |_| true) {
+            Some(landing) => {
+                self.snap.clear();
+                landing.at()
+            }
+            None => snapped,
+        }
+    }
+
+    /// The preview of what a drag from `s` to `p` draws, an arc joined to the path ends it is on.
+    fn preview(&self, cx: &ToolContext, s: Point, p: Point, m: Mods) -> Action {
+        let (c, mut v) = self.command_at(s, p, m, cx.constrain_angle);
+        if self.can_join(cx) {
+            let ((a, b), axes) = turned_ends(s, p, m, cx.constrain_angle);
+            let on_page = |q: Point| axes.map_or(q, |x| x * q);
+            self.join.name_ends(cx, on_page(a), on_page(b), &mut v);
+        }
+        Action::Preview(c, v)
+    }
+
+    /// The open arc that a drag from `s` to `p` draws.
+    fn arc_outline(&self, cx: &ToolContext, s: Point, p: Point) -> BezPath {
+        let ((a, b), axes) = turned_ends(s, p, self.mods, cx.constrain_angle);
+        let (a, b) = if self.base_along == "y" { (b, a) } else { (a, b) };
+        let mut path = shapes::arc(a, b, self.slope, false, true);
+        if cx.ease_arc_ends {
+            ease_arc_ends(&mut path, self.slope);
+        }
+        axes.map_or_else(|| path.to_bezpath(), |x| path.transformed(x).to_bezpath())
+    }
+
+    /// The pointer hovers with a path end held: the arc from it to the pointer shows.
+    fn hover_from(&mut self, cx: &ToolContext, from: Point, ev: &PointerEvent) {
+        self.mods = ev.mods;
+        let snapped = self.snap.hover(cx, ev.pos, &[], self.leave(cx, from, ev.mods).as_ref());
+        let p = self.land(cx, from, (ev.pos, snapped), ev.mods);
+        self.join.hover(p);
+    }
+
+    /// The path end held by a click, while the arc can still join it.
+    fn held(&self, cx: &ToolContext) -> Option<Point> {
+        self.join.held().filter(|_| self.can_join(cx))
+    }
+
+    /// Where a press at `ev` starts what it draws: on the path end held, on the one it lands on, or where it
+    /// snaps. True when the end was held, so the press places the arc's other end.
+    fn press_start(&mut self, cx: &ToolContext, ev: &PointerEvent) -> (Point, bool) {
+        if let Some(from) = self.held(cx) {
+            return (from, true);
+        }
+        let p = self.snap.press(cx, ev.pos, &[], None);
+        let end = if self.can_join(cx) {
+            // With Alt the press places the arc's center.
+            self.join.press(cx, ev.pos, p, !ev.mods.alt)
+        } else {
+            self.join.clear();
+            None
+        };
+        (end.map_or(p, |e| e.at), false)
+    }
+}
+
+/// Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
+/// first segment, as [`shapes::arc`] builds it, run either way) into its quarter ellipse (the arc
+/// at a slope of ±100) blended with the straight chord between its ends, the chord weighted by
+/// `1 − |slope| / 100`. `path` already holds the quarter ellipse's share, so each handle moves along the
+/// chord by the chord's weight times a third of the chord, so an end leaves between its base axis and the
+/// chord. At a slope of ±100 (a quarter ellipse) and at 0 (the straight chord) the path is left
+/// as it is, and so is a closed arc: its ends are corners where the arc meets its straight sides,
+/// and easing them could narrow those corners into miter spikes. `shape.arc`, Arc Segment Tool
+/// Options' picture and the arc shown from a held path end call it, so all three show the same arc.
+pub fn ease_arc_ends(path: &mut PathData, slope: f64) {
+    let chord_share = 1.0 - slope.abs() / 100.0;
+    if !(chord_share > 0.0 && chord_share < 1.0) {
+        return;
+    }
+    let Some(anchors) = path.subpaths.first_mut().filter(|sp| !sp.closed).map(|sp| &mut sp.anchors).filter(|a| a.len() >= 2) else {
+        return;
+    };
+    let third = (anchors[1].p - anchors[0].p) / 3.0 * chord_share;
+    anchors[0].h_out += third;
+    anchors[1].h_in -= third;
 }
 
 impl Tool for FamilyTool {
     fn id(&self) -> &'static str {
         self.id
     }
+    /// A drag, or a path end held for the next press.
     fn busy(&self) -> bool {
-        self.start.is_some()
+        self.start.is_some() || self.join.held().is_some()
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Move => {
-                self.snap.hover(cx, ev.pos, &[], None);
+                match self.held(cx) {
+                    Some(from) => self.hover_from(cx, from, ev),
+                    None => {
+                        self.snap.hover(cx, ev.pos, &[], None);
+                    }
+                }
                 vec![]
             }
             PointerKind::Down => {
-                let p = self.snap.press(cx, ev.pos, &[], None);
+                let (p, from_held) = self.press_start(cx, ev);
                 self.start = Some(p);
                 self.last = p;
                 self.began = false;
@@ -326,11 +439,14 @@ impl Tool for FamilyTool {
                 self.spiral_alt_base = None;
                 self.spiral_bearing = 0.0;
                 self.before_drag = None;
-                vec![]
+                // The press after a click on a path end places the arc's other end.
+                if from_held { self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, ..*ev }) } else { vec![] }
             }
             PointerKind::Drag => {
                 let Some(mut s) = self.start else { return vec![] };
-                let pos = self.snap.drag(cx, ev.pos, self.leave(cx, s, ev.mods).as_ref());
+                self.raw = ev.pos;
+                let snapped = self.snap.drag(cx, ev.pos, self.leave(cx, s, ev.mods).as_ref());
+                let pos = self.land(cx, s, (ev.pos, snapped), ev.mods);
                 let ev = &PointerEvent { pos, ..*ev };
                 crate::shape::space_moves(&mut s, &mut self.last, ev, self.began);
                 self.start = Some(s);
@@ -348,8 +464,7 @@ impl Tool for FamilyTool {
                     self.hold_spiral_end(s, ev.pos, ev.mods);
                     self.spiral_bearing = self.spiral_bearing_to(s, ev.pos);
                 }
-                let (c, v) = self.command_at(s, ev.pos, ev.mods, cx.constrain_angle);
-                out.push(Action::Preview(c, v));
+                out.push(self.preview(cx, s, ev.pos, ev.mods));
                 out
             }
             PointerKind::Up => {
@@ -358,13 +473,30 @@ impl Tool for FamilyTool {
                 self.spiral_end = None;
                 self.spiral_alt_base = None;
                 self.before_drag = None;
-                if std::mem::take(&mut self.began) { vec![Action::Commit] } else { vec![Action::Dialog(self.id.into(), json!({"x": s.x, "y": s.y}))] }
+                if std::mem::take(&mut self.began) {
+                    self.join.clear();
+                    vec![Action::Commit]
+                } else if self.can_join(cx) && self.join.start().is_some() && !ev.mods.alt {
+                    self.join.hold();
+                    vec![]
+                } else {
+                    self.join.clear();
+                    vec![Action::Dialog(self.id.into(), json!({"x": s.x, "y": s.y}))]
+                }
             }
             _ => vec![],
         }
     }
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _m: Mods) -> Vec<Action> {
+        // Escape drops a path end held by a click, or pressed and not yet dragged from.
+        if key == ToolKey::Escape && !self.began && self.join.start().is_some() {
+            self.start = None;
+            self.join.clear();
+            self.snap.clear();
+            return vec![];
+        }
         let Some(s) = self.start.filter(|_| self.began) else { return vec![] };
+        let could_join = self.can_join(cx);
         let changed = match (self.id, key) {
             ("arc", ToolKey::Up) => {
                 self.slope = (self.slope + ARC_SLOPE_STEP).min(100.0);
@@ -417,16 +549,20 @@ impl Tool for FamilyTool {
             _ => false,
         };
         if changed {
+            if could_join != self.can_join(cx) {
+                let snapped = self.snap.drag(cx, self.raw, self.leave(cx, s, self.mods).as_ref());
+                self.last = self.land(cx, s, (self.raw, snapped), self.mods);
+            }
             // An arrow with Alt or Ctrl/Cmd still held: the held inner end moves with the new segment count.
             if self.spiral_end.is_some() {
                 self.spiral_end = Some(self.spiral_inner_end_ln(self.last.distance(s).max(0.01)));
                 self.spiral_alt_base = (self.mods.alt && !self.mods.cmd).then_some(self.segments);
             }
-            let (c, v) = self.command_at(s, self.last, self.mods, cx.constrain_angle);
-            vec![Action::Preview(c, v)]
+            vec![self.preview(cx, s, self.last, self.mods)]
         } else if key == ToolKey::Escape {
             self.start = None;
             self.began = false;
+            self.join.clear();
             self.spiral_end = None;
             self.spiral_alt_base = None;
             if let Some(o) = self.before_drag.take() {
@@ -440,7 +576,11 @@ impl Tool for FamilyTool {
     }
     /// The Arc tool takes C and F while an arc is dragged out: C switches it between open and closed, and F switches its base axis.
     /// The grid tools take F, V, X and C while a grid is dragged out, for its divider skews.
+    /// A path end held by a click takes Escape.
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
+        if self.join.held().is_some() && key == ToolKey::Escape {
+            return true;
+        }
         self.began
             && self.start.is_some()
             && match self.id {
@@ -448,23 +588,56 @@ impl Tool for FamilyTool {
                 _ => self.grid_skew_key(key).is_some(),
             }
     }
-    /// The pointer left the canvas: the Smart Guide of the hover goes.
+    /// A path end held by a click: Escape drops it.
+    fn ends_on_escape(&self, _cx: &ToolContext) -> bool {
+        self.join.held().is_some()
+    }
+    /// The pointer left the canvas: the Smart Guide of the hover and the arc from a held path end go.
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.snap.clear();
+        if self.start.is_none() {
+            self.join.leave();
+        }
+    }
+    fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.join.clear();
+        vec![]
+    }
+    /// An edit, Undo or Redo made outside the tool, or another document, drops the path ends found.
+    fn history_moved(&mut self) {
+        self.join.clear();
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = self.snap.guides().to_vec();
+        if self.start.is_none() && self.held(cx).is_some() {
+            o.extend(self.join.held_overlays(|from, to| self.arc_outline(cx, from, to)));
+        }
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
             // The size as drawn (from the centre with Alt, square with Shift).
             // An arc's or a grid's along the Constrain Angle's axes, as it is drawn.
             let r = turned_box(s, self.last, self.mods, cx.constrain_angle).0;
             let (w, h) = if self.id == "spiral" { ((self.last - s).x.abs(), (self.last - s).y.abs()) } else { (r.width(), r.height()) };
-            o.push(Overlay::Measure { p: self.last, text: cx.size_label(w, h) });
+            o.push(Overlay::Measure { p: past_mark(cx, self.raw), text: cx.size_label(w, h) });
         }
         o
     }
-    fn cursor(&self, _cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
-        Cursor::Crosshair
+    /// Over an end of an open path that the arc continues, joins or closes, the Pen's cursor for it.
+    fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
+        let drawing = self.start.is_some() || self.held(cx).is_some();
+        if self.can_join(cx)
+            && (drawing || !m.alt)
+            && let Some(cursor) = self.join.cursor(cx, p, drawing)
+        {
+            return cursor;
+        }
+        match self.id {
+            "arc" => Cursor::Arc,
+            "spiral" => Cursor::Spiral,
+            "rectangularGrid" => Cursor::RectangularGrid,
+            "polarGrid" => Cursor::PolarGrid,
+            // No tool of the family is without a mark today.
+            _ => Cursor::Crosshair,
+        }
     }
     fn options(&self) -> Value {
         match self.id {
@@ -484,6 +657,7 @@ impl Tool for FamilyTool {
                 "baseAlong": self.base_along,
                 "slope": self.slope,
                 "fillArc": self.fill_arc,
+                "join": self.join.on(),
             }),
         }
     }
@@ -496,6 +670,7 @@ impl Tool for FamilyTool {
             "baseAlong" => self.base_along = base_axis(v).unwrap_or(self.base_along),
             "slope" => self.slope = v.as_f64().filter(|n| n.is_finite()).map_or(self.slope, |n| n.clamp(-100.0, 100.0)),
             "fillArc" => self.fill_arc = v.as_bool().unwrap_or(self.fill_arc),
+            join_ends::OPTION => self.join.set(v.as_bool().unwrap_or(self.join.on())),
             // Report and persist the decay that shapes::spiral can actually draw.
             "decay" => self.decay = v.as_f64().unwrap_or(self.decay).clamp(5.0, 99.99),
             // A count that is not a whole number (a string, a fraction, a negative) keeps the current count.
@@ -704,6 +879,7 @@ mod tests {
             t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 10.0, 10.0));
             assert!(!t.claims_key(&cx, key('f')), "{id}: no drag yet");
             t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 60.0, 40.0));
+            // test-lint: allow all-unguarded the 4 letters written here
             assert!("fvxc".chars().all(|c| t.claims_key(&cx, key(c))), "{id}");
             assert!(!t.claims_key(&cx, key('e')), "{id}");
             let skews = |a: Vec<Action>| match &a[..] {
@@ -782,17 +958,111 @@ mod tests {
         assert_eq!(
             v,
             json!({
-                "x": 0.0,
-                "y": 0.0,
-                "lengthX": 10.0,
-                "lengthY": 10.0,
-                "reference": 0,
+                "x1": 0.0,
+                "y1": 0.0,
+                "x2": 10.0,
+                "y2": 10.0,
                 "baseAlong": "x",
                 "slope": 50.0,
                 "closed": false,
                 "fillArc": false,
             })
         );
+    }
+
+    /// An arc drag sends its ends in the drag's direction, the press first and the pointer second,
+    /// whichever way it goes; the size label shows the arc's width and height, the drag's run along
+    /// each axis.
+    #[test]
+    fn arc_drag_runs_from_the_press_to_the_pointer_in_every_direction() {
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.smart_guides = false;
+        cx.measurement_labels = true;
+        for (x, y) in [(160.0, 140.0), (40.0, 140.0), (40.0, 60.0), (160.0, 60.0)] {
+            let mut t = FamilyTool::new("arc");
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+            let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y));
+            let Some(Action::Preview(c, v)) = a.last() else { panic!("{a:?}") };
+            assert_eq!(c, "shape.arc");
+            assert_eq!((v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()), (json!(100.0), json!(100.0), json!(x), json!(y)), "{v}");
+            let label = cx.size_label(60.0, 40.0);
+            assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == label)), "to ({x}, {y})");
+        }
+    }
+
+    /// The label of a drag is as far right of and below the pointer on screen in a turned view as in a straight one, so
+    /// it stays clear of the mark beside the crosshair: the arc, spiral and grid tools and the Line Segment tool.
+    #[test]
+    fn a_drags_label_stays_right_of_and_below_the_pointer_in_a_turned_view() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        for id in ["arc", "spiral", "rectangularGrid", "polarGrid", "lineSegment"] {
+            let offset = |deg: f64| {
+                let c = ToolContext { smart_guides: false, measurement_labels: true, screen: turned_view(deg), ..cx(&d, &s, &p) };
+                let to = Point::new(160.0, 140.0);
+                let mut t = crate::create(id);
+                t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+                let at = t.overlays(&c).iter().find_map(|o| if let Overlay::Measure { p, .. } = o { Some(*p) } else { None });
+                crate::select::screen_offset(&c, at.expect("a label") - to)
+            };
+            let straight = offset(0.0);
+            assert!(straight.0 > 0.0 && straight.1 > 0.0, "{id}: {straight:?}");
+            for deg in [90.0, 180.0] {
+                let turned = offset(deg);
+                assert!((turned.0 - straight.0).abs() < 1e-6 && (turned.1 - straight.1).abs() < 1e-6, "{id} at {deg}: {turned:?}, not {straight:?}");
+            }
+        }
+    }
+
+    /// A drag whose corner snaps away from the pointer keeps its label right of and below the pointer, where the
+    /// crosshair is, and still measures to the snapped corner: here a gridline up and left of the pointer.
+    #[test]
+    fn a_drags_label_stays_by_the_pointer_when_the_corner_snaps_away() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: false, measurement_labels: true, snap_to_grid: true, force_snap_to_grid: true, ..cx(&d, &s, &p) };
+        let (from, to, snapped) = (Point::new(100.0, 100.0), Point::new(226.0, 226.0), Point::new(200.0, 200.0));
+        for id in ["arc", "spiral", "rectangularGrid", "polarGrid", "lineSegment", "rectangle", "ellipse"] {
+            let mut t = crate::create(id);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, from.x, from.y));
+            t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+            let o = t.overlays(&c);
+            let label = o.iter().find_map(|o| if let Overlay::Measure { p, text } = o { Some((*p, text.clone())) } else { None });
+            let (at, text) = label.expect("a label");
+            assert_eq!(at, past_mark(&c, to), "{id}");
+            let want = if id == "lineSegment" { c.segment_measure_label(from, snapped) } else { c.size_label(100.0, 100.0) };
+            assert_eq!(text, want, "{id}");
+        }
+    }
+
+    /// Space held during an arc drag moves the drag's origin with the pointer, so the arc's first
+    /// end leaves the press and the arc keeps its size; let go, the second end follows the pointer
+    /// again from the moved origin.
+    #[test]
+    fn arc_drag_with_space_moves_its_first_end_with_the_pointer() {
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.smart_guides = false;
+        let ends = |a: &[Action]| match a.last() {
+            Some(Action::Preview(c, v)) if c == "shape.arc" => (v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()),
+            _ => panic!("{a:?}"),
+        };
+        let mut t = FamilyTool::new("arc");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 160.0, 140.0));
+        assert_eq!(ends(&a), (json!(100.0), json!(100.0), json!(160.0), json!(140.0)));
+        let space = Mods { space: true, ..Mods::default() };
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 170.0, 150.0).with_mods(space));
+        assert_eq!(ends(&a), (json!(110.0), json!(110.0), json!(170.0), json!(150.0)), "Space moves the arc at its size");
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 190.0, 120.0));
+        assert_eq!(ends(&a), (json!(110.0), json!(110.0), json!(190.0), json!(120.0)), "the origin stays where Space left it");
     }
 
     /// While a spiral is dragged out, Alt and Ctrl/Cmd keep its inner end at the distance from the
@@ -1184,14 +1454,15 @@ mod tests {
         }
         let (command, params) = t.command(Point::new(10.0, 20.0), Point::new(50.0, 70.0), Mods::default());
         assert_eq!(command, "shape.arc");
+        // The dialog's lengths and reference point are for a click; a drag runs from the press to
+        // the pointer.
         assert_eq!(
             params,
             json!({
-                "x": 30.0,
-                "y": 45.0,
-                "lengthX": 40.0,
-                "lengthY": 50.0,
-                "reference": 4,
+                "x1": 10.0,
+                "y1": 20.0,
+                "x2": 50.0,
+                "y2": 70.0,
                 "baseAlong": "y",
                 "slope": -25.0,
                 "closed": true,
@@ -1228,7 +1499,11 @@ mod tests {
         assert_eq!((v["closed"].clone(), v["baseAlong"].clone(), v["slope"].clone()), (json!(true), json!("x"), json!(50.0)));
         let v = preview(t.key(&cx, f, Mods::default()));
         assert_eq!((v["closed"].clone(), v["baseAlong"].clone()), (json!(true), json!("y")));
-        assert_eq!((v["x"].clone(), v["y"].clone(), v["reference"].clone()), (json!(10.0), json!(10.0), json!(0)), "the reference point stays");
+        assert_eq!(
+            (v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()),
+            (json!(10.0), json!(10.0), json!(60.0), json!(40.0)),
+            "the ends stay at the press and the pointer"
+        );
         assert_eq!(preview(t.key(&cx, ToolKey::Up, Mods::default()))["slope"], json!(60.0));
         for _ in 0..30 {
             t.key(&cx, ToolKey::Down, Mods::default());
@@ -1271,30 +1546,45 @@ mod tests {
         assert_eq!(v["rotation"], json!(-30.0));
     }
 
-    /// General › Constrain Angle: an arc is drawn along the turned axes, its reference point taken
-    /// in the turned box and the arc turned about it; Shift's equal lengths are taken along the
-    /// turned axes, and F, C and ↑ keep the turn and the reference point; at 0° and whole turns
-    /// the arc is as before.
+    /// General › Constrain Angle: an arc is drawn along the turned axes, turned about its first
+    /// end so that its second end is on the pointer; Shift's equal lengths are taken along the
+    /// turned axes, and F, C and ↑ keep the turn and the ends; at whole turns the arc is the one
+    /// drawn at 0°.
     #[test]
     fn arcs_follow_the_constrain_angle() {
         let t = FamilyTool::new("arc");
         let (a, b) = (Point::new(100.0, 100.0), Point::new(160.0, 120.0));
         let flat = t.command(a, b, Mods::default());
         assert!(flat.1.get("rotation").is_none(), "{flat:?}");
-        assert_eq!(t.command_at(a, b, Mods::default(), 0.0), flat);
+        let ends = |v: &Value| [&v["x1"], &v["y1"], &v["x2"], &v["y2"]].map(|n| n.as_f64().unwrap());
+        assert_eq!(ends(&flat.1), [100.0, 100.0, 160.0, 120.0], "{flat:?}");
         assert_eq!(t.command_at(a, b, Mods::default(), 360.0), flat);
-        // At 90° the drag runs 20 along the turned x axis and 60 along the turned y axis; the
-        // top-left reference point of that box is at (100, 120) on the page.
+        // At 90° the drag runs 20 along the turned x axis and 60 along the turned y axis; the arc
+        // starts at the press and turns about it.
         let (c, v) = t.command_at(a, b, Mods::default(), 90.0);
         assert_eq!(c, "shape.arc");
-        assert_eq!(
-            v,
-            json!({"x": 100.0, "y": 120.0, "lengthX": 20.0, "lengthY": 60.0, "reference": 0, "baseAlong": "x", "slope": 50.0, "closed": false, "fillArc": false, "rotation": -90.0})
-        );
+        let run = |v: &Value| ((v["x2"].as_f64().unwrap() - v["x1"].as_f64().unwrap()), (v["y2"].as_f64().unwrap() - v["y1"].as_f64().unwrap()));
+        assert_eq!((v["x1"].clone(), v["y1"].clone(), v["rotation"].clone()), (json!(100.0), json!(100.0), json!(-90.0)), "{v}");
+        // Turning the run by `rotation` degrees clockwise on the y-down page lands it on the pointer.
+        let turned = |v: &Value| {
+            let (dx, dy) = run(v);
+            let r = v["rotation"].as_f64().unwrap().to_radians();
+            (dx * r.cos() - dy * r.sin(), dx * r.sin() + dy * r.cos())
+        };
+        let (dx, dy) = run(&v);
+        assert!((dx.abs() - 20.0).abs() < 1e-9 && (dy.abs() - 60.0).abs() < 1e-9, "{v}");
+        let (px, py) = turned(&v);
+        assert!((px - 60.0).abs() < 1e-9 && (py - 20.0).abs() < 1e-9, "the end on the pointer: {v}");
         let shift = Mods { shift: true, ..Mods::default() };
         let (_, v) = t.command_at(a, b, shift, 30.0);
-        assert!((v["lengthX"].as_f64().unwrap() - v["lengthY"].as_f64().unwrap()).abs() < 1e-9, "equal along the turned axes: {v}");
+        let (dx, dy) = run(&v);
+        assert!(dx.abs() > 1.0 && (dx.abs() - dy.abs()).abs() < 1e-9, "equal along the turned axes: {v}");
         assert_eq!(v["rotation"], json!(-30.0));
+        // The square's corner is on the pointer's side of the press along both turned axes: the
+        // pointer's run (60, 20) taken back through a turn of 30° clockwise on the y-down page.
+        let r = 30f64.to_radians();
+        let (ux, uy) = (60.0 * r.cos() - 20.0 * r.sin(), 60.0 * r.sin() + 20.0 * r.cos());
+        assert!(dx * ux > 0.0 && dy * uy > 0.0, "toward the pointer: {v}");
 
         // A Shift drag at 30°: the pointer is not held to the page's diagonal.
         let (d, _) = doc_with_rect();
@@ -1318,7 +1608,7 @@ mod tests {
         assert_eq!(v["closed"], json!(true));
         let v = preview(t.key(&cx, ToolKey::Up, Mods::default()));
         assert_eq!(v["slope"], json!(60.0));
-        for k in ["x", "y", "lengthX", "lengthY", "rotation"] {
+        for k in ["x1", "y1", "x2", "y2", "rotation"] {
             assert_eq!(v[k], expected.1[k], "{k} stays");
         }
     }

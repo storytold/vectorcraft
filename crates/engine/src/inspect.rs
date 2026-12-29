@@ -3,7 +3,10 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{ArrowAlign, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile};
+use vectorcraft_doc::{
+    ArrowAlign, CharStyle, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, WidthProfile,
+};
+pub(crate) use vectorcraft_engine_art::{char_stroke_scale, scale_layer};
 
 use crate::Session;
 
@@ -30,6 +33,9 @@ pub struct SummaryOpts {
     /// The node is a member of a compound path, which paints it: it has no paint of its own
     /// to report.
     pub compound_member: bool,
+    /// The node is the clipping path of the clip group or clipping layer that holds it
+    /// ([`Node::clipping_path`]): it says so, as the Layers panel underlines its name.
+    pub clipping_path: bool,
 }
 
 /// Compact tree summary of a node (for `document.inspect`): the whole subtree, symbol instances
@@ -62,6 +68,13 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
     if n.bbox_angle != 0.0 {
         v["rotation"] = json!(n.bbox_angle);
     }
+    if opts.clipping_path {
+        v["clippingPath"] = json!(true);
+    }
+    // A clip group or clipping layer names its clipping path, wherever that is among its members.
+    if let Some(c) = n.clipping_path() {
+        v["clippingPathId"] = json!(c.id.0);
+    }
     if let NodeKind::Text(t) = &n.kind {
         // Type shows its characters' paint: the first run's, as paint.proxies and the Stroke
         // options read it. Fills and strokes of the type object itself, above or below its
@@ -88,13 +101,14 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
         v["strokeOptions"] = stroke_options(&st);
     }
     match &n.kind {
-        NodeKind::Layer { color, template, printable, preview, dim_images, clip, .. } => {
+        NodeKind::Layer { color, template, printable, preview, dim_images, dim_all_art, clip, .. } => {
             let [r, g, b] = color.rgb();
             v["color"] = json!(format!("#{r:02x}{g:02x}{b:02x}"));
             v["template"] = json!(template);
             v["printable"] = json!(printable);
             v["preview"] = json!(preview);
             v["dimImages"] = json!(dim_images);
+            v["dimAllArt"] = json!(dim_all_art);
             v["clip"] = json!(clip);
         }
         NodeKind::Path { path, .. } => {
@@ -106,16 +120,22 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
             // Area type and type on a path: does the text fit (the red overflow "+")? Area type
             // also reports its fit (`block` for Dynamic Text's Block) and Shrink Text's factor (1
             // unshrunk), and type on a path its factor (1 when off); both report Dynamic Text.
-            if !matches!(t.kind, vectorcraft_doc::TextKind::Point) {
+            let is_point = matches!(t.kind, vectorcraft_doc::TextKind::Point);
+            if !is_point || !t.ruby.is_empty() {
                 let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-                v["overflow"] = json!(lay.overflow);
-                if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
-                    v["fit"] = json!(crate::cmd::typecmd::fit_id(t));
-                    v["fitScale"] = json!(lay.fit_scale);
-                    v["dynamicText"] = json!(t.dynamic_text);
-                } else {
-                    v["dynamicText"] = json!(t.dynamic_text);
-                    v["fitScale"] = json!(lay.fit_scale);
+                if lay.ruby_omitted {
+                    v["rubyOmitted"] = json!(true);
+                }
+                if !is_point {
+                    v["overflow"] = json!(lay.overflow);
+                    if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
+                        v["fit"] = json!(crate::cmd::typecmd::fit_id(t));
+                        v["fitScale"] = json!(lay.fit_scale);
+                        v["dynamicText"] = json!(t.dynamic_text);
+                    } else {
+                        v["dynamicText"] = json!(t.dynamic_text);
+                        v["fitScale"] = json!(lay.fit_scale);
+                    }
                 }
             }
         }
@@ -131,8 +151,16 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
                 depth: opts.depth.map(|d| d.saturating_sub(1)),
                 child_limit: opts.child_limit,
                 compound_member: matches!(n.kind, NodeKind::Compound { .. }),
+                clipping_path: false,
             };
-            v["children"] = Value::Array(ch.iter().rev().take(take_n).map(|c| node_summary_opts(c, next, symbols)).collect());
+            let clip = n.clipping_path().map(|c| c.id);
+            v["children"] = Value::Array(
+                ch.iter()
+                    .rev()
+                    .take(take_n)
+                    .map(|c| node_summary_opts(c, SummaryOpts { clipping_path: Some(c.id) == clip, ..next }, symbols))
+                    .collect(),
+            );
         }
         if take_n < total || v.get("children").is_none() {
             v["childCount"] = json!(total);
@@ -260,13 +288,16 @@ pub fn document_scoped(s: &Session, opts: SummaryOpts, scope: &Scope) -> Value {
     let skip = usize::try_from(scope.offset).unwrap_or(usize::MAX);
     let take = scope.limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX));
     let by_kind = scope.kind.as_deref().is_some_and(|k| !k.is_empty());
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let nodes: Vec<Value> = hits
         .into_iter()
         .skip(skip)
         .take(take)
         .map(|(n, path)| {
-            let member = d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            let mut v = node_summary_opts(n, SummaryOpts { compound_member: member, ..opts }, &symbols);
+            let parent = d.parent_of(n.id).and_then(|p| d.node(p));
+            let member = parent.is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
+            let clipping_path = parent.and_then(|p| clips.get(d, p.id)) == Some(n.id);
+            let mut v = node_summary_opts(n, SummaryOpts { compound_member: member, clipping_path, ..opts }, &symbols);
             if by_kind {
                 v["path"] = json!(path);
             }
@@ -296,8 +327,11 @@ fn document_base(s: &Session) -> Value {
         "path": st.path.as_deref().filter(|p| crate::file_access::check_read(p).is_ok()),
         "dirty": st.is_dirty(),
         "revision": st.revision,
+        // A patch names this identity with the UID and revision. The identity is null without random numbers.
+        "identity": st.svg_source_draft_identity(),
         "units": d.units.label(),
         "colorMode": format!("{:?}", d.color_mode),
+        "canvas": d.canvas.key(),
         "artboards": d.artboards.iter().map(artboard_summary).collect::<Vec<_>>(),
         "currentLayer": st.active_layer.map(|l| l.0),
         // The rows highlighted in the Layers panel (`layer.setCurrent`, `layer.highlight`).
@@ -305,8 +339,10 @@ fn document_base(s: &Session) -> Value {
         "isolation": st.isolation.map(|l| l.0),
         "selection": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>(),
         "selectionBounds": rect_json(d.bounds_of(&st.selection.objects, false)),
-        // The angle the selection's bounding box stands at (counter-clockwise degrees).
-        "selectionRotation": d.bbox_angle(&st.selection.objects),
+        // The angle the selection's bounding box stands at (counter-clockwise degrees), with a key
+        // that a blend turns taken where it is stored, as `selectionBounds` and a node's `rotation`
+        // take it.
+        "selectionRotation": st.selection.box_angle(d),
         // The layer, group or object targeted through the Layers panel (`layer.target`).
         "target": st.selection.target.map(|t| t.0),
         // The key object Align aligns to and Distribute Spacing spaces from (`select.key`).
@@ -317,6 +353,8 @@ fn document_base(s: &Session) -> Value {
         "keyAnchor": st.selection.key_anchor.map(|(id, (si, ai))| json!({"id": id.0, "anchor": [si, ai]})),
         "history": st.history.undo.iter().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "redo": st.history.redo.iter().rev().map(|h| h.label.clone()).collect::<Vec<_>>(),
+        "historyNames": st.history.undo.iter().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
+        "redoNames": st.history.redo.iter().rev().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
         "objects": d.node_count(),
         "tool": s.tool_id(),
         "paint": {"fill": s.paint.fill.label(), "stroke": s.paint.stroke.label(), "strokeWidth": s.paint.stroke_width, "fillActive": s.fill_active, "appearanceItem": s.appearance_item()},
@@ -486,29 +524,43 @@ fn name_of<T: PartialEq>(table: &[(T, &'static str)], v: T) -> &'static str {
 /// else the topmost stroke of its own (groups and layers too). None without a stroke.
 pub fn node_stroke(n: &Node) -> Option<StrokeLayer> {
     match &n.kind {
-        NodeKind::Text(t) => {
-            let mut st = t.runs.first().map_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer(), |r| r.style.stroke_layer());
-            // Character strokes are drawn in text space: report the document-space weight.
-            if let Some(k) = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite()) {
-                scale_layer(&mut st, k);
-            }
-            Some(st)
-        }
+        NodeKind::Text(t) => Some(text_strokes(t).next().unwrap_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer())),
         _ => n.appearance.stroke().cloned(),
     }
 }
 
-/// Scale a stroke's weight and dash lengths by `s`.
-pub(crate) fn scale_layer(st: &mut StrokeLayer, s: f64) {
-    st.width *= s;
-    if let Some(d) = &mut st.dash {
-        d.scale(s);
-    }
+/// Returns every text run's character stroke with weight and dash lengths in document space.
+pub(crate) fn text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.runs.iter().map(|run| &run.style))
+}
+
+/// The character strokes the whole-text paint proxy compares, with weights in document space.
+pub(crate) fn proxy_text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.proxy_styles())
+}
+
+fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
+    let scale = t.stroke_scale().or_else(|| vectorcraft_doc::Scaling::factor(t.xf)).filter(|k| k.is_finite() && *k != 1.0);
+    styles.map(move |style| {
+        let mut st = style.stroke_layer();
+        if let Some(k) = scale {
+            scale_layer(&mut st, k);
+            // Rounded as `text.getRange {effective: true}` does, so a weight given to type and to a
+            // path is the same weight on both.
+            let round = vectorcraft_doc::text::round_drawn_length;
+            st.width = round(st.width);
+            if let Some(d) = &mut st.dash {
+                d.pattern.iter_mut().chain([&mut d.offset]).for_each(|v| *v = round(*v));
+            }
+        }
+        st
+    })
 }
 
 /// A stroke's options in `stroke.set` terms: cap, join, miterLimit, align, dash (null when
 /// solid), dashOffset, alignDashes, startArrow/endArrow (null for none), arrowAlign and profile,
-/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform)
+/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform),
+/// profileStart: where the width profile starts on closed subpaths (`0..1`, `0` when uniform),
 /// and gradientMode: how a gradient lies on it (`paint.editGradient` strokeMode).
 pub fn stroke_options(st: &StrokeLayer) -> Value {
     json!({
@@ -524,6 +576,7 @@ pub fn stroke_options(st: &StrokeLayer) -> Value {
         "arrowAlign": if st.arrow_align == ArrowAlign::Tip { "tip" } else { "extend" },
         "profile": WidthProfile::id_of(st.profile.as_ref()),
         "widthPoints": st.profile.as_ref().map(|p| &p.points),
+        "profileStart": st.profile_start_norm(),
         "gradientMode": st.gradient_mode.name(),
     })
 }

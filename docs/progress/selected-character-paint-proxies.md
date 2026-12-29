@@ -1,0 +1,1 @@
+The Fill and Stroke proxies and the Color panel follow the selected characters’ solid colors or None. The mixed indicator compares the selected characters, or the nonempty runs when a whole text object supplies the proxy’s paint.

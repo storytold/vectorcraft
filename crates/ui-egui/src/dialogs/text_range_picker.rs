@@ -1,27 +1,26 @@
-//! Initial color for the full Fill picker when the Type tool has solid text selected.
+//! Initial paint for the full Fill picker when the Type tool has solid text selected.
 
 use serde_json::Value;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::Paint;
 
 use crate::VectorcraftApp;
-use crate::panels::{character, color_json, current_paints};
+use crate::panels::{character, current_paints};
 
-/// Reuse the picker's explicit color input without changing its target or write path.
+/// Opens the picker on the selected text's solid fill in place of the fill proxy's, with its target
+/// and write path unchanged.
 pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
+    let mut selected = None;
     if (params.is_null() || params.is_object())
         && params.get("color").is_none()
         && params.get("artboard").is_none_or(Value::is_null)
         && !params.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active)
-        && let Some(color) = selected_solid_fill(app)?
     {
-        let mut params = params.clone();
-        params["color"] = color_json(&color);
-        return super::color_picker::open(app, &params);
+        selected = selected_solid_fill(app)?;
     }
-    super::color_picker::open(app, params)
+    super::color_picker::open_on(app, params, selected)
 }
 
-fn selected_solid_fill(app: &mut VectorcraftApp) -> Result<Option<Color>, String> {
+fn selected_solid_fill(app: &mut VectorcraftApp) -> Result<Option<Paint>, String> {
     // The tool's range can extend into unapplied text. Reading the committed text first can turn it into a caret.
     let options = app.session.tool_options();
     let range = options["start"].as_u64().zip(options["end"].as_u64());
@@ -36,15 +35,13 @@ fn selected_solid_fill(app: &mut VectorcraftApp) -> Result<Option<Color>, String
     if start >= end || matches!(current_paints(app).0, Paint::Gradient(_)) {
         return Ok(None);
     }
-    Ok(match character::shared(app, |style| style.fill.clone()) {
-        Some(Paint::Solid { color, .. }) => Some(color),
-        _ => None,
-    })
+    Ok(character::shared(app, |style| style.fill.clone()).filter(|fill| matches!(fill, Paint::Solid { .. })))
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use vectorcraft_color::Color;
     use vectorcraft_doc::{NodeId, NodeKind, TextRun};
     use vectorcraft_engine::Session;
     use vectorcraft_tools::Action;
@@ -116,9 +113,37 @@ mod tests {
         assert_eq!(runs(&app, id), before, "one Undo restores both runs");
     }
 
+    /// OK with the color left as it opened keeps the selected characters' swatch link and tint. With
+    /// the type object selected, whose runs differ, every run takes the first run's fill.
     #[test]
-    fn implicit_fill_picker_uses_the_selected_pending_type_and_keeps_its_undo() {
+    fn unchanged_ok_keeps_the_selected_texts_swatch_and_recolors_differing_runs() {
         let (mut app, ctx, id) = fixture();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        let before = runs(&app, id).to_vec();
+        assert!(matches!(&before[1].style.fill, Paint::Solid { swatch: Some(name), .. } if name == "Ink"));
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        let confirm = |app: &mut VectorcraftApp| {
+            app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+            frame(app, &ctx);
+            let picker = app.color_dialogs.pickers.last().unwrap().id;
+            assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, picker)));
+            frame(app, &ctx);
+        };
+        confirm(&mut app);
+        assert_eq!(runs(&app, id), before);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
+
+        app.session.select_tool("selection", Default::default()).unwrap();
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        confirm(&mut app);
+        assert!(runs(&app, id).iter().all(|run| run.style.fill == before[0].style.fill));
+    }
+
+    #[test]
+    fn implicit_fill_picker_uses_the_selected_new_typing_and_keeps_its_undo() {
+        let (mut app, ctx, id) = fixture();
+        let stored = runs(&app, id).to_vec();
         app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
         select(&mut app, 9, 9);
         let view = app.view_info();
@@ -127,18 +152,18 @@ mod tests {
         let pending = app.session.tool_options();
         assert_eq!(pending["typing"], json!(true));
         assert_eq!((pending["start"].as_u64(), pending["end"].as_u64()), (Some(9), Some(11)));
-        assert_eq!(character::text_editing(&app), Some((id, 9, 9)), "the old document clamps the requested range");
-        let stored = runs(&app, id).to_vec();
-        assert_eq!(stored.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["AAAA ", "BBBB"]);
+        assert_eq!(character::text_editing(&app), Some((id, 9, 11)));
+        let typed = runs(&app, id).to_vec();
+        assert_eq!(typed.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["AAAA ", "BBBBCC"]);
         let undo_before_typing = app.session.doc().unwrap().history.undo.len();
 
-        // An explicitly supplied color still takes precedence and does not commit the pending range.
+        // An explicitly supplied color still takes precedence and does not commit the typing.
         open_fill(&mut app, json!({"stroke": false, "color": "#205ea0"}), "#205ea0");
         let picker = app.color_dialogs.pickers.last().unwrap().id;
         assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, picker)));
         frame(&mut app, &ctx);
         assert_eq!(app.session.tool_options()["typing"], json!(true));
-        assert_eq!(runs(&app, id), stored);
+        assert_eq!(runs(&app, id), typed);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_before_typing);
 
         open_fill(&mut app, json!({"stroke": false}), "#8030c0");

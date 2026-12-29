@@ -1,12 +1,13 @@
 use super::common::{
-    PenRecord, SIZES, Sample, brush_region, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param, size_profile,
-    stroke_paint, subpath_len, target_paths, within_input_bound,
+    PenRecord, SIZES, Sample, brush_region, fills_part_of, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param,
+    size_profile, smooth_blob_pressure, stroke_paint, subpath_len, target_paths, usize_opt, within_input_bound,
 };
+use super::tip::{PenTip, Variations, draw_random, tip_variations};
 use super::{
-    Anchor, Appearance, BTreeSet, BoolOp, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point,
-    Result, Selection, Session, SimplifyOptions, SubPath, Value, bad, insert_look, json, number_or, object_param, po, remove_each, str_param,
-    switch_or,
+    Anchor, Appearance, BTreeSet, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point, Result,
+    Selection, Session, SimplifyOptions, SubPath, Value, bad, insert_look, json, number_or, object_param, po, remove_each, str_param, switch_or,
 };
+use vectorcraft_brush::Variation;
 
 // ---------- Pencil / Paintbrush ----------
 
@@ -14,7 +15,7 @@ use super::{
 /// corners) and simplify it to `tol`. A closed stroke is fitted as the open one is and closed by a
 /// straight segment from its end back to its start: fitting round the gap would curve that segment
 /// on from both ends, past them and back.
-fn fit_freehand(pts: &[Point], tol: f64, closed: bool) -> SubPath {
+pub(super) fn fit_freehand(pts: &[Point], tol: f64, closed: bool) -> SubPath {
     let min = (tol * 0.3).max(vectorcraft_tools::draw2::MIN_FIT_TOLERANCE * 0.3);
     let (Some(&p0), Some(&pn)) = (pts.first(), pts.last()) else { return SubPath::new(vec![], closed) };
     let mut kept: Vec<Point> = vec![p0];
@@ -513,6 +514,48 @@ fn brush_target(d: &Document, id: NodeId) -> NodeId {
     d.parent_of(id).filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))).unwrap_or(id)
 }
 
+/// The open subpath of `path` that the `extend` or `connect` value `v` (`what`) names with `subpath`, or
+/// without one the last open subpath, `None` when the path has none. A `subpath` that is no open subpath of
+/// the path is an error.
+fn open_subpath(path: &PathData, v: &Value, what: &str) -> Result<Option<usize>> {
+    const C: &str = "path.freehand";
+    let open = |sp: &SubPath| !sp.closed && !sp.anchors.is_empty();
+    let Some(si) = usize_opt(v, "subpath", C)? else {
+        return Ok(path.subpaths.iter().rposition(open));
+    };
+    if path.subpaths.get(si).is_some_and(open) {
+        Ok(Some(si))
+    } else {
+        Err(bad(C, format!("{what} subpath {si} is not an open subpath of the path")))
+    }
+}
+
+/// The path that the `connect` value `cn` of a stroke continuing path `id` names, its open subpath, that
+/// subpath starting at the end the stroke ends on, and whether that is its end. A clipping path is
+/// refused ([`Document::join_takes_clipping_path`]).
+fn connected(d: &Document, id: NodeId, cn: &Value) -> Result<(NodeId, usize, SubPath, bool)> {
+    const C: &str = "path.freehand";
+    let other = object_param(cn, "id", C)?.ok_or_else(|| bad(C, "connect needs id"))?;
+    if other == id {
+        return Err(bad(C, "connect needs a path other than the one extended"));
+    }
+    let (opd, _) = path_of(d, other)?;
+    let osi = open_subpath(&opd, cn, "connect")?.ok_or_else(|| bad(C, "connect path has no open end"))?;
+    let mut y = opd.subpaths[osi].clone();
+    let at_end = match str_param(cn, "end") {
+        Some("start") => false,
+        Some("end") => true,
+        _ => return Err(bad(C, "connect end must be \"start\" or \"end\"")),
+    };
+    if d.join_takes_clipping_path(id, other) {
+        return Err(bad(C, "connect names a clipping path, which is not joined on to another path"));
+    }
+    if at_end {
+        y.reverse();
+    }
+    Ok((other, osi, y, at_end))
+}
+
 /// Whether `ap` has a stroke a brush can paint: a stroke whose paint is not None.
 fn can_brush(ap: &Appearance) -> bool {
     ap.stroke().is_some_and(|st| !st.paint.is_none())
@@ -527,9 +570,41 @@ fn no_stroke(name: &str) -> EngineError {
 fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     if let Some(st) = d.node_mut(id).and_then(|n| n.appearance.stroke_mut()) {
         if st.brush.as_deref() != Some(name) {
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
         st.brush = Some(name.to_string());
+    }
+}
+
+/// Updates selection after continuing a path, keeping its compound path selected when appropriate.
+fn select_continuation(sel: &mut Selection, id: NodeId, target: NodeId, keep_selected: bool, key: Option<(NodeId, (usize, usize))>) {
+    if keep_selected {
+        let whole = if sel.objects.contains(&id) { id } else { target };
+        sel.set([whole]);
+        sel.key_anchor = key.filter(|(id, _)| *id == whole);
+    } else {
+        sel.remove(id);
+        sel.remove(target);
+    }
+}
+
+/// The strokes of a Paintbrush click's dot (`path.freehand` with `dot: true`). A butt cap, dashes,
+/// a width profile or a brush paint nothing on a zero-length segment, and arrowheads have no
+/// direction there: each stroke gets a round cap and a plain, solid line of its weight, without
+/// what the new-art look carries of these.
+fn dot_strokes(items: &mut [vectorcraft_doc::AppearanceItem]) {
+    for item in items {
+        if let vectorcraft_doc::AppearanceItem::Stroke(st) = item {
+            if st.cap == vectorcraft_doc::LineCap::Butt {
+                st.cap = vectorcraft_doc::LineCap::Round;
+            }
+            st.dash = None;
+            st.profile = None;
+            st.start_arrow = None;
+            st.end_arrow = None;
+            st.brush = None;
+            st.clear_brush_options();
+        }
     }
 }
 
@@ -568,6 +643,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     if extend.is_none() && p.get("connect").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "connect needs extend"));
     }
+    // A Paintbrush click's dot (Paintbrush Click Draws a Dot): one point, drawn as a new
+    // open path of one zero-length segment, which the renderer paints as a dot under a round or
+    // square cap.
+    let dot = switch_or(p, "dot", false, C)?;
+    if dot {
+        let redraw = p.get("redraw").is_some_and(|v| !v.is_null());
+        if pts.len() != 1 || !brush || brush_name.is_some() || closed || preview || extend.is_some() || redraw {
+            return Err(bad(C, "dot needs one point and style \"brush\", without a named brush, closed, preview, extend or redraw"));
+        }
+    }
     if let Some(ext) = extend {
         let id = object_param(ext, "id", C)?.ok_or_else(|| bad(C, "extend needs id"))?;
         let at_start = match ext.get("end").filter(|v| !v.is_null()).map(Value::as_str) {
@@ -576,7 +661,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             Some(_) => return Err(bad(C, "extend end must be \"start\" or \"end\"")),
         };
         let (pd, _) = path_of(&s.doc()?.doc, id)?;
-        let si = pd.subpaths.iter().rposition(|s| !s.closed && !s.anchors.is_empty()).ok_or_else(|| bad(C, "path has no open end"))?;
+        let si = open_subpath(&pd, ext, "extend")?.ok_or_else(|| bad(C, "path has no open end"))?;
         let target = brush_target(&s.doc()?.doc, id);
         if let Some(name) = brush_name
             && !s.doc()?.doc.node(target).is_some_and(|n| can_brush(&n.appearance))
@@ -593,29 +678,11 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         };
         let Some(p0) = pts.first_mut() else { return Err(bad(C, "needs points")) };
         *p0 = end;
-        // A stroke that ends on an open end of another path connects the two: (that path, its last
-        // open subpath, that subpath starting at the end the stroke ends on, it ends at its end).
+        // A stroke that ends on an open end of another path connects the two: (that path, its open
+        // subpath, that subpath starting at the end the stroke ends on, it ends at its end).
         // It is checked before a stroke of one point returns, so a bad `connect` is refused there too.
         let connect = match p.get("connect").filter(|v| !v.is_null()) {
-            Some(cn) => {
-                let other = object_param(cn, "id", C)?.ok_or_else(|| bad(C, "connect needs id"))?;
-                if other == id {
-                    return Err(bad(C, "connect needs a path other than the one extended"));
-                }
-                let (opd, _) = path_of(&s.doc()?.doc, other)?;
-                let osi =
-                    opd.subpaths.iter().rposition(|s| !s.closed && !s.anchors.is_empty()).ok_or_else(|| bad(C, "connect path has no open end"))?;
-                let mut y = opd.subpaths[osi].clone();
-                let at_end = match str_param(cn, "end") {
-                    Some("start") => false,
-                    Some("end") => true,
-                    _ => return Err(bad(C, "connect end must be \"start\" or \"end\"")),
-                };
-                if at_end {
-                    y.reverse();
-                }
-                Some((other, osi, y, at_end))
-            }
+            Some(cn) => Some(connected(&s.doc()?.doc, id, cn)?),
             None => None,
         };
         if pts.len() < 2 {
@@ -626,11 +693,8 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             {
                 s.edit("Paintbrush", |d, sel| {
                     set_brush(d, target, name);
-                    if keep_selected {
-                        sel.set([id]);
-                    } else {
-                        sel.remove(id);
-                    }
+                    let key = sel.key_anchor.filter(|(key, _)| *key == id);
+                    select_continuation(sel, id, target, keep_selected, key);
                     Ok(())
                 })?;
             }
@@ -640,7 +704,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         // Paintbrush send it, by their Close Paths When Ends Are Within and Alt at the release.
         // Left out, an extending stroke that ends within four Fidelities of the path's other end
         // closes it: at least 6 pt and at most 400 pt, whatever the Fidelity it is fitted at.
-        let close_tol = (tol * 4.0).clamp(6.0, 400.0);
+        let close_tol = vectorcraft_tools::draw2::closing_reach(tol);
         let near_first = pts.last().is_some_and(|p| p.distance(first) <= close_tol);
         let wants_close = if p.get("closed").is_some_and(|v| !v.is_null()) { closed } else { near_first };
         let closing = connect.is_none() && sp.anchors.len() >= 2 && wants_close;
@@ -709,8 +773,24 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             let drawn = old.extended(old_len, &pen, drawn_len - old_len);
             if connect.is_some() { drawn.extended(drawn_len, &other, other_len) } else { drawn }
         });
-        s.edit(label, |d, sel| {
+        let continue_path = |d: &mut Document, sel: &mut Selection| {
             let reverse = at_start && !sp.closed;
+            // Resolve the key before removing the connected contour or resetting selection.
+            let joined_key = sel.key_anchor.and_then(|(key, (sub, i))| {
+                let mapped = if key == id {
+                    if sub != si {
+                        return Some((id, (sub, i)));
+                    }
+                    (i < pd.subpaths[si].anchors.len()).then(|| if at_start { pd.subpaths[si].anchors.len() - 1 - i } else { i })?
+                } else {
+                    let (other, osi, y, at_end) = connect.as_ref()?;
+                    if key != *other || sub != *osi || i >= y.anchors.len() {
+                        return None;
+                    }
+                    sp.anchors.len() - y.anchors.len() + if *at_end { y.anchors.len() - 1 - i } else { i }
+                };
+                Some((id, (si, if reverse { sp.anchors.len() - 1 - mapped } else { mapped })))
+            });
             if reverse {
                 sp.reverse();
             }
@@ -721,14 +801,25 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                     o.subpaths.remove(*osi);
                 }
                 if o.is_empty() {
+                    let holder = brush_target(d, *other);
                     d.remove(*other)?;
                     sel.remove(*other);
+                    // The path was the only one of its compound path.
+                    if holder != *other && d.node(holder).and_then(Node::children).is_some_and(|c| c.is_empty()) {
+                        d.remove(holder)?;
+                        sel.remove(holder);
+                    }
                 }
-                // Direct-selected anchors and segments of the subpaths after the one removed move
-                // down one; those of the one removed go, and a path left with no selected anchors
-                // is no longer selected.
+                // Direct-selected anchors and segments, and the key anchor, of the subpaths after the
+                // one removed move down one; those of the one removed go, and a path left with no
+                // selected anchors is no longer selected.
+                let moved = |(sub, i): (usize, usize)| match sub.cmp(osi) {
+                    std::cmp::Ordering::Less => Some((sub, i)),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some((sub - 1, i)),
+                };
                 let shift = |refs: &mut BTreeSet<(usize, usize)>| {
-                    *refs = refs.iter().filter(|r| r.0 != *osi).map(|&(sub, i)| if sub > *osi { (sub - 1, i) } else { (sub, i) }).collect();
+                    *refs = refs.iter().filter_map(|r| moved(*r)).collect();
                 };
                 if let Some(refs) = sel.anchors.get_mut(other) {
                     shift(refs);
@@ -736,6 +827,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                 if let Some(refs) = sel.segments.get_mut(other) {
                     shift(refs);
                 }
+                sel.renumber_key_anchor(*other, moved);
                 if sel.anchors.get(other).is_some_and(BTreeSet::is_empty) {
                     sel.remove(*other);
                 }
@@ -748,13 +840,10 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             if let Some(name) = brush_name {
                 set_brush(d, target, name);
             }
-            if keep_selected {
-                sel.set([id]);
-            } else {
-                sel.remove(id);
-            }
+            select_continuation(sel, id, target, keep_selected, joined_key);
             Ok(())
-        })?;
+        };
+        s.edit_with_unselected_geometry(label, continue_path, |()| (!keep_selected).then_some(id))?;
         return Ok(json!({ "id": id.0 }));
     }
     if let Some(rd) = p.get("redraw").filter(|v| !v.is_null()) {
@@ -778,7 +867,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             {
                 return Err(no_stroke(name));
             }
-            s.edit(label, |d, sel| {
+            let redraw = |d: &mut Document, sel: &mut Selection| {
                 *path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| bad(C, "no such subpath"))? = sp;
                 if let Some(name) = brush_name {
                     set_brush(d, whole, name);
@@ -789,14 +878,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                     sel.remove(whole);
                 }
                 Ok(())
-            })?;
+            };
+            s.edit_with_unselected_geometry(label, redraw, |()| (!keep_selected).then_some(whole))?;
             return Ok(json!({ "id": id.0 }));
         }
     }
-    if pts.len() < 2 {
-        return Err(bad(C, "need at least two points"));
-    }
-    let sp = stroke_subpath(&pts, fit_tol, closed);
+    let sp = match pts.as_slice() {
+        [at] if dot => SubPath::new(vec![Anchor::corner(*at), Anchor::corner(*at)], false),
+        _ if pts.len() < 2 => return Err(bad(C, "need at least two points")),
+        _ => stroke_subpath(&pts, fit_tol, closed),
+    };
     let fill = if filled { s.paint.fill.clone() } else { Paint::None };
     // A pencil path with a fill keeps a stroke of None (#1679); only one that would show nothing
     // gets black. A brush is its stroke.
@@ -805,11 +896,19 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     if let Some(st) = look.appearance.stroke_mut() {
         pen.write(st);
     }
+    if dot {
+        dot_strokes(&mut look.appearance.items);
+    }
     if let Some(name) = brush_name {
         if !can_brush(&look.appearance) {
             return Err(no_stroke(name));
         }
         if let Some(st) = look.appearance.stroke_mut() {
+            // A width profile set before the stroke had this brush leaves the brush its own size, as
+            // when the brush is applied to a path.
+            if st.brush.as_deref() != Some(name) {
+                st.brush_uses_width_profile = false;
+            }
             st.brush = Some(name.to_string());
         }
     }
@@ -829,15 +928,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
 
 // ---------- Blob Brush ----------
 
-/// Whether `n` is a path a Blob Brush stroke of `paint` can merge with: the same fill and no stroke.
-fn blob_match(n: &Node, paint: &Paint) -> bool {
-    matches!(n.kind, NodeKind::Path { guide: false, .. }) && n.appearance.fill_paint() == *paint && n.appearance.stroke_paint().is_none()
+/// Whether `n` is a path a Blob Brush stroke that looks like `look` can merge with: the same fill and
+/// no stroke.
+fn blob_match(n: &Node, look: &NewArt) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. }) && look.fills(n) && n.appearance.stroke_paint().is_none()
 }
 
-/// The paths of `touched` that a Blob Brush stroke of `paint` merges with: the topmost of them, and
+/// The paths of `touched` that a Blob Brush stroke with `look` merges with: the topmost of them, and
 /// the others in the same group or layer that are adjacent to it in stacking order, with no object
 /// between them other than a path of the same fill and no stroke.
-fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec<NodeId> {
+fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], look: &NewArt) -> Vec<NodeId> {
     let Some(top) = doc.paint_order(touched.iter().copied()).last().copied() else {
         return vec![];
     };
@@ -851,34 +951,62 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
     for n in siblings.iter().take(at).rev() {
         if touched.contains(&n.id) {
             out.push(n.id);
-        } else if !blob_match(n, paint) {
+        } else if !blob_match(n, look) {
             break;
         }
     }
     out
 }
 
-pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "path.blob";
-    let samples = samples_param(p, "points", C)?;
-    let size = ranged(p, "size", 10.0, SIZES, C)?;
-    let angle = number_or(p, "angle", 0.0, C)?;
-    if !(-180.0..=180.0).contains(&angle) {
-        return Err(bad(C, "`angle` must be from -180 to 180 degrees"));
+/// The paths of `ids` that a Blob Brush stroke with `look` over `region` merges with
+/// ([`adjacent_to_topmost`]), with their geometry and fill rules. A path among them that is too complex
+/// to intersect is an error.
+fn merge_targets(doc: &Document, ids: Vec<NodeId>, region: &PathData, look: &NewArt) -> Result<Vec<(NodeId, PathData, FillRule)>> {
+    let mut touched = vec![];
+    let mut complex = vec![];
+    for id in ids {
+        if !doc.node(id).is_some_and(|n| blob_match(n, look)) {
+            continue;
+        }
+        let (pd, rule) = path_of(doc, id)?;
+        if !pd.is_closed() {
+            continue;
+        }
+        match fills_part_of(&pd, rule, region) {
+            Ok(true) => touched.push((id, pd, rule)),
+            Ok(false) => {}
+            Err(e) => complex.push((id, e)),
+        }
     }
-    let roundness = number_or(p, "roundness", 100.0, C)?;
-    if !(0.0..=100.0).contains(&roundness) {
-        return Err(bad(C, "`roundness` must be from 0 to 100%"));
+    let candidates: Vec<NodeId> = touched.iter().map(|t| t.0).chain(complex.iter().map(|c| c.0)).collect();
+    let joining = adjacent_to_topmost(doc, &candidates, look);
+    if let Some((_, e)) = complex.into_iter().find(|c| joining.contains(&c.0)) {
+        return Err(e);
     }
-    // With `fidelity` (pt), the brush follows the stroke fitted by [`fit_freehand`], as a Pencil
-    // stroke is fitted. Without it, or when the fitted stroke has no length (a short stroke back to
-    // its start), the brush follows every point.
-    let fidelity = match p.get("fidelity") {
-        None | Some(Value::Null) => None,
-        Some(_) => Some(number_or(p, "fidelity", 0.0, C)?),
-    };
-    if fidelity.is_some_and(|f| !(vectorcraft_tools::draw2::MIN_FIDELITY..=100.0).contains(&f)) {
-        return Err(bad(C, "`fidelity` must be from 0.01 to 100 pt"));
+    touched.retain(|t| joining.contains(&t.0));
+    Ok(touched)
+}
+
+/// The area a Blob Brush stroke through `samples` paints with the tip `tip` (angle, roundness and
+/// size), which varies as `vary` says. With `fidelity`, the brush follows the stroke fitted to it.
+/// A value on Random is drawn once for the stroke, and one that follows something the pen did not
+/// give stays as it is.
+fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity: Option<f64>) -> Result<PathData> {
+    let pts: Vec<Point> = samples.iter().map(|s| s.pt).collect();
+    let tip = draw_random(tip, &mut vary, &pts);
+    let pen = PenRecord::of_samples(samples);
+    for (mode, variation) in &mut vary {
+        if pen.samples_of(*mode).is_empty() {
+            (*mode, *variation) = (Variation::Fixed, 0.0);
+        }
+    }
+    let [angle, roundness, size] = tip;
+    // Turning a round tip leaves it as it is.
+    if roundness >= 100.0 && vary[1].0 == Variation::Fixed {
+        vary[0] = (Variation::Fixed, 0.0);
+    }
+    if vectorcraft_tools::draw2::blob_paints_between_tips(vary.map(|(mode, _)| mode), roundness) {
+        return pen_blob_region(samples, &pts, PenTip { tip, vary, pen }, fidelity);
     }
     let tip = vectorcraft_tools::draw2::blob_tip(angle, roundness);
     let squash = tip.inverse();
@@ -894,13 +1022,17 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect()
     } else {
-        samples.clone()
+        samples.to_vec()
     };
-    let pressure = size_profile(p, &mapped_samples, C)?;
-    let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
+    let mut pressure = size_profile(vary[2], &mapped_samples);
+    if vary[2].0 == Variation::Pressure
+        && let Some(fidelity) = fidelity
+        && let Some((profile, _)) = &mut pressure
+        && let Some(smoothed) = smooth_blob_pressure(samples, &mapped_samples, fidelity)
+    {
+        *profile = smoothed;
+    }
     let mapped_pts: Vec<Point> = mapped_samples.into_iter().map(|s| s.pt).collect();
-    // The widest the brush gets: the area merges look in.
-    let reach = pressure.as_ref().map_or(size, |(_, v)| size + v);
     let spine = |tol: Option<f64>| {
         let path = match tol {
             Some(tol) => PathData::single(fit_freehand(&pts, tol, false)),
@@ -932,17 +1064,70 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
             fitted.unwrap_or_else(|| brush_region(&mapped_pts, size))
         }
     };
-    let region = if roundness < 100.0 { region.transformed(tip) } else { region };
+    Ok(if roundness < 100.0 { region.transformed(tip) } else { region })
+}
+
+/// [`blob_region`] for a tip whose shape or angle follows the pen. A stroke whose points all lie at
+/// one place paints one dab with its first readings, as a click does.
+fn pen_blob_region(samples: &[Sample], pts: &[Point], mut tip: PenTip, fidelity: Option<f64>) -> Result<PathData> {
+    if let Some(fidelity) = fidelity
+        && let Some(smoothed) = smooth_blob_pressure(samples, samples, fidelity)
+    {
+        tip.pen.pressure = Some(smoothed);
+    }
+    if pts.len() > 1 {
+        let fitted = fidelity.map(|tol| fit_freehand(pts, tol, false));
+        for spine in fitted.into_iter().chain([SubPath::polyline(pts, false)]) {
+            let region = tip.region(&PathData::single(spine))?;
+            if !region.is_empty() {
+                return Ok(region);
+            }
+        }
+    }
+    Ok(pts.first().map(|at| tip.dab(*at)).unwrap_or_default())
+}
+
+pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.blob";
+    let samples = samples_param(p, "points", C)?;
+    if samples.iter().any(|q| !within_input_bound(q.pt)) {
+        return Err(bad(C, "x and y must be finite"));
+    }
+    let size = ranged(p, "size", 10.0, SIZES, C)?;
+    let angle = number_or(p, "angle", 0.0, C)?;
+    if !(-180.0..=180.0).contains(&angle) {
+        return Err(bad(C, "`angle` must be from -180 to 180 degrees"));
+    }
+    let roundness = number_or(p, "roundness", 100.0, C)?;
+    if !(0.0..=100.0).contains(&roundness) {
+        return Err(bad(C, "`roundness` must be from 0 to 100%"));
+    }
+    // With `fidelity` (pt), the brush follows the stroke fitted by [`fit_freehand`], as a Pencil
+    // stroke is fitted. Without it, or when the fitted stroke has no length (a short stroke back to
+    // its start), the brush follows every point.
+    let fidelity = match p.get("fidelity") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(number_or(p, "fidelity", 0.0, C)?),
+    };
+    if fidelity.is_some_and(|f| !(vectorcraft_tools::draw2::MIN_FIDELITY..=100.0).contains(&f)) {
+        return Err(bad(C, "`fidelity` must be from 0.01 to 100 pt"));
+    }
+    let vary = tip_variations(p, C)?;
+    let region = blob_region(&samples, [angle, roundness, size], vary, fidelity)?;
+    let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
+    // The widest the brush gets: the area merges look in.
+    let reach = size + vary[2].1;
     if region.is_empty() {
         return Err(EngineError::Other("empty brush stroke".into()));
     }
-    let paint = if !s.paint.stroke.is_none() {
-        s.paint.stroke.clone()
+    let (from_fill, paint) = if !s.paint.stroke.is_none() {
+        (false, s.paint.stroke.clone())
     } else if !s.paint.fill.is_none() {
-        s.paint.fill.clone()
+        (true, s.paint.fill.clone())
     } else {
-        Paint::solid(Color::BLACK)
+        (true, Paint::solid(Color::BLACK))
     };
+    let look = NewArt::plain_fill(&s.paint, from_fill, paint, 1.0);
     let keep_selected = switch_or(p, "keepSelected", false, C)?;
     let only_selection = switch_or(p, "mergeOnlySelection", false, C)?;
     let merge = switch_or(p, "merge", true, C)?;
@@ -953,32 +1138,25 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         let from = if only_selection { &st.selection } else { &all };
         // A fitted stroke can curve outside the points' bounds, so the area also takes in the shape.
         let area = region.control_bounds().map_or_else(|| poly_bounds(&pts, reach), |b| b.union(poly_bounds(&pts, reach)));
-        for id in target_paths(&st.doc, from, area) {
-            let Some(n) = st.doc.node(id) else { continue };
-            if !blob_match(n, &paint) {
-                continue;
-            }
-            let (pd, rule) = path_of(&st.doc, id)?;
-            if pd.is_closed() && po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) > 1e-6 {
-                merge_ids.push((id, pd, rule));
-            }
-        }
-        let joining = adjacent_to_topmost(&st.doc, &merge_ids.iter().map(|m| m.0).collect::<Vec<_>>(), &paint);
-        merge_ids.retain(|m| joining.contains(&m.0));
+        merge_ids = merge_targets(&st.doc, target_paths(st, from, area), &region, &look)?;
     }
-    let ap = NewArt::plain(Appearance::basic(paint, Paint::None, 1.0));
     if merge_ids.is_empty() {
-        return insert_look(s, "Blob Brush", path_kind(region), ap, None, keep_selected);
+        return insert_look(s, "Blob Brush", path_kind(region), look, None, keep_selected);
     }
     let mut inputs: Vec<(&PathData, FillRule)> = vec![(&region, FillRule::NonZero)];
     inputs.extend(merge_ids.iter().map(|(_, pd, r)| (pd, *r)));
     let merged = po::try_unite_all(&inputs).map_err(|e| EngineError::Other(e.to_string()))?;
     let Some(keep) = st.doc.paint_order(merge_ids.iter().map(|m| m.0)).last().copied() else {
-        return insert_look(s, "Blob Brush", path_kind(region), ap, None, keep_selected);
+        return insert_look(s, "Blob Brush", path_kind(region), look, None, keep_selected);
     };
     let others: Vec<NodeId> = merge_ids.iter().map(|m| m.0).filter(|id| *id != keep).collect();
-    s.edit("Blob Brush", |d, sel| {
+    // The matching objects of a Global Edit keep their own paints.
+    let refit = !crate::cmd::globaledit::shares_paints(st, keep, keep_selected);
+    let grow = |d: &mut Document, sel: &mut Selection| {
         *path_mut(d, keep)? = merged;
+        if refit && let Some(n) = d.node_mut(keep) {
+            look.fit_fill(n);
+        }
         remove_each(d, &others)?;
         if keep_selected {
             sel.set([keep]);
@@ -986,7 +1164,8 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
             sel.remove(keep);
         }
         Ok(())
-    })?;
+    };
+    s.edit_with_unselected_geometry("Blob Brush", grow, |()| (!keep_selected).then_some(keep))?;
     Ok(json!({ "id": keep.0 }))
 }
 

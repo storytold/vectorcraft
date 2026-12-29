@@ -6,6 +6,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_doc::placed_document::PlacedFiles;
 use vectorcraft_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;
@@ -58,10 +59,25 @@ pub fn pages(doc: &Document) -> Result<Vec<TilingPage>> {
     pages_with(doc, &json!({}))
 }
 
+/// The full placed-file reads held for the layers that print, without loading files or the PPD.
+pub fn held_reads(doc: &Document) -> Vec<u64> {
+    if doc.images.is_empty() {
+        return Vec::new();
+    }
+    let Ok(set) = settings("print.tiling", doc, &json!({})) else {
+        return Vec::new();
+    };
+    let mut selected = doc.clone();
+    vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
+    vectorcraft_brush::scope_placed_brushes(&mut selected);
+    selected.placed_swatches(PlacedFiles::Read).read
+}
+
 fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
     const C: &str = "print.tiling";
-    let set = settings(C, doc, p)?;
-    let pv = vectorcraft_pdf::preview(doc, &set).map_err(|e| pdf_error(C, e))?;
+    let (set, _) = super::print::laid_out(C, settings(C, doc, p)?)?;
+    let filled = doc.with_artboard_fills(0..doc.artboards.len());
+    let pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(C, e))?;
     Ok(vectorcraft_pdf::tiling(&pv, &set))
 }
 
@@ -93,7 +109,8 @@ fn set_origin(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let at = point(p, "origin").filter(|q| q.x.is_finite() && q.y.is_finite());
         let at = at.ok_or_else(|| bad(SET, "give origin: [x, y], or reset: true"))?;
-        let regions = vectorcraft_pdf::print_regions(doc, &set).map_err(|e| pdf_error(SET, e))?;
+        let filled = doc.with_artboard_fills(0..doc.artboards.len());
+        let regions = vectorcraft_pdf::print_regions(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(SET, e))?;
         let picked = match p.get("artboard").filter(|v| !v.is_null()) {
             Some(v) => {
                 let i = v.as_u64().map(index).ok_or_else(|| bad(SET, "artboard must be a 0-based index"))?;
