@@ -387,7 +387,8 @@ fn first_text_with_shortcut(command: &str, keys: &str, events: Vec<egui::Event>)
 #[test]
 fn the_first_text_after_a_shortcut_that_takes_the_keys_leaves_the_type() {
     use egui::{Key, Modifiers};
-    let opens: [(&str, fn(&VectorcraftApp) -> bool); _] = [
+    type IsOpen = fn(&VectorcraftApp) -> bool;
+    let opens: [(&str, IsOpen); _] = [
         ("help.commandPalette", |app| app.ui.palette_open),
         ("app.home", |app| app.ui.home.is_some()),
         ("help.about", VectorcraftApp::modal_pending),
