@@ -4013,20 +4013,16 @@ const KEPT_NOT_SHOWN: &str = "the CMYK profile the image embeds was kept, and it
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
 /// convert keeps showing its inks through the working CMYK profile, or the one the document is
 /// assigned, with a note saying so → the notes, each once. Under other policies the images are left as
-/// they are, and so are those of a document that opens in CMYK mode, which shows every image's inks
-/// through its own profile, with a note when the answer to the file's question keeps their profile.
+/// they are ([`ImagePolicies::open`] sets those it could not convert), and so are those of a document
+/// that opens in CMYK mode, which shows every image's inks through its own profile, with a note when
+/// the answer to the file's question keeps their profile.
 fn show_embedded_cmyk_profiles(policies: &ImagePolicies, d: &mut Document) -> Vec<String> {
     if !policies.own_profiles() {
         let chosen = policies.keeps_cmyk_profiles() && policies.chosen(true);
         let kept = chosen && d.images.values().any(|blob| blob.cmyk_icc_profile().is_some());
         return if kept { vec![KEPT_NOT_SHOWN.to_owned()] } else { Vec::new() };
     }
-    let other = if d.color_profiles.cmyk.is_some() { super::imagepolicy::DOCUMENT_PROFILE } else { "working CMYK profile" };
-    let (keys, notes) = super::imagepolicy::shown_through_own_profile(other, &d.images);
-    if !keys.is_empty() {
-        d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
-    }
-    notes
+    super::imagepolicy::show_opened_through_own_profile(d, |_, _| true)
 }
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents

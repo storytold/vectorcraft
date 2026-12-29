@@ -2309,9 +2309,9 @@ pub(crate) struct ShownInks {
 }
 
 impl ShownInks {
-    /// As an image that `policies` take into a document shows them.
+    /// As a linked image that `policies` take into a document shows them.
     pub(crate) fn taken_in(policies: &fileio::ImagePolicies) -> Self {
-        Self { through: policies.color_settings().clone(), own: policies.own_profiles() }
+        Self { through: policies.color_settings().clone(), own: policies.linked_own_profiles() }
     }
 
     /// As an image object of `d` shows them, `own` its choice
@@ -3155,7 +3155,7 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
 /// Replace image `id` with the raster at `path`, keeping the object's bounds (what an image
 /// variable does on `dataset.select`). The file is linked; a missing or unreadable path is an
 /// error so the dataset application can skip that binding. `notes` gets the file whose embedded
-/// CMYK profile can't be used ([`fileio::ImagePolicies::choose_shown_profile`]), or which leaves off
+/// CMYK profile can't be used ([`fileio::ImagePolicies::choose_linked_profile`]), or which leaves off
 /// the image's color or see-through white ([`LinkColors::loss`]).
 pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_path: Option<&str>, notes: &mut ProfileNotes) -> Result<()> {
     // A path stored in the document (a data set's value) is followed as its other stored paths
@@ -3165,7 +3165,7 @@ pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_
     let bytes = fileio::share_file(read_file(&path)?);
     let policies = fileio::ImagePolicies::of(d);
     let mut img = linked_image(&bytes, Some(&path), Some(&ShownInks::taken_in(&policies)))?;
-    let note = policies.choose_shown_profile(&mut img);
+    let note = policies.choose_linked_profile(&mut img);
     let note = note.or_else(|| LinkColors::of(&img, &spot_names(d)).first_loss(d, &[id]).map(str::to_owned));
     install(d, &[id], (link_info(&path, &bytes), img), Some(Preserve::Bounds), None)?;
     if let Some(note) = note {
@@ -3175,7 +3175,7 @@ pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_
 }
 
 /// The image files a command read, each once, with a note about an embedded CMYK profile
-/// ([`fileio::ImagePolicies::choose_shown_profile`]) or color left off ([`LinkColors::loss`]).
+/// ([`fileio::ImagePolicies::choose_linked_profile`]) or color left off ([`LinkColors::loss`]).
 #[derive(Default)]
 pub(crate) struct ProfileNotes {
     /// Each file's path and note.
@@ -5360,7 +5360,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 bad(C, format!("{path}: {e}"))
             })?;
-            let note = policies.choose_shown_profile(&mut img);
+            let note = policies.choose_linked_profile(&mut img);
             if let Some(note) = note.filter(|note| fileio::keep_policy_note(note, img.note.as_slice())) {
                 profile_notes.add(&path, note);
             }
@@ -6227,6 +6227,12 @@ impl EmbedJob {
         &self.name
     }
 
+    /// Whether Color Settings' policies can change the colors of the images. Otherwise the job only
+    /// reads their files.
+    pub fn converts(&self) -> bool {
+        !self.policies.keep_all()
+    }
+
     /// Read the files and convert the images. A file that can't be read is left for the command to
     /// report.
     pub fn read(self) -> Result<EmbedRead> {
@@ -7051,12 +7057,13 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 
 impl Session {
     /// What reads and converts the images `links.embed` with `p` embeds in the active document ahead
-    /// of the command, on any thread. `None` when Color Settings' policies change none of them, and
-    /// when the command would refuse `p`: it then runs at once.
+    /// of the command, on any thread. `None` when each of them shows its file's own pixels and Color
+    /// Settings' policies change none, and when the command would refuse `p`: it then runs at once.
     pub fn prepare_embed(&self, p: &Value) -> Option<EmbedJob> {
         let st = self.active()?;
         let policies = fileio::ImagePolicies::of(&st.doc);
-        if policies.keep_all() {
+        // Every image shows its file's own pixels, which the policies keep.
+        if policies.keep_all() && !st.doc.images.values().any(ImageBlob::is_proxy) {
             return None;
         }
         let doc = with_brush_art(&st.doc);

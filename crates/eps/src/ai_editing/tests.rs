@@ -310,7 +310,7 @@ fn images_are_converted_to_the_documents_own_profile() {
 }
 
 /// An image tagged with another profile is written in the colors it shows, and its tints as an ink
-/// come from the numbers it stores: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is
+/// come from those colors too: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is
 /// sRGB 128. In a document in ProPhoto RGB its own numbers are written.
 #[test]
 fn tagged_images_are_written_in_the_colors_they_show() {
@@ -335,7 +335,7 @@ fn tagged_images_are_written_in_the_colors_they_show() {
     };
     assert!(gray_of(None, false).abs_diff(128) <= 1, "{}", gray_of(None, false));
     assert_eq!(gray_of(Some(PROPHOTO_RGB), false), 109);
-    assert_eq!(gray_of(None, true), 255 - 109, "the tint of the stored number");
+    assert!(gray_of(None, true).abs_diff(255 - 128) <= 1, "{}", gray_of(None, true));
 }
 
 /// `doc` written, then read back from the private data alone.
@@ -8801,6 +8801,29 @@ fn a_colorized_image_keeps_its_spot_ink() {
     assert_eq!((s.as_str(), pixels), (vectorcraft_color::swatch::REGISTRATION, vec![0, 128, 255]));
 }
 
+/// The tints of a colorized image are those of the sRGB colors that the profile its file embeds gives:
+/// a ProPhoto gray of 109 is the sRGB gray 128, also where ProPhoto is the document's own RGB space.
+#[test]
+fn a_colorized_image_is_written_in_the_tints_its_embedded_profile_gives() {
+    use vectorcraft_color::cms::{PROPHOTO_RGB, SRGB};
+
+    for (own, profile, want) in [(None, SRGB, 109u8), (Some(PROPHOTO_RGB), SRGB, 128), (Some(PROPHOTO_RGB), PROPHOTO_RGB, 128)] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(Color::rgb(0.835, 0.0, 0.078)), global: true, spot: true });
+        let mut im = image_node(&mut doc, ImageBlob::png(plain_png([109; 3], own)), (3, 2), Affine::scale(10.0), None);
+        let ink = Paint::Solid { color: Color::rgb(0.835, 0.0, 0.078), swatch: Some("Red Ink".into()), tint: 1.0 };
+        im.extras_mut().colorize = Some(Box::new(ink));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let out = tagged_rgb(&mut doc, profile, |doc| export_ai_editing(doc, &opts()).unwrap());
+        let samples = samples_of(&out.program, 6);
+        assert_eq!(samples.len(), 1, "{own:?} in {profile}");
+        // The samples are written as the ink's tints: 255 is all of it.
+        let far = samples[0].iter().find(|tint| tint.abs_diff(255 - want) > 1);
+        assert_eq!(far, None, "{own:?} in {profile}: {samples:?} for the gray {want}");
+    }
+}
+
 /// A black-and-white image colorized with a process or global color is written as an image mask with
 /// that color as the fill before it: 1 bit a pixel, 0 where the color paints, each row padded to a
 /// whole byte. It reads back colorized with the same pixels, its overprint, name and opacity mask
@@ -9676,6 +9699,42 @@ fn a_linked_image_in_the_documents_rgb_profile_has_an_srgb_preview() {
         let (back, notes) = open(&enveloped);
         let art = back.layers[0].children().unwrap();
         assert!(art.len() == 1 && matches!(art[0].kind, NodeKind::Envelope { .. }), "{what}: {art:#?} {notes:?}");
+    }
+}
+
+/// The preview of a linked CMYK image that shows its inks through the profile its file embeds has the
+/// colors that profile gives them. Another one, and every one in a CMYK document, has those of the
+/// document's profile.
+#[test]
+fn a_linked_cmyk_image_has_a_preview_in_the_colors_it_shows() {
+    use vectorcraft_color::cms::{self, FOGRA52_CMYK};
+    use vectorcraft_doc::ColorMode;
+
+    let icc = cms::icc_bytes(FOGRA52_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(3, 2, [0, 255, 0, 0].repeat(6)).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+    let context = cms::for_document(None, None);
+    let through = |cms: &cms::Cms| cms.cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let (own, plain) = (through(&context.with_cmyk_icc(&icc).unwrap()), through(&context));
+    assert!(own.iter().zip(plain).any(|(a, b)| a.abs_diff(b) > 10), "the profiles differ: {own:?} and {plain:?}");
+    let cases = [(ColorMode::Rgb, true, own), (ColorMode::Rgb, false, plain), (ColorMode::Cmyk, true, plain)];
+    for (mode, embedded_profile, want) in cases {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.color_mode = mode;
+        let link = vectorcraft_doc::LinkInfo::new("/Users/someone/Job/magenta.tif");
+        let mut n = image_node(&mut doc, blob.clone(), (3, 2), Affine::scale(10.0), Some(link));
+        n.extras_mut().embedded_profile = embedded_profile;
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let p = cms::with_active(context.clone(), || private_data(&doc, &opts()).unwrap().0);
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        let art = back.layers[0].children().unwrap();
+        let NodeKind::Image(im) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+        let file = craft_image_codecs::decode(&back.images[&im.key].bytes).unwrap();
+        let what = format!("{mode:?}, its own profile {embedded_profile}");
+        assert!(im.link.is_some(), "{what}");
+        let near = [0, 1, 2].map(|i| file.data()[i].abs_diff(want[i]) <= 2);
+        assert_eq!(near, [true; 3], "{what}: {:?}, not {want:?}", &file.data()[..3]);
     }
 }
 

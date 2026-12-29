@@ -5066,7 +5066,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   link updates name each linked file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
   as an RGB profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and
   `preserveNumbers`, whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
-  can't be used, an RGB one in a CMYK TIFF included. A CMYK image with transparency becomes RGB when it is read (below): it keeps
+  can't be used, an RGB one in a CMYK TIFF included. A linked image keeps its inks: under `convert` an RGB document shows
+  them through the profile its file embeds, as under `preserveEmbedded`, until `links.embed` converts them. A CMYK image with transparency becomes RGB when it is read (below): it keeps
   neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
   image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
@@ -5184,8 +5185,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   the SDR range. The policies leave all the images stored without a profile as they are, and also the images inside a
   vector file or a Word document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
-  keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
-  in force, also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
+  keeps its file's pixels: `links.embed` applies the policy in force, and `file.place` warns when that can change the colors
+  the image shows. The policy applies also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
   color without being it can show after the conversion. In a CMYK document's normal view, with or
   without transparency, ink composition uses the active CMYK profile, or the proof profile when proofing preserves
   numbers, instead of the image's embedded profile.

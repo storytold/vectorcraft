@@ -238,6 +238,39 @@ fn images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedde
     assert!(app.placing.pending.is_empty() && state(&app) != before, "automation embeds at once");
 }
 
+/// Embed Image reads the file of an image that shows its saved preview off the UI thread, also under
+/// policies that change no image. The progress window says that the file is read.
+#[test]
+fn a_file_is_read_off_the_ui_thread_to_embed_an_image_that_shows_its_preview() {
+    if !crate::testing::in_own_process("placing::tests::a_file_is_read_off_the_ui_thread_to_embed_an_image_that_shows_its_preview") {
+        return;
+    }
+    // Larger than a preview, so that the document saves one.
+    let png = picture(craft_image_codecs::Format::Png, 300, 20);
+    let path = saved("embed-preview", "red.png", &png);
+    let document = std::path::Path::new(&path).with_file_name("linked.vectorcraft").to_string_lossy().into_owned();
+    let mut placing = app(true);
+    placing.run("edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded"})).unwrap();
+    let id = placing.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    placing.session.execute("file.saveAs", &json!({"path": document})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let mut app = app(true);
+    app.session.execute("document.open", &json!({"path": document})).unwrap();
+    saved("embed-preview", "red.png", &png);
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    let shown = super::shown(&app).unwrap();
+    assert_eq!((shown.title.as_str(), shown.step.as_str()), ("Embedding red.png…", "Reading the file…"));
+    wait(&mut app);
+    std::fs::remove_file(&path).unwrap();
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+    let doc = &app.session.doc().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("an image") };
+    assert!(im.link.is_none() && *doc.images[&im.key].bytes == png, "embedded from what was read");
+}
+
 /// An image relinked while its colors convert keeps its new link, also to a file of the same name and
 /// content, or at the same path with other content. The others are embedded.
 #[test]

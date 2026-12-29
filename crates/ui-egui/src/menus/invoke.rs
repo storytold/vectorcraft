@@ -211,7 +211,8 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         crate::addons::packaging::check(app, p);
         return;
     }
-    // Embed Image converts the images Color Settings' policies change off the UI thread.
+    // Embed Image reads the files it needs, and converts the images Color Settings' policies change, off
+    // the UI thread.
     if id == "links.embed" {
         crate::panels::links::embed_from_menu(app, p);
         return;

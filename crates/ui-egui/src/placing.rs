@@ -5,8 +5,9 @@
 //! step, selection and errors. The files the Place dialog loads the place cursor with are read, and
 //! their thumbnails made, the same way, and so is the file each click or drag of the place cursor
 //! places. A Paste the user gives decodes another app's bitmap on the same thread, and runs once it
-//! is decoded ([`adopt_for_paste`]). Embed Image and Break Link convert the images Color Settings'
-//! policies change on it too, and run once they are converted ([`embed`]). Files are read and placed
+//! is decoded ([`adopt_for_paste`]). Embed Image and Break Link read the files of images that show their
+//! preview, and convert the images Color Settings' policies change, on it too, and run once that is done
+//! ([`embed`]). Files are read and placed
 //! in the order they were started. `file.place`, `file.place.queue`, `links.embed` and `edit.paste*`
 //! from MCP and scripts run at once, and so does every place, paste and embed on wasm (no threads),
 //! with `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread`
@@ -203,6 +204,8 @@ pub struct Pending {
     pub(crate) paste: bool,
     /// Whether it is the images Embed Image or Break Link embeds ([`embed`]).
     embed: bool,
+    /// Whether Color Settings' policies can change the colors of those images.
+    converts: bool,
     /// The number of the paste's chain ([`Placing::chains`]).
     chain: Option<u64>,
     done: Receiver<Result<Read, String>>,
@@ -520,10 +523,11 @@ pub fn start_queue(app: &mut VectorcraftApp, p: &Value, asks: bool) -> Result<Va
 }
 
 /// Runs `run`, which embeds the images `p` (the params of `links.embed`) names, with the params to
-/// embed them with. Where placed files are read off the UI thread ([`available`]), the images Color
-/// Settings' policies change are read and converted there first, and `run` then runs in the document
-/// they were embedded in, for the same objects ([`vectorcraft_engine::Session::prepare_embed`])
-/// → `{background: true, status}` then, and null when it ran at once.
+/// embed them with. Where placed files are read off the UI thread ([`available`]), the files of images
+/// that show their preview are read there first, and the images Color Settings' policies change are
+/// converted there. `run` then runs in the document they were embedded in, for the same objects
+/// ([`vectorcraft_engine::Session::prepare_embed`]) → `{background: true, status}` then, and null when
+/// it ran at once.
 pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut VectorcraftApp, Value) + Send + 'static) -> Value {
     if !available(app) {
         run(app, p);
@@ -537,7 +541,7 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
         return Value::Null;
     };
     let (name, ids, links) = (job.name().to_string(), job.ids(), job.links().clone());
-    let label = format!("Embedding {name}");
+    let (label, converts) = (format!("Embedding {name}"), job.converts());
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
         // While `p` still names the same objects with the same links, a recorded action takes the
@@ -557,7 +561,7 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
     match spawn_labeled(app, name, label, false, None, read) {
         Ok(reply) => {
             if let Some(started) = app.placing.pending.last_mut() {
-                started.embed = true;
+                (started.embed, started.converts) = (true, converts);
             }
             reply
         }
@@ -694,6 +698,7 @@ fn spawn_labeled(
         dropped,
         paste: chain.is_some(),
         embed: false,
+        converts: false,
         chain,
         done,
         ready: None,
@@ -1353,6 +1358,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         dropped: false,
         paste: true,
         embed: false,
+        converts: false,
         chain: Some(chain),
         done: channel().1,
         ready: Some(Ok(Read::Answered(Box::new(AnsweredPaste { waiting, report: Default::default(), question, answer })))),
@@ -1533,7 +1539,11 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let more = waiting.len() - 1;
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(&first.label)),
-        step: if first.embed { tl!("Converting colors…").to_string() } else { crate::opening::reading_step(first.fonts.load(Ordering::Acquire)) },
+        step: if first.converts {
+            tl!("Converting colors…").to_string()
+        } else {
+            crate::opening::reading_step(first.fonts.load(Ordering::Acquire))
+        },
         fraction: None,
         counts: None,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
