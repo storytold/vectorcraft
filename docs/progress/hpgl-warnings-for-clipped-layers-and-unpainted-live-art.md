@@ -1,0 +1,1 @@
+HP-GL export names art under the clipping mask of a layer as art off the artboard when the mask lies off it, as it does for a clip group. A blend, envelope, repeat or intertwined object off the artboard is no longer named when nothing in it has a paint. Tests: `crates/cad/src/hpgl/write/tests.rs`. Headline numbers unchanged.

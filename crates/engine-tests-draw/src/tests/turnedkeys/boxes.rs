@@ -18,7 +18,7 @@ fn select(s: &mut Session, ids: &[NodeId]) {
 /// A blend whose last key, a group drawn a quarter turn round (250, 250), holds a 100 pt square,
 /// which keeps the key's center in place, and a bar stored at (255, 245)–(285, 255) and drawn at
 /// (245, 255)–(255, 285). Returns the group, the square and the bar.
-fn quarter_turned_group(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+pub(super) fn quarter_turned_group(s: &mut Session) -> (NodeId, NodeId, NodeId) {
     let a = rect(s, (50.0, 50.0), (20.0, 20.0));
     let square = rect(s, (250.0, 250.0), (100.0, 100.0));
     let bar = rect(s, (270.0, 250.0), (30.0, 10.0));

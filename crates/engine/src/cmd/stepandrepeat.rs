@@ -618,7 +618,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.saturating_mul(cols) > MAX_CELLS {
         return Err(bad(CMD, format!("more than {MAX_CELLS} copies")));
     }
-    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &roots)?, ..Scaling::default() };
+    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &roots)?, ..Scaling::default() }.for_edit();
     if bridges.is_none() && cut_output.is_none() && rows == 1 && cols == 1 && origin == Vec2::ZERO && roots.len() == 1 {
         let selection = &s.doc()?.selection;
         let mut next_selection = selection.clone();

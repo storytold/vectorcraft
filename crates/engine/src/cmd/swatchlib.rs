@@ -11,15 +11,19 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use vectorcraft_color::cms::with_active;
+use vectorcraft_color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES, builtin_library};
 use vectorcraft_color::palette_io::{self, PaletteFormat};
 use vectorcraft_color::recolor::Palette;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatches};
+use vectorcraft_color::{GradientStop, Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatches};
+use vectorcraft_doc::inks;
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::source::Source;
 
 use super::clipboard::resources::{Imported, SwatchIndex, SwatchPlace, numbered_name};
+use super::colormgmt::doc_cms;
 use super::fileio::{self, create_dir, extension, read_file, write_file, write_new_file};
 use super::menucmds::squash;
 use super::package::free_name;
@@ -71,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Swatch Library…",
             ["Window", "Swatches"],
             None,
-            "{path?, format?: \"vcswatches\" (lossless JSON: colour models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root) (default: the path's extension, else vcswatches), names?: [swatch or colour group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count}, or {dataBase64, format, count} for ase",
+            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count}, or {dataBase64, format, count} for ase",
             has_doc,
             save
         ),
@@ -907,6 +911,34 @@ fn document_library(d: &vectorcraft_doc::Document, names: &[String], name: Strin
     Ok(SwatchLibrary { name, swatches, groups })
 }
 
+/// Give the swatches of `lib`, taken from document `d`, the colors `d` shows, for a file of a
+/// `format` that holds only the colors on screen: a gradient with two spot inks printed over each
+/// other ([`inks::shown_gradient`]), in at most [`MAX_SPREAD_STOPS`] stops or as many as it has of
+/// its own, and a spot color as its linked art shows it
+/// ([`vectorcraft_doc::Document::linked_color`]).
+fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: PaletteFormat) {
+    let swatches = lib.swatches.iter_mut().chain(lib.groups.iter_mut().flat_map(|g| &mut g.swatches));
+    for w in swatches.filter(|w| format.holds(&w.paint)) {
+        match &mut w.paint {
+            Paint::Solid { color, swatch: None, .. } => *color = d.linked_color(*color, w.spot),
+            Paint::Gradient(g) => {
+                if let Some(mut shown) = inks::shown_gradient(d, &g.gradient) {
+                    // Fit the expanded stops in display RGB to match browser interpolation.
+                    let curve = shown.without_links().expanded_stops().into_iter();
+                    shown.stops = curve
+                        .map(|(offset, color, opacity)| GradientStop {
+                            opacity,
+                            ..GradientStop::new(offset, Color::from_display_rgb(color.to_rgb()))
+                        })
+                        .collect();
+                    g.gradient = shown.fitted(MAX_SPREAD_STOPS.max(g.gradient.stops.len())).into_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.save";
     let path = text_param(p, "path", C)?;
@@ -917,8 +949,15 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let names = names_param(p, C)?;
     let st = s.doc()?;
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = document_library(&st.doc, &names, name, false, C)?;
-    let bytes = palette_io::write(&lib, format).map_err(|e| bad(C, e))?;
+    let mut lib = document_library(&st.doc, &names, name, false, C)?;
+    // The colors on screen are those of the document's own profiles.
+    let bytes = with_active(doc_cms(&st.doc), || {
+        if matches!(format, PaletteFormat::Gpl | PaletteFormat::Css) {
+            show_colors(&st.doc, &mut lib, format);
+        }
+        palette_io::write(&lib, format)
+    })
+    .map_err(|e| bad(C, e))?;
     let data = if format.binary() { FileData::Binary(bytes) } else { FileData::Text(String::from_utf8_lossy(&bytes).into_owned()) };
     let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count()});
     s.swatch_libraries.write(p, &lib.name, format.id(), data, &mut out, C)?;
