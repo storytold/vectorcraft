@@ -2981,7 +2981,7 @@ fn quoted(app: &mut App, quote: char) {
 /// declaration of a test file and a module that is not only for tests.
 #[test]
 fn message_scan_skips_test_modules_with_any_test_cfg() {
-    let code = "fn a() {}\n#[cfg(test)]\nmod tests_x;\n#[cfg(any(test, feature = \"x\"))]\nmod extra {}\nfn b() {}\n";
+    let code = "fn a() {}\n#[cfg(test)]\nmod tests_x;\n#[cfg(any(test, feature = \"x\"))]\nmod extra {}\n// #[cfg(test)] mod t {}\nfn b() -> &'static str { \"#[cfg(test)] mod t {}\" }\n";
     for module in ["#[cfg(test)]\nmod tests {", "#[cfg(all(test, not(target_arch = \"wasm32\")))]\nmod tests {", "#[cfg(all( test , unix))] mod t {"]
     {
         // The braces and quotes in the literals and the comments of a module do not end it.
@@ -3705,8 +3705,10 @@ fn without_test_modules(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut kept = 0;
     for (at, m) in text.match_indices("#[cfg(") {
-        // An attribute in a module that is left out already.
-        if at < kept {
+        // Only an attribute at the start of its line counts, not one in a comment or a literal, and not one in a module
+        // that is left out already.
+        let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+        if at < kept || !line.trim_start().is_empty() {
             continue;
         }
         let rest = &text[at + m.len()..];
