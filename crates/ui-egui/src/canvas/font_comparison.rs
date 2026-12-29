@@ -367,12 +367,12 @@ impl<'a> Pictures<'a> {
 }
 
 impl ThumbSource<PictureKey> for Pictures<'_> {
-    /// A copy never changes: its picture does with the view, the color settings, the monitor's profile,
-    /// stroke trimming and the text layout inputs.
+    /// A copy never changes: its picture does with the view, the color settings, the installed plug-ins, the monitor's
+    /// profile, stroke trimming and the text layout inputs.
     fn revision(&self, _: &PictureKey, _: &ThumbRequest) -> Revision {
         let view = self.linear.as_coeffs().map(f64::to_bits);
-        let color = (vectorcraft_render::color_settings_key(&self.cms), self.display_key);
-        Revision::of(&(view, color, self.trim, vectorcraft_text::layout_inputs()))
+        let drawn = (crate::panels::picture_key_of(&self.cms), self.display_key);
+        Revision::of(&(view, drawn, self.trim, vectorcraft_text::layout_inputs()))
     }
 
     fn render(&self, key: &PictureKey, request: &ThumbRequest) -> ThumbRender {

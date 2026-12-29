@@ -357,7 +357,7 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let px = ((w * ui.ctx().pixels_per_point() * 4.0).ceil().max(1.0) as u32).next_power_of_two().min(most);
     let mut drawn = drawn.borrow_mut();
     let Drawn { key, tex } = &mut *drawn;
-    let k: Key = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let k: Key = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::picture_key(), vectorcraft_text::layout_inputs());
     let kept = crate::ink_retry::KeptPicture::new(ui.ctx(), "flattener-preview", (k.0, h.label(), k.2, k.3, k.4, k.5, k.6));
     let k = (k, kept.tries());
     if *key != Some(k) || tex.is_none() {
@@ -566,6 +566,30 @@ mod tests {
         app.run(SHOW_OPTIONS, json!({})).unwrap();
         assert!(!app.ui.flattener_preview.show_options);
         assert_eq!(state(&app), Some(CommandState::new().title(tl!("Show Options"))));
+    }
+
+    /// The art of the snapshot can hold plug-in effects, so the preview is drawn again when a plug-in is installed or
+    /// removed, and not between frames with the same plug-ins.
+    #[test]
+    fn a_plugin_installed_or_removed_draws_the_preview_again() {
+        use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+
+        let _steady = steady_plugins();
+        let mut app = app();
+        let mut drawn = || {
+            frame(&mut app);
+            let held = app.flattener_preview.drawn.borrow();
+            held.key.as_ref().map(|(key, _)| key.5).expect("the preview is drawn")
+        };
+        let before = drawn();
+        assert_eq!(drawn(), before, "the same plug-ins keep the preview");
+        let id = "test.ui.flattener.preview";
+        let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+        registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+        let installed = drawn();
+        assert!(registry::remove(id));
+        assert_ne!(installed, before, "a plug-in was installed");
+        assert_ne!(drawn(), installed, "the plug-in was removed");
     }
 
     #[test]

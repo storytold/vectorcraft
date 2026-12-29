@@ -85,8 +85,13 @@ pub fn color_key() -> u64 {
 /// What pictures of art show besides the document: [`color_key`] and the installed plug-ins, whose effects the art can
 /// hold.
 pub fn picture_key() -> u64 {
+    picture_key_of(&vectorcraft_color::cms::active())
+}
+
+/// [`picture_key`] for a picture that is drawn with the color conversions `cms`, such as those of its own document.
+pub fn picture_key_of(cms: &vectorcraft_color::cms::Cms) -> u64 {
     let mut h = DefaultHasher::new();
-    (color_key(), vectorcraft_plugins::registry::revision()).hash(&mut h);
+    (vectorcraft_render::color_settings_key(cms), vectorcraft_plugins::registry::revision()).hash(&mut h);
     h.finish()
 }
 

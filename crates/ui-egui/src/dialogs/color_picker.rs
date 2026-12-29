@@ -1415,7 +1415,7 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
             app.color_dialogs.bound.push(Bound { id, owner, profiles, opening: Some(opening.serial) });
         }
     }
-    let color_key = color_key();
+    let active_color_key = color_key();
     let working_color_key = vectorcraft_render::color_settings_key(&cms::working());
     let active = app.session.active();
     let find_owner = |uid| app.session.documents().iter().find(|st| st.uid == uid);
@@ -1432,7 +1432,16 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
                 let cmyk = deciding.is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
                 let assigned_profiles = deciding.map(|st| st.doc.color_profiles.clone());
                 let export_cmyk = export_cmyk(h, opening.id);
-                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, export_cmyk, assigned_profiles, color_key, working_color_key }
+                DrawnRowsKey {
+                    serial: opening.serial,
+                    owner,
+                    owner_is_active,
+                    cmyk,
+                    export_cmyk,
+                    assigned_profiles,
+                    color_key: active_color_key,
+                    working_color_key,
+                }
             })
             .collect();
         if app.color_dialogs.drawn_rows == keys {

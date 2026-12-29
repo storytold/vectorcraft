@@ -23,7 +23,9 @@
 //! given under the same name, or in its `else`) and returns in the shared one is left out, and so
 //! is an ignored one. The branch that starts the child has to be the one the shared process takes:
 //! `if var_os(CHILD).is_none()`, or the `else` of `if var_os(CHILD).is_some()`. An `else if` can be
-//! passed over, and a condition whose value there the rule cannot work out does not count.
+//! passed over, and a condition whose value there the rule cannot work out does not count. A test
+//! whose `in_own_process` names another test does nothing in either process, so each rule says that
+//! of it and counts it for no other test.
 //!
 //! Two tests that hold the lock of one mutex from before they name the folder, and two that never
 //! build for the same target, may share a folder. The rule follows the modules and the `use`
@@ -68,16 +70,24 @@ pub(super) fn ignored(file: &File, t: &TestFn) -> bool {
         .any(|at| file.m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|before| before.trim_ascii_end().ends_with(b"#")))
 }
 
-/// Whether `t` runs in a process of its own when it comes to `at`: it starts itself again there,
-/// and returns in the process it shares.
-pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
+/// The functions that start a test in a process of its own.
+const GUARDS: [&[u8]; 2] = [b"in_own_process", b"in_own_process_without_env"];
+
+/// Whether `t` starts a process before `at`, and returns in the one it shares.
+fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
+    isolating(file, (t.open, at)).is_some()
+}
+
+/// The calls of [`GUARDS`] from `from` on that keep `at` out of the process `t` shares; empty where `t`
+/// starts itself again without one. `None` where the shared process comes to `at`.
+fn isolating(file: &File, (from, at): Span) -> Option<Vec<usize>> {
     let m = &file.m;
     let any = |names: &[&str], (from, to): Span| names.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty());
-    // A `return` of the block's own, in a block of the test's own, is on every path to `at`.
-    let returns = |from: usize, (open, close): Span| {
+    // A direct return from a guard at the top of this body keeps execution from reaching `at`.
+    let returns = |start: usize, (open, close): Span| {
         close < at
-            && enclosing_brace(m, open) == Some(t.open)
-            && words(m, b"return", from, close).into_iter().any(|at| enclosing_brace(m, at) == Some(open))
+            && enclosing_brace(m, open) == Some(from)
+            && words(m, b"return", start, close).into_iter().any(|at| enclosing_brace(m, at) == Some(open))
     };
     // `if !in_own_process(…) { … return … }` before `at`, or `if in_own_process(…) { … }` around it.
     let guarded = |child: usize| {
@@ -102,7 +112,7 @@ pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
             Some(h) => h.len().checked_sub(1).filter(|&c| m[c] == b'}'),
             None => Some(close),
         };
-        let condition = words(m, b"if", t.open, open)
+        let condition = words(m, b"if", from, open)
             .into_iter()
             .rev()
             .filter_map(|iff| if_block(m, iff).map(|then_open| (iff + 2, then_open)))
@@ -143,10 +153,12 @@ pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
         })
     };
     // A `cfg` on the guard alone leaves it out of a build that still reaches `at`.
-    let cfgs = if any(&["cfg", "cfg_attr"], (t.open, at)) { cfg_spans_of(m, file.src, true) } else { vec![] };
+    let cfgs = if any(&["cfg", "cfg_attr"], (from, at)) { cfg_spans_of(m, file.src, true) } else { vec![] };
     let built = |guard: &usize| !cfgs.iter().any(|cfg| cfg.span.0 <= *guard && *guard <= cfg.span.1 && cfg.span.1 < at);
-    let mut guards = ["in_own_process", "in_own_process_without_env"].iter().flat_map(|name| words(m, name.as_bytes(), t.open, at));
-    guards.any(|guard| built(&guard) && guarded(guard)) || words(m, b"current_exe", t.open, at).into_iter().filter(built).any(starts_child)
+    let calls = GUARDS.iter().flat_map(|name| words(m, name, from, at));
+    let guards: Vec<usize> = calls.filter(|guard| built(guard) && guarded(*guard)).collect();
+    let isolated = !guards.is_empty() || words(m, b"current_exe", from, at).into_iter().filter(built).any(starts_child);
+    isolated.then_some(guards)
 }
 
 /// The `{` of the block of the `if` at `iff`: the first one that is not inside the brackets of its
@@ -868,7 +880,10 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         }
     }
     // Only a name with the process id in it is another one in a process of its own.
-    uses.retain(|u| !ignored(file, u.test) && !(u.name.contains(PROCESS_ID) && isolated(file, u.test, u.at)));
+    uses.retain(|u| !ignored(file, u.test) && !(u.name.contains(PROCESS_ID) && runs_alone(file, u.test, u.test, u.at)));
+    // A test that starts another one never makes its folder.
+    let (idle, uses): (Vec<Use>, Vec<Use>) = uses.into_iter().partition(|u| starts_another(file, u.test, u.at));
+    let idle = idle.iter().map(|u| idle_hit(file, u.test, u.at, Rule::SharedFolder));
     uses.iter()
         .filter_map(|u| {
             let other = uses.iter().find(|o| {
@@ -883,6 +898,7 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             hit.gates.extend(file.lines.of(u.made.0)..=file.lines.of(u.made.1));
             Some(hit)
         })
+        .chain(idle)
         .collect()
 }
 
@@ -1050,11 +1066,11 @@ fn shared_colors(file: &File) -> Vec<Hit> {
         let Some(at) = direct.or(below.call) else { continue };
         let other = below.path.iter().find(|h| guarded_tests(file, &h.run, h.run.close).iter().any(|path| !names_test(file, path, t)));
         let note = if isolated(file, t, at) {
-            "starts another test in a process of its own, and nothing after that runs for this one".to_owned()
+            STARTS_ANOTHER.to_owned()
         } else if direct.is_some() {
             "changes the color settings that the tests beside it read".to_owned()
         } else if let Some(helper) = other {
-            format!("`{}` starts another test in a process of its own, and nothing after that runs for this one", helper.run.name)
+            format!("`{}` {STARTS_ANOTHER}", helper.run.name)
         } else {
             let name = below.path.last().map_or("", |h| h.run.name.as_str());
             format!("`{name}` changes the color settings that the tests beside this one read")
@@ -1229,31 +1245,79 @@ fn parameter_binding(m: &[u8], caller: &TestFn, name: &[u8]) -> bool {
 
 /// Whether `run`, the test `t` or a helper that it calls, is in a process of its own when it comes
 /// to `at`. A guard that names another test starts that one, and `t` does nothing.
-fn runs_alone(file: &File, run: &TestFn, t: &TestFn, at: usize) -> bool {
-    if !isolated(file, run, at) {
-        return false;
-    }
-    guarded_tests(file, run, at).iter().all(|path| names_test(file, path, t))
+pub(super) fn runs_alone(file: &File, run: &TestFn, t: &TestFn, at: usize) -> bool {
+    starts_itself(file, t, (run.open, at)) == Some(true)
 }
 
-/// Whether `path` is that of `t`, as far as the inline modules around it tell: a guard can add the
-/// modules of its file itself.
+/// Whether a guard of `t` before `at` starts another test, so `t` never comes to `at` in any process.
+pub(super) fn starts_another(file: &File, t: &TestFn, at: usize) -> bool {
+    starts_itself(file, t, (t.open, at)) == Some(false)
+}
+
+/// Whether the guards between the start of a body and a use start `t`. Returns `None` if the
+/// shared process reaches the use.
+pub(super) fn starts_itself(file: &File, t: &TestFn, span: Span) -> Option<bool> {
+    let guards = isolating(file, span)?;
+    Some(guards.into_iter().filter_map(|guard| guarded_test(file, guard)).all(|path| names_test(file, &path, t)))
+}
+
+/// What a guard for another test does.
+pub(super) const STARTS_ANOTHER: &str = "starts another test in a process of its own, and nothing after that runs for this one";
+
+/// The hit of `rule` for `t`, which [`starts_another`] test before `at`.
+pub(super) fn idle_hit(file: &File, t: &TestFn, at: usize, rule: Rule) -> Hit {
+    anywhere_in(file, t, file.hit(at, rule, &t.name, format!("{STARTS_ANOTHER}, so name `{}` in `in_own_process`", t.name)))
+}
+
+/// Whether `path` is that of the test `t`: its name alone, to which a guard can add the modules itself, or the name
+/// after all its modules. Where the modules of the file are not known, the path has to end as that of the test does.
 fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
-    let mut own = modules(&file.m, t.fn_at);
-    own.push(t.name.clone());
-    path.rsplit("::").zip(own.iter().rev()).all(|(part, own)| part == own)
+    // How many names of `path`, from its end, are those of the test, when they do not differ.
+    let shared = |t: &TestFn| {
+        let mut own = modules(&file.m, t.fn_at);
+        own.push(t.name.clone());
+        let parts = path.rsplit("::").zip(own.iter().rev());
+        parts.map(|(part, own)| part == own).try_fold(0, |count, same| same.then_some(count + 1))
+    };
+    let Some(named) = shared(t) else { return false };
+    // A test of the same name in an inner module can be the one that a longer path names.
+    if file.tests.iter().any(|other| other.fn_at != t.fn_at && other.name == t.name && shared(other).is_some_and(|count| count > named)) {
+        return false;
+    }
+    // The modules are compared in full only where the place of the file gives its module.
+    let below = file.path.split_once("/src/").filter(|(root, _)| !root.split('/').any(|part| matches!(part, "tests" | "benches" | "examples")));
+    let below = below.map(|(_, below)| below);
+    if file.alternate_module
+        || file.path.split('/').any(|part| part == "support")
+        || below.is_none_or(|below| {
+            below.starts_with("bin/")
+                || !below.strip_suffix(".rs").is_some_and(|stem| {
+                    stem.split('/').all(|part| {
+                        part.as_bytes()
+                            .split_first()
+                            .is_some_and(|(&first, rest)| (first.is_ascii_alphabetic() || first == b'_') && rest.iter().copied().all(is_ident))
+                    })
+                })
+        })
+    {
+        return true;
+    }
+    let own = super::counted_rows::file_modules(file.path, &modules(&file.m, t.fn_at));
+    path.rsplit_once("::").is_none_or(|(of_test, _)| of_test.split("::").eq(own))
 }
 
 /// The paths of the tests that the `in_own_process` calls of `run` before `to` name with a literal.
 fn guarded_tests(file: &File, run: &TestFn, to: usize) -> Vec<String> {
+    let calls = GUARDS.iter().flat_map(|name| words(&file.m, name, run.open, to));
+    calls.filter_map(|guard| guarded_test(file, guard)).collect()
+}
+
+/// The path of the test that the call of one of [`GUARDS`] at `guard` names with a literal.
+fn guarded_test(file: &File, guard: usize) -> Option<String> {
     let m = &file.m;
-    [&b"in_own_process"[..], b"in_own_process_without_env"]
-        .into_iter()
-        .flat_map(|guard| words(m, guard, run.open, to).into_iter().map(move |at| skip_ws(m, at + guard.len())))
-        .filter(|&open| m.get(open) == Some(&b'('))
-        .filter_map(|open| literal(file, skip_ws(m, open + 1)))
-        .map(|(path, _)| path)
-        .collect()
+    let open = skip_ws(m, guard + m[guard..].iter().take_while(|&&c| is_ident(c)).count());
+    let name = Some(skip_ws(m, open + 1)).filter(|_| m.get(open) == Some(&b'('))?;
+    literal(file, name).map(|(path, _)| path)
 }
 
 /// Whether the test asserts that the call whose arguments are in `open..=close` returns an error.
@@ -1373,6 +1437,39 @@ mod tests {
 
     fn colors(src: &str) -> Vec<(usize, String)> {
         found("crates/x/src/tests.rs", src, "shared-color")
+    }
+
+    #[test]
+    fn a_process_guard_names_the_tests_file_module() {
+        let check = |file, path: &str| {
+            let body = format!("    if !in_own_process(\"{path}\") {{ return; }}\n");
+            found(file, &assigning(&body), "shared-color").len()
+        };
+        let test = "image_theme_uses_the_working_space";
+        for file in ["crates/x/src/art/current.rs", "crates/x/src/art/current/mod.rs"] {
+            assert_eq!(check(file, &format!("art::other::{test}")), 1);
+            assert_eq!(check(file, &format!("art::current::{test}")), 0);
+            assert_eq!(check(file, test), 0, "the guard can add the modules");
+        }
+        // The path has a module less or more than that of the test. The test of a crate root has no module.
+        for (file, path) in
+            [("crates/x/src/art/current.rs", "current"), ("crates/x/src/art/current.rs", "other::art::current"), ("crates/x/src/lib.rs", "other")]
+        {
+            assert_eq!(check(file, &format!("{path}::{test}")), 1, "{file}: {path}");
+        }
+        assert_eq!(check("crates/x/src/lib.rs", test), 0);
+        for file in ["crates/x/src/bin/current.rs", "crates/x/src/support/current.rs"] {
+            assert_eq!(check(file, &format!("other::{test}")), 0);
+        }
+        let src = assigning(&format!("    if !in_own_process(\"other::{test}\") {{ return; }}\n"));
+        let path = "crates/x/src/current.rs";
+        let parent = "crates/x/src/lib.rs";
+        for decl in ["include!(\n    \"current.rs\"\n);", "#[path = \"current.rs\"]\nmod other;"] {
+            let sources = [(parent, decl)];
+            let overrides = super::super::path_overrides(sources);
+            let ctx = Ctx { alternate_modules: super::super::alternate_modules(&overrides, sources), ..Ctx::default() };
+            assert!(lint_file(path, &src, &ctx).iter().all(|hit| hit.rule.id() != "shared-color"));
+        }
     }
 
     /// Two tests that name their folder with `one` and `two`.
@@ -1642,6 +1739,29 @@ mod tests {
         assert!(folders(&shared.replacen("#[test]", "#[cfg(windows)]\n#[test]", 1).replace("}\n#[test]", "}\n#[cfg(unix)]\n#[test]")).is_empty());
         assert_eq!(folders(&shared.replacen("#[test]", "#[cfg(unix)]\n#[test]", 1)).len(), 2, "both run on FreeBSD");
         assert!(folders(&shared.replacen("    let dir", "    if !in_own_process(\"tests::one\") { return; }\n    let dir", 1)).is_empty());
+        // `one` starts `two`, so only `two` makes the folder.
+        for name in [HARD, "\"vectorcraft-links\""] {
+            let two = pair(name, name).replacen("    let dir", "    if !in_own_process(\"tests::two\") { return; }\n    let dir", 1);
+            let found: Vec<(String, String)> = lint_file("crates/x/src/tests.rs", &two, &Ctx::default())
+                .into_iter()
+                .filter(|hit| hit.rule.id() == "shared-folder")
+                .map(|hit| (hit.test, hit.note))
+                .collect();
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert!(found[0].0 == "one" && found[0].1.starts_with(super::STARTS_ANOTHER), "{name}: {found:?}");
+        }
+        // Both tests have the name `one`, and the longer path is that of the one in the inner module.
+        let one = pair(HARD, HARD).split_once("#[test]\nfn two").unwrap().0.to_owned();
+        let guard = |path: &str| one.replace("    let dir", &format!("    if !in_own_process(\"{path}\") {{ return; }}\n    let dir"));
+        let nested = |outer: &str, inner: &str| {
+            let src = format!("mod tests {{\n{}mod {inner} {{\n{}}}\n}}\n", guard(outer), guard(&format!("tests::{inner}::one")));
+            found("crates/x/src/lib.rs", &src, "shared-folder").len()
+        };
+        assert_eq!([nested("tests::one", "inner"), nested("tests::one", "tests")], [0, 0], "each guard names its own test");
+        assert_eq!([nested("tests::inner::one", "inner"), nested("tests::tests::one", "tests")], [1, 1], "the outer guard names the inner test");
+        // Only the guard that the folder is behind names the test that runs.
+        let both = "    if !in_own_process(\"tests::one\") { return; }\n    #[cfg(any())]\n    in_own_process(\"tests::two\");\n    let dir";
+        assert!(folders(&shared.replacen("    let dir", both, 1)).is_empty(), "a call that guards nothing");
         let counted = "format!(\"vectorcraft-{}\", NEXT.fetch_add(1, Ordering::Relaxed))";
         assert!(folders(&pair(counted, counted)).is_empty(), "a name the rule cannot work out");
     }
