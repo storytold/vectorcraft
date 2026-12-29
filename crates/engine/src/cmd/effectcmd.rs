@@ -2720,6 +2720,11 @@ fn expand_node_except(
     let _marks = super::intertwine::marks_around(d, id);
     let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
     let next = d.peek_next_id();
+    // Only the art of a symbol holds a blend that [`settle_expanded_ids`] can refuse.
+    let mut places_symbol = false;
+    n.walk(&mut |n| places_symbol |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    let document_before = places_symbol.then(|| d.clone());
+    let budget = (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped);
     let mut listed = vec![];
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
@@ -2762,8 +2767,6 @@ fn expand_node_except(
             (id, m)
         }
     };
-    let first = out.len();
-    out.extend(listed.into_iter().map(|(id, _)| id));
     if let Some(mut m) = m {
         // Art made from type takes its emoji's pixels into the document.
         d.adopt_pixels(&mut m);
@@ -2773,50 +2776,96 @@ fn expand_node_except(
         }
         // The Pathfinder effects that are left tell where the copies of raised members stay marked.
         effects::settle_raised_copies(&mut m);
-        settle_expanded_connectors(d, &mut m, (at, next), &mut out[first..], skip);
+        let refusals = raster.refusals;
+        if !settle_expanded_ids(d, &mut m, (at, next), &mut listed, skip, raster) {
+            if let Some(before) = document_before {
+                // The ids given out since stay used: `skip` can list them.
+                let next = d.peek_next_id();
+                *d = before;
+                d.raise_next_id(next);
+            }
+            (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped) = budget;
+            raster.effects_left += 1;
+            // The blend's own limit or a shortage of ids can also leave the object whole.
+            raster.refusals += usize::from(raster.refusals == refusals);
+            raster.note_refused(at, refusals);
+            return;
+        }
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }
     }
+    out.extend(listed.into_iter().map(|(id, _)| id));
 }
 
-/// Attach the connectors in `m`, art that takes the place of object `at` of `d`, to the objects of `m`.
+/// Give the objects in `m`, art that takes the place of object `at` of `d`, ids that no other object has.
 /// Art of a symbol instance has the ids of the symbol's own art, which every other instance expands with
-/// too: here its objects get ids of their own, in `listed` as well. `next` is the next id of `d` from
-/// before `m` was made. Art with a random Transform effect left keeps its ids, which seed the effect. The
-/// ends whose ports the art has moved are detached ([`Document::release_moved_connector_ends`]).
-fn settle_expanded_connectors(d: &mut Document, m: &mut Node, (at, next): (NodeId, u64), listed: &mut [NodeId], skip: &mut AppearanceSkip) {
-    let mut linked = false;
-    m.walk(&mut |n| linked |= n.extras().connector.is_some());
-    if !linked {
-        return;
+/// too: here its objects, those in opacity masks included, get ids of their own, in `listed`, `skip` and
+/// `raster` as well ([`Document::renumber_borrowed`]). `next` is the next id of `d` from before `m` was
+/// made. The objects of `at` and those made since keep theirs. The connector ends whose ports the art has
+/// moved are detached ([`Document::release_moved_connector_ends`]). A blend from a symbol whose keys take
+/// random values becomes the group of its keys and steps ([`Node::group_random_blends`]). False when that
+/// makes more objects than are left, or when too few ids are left.
+fn settle_expanded_ids(
+    d: &mut Document,
+    m: &mut Node,
+    (at, next): (NodeId, u64),
+    listed: &mut [Listed],
+    skip: &mut AppearanceSkip,
+    raster: &mut RasterBudget,
+) -> bool {
+    fn ids_of(m: &Node) -> Vec<NodeId> {
+        let mut ids = vec![];
+        m.walk(&mut |n| ids.push(n.id));
+        ids
     }
-    let mut own = HashSet::new();
+    let mut own = HashSet::from([at]);
     if let Some(n) = d.node(at) {
-        n.walk(&mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
             own.insert(n.id);
         });
     }
-    let mut borrowed = HashSet::new();
-    m.walk(&mut |n| {
-        if n.id.0 < next && !own.contains(&n.id) {
-            borrowed.insert(n.id);
+    let made = next..d.peek_next_id();
+    let before = (!listed.is_empty()).then(|| ids_of(m));
+    let borrowed = |id: NodeId| !made.contains(&id.0) && !own.contains(&id);
+    let mut pairs = d.renumber_borrowed(m, borrowed);
+    if let Some(before) = before.filter(|_| !pairs.is_empty()) {
+        let after = ids_of(m);
+        let mut renamed = HashMap::new();
+        for &(old, new) in &pairs {
+            renamed.entry(old).or_insert(new);
         }
-    });
-    if !borrowed.is_empty() && !has_seeded(m) {
-        let sampled = (!skip.sampled.is_empty()).then_some(&skip.sampled);
-        let mut renamed = vec![];
-        effects::fresh_ids_with(d, m, &mut borrowed, sampled, &mut |old, new| renamed.push((old, new)));
-        for &(old, new) in &renamed {
-            skip.copied(old, new);
+        // Two instances in one group have the same ids until now: the place tells which object is listed.
+        for (id, at) in listed.iter_mut() {
+            let old = *id;
+            let placed = after.get(*at).filter(|_| before.get(*at) == Some(&old));
+            *id = placed.or_else(|| renamed.get(&old)).copied().unwrap_or(old);
         }
-        let renamed: HashMap<NodeId, NodeId> = renamed.into_iter().collect();
-        for id in listed {
-            *id = renamed.get(id).copied().unwrap_or(*id);
+    }
+    let made = next..d.peek_next_id();
+    let borrowed = |id: NodeId| !made.contains(&id.0) && !own.contains(&id);
+    if m.holds_random_blend(&borrowed) {
+        if raster.within_object_limit(|_| m.group_random_blends(&borrowed)) != Some(true) {
+            return false;
+        }
+        pairs.extend(d.renumber_borrowed(m, borrowed));
+    }
+    let made = next..d.peek_next_id();
+    let mut left = false;
+    vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| left |= !made.contains(&n.id.0) && !own.contains(&n.id));
+    if left {
+        return false;
+    }
+    let expanded: HashSet<NodeId> = listed.iter().map(|(id, _)| *id).collect();
+    for (old, new) in pairs {
+        skip.copied(old, new);
+        if raster.refused.contains(&old) && !expanded.contains(&new) {
+            raster.refused.insert(new);
         }
     }
     d.release_moved_connector_ends(m);
     d.note_links(m);
+    true
 }
 
 /// Clip group `group` of `d` with only its clipping path expanded ([`expanded_node`]): the art it
