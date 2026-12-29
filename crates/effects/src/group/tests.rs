@@ -3060,6 +3060,55 @@ fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
     assert_eq!(starting_with_placed_room(0, || left("s")), 1, "no room");
 }
 
+/// Under an effect that reshapes paths, a symbol instance stays when its symbol shows itself, in its own
+/// art, through another symbol, in an opacity mask or in a line of type. An instance of a symbol that only
+/// shows such a symbol is drawn, with the instance in it left, and so is one of a symbol that holds itself
+/// hidden. Inside a drawing, which keeps what it finds, the answers are the same in any order.
+#[test]
+fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() {
+    let holding = |members: Vec<Node>| Node::group(NodeId(20), members.into_iter().map(Arc::new).collect());
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
+    let doc = doc_with_symbols(vec![
+        ("itself", holding(vec![square_at_100(), instance_of(7, "itself")])),
+        ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
+        ("second", holding(vec![instance_of(7, "first")])),
+        ("masked", holding(vec![masked_by(square_at_100(), instance_of(7, "masked"), true)])),
+        ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
+        ("around", holding(vec![square_at_100(), instance_of(7, "itself")])),
+        ("twice", holding(vec![instance_of(7, "s"), instance_of(8, "s")])),
+        ("hidden", holding(vec![square_at_100(), Node { visible: false, ..instance_of(7, "hidden") }])),
+        ("s", square_at_100()),
+    ]);
+    let itself = [
+        ("itself", true),
+        ("first", true),
+        ("second", true),
+        ("masked", true),
+        ("typed", true),
+        ("around", false),
+        ("twice", false),
+        ("hidden", false),
+    ];
+    let found = |(name, _): (&'static str, bool)| (name, symbol_shows_itself(&doc, doc.symbols.iter().find(|s| s.name == name).unwrap()));
+    assert_eq!(itself.map(found), itself);
+    let mut backward = itself;
+    backward.reverse();
+    for order in [itself, backward] {
+        let _frame = DrawnFrame::enter().unwrap();
+        assert_eq!(order.map(found), order);
+        assert_eq!(order.map(found), order, "from what was kept");
+    }
+    let drawn = |symbol: &str| paths_and_rest(&drawn_group(&doc, vec![instance_of(6, symbol)], offset_10()));
+    for (symbol, itself) in itself {
+        let (paths, instances, _) = drawn(symbol);
+        assert_eq!(paths.is_empty(), itself, "{symbol}: {paths:?}");
+        assert!(paths.iter().all(|b| (b.width() - 120.0).abs() < 1e-6), "{symbol}: {paths:?}");
+        assert!(!itself || instances == 1, "{symbol}: {instances} instances");
+    }
+    assert_eq!(drawn("around").1, 1, "the instance in the drawn art stays");
+}
+
 /// The search of a symbol for objects with 3D effects goes through the instances with effects of their own
 /// in it, ends at symbols that show one another, and leaves out an instance without effects. Inside a
 /// drawing, which keeps what it finds, the answers are the same in any order.
@@ -3156,20 +3205,25 @@ fn instances_that_stay_do_not_count_as_art() {
     assert_eq!(nodes(masked_by(instance_of(22, "s"), image_node(90), true)), 2);
 }
 
-/// An instance of an enclosing symbol adds no art, even under an effect that reshapes plain instances.
+/// Under an effect that reshapes plain instances, an instance with effects of its own adds no art inside its
+/// own symbol, and a plain one of a symbol that shows itself adds none anywhere, as it stays an instance.
 #[test]
 fn recursive_instances_count_only_outside_their_own_symbols() {
-    let a = Node::group(NodeId(20), vec![Arc::new(instance_of(21, "a")), Arc::new(instance_of(22, "b"))]);
-    let b = Node::group(NodeId(30), vec![Arc::new(instance_of(31, "a"))]);
-    let bridge = Node::group(NodeId(40), vec![Arc::new(instance_of(41, "b"))]);
-    let outer = Node::group(NodeId(50), vec![Arc::new(instance_of(51, "a")), Arc::new(instance_of(52, "bridge"))]);
-    let pair = (a.count_with_masks() + b.count_with_masks()) as u64;
-    let other_nodes = (outer.count_with_masks() + bridge.count_with_masks()) as u64;
-    let doc = doc_with_symbols(vec![("a", a), ("b", b), ("bridge", bridge), ("outer", outer)]);
-    let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
-    let nodes = |symbol| crate::reshape::nested_art_nodes(&doc, &instance_of(6, symbol));
-    assert_eq!(nodes("a"), pair, "a plain instance of a stays inside a");
-    assert_eq!(nodes("outer"), other_nodes + 2 * pair, "each branch counts both symbols once");
+    for own in [true, false] {
+        let instance = |id, symbol| if own { with_effect(instance_of(id, symbol), scaled(50.0)) } else { instance_of(id, symbol) };
+        let a = Node::group(NodeId(20), vec![Arc::new(instance(21, "a")), Arc::new(instance(22, "b"))]);
+        let b = Node::group(NodeId(30), vec![Arc::new(instance(31, "a"))]);
+        let bridge = Node::group(NodeId(40), vec![Arc::new(instance(41, "b"))]);
+        let outer = Node::group(NodeId(50), vec![Arc::new(instance(51, "a")), Arc::new(instance(52, "bridge"))]);
+        let [in_a, in_b] = [&a, &b].map(|art| art.count_with_masks() as u64);
+        let other_nodes = (outer.count_with_masks() + bridge.count_with_masks()) as u64;
+        let doc = doc_with_symbols(vec![("a", a), ("b", b), ("bridge", bridge), ("outer", outer)]);
+        let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+        let nodes = |symbol| crate::reshape::nested_art_nodes(&doc, &instance_of(6, symbol));
+        let (from_a, from_outer) = if own { (in_a + in_b, other_nodes + 2 * (in_a + in_b)) } else { (in_a, other_nodes) };
+        assert_eq!(nodes("a"), from_a, "own effects {own}: the instance of a stays inside a");
+        assert_eq!(nodes("outer"), from_outer, "own effects {own}: each branch counts the symbols that become art once");
+    }
 }
 
 /// The art made to find the places of images does not count toward the limit on placed art.

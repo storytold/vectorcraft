@@ -4837,9 +4837,8 @@ fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
 /// Replace `c`, a symbol instance without geometry effects of its own under an effect that reshapes the
 /// art of instances ([`crate::reshape::ReshapedInstances`]), by the art it draws ([`drawn_instance`]).
 /// `false` when `c` is another object or stays: in a clipping path, without `doc`, for its mask
-/// ([`DrawnPlaced::stays`]), with a 3D effect of its own or in what its symbol shows
-/// ([`symbol_holds_three_d`]), which keeps it ([`three_d::keeps_members_three_d`]), and past the limits of
-/// [`drawn_instance`].
+/// ([`DrawnPlaced::stays`]), with a 3D effect of its own, for its symbol ([`keeps_plain_instances`]), and
+/// past the limits of [`drawn_instance`].
 fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -> bool {
     let n: &Node = c;
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
@@ -4848,7 +4847,7 @@ fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -
     if crate::reshape::has_own_effects_art(n) || crate::has_solid(n) || crate::has_revolve(n) || stays() {
         return false;
     }
-    if doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| symbol_holds_three_d(doc, &s.art)) {
+    if doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| keeps_plain_instances(doc, s)) {
         return false;
     }
     let around = n.extras().inside_symbols.clone().unwrap_or_default();
@@ -4857,11 +4856,89 @@ fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -
     true
 }
 
+/// Do the instances of `symbol`, one of `doc`, that have no geometry effects of their own stay instances
+/// under an effect that reshapes the art of others ([`draw_plain_instance`])? They do when the symbol shows
+/// an object with a 3D effect ([`symbol_holds_three_d`]), which keeps them live
+/// ([`three_d::keeps_members_three_d`]), and when it shows itself ([`symbol_shows_itself`]).
+pub(crate) fn keeps_plain_instances(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool {
+    symbol_holds_three_d(doc, &symbol.art) || symbol_shows_itself(doc, symbol)
+}
+
+/// Does the art of `symbol`, one of `doc`, show that symbol again, itself or through other symbols, those in
+/// opacity masks and in the lines of type included? Hidden members of groups and layers show none. What
+/// draws a group in that art leaves out the instances of the symbols around the group. Here those symbols
+/// are not known, and art made of such an instance no longer names its symbol. While a
+/// [`members_as_drawn`] call runs, what is found of each symbol reached is kept, so it reads the art of
+/// each once.
+fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool {
+    /// Add the names of the symbols that `n` shows to `names`.
+    fn add_shown<'a>(n: &'a Node, names: &mut BTreeSet<&'a str>) {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                names.insert(symbol);
+            }
+            NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
+            _ => {}
+        }
+        if let Some(mask) = n.extras().mask.as_deref() {
+            add_shown(&mask.art, names);
+        }
+        // The steps of a blend can show a hidden key.
+        let skips_hidden = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        for c in n.children().into_iter().flatten().filter(|c| c.visible || !skips_hidden) {
+            add_shown(c, names);
+        }
+    }
+    let keep = DRAWN.get().0 > 0;
+    let key = |s: &vectorcraft_doc::Symbol| (Arc::as_ptr(&s.art) as usize, s.name.clone());
+    let known = |s: &vectorcraft_doc::Symbol| {
+        let key = key(s);
+        SHOW_THEMSELVES.with_borrow(|known| known.get(&key).filter(|_| keep).map(|(_, found)| *found))
+    };
+    if let Some(found) = known(symbol) {
+        return found;
+    }
+    let mut by_name: HashMap<&str, &vectorcraft_doc::Symbol> = HashMap::new();
+    // The symbols reached, their places in this list by name, and the places of those that each shows.
+    let mut reached = vec![symbol];
+    let mut places = HashMap::from([(symbol.name.as_str(), 0)]);
+    let mut shows: Vec<Vec<usize>> = vec![];
+    while let Some(&s) = reached.get(shows.len()) {
+        let mut names = BTreeSet::new();
+        add_shown(&s.art, &mut names);
+        if by_name.is_empty() && !names.is_empty() {
+            // The first of two symbols of one name is the one drawn.
+            by_name.extend(doc.symbols.iter().rev().map(|s| (s.name.as_str(), s)));
+        }
+        let mut shown = vec![];
+        for name in names {
+            if let Some(&at) = places.get(name) {
+                shown.push(at);
+            } else if let Some(&next) = by_name.get(name)
+                // All that a known symbol reaches is known, so it does not show `s`.
+                && known(next).is_none()
+            {
+                places.insert(name, reached.len());
+                shown.push(reached.len());
+                reached.push(next);
+            }
+        }
+        shows.push(shown);
+    }
+    let (_, themselves) = vectorcraft_doc::dependencies::dependency_order(&shows);
+    if keep {
+        SHOW_THEMSELVES.with_borrow_mut(|known| {
+            known.extend(reached.iter().zip(&themselves).map(|(s, found)| (key(s), (s.art.clone(), *found))));
+        });
+    }
+    themselves.first().is_some_and(|found| *found)
+}
+
 /// Does `art`, that of a symbol in `doc`, hold an object with a 3D effect, itself or in the symbols of the
 /// instances with geometry effects of their own in it, at any depth? An instance without such effects is
 /// asked about when it is reached itself ([`draw_plain_instance`]). While a [`members_as_drawn`] call
 /// runs, what is found of each symbol is kept.
-pub(crate) fn symbol_holds_three_d(doc: &Document, art: &Arc<Node>) -> bool {
+fn symbol_holds_three_d(doc: &Document, art: &Arc<Node>) -> bool {
     /// Does `n` hold such an object itself? The symbols of those instances go in `shown`.
     fn holds<'a>(n: &'a Node, shown: &mut Vec<&'a str>) -> bool {
         if crate::has_solid(n) || crate::has_revolve(n) {
@@ -5193,6 +5270,10 @@ thread_local! {
     /// address of that art, which the entry keeps ([`symbol_holds_three_d`]).
     static THREE_D_SYMBOLS: RefCell<HashMap<usize, (Arc<Node>, bool)>> = RefCell::new(HashMap::new());
 
+    /// Whether each symbol that those calls looked at shows itself, by the address of its art, which the
+    /// entry keeps, and its name ([`symbol_shows_itself`]).
+    static SHOW_THEMSELVES: RefCell<HashMap<(usize, String), (Arc<Node>, bool)>> = RefCell::new(HashMap::new());
+
     /// How often members stayed as they are on this thread because as many [`members_as_drawn`] calls as
     /// may run were running ([`DrawnFrame::enter`]).
     static FRAMES_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -5461,6 +5542,7 @@ impl Drop for DrawnFrame {
         });
         if DRAWN.get().0 == 0 {
             THREE_D_SYMBOLS.take();
+            SHOW_THEMSELVES.take();
         }
     }
 }
