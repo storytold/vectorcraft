@@ -438,8 +438,8 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   that files and commands report: what is added to a list named `…warnings` or `…notes`, given to `warn(…)`,
   `note(…)` or a function's `warning`, `note` or `notice` parameter, set in a `note` field, or returned by a function
   whose name ends in `warning`, `warnings`, `note` or `notes`. It also reads the text that a function returns for an
-  error (`Err(too_large(n))`). The same scan reads the statuses that `apps/vectorcraft` and `apps/vectorcraft-web` set, and
-  the errors of the desktop app's clipboard, file and print services. The kinds of art that messages about `.ai` and EPS files list
+  error (`Err(too_large(n))`). The same scan reads the statuses that `apps/vectorcraft` and `apps/vectorcraft-web` set,
+  the notices that the browser app shows on its page, and the errors of the desktop app's clipboard, file and print services. The kinds of art that messages about `.ai` and EPS files list
   (`UNREAD_KINDS`) need rows with the context `unread-kind`, and the report lists the missing ones. Two sentences written
   separately in the source are listed separately. A `@msgplural` row that contains both covers them
   (`VECTORCRAFT_I18N_DUMP_MESSAGES=messages.txt cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` lists them
