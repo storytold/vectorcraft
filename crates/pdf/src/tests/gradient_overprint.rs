@@ -865,10 +865,15 @@ fn the_gray_pieces_of_a_see_through_mesh_in_every_ink_set_every_plate() {
     d.color_mode = ColorMode::Rgb;
     let pdf = text(&export_with_report(&d, &options()).unwrap());
     assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+    // A CMYK destination, where a gray that overprints is written as black ink elsewhere, doesn't change that.
+    let mut o = options();
+    o.settings.output = serde_json::from_value(serde_json::json!({"conversion": "destination", "destination": crate::DOCUMENT_CMYK})).unwrap();
+    let pdf = text(&export_with_report(&d, &o).unwrap());
+    assert!(device_n_inks(&pdf).is_empty() && !pdf.contains("0 0 0 0.6 ") && pdf.contains("/OP true"), "a CMYK destination: {pdf}");
 }
 
 /// A 0% gray shape in the brush art of an overprinting stroke knocks out with Discard White Overprint on, as in
-/// printed separations: it stays DeviceGray, which sets every process plate. With the setting off it leaves the
+/// printed separations: it is written as 0% of every plate. With the setting off it leaves the
 /// inks below it as they are, as a white in CMYK does.
 #[test]
 fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
@@ -881,7 +886,7 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprin
         let pdf = text(&export_with_report(&d, &options()).unwrap());
         let written = |op: &str| pdf.contains(&format!(" {op} "));
         assert!(pdf.contains("/OP true") && written("0 0 0 0.4 k"), "discard: {discard}: {pdf}");
-        assert_eq!((written("1 g"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+        assert_eq!((pdf.contains("/Separation/All"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
     }
 }
 
@@ -1990,11 +1995,18 @@ fn the_gray_pieces_of_a_see_through_mesh_set_every_plate_in_pdf_x_4() {
     let pdf = text(&export_with_report(&d, &opts).unwrap());
     assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
     assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
-    // Grays alone in an RGB document stay gray, which sets every plate: black ink would show lighter.
+    // So do grays alone in an RGB document, where they are black ink too. In its default PDF they stay gray, which
+    // sets every plate: black ink would show lighter there.
     let mut d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &Paint::solid(Color::gray(0.3)), 0.5), |st| st.overprint = true);
     d.color_mode = ColorMode::Rgb;
+    let pdf = text(&export_with_report(&d, &opts).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
     let pdf = text(&export_with_report(&d, &options()).unwrap());
     assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+    let gray = |v: &str| v.parse().is_ok_and(|v: f32| (v - 0.4).abs() < 1e-5);
+    let words: Vec<&str> = pdf.split_whitespace().collect();
+    assert!(words.windows(2).any(|w| w[1] == "g" && gray(w[0])) && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
 }
 
 /// A 0% gray shape in the brush art of an overprinting stroke knocks out in PDF/X-4 too with Discard White
@@ -2010,6 +2022,76 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
         let pdf = text(&export_with_report(&d, &opts).unwrap());
         assert!(pdf.contains("/OP true"), "{pdf}");
         let written = |op: &str| pdf.contains(&format!(" {op} "));
-        assert_eq!((written("1 scn"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+        assert_eq!((pdf.contains("/Separation/All"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+    }
+}
+
+/// A white fill, stroke or character in the brush art of an overprinting stroke knocks out with Discard White
+/// Overprint on, in CMYK, in RGB, in gray and as 0% of a spot ink, as in printed separations: it is written as 0% of
+/// every plate, as its own color would keep inks below it. With the setting off it keeps them, and a white spot ink
+/// overprints either way.
+#[test]
+fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
+    let spot = |tint| Paint::Solid { color: NONE, swatch: Some("Opaque White".into()), tint };
+    let fill = |p: Paint| square(2.0, 6.0, p);
+    let stroke = |p: Paint| {
+        let mut n = square(2.0, 6.0, Paint::None);
+        n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(p, 1.0)));
+        n
+    };
+    let letter = |p: Paint| {
+        let style = CharStyle { size: 8.0, fill: p, ..Default::default() };
+        Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(2.0, 8.0), "A", style))))
+    };
+    type Art<'a> = &'a dyn Fn(Paint) -> Node;
+    let kinds: [(&str, Art, &str); _] = [("fill", &fill, "k"), ("stroke", &stroke, "K"), ("type", &letter, "k")];
+    // Each white with whether it is written in a spot ink where it does not knock out, and whether it can.
+    let whites = [
+        (Paint::solid(NONE), false, true),
+        (Paint::solid(Color::WHITE), false, true),
+        (Paint::solid(Color::gray(0.0)), false, true),
+        (spot(0.0), true, true),
+        (spot(1.0), true, false),
+    ];
+    for (what, art, op) in kinds {
+        for (white, in_spot, can) in &whites {
+            for (standard, discard) in [(None, true), (None, false), (Some(Standard::PdfX1a), true), (Some(Standard::PdfX4), true)] {
+                let below = square(0.0, 10.0, Paint::solid(CYAN));
+                let parts = vec![Arc::new(below), Arc::new(art(white.clone()))];
+                let mut d = brushed(Node::group(NodeId(0), parts), |st| st.overprint = true);
+                d.swatches.push(Swatch { name: "Opaque White".into(), paint: Paint::solid(NONE), global: true, spot: true });
+                d.setup.discard_white_overprint = discard;
+                let mut opts = options();
+                if let Some(standard) = standard {
+                    (opts.settings.standard, opts.settings.compatibility) = (standard, standard.version());
+                }
+                let pdf = text(&export_with_report(&d, &opts).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
+                let knocks_out = *can && discard;
+                let case = format!("{what}, {white:?}, {standard:?}, discard: {discard}: {pdf}");
+                assert_eq!(pdf.contains("/Separation/All") && pdf.contains(if op == "K" { " 0 SCN" } else { " 0 scn" }), knocks_out, "{case}");
+                assert_eq!(pdf.contains(&format!(" 0 0 0 0 {op} ")), !in_spot && !knocks_out, "{case}");
+                assert_eq!(pdf.contains("/Separation/Opaque#20White"), *in_spot && !knocks_out, "{case}");
+            }
+        }
+    }
+}
+
+/// The white in a tile of an overprinting pattern is no white of a brush: it covers the art of its tile and is
+/// written as before.
+#[test]
+fn a_white_in_the_tile_of_an_overprinting_pattern_is_written_in_cmyk() {
+    let tiled = |d: &mut Document| {
+        let art = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(NONE)))];
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
+        assert!(d.setup.discard_white_overprint);
+    };
+    let mut filled = magenta(ColorMode::Cmyk);
+    tiled(&mut filled);
+    add_overprinting(&mut filled, pattern_paint("Tile"));
+    let mut in_brush = brushed(square(0.0, 10.0, pattern_paint("Tile")), |st| st.overprint = true);
+    tiled(&mut in_brush);
+    for (what, d) in [("a fill", filled), ("a fill in brush art", in_brush)] {
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(pdf.contains("0 0 0 0 k") && !pdf.contains("/Separation/All"), "{what}: {pdf}");
     }
 }

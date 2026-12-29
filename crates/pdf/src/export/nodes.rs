@@ -2643,7 +2643,7 @@ impl Exporter<'_> {
     /// Whether paint `p` is paper white ([`vectorcraft_doc::overprint::DiscardWhite::paper_white`]):
     /// white, and not a tint above 0% of one of the document's spot inks. The spot ink names are
     /// read only for a white linked to a swatch.
-    fn paper_white(&mut self, p: &Paint) -> bool {
+    pub(super) fn paper_white(&mut self, p: &Paint) -> bool {
         if !vectorcraft_doc::overprint::is_white(p) {
             return false;
         }
@@ -2919,7 +2919,11 @@ impl Exporter<'_> {
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
         let (p, opacity) = (found.paint, opacity * found.opacity);
         self.overprinting(s, found.overprint, &p, |ex, s| {
-            let Some(paint) = ex.paint(s, &p, area) else {
+            // It stands for tiles ([`Self::tile_instances`]).
+            let brush_overprints = std::mem::take(&mut ex.brush_overprints);
+            let paint = ex.paint(s, &p, area);
+            ex.brush_overprints = brush_overprints;
+            let Some(paint) = paint else {
                 ex.paint_past_limits(s, &p, area, (opacity > 0.0).then_some(page));
                 return;
             };
@@ -2953,6 +2957,8 @@ impl Exporter<'_> {
         // Fills in and outside a symbol's art can share a written tile, so it holds the same art for
         // both. A symbol that shows itself through a pattern ends at the pattern's nesting limit.
         let open_symbols = std::mem::take(&mut self.open_symbols);
+        // A white in a tile is not one of the brush the pattern is in.
+        let brush_overprints = std::mem::take(&mut self.brush_overprints);
         // An object drawn already placed has its symbols cut at their size in the pattern. The art of
         // cut instances counts toward the symbol objects, as `symbol_art` counts it. Past the limit
         // the instances stay, and `symbol_art` leaves out those that don't fit.
@@ -3001,6 +3007,7 @@ impl Exporter<'_> {
             }
         });
         self.open_symbols = open_symbols;
+        self.brush_overprints = brush_overprints;
         self.pattern_depth -= 1;
         (self.mounted_origin, self.tile_placement, self.drawn_space) = (mounted_origin, placement, drawn);
     }
@@ -3682,6 +3689,7 @@ impl Exporter<'_> {
         if let Some(colors) = self.brush_colors {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
+        let brush_overprints = self.overprints(st.overprint, &st.paint);
         overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
             let mut pushes = 0;
             let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
@@ -3706,6 +3714,7 @@ impl Exporter<'_> {
             let (outer_group, outer_cover) = (ex.gradients_in_group, ex.gradients_cover.clone());
             let covered = if ex.keeps_inks_below() { ex.gradient_covers_pieces(&art) } else { None };
             ex.cover_spots(covered);
+            let outer_brush = std::mem::replace(&mut ex.brush_overprints, brush_overprints);
             ex.gradients_in_group |= masked;
             if st.opacity < 1.0 && !masked {
                 if plate {
@@ -3734,6 +3743,7 @@ impl Exporter<'_> {
                 ex.stream_objects(s, art.len(), can_split, |ex, s, i| ex.node(s, &art[i], page, false));
             });
             (ex.gradients_in_group, ex.gradients_cover) = (outer_group, outer_cover);
+            ex.brush_overprints = outer_brush;
             ex.tagging = tagging;
             ex.tagging.spell_out();
             for _ in 0..pushes {
