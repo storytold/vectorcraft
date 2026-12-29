@@ -1,7 +1,7 @@
 //! Variables (data merge): named values bound to objects, applied per dataset.
 //!
 //! One template document produces many variants: bind a type object to a `text`
-//! variable, anything to a `visibility` variable, a linked image to an `image`
+//! variable, anything to a `visibility` variable, a linked image or placed document to an `image`
 //! variable, or a graph root to a `graph` variable (CSV data), put a row of values in
 //! each dataset, and `dataset.select` swaps the whole document to that row in one undo
 //! step. `dataset.import` / `dataset.export` move those rows as CSV (header: one
@@ -146,7 +146,7 @@ fn names_param(p: &Value, cmd: &str, fallback: Option<String>, nothing: &str) ->
 /// Refuse what a variable of `kind` can't be bound to: art on a hidden layer or in a hidden group,
 /// art on a locked artboard, and, unless `kind` is visibility, art that is locked or on a locked
 /// layer or in a locked group; a text variable only drives type; an image variable only drives an
-/// image object; a variable of unknown kind drives nothing.
+/// image object or a placed document; a variable of unknown kind drives nothing.
 fn check_bindable(doc: &vectorcraft_doc::Document, ids: &[NodeId], kind: VariableKind, cmd: &str) -> Result<()> {
     if kind == VariableKind::Unknown {
         return Err(bad(cmd, "a variable of unknown kind can't be bound to objects"));
@@ -159,8 +159,8 @@ fn check_bindable(doc: &vectorcraft_doc::Document, ids: &[NodeId], kind: Variabl
             Some(n) if kind == VariableKind::Text && !matches!(n.kind, NodeKind::Text(_)) => {
                 return Err(bad(cmd, format!("node {} is not type", id.0)));
             }
-            Some(n) if kind == VariableKind::Image && !matches!(n.kind, NodeKind::Image(_)) => {
-                return Err(bad(cmd, format!("node {} is not an image", id.0)));
+            Some(n) if kind == VariableKind::Image && !n.takes_image_variable() => {
+                return Err(bad(cmd, format!("node {} is not an image or a linked file", id.0)));
             }
             Some(n) if kind == VariableKind::Graph && n.extras().graph.is_none() => {
                 return Err(bad(cmd, format!("node {} is not a graph", id.0)));
@@ -250,7 +250,7 @@ fn define(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether the object `id`, bound to the variable `name`, can stay bound to it once the variable
 /// is of `kind`: a text variable drives type that holds no other text variable, an image variable
-/// drives an image object, a graph variable drives a graph root, and a visibility variable drives
+/// drives an image object or a placed document, a graph variable drives a graph root, and a visibility variable drives
 /// any object. Locks and hidden layers don't count, as they don't unbind anything else either.
 fn keeps_binding(doc: &Document, id: NodeId, name: &str, kind: VariableKind) -> bool {
     let Some(n) = doc.node(id) else { return false };
@@ -262,7 +262,7 @@ fn keeps_binding(doc: &Document, id: NodeId, name: &str, kind: VariableKind) -> 
                 })
         }
         VariableKind::Visibility => true,
-        VariableKind::Image => matches!(n.kind, NodeKind::Image(_)),
+        VariableKind::Image => n.takes_image_variable(),
         VariableKind::Graph => n.extras().graph.is_some(),
         VariableKind::Unknown => false,
     }
@@ -455,11 +455,11 @@ fn unbind(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The kind of variable that drives the content of `n`: text for type, image for an image object
-/// and graph for a graph root. `None` for other objects, which have only a visibility slot.
+/// or a placed document, and graph for a graph root. `None` for other objects, which have only a visibility slot.
 pub(crate) fn content_kind(n: &vectorcraft_doc::Node) -> Option<VariableKind> {
     match &n.kind {
         NodeKind::Text(_) => Some(VariableKind::Text),
-        NodeKind::Image(_) => Some(VariableKind::Image),
+        NodeKind::Image(_) | NodeKind::PlacedDocument(_) => Some(VariableKind::Image),
         _ if n.extras().graph.is_some() => Some(VariableKind::Graph),
         _ => None,
     }
@@ -485,7 +485,7 @@ fn slot_kind(doc: &Document, id: NodeId, p: &Value, cmd: &str) -> Result<(&'stat
 
 /// Bind one object's visibility or content to one variable, or to none, in one undo step: the
 /// object's other variables of that slot's kind are unbound. The content of type takes a text
-/// variable, of a linked image an image variable and of a graph root a graph variable; an embedded
+/// variable, of a linked image or a placed document an image variable and of a graph root a graph variable; an embedded
 /// image can't be bound to an image variable. The checks of `variable.bind` apply, and nothing
 /// changes when one fails. A call that leaves the bindings as they were adds no undo step.
 fn set_binding(s: &mut Session, p: &Value) -> Result<Value> {
@@ -862,6 +862,7 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         let mut typed = Vec::new();
         // What the row's image files warn of, each file once, for the reply's `warnings`.
         let mut notes = links::ProfileNotes::default();
+        let mut refused = links::ProfileNotes::default();
         let images = d.variables.variables.iter().any(|v| v.kind == VariableKind::Image).then(|| links::shown_files(d));
         for (id, var) in pairs {
             // A binding whose variable is gone, whose value this row doesn't carry, or whose
@@ -898,10 +899,12 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
                     true
                 }),
                 // Swap the linked file; keep the object's bounds. A missing path skips.
-                (VariableKind::Image, DataValue::Image(path)) => match links::set_image_from_path(d, id, path, doc_path.as_deref(), &mut notes) {
-                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                    set => set.is_ok(),
-                },
+                (VariableKind::Image, DataValue::Image(path)) => {
+                    match links::set_image_from_path(d, id, path, doc_path.as_deref(), &mut notes, &mut refused) {
+                        Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                        set => set.is_ok(),
+                    }
+                }
                 (VariableKind::Graph, DataValue::Graph(csv)) => super::graph::apply_csv(d, id, csv).is_ok(),
                 _ => false,
             };
@@ -914,10 +917,16 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         if let Some(before) = images {
             links::note_dataset_given(d, before);
         }
-        d.variables.active_dataset = Some(name.to_string());
+        let refused = refused.warnings();
+        // When distortion prevents the row from applying anything, keep the active row and undo history.
+        if applied > 0 || refused.is_empty() {
+            d.variables.active_dataset = Some(name.to_string());
+        }
         // Every selected object left hidden or locked, such as one the row hid, is deselected.
         sel.deselect_uneditable(d);
-        Ok((applied, skipped, typed, bound, notes.warnings()))
+        let mut warnings = notes.warnings();
+        warnings.extend(refused);
+        Ok((applied, skipped, typed, bound, warnings))
     })?;
     // Two text variables on one object rewrite it twice; it is named once.
     typed.sort_unstable();
@@ -1056,7 +1065,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bind Variable",
             ["Window", "Variables"],
             None,
-            "{variable, ids?} bind objects (default: the selection) to a variable; text needs type, image needs an image object, graph needs a graph root, art on a locked artboard is refused, and so are locked art and art in a locked layer or group except by a visibility variable. A type object holds one text variable: binding it to another text variable is refused, and the error names the one it has. Variables of other kinds can share an object, and binding an object to a variable it already has changes nothing → {bound, already}",
+            "{variable, ids?} bind objects (default: the selection) to a variable; text needs type, image needs an image object or a placed document, graph needs a graph root, art on a locked artboard is refused, and so are locked art and art in a locked layer or group except by a visibility variable. A type object holds one text variable: binding it to another text variable is refused, and the error names the one it has. Variables of other kinds can share an object, and binding an object to a variable it already has changes nothing → {bound, already}",
             has_doc,
             bind
         ),
@@ -1074,7 +1083,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bind Variable",
             [],
             None,
-            "{id, slot: visibility|content, variable?} bind the object `id`'s visibility or content to one variable, or with `variable` left out or null to none, in one undo step (none when the bindings stay as they were): the object's other variables of that slot's kind are unbound. The content of type takes a text variable, of a linked image an image variable and of a graph root a graph variable; other objects have no content slot, and an embedded image can't be bound to an image variable. A variable of another kind is refused, and so is art variable.bind refuses → {id, slot, variable, unbound: [name…]}",
+            "{id, slot: visibility|content, variable?} bind the object `id`'s visibility or content to one variable, or with `variable` left out or null to none, in one undo step (none when the bindings stay as they were): the object's other variables of that slot's kind are unbound. The content of type takes a text variable, of a linked image or a placed document an image variable and of a graph root a graph variable; other objects have no content slot, and an embedded image can't be bound to an image variable. A variable of another kind is refused, and so is art variable.bind refuses → {id, slot, variable, unbound: [name…]}",
             has_doc,
             set_binding
         ),

@@ -71,6 +71,12 @@ pub(crate) fn is_postscript(bytes: &[u8]) -> bool {
     vectorcraft_pdf::is_postscript(bytes) && !super::dcs::is_dcs(bytes)
 }
 
+/// Is `name` with `bytes` a file that is placed as a document: a VectorCraft document, a PDF, a `.ai`
+/// file or an EPS or PostScript file ([`is_native`], [`is_pdf`], [`is_postscript`])?
+pub(crate) fn is_document(name: &str, bytes: &[u8]) -> bool {
+    is_pdf(name, bytes) || is_native(name, bytes) || is_postscript(bytes)
+}
+
 /// The editing data of the `.ai` file `name` (`bytes`) when its PDF part is only a placeholder, or
 /// can't be read:
 /// the document its pages are read from ([`super::pdf_art`]), with the files it links. `None` for
@@ -231,7 +237,7 @@ pub(crate) fn no_room() -> String {
 pub(crate) fn check_placed_file(path: &str, cmd: &str) -> Result<()> {
     let Some((len, _)) = fileio::file_stamp(path).filter(|(len, _)| *len > MAX_FILE as u64) else { return Ok(()) };
     let head = fileio::read_file_head(path, fileio::importer::SNIFF_BYTES)?;
-    if is_pdf(path, &head) || is_native(path, &head) || is_postscript(&head) {
+    if is_document(path, &head) {
         check_size(&fileio::file_name(path), len, cmd)?;
     }
     Ok(())

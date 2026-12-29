@@ -2249,18 +2249,212 @@ fn the_notes_on_missing_links_follow_what_each_still_shows() {
     }
 }
 
-/// A `.ai` whose data includes an EPS file that an image variable binds is written over only with
-/// `acknowledgeLoss`, whether the linked file is found or not: the linked image doesn't keep the
-/// included bytes. One that no variable binds keeps them, and nothing is asked.
-#[test]
-fn an_included_eps_that_an_image_variable_binds_asks_before_the_ai_is_written_over() {
-    use vectorcraft_eps::{LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT};
-    use vectorcraft_testkit::ai::{self, XmlValue, variable_library_data, xml_element, xml_node};
-    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 600 300\n%%EndComments\n1 0 0 setrgbcolor 0 0 600 300 rectfill\n%%EOF\n";
+/// An EPS file of a red 600 × 300 pt box.
+const RED_EPS: &str = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 600 300\n%%EndComments\n1 0 0 setrgbcolor 0 0 600 300 rectfill\n%%EOF\n";
+
+/// The document data of a `.ai` whose image variable `Logo` binds the object named `logo`.
+fn logo_variable() -> String {
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
     let kind = [("trait", XmlValue::Str("fileref")), ("varName", XmlValue::Unicode("Logo")), ("docRef", XmlValue::Raw("/XMLUIDREF : (logo) ;"))];
     let declared = xml_element("variables", &[], &[xml_node(1, "variable", XmlValue::Str(""), &kind, &[])]);
-    let library = variable_library_data(&xml_element("variableSets", &[], &[xml_element("variableSet", &[("locked", "none")], &[declared])]));
-    for (bound, there) in [(true, false), (true, true), (false, false)] {
+    variable_library_data(&xml_element("variableSets", &[], &[xml_element("variableSet", &[("locked", "none")], &[declared])]))
+}
+
+/// A `.ai` file of a 200 × 100 pt page with a linked file of 600 × 300 pt and its preview in the box
+/// `20 50 80 80` (y up), which `bound` ties to the image variable `Logo`. `body` is the file it
+/// includes, or the comment that names it.
+fn ai_with_a_linked_eps(linked: &str, body: &str, bound: bool) -> Vec<u8> {
+    use vectorcraft_testkit::ai;
+    let art = format!(
+        "%AI5_BeginPlace\n%%FileType: 0\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n({linked})`\n{body}\n%AI26_BeginPlacedObjectPreview\n\
+         2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n{}",
+        ai::named("logo")
+    );
+    let layer = ai::layer("Art", &art);
+    let data = ai::editing_data(200.0, 100.0, &if bound { logo_variable() + &layer } else { layer });
+    // The PDF part draws the look of the preview.
+    ai::ai(data.as_bytes(), "0.56 0.56 0.87 rg 20 50 60 30 re f")
+}
+
+/// An EPS file that a `.ai` links to without including it takes the place of the preview, in the same
+/// box, when the file is there, whether an image variable binds it or not, and the variable stays bound.
+/// While the file is missing, the preview shows until Update Links finds it.
+#[test]
+fn a_linked_eps_of_an_ai_shows_its_file_and_keeps_its_image_variable() {
+    use vectorcraft_eps::LINKED_PREVIEWS;
+    for (bound, there) in [(true, true), (false, true), (true, false)] {
+        let dir = Folder::new("linked-eps-of-a-variable");
+        let linked = dir.file("logo.eps");
+        if there {
+            write(&linked, RED_EPS.as_bytes());
+        }
+        let named = linked.replace('\\', "/");
+        let path = dir.file("poster.ai");
+        write(&path, &ai_with_a_linked_eps(&named, &format!("%%IncludeFile:{named}"), bound));
+        let mut s = session();
+        let r = open(&mut s, &path);
+        let noted = r["warnings"].as_array().is_some_and(|notes| notes.iter().any(|w| w == LINKED_PREVIEWS));
+        assert_eq!((noted, r["missingLinks"].as_array().unwrap().len()), (!there, usize::from(!there)), "{r}");
+        let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        if !there {
+            assert!(s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy());
+            write(&linked, RED_EPS.as_bytes());
+            let r = s.execute("links.update", &json!({})).unwrap();
+            assert_eq!(r["updated"], json!([id.0]), "{r}");
+        }
+        let doc = &s.doc().unwrap().doc;
+        let node = doc.node(id).unwrap();
+        let NodeKind::PlacedDocument(p) = &node.kind else { panic!("{:?} {r}", node.kind) };
+        assert_eq!(doc.images[&p.key].bytes.as_slice(), RED_EPS.as_bytes(), "the file's art");
+        let (got, want) = (node.geometric_bounds().unwrap(), Rect::new(20.0, 20.0, 80.0, 50.0));
+        assert!((got.origin() - want.origin()).hypot() < 1e-6 && (got.size() - want.size()).to_vec2().hypot() < 1e-6, "{got:?}");
+        assert_eq!(doc.variables.objects_of("Logo"), if bound { vec![id] } else { vec![] });
+        let r = s.execute("links.check", &json!({})).unwrap();
+        assert_eq!((&r["links"][0]["status"], &r["links"][0]["preview"]), (&json!("ok"), &Value::Null), "{r}");
+    }
+}
+
+/// Of two linked images whose file is now an EPS file, the one changed by Perspective Distort stays the
+/// image it is, as a placed document can't be distorted that way, and is listed as missing. The other
+/// shows the EPS file at the scale it had: a 300 ppi image at its natural size gives the file at 100%.
+#[test]
+fn an_eps_in_place_of_an_image_file_keeps_the_scale_and_leaves_distorted_images() {
+    let dir = Folder::new("distorted-eps");
+    let photo = dir.file("photo.png");
+    let file = cmd::fileio::ppi::with_png_resolution(&png(600, 300, RED), (300.0, 300.0));
+    write(&photo, &file);
+    let mut s = session();
+    let (plain, distorted) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("links.placementOptions", &json!({"ids": [plain.0], "preserve": "transforms"})).unwrap();
+    s.execute("select.set", &json!({"ids": [distorted.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    let size = bounds(&s, plain).size();
+    assert!((size.width - 144.0).abs() < 0.1 && (size.height - 72.0).abs() < 0.1, "{size:?}");
+    let before = image(&s, distorted);
+    write(&photo, RED_EPS.as_bytes());
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!((&r["updated"], &r["missing"]), (&json!([plain.0]), &json!([distorted.0])), "{r}");
+    assert_eq!(image(&s, distorted), before);
+    assert!(matches!(s.doc().unwrap().doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)));
+    let size = bounds(&s, plain).size();
+    assert!((size.width - 600.0).abs() < 0.5 && (size.height - 300.0).abs() < 0.5, "{size:?}");
+    // The image file is back: Update Links reads it as an image again.
+    write(&photo, &file);
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!((&r["updated"], &r["missing"]), (&json!([plain.0]), &json!([])), "{r}");
+    assert_eq!((image(&s, plain).width, image(&s, plain).height), (600, 300));
+    let size = bounds(&s, plain).size();
+    assert!((size.width - 144.0).abs() < 0.1 && (size.height - 72.0).abs() < 0.1, "{size:?}");
+}
+
+/// A linked image that becomes a placed document of an EPS file warns of what of the file isn't read.
+#[test]
+fn an_eps_read_in_part_for_a_linked_image_warns() {
+    let dir = Folder::new("eps-in-part");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    write(&photo, RED_EPS.replace("rectfill", "rectfill\nfrobnicate").as_bytes());
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("frobnicate"))), "{r}");
+}
+
+/// An image variable shows an EPS file, and then an image file again, in the bounds of the object it
+/// binds, and a data set records the file's path. The Variables panel's commands bind the placed
+/// document as they bind a linked image.
+#[test]
+fn image_data_sets_swap_between_image_and_eps_files() {
+    let dir = Folder::new("eps-data-sets");
+    let (photo, art, broken) = (dir.file("photo.png"), dir.file("art.eps"), dir.file("broken.eps"));
+    write(&photo, &png(40, 30, RED));
+    write(&art, RED_EPS.as_bytes());
+    write(&broken, b"%!PS-Adobe-3.0 EPSF-3.0\n%%EndComments\nnosuchoperator\n%%EOF\n");
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let before = bounds(&s, id);
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+    for (name, path) in [("Eps", &art), ("Png", &photo), ("Broken", &broken)] {
+        s.execute("dataset.new", &json!({"name": name, "values": {"Photo": path}})).unwrap();
+    }
+    let shown = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        match &doc.node(id).unwrap().kind {
+            NodeKind::PlacedDocument(p) => (true, p.link.path.clone()),
+            NodeKind::Image(im) => (false, im.link.as_ref().unwrap().path.clone()),
+            other => panic!("{other:?}"),
+        }
+    };
+    for (name, applied, want) in [("Eps", 1, (true, &art)), ("Broken", 0, (true, &art)), ("Png", 1, (false, &photo)), ("Eps", 1, (true, &art))] {
+        let r = s.execute("dataset.select", &json!({"name": name})).unwrap();
+        assert_eq!((r["applied"].as_u64(), r["skipped"].as_u64()), (Some(applied), Some(1 - applied)), "{name}: {r}");
+        assert_eq!(shown(&s), (want.0, want.1.clone()), "{name}");
+        let after = bounds(&s, id);
+        assert!((after.origin() - before.origin()).hypot() < 1e-6 && (after.size() - before.size()).to_vec2().hypot() < 1e-6, "{name}: {after:?}");
+        assert_eq!(s.doc().unwrap().doc.variables.objects_of("Photo"), [id], "{name}: still bound");
+    }
+    s.execute("dataset.capture", &json!({"name": "Now"})).unwrap();
+    let sets = s.execute("dataset.list", &json!({})).unwrap();
+    let now = sets["datasets"].as_array().unwrap().iter().find(|d| d["name"] == "Now").unwrap();
+    assert_eq!(now["values"]["Photo"], json!({"image": art}));
+
+    // Bound by the content slot, from the selection and by name.
+    let r = s.execute("variable.setBinding", &json!({"id": id.0, "slot": "content"})).unwrap();
+    assert_eq!(r["unbound"], json!(["Photo"]), "{r}");
+    s.execute("variable.setBinding", &json!({"id": id.0, "slot": "content", "variable": "Photo"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.variables.objects_of("Photo"), [id]);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let made = s.execute("variable.makeImageDynamic", &json!({})).unwrap();
+    assert_eq!((&made["kind"], &made["ids"]), (&json!("image"), &json!([id.0])), "{made}");
+    let shape = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let e = s.execute("variable.bind", &json!({"variable": "Photo", "ids": [shape]})).unwrap_err().to_string();
+    assert!(e.contains("is not an image or a linked file"), "{e}");
+}
+
+/// A data set warns once for an EPS file that distorted images can't show, even when the row applies nothing.
+#[test]
+fn image_data_sets_warn_when_distorted_images_cannot_show_an_eps() {
+    let dir = Folder::new("distorted-eps-data-sets");
+    let (photo, art) = (dir.file("photo.png"), dir.file("art.eps"));
+    write(&photo, &png(60, 30, RED));
+    write(&art, RED_EPS.as_bytes());
+    let mut s = session();
+    let distorted = [place(&mut s, &photo), place(&mut s, &photo)];
+    for id in distorted {
+        s.execute("object.distort", &json!({"ids": [id.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    }
+    let before = distorted.map(|id| image(&s, id));
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": distorted.map(|id| id.0)})).unwrap();
+    s.execute("dataset.new", &json!({"name": "Eps", "values": {"Photo": art}})).unwrap();
+
+    let warning = json!(["art.eps: an image changed by Perspective Distort or Free Distort shows image files only"]);
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("dataset.select", &json!({"name": "Eps"})).unwrap();
+    assert_eq!((&r["applied"], &r["skipped"], &r["warnings"]), (&json!(0), &json!(2), &warning), "{r}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(distorted.map(|id| image(&s, id)), before);
+
+    let plain = place(&mut s, &photo);
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [plain.0]})).unwrap();
+    let r = s.execute("dataset.select", &json!({"name": "Eps"})).unwrap();
+    assert_eq!((&r["applied"], &r["skipped"], &r["warnings"]), (&json!(1), &json!(2), &warning), "{r}");
+    assert_eq!(distorted.map(|id| image(&s, id)), before);
+    assert!(matches!(s.doc().unwrap().doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)));
+}
+
+/// A `.ai` whose data includes an EPS file that can't be read is written over only with
+/// `acknowledgeLoss`, whether the linked file is found or not: the linked image doesn't keep the
+/// included bytes. One that can be read keeps them, also when an image variable binds it, and nothing
+/// is asked.
+#[test]
+fn an_included_eps_that_is_not_read_asks_before_the_ai_is_written_over() {
+    use vectorcraft_eps::{LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT};
+    let unreadable = RED_EPS.replace("rectfill", "nosuchoperator");
+    for (lost, bound, there) in [(true, true, false), (true, true, true), (false, true, false), (false, false, false)] {
+        let eps = if lost { unreadable.as_str() } else { RED_EPS };
         let dir = Folder::new("included-eps-of-a-variable");
         // An image file is there now, which a linked image can show.
         let linked = dir.file("logo.png");
@@ -2268,34 +2462,25 @@ fn an_included_eps_that_an_image_variable_binds_asks_before_the_ai_is_written_ov
             write(&linked, &png(600, 300, RED));
         }
         let named = linked.replace('\\', "/");
-        let art = format!(
-            "%AI5_BeginPlace\n%%FileType: 0\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n({named})`\n\
-             %%BeginDocument: {named}\n{eps}\n%%EndDocument\n%AI26_BeginPlacedObjectPreview\n\
-             2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n{}",
-            ai::named("logo")
-        );
-        let layer = ai::layer("Art", &art);
-        let data = ai::editing_data(200.0, 100.0, &if bound { library.clone() + &layer } else { layer });
-        // The PDF part draws the look of the preview.
-        let file = ai::ai(data.as_bytes(), "0.56 0.56 0.87 rg 20 50 60 30 re f");
+        let file = ai_with_a_linked_eps(&named, &format!("%%BeginDocument: {named}\n{eps}\n%%EndDocument"), bound);
         let path = dir.file("poster.ai");
         write(&path, &file);
         let mut s = session();
         let r = open(&mut s, &path);
         let doc = &s.doc().unwrap().doc;
         assert_eq!(doc.variables.objects_of("Logo").len(), usize::from(bound), "{r}");
-        assert_eq!(doc.images.values().any(|blob| blob.bytes.as_slice() == eps.as_bytes()), !bound, "the included bytes: {r}");
+        assert_eq!(doc.images.values().any(|blob| blob.bytes.as_slice() == eps.as_bytes()), !lost, "the included bytes: {r}");
         let noted = |note: &str| r["warnings"].as_array().is_some_and(|notes| notes.iter().any(|w| w == note));
-        assert_eq!([noted(PLACED_COPIES_LEFT_OUT), noted(LINKED_PREVIEWS)], [bound, bound && !there], "{r}");
+        assert_eq!([noted(PLACED_COPIES_LEFT_OUT), noted(LINKED_PREVIEWS)], [lost, lost && !there], "{r}");
         if there {
             assert_eq!(r["missingLinks"], json!([]), "{r}");
         }
-        if bound {
+        if lost {
             let error = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
             assert!(error.contains("left things out") && error.contains(PLACED_COPIES_LEFT_OUT), "{error}");
             assert_eq!(std::fs::read(&path).unwrap(), file);
         }
-        s.execute("document.export", &json!({"path": path, "acknowledgeLoss": bound})).unwrap();
+        s.execute("document.export", &json!({"path": path, "acknowledgeLoss": lost})).unwrap();
         assert_ne!(std::fs::read(&path).unwrap(), file, "written over");
     }
 }

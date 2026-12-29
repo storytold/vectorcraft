@@ -1009,14 +1009,14 @@ pub struct PlacedPage {
     pub size: (f64, f64),
 }
 
-/// An included EPS whose linked preview becomes a placed document after variable binding.
+/// An included EPS whose linked preview becomes a placed document once it is settled where placed files go.
 #[derive(Debug)]
 pub struct PlacedEps {
     /// The linked image.
     pub id: NodeId,
-    /// The document that replaces the image unless an image variable binds it.
+    /// The document that replaces the image.
     pub placed: vectorcraft_doc::PlacedDocument,
-    /// The EPS bytes stored under the placed document's key only when it replaces the image.
+    /// The EPS bytes stored under the placed document's key when it replaces the image.
     pub blob: vectorcraft_doc::ImageBlob,
 }
 

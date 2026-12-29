@@ -1460,8 +1460,8 @@ impl<'a> Reader<'a> {
     /// `~`: the placed file read since `%AI5_BeginPlace` becomes a linked image in its place that
     /// shows the preview the data keeps of it, as a linked image whose file is missing does. An EPS
     /// file whose bytes the data includes becomes a placed document when it can be read as one
-    /// ([`Self::placed_eps`]); one with a preview stays a linked image when an image variable binds it,
-    /// which the importer settles later. A named file in a legacy program with no preview or retained bytes
+    /// ([`Self::placed_eps`]); one with a preview is a linked image until the importer has settled where
+    /// placed files go ([`PlacedEps`]). A named file in a legacy program with no preview or retained bytes
     /// shows a placeholder ([`Self::place_without_pixels`]). Any other file without a preview or
     /// readable bytes, and one without a path or a matrix, isn't read. Included bytes that a link
     /// doesn't keep are noted ([`PLACED_COPIES_LEFT_OUT`]).
@@ -1500,8 +1500,8 @@ impl<'a> Reader<'a> {
             {
                 let Some((placed, blob)) = self.placed_eps(m, path.clone(), eps, folder.clone(), hidden) else { return Ok(()) };
                 if let Some((png, w, h)) = preview {
-                    // No image variable binds pattern or brush art, which a reader of its own
-                    // reads: there the placed document goes in at once.
+                    // A reader of its own reads pattern and brush art, whose placed files stay
+                    // where they are: there the placed document goes in at once.
                     if self.pattern.is_some() {
                         return self.add_placed_eps(placed, blob, hidden);
                     }
@@ -1582,14 +1582,13 @@ impl<'a> Reader<'a> {
         let key = linked_key(&blob, &path);
         let fresh = !self.doc.images.contains_key(&key);
         self.doc.images.entry(key.clone()).or_insert(blob);
-        // An included EPS file shows its preview only when an image variable binds it, which the
-        // importer notes then.
+        // An included EPS file shows its preview only until the importer puts its placed document there.
         if deferred.is_none() {
             self.mixed_inks = true;
             self.warn(LINKED_PREVIEWS);
-        }
-        if deferred.is_none() && included {
-            self.warn(PLACED_COPIES_LEFT_OUT);
+            if included {
+                self.warn(PLACED_COPIES_LEFT_OUT);
+            }
         }
         let id = NodeId(self.doc.peek_next_id());
         let shift = elsewhere.filter(|_| self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE);

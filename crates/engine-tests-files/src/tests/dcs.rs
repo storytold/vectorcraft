@@ -763,6 +763,37 @@ fn a_file_that_lost_its_clipping_path_unclips_the_image() {
     );
 }
 
+/// A DCS file replaced by an ordinary EPS file shows that file's art: Update Links makes its images,
+/// one of them in a symbol, placed documents, which the DCS file's clipping path doesn't clip.
+#[test]
+fn an_ordinary_eps_in_place_of_a_dcs_file_is_a_placed_document_without_the_clip() {
+    let dir = temp_dir("update-ordinary-eps");
+    let path = write(&dir, "pic.eps", &two_plates());
+    let mut s = session();
+    let r = s.execute("file.place", &json!({ "path": path, "at": [100, 100] })).unwrap();
+    let id = image_of(&s, &r["ids"][0]).id;
+    let other = s.execute("file.place", &json!({ "path": path, "at": [200, 100] })).unwrap();
+    s.execute("symbol.new", &json!({ "name": "Pic", "ids": [other["ids"][0]] })).unwrap();
+    assert!(symbol_clip_width(&s, "Pic").is_some(), "clipped by the DCS file's path");
+    let before = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 20\n%%EndComments\n0 0 40 20 rectfill\n%%EOF\n";
+    std::fs::write(&path, eps).unwrap();
+    s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let node = doc.node(id).unwrap();
+    assert!(matches!(node.kind, NodeKind::PlacedDocument(_)), "{:?}", node.kind);
+    let after = node.geometric_bounds().unwrap();
+    assert!((after.origin() - before.origin()).hypot() < 1e-6 && (after.size() - before.size()).to_vec2().hypot() < 1e-6, "{before:?} → {after:?}");
+    let parent = doc.parent_of(id).and_then(|p| doc.node(p)).expect("the group stays");
+    assert!(matches!(parent.kind, NodeKind::Group { clip: false, .. }), "{:?}", parent.kind);
+    let (mut placed, mut clipped) = (0, 0);
+    doc.symbols.iter().find(|w| w.name == "Pic").unwrap().art.walk(&mut |n| {
+        placed += usize::from(matches!(n.kind, NodeKind::PlacedDocument(_)));
+        clipped += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. }));
+    });
+    assert_eq!((placed, clipped), (1, 0), "the symbol's image follows");
+}
+
 /// [`single_file`] of a Cyan and a spot plate wider than a preview, so a document saved without
 /// its linked files keeps a preview of the image; its composite is drawn through the left
 /// `clip_width` points of the page (`10` or `15`, so the plates stay where the header says).
