@@ -592,6 +592,7 @@ fn weigh_warps(w: &mut Writer, unstyled_warps: bool) {
     } else if unstyled_warps {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
+    w.weigh_masked();
 }
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with

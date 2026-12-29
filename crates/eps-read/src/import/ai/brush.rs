@@ -1939,6 +1939,33 @@ pub fn brushes_kept(brushes: &[(&str, &str, &str, Option<&Node>)]) -> Vec<bool> 
     out
 }
 
+/// What the reader spends on paths written with their brushes ([`BrushesRead::compared`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrushWork {
+    /// The work of comparing their colors, without that of collecting their art's.
+    colors: usize,
+    /// How many of them are checked against their looks, and the work of drawing those
+    /// ([`ChecksLeft`]).
+    paths: usize,
+    drawn: usize,
+}
+
+impl BrushWork {
+    /// This and `other`.
+    pub fn plus(self, other: Self) -> Self {
+        Self { colors: self.colors + other.colors, paths: self.paths + other.paths, drawn: self.drawn + other.drawn }
+    }
+
+    /// What this has past `other`.
+    pub fn less(self, other: Self) -> Self {
+        Self {
+            colors: self.colors.saturating_sub(other.colors),
+            paths: self.paths.saturating_sub(other.paths),
+            drawn: self.drawn.saturating_sub(other.drawn),
+        }
+    }
+}
+
 /// Brush objects a writer writes, as the reader reads them together from one file, for checking
 /// the art styles that name them ([`Self::style_reads`]).
 pub struct BrushesRead {
@@ -1953,9 +1980,8 @@ pub struct BrushesRead {
     /// How much more work the reader may do comparing the colors of the paths written after those
     /// checked ([`written_look_comparisons`]).
     look_comparisons: usize,
-    /// The work of comparing the colors of the paths checked, without that of collecting their art's
-    /// ([`Self::compare_back`]).
-    compared: usize,
+    /// What the reader spends on the paths checked ([`Self::compare_back`]).
+    compared: BrushWork,
     /// What the reader may still spend checking the paths written after those asked about.
     checks: ChecksLeft,
     /// How much more work may go into drawing paths to see what their checks take ([`as_drawn`]),
@@ -1993,24 +2019,27 @@ impl BrushesRead {
             sections,
             art,
             look_comparisons: written_look_comparisons(),
-            compared: 0,
+            compared: BrushWork::default(),
             checks: ChecksLeft::written(),
             drawing: 4 * max_draw_work().import,
             pixel_checks: 4 * MAX_BRUSH_CHECKS,
         }
     }
 
-    /// The work of comparing the colors of the paths checked so far.
-    pub fn compared(&self) -> usize {
+    /// What the reader spends on the paths checked so far.
+    pub fn compared(&self) -> BrushWork {
         self.compared
     }
 
     /// Of the paths checked, those written take the work `compared` ([`Self::compared`]): the rest is
-    /// left for others. The colors of a brush's art are collected once, so that work stays taken, as
-    /// do the reader's checks ([`ChecksLeft`]) of the paths.
-    pub fn compare_back(&mut self, compared: usize) {
-        self.look_comparisons += self.compared.saturating_sub(compared);
-        self.compared = self.compared.min(compared);
+    /// left for others. The colors of a brush's art are collected once, so that work stays taken. So
+    /// does the work of drawing the paths here ([`Self::drawing`], [`Self::pixel_checks`]).
+    pub fn compare_back(&mut self, compared: BrushWork) {
+        let back = self.compared.less(compared);
+        self.look_comparisons += back.colors;
+        self.checks.paths += back.paths;
+        self.checks.work += back.drawn;
+        self.compared = self.compared.less(back);
     }
 
     /// Check whether the reader gives each brushed stroke of art style `parsed` its brush and
@@ -2091,7 +2120,8 @@ impl BrushesRead {
             self.look_comparisons += compared;
             return None;
         }
-        self.compared += compared;
+        let spent = BrushWork { colors: compared, paths: self.checks.paths - checks.paths, drawn: self.checks.work - checks.work };
+        self.compared = self.compared.plus(spent);
         self.checks = checks;
         Some(refused)
     }

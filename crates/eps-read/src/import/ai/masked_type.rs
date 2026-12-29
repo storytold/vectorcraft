@@ -91,6 +91,14 @@ pub(super) fn objects_in_masks(
     find.found
 }
 
+/// Those of `wanted` that show in the art of the opacity masks on `layers`: the ones a writer counts as
+/// compared with the pages they are on when its file is opened ([`super::WarpedType::settle_masked`]). A
+/// layer that doesn't print counts as shown, as some pages draw it.
+pub fn shown_in_masks(layers: &[Arc<Node>], wanted: &HashSet<NodeId>) -> HashSet<NodeId> {
+    let found = objects_in_masks(layers, &[], wanted, true);
+    found.into_iter().filter(|(_, n)| n.shown).map(|(id, _)| id).collect()
+}
+
 /// Is all of `n`, the art of its opacity masks included, within the depth limit when it is `depth` deep?
 pub(super) fn fits(n: &Node, depth: usize) -> bool {
     let mask = n.extras().mask.as_ref().map(|m| &m.art);

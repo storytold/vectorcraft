@@ -48,6 +48,8 @@ pub(in crate::ai_editing) const PANEL_EMPTY: &str =
 pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const COPY_WORK: &str = "objects other than type and images with a Transform that makes copies are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const MASK_COMPARISONS: &str = "objects in opacity masks whose effects or dashes are compared with artboards when the file is opened are written as their drawn look, without live effects, in the editing data for other apps past the 2,048 comparisons with artboards that they share with envelopes, images, paths and type";
+pub(in crate::ai_editing) const APPLIED_PATHFINDERS: &str = "groups whose Pathfinder effect the editing data can't hold are written as the pieces it makes, where it can no longer be edited, in the editing data for other apps; their other effects stay live";
 pub(in crate::ai_editing) const PANEL_DISTORTS: &str = "graphic styles with a Free Distort that bends the whole outline open from the editing data with one that moves each anchor and handle by itself, so they can draw another outline";
 pub(in crate::ai_editing) const TYPE_DISTORTS: &str = "type with a Free Distort that bends the whole outline opens from the editing data with one that moves each anchor and handle by itself, so it can draw another outline";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform past the 256 checks that envelopes, such images, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp share, images with a Warp that take more than 32 of them (one for each copy under each Warp and Transform), images past the 2,048 comparisons with artboards that they and envelopes share, and images left once the effects compared with drawn looks have made 8 million points or 32 million lines, are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
@@ -994,6 +996,18 @@ fn gradient_stays(look: &Node, orig: &Node) -> bool {
     !drawn.is_empty() && drawn.iter().all(same)
 }
 
+/// `n`, in the art of an opacity mask, as the reader compares it with its drawn look on each page once the
+/// layers are read ([`crate::import::compared_in_mask`]): shown, without its opacity mask and, for an
+/// image, without shadows, glows, feathers and blurs.
+fn as_compared_in_mask(n: &Node) -> Node {
+    let mut n = if matches!(n.kind, NodeKind::Image(_)) { crate::import::without_raster_effects(n, &n.appearance) } else { n.clone() };
+    n.visible = true;
+    if n.extras().mask.is_some() {
+        n.extras_mut().mask = None;
+    }
+    n
+}
+
 /// The paths and compound paths among `objects` that take a check of the reader's ([`compared_path`],
 /// [`warped_path`]). `art` is the art they are in as baking left it: a path whose gradient an effect
 /// moves there is written as its drawn look ([`Writer::path_reads`]) and takes none.
@@ -1232,6 +1246,30 @@ fn own_objects(orig: &Node, typed: Option<&StyledType>, live: Option<&LiveArt>) 
         _ if live.is_some() => 1,
         _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
     }
+}
+
+/// How much of `room` for objects is left once `n`, a drawn look of paths, images and groups of them, and
+/// the art of its opacity masks are written. `None` when they don't fit, or for other art, such as type
+/// and strokes with a brush or a gradient, whose size is known only when it is written.
+fn room_after(n: &Node, room: usize) -> Option<usize> {
+    let objects = match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let items = super::visible_items(n);
+            if items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() || matches!(s.paint, Paint::Gradient(_)))) {
+                return None;
+            }
+            let each = own_objects(n, None, None);
+            // A group of an object for each fill and stroke.
+            if super::splits(n) { each.saturating_mul(items.len()).saturating_add(1) } else { each }
+        }
+        NodeKind::Image(_) | NodeKind::Group { .. } => 1,
+        _ => return None,
+    };
+    let left = room.checked_sub(objects)?;
+    // A compound path is one object of all its parts.
+    let members = if let NodeKind::Group { children, .. } = &n.kind { children.as_slice() } else { &[] };
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    members.iter().chain(mask).try_fold(left, |room, member| room_after(member, room))
 }
 
 /// Is `n` a stack ([`paint_stack`]) with a gradient fill?
@@ -2931,12 +2969,16 @@ impl Writer<'_> {
     /// alone from here on, without its other effects: the reader would take a copy with pieces missing
     /// for the whole group. Its opacity mask is such a part, because the pieces alone may leave room
     /// for it. Groups in one another's masks aren't each tried again. A group whose Transform's copies
-    /// the reader's checks have no room for ([`Self::copies_after`]) is written as its pieces alone too.
+    /// the reader's checks have no room for ([`Self::copies_after`]), or a group in an opacity mask that
+    /// its comparisons with pages have none for ([`Self::take_mask_pages`]), is written as its pieces alone
+    /// too. One written with the style warns that its Pathfinder effects are applied
+    /// ([`APPLIED_PATHFINDERS`]).
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
         // The definitions that the group's masks ask for stay when it is taken out again, so they are
         // written before the marks: the stories of type in those masks go with the group.
         self.define_asked_symbols(n);
-        let Some(copies_left) = self.copies_after(applied) else {
+        let room = self.copies_after(applied).and_then(|copies| self.take_mask_pages(n).map(|pages| (copies, pages)));
+        let Some((copies_left, pages)) = room else {
             self.leave_applied_style(n.id);
             return false;
         };
@@ -2944,10 +2986,12 @@ impl Writer<'_> {
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
         if self.styled_object(&pieces(n), applied, name, None, copies_left, None) == Styling::Written {
+            self.warn(APPLIED_PATHFINDERS);
             return true;
         }
         let lines = self.body.split_off(body);
         self.give_back(charges, &lines);
+        self.mask_comparisons_left += pages;
         self.forget_left_out(charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
@@ -3307,6 +3351,72 @@ impl Writer<'_> {
         }
     }
 
+    /// Find how many comparisons with pages the reader makes for the objects in the layers' opacity masks
+    /// ([`Self::mask_pages`]), and how many the art on the layers and the type with a Warp, which it
+    /// compares before them, leave ([`Self::mask_comparisons_left`]). Nothing is measured where all the
+    /// objects on every page stay within the limit.
+    pub(in crate::ai_editing) fn weigh_masked(&mut self) {
+        let doc = self.doc;
+        let objects = self.styled.len().saturating_add(self.applied_groups.len()).saturating_add(crate::import::ENVELOPE_CHECKS);
+        // The artboards, and the box of the art or an EPS's page.
+        if objects.saturating_mul(doc.artboards.len() + 1) <= crate::import::MAX_PAGE_COMPARISONS {
+            return;
+        }
+        // Type in such art is written as its outlines.
+        let compared = |n: &&Arc<Node>| !matches!(n.kind, NodeKind::Text(_)) && crate::import::compared_in_mask(n);
+        let mut wanted: HashSet<NodeId> = self.styled.values().filter(compared).map(|n| n.id).collect();
+        // The groups written as the pieces of their Pathfinder effects keep the effects that baking left.
+        let mut pieces: HashMap<NodeId, &Node> = HashMap::new();
+        for l in doc.layers.iter().filter(|_| !self.applied_groups.is_empty()) {
+            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+                if self.applied_groups.contains(&n.id) && !n.appearance.effects.is_empty() && crate::import::compared_in_mask(n) {
+                    pieces.entry(n.id).or_insert(n);
+                }
+            });
+        }
+        wanted.extend(pieces.keys());
+        if wanted.is_empty() {
+            return;
+        }
+        let shown = crate::import::shown_in_masks(&doc.layers, &wanted);
+        if shown.is_empty() {
+            return;
+        }
+        let (pages, symbols, full) = (self.compared_pages(), doc.symbol_boxes(), Affine::scale(self.canvas_scale));
+        let on = |n: &Node| drawn_box(n, &symbols).map_or(0, |b| crate::import::page_comparisons(&pages, full.transform_rect_bbox(b)));
+        let compared = pieces.into_values().chain(self.styled.values().map(|n| &**n)).filter(|n| shown.contains(&n.id));
+        self.mask_pages = compared.map(|n| (n.id, on(&as_compared_in_mask(n)))).collect();
+        // The masks are written among the objects on the layers, so all of these that may be written live
+        // count, also those that turn out to have no comparisons left. A large canvas has no type with a
+        // Warp ([`plain_type_style`]).
+        let full_size = self.canvas_scale == 1.0;
+        let mut outside = HashSet::new();
+        doc.layers.iter().for_each(|l| {
+            l.walk(&mut |n| {
+                outside.insert(n.id);
+            });
+        });
+        let warped_type =
+            |n: &&Arc<Node>| matches!(n.kind, NodeKind::Text(_)) && n.visible && crate::import::warps(&n.appearance) && outside.contains(&n.id);
+        let typed = self.styled.values().filter(|n| full_size && warped_type(n)).map(|n| on(n)).sum();
+        let left = self.warped_type.as_ref().map(|save| save.left_for_masks(typed));
+        self.mask_comparisons_left = left.unwrap_or_else(|| self.warped_type_save().left_for_masks(typed));
+    }
+
+    /// Take the comparisons with pages that the reader makes for `orig`, about to be written with its art
+    /// style, when it is an object in the art of an opacity mask on the layers ([`Self::mask_pages`]): how
+    /// many. `None`, with a warning, when there are too few left.
+    fn take_mask_pages(&mut self, orig: &Node) -> Option<usize> {
+        let in_mask = self.mask_level == Some((self.hidden, self.nest)) && !self.in_definition() && !self.mask_members_compared_together;
+        let pages = self.mask_pages.get(&orig.id).copied().filter(|_| in_mask).unwrap_or(0);
+        let Some(left) = self.mask_comparisons_left.checked_sub(pages) else {
+            self.warn(MASK_COMPARISONS);
+            return None;
+        };
+        self.mask_comparisons_left = left;
+        Some(pages)
+    }
+
     /// Add to `out` the objects in `n`, art of the layers, whose paths and images are written without an art style
     /// ([`Self::with_style`]): those of a graph written as a graph, clipping objects and those in art cut
     /// to a clipping object that isn't a path. `within`: `n` is in such art. A path that baking made a
@@ -3334,15 +3444,16 @@ impl Writer<'_> {
     /// cut to a clipping object takes none. Envelopes in opacity masks, pattern tiles, art cut to a clipping
     /// object and other envelopes' contents are not among them, nor are those the reader opens in another shape, those
     /// of threaded type or type with text wrap options, or those of any type in a symbol's definition:
-    /// they are written as their art ([`super::ENVELOPES`]). The boxes of the objects are at the scale of
-    /// the canvas and the pages at full size, which are the same here: a large canvas compares no paths
-    /// or type ([`drawn_on_large_canvas`], [`plain_type_style`]).
+    /// they are written as their art ([`super::ENVELOPES`]). The boxes of the objects and the pages are at
+    /// full size. A large canvas compares no paths or type ([`drawn_on_large_canvas`],
+    /// [`plain_type_style`]).
     fn warped_type_save(&mut self) -> crate::import::WarpedTypeSave {
         let limit = crate::import::ENVELOPE_CHECKS;
         let doc = self.doc;
         let pages = self.compared_pages();
         let symbols = doc.symbol_boxes();
-        let reach = |n: &Node| drawn_box(n, &symbols);
+        let full = Affine::scale(self.canvas_scale);
+        let reach = |n: &Node| drawn_box(n, &symbols).map(|b| full.transform_rect_bbox(b));
         // An object on the layers that is in a graph written as a graph or in art cut to a clipping object
         // takes no check.
         let mut drawn_alone = HashSet::new();
@@ -3373,14 +3484,15 @@ impl Writer<'_> {
         let mut held = HashMap::new();
         // A placed document's symbol copy that nothing shows has no definition ([`Self::symbols`]).
         let unshown = doc.unshown_unsliced_copies();
+        let mut definitions = 0;
         for s in doc.symbols.iter().filter(|s| !unshown.contains(s.name.as_str())) {
             let defined = self.symbol_envelopes(&s.name, Place { moved: true, in_symbol: true, nest: 1 }, &mut held);
-            others.extend(std::iter::repeat_n(None, defined.min(limit.saturating_sub(others.len()))));
+            definitions += defined.min(limit.saturating_sub(others.len() + definitions));
         }
         for l in &doc.layers {
             envelopes(l, &mut |n| {
                 let count = self.live_envelopes(n, Place { moved: true, in_symbol: false, nest: 0 }, &mut held);
-                let room = limit.saturating_sub(others.len());
+                let room = limit.saturating_sub(others.len() + definitions);
                 if count > 0 && room > 0 {
                     // The reader compares an envelope in a symbol's art whole. Where a clipping path in
                     // that art cuts it, the box of what shows can miss pages the envelope is on.
@@ -3408,18 +3520,19 @@ impl Writer<'_> {
             let art = doc.pattern(name).map(|p| p.art.as_slice()).unwrap_or_default();
             warped.extend(std::iter::repeat_n(no_page, in_definition(objects, art)));
         }
-        let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
+        let definition_art = defined.chain(kept).flat_map(|(_, objects)| objects.values());
         // Once the others take all of the checks, no image is read: more of them only change what paths
         // under a Warp are compared with.
-        if others.len() < limit || !warped.is_empty() {
-            let images: Vec<Arc<Node>> = definitions.filter(|n| checked_image(n)).cloned().collect();
+        if others.len() + definitions < limit || !warped.is_empty() {
+            let images: Vec<Arc<Node>> = definition_art.filter(|n| checked_image(n)).cloned().collect();
             // A symbol's art and a pattern's tile hold their linked images embedded.
             let in_symbol = std::mem::replace(&mut self.in_symbol, true);
             let images = self.compared_images(images);
             self.in_symbol = in_symbol;
-            others.extend(images.iter().map(|_| None).chain(std::iter::repeat_n(no_page, more(&images))));
+            definitions += images.len();
+            others.extend(std::iter::repeat_n(no_page, more(&images)));
         }
-        let mut save = crate::import::WarpedTypeSave::new(pages.iter().copied(), &others, &warped);
+        let mut save = crate::import::WarpedTypeSave::with_definitions(pages.iter().copied(), &others, &warped, definitions);
         save.work = self.effect_work;
         save
     }
@@ -3911,7 +4024,9 @@ impl Writer<'_> {
         let unchecked = (shaped_image(orig) && self.checks_left < checks_of(orig)) || (compared_path(orig) && check == 0);
         // So does an object with dashes aligned to corners.
         let undashed = aligned && self.dash_checks_left == 0;
-        let Some(copies_left) = self.copies_after(orig).filter(|_| !unchecked && !undashed) else {
+        // An object in an opacity mask takes comparisons with pages of those left for masks.
+        let copies_left = self.copies_after(orig).filter(|_| !unchecked && !undashed);
+        let Some((copies_left, pages)) = copies_left.and_then(|copies| self.take_mask_pages(orig).map(|pages| (copies, pages))) else {
             self.path_check_back(check, shares);
             self.style_taken_back(mark, &told);
             self.instance_texts_unused(charges);
@@ -3934,6 +4049,7 @@ impl Writer<'_> {
         if styling != Styling::Written {
             self.path_check_back(check, shares);
             self.dash_checks_left += usize::from(aligned);
+            self.mask_comparisons_left += pages;
             self.style_taken_back(mark, &told);
             self.instance_texts_unused(charges);
         }
@@ -4072,7 +4188,10 @@ impl Writer<'_> {
             // As for the other objects of [`Self::with_style`].
             self.define_mask_symbols(orig);
             let copies_left = self.copies_after(orig)?;
-            Some(self.styled_object(n, orig, &name, None, copies_left, Some(&mut live)))
+            let pages = self.take_mask_pages(orig)?;
+            let styling = self.styled_object(n, orig, &name, None, copies_left, Some(&mut live));
+            self.mask_comparisons_left += if styling == Styling::Written { 0 } else { pages };
+            Some(styling)
         });
         if styling == Some(Styling::Written) {
             return true;
@@ -4729,6 +4848,14 @@ impl Writer<'_> {
         Some(StyledType { text, fitted: t.dynamic_text, story, frame: 0 })
     }
 
+    /// May object `n` (as baking left it; `orig` before baking), with no room for its look's group and
+    /// itself, fit without its style: a stack with a gradient fill ([`graded_stack`]), a group that holds
+    /// type, or an object other than type whose drawn look fits whole ([`room_after`])?
+    fn may_fit_unstyled(&self, n: &Node, orig: &Node, typed: bool) -> bool {
+        let typed_group = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig);
+        graded_stack(orig) || typed_group || (!typed && room_after(&drawn_look(n, orig), self.object_room()).is_some())
+    }
+
     /// Object `n` (as baking left it; `orig` before baking) with the style `name`: its lock and
     /// hidden state; its drawn look (a group of its vector art as baking left it, without shadows,
     /// glows or feathers, the object's transparency
@@ -4748,9 +4875,9 @@ impl Writer<'_> {
     /// written ([`Styling::NoRoom`]), and the object counts neither as written with its graphic style
     /// nor as written with a brush on its stroke. A stack with a gradient fill ([`graded_stack`]) without
     /// room for the objects is written as its drawn look instead, which may fit
-    /// ([`Styling::Cut`]), and so are live art and a group that holds type, without the style, and in a
-    /// copy of art any object without room for the name or for the text of its type. So too
-    /// when some of the look's art, of
+    /// ([`Styling::Cut`]), and so are live art and a group that holds type, without the style, any object
+    /// whose drawn look alone fits ([`Self::may_fit_unstyled`]) and in a copy of art any object without
+    /// room for the name or for the text of its type. So too when some of the look's art, of
     /// the object or of its opacity mask's art is left out for a limit after that, live art, `live`
     /// itself or a member of a group ([`Self::member_lost`]), isn't
     /// written live, an instance's symbol then has no
@@ -4781,12 +4908,10 @@ impl Writer<'_> {
         let room = self.take_art(1 + own, long_text(name.len()).saturating_add(text));
         self.copied = in_look;
         if !room {
-            // One object, such as a mesh, may still fit without its look, and so may a group of type. In a
-            // copy of art, so may any object that has no room for its style's name or its type's text: its
-            // drawn look has neither.
+            // In a copy of art, any object that has no room for its style's name or its type's text may
+            // still fit without its look: its drawn look has neither.
             let texts_short = self.missing_anchors != charges.missing_anchors;
-            let typed_group = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig);
-            if !texts_short && !graded_stack(orig) && live.is_none() && !typed_group {
+            if !texts_short && live.is_none() && !self.may_fit_unstyled(n, orig, typed.is_some()) {
                 return Styling::NoRoom;
             }
             if texts_short {
@@ -5083,6 +5208,12 @@ impl Writer<'_> {
             self.warn(super::on_path::ON_PATH);
         }
         let at_q = self.state;
+        // A group with Transform copies waits for a page comparison if the reader keeps its style.
+        // The reader then stops at the group. Its own mask is written outside this scope.
+        let together = self.mask_members_compared_together;
+        self.mask_members_compared_together |= self.mask_level.is_some_and(|(hidden, nest)| (hidden + 1, nest) == (self.hidden, self.nest))
+            && self.mask_pages.contains_key(&orig.id)
+            && crate::import::transform_copies(&orig.appearance) > 0;
         self.line(if *clip { "q" } else { "u" });
         if *clip {
             self.clipped(children);
@@ -5093,6 +5224,7 @@ impl Writer<'_> {
             }
         }
         self.line(if *clip { "Q" } else { "U" });
+        self.mask_members_compared_together = together;
     }
 
     /// The art of the drawn look of object `n`, as baking left it, or of live art `live`: without the
@@ -5284,14 +5416,16 @@ struct StyleMark {
 enum Styling {
     /// Written with its style.
     Written,
-    /// Left out: no room for its look's group and the object ([`Writer::take_art`]), or for the pixels
-    /// of all its copies ([`Writer::payload_bytes`]).
+    /// Left out: no room for its look's group and the object ([`Writer::take_art`]) nor for its look
+    /// alone ([`Writer::may_fit_unstyled`]), or none for the pixels of all its copies
+    /// ([`Writer::payload_bytes`]).
     NoRoom,
     /// Not written, as a copy of art had no room for the style's name or the text of its type, or taken
     /// out again, as some of its look, of the object or of its opacity mask had no room, or the
-    /// object itself or a member of the group isn't written as itself, or not written, as a stack with a
-    /// gradient fill had none for its look's group and the object: it is written without its style, a
-    /// stack as its drawn look; a frame of a thread is left out ([`Writer::styled_frame`]).
+    /// object itself or a member of the group isn't written as itself, or not written, as an object that
+    /// may fit without its style ([`Writer::may_fit_unstyled`]) had none for its look's group and the
+    /// object: it is written without its style, as its drawn look when it isn't live art; a frame of a
+    /// thread is left out ([`Writer::styled_frame`]).
     Cut,
 }
 
