@@ -1284,7 +1284,7 @@ impl<'a> Reader<'a> {
         let mut painted_types: HashMap<NodeId, (usize, usize)> = HashMap::new();
         for &(i, group) in &masks {
             let Some(n) = kids.get(i) else { continue };
-            let parts = self.painted_parts(n);
+            let parts = self.painted_part_count(n);
             let (painted, shown) = painted_types.entry(group).or_default();
             *painted += parts;
             *shown += if n.visible { parts } else { 0 };
@@ -1343,7 +1343,7 @@ impl<'a> Reader<'a> {
     }
 
     /// How many parts `n`, a type mask that went out of wraparound text, paints.
-    fn painted_parts(&self, n: &Node) -> usize {
+    fn painted_part_count(&self, n: &Node) -> usize {
         if let Some(paint) = self.type_paints.get(&n.id) {
             paint.behind.len() + paint.under.len() + paint.over.len()
         } else if matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces {
