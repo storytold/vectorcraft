@@ -203,7 +203,7 @@ thread_local! {
     /// Inside [`keeping_failed_outlines`]: a live object with a stroke too complex to outline
     /// completely stays live.
     static KEEP_FAILED_OUTLINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Inside [`keeping_spot_blends`]: blends between different spot colors stay live.
+    /// Inside [`keeping_spot_blends`]: blends of a spot color and another paint stay live.
     static KEEP_SPOT_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`bake_node`] is baking the keys of a blend that [`keeping_spot_blends`] keeps live. A
     /// blend pairs the members of a group with others, but not those of a blend, an envelope or a Repeat,
@@ -1287,8 +1287,8 @@ fn used_contents_bake(n: &Node, bakes: fn(&Node) -> bool) -> bool {
 /// generates are charged to [`REPEATER_LEFT`].
 ///
 /// `None` for other objects, for one whose contents have nothing to bake, at 0% opacity, inside an
-/// object the export leaves out ([`UNWRITTEN`]), in a clipping path ([`CLIPPING_PATH`]), around blends
-/// that a caller keeps live ([`keeping_spot_blends`]) and when the art does not fit in the allowance;
+/// object the export leaves out ([`UNWRITTEN`]), in a clipping path ([`CLIPPING_PATH`]), for an
+/// envelope around blends that a caller keeps live ([`keeping_spot_blends`]) and when the art does not fit in the allowance;
 /// the contents of `n` are then baked and `n` stays live. Color adjustments alone are baked in the contents of an
 /// envelope or Repeat, which has the same shape with them, and it stays live. With an instance of a
 /// symbol that the export places, it becomes its art whatever the symbol's art has baked: it
@@ -1307,7 +1307,8 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         || UNWRITTEN.with(std::cell::Cell::get)
         || baking_clipping_path()
         || !(for_members(n, places) || used_contents_bake(n, bakes))
-        || (KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
+        // The copies of a Repeat hold such a blend live, each its own.
+        || (matches!(n.kind, NodeKind::Envelope { .. }) && KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
     {
         return None;
     }
@@ -1398,16 +1399,9 @@ fn blends_spots(d: &Document, n: &Node) -> bool {
                 && !found
                 && children.len() > 1
             {
-                // The links so far, each once: two of them have a spot color and another paint.
-                let mut seen: Vec<Option<String>> = vec![];
-                found = children.iter().any(|key| {
-                    for link in links(key) {
-                        if !seen.contains(&link) {
-                            seen.push(link);
-                        }
-                    }
-                    seen.len() > 1
-                });
+                // Two different links are a spot color and another paint.
+                let mut all = children.iter().flat_map(|key| links(key));
+                found = all.next().is_some_and(|first| all.any(|link| link != first));
             }
         });
     }
@@ -4989,7 +4983,7 @@ pub fn keeping_failed_outlines<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Runs `f` with each [`bake_document`] and [`bake_art`] in it leaving blends with a spot color
-/// and any other paint in their keys, and the live objects they are in, live, for a caller that separates
+/// and any other paint in their keys, and the envelopes and blends they are in, live, for a caller that separates
 /// the document: it gives the keys of a blend the grays of each plate, and the steps then blend ink by ink.
 pub fn keeping_spot_blends<T>(f: impl FnOnce() -> T) -> T {
     let _keep = Flag::set(&KEEP_SPOT_BLENDS, true);

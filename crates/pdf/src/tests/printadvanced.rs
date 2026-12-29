@@ -148,13 +148,22 @@ fn separations_blend_spot_colors_with_effects_on_each_plate() {
     let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![shown, beside], 5.0, 5.0));
     let l = d.layers[0].id;
     d.insert(Some(l), 0, Node::new(NodeId(900), repeat)).unwrap();
-    assert!(live(&printed_document(&d, &separations)));
+    assert!(holds_blend(&printed_document(&d, &separations)));
     assert!(!live(&printed_document(&d, &settings(json!({})))), "composite output");
+}
+
+/// Is there a blend in the layers of `d` or in its symbols?
+fn holds_blend(d: &Document) -> bool {
+    let mut found = false;
+    for n in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)) {
+        n.walk(&mut |n| found |= matches!(n.kind, vectorcraft_doc::NodeKind::Blend { .. }));
+    }
+    found
 }
 
 /// Separations blend the steps between two spot colors on the plate of each ink when the keys hold a
 /// Repeat of an object with a geometry effect, which stays a Repeat for the blend, and when a Repeat
-/// with such an effect in it repeats the blend. Composite output holds the steps.
+/// with such an effect in it repeats the blend. The objects are at the same places in composite output.
 #[test]
 fn separations_blend_spot_colors_around_a_repeat_with_effects_on_each_plate() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, NodeId, NodeKind, RepeatSpec};
@@ -179,7 +188,20 @@ fn separations_blend_spot_colors_around_a_repeat_with_effects_on_each_plate() {
     let keys = blend(key(920, 10.0, "Ink A"), key(930, 110.0, "Ink B"));
     let plain = blend(square(901, 10.0, "Ink A"), square(902, 60.0, "Ink B"));
     let inside = grid(910, vec![Arc::new(plain), grown(square(911, 90.0, "Ink B"))]);
-    for (what, n) in [("in the keys", keys), ("around the blend", inside)] {
+    // Each key has both inks in the same order, so each of its members pairs with one of its own ink.
+    let two = |id, x| Node::group(NodeId(id), vec![Arc::new(square(id + 1, x, "Ink A")), Arc::new(square(id + 2, x + 22.0, "Ink B"))]);
+    let pairs = grid(910, vec![Arc::new(blend(two(940, 10.0), two(950, 42.0))), grown(square(911, 90.0, "Ink B"))]);
+    let centers = |d: &Document| {
+        let mut out = vec![];
+        vectorcraft_effects::expand_live_deep(Some(d), &d.layers[0]).walk(&mut |n| {
+            if n.path_data().is_some() && n.appearance.has_drawn_fill() {
+                out.extend(n.geometric_bounds().map(|b| (b.center().x.round() as i64, b.center().y.round() as i64)));
+            }
+        });
+        out.sort_unstable();
+        out
+    };
+    for (what, n, mixes) in [("in the keys", keys, true), ("around the blend", inside, true), ("around a blend of two inks", pairs, false)] {
         let id = n.id;
         let mut d = Document::new(200.0, 100.0);
         for name in ["Ink A", "Ink B"] {
@@ -187,11 +209,12 @@ fn separations_blend_spot_colors_around_a_repeat_with_effects_on_each_plate() {
         }
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
         let separations = settings(json!({"output": {"mode": "separations"}}));
-        let stays = |d: &Document| vectorcraft_doc::live::is_live(d.node(id).unwrap());
         let printed = printed_document(&d, &separations);
-        assert!(stays(&printed), "{what}");
+        assert!(holds_blend(&printed), "{what}");
         assert!(printed.node(NodeId(921)).is_none_or(vectorcraft_doc::live::is_live), "the Repeat in a key");
-        assert!(!stays(&printed_document(&d, &settings(json!({})))), "{what}: composite output");
+        let composite = printed_document(&d, &settings(json!({})));
+        assert!(!vectorcraft_doc::live::is_live(composite.node(id).unwrap()), "{what}: composite output");
+        assert_eq!(centers(&printed), centers(&composite), "{what}");
         for ink in ["Ink A", "Ink B"] {
             let plate = plate_document(&d, &separations, ink);
             let mut grays = std::collections::BTreeSet::new();
@@ -200,7 +223,8 @@ fn separations_blend_spot_colors_around_a_repeat_with_effects_on_each_plate() {
                     grays.insert((color.to_rgb()[0] * 100.0).round() as i32);
                 }
             });
-            assert!(grays.iter().filter(|g| (5..95).contains(*g)).count() >= 3, "{what}, {ink}: the steps are tints: {grays:?}");
+            let tints = grays.iter().filter(|g| (5..95).contains(*g)).count();
+            assert_eq!(tints >= 3, mixes, "{what}, {ink}: the steps between two inks are tints: {grays:?}");
         }
     }
 }

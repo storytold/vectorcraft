@@ -6268,7 +6268,7 @@ fn blends_of_several_spot_colors_are_kept_live() {
 }
 
 /// In the keys of a kept blend, and in their opacity masks, the copies of a Repeat are where the canvas
-/// draws them, and the Repeat in a key stays a live object, which the blend does not pair.
+/// draws them, also in the step between two such keys, and the Repeat in a key stays a live object, which the blend does not pair.
 #[test]
 fn the_repeats_in_a_kept_spot_blend_keep_the_places_of_their_copies() {
     use vectorcraft_doc::{OpacityMask, RepeatSpec};
@@ -6290,13 +6290,15 @@ fn the_repeats_in_a_kept_spot_blend_keep_the_places_of_their_copies() {
     };
     let offset = || fx("path.offsetPath", json!({"offset": 2}));
     for (effect, moved) in [(offset(), false), (fx("distort.transform", json!({"moveH": 7, "scaleV": 150})), true)] {
-        let source = || vec![Arc::new(square(832, None, Some(effect.clone())))];
-        for (what, spec) in [
-            ("grid", RepeatSpec::grid(source(), 5.0, 5.0)),
-            ("radial", RepeatSpec::radial(source(), 5, Some(60.0))),
-            ("mirror", RepeatSpec::mirror(source(), 90.0, 10.0)),
-        ] {
-            let repeat = || Node::new(NodeId(831), NodeKind::Repeat(spec.clone()));
+        type Spec = fn(Vec<Arc<Node>>) -> RepeatSpec;
+        let kinds: [(&str, Spec); 3] = [
+            ("grid", |source| RepeatSpec::grid(source, 5.0, 5.0)),
+            ("radial", |source| RepeatSpec::radial(source, 5, Some(60.0))),
+            ("mirror", |source| RepeatSpec::mirror(source, 90.0, 10.0)),
+        ];
+        for (what, spec) in kinds {
+            let repeat_at = |id: u64| Node::new(NodeId(id), NodeKind::Repeat(spec(vec![Arc::new(square(id + 1, None, Some(effect.clone())))])));
+            let repeat = || repeat_at(831);
             let alone = doc_with(repeat());
             let canvas = centers(&alone, &bake_document(&alone).unwrap().layers[0]);
             if what == "grid" && !moved {
@@ -6308,11 +6310,22 @@ fn the_repeats_in_a_kept_spot_blend_keep_the_places_of_their_copies() {
             masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node { id: NodeId(836), ..repeat() }, true)));
             let first = Node::group(NodeId(830), vec![Arc::new(masked), Arc::new(repeat())]);
             let mut n = blend(first.clone());
-            *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(square(840, None, None))];
+            let mut last = Node::group(NodeId(840), vec![Arc::new(square(845, None, None)), Arc::new(repeat_at(841))]);
+            last.transform(craft_geom::Affine::translate((0.0, 200.0)), false);
+            *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(last)];
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
             d.fix_next_id();
             let all = WrittenLayers { masks: true, ..ALL };
             let out = keeping_spot_blends(|| bake(&d, Some((true, u64::MAX, all)))).unwrap();
+            let whole = |keep: bool| {
+                let bake = || bake_document(&d).unwrap();
+                let out = if keep { keeping_spot_blends(bake) } else { bake() };
+                assert_eq!(is_live(&out, 810), keep, "{what}");
+                let mut centers = centers(&out, out.node(NodeId(810)).unwrap());
+                centers.sort_unstable();
+                centers
+            };
+            assert_eq!(whole(true), whole(false), "{what} with the step, moved {moved}");
             let key = out.node(NodeId(810)).unwrap().children().unwrap()[0].clone();
             let [masked, repeat] = key.children().unwrap().as_slice() else { panic!("two members") };
             assert!(vectorcraft_doc::live::is_live(repeat), "{what}");
