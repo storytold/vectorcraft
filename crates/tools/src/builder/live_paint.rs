@@ -155,7 +155,8 @@ fn lp_overlays(h: &LpHover, cache: &RegionCache, color: [u8; 3], width: f32, edg
         LpHover::Part(bp) => vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }],
         LpHover::Edge(bp) => vec![Overlay::Path { path: bp.clone(), color, width: edge_width, dashed: false }],
         LpHover::Region(i) => {
-            cache.map.regions.get(*i).map(|(_, bp, _)| vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }]).unwrap_or_default()
+            let region = cache.built.map.regions.get(*i);
+            region.map(|(_, bp, _)| vec![Overlay::Path { path: bp.clone(), color, width, dashed: false }]).unwrap_or_default()
         }
     }
 }
@@ -687,8 +688,9 @@ impl LivePaintBucketTool {
     fn paints_at(&self, cx: &ToolContext, p: Point, shift: bool) -> Cursor {
         let (wants_face, face, edge) = self.parts_at(cx, p, shift);
         let edge = edge.is_some();
-        let region =
-            || !lp_sel_all_live(cx) && self.cache.key.as_ref() == Some(&RegionCache::key_for(cx, true)) && self.cache.map.region_at(p).is_some();
+        let region = || {
+            !lp_sel_all_live(cx) && self.cache.key.as_ref() == Some(&RegionCache::key_for(cx, true)) && self.cache.built.map.region_at(p).is_some()
+        };
         let face = wants_face && !edge && (face.is_some() || region());
         if edge {
             Cursor::LivePaintBucketEdge
