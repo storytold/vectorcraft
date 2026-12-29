@@ -1827,6 +1827,53 @@ fn a_painted_clipping_piece_selected_on_its_own_keeps_its_paint() {
     }
 }
 
+/// Expand Appearance of a clip group whose clipping pieces are a filled and a stroked square, with Crop
+/// Marks that each copy carries: the marks of both copies go around the filled square too, and none of
+/// the hidden fills that place them is left.
+#[test]
+fn expanded_clipping_pieces_keep_their_crop_marks_without_the_fills_that_place_them() {
+    let mut s = session();
+    let art = backdrop(&mut s);
+    let filled = square(&mut s);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let stroked = square(&mut s);
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    run(&mut s, "object.move", json!({"dx": 40, "dy": 0}));
+    let group = s
+        .edit("Clip by painted pieces", |d, _| {
+            let mask = d.alloc_id();
+            d.wrap(&[filled, stroked], |children| {
+                let mut n = Node::group(mask, children);
+                n.extras_mut().clip_pieces = true;
+                for (id, params) in [("cropMarks", json!({})), ("distort.transform", json!({"moveV": 300, "copies": 1}))] {
+                    n.appearance.effects.push(vectorcraft_render::effects::new_effect(id, &params).unwrap());
+                }
+                n
+            })?;
+            let group = d.alloc_id();
+            d.wrap(&[mask, art], |children| Node::new(group, NodeKind::Group { children, clip: true }))?;
+            Ok(group)
+        })
+        .unwrap();
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let (mut marks, mut hidden) = (vec![], 0);
+    for l in &s.doc().unwrap().doc.layers {
+        l.walk(&mut |n| {
+            if n.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                marks.extend(n.geometric_bounds());
+            }
+            hidden += n.appearance.items.iter().filter(|i| i.measure_for_marks()).count();
+        });
+    }
+    let [low, high] = marks.as_slice() else { panic!("the marks of both copies: {marks:?}") };
+    assert!((low.width() - high.width()).abs() < 0.5 && ((low.y0 - high.y0).abs() - 300.0).abs() < 0.5, "{low:?} {high:?}");
+    // The fill is 50..150 across and the 4 pt stroke 88..192, and both are within 48..152 down.
+    let wider = low.width() - low.height();
+    assert!((wider - 38.0).abs() < 1.0, "the marks go around both squares: {low:?}");
+    assert_eq!(hidden, 0, "no hidden fill is left");
+}
+
 /// A failed clipping path outline stays live, and the clipped art still expands with its group.
 #[test]
 fn a_clipping_path_with_a_failed_outline_stays_live() {

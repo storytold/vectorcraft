@@ -41,7 +41,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
-use crate::reshape::SymbolNodes;
+use crate::reshape::{MeasuredArt, SymbolNodes};
 
 mod clipped;
 mod three_d;
@@ -3974,11 +3974,18 @@ fn closed_shapes(doc: Option<&Document>, n: &Node, mut m: Node) -> Vec<(PathData
     // The effects measure the raster effects as the Transform effects that ran left them, as in the pass
     // that draws the members.
     let mut ran = n.appearance.effects.clone();
+    let mut measured = MeasuredArt::take(&mut m);
     let mut reshape = |m: &mut Node, fx: &[&vectorcraft_doc::Effect]| {
         let place = |e: &&vectorcraft_doc::Effect| n.appearance.effects.iter().position(|x| std::ptr::eq(x, *e));
-        let fx: Vec<_> = fx.iter().filter_map(place).filter_map(|i| ran.get(i)).collect();
+        let places: Vec<usize> = fx.iter().filter_map(place).collect();
+        let fx: Vec<_> = places.iter().filter_map(|&i| ran.get(i)).collect();
+        measured.lend(m);
         let carry = crate::reshape::reshape_leaves_carrying(m, &fx, &ran, doc);
         carry.hide_skipped(&mut ran);
+        // The Transform effects left out are hidden now.
+        for e in places.iter().filter_map(|&i| ran.get(i)).filter(|e| e.visible) {
+            measured.follow(e, &ran, doc);
+        }
     };
     reshape(&mut m, before);
     clear_open_marks(&mut m);
@@ -4206,6 +4213,8 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    // No effect is left to use it.
+    MeasuredArt::take(&mut m);
     Some(PreparedContainer { m, sources, guides, paint, carry, before_effects })
 }
 
@@ -4526,12 +4535,19 @@ pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node))
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
 /// and locked as their containers were. `keep` picks the fills and strokes of `n` that become art
 /// ([`evaluate_container_rows`]). The [`crate::Carry`] with the art lists the Transform effects of
-/// `n` left out of it ([`crate::Carry::hide_skipped`]). The copies are placed, and their crop marks
-/// drawn, about the art with the hidden fills and strokes that the marks go around
-/// ([`crate::marks::measured_art`]).
+/// `n` left out of it ([`crate::Carry::hide_skipped`]). The crop marks of the copies are drawn around
+/// the art with the hidden fills and strokes that the marks go around
+/// ([`crate::marks::measured_art`]). The copies of clipping pieces are placed about the art of all
+/// the pieces with all their paint ([`vectorcraft_doc::NodeExtras::measured_as`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let CopiedPiece { mut m, guides, source, mut piece, mut left } = copied_piece(doc, n, t, keep);
     let measured = crate::marks::measured_art(n, |shown| copied_piece(doc, shown, t, keep).piece);
+    let whole = n.extras().measured_as.as_deref().map(|whole| {
+        let mut whole = whole.clone();
+        whole.appearance.effects.clone_from(&n.appearance.effects);
+        whole
+    });
+    let whole_piece = whole.as_ref().map(|whole| crate::marks::outside_copy_room(|| copied_piece(doc, whole, t, keep).piece));
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too. The crop
@@ -4543,7 +4559,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // Its reference point counts the raster effects before it as the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
-    let placed = measured.as_ref().unwrap_or(&piece);
+    let placed = whole_piece.as_ref().or(measured.as_ref()).unwrap_or(&piece);
     let about = measure(placed).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, placed, n.id.0, measure)));
     // An effect after the copies runs on the art of the own fills, and can close an open subpath.
     if n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)) {
@@ -4557,7 +4573,17 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
-    let piece = crate::marks::with_marks(piece, marks);
+    MeasuredArt::take(&mut piece);
+    MeasuredArt::take(&mut m);
+    let mut piece = crate::marks::with_marks(piece, marks);
+    // The effects after the copies use the bounds of the copies of all the pieces.
+    if let Some(mut whole) = whole
+        && n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id))
+    {
+        whole.appearance.effects.truncate(t + 1);
+        let copies = crate::marks::outside_copy_room(|| copied_container(doc, &whole, t, keep).0);
+        piece.extras_mut().measured_as = Some(Arc::new(copies));
+    }
     let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about, &mut left);
     let copies = art.children().cloned().unwrap_or_default();
     // The copies take the place of the members and of a Shaper group's original shapes.
@@ -4691,9 +4717,22 @@ fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
 /// [`drawn_instance`]), does not: its effects run after those of `n`. Nor does an instance in a
 /// clipping path, which adds nothing to the region ([`in_region`]). A limit on the work
 /// ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds, those in
-/// a mask included, and making it did not reserve.
+/// a mask included, and making it did not reserve. The members of the art whose bounds the effects of
+/// `n` use ([`vectorcraft_doc::NodeExtras::measured_as`]) are replaced the same way, with live objects
+/// and type in it outlined, and count toward none of these limits on `n`.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     draw_members(doc, n, true);
+    let Some(whole) = n.extras().measured_as.clone() else { return };
+    n.extras_mut().measured_as = Some(measured_members_as_drawn(doc, &whole));
+}
+
+/// The art used for a group's reference boxes, with its members drawn on a budget of their own.
+pub(crate) fn measured_members_as_drawn(doc: Option<&Document>, whole: &Node) -> Arc<Node> {
+    Arc::new(crate::marks::outside_copy_room(|| {
+        let mut art = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, whole));
+        counting_own_members(|| draw_members(doc, &mut art, true));
+        art
+    }))
 }
 
 /// [`members_as_drawn`] that leaves the opacity masks of the members as they are, at every depth of

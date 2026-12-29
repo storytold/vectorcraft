@@ -133,7 +133,7 @@ pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut N
 /// ([`with_measured_paint`]), to measure in place of the art of `n`. `None` when `n` holds none.
 pub(crate) fn measured_art(n: &Node, art: impl FnOnce(&Node) -> Node) -> Option<Node> {
     match with_measured_paint(n) {
-        Cow::Owned(shown) => Some(uncounted(|| art(&shown))),
+        Cow::Owned(shown) => Some(outside_copy_room(|| art(&shown))),
         Cow::Borrowed(_) => None,
     }
 }
@@ -398,9 +398,19 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
         || n.children().into_iter().flatten().any(|c| c.visible && (reaches(&c.appearance.effects) || paints_past_marks(symbols, c)))
 }
 
-/// Run `measure`, which makes art only to place marks and which is made again where it is drawn: the
-/// symbol art, images and Repeaters in it do not count toward the limits on them, nor its objects
-/// toward a placement limit on those of the result ([`PlacementCharges`]).
+/// [`uncounted`], in which the copies that effects make do not count toward a writer's room for them
+/// ([`vectorcraft_doc::live::with_copy_room`]) either. Where no copies are made, `measure` makes none.
+pub(crate) fn outside_copy_room<T>(measure: impl FnOnce() -> T) -> T {
+    // Asking takes no room and is not noted as a copy made or left out.
+    let room = vectorcraft_doc::live::CopyRoom::now();
+    let copies = draws_copies();
+    room.put_back();
+    uncounted(|| if copies { vectorcraft_doc::live::without_copy_room(measure) } else { measure() })
+}
+
+/// Run `measure`, which makes art only to place marks or copies and which is made again where it is
+/// drawn: the symbol art, images and Repeaters in it do not count toward the limits on them, nor its
+/// objects toward a placement limit on those of the result ([`PlacementCharges`]).
 fn uncounted<T>(measure: impl FnOnce() -> T) -> T {
     let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
     let charges = PlacementCharges::now();
@@ -445,27 +455,18 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
 }
 
 /// `n` with the hidden fills and strokes that are in it for Crop Marks to go around
-/// ([`AppearanceItem::measure_for_marks`]) shown, including the arrowheads of each copy.
-/// If a visible descendant draws paint, the newly shown descendant fills and strokes have their own
-/// effects cleared so reshaped hidden paint does not shift the Transform reference point. Paint on
-/// `n` keeps its effects, and all paint keeps its effects when no descendant draws. Hidden nodes
-/// and their descendants do not count as drawing. The fills and strokes of the groups around a
-/// [`vectorcraft_doc::NodeExtras::measured_piece`] paint it too.
+/// ([`AppearanceItem::measure_for_marks`]) shown with their own effects, including the arrowheads of
+/// each copy. The effects of a group of clipping pieces use the bounds of all its pieces
+/// ([`vectorcraft_doc::NodeExtras::measured_as`]), so the shown paint does not move its copies. The
+/// fills and strokes of the groups around a [`vectorcraft_doc::NodeExtras::measured_piece`] paint it
+/// too.
 fn with_measured_paint(n: &Node) -> Cow<'_, Node> {
     fn holds(n: &Node) -> bool {
         n.extras().measured_piece
             || n.appearance.items.iter().any(AppearanceItem::measure_for_marks)
             || n.children().into_iter().flatten().any(|c| holds(c))
     }
-    fn draws_paint(n: &Node) -> bool {
-        n.visible
-            && (matches!(n.kind, NodeKind::Text(_))
-                || n.appearance.items.iter().any(crate::draws)
-                || n.children().into_iter().flatten().any(|c| draws_paint(c)))
-    }
-
-    fn show(n: &mut Node, clear_descendant_effects: bool, is_descendant: bool) {
-        let clear_effects = clear_descendant_effects && is_descendant;
+    fn show(n: &mut Node) {
         if n.extras().measured_piece {
             let mut extras = n.extras_mut();
             (extras.operand_instance, extras.measured_piece) = (false, false);
@@ -473,17 +474,9 @@ fn with_measured_paint(n: &Node) -> Cow<'_, Node> {
         if n.appearance.items.iter().any(AppearanceItem::measure_for_marks) {
             for item in &mut n.appearance.items {
                 match item {
-                    AppearanceItem::Fill(f) if f.measure_for_marks => {
-                        (f.visible, f.measure_for_marks) = (true, false);
-                        if clear_effects {
-                            f.effects.clear();
-                        }
-                    }
+                    AppearanceItem::Fill(f) if f.measure_for_marks => (f.visible, f.measure_for_marks) = (true, false),
                     AppearanceItem::Stroke(s) if s.measure_for_marks => {
                         (s.visible, s.measure_for_marks, s.measure_in_clip_fill) = (true, false, false);
-                        if clear_effects {
-                            s.effects.clear();
-                        }
                     }
                     _ => {}
                 }
@@ -491,16 +484,15 @@ fn with_measured_paint(n: &Node) -> Cow<'_, Node> {
         }
         for child in n.children_mut().into_iter().flatten() {
             if holds(child) {
-                show(Arc::make_mut(child), clear_descendant_effects, true);
+                show(Arc::make_mut(child));
             }
         }
     }
     if !holds(n) {
         return Cow::Borrowed(n);
     }
-    let clear_descendant_effects = n.visible && n.children().into_iter().flatten().any(|c| draws_paint(c));
     let mut shown = n.clone();
-    show(&mut shown, clear_descendant_effects, false);
+    show(&mut shown);
     Cow::Owned(shown)
 }
 

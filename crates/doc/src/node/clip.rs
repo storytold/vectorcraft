@@ -444,10 +444,12 @@ impl Node {
     /// ([`crate::PatternDef::stand_in_paint`]).
     pub(crate) fn clip_paint_on(&self, plate: bool) -> ClipPaint {
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
+            let whole = self.with_whole_pieces();
+            let pieces = whole.as_ref().unwrap_or(self);
             let strokes = self.clip_part_paints(false, plate);
-            let stroke = if strokes { pieces_of(self, false, plate, false) } else { marks_of(self, false, false) }.map(pieces_as_art);
-            let fill = self.clip_part_paints(true, plate).then(|| pieces_of(self, true, plate, false)).flatten().map(pieces_as_art);
-            let background = backgrounds_of(self, plate).map(pieces_as_art).map(|mut n| {
+            let stroke = if strokes { pieces_of(pieces, false, plate, false) } else { marks_of(pieces, false, false) }.map(pieces_as_art);
+            let fill = self.clip_part_paints(true, plate).then(|| pieces_of(pieces, true, plate, false)).flatten().map(pieces_as_art);
+            let background = backgrounds_of(pieces, plate).map(pieces_as_art).map(|mut n| {
                 if fill.is_some() || stroke.is_some() {
                     n.name = None;
                     n.extras_mut().attrs = None;
@@ -537,8 +539,7 @@ impl Node {
         let shape = matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let is_type = matches!(self.kind, NodeKind::Text(_));
         let marked = (shape || is_type) && self.appearance.has_crop_marks();
-        let clips = !matches!(self.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. });
-        if !clips || !(boxed || marked) {
+        if !self.can_clip() || !(boxed || marked) {
             return None;
         }
         let mut n = self.only_strokes();
@@ -581,9 +582,57 @@ impl Node {
     /// clip to. They go around what the strokes paint too. `None` when there are none.
     pub fn clip_crop_marks(&self) -> Option<Node> {
         if matches!(self.kind, NodeKind::Group { .. }) {
-            return self.extras().clip_pieces.then(|| marks_of(self, false, true)).flatten().map(pieces_as_art);
+            if !self.extras().clip_pieces {
+                return None;
+            }
+            let whole = self.with_whole_pieces();
+            return marks_of(whole.as_ref().unwrap_or(self), false, true).map(pieces_as_art);
         }
         self.clip_marks(false, false)
+    }
+
+    /// This group of a clipping path's pieces, in which each group with a visible effect that changes its
+    /// shape keeps a copy of itself with all its pieces ([`crate::NodeExtras::measured_as`]). The
+    /// effect then has the same reference box for the region, the fills and the strokes of the pieces.
+    /// The copy leaves out guides and symbol instances because they clip nothing. Trap preserves the
+    /// member shapes. Other visible Pathfinder effects and compound shapes combine the pieces of each
+    /// part first, so those groups keep no copy. Returns `None` when every group that needs a copy
+    /// already has one or no group needs one.
+    pub fn with_whole_pieces(&self) -> Option<Node> {
+        fn needs(n: &Node) -> bool {
+            let effects = &n.appearance.effects;
+            n.extras().measured_as.is_none()
+                && effects.iter().any(|e| e.visible && reshapes_path(&e.id))
+                && !effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap")
+                && !n.is_compound_shape()
+        }
+        fn holds(n: &Node) -> bool {
+            matches!(&n.kind, NodeKind::Group { children, clip: false } if needs(n) || children.iter().any(|c| holds(c)))
+        }
+        fn keep_whole(n: &mut Node) {
+            let whole = needs(n).then(|| {
+                let mut whole = pieces_as_art(n.clone());
+                leave_out_unclipping(&mut whole);
+                Arc::new(whole)
+            });
+            for c in n.children_mut().into_iter().flatten().filter(|c| holds(c)) {
+                keep_whole(Arc::make_mut(c));
+            }
+            if whole.is_some() {
+                n.extras_mut().measured_as = whole;
+            }
+        }
+        holds(self).then(|| {
+            let mut n = self.clone();
+            keep_whole(&mut n);
+            n
+        })
+    }
+
+    /// Whether this object, as a clipping path or a piece of one, can clip: guides and symbol instances do
+    /// not.
+    fn can_clip(&self) -> bool {
+        !matches!(self.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. })
     }
 
     /// What this clipping path draws over the clipped art, of `strokes`, the [`ClipPaint::stroke`] of its
@@ -752,6 +801,19 @@ fn pieces_as_art(mut n: Node) -> Node {
     n.extras_mut().clip_pieces = false;
     n.extras_mut().wrap = None;
     n
+}
+
+/// Remove the members of the plain group `n`, at any depth of its plain groups, that clip nothing
+/// ([`Node::can_clip`]).
+fn leave_out_unclipping(n: &mut Node) {
+    fn holds(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Group { children, clip: false } if children.iter().any(|c| !c.can_clip() || holds(c)))
+    }
+    let NodeKind::Group { children, clip: false } = &mut n.kind else { return };
+    children.retain(|c| c.can_clip());
+    for c in children.iter_mut().filter(|c| holds(c)) {
+        leave_out_unclipping(Arc::make_mut(c));
+    }
 }
 
 /// Is `n` a shown path, compound path or type with visible Crop Marks?
@@ -1048,11 +1110,10 @@ fn pieces_of(n: &Node, fill: bool, plate: bool, boxed: bool) -> Option<Node> {
         (true, true) => n.only_fills(),
         (true, false) => n.only_strokes(),
     };
-    // Only a piece's own marks measure its fill in the stroke pass. Including the fill for
-    // group marks can shift the center of the group's Transform copies away from the drawn strokes.
+    // The marks of the piece and those of a group around it go around its fill too.
     if fill && is_marked_piece(n) {
         remove_visible_crop_marks(&mut piece);
-    } else if !fill && opposite_draws && is_marked_piece(n) {
+    } else if !fill && opposite_draws && (boxed || is_marked_piece(n)) {
         keep_measured_fills(&mut piece, n, false);
     }
     Some(piece)

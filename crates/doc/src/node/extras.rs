@@ -157,6 +157,10 @@ pub struct NodeExtras {
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
     /// document. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
+    /// On a group of a clipping path's pieces, or one in it, that keeps only some of its fills and
+    /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
+    /// this one use in place of its own. Copies keep it. Documents do not save it.
+    pub measured_as: Option<std::sync::Arc<Node>>,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -470,6 +474,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     measured_by_last: false,
     carries_marks: false,
     marks_around: None,
+    measured_as: None,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,
