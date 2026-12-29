@@ -650,7 +650,7 @@ pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFi
 }
 
 /// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
-/// may not be read or can't be opened. A change during the read returns an error.
+/// may not be read or there is no such file. Any other failure to open it, or a change meanwhile, is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
     if may_read(path).is_err() {
@@ -658,9 +658,20 @@ pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader:
     }
     match super::reader::OpenFile::open(std::path::Path::new(path)) {
         Ok(file) => Ok(Some(file)),
-        Err(e @ SourceError::Changed) => Err(e),
-        Err(_) => Ok(None),
+        Err(e) if is_no_file(&e) => Ok(None),
+        Err(e) => Err(e),
     }
+}
+
+/// Whether a file did not open because there is none at its path, or because it may not be read.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_no_file(e: &SourceError) -> bool {
+    use std::io::ErrorKind;
+    // `InvalidInput` is a folder or a device.
+    matches!(e, SourceError::Io(e) if matches!(
+        e.kind(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::NotADirectory
+    ))
 }
 
 /// No file: the browser has no folder to find a drawing in.
@@ -1516,6 +1527,18 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn only_a_reference_that_is_not_there_or_may_not_be_read_counts_as_not_found() {
+        use std::io::{Error, ErrorKind};
+        let not_found = |e| is_no_file(&SourceError::Io(e));
+        assert!(not_found(ErrorKind::NotFound.into()) && not_found(ErrorKind::PermissionDenied.into()));
+        assert!(!not_found(Error::other("too many open files")));
+        assert!(!is_no_file(&SourceError::Changed));
+        let dir = vectorcraft_testkit::TempDir::new("access-no-reference");
+        assert!(matches!(open_xref(dir.to_str().unwrap()), Ok(None)), "a folder");
+        assert!(matches!(open_xref(dir.join("gone.dxf").to_str().unwrap()), Ok(None)));
+    }
 
     #[test]
     fn inline_data_checks_free_memory_for_its_decoded_size() {
