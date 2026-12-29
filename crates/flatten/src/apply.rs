@@ -3421,6 +3421,8 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
             background: Some([255; 4]),
             skip_templates: true,
             anti_alias,
+            // As the image is drawn, where an ink under an overprint stays.
+            overprint_preview: spots.overprints(),
             made_art: Some(raster_art()),
             ..Default::default()
         };

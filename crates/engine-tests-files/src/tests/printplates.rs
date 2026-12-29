@@ -734,6 +734,29 @@ fn a_gradient_between_two_inks_of_one_color_is_no_tint_of_the_first() {
     assert!(v["warning"].to_string().contains(SPOTS_IN_PROCESS), "{v}");
 }
 
+/// A Level 2 file holds no spot ink in an image. The export says so when a spot ink that a process fill
+/// overprints is in one, here where two see-through gradients cross. A fill that knocks the ink out leaves
+/// none to lose.
+#[test]
+fn a_level_2_file_warns_of_a_spot_ink_under_an_overprint_in_an_image() {
+    for overprint in [true, false] {
+        let mut s = session();
+        square(&mut s, 70.0, 20.0, red_ink());
+        let id = square(&mut s, 60.0, 40.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": overprint}));
+        for (x, size) in [(40.0, 80.0), (50.0, 80.0)] {
+            let stops = json!([
+                {"offset": 0, "color": {"c": 0, "m": 0, "y": 100, "k": 0}},
+                {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 100}},
+            ]);
+            square(&mut s, x, size, json!({"gradient": {"kind": "linear", "stops": stops}}));
+            run(&mut s, "transparency.set", json!({"opacity": 50}));
+        }
+        let v = run(&mut s, "document.exportEps", json!({"level": 2, "previewFormat": "none", "thumbnails": false}));
+        assert_eq!(v["warnings"].to_string().contains(SPOTS_IN_PROCESS), overprint, "overprint {overprint}: {}", v["warnings"]);
+    }
+}
+
 const SPOTS_IN_PROCESS: &str = "some transparent art in spot colors is written in process colors";
 
 /// The image of a soft shadow holds the spot ink of its object only in files that have spot plates

@@ -1592,7 +1592,8 @@ pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
             let (safe, opaque) = match &e.body {
                 Body::Fills { shape, fills } if inside(*shape) => {
                     fills.iter().filter(|f| f.opacity > 0.0).fold((true, false), |(safe, opaque), f| {
-                        let covers = f.covers();
+                        // The colors under an overprint show in the inks it doesn't have.
+                        let covers = f.covers() && !f.leaves_inks;
                         (smooth(f.blend) && (covers || safe), opaque || covers)
                     })
                 }
@@ -2233,6 +2234,28 @@ mod tests {
         let (placed, converted) = (placed.into(), Default::default());
         let mut inks = SpotInks { doc: &doc, placed: &placed, converted: &converted, images: false, names: vec![] };
         assert_eq!(["a", "b", "c", "b"].map(|key| inks.index(key)), [Some(0), Some(0), Some(1), Some(0)]);
+    }
+
+    /// An opaque fill hides a gradient whose blend mode doesn't change smoothly, but not when it overprints
+    /// and leaves the inks below it.
+    #[test]
+    fn an_overprinting_fill_does_not_hide_a_blended_gradient() {
+        let square = |id: u64, paint: Paint| {
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))];
+        let mut below = square(1, Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+        below.blend = BlendMode::Overlay;
+        for overprint in [false, true] {
+            let mut black = square(2, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+            black.appearance.fill_mut().unwrap().overprint = overprint;
+            let mut builder = Builder { cmyk: true, overprints: Some(DiscardWhite::new(false)), ..Default::default() };
+            let elems: Vec<Elem> = [&below, &black].into_iter().filter_map(|n| builder.elem(n)).collect();
+            let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+            assert_eq!((elems.len(), sources.len()), (2, 2));
+            assert_eq!(smooth_region(&elems, &sources), !overprint, "overprint {overprint}");
+        }
     }
 
     /// Whether see-through or blended art shows in a region that all of the art covers.
