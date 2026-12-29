@@ -3,14 +3,13 @@
 //! In a gate leg that saves the dependency cache, craft-common-actions' `rust-cache` action names a
 //! file in `CRAFT_CACHE_UNITS`, and its `cache-trim` action deletes every build unit of the target
 //! directory that the file does not name before the entry is saved. Cargo prints a JSON message for
-//! every unit a build compiled or found fresh. The builds of `cargo xtask ci group` and `ci archive`
-//! append those messages to the file, so the saved entry holds this build and no older builds of
-//! updated dependencies. Without `CRAFT_CACHE_UNITS` the commands run as they always have.
+//! every unit a build compiled or found fresh. The build of `cargo xtask ci group` appends those
+//! messages to the file, so the saved entry holds this build and no older builds of updated
+//! dependencies. Without `CRAFT_CACHE_UNITS` the command runs as it always has.
 //!
 //! The trim keeps an unrecorded unit that was built during the job, and names it in a warning.
-//! Both builds record every unit except the integration test executables ([`run_split`]).
-//! `ci archive` deletes those with [`drop_units`] once the archives are written, and `ci group <group>
-//! clean` with [`drop_kept_units`] once the group's tests have run.
+//! The build records every unit except the integration test executables ([`run_split`]).
+//! `ci group <group> clean` deletes those with [`drop_kept_units`] once the group's tests have run.
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -126,7 +125,7 @@ fn unit_of(path: &Path) -> Option<&Path> {
 /// Deletes `units` ([`run_split`]) from the target directory before the cache is saved, except
 /// those the record names. Nothing later in the job runs the integration tests' executables. A unit
 /// that cannot be deleted is named in a warning and stays in the entry.
-pub fn drop_units(units: &[PathBuf]) {
+fn drop_units(units: &[PathBuf]) {
     if let Some(record) = file().filter(|_| !units.is_empty()) {
         drop_units_in(units, &record);
     }
