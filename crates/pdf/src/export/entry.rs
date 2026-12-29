@@ -268,8 +268,8 @@ fn export_with_report_inner(
         Err(e) => return Err(writer_error(doc, opts, (left_out, split), &long, e)),
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
-    // After the layers' forms are marked as optional content, which artifacts stay inside.
-    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags, &link_tags)? } else { bytes };
+    // Tag the content after the layer forms are marked as optional content.
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, (&tags, &link_tags), &mut warnings)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,

@@ -3971,6 +3971,8 @@ Arabic or Hebrew mark is painted apart from its letter,
 its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
 pattern tile or brush art isn't in the tree. Type that a geometry effect turned into paths, or that a
 raster effect such as Rasterize or a blur turned into an image, is an artifact, and no warning names it. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
+A PDF 1.4 file has at most 8,191 type objects in the tree per page or per group of art stored as its own form.
+The export warns when a page or form exceeds that limit and writes the remaining type as artifacts.
 Type that crosses an artboard's edge has a paragraph on each page that shows part of it, and where `/ActualText` spells
 it out, each has all its characters.
 Each link of an object's URL has a paragraph with a `/Link` element that names the link annotation in an object

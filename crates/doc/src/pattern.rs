@@ -366,6 +366,21 @@ impl PatternDef {
     pub fn period(&self) -> (f64, f64) {
         tile_period(self.tile_type, self.width(), self.height())
     }
+    /// Whether the tiling repeats after [`Self::period`]. Bricks whose offset adds up to no whole tile in
+    /// 24 rows or columns don't.
+    pub fn repeats(&self) -> bool {
+        let (TileType::BrickByRow { offset } | TileType::BrickByColumn { offset }) = self.tile_type else { return true };
+        let shift = brick_repeat(offset) * offset;
+        (shift - shift.round()).abs() < 1e-6
+    }
+    /// `area`, the bounds of a fill in pattern space, less the strip along its edges as wide as rounding can
+    /// move them against the tiles. An object that only touches the edge of the fill lies outside of it, also
+    /// where the pattern is placed far away.
+    pub fn surely_in(&self, area: Rect) -> Rect {
+        let far = [area.x0, area.y0, area.x1, area.y1, self.tile.x0, self.tile.y0].into_iter().fold(0.0, |far: f64, v| far.max(v.abs()));
+        let strip = 8.0 * f64::EPSILON * far;
+        area.inflate(-strip, -strip)
+    }
     /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
     /// `scale` pixels a unit along x and y ([`raster_scale`]).
     pub fn raster_size(&self, scale: (f64, f64)) -> (u16, u16) {
@@ -7146,6 +7161,30 @@ mod tests {
         assert!(close(tile_offset(t, 10.0, 20.0, 1, 0), Vec2::new(10.0, 5.0)));
         assert!(close(tile_offset(t, 10.0, 20.0, 3, 1), Vec2::new(30.0, 35.0)));
         assert_eq!(tile_period(t, 10.0, 20.0), (40.0, 20.0));
+    }
+
+    #[test]
+    fn bricks_repeat_when_their_offsets_add_up_to_a_tile_in_24_rows_or_columns() {
+        let repeats = |tile_type: TileType| PatternDef { tile_type, ..PatternDef::new("Tile", vec![]) }.repeats();
+        for (offset, expected) in [(0.0, true), (0.25, true), (2.0 / 3.0, true), (1.0 / 24.0, true), (1.0 / 25.0, false), (0.01, false)] {
+            let bricks = [TileType::BrickByRow { offset }, TileType::BrickByColumn { offset }];
+            assert_eq!(bricks.map(repeats), [expected; 2], "{offset}");
+        }
+        assert_eq!([TileType::Grid, TileType::HexByRow, TileType::HexByColumn].map(repeats), [true; 3]);
+    }
+
+    /// Next to the origin the strip is far thinner than what counts as an overlap. At 1e8 it is wider than the
+    /// distance between two numbers there, 1.5e-8.
+    #[test]
+    fn the_strip_left_out_of_a_fill_is_as_wide_as_rounding_there() {
+        let strip = |def: &PatternDef, x: f64| x + 10.0 - def.surely_in(Rect::new(x, 0.0, x + 10.0, 10.0)).x1;
+        let def = PatternDef::new("Tile", vec![]);
+        let far_tile = PatternDef { tile: Rect::new(1e8, 0.0, 1e8 + 10.0, 10.0), ..def.clone() };
+        let near = strip(&def, 0.0);
+        assert!((0.0..1e-13).contains(&near), "{near}");
+        for (case, strip) in [("the fill", strip(&def, 1e8)), ("the tile", strip(&far_tile, 0.0))] {
+            assert!((1.5e-8..1e-6).contains(&strip), "{case}: {strip}");
+        }
     }
 
     #[test]
