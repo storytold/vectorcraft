@@ -2913,6 +2913,28 @@ fn flat_art_does_not_enter_or_leave_a_group_that_ends_a_knockout() {
     assert_flattens(&mut s, &ids, &ids[1..], true, &points, "a group with Knockout Group off");
 }
 
+/// In a group with Knockout Group on, see-through art over art that is not selected flattens apart from
+/// selected art below and still hides it.
+#[test]
+fn art_split_in_a_knockout_group_hides_the_selected_art_below_it() {
+    let _settings = settings_lock();
+    let mut ids = vec![];
+    let mut s = session_with(|d| {
+        let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
+        let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", 1.0);
+        let violet = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#8000ff", 0.5);
+        ids = vec![blue.id, violet.id];
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue), Arc::new(yellow), Arc::new(violet)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        vec![Arc::new(group)]
+    });
+    let before = picture(&s);
+    assert_eq!(pixel(&before, Point::new(110.0, 40.0)), pixel(&before, Point::new(140.0, 80.0)), "the violet art hides the blue art");
+    // The blue art, the yellow art, and the violet art over each of them and alone.
+    let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (90.0, 80.0), (140.0, 80.0)];
+    assert_flattens(&mut s, &ids, &ids[1..], false, &points, "a knockout group");
+}
+
 /// See-through objects that overlap on a knockout page keep their colors in flat art and in files
 /// without transparency: each one hides those below it. A group with Knockout Group off, a group with
 /// Knockout Group on and a clip group draw what they hold as one object of the page, and the objects of

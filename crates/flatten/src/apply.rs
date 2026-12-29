@@ -990,7 +990,14 @@ fn plan_keeping(
         // The objects under the group show in the document, and art that is not flattened can lie over
         // them there. The flat art covers only what replaces the group.
         let stays = if o.in_layers { under.len() } else { stays };
-        let under_shown = under.iter().copied().filter(|&i| drawn_under(i));
+        // In a knockout group around both, the art of the group removes the objects under it.
+        let removed = |i: usize| {
+            let own = own_layers(src, roots[i], top).len();
+            let all = own_layers(src, roots[i], None);
+            let shared = all.iter().take(all.len().saturating_sub(own));
+            shared.fold(src.page_knockout, |knockout, a| a.knocks_out(knockout))
+        };
+        let under_shown = under.iter().copied().filter(|&i| drawn_under(i) && !(o.in_layers && removed(i)));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
