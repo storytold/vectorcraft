@@ -2180,7 +2180,15 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
     if let Some(group) = staged_live_group(out, n, report, stage_own) {
         return Some(group);
     }
-    let drawn = drawn_before_images(out, n, report);
+    // Only a live object past the limits still holds images that move here.
+    let past_limits = !report.groups_live && !report.keeps_parts && moves_live_images(n);
+    let drawn = if past_limits {
+        let mut plain = n.clone();
+        strip_member_images(&mut plain, report.which);
+        Some(plain)
+    } else {
+        drawn_before_images(out, n, report)
+    };
     let evaluated = drawn.is_some();
     let nested = evaluated && report.symbols.reshapes_nested(n);
     let mut m = drawn.unwrap_or_else(|| n.clone());
@@ -2231,11 +2239,13 @@ fn staged_before_own_image(out: &mut Document, n: &Node, report: &mut FlattenRep
 /// and draw it through art of another kind, which is made of the outlines of its members: with a 3D effect
 /// that takes them ([`effects::takes_three_d_art`]), Vector Bevel or Vector Halftone? An image in place of a
 /// member has no outline, so the members stay live, and so does the art of the symbols they show
-/// ([`StagedSymbols::show_live_art`]).
+/// ([`StagedSymbols::show_live_art`]). Vector Bevel makes no facets of an instance
+/// ([`effects::vector_bevel_art`]), which draws the images of its symbol.
 fn builds_from_outlines(d: &Document, n: &Node, symbols: &StagedSymbols) -> bool {
     let solid = effects::has_solid(n) || effects::has_revolve(n);
-    let flat = effects::has_vector_bevel(n) || effects::addons::halftone::has_halftone(n);
-    (solid || flat) && holds_moved_members(symbols, n) && (flat || effects::takes_three_d_art(Some(d), n))
+    let halftone = effects::addons::halftone::has_halftone(n);
+    ((solid || halftone) && holds_moved_members(symbols, n) && (halftone || effects::takes_three_d_art(Some(d), n)))
+        || (effects::has_vector_bevel(n) && holds_moved_members(&StagedSymbols::default(), n))
 }
 
 /// Does a member of group, layer or live object `n`, or the art of symbol instance `n`, hold an image that
@@ -2392,7 +2402,13 @@ fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> 
     }
     if !reserved {
         report.record_staging_fallback(n);
-        return adjusted.then_some(art);
+        if !adjusted {
+            return None;
+        }
+        if !report.groups_live {
+            strip_live_images(&mut art, report.which);
+        }
+        return Some(art);
     }
     report.live_raster = budget;
 
@@ -2455,17 +2471,55 @@ fn holds_raster_clip(n: &Node) -> bool {
 
 /// [`live_images_group`] of `n` with [`staged_with_own_effects`] applied. When only the symbols that its
 /// members show hold images that move, and one of its objects does not get its images, record the fallback
-/// for `n` and return `None`: `n` stays as it is, so that all its copies look the same.
+/// for `n` and return `None`: `n` stays as it is, so that all its copies look the same. The images and places
+/// that its other objects took are free again. Their pixels stay taken, which limits the drawing in one export.
 fn staged_live_group(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_own: bool) -> Option<Node> {
+    let LiveRasterBudget { images, placements, .. } = report.live_raster;
     let (group, stage_group_own) = live_images_group(out, n, report)?;
     let before = report.checkpoint();
     let made = staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group);
     if !moves_live_images(n) && report.checkpoint().2 > before.2 {
         report.forget_since(before);
         report.record_staging_fallback(n);
+        (report.live_raster.images, report.live_raster.placements) = (images, placements);
         return None;
     }
     Some(made)
+}
+
+/// Remove the raster effects of the members of live object `n`, at any depth, that `which` turns into
+/// images, those of their painted type frames and opacity masks included. The bake writes `n` as the
+/// objects it draws, and each copy of a member would get an image of its own past the export's limits.
+fn strip_member_images(n: &mut Node, which: Which) {
+    fn strip(n: &mut Node, which: Which) {
+        if let Some(mut frame) = n.type_path_shape().filter(|frame| imaged(frame, which)) {
+            strip_raster(&mut frame, false);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.type_path_paint = Some(Box::new((*frame.appearance).clone()));
+            }
+        }
+        if imaged(n, which) {
+            strip_raster(n, false);
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
+            strip(Arc::make_mut(&mut mask.art), which);
+        }
+        strip_member_images(n, which);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        strip(Arc::make_mut(c), which);
+    }
+}
+
+/// [`strip_member_images`] for each live object in `n` that [`moves_live_images`] finds.
+fn strip_live_images(n: &mut Node, which: Which) {
+    if moves_live_images(n) {
+        strip_member_images(n, which);
+    } else if is_container(n) {
+        for c in n.children_mut().into_iter().flatten() {
+            strip_live_images(Arc::make_mut(c), which);
+        }
+    }
 }
 
 /// The group of the objects that `n` draws, with the effects and attributes of `n`, for a live object
@@ -2474,7 +2528,8 @@ fn staged_live_group(out: &mut Document, n: &Node, report: &mut FlattenReport, s
 /// of those objects then gets its image as one in a group does. The color adjustments of `n` recolor the
 /// objects in the group. A repeat or an Intertwine group stays one element of a knockout group around it.
 /// `None` for any other object, and when expansion or the members' images exceed the export's remaining
-/// work. The flag tells the caller whether to stage the group's own effects.
+/// work: [`staged`] then leaves the images of the members themselves out ([`strip_member_images`]). The flag
+/// tells the caller whether to stage the group's own effects.
 fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<(Node, bool)> {
     let reshaped = || !report.groups_live && draws_member_images(n) && report.symbols.reshapes_inside(out, n);
     if report.keeps_parts || !(moves_live_images(n) || reshaped()) {
@@ -4258,6 +4313,7 @@ mod tests {
             let staged = super::staged(&mut doc, &repeat, &mut report);
             assert_eq!(staged.is_some(), moved, "moved: {moved}, room for {room} images");
             assert_eq!(report.checkpoint(), (0, 0, usize::from(!moved)), "moved: {moved}, room for {room} images");
+            assert_eq!(report.live_raster.images, room, "moved: {moved}: the images of a repeat that stays are free again");
             let repeat = staged.unwrap_or(repeat);
             let NodeKind::SymbolInstance { symbol, .. } = &repeat.children().unwrap()[0].children().unwrap()[0].kind else {
                 panic!("the instance stays")
@@ -4471,18 +4527,49 @@ mod tests {
         }
     }
 
-    /// An instance with a 3D effect, and one in a group with a 3D effect or Vector Bevel, is made of the live
-    /// art of its symbol, also through a symbol that shows the other, while the symbol itself becomes an
-    /// image. The live art is gone from the finished document.
+    /// Vector Bevel makes no facets of an instance, on the canvas or in an export. In a beveled group, the
+    /// instance shows the image of its symbol, not its live art, and the square beside it becomes facets.
     #[test]
-    fn solids_and_bevels_take_the_live_art_of_the_symbols_they_hold() {
+    fn a_bevel_leaves_the_instances_in_its_group_the_images_of_their_symbols() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Effect, Node, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 90.0, 90.0));
+        let beside = Arc::new(Node::path(doc.alloc_id(), square, Appearance::default_art()));
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+        let instance = Arc::new(instance_of(&mut doc, "S"));
+        let mut group = Node::group(doc.alloc_id(), vec![instance, beside]);
+        group.appearance.effects.push(Effect { id: "stylize.vectorBevel".into(), params: json!({}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, group.clone()).unwrap();
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let staged = super::staged_document(&doc, &mut report).unwrap();
+        assert_eq!(staged.symbols.len(), 1, "staging adds no live art of the symbol");
+
+        let canvas = vectorcraft_render::effects::vector_bevel_art(&doc, &group).unwrap();
+        let flat = super::flatten_raster_effects(&doc).unwrap();
+        for (what, art) in [("canvas", &canvas), ("export", &*flat.layers[0].children().unwrap()[0])] {
+            let members = art.children().unwrap();
+            assert!(matches!(&members[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "S"), "{what}: {:?}", members[0].kind);
+            let mut paths = 0;
+            members[1].walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+            assert!(paths > 1, "{what}: {paths} facets");
+        }
+        assert!(matches!(flat.symbols[0].art.kind, NodeKind::Image(_)), "the art of the symbol is an image");
+    }
+
+    /// An instance with a 3D effect, and one in a group with a 3D effect, is made of the live art of its
+    /// symbol, also through a symbol that shows the other, while the symbol itself becomes an image. The live
+    /// art is gone from the finished document.
+    #[test]
+    fn solids_take_the_live_art_of_the_symbols_they_hold() {
         use std::sync::Arc;
         use vectorcraft_doc::{Effect, Node, Symbol};
 
-        for (id, grouped, nested) in
-            [("threeD.extrude", false, false), ("threeD.extrude", true, false), ("threeD.extrude", true, true), ("stylize.vectorBevel", true, false)]
-        {
-            let case = format!("{id}, grouped: {grouped}, nested: {nested}");
+        let id = "threeD.extrude";
+        for (grouped, nested) in [(false, false), (true, false), (true, true)] {
+            let case = format!("grouped: {grouped}, nested: {nested}");
             let (mut doc, turned) = turned_square();
             doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
             let inner = instance_of(&mut doc, "S");

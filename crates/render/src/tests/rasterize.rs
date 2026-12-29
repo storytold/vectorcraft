@@ -2781,8 +2781,9 @@ fn the_turned_image_of_type_in_an_instance_with_a_raster_effect_stays_turned() {
 
 /// Type with Rasterize and then Transform in a blend with Knockout Group off, a repeat or an Intertwine
 /// group with a Drop Shadow, or with Invert Colors and a Drop Shadow, is drawn as in a group with those
-/// effects around the object without them: the white image is turned, so the corner of the box of the
-/// turned letter stays empty. The blend with the default Knockout Group is a regression check: the canvas
+/// effects around the object without them: the white image is turned, so the lower left corner of the box
+/// of the turned letter stays empty. The image is as tall as the line of type, so it covers the upper left
+/// corner. The blend with the default Knockout Group is a regression check: the canvas
 /// draws its steps live.
 #[test]
 fn the_turned_image_of_type_in_a_live_object_with_a_raster_effect_stays_turned() {
@@ -2824,7 +2825,7 @@ fn the_turned_image_of_type_in_a_live_object_with_a_raster_effect_stays_turned()
             let r = draw(&dressed, 4.0, 400);
             assert_same_picture(&r, &draw(&grouped(plain.clone(), &around), 4.0, 400), &what);
             // Only an upright image covers it.
-            let corner = Point::new(b.x0 + 10.0 + 2.0, b.y0 + 10.0 + 2.0);
+            let corner = Point::new(b.x0 + 10.0 + 2.0, b.y1 + 10.0 - 2.0);
             assert_eq!(pixel(&r, (corner.x * 4.0) as usize, (corner.y * 4.0) as usize)[3], 0, "{what}: the corner is empty");
         }
     }

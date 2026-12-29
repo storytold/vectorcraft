@@ -449,10 +449,11 @@ impl FlattenReport {
         self.staging_fallbacks.truncate(staging_fallbacks);
     }
 
-    /// Give the reductions, lost images and staging fallbacks recorded since `checkpoint` on pieces the
-    /// flattening made to `original`, a document object (the innermost one, as the walk returns from it). A
-    /// reduction on a piece with the id of `original` but no name takes its name. So do the symbol
-    /// instances that the reductions note, when `original` is not in the art of one.
+    /// Give the reductions, lost images and staging fallbacks recorded since `checkpoint` on pieces
+    /// the flattening made to `original`, a document object (the innermost one, as the walk returns
+    /// from it). A reduction on a piece with the id of `original` but no name takes its name. The
+    /// symbol instances that the reductions note also become `original`, when it is not in the art
+    /// of one.
     pub fn attribute_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
@@ -515,13 +516,13 @@ pub(super) fn unturned_warning(count: usize) -> Option<String> {
     match count {
         0 => None,
         1 => Some(
-            "One object holds more turned images than the export can make, so its images can look different from those \
-             on the canvas."
+            "One object holds more turned images than the export can make, so its images can be left out or look \
+             different from those on the canvas."
                 .into(),
         ),
         _ => Some(format!(
-            "{count} objects hold more turned images than the export can make, so their images can look different from \
-             those on the canvas."
+            "{count} objects hold more turned images than the export can make, so their images can be left out or look \
+             different from those on the canvas."
         )),
     }
 }
