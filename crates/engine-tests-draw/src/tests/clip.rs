@@ -221,6 +221,45 @@ fn clicks_and_marquees_pass_the_hole_of_a_letter_that_clips() {
     assert!(around(ring).contains(&shown), "{:?}", around(ring));
 }
 
+/// A marquee can reach clipped art through uncached type on a straight path.
+#[test]
+fn a_marquee_reaches_letters_outside_an_uncached_type_path() {
+    use craft_geom::{BezPath, PathData, Point};
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject, hit::marquee};
+
+    let s = session();
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let mut baseline = BezPath::new();
+    baseline.move_to((5.0, 80.0));
+    baseline.line_to((145.0, 80.0));
+    let mut text = TextObject::point(Point::ZERO, "O", CharStyle { size: 60.0, ..Default::default() });
+    text.kind = TextKind::OnPath { path: PathData::from_bezpath(&baseline), start: 0.0, end: None };
+    assert!(text.cached_bounds.is_none() && text.letters_box().is_none());
+    let id = d.alloc_id();
+    let mask = Node::new(id, NodeKind::Text(Box::new(text)));
+    let art = d.alloc_id();
+    let layer = d.layers[0].id;
+    for grouped in [false, true] {
+        let mut d = d.clone();
+        let mut clip = mask.clone();
+        if grouped {
+            clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            clip.extras_mut().clip_pieces = true;
+        }
+        let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 150.0));
+        let clipped = Node::path(art, rect, Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+        group.set_clips(true);
+        d.insert(Some(layer), 0, group).unwrap();
+
+        let [hole, ring] = counter_and_ring(&d, id);
+        let around = |p| Rect::from_center_size(p, (1.0, 1.0));
+        assert!(!craft_geom::hit::intersects_rect(&PathData::from_bezpath(&baseline), around(ring)));
+        assert!(marquee(&d, around(ring), None, true).contains(&art), "grouped: {grouped}");
+        assert!(!marquee(&d, around(hole), None, true).contains(&art), "grouped: {grouped}");
+    }
+}
+
 #[test]
 fn the_type_tool_reaches_clipping_type_through_its_hole_and_frame() {
     use craft_geom::Point;

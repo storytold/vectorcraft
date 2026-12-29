@@ -7945,6 +7945,90 @@ thread_local! {
     pub(super) static MARQUEE_REGION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Compare the index with a full scan at each point and along each line.
+fn compare_probe_region(path: &BezPath, rule: FillRule, points: &[Point], lines: &[Line]) {
+    let reach =
+        points.iter().copied().chain(lines.iter().flat_map(|l| [l.p0, l.p1])).map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b)).unwrap();
+    let region = ProbeRegion::new(path, rule, reach);
+    let closed = close_open_subpaths(path);
+    let segments: Vec<_> = closed.segments().collect();
+    let fills = |p| match rule {
+        FillRule::NonZero => closed.winding(p) != 0,
+        FillRule::EvenOdd => closed.winding(p) % 2 != 0,
+    };
+    let boundary = |p| point_on_effective_boundary(rule, &segments, p);
+    for &p in points {
+        assert_eq!(region.fills(p, false), fills(p), "winding at {p:?}");
+        assert_eq!(region.fills(p, true), exact_fill_contains(&segments, rule, p), "exact winding at {p:?}");
+        assert_eq!(region.on_boundary(p), boundary(p), "boundary at {p:?}");
+    }
+    for &line in lines {
+        let mut touches = Vec::new();
+        for &seg in &segments {
+            if cut_segment(line.p0, line.p1, seg.bounding_box().inflate(1e-6, 1e-6)).is_some() {
+                probe_edge_contacts(line, seg, &mut touches);
+            }
+        }
+        let mut expected = Vec::new();
+        probe_line_intervals(line, touches, fills, boundary, &mut expected);
+        let mut actual = Vec::new();
+        region.clip_line(line, &mut actual);
+        assert_eq!(actual, expected, "intervals along {line:?}");
+    }
+}
+
+/// Indexed winding, boundaries, and clip intervals agree with a scan of curves and lines.
+#[test]
+fn indexed_probe_region_matches_a_full_scan() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, -10.0));
+    for x in 1..=40 {
+        path.line_to((f64::from(x), -10.0));
+    }
+    let side = Line::new((40.0, -10.0), (40.0, 0.1));
+    let rounded = side.eval(1.0).y;
+    assert_ne!(rounded, side.p1.y);
+    path.line_to(side.p1);
+    path.quad_to((40.0, 8.0), (36.0, 10.0));
+    path.curve_to((30.0, 14.0), (8.0, 14.0), (0.0, 10.0));
+    path.close_path();
+    path.move_to((10.0, 0.0));
+    path.line_to((20.0, 0.0));
+    path.line_to((20.0, 5.0));
+    path.line_to((10.0, 5.0));
+
+    let xs = [-4.0, 0.0, 10.0, 15.0, 20.0, 36.0, 40.0, 48.0];
+    let ys = [-12.0, -10.0, 0.0, rounded, side.p1.y, 5.0, 10.0, 14.0];
+    let points: Vec<_> = ys.into_iter().flat_map(|y| xs.map(|x| Point::new(x, y))).collect();
+    let horizontal = ys.map(|y| Line::new((-4.0, y), (48.0, y)));
+    let vertical = xs.map(|x| Line::new((x, -12.0), (x, 14.0)));
+    let lines: Vec<_> = horizontal.into_iter().chain(vertical).chain([Line::new((-4.0, -12.0), (48.0, 14.0))]).collect();
+    for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+        compare_probe_region(&path, rule, &points, &lines);
+    }
+}
+
+/// A rounded cut at a large coordinate still finds the contact at the end of the probe.
+#[test]
+fn indexed_probe_keeps_a_contact_past_the_end_box() {
+    let x = 0.00000100001;
+    let y = 3_000_000.0;
+    let mut path = BezPath::new();
+    path.move_to((x, y - 10.0));
+    path.line_to((x, y));
+    path.line_to((x, y + 10.0));
+    path.line_to((10.0, y + 10.0));
+    path.line_to((10.0, y - 10.0));
+    path.close_path();
+    let line = Line::new((-3_000_000.0, y), (0.0, y));
+    compare_probe_region(&path, FillRule::EvenOdd, &[line.p0, line.p1, Point::new(x, y)], &[line]);
+
+    let region = ProbeRegion::new(&path, FillRule::EvenOdd, Rect::from_points(line.p0, line.p1));
+    let mut intervals = Vec::new();
+    region.clip_line(line, &mut intervals);
+    assert_eq!(intervals, [(1.0, 1.0)]);
+}
+
 /// A marquee examines nearby edges of a long mask, including implicit closures and hole edges.
 #[test]
 fn a_marquee_searches_nearby_edges_of_a_long_mask() {
@@ -8284,6 +8368,36 @@ fn painted_frames_of_a_clipping_story_are_hit() {
         let hit = painted.then_some(clip);
         assert_eq!([at(205.0), at(405.0), at(250.0)], [hit, hit, None], "painted: {painted}");
     }
+}
+
+/// A symbol part is picked by its clipping stroke where that stroke overlaps a type frame edge.
+#[test]
+fn a_symbol_picks_clipping_paint_before_the_type_frame_edge() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    let mut d = Document::new(400.0, 400.0);
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)) };
+    let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    let path = Arc::new(Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(140.0, 180.0, 160.0, 198.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0),
+    ));
+    let mut pieces = Node::group(d.alloc_id(), vec![text, path]);
+    pieces.extras_mut().clip_pieces = true;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(pieces), Arc::new(art)]);
+    group.set_clips(true);
+    d.symbols.push(crate::Symbol { name: "Clip".into(), dynamic: true, art: Arc::new(group) });
+    let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: craft_geom::Affine::IDENTITY });
+    let pick = |x, clip_outlines| {
+        let opt = HitOptions { tol: 0.5, clip_outlines, ..Default::default() };
+        symbol_part_at(&d, &inst, Point::new(x, 200.25), opt)
+    };
+    assert_eq!(pick(150.0, true), Some(vec![0, 1]));
+    assert_eq!(pick(120.0, true), Some(vec![0, 0]));
+    assert_eq!(pick(120.0, false), None);
 }
 
 /// A clipping frame's outer stroke is selectable, but ancestor clips still hide it.

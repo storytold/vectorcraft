@@ -1215,6 +1215,25 @@ fn locked_objects_at_lists_the_locked_piece_on_its_clipping_stroke() {
     assert_eq!(locked_objects_at(&s.doc().unwrap().doc, p, opt), [text]);
 }
 
+/// A locked frame in a mask is listed by its own ID at its unpainted edge.
+#[test]
+fn locked_objects_at_lists_the_locked_piece_on_its_type_path() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitOptions, hit_test, locked_objects_at};
+
+    let (mut s, _, [text, _]) = story_clip(|_| ());
+    let edge = Point::new(470.0, 320.0);
+    let opt = HitOptions { tol: 0.5, ..Default::default() };
+    let selecting = HitOptions { clip_outlines: true, ..opt };
+    assert_eq!(hit_test(&s.doc().unwrap().doc, edge, selecting).map(|h| h.leaf), Some(text));
+    s.edit("Lock the clipping text", |d, _| {
+        d.node_mut(text).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(locked_objects_at(&s.doc().unwrap().doc, edge, opt), [text]);
+}
+
 #[test]
 fn releasing_a_clip_group_keeps_clip_pieces_on_its_clipped_story() {
     let _fonts = adding_fonts();
