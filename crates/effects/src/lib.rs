@@ -133,7 +133,10 @@ pub use live::{
     expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with,
     expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
-pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, without_carried_marks, without_outer_crop_marks};
+pub use marks::{
+    CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_paint, without_carried_marks,
+    without_outer_crop_marks,
+};
 pub use member_images::drawn_container;
 pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};

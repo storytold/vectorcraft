@@ -113,19 +113,36 @@ fn art_bounds(doc: Option<&Document>, art: &Node) -> Option<Rect> {
 /// type, and of a group or layer holding type, whose shapes no effect changes go around the type's
 /// own box, such as its area frame, as they do when it has no copies. A painted type path whose own
 /// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]). The marks
-/// have the id of `source`, and `piece` is left without Crop Marks effects. `None` when there are no
-/// such marks or nothing to go around.
-pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node) -> Option<Node> {
+/// have the id of `source`, and `piece` is left without Crop Marks effects. They go around `measured`
+/// in place of `piece` when it is given ([`measured_art`]). `None` when there are no such marks or
+/// nothing to go around.
+pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node, measured: Option<&Node>) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
     let bounds = if holds_type(source) && keeps_shape(source) {
         art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, source)))
     } else {
         // The piece as each copy draws it.
-        let piece = without_carried_marks(piece);
+        let piece = without_carried_marks(measured.unwrap_or(piece));
         art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, &piece)))
     };
     Some(marks_around(source, at, bounds?))
+}
+
+/// What `art` makes of `n` with the hidden fills and strokes that Crop Marks go around shown
+/// ([`with_measured_paint`]), to measure in place of the art of `n`. `None` when `n` holds none.
+pub(crate) fn measured_art(n: &Node, art: impl FnOnce(&Node) -> Node) -> Option<Node> {
+    match with_measured_paint(n) {
+        Cow::Owned(shown) => Some(uncounted(|| art(&shown))),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// Does `item` draw ([`crate::draws`]), or is it hidden for Crop Marks to go around
+/// ([`AppearanceItem::measure_for_marks`]) and would paint if it were shown? The marks are listed and
+/// carried by copies alike with both.
+pub(crate) fn draws_or_measured(item: &AppearanceItem) -> bool {
+    crate::draws(item) || (item.measure_for_marks() && crate::paints_when_shown(item))
 }
 
 /// Draw the painted type paths in `piece`, the art of `source` that a Transform effect is about to
@@ -450,7 +467,7 @@ fn with_measured_paint(n: &Node) -> Cow<'_, Node> {
     fn show(n: &mut Node, clear_descendant_effects: bool, is_descendant: bool) {
         let clear_effects = clear_descendant_effects && is_descendant;
         if n.extras().measured_piece {
-            let extras = n.extras_mut();
+            let mut extras = n.extras_mut();
             (extras.operand_instance, extras.measured_piece) = (false, false);
         }
         if n.appearance.items.iter().any(AppearanceItem::measure_for_marks) {
@@ -490,7 +507,7 @@ fn with_measured_paint(n: &Node) -> Cow<'_, Node> {
 /// Remove from `n` the hidden fills and strokes that are in it for Crop Marks to go around
 /// ([`AppearanceItem::measure_for_marks`]). An object in it with visible Crop Marks of its own keeps
 /// them, for its marks.
-fn remove_measured_paint(n: &mut Node) {
+pub fn remove_measured_paint(n: &mut Node) {
     fn holds(n: &Node) -> bool {
         !has_crop_marks(n)
             && (n.appearance.items.iter().any(AppearanceItem::measure_for_marks) || n.children().into_iter().flatten().any(|c| holds(c)))

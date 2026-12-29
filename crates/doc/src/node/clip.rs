@@ -987,7 +987,7 @@ fn keep_group_paint_off_boxes(n: &mut Node, plate: bool) {
     for c in children {
         if !pieces_paint(c, false, plate) {
             if !c.extras().operand_instance {
-                let extras = Arc::make_mut(c).extras_mut();
+                let mut extras = Arc::make_mut(c).extras_mut();
                 extras.operand_instance = true;
                 extras.measured_piece = true;
             }
