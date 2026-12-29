@@ -627,9 +627,9 @@ struct Walk<'a> {
     off_boards: bool,
     /// Work spent comparing boxes and converting, flattening and testing outlines against `boards`.
     board_points: usize,
-    /// How many more objects of symbol art can be copied to see whether art that is left out would plot
+    /// The symbol art that can still be copied to see whether art that is left out would plot
     /// ([`left_out::draws`]).
-    instance_copies_left: std::cell::Cell<usize>,
+    instance_copies: left_out::InstanceCopies,
     /// While the outlines of type are drawn.
     in_type: bool,
     /// The point plotter units count from, to leave out lines shorter than one.
@@ -709,7 +709,7 @@ impl<'a> Walk<'a> {
             off_page: false,
             off_boards: false,
             board_points: 0,
-            instance_copies_left: std::cell::Cell::new(left_out::MAX_INSTANCE_COPIES),
+            instance_copies: left_out::InstanceCopies::new(left_out::MAX_INSTANCE_COPIES),
             in_type: false,
             origin: None,
             tolerance,
@@ -865,20 +865,20 @@ impl<'a> Walk<'a> {
     /// Note that `n`, whose box `b` is off the plotted region, lies off the page or off every artboard.
     fn note_off(&mut self, n: &Node, b: Rect) {
         if self.notes_off() {
-            let copies = self.instance_copies_left.get();
+            let copies = self.instance_copies.left.get();
             self.off_page = self.off_page || (!self.lies_on(n, b, self.page) && self.would_plot(n));
             if !self.off_boards && self.looks_past_page() {
                 // Both looks at `n` have the same copies left, so that they agree on what it draws.
-                let left = self.instance_copies_left.replace(copies);
+                let left = self.instance_copies.left.replace(copies);
                 self.off_boards = self.holds_art_off_boards(n, b);
-                self.instance_copies_left.set(left.min(self.instance_copies_left.get()));
+                self.instance_copies.left.set(left.min(self.instance_copies.left.get()));
             }
         }
     }
 
     /// Would some of `n` plot if it lay on the plotted region ([`left_out::draws`])?
     fn would_plot(&self, n: &Node) -> bool {
-        left_out::draws(self.doc, &self.brushes, n, self.nest, &self.instance_copies_left)
+        left_out::draws(self.doc, &self.brushes, n, self.nest, &self.instance_copies)
     }
 
     /// Is the art here noted when it lies off the page? Art that a clipping mask clips counts as one

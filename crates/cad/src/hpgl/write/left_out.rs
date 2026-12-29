@@ -1,13 +1,13 @@
 //! The art of a document that a plot leaves out, by the reason why.
 
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{PathData, bez::has_length};
 use kurbo::PathSeg;
 use vectorcraft_brush::BrushLookup;
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
 
 use super::{MAX_NEST, adds_plot_art, paints, plots_nothing, top_stroke};
 
@@ -91,22 +91,48 @@ fn path_has_length(path: &PathData) -> bool {
     path.subpaths.iter().any(|s| (0..s.segment_count()).any(|i| has_length(&PathSeg::Cubic(s.segment(i)))))
 }
 
-/// Would a plot draw some of `n` if it lay on the plotted region? `copies_left`: how many more objects of
-/// symbol art the search of the whole plot can copy ([`MAX_INSTANCE_COPIES`]).
-pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, copies_left: &Cell<usize>) -> bool {
-    draws_with_seen(doc, brushes, n, nest, &mut SeenSymbols { plain: HashSet::new(), copies_left })
+/// Would a plot draw some of `n` if it lay on the plotted region? `copies`: what the search of the whole
+/// plot can still copy.
+pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, copies: &InstanceCopies) -> bool {
+    draws_with_seen(doc, brushes, n, nest, &mut SeenSymbols { plain: HashSet::new(), copies })
 }
 
 /// How many objects of symbol art one plot copies to see what instances with changes of their own draw.
 /// An instance whose art goes past that counts as drawing nothing. It is VectorCraft's own limit.
 pub(super) const MAX_INSTANCE_COPIES: usize = if cfg!(test) { 1_000 } else { 100_000 };
 
+/// The symbol art that the search of one plot, all of one document, can still copy.
+pub(super) struct InstanceCopies {
+    /// How many more objects.
+    pub(super) left: Cell<usize>,
+    /// The objects in the art of each symbol counted so far, by its name.
+    pub(super) sizes: RefCell<HashMap<String, usize>>,
+}
+
+impl InstanceCopies {
+    pub(super) fn new(left: usize) -> Self {
+        Self { left: Cell::new(left), sizes: RefCell::default() }
+    }
+
+    /// Take a copy of the art of `s` from what is left. `false`, with nothing taken, when it is larger.
+    fn take(&self, s: &Symbol) -> bool {
+        let known = self.sizes.borrow().get(&s.name).copied();
+        let size = known.unwrap_or_else(|| {
+            let size = s.art.count_with_masks().max(1);
+            self.sizes.borrow_mut().insert(s.name.clone(), size);
+            size
+        });
+        let left = self.left.get().checked_sub(size);
+        left.inspect(|left| self.left.set(*left)).is_some()
+    }
+}
+
 /// The symbol art that [`draws`] has looked at for one object. Art that draws ends the search, so all of
 /// it draws nothing.
 struct SeenSymbols<'a> {
     /// The symbols whose art was seen as an instance without changes of its own draws it.
     plain: HashSet<String>,
-    copies_left: &'a Cell<usize>,
+    copies: &'a InstanceCopies,
 }
 
 impl SeenSymbols<'_> {
@@ -120,13 +146,10 @@ impl SeenSymbols<'_> {
                 && self.plain.insert(symbol.to_string())
                 && doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self));
         }
-        let left = self.copies_left.get();
-        if left == 0 {
+        if self.copies.left.get() == 0 {
             return false;
         }
-        let Some(s) = doc.symbol(symbol) else { return false };
-        let Some(left) = left.checked_sub(s.art.count_with_masks().max(1)) else { return false };
-        self.copies_left.set(left);
+        let Some(s) = doc.symbol(symbol).filter(|s| self.copies.take(s)) else { return false };
         shown_draws(doc, brushes, &vectorcraft_brush::instance_art(&s.art, n), nest + 1, self)
     }
 }

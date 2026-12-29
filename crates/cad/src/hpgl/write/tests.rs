@@ -765,7 +765,7 @@ fn a_plot_tells_why_art_is_left_out() {
 }
 
 /// The search for art that is left out copies symbol art only within its limit. An instance past the limit
-/// counts as drawing nothing.
+/// counts as drawing nothing. The objects of a symbol's art are counted once.
 #[test]
 fn the_search_for_left_out_art_copies_symbol_art_within_a_limit() {
     let bare = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0));
@@ -774,11 +774,17 @@ fn the_search_for_left_out_art_copies_symbol_art_within_a_limit() {
         n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
     });
     let instance = &d.layers[0].children().unwrap()[0];
-    let left = std::cell::Cell::new(1);
-    let draws = || left_out::draws(&d, &Default::default(), instance, 0, &left);
+    let copies = left_out::InstanceCopies::new(1);
+    let draws = || left_out::draws(&d, &Default::default(), instance, 0, &copies);
     assert!(draws(), "the instance paints the path of its symbol");
-    assert_eq!(left.get(), 0);
+    assert_eq!(copies.left.get(), 0);
     assert!(!draws(), "nothing more is copied");
+
+    copies.left.set(1);
+    let counted = copies.sizes.borrow_mut().insert(d.symbols[0].name.clone(), 2);
+    assert_eq!(counted, Some(1), "the first look counted the symbol's art");
+    assert!(!draws(), "the count of the symbol's art is kept");
+    assert_eq!(copies.left.get(), 1, "art that is too large takes nothing");
 }
 
 /// An envelope that distorts appearance bends the outline of each stroke. A plot of it draws the bent
