@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::live::max_generated;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_flatten::own_paint::{
-    PaintScope, before_leaving, changes_shapes, changes_shapes_in, collect_reaching_paint, is_replaced_live, kept_beside_art, kept_under,
-    left_beside_art, linked_in_envelopes, painted_roots, put_painted, repeats_sampled, repeats_sampled_but,
+    PaintScope, before_leaving, changes_shapes_in, collect_reaching_paint, is_replaced_live, kept_beside_art, kept_under, left_beside_art,
+    linked_in_envelopes, painted_roots, put_painted, repeats_sampled, repeats_sampled_but,
 };
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
 use vectorcraft_flatten::repeats::repeats_in;
