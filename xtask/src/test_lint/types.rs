@@ -142,7 +142,7 @@ fn variants(m: &[u8], open: usize) -> Vec<(String, usize)> {
 }
 
 /// Whether an attribute that turns `lint` off (`#[allow(dead_code)]`) covers the code at `at`: one of the item, or
-/// of an item or a block around it, or an inner attribute of the file.
+/// of an item or a block around it, or an inner attribute of the enclosing block or file.
 pub(super) fn turned_off(m: &[u8], lint: &str, at: usize) -> bool {
     words(m, lint.as_bytes(), 0, m.len()).into_iter().any(|named| {
         // The `[` around the name, outside the `(` of `allow(…)` and `cfg_attr(…)`.
@@ -157,7 +157,11 @@ pub(super) fn turned_off(m: &[u8], lint: &str, at: usize) -> bool {
         }
         let Some((open, close)) = open.filter(|&open| m[open] == b'[').and_then(|open| Some((open, matching(m, open)?))) else { return false };
         let before = m[..open].trim_ascii_end();
-        before.ends_with(b"!") || (before.ends_with(b"#") && close < at && at <= item_end(m, close + 1))
+        if before.strip_suffix(b"!").is_some_and(|prefix| prefix.trim_ascii_end().ends_with(b"#")) {
+            enclosing_open(m, open).is_none_or(|around| around < at && matching(m, around).is_some_and(|end| at <= end))
+        } else {
+            before.ends_with(b"#") && close < at && at <= item_end(m, close + 1)
+        }
     })
 }
 
@@ -623,5 +627,13 @@ mod tests {
         for src in ["fn dead_code() {}\nfn second() {}\n", "#[deny(dead_code)]\nfn second() {}\n", "#![warn(dead_code)]\nfn second() {}\n"] {
             assert!(!turned_off(&mask(src), "dead_code", src.find("fn second").unwrap()), "{src}");
         }
+    }
+
+    #[test]
+    fn an_inner_attribute_covers_its_module() {
+        let src = "mod inner {\n    #![allow(dead_code)]\n    fn inside() {}\n}\nfn outside() {}\n";
+        let m = mask(src);
+        assert!(turned_off(&m, "dead_code", src.find("fn inside").unwrap()));
+        assert!(!turned_off(&m, "dead_code", src.find("fn outside").unwrap()));
     }
 }

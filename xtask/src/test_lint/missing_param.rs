@@ -17,8 +17,7 @@ use super::command_params::{Params, after, literal, parameter};
 use super::command_specs::{Code, Spec, declares};
 use super::flow::{Callable, arguments, callables};
 use super::{
-    calls_at, closure_body_start, contains, enclosing_block, is_ident, mask, norm, parallel, skip_ws, statement_end, statement_start, use_leaves,
-    words,
+    calls_at, closure_body_start, contains, enclosing_block, is_ident, mask, matching, norm, parallel, skip_ws, statement_end, use_leaves, words,
 };
 
 const ENGINE_SRC: &str = "crates/engine/src";
@@ -26,8 +25,7 @@ const ENGINE_SRC: &str = "crates/engine/src";
 /// The keys that each command of `specs` needs, by its id. `files` are the engine's sources and `codes` the
 /// code that declares the commands.
 pub(super) fn needed(files: &[(String, String)], codes: &[Code], specs: &[Spec]) -> Params {
-    let written = |spec: &Spec| norm(&codes[spec.code].m[spec.run.0..spec.run.1]);
-    let runs: Vec<(&Spec, String)> = specs.iter().map(|spec| (spec, written(spec))).collect();
+    let runs: Vec<(&Spec, String)> = specs.iter().map(|spec| (spec, norm(&codes[spec.code].m[spec.run.0..spec.run.1]))).collect();
     let wanted: HashSet<&str> = runs.iter().filter_map(|(_, run)| name_of(run)).collect();
     let mut functions = Functions::new();
     for ((path, _), found) in files.iter().zip(parallel::map(files, |(path, src)| if declares(path) { asking(src, &wanted) } else { vec![] })) {
@@ -67,23 +65,26 @@ fn of_run<'f>(functions: &'f Functions, path: &str, run: &str, imports: &[String
     }
     let mut paths = std::iter::once(run).chain(imports.iter().map(String::as_str));
     let way = paths.find(|path| path.strip_suffix(name).is_some_and(|module| module.ends_with("::")))?;
-    if way.starts_with("crate::") || way.starts_with("super::") {
-        let module = qualified_module(path, way)?;
+    let in_module = |module: &str| {
         let files = [format!("{module}.rs"), format!("{module}/mod.rs")];
         let is_module = |file: &str| {
             if module == ENGINE_SRC { file == "crates/engine/src/lib.rs" } else { files.iter().any(|candidate| file == candidate.as_str()) }
         };
-        return only(&named.iter().filter(|(file, _)| is_module(file)).collect::<Vec<_>>());
+        named.iter().filter(|(file, _)| is_module(file)).collect::<Vec<_>>()
+    };
+    if way.starts_with("crate::") || way.starts_with("super::") {
+        return only(&in_module(&qualified_module(path, way)?));
     }
-    let module = way.rsplit("::").nth(1)?;
-    // `cmd/a.rs` and `cmd/a/mod.rs` hold the module `b` of `cmd/a/b.rs`.
-    let folder = path.strip_suffix("/mod.rs").or_else(|| path.strip_suffix(".rs"))?;
-    let below: Vec<_> = named.iter().filter(|(file, _)| *file == format!("{folder}/{module}.rs")).collect();
+    let relative = way.strip_prefix("self::").unwrap_or(way);
+    let Some((modules, _)) = relative.rsplit_once("::") else { return only(&own) };
+    let module = modules.replace("::", "/");
+    let folder = if path == "crates/engine/src/lib.rs" { ENGINE_SRC } else { path.strip_suffix("/mod.rs").or_else(|| path.strip_suffix(".rs"))? };
+    let below = in_module(&format!("{folder}/{module}"));
     if !below.is_empty() {
         return only(&below);
     }
-    let ends = [format!("/{module}.rs"), format!("/{module}/mod.rs")];
-    only(&named.iter().filter(|(file, _)| ends.iter().any(|end| file.ends_with(end.as_str()))).collect::<Vec<_>>())
+    let (parent, _) = folder.rsplit_once('/')?;
+    only(&in_module(&format!("{parent}/{module}")))
 }
 
 /// The module of a path from the crate or a parent.
@@ -157,7 +158,7 @@ pub(super) fn always_runs(m: &[u8], c: &Callable, at: usize, allows_error_return
         if block.is_none_or(|(open, _)| open != body) {
             return false;
         }
-        statement_start(m, body, at)
+        statement_start(&m[..at], body + 1)
     } else {
         if block != enclosing_block(m, body) {
             return false;
@@ -166,6 +167,26 @@ pub(super) fn always_runs(m: &[u8], c: &Callable, at: usize, allows_error_return
     };
     !is_conditional(&m[start..at])
         && words(m, b"return", body, at).into_iter().all(|ret| allows_error_return && m[skip_ws(m, ret + "return".len())..].starts_with(b"Err"))
+}
+
+/// The start of the last statement, outside nested brackets.
+fn statement_start(before: &[u8], mut at: usize) -> usize {
+    let mut start = at;
+    while let Some(&c) = before.get(at) {
+        match c {
+            b'(' | b'[' | b'{' => {
+                let Some(close) = matching(before, at) else { break };
+                at = close;
+                if c == b'{' {
+                    start = at + 1;
+                }
+            }
+            b';' => start = at + 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    start
 }
 
 /// Whether the code after `before`, the start of a statement, can be left out: it is in a closure, an arm or a
@@ -182,7 +203,7 @@ mod tests {
 
     use super::super::command_params::Known;
     use super::super::{Ctx, Hit, finish, lint_file, touches};
-    use super::{Functions, of_run};
+    use super::{Functions, asking, imports, mask, of_run};
 
     const CHART: &str = r#"
 use edit::{create, set_type as set_kind};
@@ -268,6 +289,40 @@ pub fn create(s: &mut Session, params: &Value) -> Result<Value> {
             functions.get_mut("create").unwrap().retain(|(file, _)| *file == own);
             assert_eq!(of_run(&functions, path, "super::shared::create", &[]), None);
         }
+    }
+
+    #[test]
+    fn a_relative_run_uses_its_full_module_path() {
+        let path = "crates/engine/src/cmd/chart.rs";
+        let own = "crates/engine/src/cmd/chart/nested/edit.rs";
+        let sibling = "crates/engine/src/cmd/nested/edit.rs";
+        let mut functions = Functions::from([("create".to_owned(), vec![(own, ["x".to_owned()].into()), (sibling, ["y".to_owned()].into())])]);
+        let x = BTreeSet::from(["x".to_owned()]);
+        let y = BTreeSet::from(["y".to_owned()]);
+        for run in ["nested::edit::create", "self::nested::edit::create"] {
+            assert_eq!(of_run(&functions, path, run, &[]), Some(&x), "{run}");
+        }
+        for source in ["use nested::edit::create;", "use self::nested::edit::create;"] {
+            assert_eq!(of_run(&functions, path, "create", &imports(&mask(source))), Some(&x), "{source}");
+        }
+        functions.get_mut("create").unwrap().retain(|(file, _)| *file == sibling);
+        assert_eq!(of_run(&functions, path, "nested::edit::create", &[]), Some(&y));
+        assert_eq!(of_run(&functions, path, "other::edit::create", &[]), None);
+        functions.get_mut("create").unwrap()[0].0 = "crates/engine/src/cmd/chart/nested/edit/mod.rs";
+        assert_eq!(of_run(&functions, path, "nested::edit::create", &[]), Some(&y));
+    }
+
+    #[test]
+    fn a_brace_in_an_argument_keeps_the_condition_in_the_statement() {
+        let src = r#"
+fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    let _ = has_x && check(json!({}), f64_req(p, "x", C)?);
+    if has_x { s.update(); }
+    let y = f64_req(p, "y", C)?;
+    Ok(json!(y))
+}
+"#;
+        assert_eq!(asking(src, &["create"].into()), [("create".to_owned(), BTreeSet::from(["y".to_owned()]))]);
     }
 
     #[test]

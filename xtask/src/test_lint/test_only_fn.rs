@@ -85,10 +85,11 @@ fn newly_left(
     let now = names(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), cfgs);
     let old = names(before.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), old_cfgs);
     let is_new = |&(file, name, _): &(&Names, &str, usize)| {
-        let mut of_crate = old.iter().filter(|old| old.of_crate == file.of_crate);
-        // A `pub` function that becomes `pub(crate)` counts as added: the compiler does not check a public one.
-        let was_there = !changed.contains(file.path) || of_crate.clone().any(|old| old.restricted.iter().any(|&(old, _)| old == name));
-        !was_there || of_crate.any(|old| old.used.contains(name))
+        let of_crate = || old.iter().filter(|old| old.of_crate == file.of_crate);
+        // A function that becomes restricted or starts shipping counts as added.
+        let was_there = (!changed.contains(file.path) && !before.contains_key(file.path))
+            || of_crate().any(|old| old.restricted.iter().any(|&(old, _)| old == name));
+        !was_there || of_crate().any(|old| old.used.contains(name))
     };
     left_to_tests(&now).into_iter().filter(is_new).filter_map(|(file, name, at)| hit(file, name, at)).collect()
 }
@@ -298,6 +299,16 @@ mod tests {
         let read = |head: &str| after_fn(&mask(head)).is_some_and(is_restricted);
         assert!(read("}\npub(crate) fn ") && read("pub(super) unsafe extern \"C\" fn"));
         assert!(!read("pub fn") && !read("fn") && !read("call(a) fn") && !read("pub(crate) my_fn"));
+    }
+
+    #[test]
+    fn a_function_in_a_module_that_starts_shipping_is_reported() {
+        let before = owned(&[(LIB, "#[cfg(test)]\nmod menu;\n"), (MENU, RUN)]).into_iter().collect();
+        let now = owned(&[(LIB, "mod menu;\n"), (MENU, RUN), (TESTS, TESTED)]);
+        let changed = BTreeSet::from([LIB.to_owned()]);
+        let old_cfgs = HashMap::from([(MENU.to_owned(), vec!["test".to_owned()])]);
+        let hits = newly_left(&now, &before, &changed, (&HashMap::new(), &old_cfgs));
+        assert_eq!(places(&hits), [(MENU, 1)]);
     }
 
     #[test]
