@@ -658,8 +658,8 @@ fn effect_images_in_spots(
 ) -> Option<Node> {
     // The plates are drawn in RGB: where the process colors are ink amounts, they are drawn as finely
     // as those are, so each plate and the process image sample the same art.
-    let ink_amounts = ink_amounts || found.fixes_process();
-    let fine_images = out.color_mode == ColorMode::Cmyk || found.fixes_process();
+    let ink_amounts = ink_amounts || found.holds_inks();
+    let fine_images = out.color_mode == ColorMode::Cmyk || found.holds_inks();
     let how = RenderOptions { anti_alias, fine_images, overprint_preview: found.overprints(), ..Default::default() };
     let raster = |(mut doc, art): (Document, Node)| {
         let img = render(&mut doc, art, region, scale, how.clone());
@@ -1131,8 +1131,8 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
     }
     let found = spots::Spots::for_plates(d, whole, spot_plates)?;
     // As in `effect_images_in_spots`: the plates sample the art as the process image does.
-    let ink_amounts = ink_amounts || found.fixes_process();
-    let (fine, overprints) = (d.color_mode == ColorMode::Cmyk || found.fixes_process(), found.overprints());
+    let ink_amounts = ink_amounts || found.holds_inks();
+    let (fine, overprints) = (d.color_mode == ColorMode::Cmyk || found.holds_inks(), found.overprints());
     let raster = |(doc, art): (Document, Node), p: &Value| {
         super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", ink_amounts, fine, overprints).ok()
     };
