@@ -848,11 +848,43 @@ fn a_neutral_group_goes_around_or_partly_into_a_shared_mask() {
         assert_eq!(outline(&back.layers[0]), want, "{svg}");
         let pieces = back.layers[0].children().and_then(|c| c.last()).map(|group| neutral_attributes(group)).unwrap();
         assert_eq!(pieces.len(), want.matches("Neutral").count() - 1, "{svg}");
-        for piece in pieces {
+        for piece in &pieces {
             assert_eq!(piece.data, [("kind".to_string(), "pair".to_string())], "{svg}");
         }
         assert_same_picture(&d, &back, &svg);
+
+        // Only the first part can have the SVG id.
+        let mut with_id = d.clone();
+        with_id.edit_nodes_where(|n| n.extras().attrs.is_some(), |n| n.edit_attrs(|a| a.svg_id = Some("both".into())));
+        let (svg, warnings) = export_with_report(&with_id, &ExportOptions::default());
+        assert_eq!(svg.matches(" id=\"both\"").count(), 1, "{svg}");
+        let split = warnings.iter().filter(|w| w.contains("written in parts")).count();
+        assert_eq!(split, pieces.len() - 1, "{warnings:?}");
     }
+}
+
+/// A neutral sublayer with data in a knockout layer comes back as a neutral sublayer.
+#[test]
+fn a_neutral_sublayer_with_data_comes_back_in_a_knockout_layer() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let below = glass(&mut d, 0.0, [255, 0, 0]);
+    d.insert(Some(l), usize::MAX, below).unwrap();
+    let mut sublayer = Node::layer(d.alloc_id(), "Glass", LayerColor::Preset(0));
+    sublayer.edit_attrs(|a| a.data = vec![("kind".into(), "pair".into())]);
+    let sublayer = d.insert(Some(l), usize::MAX, sublayer).unwrap();
+    for (inset, rgb) in [(10.0, [0, 200, 0]), (20.0, [0, 0, 255])] {
+        let n = glass(&mut d, inset, rgb);
+        d.insert(Some(sublayer), usize::MAX, n).unwrap();
+    }
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let (svg, back) = round_trip(&d);
+    assert_eq!(outline(&back.layers[0]), "On[o Neutral[o o]]", "{svg}");
+    let sublayer = &back.layers[0].children().unwrap()[1];
+    assert_eq!((sublayer.is_layer(), sublayer.name.as_deref()), (true, Some("Glass")), "{svg}");
+    let data = sublayer.extras().attrs.as_deref().map(|a| a.data.clone()).unwrap_or_default();
+    assert_eq!(data, [("kind".to_string(), "pair".to_string())], "{svg}");
+    assert_same_picture(&d, &back, &svg);
 }
 
 /// A clipping path whose fill is hidden adds no element to a knockout clip group, which comes back

@@ -720,6 +720,10 @@ const TINY_MASKS: &str = "SVG Tiny 1.2 has no masks: opacity masks are left out 
 /// What SVG loses of a link in art written whole inside another link ([`Writer::linked`]).
 const NESTED_LINKS: &str = "links inside linked symbols, placed files and live art are left out: SVG links can't be nested";
 
+/// What happens to the SVG id of a group that a mask around some of its members splits
+/// ([`Writer::enter_groups`]).
+const SPLIT_ID: &str = "groups that a knockout mask covers in part are written in parts: the SVG id is on the first part only";
+
 /// What a knockout group too large to mask is written as.
 const KNOCKOUT_SIZE: &str = "knockout groups with too many overlapping elements to mask are written as plain groups";
 
@@ -3078,11 +3082,17 @@ impl Writer<'_> {
     /// the mark that keeps its members elements of that group.
     fn enter_groups<'n>(&mut self, open: &mut Vec<HeldGroup<'n>>, groups: &[HeldGroup<'n>]) {
         let common = common_groups(open, groups);
-        for _ in open.drain(common..) {
+        for group in open.drain(common..) {
+            self.layer_nest -= usize::from(group.node.is_layer());
             self.depth -= 1;
             self.line("</g>");
         }
         for group in groups.iter().skip(common) {
+            self.layer_nest += usize::from(group.node.is_layer());
+            let has_svg_id = group.node.extras().attrs.as_deref().is_some_and(|a| a.svg_id.as_deref().is_some_and(|id| !id.is_empty()));
+            if has_svg_id && self.identified.contains(&group.node.id) {
+                self.warn(SPLIT_ID);
+            }
             let id = self.id_attr(group.node);
             let mark = if self.knockout_restores { KnockoutMark::Neutral.attr() } else { String::new() };
             self.line(&format!("<g{id}{mark}>"));

@@ -1554,6 +1554,9 @@ struct Placing {
     live_masks: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
     /// Whether the tiles of patterns are being baked. An export that leaves masks out has no art of theirs.
     in_tiles: std::cell::Cell<bool>,
+    /// The clip groups in symbols, patterns and masks that are elements of a knockout group
+    /// ([`definition_clip_elements`]).
+    clip_elements: OnceCell<HashSet<NodeId>>,
 }
 
 /// Are the 9-slice cells of symbol instances placed clipped? They are, except while
@@ -3791,23 +3794,35 @@ fn knocked_out_in(d: &Document, n: &Node) -> bool {
 
 /// Do the groups around `n` in the art of a symbol, a pattern or an opacity mask of `d` make it an
 /// element of a knockout group there? What is around the object that shows that art does not reach
-/// into it. `false` for an object in the layers of `d`.
+/// into it. `false` for an object in the layers of `d`, and when the art of symbols is not placed.
 fn knocked_out_in_definition(d: &Document, n: &Node) -> bool {
-    /// Whether the object `id` in `art` is such an element, where `on` tells whether `art` is one.
-    fn within(art: &Node, id: NodeId, on: bool) -> Option<bool> {
-        if art.id == id {
-            return Some(on);
-        }
-        let inside = art.knocks_out(on);
-        let member = art.children().into_iter().flatten().find_map(|c| within(c, id, inside));
-        member.or_else(|| art.extras().mask.as_deref().and_then(|m| within(&m.art, id, false)))
-    }
     if d.ancestry(n.id).is_some() {
         return false;
     }
+    let placing = PLACING.with(|p| p.borrow().clone());
+    placing.is_some_and(|p| p.clip_elements.get_or_init(|| definition_clip_elements(d)).contains(&n.id))
+}
+
+/// The ids of the clip groups in the art of the symbols, patterns and opacity masks of `d` that are
+/// elements of a knockout group there.
+fn definition_clip_elements(d: &Document) -> HashSet<NodeId> {
+    /// Adds those in `art`, itself such an element when `on` is true. `defined`: `art` is not in a layer.
+    fn add(art: &Node, on: bool, defined: bool, out: &mut HashSet<NodeId>) {
+        if on && defined && art.clips() {
+            out.insert(art.id);
+        }
+        let inside = art.knocks_out(on);
+        art.children().into_iter().flatten().for_each(|c| add(c, inside, defined, out));
+        if let Some(mask) = art.extras().mask.as_deref() {
+            add(&mask.art, false, true, out);
+        }
+    }
+    let mut out = HashSet::new();
     let symbols = d.symbols.iter().map(|s| &s.art);
     let tiles = d.patterns.iter().flat_map(|p| &p.art);
-    symbols.chain(tiles).chain(&d.layers).find_map(|art| within(art, n.id, false)).unwrap_or(false)
+    symbols.chain(tiles).for_each(|art| add(art, false, true, &mut out));
+    d.layers.iter().for_each(|layer| add(layer, false, false, &mut out));
+    out
 }
 
 /// Does the canvas draw the fills or strokes of `clip`, the clipping path of a clip group, through
@@ -5244,8 +5259,8 @@ fn bake_all(
         }
         // The placed files are baked before the first layer is entered.
         let layers = std::cell::Cell::new(placed.layers.first().map(|l| layers(l)).unwrap_or_default());
-        let (masks, live_masks, in_tiles) = Default::default();
-        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, layers, masks, live_masks, in_tiles }
+        let (masks, live_masks, in_tiles, clip_elements) = Default::default();
+        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, layers, masks, live_masks, in_tiles, clip_elements }
     });
     let enter_layer = |l: &Node| {
         if let Some(written) = written {
