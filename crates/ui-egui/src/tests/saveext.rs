@@ -875,6 +875,132 @@ fn a_shortcut_text_export_asks_about_a_file_that_only_its_writer_finds() {
     }
 }
 
+/// Presses OK on dialog `id` with a `ui.dialog.confirm` from the control channel, and draws frames until the app answers it.
+fn request_ok(app: &mut VectorcraftApp, id: craft::ui::dialog::DialogId) {
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    let (requests, rx) = std::sync::mpsc::channel();
+    app.channel = Some(craft::automation::ControlChannel::new(rx));
+    let (request, reply) = craft::automation::ControlRequest::new("ui.dialog.confirm", json!({"dialog": id.value().to_string()}));
+    requests.send(request).unwrap();
+    for _ in 0..8 {
+        app.run_control(&ctx);
+        // The first frame of a dialog can take two passes, and the second one closes a dialog whose OK the app accepted
+        // in the first: the request is answered after each pass's pump, as in the window.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            picks::dialogs(app, ui);
+            app.poll_held();
+        });
+        out.textures_delta.clear();
+        if let Ok(r) = reply.try_recv() {
+            assert_eq!(r["ok"], true, "{r}");
+            return;
+        }
+    }
+    panic!("the request was not answered");
+}
+
+/// Plays an action at Pause For whose second step exports to `path`, which the frame tick runs once the pause has passed.
+fn export_in_a_paced_action(app: &mut VectorcraftApp, path: &str) {
+    use crate::panels::actions::{PlaybackOptions, PlaybackSpeed, play, tick_playback};
+    use crate::testing::actions::{action, push_set};
+
+    let steps = [("object.move", json!({"dx": 5, "dy": 0})), ("document.export", json!({"format": "svg", "path": path}))];
+    app.ui.actions = craft::automation::actions::ActionList::new();
+    push_set(app, "Exports", vec![action("Move and Export", &steps)]);
+    app.ui.action_playback = PlaybackOptions { speed: PlaybackSpeed::Pause, seconds: 1 };
+    assert_eq!(play(app, 0, 0).unwrap()["pending"], json!(1));
+    assert_eq!(tick_playback(app, 0.0), Some(1.0), "the pause starts");
+    assert!(!Path::new(path).exists(), "the export waits for its turn");
+    assert_eq!(tick_playback(app, 1.0), None, "the action ends with the export");
+}
+
+/// Records a batch that exports to `path` in the Action Studio panel, deletes that file, and plays the entry at Step by
+/// Step, which the frame tick runs.
+fn export_in_a_stepped_entry(app: &mut VectorcraftApp, path: &str) {
+    use crate::panels::action_studio::{PLAY_ENTRY, advance_playback};
+    use crate::panels::actions::PlaybackSpeed;
+
+    app.session.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    let batch = json!({"commands": [
+        {"command": "object.move", "params": {"dx": 5, "dy": 0}},
+        {"command": "document.export", "params": {"format": "svg", "path": path}},
+    ]});
+    vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.session.execute("command.batch", &batch)).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let entry = app.session.active().unwrap().action_studio.nodes.last().expect("the batch was recorded").id();
+    app.ui.action_playback.speed = PlaybackSpeed::Step;
+    app.run(PLAY_ENTRY, json!({"id": entry})).unwrap();
+    assert!(!Path::new(path).exists(), "the entry waits for its turn");
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    advance_playback(app, &ctx, 0.0);
+}
+
+/// While an export's options dialog holds a name that was free in the save panel, a control request, a script or a later
+/// step of a playback exports to the same path. The dialog's OK asks about that file, also when a request presses it:
+/// Cancel keeps it, and OK replaces it.
+#[test]
+fn an_options_dialog_asks_about_a_file_that_a_request_wrote_at_its_name() {
+    type Write = fn(&mut VectorcraftApp, &str);
+    let request: Write = |app, path| {
+        let params = json!({"command": "document.export", "params": {"format": "svg", "path": path}});
+        let r = crate::testing::control_reply(app, "command", params);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let script: Write = |app, path| {
+        let source = format!("Folder.selectDialog('Folder'); vc.run('document.export', {{path: {path:?}, format: 'svg'}});");
+        app.session.execute("script.run", &json!({"source": source, "name": "export.js"})).unwrap();
+        for _ in 0..10_000 {
+            if !app.session.script_running() {
+                return;
+            }
+            if app.session.script_picker().is_some() {
+                let paths = vec![Path::new(path).parent().unwrap().to_string_lossy().into_owned()];
+                let allow = vectorcraft_engine::script::files::PickAnswer::Allow { paths, always: false };
+                assert!(app.session.script_pick(allow), "the script takes the folder it asked for");
+            }
+            crate::script_runs::poll(app);
+        }
+        panic!("the script did not end");
+    };
+    let writers = [
+        ("request", request, false),
+        ("script", script, false),
+        ("request that presses OK", request, true),
+        ("paced action", export_in_a_paced_action as Write, false),
+        ("stepped entry", export_in_a_stepped_entry as Write, false),
+    ];
+    for (by, write, requested_ok) in writers {
+        for proceed in [false, true] {
+            let (mut app, picker, dir) = on_disk("written-under-a-dialog");
+            let path = in_dir(&dir, "card.svg");
+            save_via(&mut app, &picker, |a| export_as(a, json!({"format": "svg"})), (&path, None));
+            assert_eq!(dialog_path(&app).as_deref(), Some(path.as_str()), "the options dialog holds the free name");
+            let options = open_dialogs(&app).pop().unwrap().id;
+            write(&mut app, &path);
+            assert!(std::fs::read_to_string(&path).unwrap().contains("<svg"), "{by}: {}", app.ui.status);
+            // So that a replacement shows.
+            std::fs::write(&path, b"the first export").unwrap();
+
+            if requested_ok {
+                request_ok(&mut app, options);
+            } else {
+                answer_dialog(&mut app, options, &[], true);
+            }
+            let ctx = app.ui_ctx.clone().expect("a window context");
+            // The question can wait until the options dialog is gone.
+            picks::draw_dialogs(&mut app, &ctx);
+            let asked = crate::dialogs::confirm::open_replace_files(&app);
+            assert_eq!(asked, Some(vec![path.clone()]), "{by}: {}", app.ui.status);
+            let automated = crate::dialogs::confirm::open_replace_files_access(&app).map(|(_, automated)| automated);
+            assert_eq!(automated, Some(requested_ok), "{by}: the export goes on as the one who pressed OK");
+            assert_eq!(std::fs::read(&path).unwrap(), b"the first export", "{by}: nothing replaces it while it asks");
+            answer_replace(&mut app, proceed);
+            assert_eq!(std::fs::read(&path).unwrap() == b"the first export", !proceed, "{by}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
 /// A save that streams into the picked file asks when only its writer finds a file there, with either
 /// writer a streamed save can have. Cancel keeps that file, and OK replaces it.
 #[test]

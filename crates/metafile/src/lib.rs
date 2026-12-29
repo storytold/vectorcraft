@@ -223,7 +223,8 @@ pub struct PaintedLayers {
     /// Visible images that could be decoded were left out (one that can't be decoded has its own
     /// warning).
     pub images: bool,
-    /// The swatches the paints name: the document's, and those of the documents it places.
+    /// The swatches the paints name: the document's, and those of the documents it places. Each solid
+    /// color is as the document shows it ([`vectorcraft_doc::inks::shown_solid`]).
     pub swatches: Vec<vectorcraft_color::Swatch>,
 }
 
@@ -276,8 +277,17 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
     // image that can't be decoded keeps its warning: it is missing either way.
     warnings.retain(|w| !scene::IMAGE_NOTES.contains(&w.as_str()));
     out.warnings = warnings;
-    out.swatches = doc.swatches_iter().cloned().collect();
+    out.swatches = doc.swatches_iter().map(|s| shown_swatch(doc, s)).collect();
     Ok(out)
+}
+
+/// Swatch `s` with a solid color as `doc` shows it ([`vectorcraft_doc::inks::shown_solid`]).
+fn shown_swatch(doc: &Document, s: &vectorcraft_color::Swatch) -> vectorcraft_color::Swatch {
+    let mut s = s.clone();
+    if let vectorcraft_color::Paint::Solid { color, .. } = &mut s.paint {
+        *color = vectorcraft_doc::inks::shown_solid(doc, color);
+    }
+    s
 }
 
 /// A metafile read into a document.
