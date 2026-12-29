@@ -2760,6 +2760,30 @@ fn measured_art_is_held_within_its_budget() {
     assert!(drawn == Renderer::new().render(&d, 800, 100, view, &opts).pixels);
 }
 
+/// A group Transform makes its member's 3D art to measure the transformed bounds.
+#[test]
+fn measuring_a_transformed_group_counts_its_members_3d_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut member = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 45.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    member.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let group = &d.layers[0].children().unwrap()[0];
+    let symbols = d.symbol_boxes();
+    let mut r = Renderer::new();
+
+    let measured = r.bounds_of(&symbols, group).unwrap();
+    assert_eq!(r.stats.three_d_built, 1, "measurement made the member's 3D art");
+    assert_eq!(r.bounds_of(&symbols, group), Some(measured));
+    assert_eq!(r.stats.three_d_built, 1, "cached bounds build no more art");
+}
+
 /// An edit to 3D objects the frame doesn't draw (hidden, in a hidden group, drawn hidden) builds
 /// nothing to measure them, and changes nothing.
 #[test]
