@@ -384,7 +384,10 @@ pub fn bounds_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
 /// The box, in the frame `a` maps document coordinates to, of what the raster effects in `n` (its own,
 /// those of its fills and strokes and those of the objects in it) paint, with the paint they are made
 /// from. A shadow counts on the side where it falls, and a blur as far as the renderer draws it. Strokes
-/// count by their weights in the document, without brushes. `None` when no raster effect in `n` paints.
+/// count by their weights in the document, without brushes. For a frame along the document axes or
+/// with a zero or nonfinite axis length, the document box is mapped to the frame. The box can be just
+/// the original paint when the effects paint nothing past it, as with a shadow at 0% opacity.
+/// `None` when there is no raster effect to measure.
 pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
     let drawn = Drawn { blurs: BlurReach::Drawn, ..Drawn::new(symbols) };
     let measured = |frame: Affine| {
@@ -393,12 +396,12 @@ pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rec
     };
     let [p, q, s, t, ..] = a.as_coeffs();
     let along_axes = (q == 0.0 && s == 0.0) || (p == 0.0 && t == 0.0);
-    if along_axes {
+    let (across, down) = (p.hypot(s), q.hypot(t));
+    if along_axes || across == 0.0 || down == 0.0 || !across.is_finite() || !down.is_finite() {
         return measured(Affine::IDENTITY).map(|b| a.transform_rect_bbox(b));
     }
     // Strokes keep their weights in any frame. Along each axis of this one, a distance in the document
     // to every side spans as much as in the document ([`grown_in`]).
-    let (across, down) = (p.hypot(s), q.hypot(t));
     let frame = Affine::scale_non_uniform(1.0 / across, 1.0 / down) * a;
     measured(frame).map(|b| Affine::scale_non_uniform(across, down).transform_rect_bbox(b))
 }

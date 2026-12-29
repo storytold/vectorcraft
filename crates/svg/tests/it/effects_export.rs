@@ -334,8 +334,6 @@ fn a_live_filters_region_is_measured_against_brush_art() {
 fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
     use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
 
-    // Shadows and blurs are written without a color matrix, which tells this filter from theirs.
-    let xml = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feColorMatrix type="saturate" values="1"/></filter>"#;
     let shadow = |x: f64, y: f64| Effect { params: json!({ "x": x, "y": y, "blur": 0.0 }), ..fx("stylize.dropShadow") };
     let line = || {
         let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 100H150").unwrap());
@@ -355,19 +353,7 @@ fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
         vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind: nib }]);
         let art = std::sync::Arc::new(line_with(shadow(30.0, 0.0)));
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Shadowed".into(), art });
-        let mut n = Node { id: d.alloc_id(), ..n };
-        let mut params = space;
-        params["xml"] = json!(xml);
-        n.appearance.effects.push(Effect { params, ..fx("svg.filter") });
-        d.insert(Some(d.layers[0].id), 0, n).unwrap();
-        let svg = export(&d, &ExportOptions::default());
-        let xml = roxmltree::Document::parse(&svg).unwrap();
-        let measured = xml.descendants().find(|n| {
-            n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))
-                && n.children().any(|c| c.has_tag_name(("http://www.w3.org/2000/svg", "feColorMatrix")))
-        });
-        let filter = measured.unwrap_or_else(|| panic!("no live filter in {svg}"));
-        ["x", "y", "width", "height"].map(|a| filter.attribute(a).unwrap().parse::<f64>().unwrap())
+        live_filter_region(d, n, space)
     };
     let group = |members: Vec<Node>, clip: bool| {
         let children = members.into_iter().enumerate().map(|(i, n)| std::sync::Arc::new(Node { id: NodeId(1000 + i as u64), ..n })).collect();
@@ -433,7 +419,7 @@ fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
         n
     };
     let [_, y, _, height] = region(group(vec![reshaped()], false), json!({}));
-    assert!(y <= 88.5 && y + height >= 191.5, "a reshaped brushed member's shadow: {y} and {height}");
+    assert!((88.0 - 5.0 - 6.0..=88.5).contains(&y) && y + height >= 191.5, "a reshaped brushed member's shadow: {y} and {height}");
     let mut plain = Node::path(NodeId(0), shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 140.0)), Appearance::default());
     plain.set_clipping_path(true);
     let clipped = region(group(vec![reshaped(), plain], true), json!({}));
@@ -451,12 +437,88 @@ fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
     };
     let traced = Node { id: NodeId(1002), ..filled(shadow(200.0, 0.0)) };
     let art = Node { id: NodeId(1003), ..square() };
-    let found = region(layer(1000, vec![layer(1001, vec![traced], true), art], false), json!({}));
-    assert!(largest_difference(found, [100.0, 100.0, 50.0, 50.0]) < 0.5, "a layer with a template layer: {found:?}");
+    let template = layer(1001, vec![traced], true);
+    let nested = Node::group(NodeId(1004), vec![std::sync::Arc::new(template.clone())]);
+    for omitted in [template, nested] {
+        let found = region(layer(1000, vec![omitted, art.clone()], false), json!({}));
+        assert!(largest_difference(found, [100.0, 100.0, 50.0, 50.0]) < 0.5, "a layer with a template layer: {found:?}");
+    }
     // A user space with units twice as large has half the numbers, the stroke's weight included.
     let once = region(outlined(shadow(30.0, 30.0)), diagonal);
     let twice = region(outlined(shadow(30.0, 30.0)), json!({ "axes": [h, h, -h, h], "scale": 2.0 }));
     assert!(largest_difference(twice.map(|v| 2.0 * v), once) < 0.1, "{twice:?} is not half of {once:?}");
+}
+
+/// In a turned filter space, the region encloses reshaped Art brush artwork and its stroke's shadow.
+#[test]
+fn a_turned_live_filter_region_encloses_art_brush_effects() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    let rect = |bounds, fill| Node::path(NodeId(0), shapes::rectangle(bounds), Appearance::basic(fill, Paint::None, 0.0));
+    let frame = rect(Rect::new(0.0, 0.0, 100.0, 40.0), Paint::None);
+    let mut ink = rect(Rect::new(25.0, 15.0, 75.0, 25.0), Paint::solid(Color::BLACK));
+    ink.appearance.effects.push(Effect { params: json!({"offset": 5.0}), ..fx("path.offsetPath") });
+    let art = Node::group(NodeId(0), vec![Arc::new(frame), Arc::new(ink)]);
+    let mut d = Document::new(400.0, 400.0);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Art".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 100H150").unwrap());
+    let mut line = Node::path(NodeId(1000), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let stroke = line.appearance.stroke_mut().unwrap();
+    stroke.brush = Some("Art".into());
+    stroke.effects.push(Effect { params: json!({"x": 0.0, "y": 40.0, "blur": 0.0}), ..fx("stylize.dropShadow") });
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let [x, y, w, height] = live_filter_region(d, line, json!({"axes": [h, h, -h, h]}));
+    // The ink spans (70, 90) to (130, 110) before its shadow falls 40 pt down.
+    let expected = Rect::new(160.0 * h, -40.0 * h, 280.0 * h, 80.0 * h);
+    let found = Rect::new(x, y, x + w, y + height);
+    assert!(
+        found.x0 <= expected.x0 + 0.5 && found.y0 <= expected.y0 + 0.5 && found.x1 >= expected.x1 - 0.5 && found.y1 >= expected.y1 - 0.5,
+        "{found:?} should enclose {expected:?}"
+    );
+}
+
+/// A member's Radial Blur grows past its box, and its Outer Glow reaches farther at coarser resolution.
+#[test]
+fn a_live_filter_region_holds_a_members_radial_blur_and_outer_glow() {
+    let region = |effect, ppi| {
+        let mut d = Document::new(400.0, 400.0);
+        d.raster_effects_ppi = ppi;
+        let path = shapes::rectangle(Rect::new(100.0, 100.0, 150.0, 150.0));
+        let mut square = Node::path(NodeId(1000), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        square.appearance.effects.push(effect);
+        let group = Node::group(NodeId(0), vec![std::sync::Arc::new(square)]);
+        live_filter_region(d, group, json!({}))
+    };
+    let radial = Effect { params: json!({"method": "zoom", "amount": 100, "quality": "draft"}), ..fx("blur.radial") };
+    let [x, y, w, h] = region(radial, 72.0);
+    assert!(x < 100.0 && y < 100.0 && x + w > 150.0 && y + h > 150.0, "a radial blur: {x}, {y}, {w}, {h}");
+
+    let glow = Effect { params: json!({"blur": 8.0, "opacity": 100.0, "mode": "normal"}), ..fx("stylize.outerGlow") };
+    let [_, _, coarse_w, coarse_h] = region(glow.clone(), 72.0);
+    let [_, _, fine_w, fine_h] = region(glow, 300.0);
+    // A quarter of a raster pixel per edge gives a difference of less than a point across the box.
+    assert!((0.01..1.0).contains(&(coarse_w - fine_w)), "glow widths: {coarse_w}, {fine_w}");
+    assert!((0.01..1.0).contains(&(coarse_h - fine_h)), "glow heights: {coarse_h}, {fine_h}");
+}
+
+/// The region of a live SVG filter that uses the whole box of `n` in its user space.
+fn live_filter_region(mut d: Document, mut n: Node, mut params: serde_json::Value) -> [f64; 4] {
+    // The color matrix identifies this filter among those written for shadows, glows and blurs.
+    let xml = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feColorMatrix type="saturate" values="1"/></filter>"#;
+    n.id = d.alloc_id();
+    params["xml"] = json!(xml);
+    n.appearance.effects.push(Effect { params, ..fx("svg.filter") });
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let measured = xml.descendants().find(|n| {
+        n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))
+            && n.children().any(|c| c.has_tag_name(("http://www.w3.org/2000/svg", "feColorMatrix")))
+    });
+    let filter = measured.unwrap_or_else(|| panic!("no live filter in {svg}"));
+    ["x", "y", "width", "height"].map(|a| filter.attribute(a).unwrap().parse::<f64>().unwrap())
 }
 
 /// The largest difference between a number of `a` and the one of `b` in its place.

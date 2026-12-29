@@ -37,9 +37,9 @@ pub(super) fn with_live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut us
 /// `n` without the template layers in it, which the file leaves out.
 pub(super) fn without_template_layers(n: &Node) -> Node {
     let mut n = n.clone();
-    if let NodeKind::Layer { children, .. } = &mut n.kind {
+    if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &mut n.kind {
         children.retain(|c| !c.is_template());
-        for c in children.iter_mut().filter(|c| c.is_layer()) {
+        for c in children.iter_mut().filter(|c| c.is_layer() || matches!(c.kind, NodeKind::Group { .. })) {
             *c = Arc::new(without_template_layers(c));
         }
     }
@@ -58,7 +58,9 @@ pub(super) fn raster_paint_box(symbols: &SymbolBoxes, brushes: &BrushLookup, n: 
 /// Objects given with the art of their brushes in place of the brushed strokes, for measuring the
 /// raster effects around it.
 struct BrushArt<'a, 'd> {
+    /// The document and its symbol bounds.
     symbols: &'a SymbolBoxes<'d>,
+    /// The brushes already looked up for this measurement.
     brushes: &'a BrushLookup,
     /// The map from the document to the space that the art is measured in.
     to: Affine,
@@ -79,45 +81,24 @@ impl BrushArt<'_, '_> {
         }
         let inside = inside || has_raster(&n.appearance.effects);
         match &n.kind {
-            NodeKind::Path { .. } | NodeKind::Compound { .. } if !holds_reshaped(&n.appearance) => {
-                let mut rest = n.clone();
-                rest.appearance.effects.clear();
-                let (rows, plain) = self.split(&rest.appearance);
-                rest.appearance.items = plain;
-                rest.appearance.contents_index = None;
-                let mut members = vec![rest];
-                members.extend(rows.into_iter().filter_map(|row| {
-                    let mut alone = n.clone();
-                    alone.appearance = alone_appearance(&row).into();
-                    self.brush_row(&alone, row.effects())
-                }));
-                around(n, members, &n.appearance.effects)
+            NodeKind::Path { .. } | NodeKind::Compound { .. }
+                if geometry_before_raster(&n.appearance.effects) && n.appearance.items.iter().all(|i| geometry_before_raster(i.effects())) =>
+            {
+                self.laid_rows(n)
             }
             // The brushes in inline graphics are measured with the whole type.
             NodeKind::Text(t)
                 if !holds_reshaped(&n.appearance)
                     && t.runs.iter().all(|r| r.inline.is_none())
-                    && let Some(path) = t.type_path_paint.as_deref()
-                    && !holds_reshaped(path) =>
+                    && let Some(shape) = n.type_path_shape() =>
             {
                 let mut rest = n.clone();
                 rest.appearance.effects.clear();
-                let (rows, plain) = self.split(path);
-                let rows = rows.iter().filter_map(|row| {
-                    let mut alone = n.clone();
-                    alone.appearance.effects.clear();
-                    if let NodeKind::Text(t) = &mut alone.kind {
-                        t.type_path_paint = Some(Box::new(alone_appearance(row)));
-                    }
-                    self.brush_row(&alone, row.effects())
-                });
-                let frame = around(n, rows.collect(), &path.effects);
-                if let NodeKind::Text(t) = &mut rest.kind
-                    && let Some(path) = &mut t.type_path_paint
-                {
-                    path.items = plain;
-                    path.contents_index = None;
+                if let NodeKind::Text(t) = &mut rest.kind {
+                    t.type_path_paint = None;
                 }
+                // Laying out the frame already accounts for its own effects around all its paint.
+                let frame = self.laid(&shape, inside);
                 around(n, vec![rest, frame], &n.appearance.effects)
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } if plain_container(n) => self.laid_members(n, inside),
@@ -127,6 +108,26 @@ impl BrushArt<'_, '_> {
                 around(n, vec![n.clone(), area(n, b)], &[])
             }
         }
+    }
+
+    /// Lay out each brushed row after its geometry effects, with its raster effects around the brush art.
+    fn laid_rows(&mut self, n: &Node) -> Node {
+        let mut rest = n.clone();
+        rest.appearance.effects.retain(|e| vectorcraft_effects::is_geometry(&e.id));
+        let (rows, plain) = self.split(&rest.appearance);
+        rest.appearance.items = plain;
+        rest.appearance.contents_index = None;
+        let geometry = rest.appearance.effects.clone();
+        let reshaped = holds_reshaped(&n.appearance);
+        let mut members = vec![rest];
+        members.extend(rows.into_iter().filter_map(|mut row| {
+            let effects = row.effects().to_vec();
+            row.effects_mut().retain(|e| vectorcraft_effects::is_geometry(&e.id));
+            let mut alone = n.clone();
+            alone.appearance = Appearance { items: vec![row], effects: geometry.clone(), ..Default::default() }.into();
+            self.brush_row(&alone, &effects, reshaped)
+        }));
+        around(n, members, &n.appearance.effects)
     }
 
     /// [`Self::laid`] of a group or layer without paint of its own. The strokes of a clipping path paint
@@ -157,23 +158,23 @@ impl BrushArt<'_, '_> {
         around(n, members, &n.appearance.effects)
     }
 
-    /// The brushed strokes of `appearance` that paint, and its other fills and strokes.
+    /// The brushed strokes of `appearance` that paint, and its other fills and strokes. A row
+    /// without paint stays with the other rows because its effects can still paint.
     fn split(&self, appearance: &Appearance) -> (Vec<AppearanceItem>, Vec<AppearanceItem>) {
         let doc = self.symbols.document();
-        let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if self.brushes.stroke(doc, s).is_some());
-        let (mut rows, plain): (Vec<_>, Vec<_>) = appearance.items.iter().cloned().partition(brushed);
-        rows.retain(|i| vectorcraft_effects::paints(i) && i.opacity() > 0.0);
-        (rows, plain)
+        appearance.items.iter().cloned().partition(|i| {
+            vectorcraft_effects::paints(i) && i.opacity() > 0.0 && matches!(i, AppearanceItem::Stroke(s) if self.brushes.stroke(doc, s).is_some())
+        })
     }
 
-    /// What `alone`, an object whose one stroke is brushed and has no effects, draws with its brush, inside
-    /// the raster `effects`. In a turned space it is the pieces of the brush, elsewhere and past
-    /// [`Self::left`] a rectangle over them, as [`super::Writer::brush_box_in`] measures them.
-    fn brush_row(&mut self, alone: &Node, effects: &[Effect]) -> Option<Node> {
+    /// What `alone` draws with its one brushed stroke, inside the raster `effects`. In a turned space,
+    /// use the brush pieces when the path is unchanged and the pieces have no effects. For other
+    /// art, along the axes or past [`Self::left`], use a rectangle over the art.
+    fn brush_row(&mut self, alone: &Node, effects: &[Effect], reshaped: bool) -> Option<Node> {
         let [a, b, c, d, ..] = self.to.as_coeffs();
         let along_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
         let doc = self.symbols.document();
-        let pieces = (!along_axes && self.left > 0)
+        let pieces = (!reshaped && !along_axes && self.left > 0)
             .then(|| vectorcraft_brush::node_pieces_within(self.brushes, doc, alone, &mut self.left))
             .flatten()
             .filter(|p| self.left > 0 && !p.iter().any(holds_effects));
@@ -183,13 +184,6 @@ impl BrushArt<'_, '_> {
         };
         Some(around(alone, members, effects))
     }
-}
-
-/// An appearance of the one stroke `row`, without its effects.
-fn alone_appearance(row: &AppearanceItem) -> Appearance {
-    let mut row = row.clone();
-    row.effects_mut().clear();
-    Appearance { items: vec![row], ..Default::default() }
 }
 
 /// A group of `members` in place of `n`, with the raster effects of `effects`.
@@ -214,6 +208,19 @@ fn reshapes(effects: &[Effect]) -> bool {
 /// [`reshapes`] of the effects of `appearance` or of one of its fills and strokes.
 fn holds_reshaped(appearance: &Appearance) -> bool {
     reshapes(&appearance.effects) || appearance.items.iter().any(|i| reshapes(i.effects()))
+}
+
+/// Are all visible reshaping effects geometry effects that precede the visible raster effects?
+fn geometry_before_raster(effects: &[Effect]) -> bool {
+    let mut raster_seen = false;
+    for e in effects.iter().filter(|e| e.visible) {
+        if vectorcraft_effects::is_raster(&e.id) {
+            raster_seen = true;
+        } else if !vectorcraft_effects::is_adjustment(&e.id) && (raster_seen || !vectorcraft_effects::is_geometry(&e.id)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Is `n` a group or layer that draws its members as they are, apart from raster effects around them?
