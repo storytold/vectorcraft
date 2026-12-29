@@ -3074,6 +3074,51 @@ fn print_draws_the_crop_marks_of_unpainted_type_frames_in_reshaped_live_objects(
     }
 }
 
+/// Extrusion leaves out the marked type frame before the inner blend scales the letters.
+#[test]
+fn an_extruded_blend_leaves_crop_marks_out_of_its_scaled_members() {
+    use vectorcraft_doc::Symbol;
+
+    let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+
+    let blend = |id, member, effect| {
+        let mut node = Node::new(NodeId(id), NodeKind::Blend { children: vec![Arc::new(member)], spec: Default::default() });
+        node.appearance.effects.push(effect);
+        node
+    };
+    let [with_marks, without_marks] = [true, false].map(|marked| {
+        let inner = blend(8, area_type(marked), fx("distort.transform", json!({"scaleH": 200})));
+        let source = blend(9, inner, fx("threeD.extrude", json!({"depth": 60, "position": "isometricTop"})));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(source.clone()), dynamic: false });
+
+        let mut canvas = source.clone();
+        crate::add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+
+        let mut printed = source;
+        let symbols = doc.symbol_boxes().quick();
+        let outline = |n: &Node, _: usize, _: usize, _: bool| crate::outline_text(n);
+        crate::InstanceEffectTransfer::new(&symbols)
+            .transfer_instance(&instance, &mut printed, &|_| true, &outline, &std::collections::HashSet::new())
+            .expect("print takes the art");
+
+        [("canvas", canvas), ("print", printed)].map(|(what, art)| {
+            assert_eq!(marked_frames(&art), 0, "{what}, marked: {marked}");
+            let paths = unmarked_paths(&art);
+            assert!(!paths.is_empty(), "{what}, marked: {marked}: the letters have outlines");
+            paths
+        })
+    });
+    for ((what, with), without) in ["canvas", "print"].into_iter().zip(with_marks).zip(without_marks) {
+        assert_eq!(with.len(), without.len(), "{what}: the marks add no shape");
+        for (with, without) in with.into_iter().zip(without) {
+            assert!(near_rect(with, without), "{what}: {with:?}, want {without:?}");
+        }
+    }
+}
+
 /// A clip group inside a clipping path clips by the letters of its type alone when a geometry effect
 /// around it reshapes the region: the frame and the strokes that the type paints are no part of it.
 #[test]

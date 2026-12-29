@@ -921,12 +921,12 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
 fn printed_own_effects(n: &Node, transfer: RowTransfer<'_>, reserve: ReserveArtwork<'_>) -> Option<Node> {
     let _total = live_total(n);
     let later = later_effects_of(n);
+    // A 3D effect builds the letters alone.
+    let _marked_frames = builds_solid(n).then(MarkedFramesLeftOut::enter);
     let mut evaluated = evaluate_row_art(n, transfer)?;
     let _marked = MarkedStrokes::enter();
     let _type_shapes = TypeOnOnePath::in_members_of(n);
-    // A 3D effect builds the letters alone.
-    let frames = if builds_solid(n) { MarkedFrames::LeftOut } else { MarkedFrames::Members };
-    if outlines_own_type(n) && !outline_printed_type(&mut evaluated, transfer, frames) {
+    if outlines_own_type(n) && !outline_printed_type(&mut evaluated, transfer, MarkedFrames::Members) {
         return None;
     }
     drop(later);
@@ -4294,6 +4294,7 @@ fn live_member_art(
     if !n.appearance.effects.iter().any(|e| e.visible) {
         return None;
     }
+    let _marked_frames = builds_solid(n).then(MarkedFramesLeftOut::enter);
     let _type_shapes = TypeOnOnePath::in_members_of(n);
     let _total = live_total(n);
     let evaluated = draw.map(|draw| {
