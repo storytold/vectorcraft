@@ -46,8 +46,13 @@ fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
         Ok(())
     }));
     assert!(!crate::menus::enabled(&app, "links.editOriginal"), "the embedded image is selected");
-    let error = app.run("links.editOriginal", json!({})).unwrap_err();
-    assert!(error.contains("select a linked image"), "{error}");
+    for selected in [vec![embedded], vec![]] {
+        app.run("select.set", json!({"ids": selected})).unwrap();
+        for command in ["links.reveal", "links.editOriginal"] {
+            let error = app.run(command, json!({})).unwrap_err();
+            assert!(error.contains("select a linked image"), "{command}, {selected:?}: {error}");
+        }
+    }
     app.run("select.set", json!({"ids": [linked, embedded]})).unwrap();
     assert!(crate::menus::enabled(&app, "links.editOriginal"));
     for command in ["links.reveal", "links.editOriginal"] {
@@ -706,6 +711,35 @@ fn relink_to_folder_without_a_selection_finds_the_missing_files() {
     assert_ne!(info["status"], "missing", "{}: {info}", app.ui.status);
     let path = std::path::Path::new(info["path"].as_str().unwrap());
     assert!(path.ends_with("moved/linked.png"), "{info}");
+}
+
+/// With Show Missing on, a selected image whose file is there has no row: Relink to Folder… looks for the
+/// missing file, and the selected image keeps its own though the folder has a file of that name.
+#[test]
+fn relink_to_folder_leaves_a_selected_image_that_the_panel_hides() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-hidden");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::rename(dir.0.join("other.png"), moved.join("other.png")).unwrap();
+    std::fs::copy(dir.0.join("linked.png"), moved.join("linked.png")).unwrap();
+    app.run("ui.links.show", json!({"show": "missing"})).unwrap();
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    let kept = app.run("links.info", json!({"id": linked})).unwrap()["path"].clone();
+    let mut h = rig(app);
+    assert!(shown(&h, "other.png") && !shown(&h, "linked.png"));
+    let app = h.state_mut();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(app, &crate::testing::ui_context());
+
+    let found = app.run("links.info", json!({"id": other})).unwrap();
+    assert!(std::path::Path::new(found["path"].as_str().unwrap()).ends_with("moved/other.png"), "{}: {found}", app.ui.status);
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], kept);
 }
 
 #[test]

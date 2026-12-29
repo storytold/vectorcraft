@@ -522,14 +522,18 @@ fn replaced_status(n: usize) -> String {
     crate::i18n::msg_n(n as u64, "Replaced {n} image", "Replaced {n} images", &[])
 }
 
+/// The images and placed documents whose files are missing, whatever the panel shows.
+fn missing_links(app: &mut VectorcraftApp) -> Vec<u64> {
+    let list = app.session.execute("links.list", &json!({ "show": "missing" })).unwrap_or_default();
+    ids(&list["links"].as_array().into_iter().flatten().collect::<Vec<_>>(), |_| true)
+}
+
 /// Relink images `ids` (none: every missing one) to the files of their names in a picked folder.
 fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
+    // An image selected on the canvas can have no row here, and the command without ids takes that one.
+    let ids = if ids.is_empty() { missing_links(app) } else { ids };
     let asked = ask(app, PickRequest::folder("links"), move |app, folder| {
-        let mut p = json!({ "folder": folder });
-        if !ids.is_empty() {
-            p["ids"] = json!(ids);
-        }
-        let r = app.run("links.relink", p);
+        let r = app.run("links.relink", json!({ "ids": ids, "folder": folder }));
         report(app, r, |v| {
             let missed: Vec<&str> = v["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             relinked_status_missed(v["relinked"].as_array().map_or(0, Vec::len), &missed)
@@ -749,6 +753,7 @@ pub(crate) fn unembed_several(app: &mut VectorcraftApp, ids: Vec<u64>) -> Result
 /// the selected linked image. Both return `{path}` where the file was found, which can differ
 /// from the path the document stores.
 pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Result<Value, String> {
+    const EMBEDDED: &str = "select a linked image: an embedded one has no file";
     let id = match p.get("id") {
         None | Some(Value::Null) => app.session.execute("links.list", &json!({})).ok().and_then(|list| {
             let sel = selected_images(app);
@@ -756,11 +761,12 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
         }),
         Some(value) => Some(value.as_u64().ok_or_else(|| format!("`id` is {value}, expected a non-negative integer object id"))?),
     };
-    // Without an id the engine answers for the selection, or says what to select.
-    let p = id.map_or_else(|| json!({}), |id| json!({ "id": id }));
-    let info = app.session.execute("links.info", &p).map_err(|e| e.to_string())?;
+    let Some(id) = id else {
+        return Err(if selected_images(app).is_empty() { "select a linked image" } else { EMBEDDED }.into());
+    };
+    let info = app.session.execute("links.info", &json!({ "id": id })).map_err(|e| e.to_string())?;
     if info["status"] == "embedded" {
-        return Err("select a linked image: an embedded one has no file".into());
+        return Err(EMBEDDED.into());
     }
     // A file that is there and can't be read is missing too.
     let found = info["id"].as_u64().filter(|_| info["status"] != "missing").and_then(|id| app.session.linked_file(id));
