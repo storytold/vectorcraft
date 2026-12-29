@@ -2395,14 +2395,14 @@ fn expanding_keeps_hidden_sources_hidden_and_can_show_the_base() {
                 if transformed && make == "object.compoundShape.make" {
                     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 90}, "ids": [shape.0], "item": null}));
                 }
-                s.edit("Visibility", |d, _| {
-                    d.node_mut(shape).unwrap().visible = visible;
-                    d.node_mut(loose).unwrap().visible = visible;
-                    Ok(())
-                })
-                .unwrap();
+                // Hidden objects named by id are refused, so the selection holds them.
+                run(&mut s, "select.set", json!({"ids": [shape.0, loose.0]}));
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                for id in [shape, loose] {
+                    d.node_mut(id).unwrap().visible = visible;
+                }
                 let before = s.doc().unwrap().doc.clone();
-                let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0, loose.0]}));
+                let out = run(&mut s, "object.expandBrush", json!({}));
                 assert_eq!(out["ids"].as_array().unwrap().len(), 2, "both brushed targets expand");
                 for id in out["ids"].as_array().unwrap() {
                     let n = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
