@@ -1178,11 +1178,11 @@ fn read_for_draft(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocume
     if full_bytes_cached(p, blob).is_some() {
         return None;
     }
-    // A draft does not wait for the pause after a read that failed before it.
+    // A draft does not wait for the pause after the reads made before it.
     if tried.is_none()
         && let Some(file) = lock(&NESTED).files.get_mut(&nested_key(p, blob, false))
     {
-        file.failed = false;
+        (file.failed, file.reads) = (false, 0);
     }
     let later = read_later(p, blob, false);
     lock(&DRAFT_TRIES).insert(unread_key(p), matches!(later, Later::Unreadable));
