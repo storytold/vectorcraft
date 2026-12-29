@@ -6209,9 +6209,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   as other echoed text is, as `detail`. A file an `#include` line names that is not found is in `includes` instead.
   `refusedDirective` is a line whose value a run does not take: a name on a `#targetengine` or `#engine` line that
   breaks the rules under Script engines below, a `#strict` value other than `on` and `off`, an `#include`, `#script` or
-  `#target` line without a value, a value of more than 4,096 bytes, or a value that starts with a quote and does not
-  end with the same quote. A run reads the whole line as the value, so a `;` or a `//` comment after an engine's name
-  is reported, and so is one after the closing quote of any directive's value unless it ends with that quote too.
+  `#target` line without a value, a value of more than 4,096 bytes, or a value whose opening quote is not closed. The
+  check reads a line's value by the rules of a run, listed below with the preprocessor lines.
   `misplacedEngine` is a `#targetengine` or `#engine` line after the script's
   code or an `#include` line, or in an included file, and `repeatedEngine` is a second one. An engine line in the
   wrong place is listed once, and its name is not checked. A `#engine` line inside braces is listed as newer syntax,
@@ -6228,7 +6227,8 @@ holds the `#include` line, then in each
 folder that the last `#includepath` line before it names, taken from that same folder. It reads only files inside
 the script's folder: it doesn't follow an absolute name, a name, folder or link that leads out of the script's
 folder, a name or folder longer than 4,096 bytes, a file outside the automation read root, or the `JSINCLUDE`
-environment variable, and it reads each file once. An include's `status` is `checked`, `missing`, `notFollowed`,
+environment variable, and it reads each file once. An include's `status` is `checked`, `missing` (also used for an
+`#include` line without a file name), `notFollowed`,
 `cycle` (the file it names includes the file the line is in, directly or through other files), `notRead` (includes
 weren't read: no `includes`, no path, or the web app), `limit` (one of the limits below was reached) or `unreadable`
 (a compiled file, or not text), and its `path` is the file found, relative to the script's folder. The check reads
@@ -8244,8 +8244,15 @@ https://extendscript.docsforadobe.dev/extendscript-tools-features/dollar-object/
 and `$.includePath`. A line counts when it starts with `#` or `//@`, after blanks only, outside strings and comments.
 VectorCraft reads them by these rules of its own:
 
-- `#include "file"` and `//@include "file"` put the text of that file in place of the line. A value with spaces or
-  punctuation goes in single or double quotes. The file is looked for beside the file that includes it, then in each
+- A value in quotes ends at the next quote of the same kind, and the rest of the line is not read. A value without
+  quotes drops all trailing comments, semicolons and blanks. A comment starts after a blank, a `;` or
+  another comment.
+  So `#include "a.jsxinc";`, `#include "a.jsxinc" // helpers` and `#include a.jsxinc;` name the same file.
+  An unclosed `/*` block and a closed block followed by more value text stay in the value. So do slashes that start
+  the value, as in `//host/a.jsxinc`. After the closing quote of an engine's name, the line may contain blanks, `;`,
+  `/* */` comments closed on the same line, and a `//` comment. Anything else ends the run.
+- `#include "file"` and `//@include "file"` put the text of that file in place of the line. A file name with spaces or
+  punctuation should be in single or double quotes. The file is looked for beside the file that includes it, then in each
   `#includepath` folder in turn, then in each folder of the `JSINCLUDE` environment variable (absolute folders
   separated by `;`). The included file must be a whole script on its own. A file may be included again after its
   earlier inclusion has ended, and a file that includes itself, directly or through others, is an error.

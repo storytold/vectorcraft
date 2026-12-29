@@ -95,7 +95,7 @@ pub(crate) fn follow(
         let folder = if w.file == 0 { String::new() } else { files.get(w.file).map_or("", |f| parent(f)).to_string() };
         for inc in w.includes {
             acc.steps = acc.steps.saturating_add(1);
-            let mut status = IncludeStatus::NotFollowed;
+            let mut status = if inc.value.is_empty() { IncludeStatus::Missing } else { IncludeStatus::NotFollowed };
             let (mut found, mut to): (Option<String>, Option<usize>) = (None, None);
             let mut refused = false;
             for path in candidates(&folder, &inc.value, &inc.paths) {
@@ -281,9 +281,9 @@ fn join(folder: &str, rel: &str) -> Option<String> {
 /// The paths an `#include` of `name` may mean, from `folder`, in the order they are tried and each
 /// once: the name itself, then the name in each `#includepath` folder. Each is worked out when it
 /// is tried. Names and folders the checker doesn't follow, and names or folders that lead out of
-/// the script's folder, give none.
+/// the script's folder, give none. An empty name also gives none.
 fn candidates<'a>(folder: &'a str, name: &'a str, paths: &'a [String]) -> impl Iterator<Item = String> + 'a {
-    let name = Some(name).filter(|n| !unfollowed(n));
+    let name = Some(name).filter(|n| !n.is_empty() && !unfollowed(n));
     let first = name.and_then(|n| join(folder, n));
     let inside = name
         .into_iter()
