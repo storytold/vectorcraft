@@ -397,26 +397,30 @@ impl Plane {
         matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_pieces
     }
 
-    /// The anchors of the paths that [`Self::move_shape`] makes of `n`.
-    fn shape_anchors(&self, n: &Node) -> usize {
+    /// What `n`, a path or compound path, takes from a budget that counts anchors once
+    /// [`Self::move_shape`] has cut it: its objects and the anchors of its paths. 0 for other objects,
+    /// which have no path to cut.
+    fn shape_cost(&self, n: &Node) -> usize {
         match &n.kind {
-            NodeKind::Path { path, .. } => nonlinear_anchors(path, self.piece),
-            NodeKind::Compound { children, .. } => children.iter().map(|c| self.shape_anchors(c)).fold(0, usize::saturating_add),
+            NodeKind::Path { path, .. } => nonlinear_anchors(path, self.piece).saturating_add(1),
+            NodeKind::Compound { children, .. } => children.iter().map(|c| self.shape_cost(c)).fold(1, usize::saturating_add),
             _ => 0,
         }
     }
 
-    /// The anchors of the paths that [`Self::draw_pieces`] makes of `n`.
-    fn piece_anchors(&self, n: &Node) -> usize {
+    /// [`Self::shape_cost`] of the paths that [`Self::draw_pieces`] makes of `n`, with the groups that
+    /// hold them.
+    fn piece_cost(&self, n: &Node) -> usize {
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-            return self.shape_anchors(n);
+            return self.shape_cost(n);
         }
-        n.children().into_iter().flatten().map(|c| self.piece_anchors(c)).fold(0, usize::saturating_add)
+        n.children().map_or(0, |members| members.iter().map(|c| self.piece_cost(c)).fold(1, usize::saturating_add))
     }
 
-    /// The anchors of the clipping path that [`Self::with_drawn_clip`] makes for `n`.
-    fn clip_anchors(&self, n: &Node) -> usize {
-        n.clipping_path().filter(|c| Self::draws_clip(c)).map_or(0, |c| self.piece_anchors(c))
+    /// [`Self::piece_cost`] of the clipping path that [`Self::with_drawn_clip`] makes for `n`, with the
+    /// clip group itself. 0 when it draws none.
+    fn clip_cost(&self, n: &Node) -> usize {
+        n.clipping_path().filter(|c| Self::draws_clip(c)).map_or(0, |c| self.piece_cost(c).saturating_add(1))
     }
 }
 
@@ -621,9 +625,10 @@ impl Warper<'_> {
 
     /// Map clip group `n` with the paint of its clipping path as separate art, that path drawn on
     /// [`Self::plane`] first. The inner `None` is a refusal, and the outer one means that
-    /// [`Hooks::separate_clip_paint`] keeps the group as it is.
+    /// [`Hooks::separate_clip_paint`] keeps the group as it is: all of it is then still flat, and the
+    /// effects of the group run before the plane draws it.
     fn map_clip_paint(&self, n: &Node) -> Option<Option<Node>> {
-        if !self.has_plane_room(|plane| plane.clip_anchors(n), self.prepaid_left()) {
+        if !self.has_plane_room(|plane| plane.clip_cost(n), self.prepaid_left()) {
             return Some(None);
         }
         let drawn = self.plane.map(|plane| (plane.with_drawn_clip(n), self.on_page()));
@@ -642,12 +647,13 @@ impl Warper<'_> {
         prepaid == count || PlacementBudget::reserve(count - prepaid)
     }
 
-    /// Is there room for the `anchors` of the paths that [`Self::plane`] is about to make, in a
-    /// placement budget that counts anchors? `reserved` are already paid for. The budget refuses paths
-    /// that do not fit before they are made, and takes nothing here: mapping the paths reserves them.
-    fn has_plane_room(&self, anchors: impl FnOnce(&Plane) -> usize, reserved: usize) -> bool {
+    /// Is there room for the `cost`, objects and anchors, of the paths that [`Self::plane`] is about to
+    /// make, in a placement budget that counts anchors? `reserved` is already paid for. The budget
+    /// refuses paths that do not fit before they are made, and takes nothing here: mapping the paths
+    /// reserves them.
+    fn has_plane_room(&self, cost: impl FnOnce(&Plane) -> usize, reserved: usize) -> bool {
         let Some(plane) = self.plane.as_ref().filter(|_| placement_counts_anchors()) else { return true };
-        let fits = anchors(plane) <= PlacementBudget::left().saturating_add(reserved);
+        let fits = cost(plane) <= PlacementBudget::left().saturating_add(reserved);
         if !fits {
             PlacementBudget::refuse();
         }
@@ -937,7 +943,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         if w.options.distort_appearance
             && let Some(bake) = w.hooks.piece_group_effects
         {
-            if !w.has_plane_room(|plane| plane.piece_anchors(&pieces), before - PlacementBudget::left()) {
+            if !w.has_plane_room(|plane| plane.piece_cost(&pieces), before - PlacementBudget::left()) {
                 return None;
             }
             plane.draw_pieces(&mut pieces);
@@ -953,7 +959,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
     // the envelope bends it, as the page shows it.
-    if !w.has_plane_room(|plane| plane.shape_anchors(n), w.prepaid_left()) {
+    if !w.has_plane_room(|plane| plane.shape_cost(n), w.prepaid_left()) {
         return None;
     }
     // The plane takes the triangle that clips an image piece along with the image.
@@ -4730,8 +4736,8 @@ mod tests {
         }
     }
 
-    /// A budget that counts anchors refuses a path, or the contours of a compound path, that has more
-    /// of them on its plane than fit, before it takes anything for the object.
+    /// A budget that counts anchors refuses a path, or the contours of a compound path, whose objects
+    /// and anchors on its plane do not all fit, before it takes anything for the object.
     #[test]
     fn a_path_on_a_plane_is_refused_before_it_is_cut() {
         let compound =
@@ -4749,8 +4755,11 @@ mod tests {
             let (size, paths) = (objects + anchors, anchors / one);
             assert_eq!(map(size, 0), (Some(size), 0, paths), "{what}");
             assert_eq!(map(0, size), (Some(size), 0, paths), "{what} paid for by what made it");
-            assert_eq!(map(anchors - 1, 0), (None, anchors - 1, 0), "{what} past the room");
-            assert_eq!(map(anchors - 11, 10), (None, anchors - 11, 0), "{what} past the room and what is paid for");
+            assert_eq!(map(size - 10, 10), (Some(size), 0, paths), "{what} paid for in part");
+            assert_eq!(map(anchors, 0), (None, anchors, 0), "{what} with room for its anchors alone");
+            assert_eq!(map(0, anchors), (None, 0, 0), "{what} whose anchors alone are paid for");
+            assert_eq!(map(size - 1, 0), (None, size - 1, 0), "{what} past the room");
+            assert_eq!(map(size - 11, 10), (None, size - 11, 0), "{what} past the room and what is paid for");
         }
     }
 
@@ -4785,13 +4794,14 @@ mod tests {
         clip.extras_mut().clip_pieces = true;
         let in_pieces = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(3))], clip: true });
         let one = square_on_plane();
+        // The paths with the groups that hold them, and the anchors of the paths.
         let cases = [
-            ("pieces", square(1), of_items, 2 * one),
-            ("clip", clipped, of_clip, one),
-            ("marked clip", marked.clone(), of_clip, one),
-            ("clip of pieces", in_pieces, of_clip, 2 * one),
+            ("pieces", square(1), of_items, 3 + 2 * one),
+            ("clip", clipped, of_clip, 2 + one),
+            ("marked clip", marked.clone(), of_clip, 2 + one),
+            ("clip of pieces", in_pieces, of_clip, 4 + 2 * one),
         ];
-        for (what, n, hooks, anchors) in cases {
+        for (what, n, hooks, cost) in cases {
             let asks = |room: usize, counts_anchors: bool| {
                 let _budget = PlacementBudget::enter(room, counts_anchors);
                 let warper = on_a_plane(hooks, None);
@@ -4801,15 +4811,15 @@ mod tests {
                 (asked.get(), mapped.is_none() && PlacementBudget::refused())
             };
             assert_eq!(asks(usize::MAX, true), (1, false), "{what}");
-            assert_eq!(asks(anchors, true).0, 1, "{what} that just fit");
-            assert_eq!(asks(anchors - 1, true), (0, true), "{what} past the room");
+            assert_eq!(asks(cost, true).0, 1, "{what} that just fit");
+            assert_eq!(asks(cost - 1, true), (0, true), "{what} past the room");
             assert_eq!(CUT_ON_PLANE.get(), 0, "{what} past the room are not cut");
-            assert_eq!(asks(anchors - 1, false), (1, false), "{what} in a budget of objects alone");
+            assert_eq!(asks(cost - 1, false), (1, false), "{what} in a budget of objects alone");
         }
         // The separate art that the hook gives is mapped as it is on the page, without the plane again.
         let unpainted = |n: &Node| {
             let mut n = n.clone();
-            Arc::make_mut(&mut n.children_mut()?[1]).appearance = Appearance::default();
+            Arc::make_mut(&mut n.children_mut()?[1]).appearance = Appearance::default().into();
             Some(n)
         };
         let separating = Hooks { separate_clip_paint: Some(&unpainted), ..of_clip };
@@ -4819,12 +4829,12 @@ mod tests {
         let on_page = on_a_plane(Hooks::default(), None).plane.unwrap().draw(&square(3)).unwrap();
         let [got, want] = [clip, &on_page].map(|n| n.geometric_bounds().unwrap());
         assert!((got.x1 - want.x1).abs() < 1e-6 && (got.y1 - want.y1).abs() < 1e-6, "{got:?}, not {want:?}");
-        // Neither the room nor what is paid for holds the clipping path alone.
+        // Neither the room nor what is paid for holds the clip group and its clipping path alone.
         for (prepaid, want) in [(10, 1), (9, 0)] {
-            let _budget = PlacementBudget::enter(one - 10, true);
+            let _budget = PlacementBudget::enter(2 + one - 10, true);
             asked.set(0);
             map_node(&marked, &on_a_plane(of_clip, Some(&Cell::new(prepaid))));
-            assert_eq!(asked.get(), want, "{prepaid} anchors paid for");
+            assert_eq!(asked.get(), want, "{prepaid} objects and anchors paid for");
         }
         let art = on_a_plane(Hooks::default(), None).plane.unwrap().with_drawn_clip(&marked);
         let anchors_and_mark = |c: &Arc<Node>| {
@@ -4835,6 +4845,41 @@ mod tests {
         let drawn = art.children().unwrap().iter().map(anchors_and_mark).collect::<Vec<_>>();
         let flat = 10 * square(2).own_anchors();
         assert_eq!(drawn, [(flat, true), (one, false)], "the marked path is drawn, and the art under it stays flat");
+    }
+
+    /// The effects of a clip group whose clipping path keeps its paint run on the flat group, before the
+    /// plane draws its members, as for a group whose clipping path paints nothing.
+    #[test]
+    fn a_clip_group_that_keeps_its_clip_paint_is_baked_flat() {
+        let mut group = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(square(2)), Arc::new(square(3))], clip: true });
+        let params = serde_json::json!({"moveH": 10.0});
+        group.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+        let [asked, baked] = [const { Cell::new(0) }; 2];
+        let kept = |_: &Node| -> Option<Node> {
+            asked.set(asked.get() + 1);
+            None
+        };
+        let flat = square(2).own_anchors();
+        let bake = |n: &Node| -> Option<Node> {
+            if matches!(n.kind, NodeKind::Group { .. }) {
+                baked.set(baked.get() + 1);
+                assert!(n.extras().flat_of.is_some(), "the group is marked as flat");
+                let members = n.children().unwrap().iter().map(|c| (c.own_anchors(), c.extras().flat_of.is_some())).collect::<Vec<_>>();
+                assert_eq!(members, [(flat, false), (flat, false)], "neither member is drawn or marked");
+            }
+            None
+        };
+        let hooks = Hooks { appearance: Some(&bake), separate_clip_paint: Some(&kept), ..Default::default() };
+        let mapped = map_node(&group, &on_a_plane(hooks, None)).unwrap();
+        assert_eq!((asked.get(), baked.get()), (1, 1));
+        let on_page = on_a_plane(Hooks::default(), None).plane.unwrap().draw(&square(2)).unwrap();
+        let want = on_page.geometric_bounds().unwrap();
+        let members = mapped.children().unwrap();
+        assert_eq!(members.len(), 2);
+        for c in members {
+            let got = c.geometric_bounds().unwrap();
+            assert!((got.x1 - want.x1).abs() < 1e-6 && (got.y1 - want.y1).abs() < 1e-6, "{got:?}, not {want:?}");
+        }
     }
 
     #[test]
