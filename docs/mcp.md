@@ -9367,11 +9367,18 @@ as in the `appearance.*` commands, and the compound keeps its own. A graph does 
 {"name":"run_command","arguments":{"command":"transparency.info","params":{"ids":[12,20]}}}
 ```
 
-`transparency.makeOpacityMask` rejects a `clip` or `invert` value that is not a boolean, such as `"clip": "false"`,
+`transparency.makeOpacityMask` rejects a `clip`, `invert` or `gradient` value that is not a boolean, such as `"clip": "false"`,
 and `transparency.setOpacityMask` does the same for `clip`, `invert`, `disabled` and `linked`. The toggles
 `transparency.toggleNewMasksClipping`, `transparency.toggleNewMasksInverted`, `transparency.togglePageKnockoutGroup`
 and `transparency.togglePageIsolatedBlending` reject a `value` that is not a boolean. A rejected call changes nothing.
-Omitting a param or giving null keeps its default.
+Ordinary calls require a boolean for these switches when supplied. Saved-step replay treats null as omitted.
+
+With `gradient: true`, `transparency.makeOpacityMask` requires exactly one editable, unmasked bitmap, selected or
+named in `ids`. It creates a linked white-to-black linear opacity mask over the bitmap's image frame, enters mask
+editing and brings Fill forward so the Gradient Tool can edit the mask. An existing mask, other target types,
+more than one target or an unusable image frame are refused. The command also refuses to start this mask from
+isolation mode, pattern editing mode or while an opacity mask is already being edited. Omit `gradient` or set it
+to `false` for ordinary Make Mask behavior.
 
 A path of a compound path given with other ids to `transparency.makeOpacityMask` stands for the compound path, as a
 selected one does. In `object.blend.make`, the `object.envelope.make…` commands, `object.pattern.make`,
