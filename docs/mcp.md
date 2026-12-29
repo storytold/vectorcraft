@@ -15400,7 +15400,14 @@ keeps clear of the objects below it that have more of an ink, and of those whose
 blend mode or that a raster effect changes, but the command looks only at the selected ones. The command goes by the order of the objects also in an Intertwine group, and by the color of a fill without the color adjustments of the object. An object at 0% opacity takes no part. Isolate Blending is not
 taken into account: an object that overprints in a group with it counts as showing the art below that group, so a trap on it can be left out. The live effect doesn't tell apart what a group with opacity or a blend mode
 holds: an object in it counts as see-through to the others in it as well, so a trap on it can be left out where the object hides more of that ink. In PDF/A-2
-files, which are written without overprint mode 1, a trap still replaces the process inks it doesn't have. When the command finds no
+files, which are written without overprint mode 1, a trap still replaces the process inks it doesn't have.
+A trap of or into a gradient is made only where it adds an ink along the edge. An ink that one stop of an overprinting gradient has
+replaces the same ink below all along the gradient. Between a gradient and a solid color, a trap that has less of an ink than the color
+or a stop of the gradient that it lies on is therefore a gradient too, also when a solid color spreads: its stops have the most of
+each ink that either has. Between two gradients, and where the ink amounts below are not known or the art below shows through, the trap
+leaves out an ink that it would lower at a point along the edge, and it always leaves out such a spot ink. A gradient that has RGB or
+Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
+objects below the one they lie on. When the command finds no
 other edge, it fails with "no edges of different colours meet".
 
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
@@ -15421,7 +15428,7 @@ group they are in. These are VectorCraft's own rules.
 `object.pathfinder.trap` and the `pathfinder.trap` effect trap solid colors, gradients and patterns. A gradient counts
 as the average of its colors along the shared edge, so the whole edge between two objects traps one way. A trap that
 spreads a gradient is painted with the same gradient at the place it has in the object, its stops at `tintReduction`
-percent; one that repeats and ends at the edge goes on with its last color. When such a gradient would need more than 16,384 stops for that along
+percent and, where it would lower an ink, with other amounts of ink as above; one that repeats and ends at the edge goes on with its last color. When such a gradient would need more than 16,384 stops for that along
 the edge, or its edge lies more than 10,000 rings from its middle, the command gives an error and the live effect draws
 no traps. A pattern spreads into the color or
 gradient next to it: the trap goes on with the same tiles, at `tintReduction` percent opacity, and
@@ -15429,7 +15436,7 @@ gradient next to it: the trap goes on with the same tiles, at `tintReduction` pe
 With the effect, that is the one an Intertwine raises over the other wherever their overlap shows, else the later one
 in the stack.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
-edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
+edge: 100% black printed with another ink. A spot swatch prints on one plate, so it spreads also when its color is a rich black. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
 amounts: a spot color with a plate of its own still traps next to a process color that looks the same. With
 `trapsWithProcessColor` the spot color does not spread into such a color, as its process inks are there already. Two objects painted
 with one gradient at one place make none either, because the trap would have the colors that are there already. A conic
