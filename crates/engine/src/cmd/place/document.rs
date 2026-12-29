@@ -409,6 +409,8 @@ std::thread_local! {
     pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The keys of the placed documents opened to prepare output on this thread, in order.
     pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The paths where this thread looked for linked files ([`read_linked_file`]), in order.
+    pub(crate) static LINKED_TRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -427,16 +429,29 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
 }
 
 /// The bytes of the linked file at `path`, when it can be read and is no longer than its [`file_room`].
+/// One output tries a path where there is none once
+/// ([`vectorcraft_doc::placed_document::OutputReads`]).
 fn read_linked_file(path: &str) -> Option<Vec<u8>> {
+    use vectorcraft_doc::placed_document::{note_path_failed_for_output, path_failed_for_output};
+
+    if let Some(max) = path_failed_for_output(path) {
+        super::super::links::watch_output_read_failure(path, max);
+        return None;
+    }
+    #[cfg(test)]
+    LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
     let len = fileio::file_stamp(path).map_or(0, |(len, _)| len);
     let max = file_room(len);
-    if len > max as u64 {
+    let failed = || {
         super::super::links::watch_output_read_failure(path, max as u64);
+        note_path_failed_for_output(path, max as u64);
+    };
+    if len > max as u64 {
+        failed();
         return None;
     }
     // One byte over the limit tells a file that is too big, without reading it all.
-    let bytes =
-        fileio::read_file_head(path, max.saturating_add(1)).inspect_err(|_| super::super::links::watch_output_read_failure(path, max as u64)).ok()?;
+    let bytes = fileio::read_file_head(path, max.saturating_add(1)).inspect_err(|_| failed()).ok()?;
     (bytes.len() <= max).then_some(bytes)
 }
 
@@ -666,7 +681,7 @@ const MEMO_SIZE: usize = 32;
 /// What decides the colors a read shows: the identities of the RGB and CMYK profiles, the intent and
 /// the black point compensation. It does not keep the profiles loaded.
 #[derive(Clone, PartialEq, Eq)]
-struct ColorsShown {
+pub(crate) struct ColorsShown {
     profiles: [Option<String>; 2],
     intent: Intent,
     bpc: bool,
@@ -674,7 +689,7 @@ struct ColorsShown {
 
 impl ColorsShown {
     /// Those of the color settings `cms`.
-    fn of(cms: &cms::Cms) -> Self {
+    pub(crate) fn of(cms: &cms::Cms) -> Self {
         let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
         Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
     }
@@ -918,14 +933,16 @@ pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
     (out, warnings)
 }
 
-/// Resolve the preview keys needed by `d` using links throughout `sources`. Fallback warnings
-/// are collected from the sheets after layout.
-pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> Cow<'a, Document> {
-    use super::super::links::{OutputArt, output_linked_images};
+/// Resolve the preview keys needed by `d` using links throughout `sources`. Return color warnings
+/// from the image reads. Fallback warnings are collected from the sheets after layout.
+pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    use super::super::links::{OutputArt, ProfileNotes, output_linked_images};
 
-    let (mut out, mut warnings) = output_linked_images(d, sources, base, OutputArt::Visible);
-    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), OutputArt::Visible);
-    out
+    let colors = RefCell::new(ProfileNotes::default());
+    let art = OutputArt::Print(&colors);
+    let (mut out, mut warnings) = output_linked_images(d, sources, base, art);
+    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), art);
+    (out, colors.into_inner().warnings())
 }
 
 #[derive(Default)]
