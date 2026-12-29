@@ -149,7 +149,10 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::missing_links::pump,
         super::find_links::pump,
     );
+    crate::kept_fonts::pump(app, ctx);
+    super::added_fonts::pump(app, ctx);
     super::missing_fonts::open_next(app);
+    super::missing_fonts::follow_notice(app);
     super::import_opens::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,

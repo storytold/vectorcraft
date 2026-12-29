@@ -236,6 +236,9 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// Art that type paints as a clipping path, in the temporary art of a symbol instance: the
+    /// effects of the instance's fill and stroke do not go on it. Documents do not save this flag.
+    pub clip_type_paint: bool,
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
@@ -490,6 +493,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     operand_instance: false,
     converted_type: false,
     outlined_text_stroke: false,
+    clip_type_paint: false,
     shape_source: None,
     woven: Vec::new(),
     hidden_text_strokes: false,
