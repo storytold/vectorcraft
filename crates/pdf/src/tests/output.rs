@@ -1768,6 +1768,57 @@ fn neutral_rgb_images_stay_rgb_beside_device_cmyk_colors() {
     }
 }
 
+/// In an opacity mask, pixels with equal red, green and blue stay gray samples where colors are converted to a
+/// CMYK destination: in four inks, black in the mask would show a little of what it hides. On the page the same
+/// image is converted, also when the mask draws it too.
+#[test]
+fn neutral_rgb_images_in_an_opacity_mask_stay_gray_with_a_cmyk_destination() {
+    let set = json!({"standard": "pdfX4", "output": {"conversion": "destination", "destination": DEVICE_CMYK, "outputIntent": DEVICE_CMYK}});
+    // Whether each image is in CMYK inks, those of the page and those of the mask, in a file that has a mask.
+    let in_inks = |d: &Document| -> [Vec<bool>; 2] {
+        let r = standard_pdf(d, set.clone());
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        let (inside, elsewhere) = crate::export::mask_art(&r.bytes);
+        import(&r.bytes).unwrap();
+        [elsewhere, inside].map(|drawn| {
+            let bodies = drawn.iter().map(|n| t.split(&format!("\n{n} 0 obj")).nth(1).unwrap().split("endobj").next().unwrap());
+            let heads = bodies.filter(|b| b.contains("/Subtype/Image")).map(|b| b.split("stream").next().unwrap());
+            heads.map(|head| head.contains("/ColorSpace/DeviceCMYK")).collect()
+        })
+    };
+    let masked = |mode, art: Node| {
+        let mut d = doc(mode, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        d
+    };
+    let first = |d: &Document| Node::clone(&d.layers[0].children().unwrap()[0]);
+    let mut png = vec![];
+    let neutral = image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([((x + y) * 16) as u8; 3]));
+    neutral.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let image = image_doc(png);
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = masked(mode, first(&image));
+        d.images = image.images.clone();
+        assert_eq!(in_inks(&d), [vec![], vec![false]], "{mode:?}: an image");
+        let l = d.layers[0].id;
+        d.insert(Some(l), 1, Node { id: vectorcraft_doc::NodeId(900), ..first(&image) }).unwrap();
+        assert_eq!(in_inks(&d), [vec![true], vec![false]], "{mode:?}: the image on the page too");
+        for (kind, method) in [(GradientKind::Contour, GradientMethod::Classic), (GradientKind::Linear, GradientMethod::Perceptual)] {
+            let mut art = first(&ramp(mode, Color::BLACK, Color::WHITE));
+            let Paint::Gradient(g) = art.appearance.items[0].paint_mut() else { panic!("a gradient") };
+            (g.gradient.kind, g.gradient.method) = (kind, method);
+            let [page, mask] = in_inks(&masked(mode, art.clone()));
+            assert!(page.is_empty() && !mask.is_empty() && !mask.contains(&true), "{mode:?}, {kind:?}: {page:?}, {mask:?}");
+            let mut d = masked(mode, art.clone());
+            let l = d.layers[0].id;
+            d.insert(Some(l), 1, Node { id: vectorcraft_doc::NodeId(900), ..art }).unwrap();
+            let [page, mask] = in_inks(&d);
+            assert!(page.contains(&true) && !mask.is_empty() && !mask.contains(&true), "{mode:?}, {kind:?}, on the page too: {page:?}, {mask:?}");
+        }
+    }
+}
+
 /// Text that looks like an opacity mask in the comment of a JPEG image is no mask: the image's data stays as
 /// it is, and the image gets no copy.
 #[test]
