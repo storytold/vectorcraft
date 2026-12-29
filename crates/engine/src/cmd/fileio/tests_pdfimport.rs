@@ -114,6 +114,30 @@ fn a_preview_of_an_unreadable_page_gives_the_error_of_place() {
     assert!(preview(usize::MAX).unwrap_err().to_string().contains("page must be a whole number from 1"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pdf_page_bytes_rejects_non_pdf_and_overflow_before_reading() {
+    use crate::cmd::place::{pdf_page_bytes, pdf_preview_document};
+
+    let dir = vectorcraft_testkit::TempDir::new("pdf-page-bytes-validation");
+    let opts = LoadOptions::default();
+    let bytes = three_pages();
+    let overflow = pdf_preview_document("three.pdf", bytes.as_slice(), None, usize::MAX, &opts).unwrap_err().to_string();
+    for (name, bytes, page, expected) in [
+        ("drawing.ai", b"%!PS-Adobe-3.0\n".as_slice(), 0, "`drawing.ai` is not a PDF"),
+        ("three.pdf", bytes.as_slice(), usize::MAX, overflow.as_str()),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        // A read from this source would report that the file changed.
+        std::fs::write(&path, b"changed").unwrap();
+        let error = pdf_page_bytes(name, &file, page, &opts).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!file.is_held_whole());
+    }
+}
+
 /// A PDF page and a VectorCraft document placed linked from a file read already have the buffer the
 /// place was given. An embedded copy of the page lets the file go.
 #[test]

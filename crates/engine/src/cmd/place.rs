@@ -952,10 +952,13 @@ fn page_bytes<'b>(
 /// from, for [`pdf_preview_document`]. A file whose parts can't be told apart is read whole once, and
 /// `file` holds it from then on.
 pub fn pdf_page_bytes(name: &str, file: &fileio::OpenFile, page: usize, opts: &LoadOptions) -> Result<Arc<Vec<u8>>> {
-    let format = fileio::detect(name, file.head()).ok_or_else(|| bad(PLACE, format!("`{}` is not a PDF", fileio::file_name(name))))?;
+    let format = fileio::detect(name, file.head())
+        .filter(|_| document::is_pdf(name, file.head()))
+        .ok_or_else(|| bad(PLACE, format!("`{}` is not a PDF", fileio::file_name(name))))?;
+    let page = page.checked_add(1).ok_or_else(|| bad(PLACE, "page must be a whole number from 1"))?;
     let source = FileSource::File(file);
     let mut excerpt = None;
-    let read = page_bytes(name, format, source, page.saturating_add(1), opts, &mut excerpt, PLACE);
+    let read = page_bytes(name, format, source, page, opts, &mut excerpt, PLACE);
     // A file that changed while it was read is the error, whatever the reader made of it.
     source.finish()?;
     read.map(|bytes| match bytes {

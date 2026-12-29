@@ -25,7 +25,9 @@
 //! `__locked` is set until the password is accepted: OK then unlocks the file, and with
 //! `__passwordOnly` (Place with Show Import Options off) places its first page at once. `__place`
 //! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes, or
-//! leaves a large file to place on disk, of which each preview reads the parts of its page. With
+//! leaves a large file to place on disk, of which each preview reads the parts of its page. If no
+//! parts can be left out for that page, the preview reads the whole file. An encrypted file or one
+//! whose pages cannot be counted is read whole before the dialog opens. With
 //! `path` set to another file, OK reads that one, inside the roots of the caller that set it, and
 //! unlocks it if the dialog is locked. A `linkPages` or `textAs` that was set then applies to that
 //! file, also when the file the dialog read does not take the links or shows that Text choice already.
@@ -344,6 +346,16 @@ impl State {
     fn unlock(&mut self) -> Result<bool, String> {
         let opened = vectorcraft_pdf::open_shared_pdf(&self.file.held.bytes()?, self.password().as_deref()).map_err(|e| e.to_string())?;
         Ok(self.unlocked(&opened))
+    }
+
+    /// Replaces the locked file with the file at the path set in the dialog and keeps its read scope.
+    fn replace_file(&mut self, app: &VectorcraftApp, path: String, held: Held, origin: ReadOrigin) {
+        self.linkable = can_link_pages(app, &path, held.source());
+        self.file = DialogFile::new(held, origin);
+        self.name.clone_from(&path);
+        self.read_path = Some(path);
+        self.file_scope = self.path_scope.take();
+        self.locked = false;
     }
 
     /// The bytes that page `page` (0-based) of the file is read from with `opts`: of a file on disk, the parts
@@ -1214,16 +1226,24 @@ fn judge(app: &mut VectorcraftApp, s: &mut State) -> Result<Next, String> {
     confirm(app, s).map(|()| Next::Close)
 }
 
-/// Reads the file at `path`, which a locked dialog's `path` was set to, with the typed password, and
-/// puts it in `s` in place of the file the dialog read; `place` are the place's params. Whether it has
+/// Opens the file at `path` in place of the locked file. A large unencrypted PDF with a page count
+/// stays on disk. Other files are read whole and use the typed password if needed. Whether the file has
 /// pages to pick ([`State::unlock`]). `s` keeps its file when this one can't be read or unlocked, or shows only
 /// the notice of a `.ai` whose editing data can't be read.
 fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: String) -> Result<bool, String> {
     if !is_pdf_place_extension(&fileio::extension(&path)) {
         return Err(NOT_A_PDF.into());
     }
-    let (bytes, origin) = crate::place::within_asked_roots(app, place, |app| {
+    let read = crate::place::within_asked_roots(app, place, |app| {
         vectorcraft_engine::file_access::check_read(&path)?;
+        let params = json!({"path": path, "importer": place.get("importer")});
+        if let Some(PlaceOnDisk { path, file, origin, format, pages }) = place_on_disk(app, &params) {
+            s.replace_file(app, path, file, origin);
+            s.page_count = pages;
+            s.password.clear();
+            s.start_text_as(app, format, None);
+            return Ok(None);
+        }
         if let Some(read_head) = &app.services.read_head {
             let head = read_head(&path, FORMAT_HEAD)?;
             // The format check can fall back to the extension.
@@ -1232,8 +1252,9 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
                 return Err(NOT_A_PDF.into());
             }
         }
-        crate::placing::read_to_ask(app, &path)
+        crate::placing::read_to_ask(app, &path).map(Some)
     })?;
+    let Some((bytes, origin)) = read else { return Ok(s.page_count > 1 && !s.password_only) };
     let format = pdf_format(&path, &bytes).ok_or(NOT_A_PDF)?;
     let mut password = s.password.clone();
     let opened = match vectorcraft_pdf::open_shared_pdf(&bytes, None) {
@@ -1253,13 +1274,8 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
         let options = fileio::LoadOptions { password: Some(password.clone()).filter(|p| !p.is_empty()), ..Default::default() };
         fileio::check_opens_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
     }
-    s.linkable = can_link_pages(app, &path, Source::Shared(&bytes));
-    s.file = DialogFile::new(Held::Bytes(bytes), origin);
-    s.name.clone_from(&path);
-    s.read_path = Some(path);
-    s.file_scope = s.path_scope.take();
+    s.replace_file(app, path, Held::Bytes(bytes), origin);
     s.password = password;
-    s.locked = false;
     s.start_text_as(app, format, opened.as_ref());
     Ok(opened.is_some_and(|opened| s.unlocked(&opened)))
 }
@@ -1545,6 +1561,12 @@ fn show_preview(app: &VectorcraftApp, ctx: &egui::Context, revision: Revision, p
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
+            // A stopped or panicking job can leave the first read unset. A waiting OK uses the preview's error.
+            if let Err(why) = &preview
+                && dialog.s.copy_unknown()
+            {
+                dialog.s.file.read().carries_copy.get_or_insert_with(|| Err(why.clone()));
+            }
             dialog.set_preview(revision, preview);
             let before = dialog.s.text_as;
             dialog.s.note_copy();
@@ -1558,7 +1580,7 @@ fn show_preview(app: &VectorcraftApp, ctx: &egui::Context, revision: Revision, p
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     use super::super::text_import::test_support as host;
     use super::*;
@@ -1624,7 +1646,7 @@ mod tests {
     /// [`crate::placing::MAX_HELD`]. With `one_image`, both pages draw the same one, so that no part of the
     /// file can be left out of a read.
     #[cfg(not(target_arch = "wasm32"))]
-    fn large_pdf(one_image: bool, editors_copy: bool) -> Vec<u8> {
+    pub(in crate::dialogs) fn large_pdf(one_image: bool, editors_copy: bool) -> Vec<u8> {
         use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
         const SIDE: usize = 700;
         let font = first_extra(2);
@@ -1676,7 +1698,7 @@ mod tests {
 
     /// The size of the picture shown, and whether the dialog holds all of the file.
     #[cfg(not(target_arch = "wasm32"))]
-    fn shown(app: &VectorcraftApp) -> ([usize; 2], bool) {
+    pub(in crate::dialogs) fn shown(app: &VectorcraftApp) -> ([usize; 2], bool) {
         app.dialogs().unwrap().with(|dialogs| {
             let dialog = dialogs.get_mut::<ImportPdfDialog>().unwrap();
             let Some((_, Ok(picture))) = &dialog.preview else { panic!("the page has a picture") };
@@ -1879,6 +1901,23 @@ mod tests {
             assert_eq!(host::fields(&app, KIND)["__locked"], false, "the dialog still asks about the first file");
             assert_eq!(app.session.doc().unwrap().doc.node_count(), before);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn changing_crop_on_a_shown_page_reports_a_file_change() {
+        let dir = vectorcraft_testkit::TempDir::new("import-pdf-cached-page-changed");
+        let path = dir.join("two.pdf");
+        let mut app = placing_from_disk(&path, &large_pdf(false, false), "text");
+        pump_once(&mut app);
+        assert!(!shown(&app).1);
+
+        std::fs::write(&path, b"changed").unwrap();
+        host::set(&app, KIND, "cropTo", json!("media"));
+        pump_once(&mut app);
+        let fields = host::fields(&app, KIND);
+        assert_eq!(fields["page"], 1);
+        assert_eq!(fields["previewError"], vectorcraft_doc::source::SourceError::Changed.to_string());
     }
 
     #[test]
