@@ -1186,7 +1186,8 @@ fn shaper_scribble_reaches_clipped_art_when_layer_preview_is_off() {
     assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
 }
 
-/// A scribble in the hole of a letter that clips the art reaches nothing, and one on the letter does.
+/// A scribble or a source pick in the hole of a letter that clips the art reaches nothing, and one on the
+/// letter does.
 #[test]
 fn shaper_scribble_follows_the_letters_of_a_mask() {
     use kurbo::Shape as _;
@@ -1196,15 +1197,17 @@ fn shaper_scribble_follows_the_letters_of_a_mask() {
     let text = s.execute("text.create", &json!({"x": 100, "y": 300, "text": "O", "size": 200})).unwrap()["id"].as_u64().unwrap();
     let letter = vectorcraft_render::effects::clip_outline(node(&s, NodeId(text))).unwrap().0.bounding_box();
     mask_art(&mut s, &[art], text);
-    let around = |x: f64| {
-        let y = letter.center().y;
-        json!({"points": [[x - 1.0, y - 1.0], [x + 1.0, y + 1.0]], "ids": [art.0]})
-    };
-    let missed = s.execute("shaper.scribble", &around(letter.center().x)).unwrap();
+    let (y, hole, ink) = (letter.center().y, letter.center().x, letter.x0 + 0.02 * letter.width());
+    let around = |x: f64| json!({"points": [[x - 1.0, y - 1.0], [x + 1.0, y + 1.0]], "ids": [art.0]});
+    let missed = s.execute("shaper.scribble", &around(hole)).unwrap();
     assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}));
-    let reached = s.execute("shaper.scribble", &around(letter.x0 + 0.02 * letter.width())).unwrap();
+    let reached = s.execute("shaper.scribble", &around(ink)).unwrap();
     assert_eq!(reached["regions"], json!(1), "{reached}");
     assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
+
+    for (x, picked) in [(hole, Value::Null), (ink, json!(art.0))] {
+        assert_eq!(s.execute("shaper.select", &json!({"point": [x, y], "source": true})).unwrap()["id"], picked, "at {x}");
+    }
 }
 
 /// The fill of an open path is reached where a mask shows it and hides the whole outline.

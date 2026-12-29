@@ -31190,7 +31190,8 @@ and ramp as they were. `starts` needs `id`: per key object of that blend, in ord
 starts from on that key, counted as `object.blend.make`'s `starts` counts them, and `null` keeps the key's own start.
 The `starts` value must be an array; a top-level `null` is an error. An open path start must be an endpoint;
 interior anchors are rejected. The Blend tool offers only endpoints on open paths and any anchor on closed paths, where clipping masks show them; type
-in a mask shows what its letters cover.
+in a mask shows what its letters cover. In outline view, a mask inside the clicked object or blend key still counts, with
+type as its whole frame, and a mask around the object hides nothing except on template layers.
 More entries than the blend has keys, and an index past a key's last anchor, are errors. With the Blend tool, a click
 on an anchor of one of a blend's key objects and then on an anchor of another of its keys runs it with those two
 anchors; a click on a key's anchor and then on another object adds that object to the blend. `spacing` without
@@ -33031,7 +33032,8 @@ An Action replay checks the exact recorded opacity of edited objects and existin
 
 Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Top, right, bottom,
 left, and center ports attach when the pointer comes close, where the clipping masks around the shape show them.
-Type in a mask shows what its letters cover. The Control bar sets Straight, Curved, or Elbow routing
+Type in a mask shows what its letters cover. In outline view, masks hide no ports except on template layers.
+The Control bar sets Straight, Curved, or Elbow routing
 and an optional arrowhead. A bound end follows its shape when it moves, scales, or rotates. Moving an end with
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight

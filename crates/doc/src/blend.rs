@@ -4109,6 +4109,8 @@ pub fn pickable_start_points(n: &Node, outline: bool, scope: Option<NodeId>, can
 
 /// Pick start anchors with masks evaluated after `placement`, matching displayed live effects.
 /// Type in a mask clips by the region `types` gives, or by its frame without `types` and in Outline view.
+/// In Preview, a mask that a live effect or its members' overlap gives a region
+/// ([`crate::hit::set_clip_region`]) clips by that region instead.
 /// Returned points and indices remain in the key's stored coordinates. Locked paths and open
 /// paths' interior anchors cannot supply starts. Skipped anchors still count toward indices.
 pub fn placed_start_points(

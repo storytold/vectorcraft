@@ -496,11 +496,14 @@ fn masks_by_type_outlines_use_the_given_region_only_for_type() {
     }
 }
 
-/// The start anchors in a clip group follow the region given for the type that clips it, in Preview.
+/// The start anchors in a clip group follow the region given for the type that clips it, in Preview and
+/// where the group is placed.
 #[test]
 fn placed_start_points_use_the_region_given_for_type() {
-    fn right_half(_: &Node) -> Option<(BezPath, FillRule)> {
-        Some((shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 100.0)).to_bezpath(), FillRule::NonZero))
+    /// From 100 to 200 pt right of where the type starts.
+    fn beside(clip: &Node) -> Option<(BezPath, FillRule)> {
+        let b = clip.geometric_bounds()?;
+        Some((shapes::rectangle(Rect::new(b.x0 + 100.0, b.y0 - 100.0, b.x0 + 200.0, b.y1)).to_bezpath(), FillRule::NonZero))
     }
     let d = Document::new(300.0, 200.0);
     let mask = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(0.0, 80.0), "O", Default::default()))));
@@ -508,12 +511,14 @@ fn placed_start_points_use_the_region_given_for_type() {
     let art = Node::path(NodeId(2), shapes::line(left, right), Appearance::default_art());
     let mut key = Node::group(NodeId(3), vec![Arc::new(mask), Arc::new(art)]);
     key.set_clips(true);
-    let picks = |outline, types: Option<TypeSource>| {
-        crate::blend::placed_start_points(&key, HitOptions { outline, ..Default::default() }, types, craft_geom::Affine::IDENTITY, |_| true)
-    };
-    assert_eq!(picks(false, Some((&d, right_half))), [(1, right)]);
-    assert_eq!(picks(false, None), [], "the frame holds neither point");
-    assert_eq!(picks(true, Some((&d, right_half))), [], "Outline view keeps the frame");
+    for placement in [craft_geom::Affine::IDENTITY, craft_geom::Affine::translate((500.0, 0.0))] {
+        let picks = |outline, types: Option<TypeSource>| {
+            crate::blend::placed_start_points(&key, HitOptions { outline, ..Default::default() }, types, placement, |_| true)
+        };
+        assert_eq!(picks(false, Some((&d, beside))), [(1, right)], "{placement:?}");
+        assert_eq!(picks(false, None), [], "the frame holds neither point");
+        assert_eq!(picks(true, Some((&d, beside))), [], "Outline view keeps the frame");
+    }
 }
 
 /// The kept region of a type mask follows the document bounds of its inline graphic.

@@ -401,6 +401,18 @@ mod tests {
         }
     }
 
+    /// A connector end takes the nearest port that shows when a nearer port of the shape is hidden.
+    #[test]
+    fn a_connector_reaches_past_a_hidden_port_to_one_that_shows() {
+        let from_ink = |hole: Point, ink: Point| shapes::rectangle(Rect::from_center_size(hole, (2.0 * (hole.x - ink.x), 20.0)));
+        let (doc, _, art, [hole, _]) = doc_masked_by_a_letter(from_ink);
+        let (selection, paint) = (Selection::default(), paint());
+        // Zoomed out, all the ports are in reach. The center, the top and the bottom are in the hole.
+        let ctx = ToolContext { zoom: 0.05, ..cx(&doc, &selection, &paint) };
+        let near_center = hole - Vec2::new(5.0, 0.0);
+        assert_eq!(ConnectorTool::default().snap(&ctx, near_center).binding, Some(Binding { object: art, port: Port::Left }));
+    }
+
     #[test]
     fn review_clipping_boundary_ports_snap_but_outside_ports_do_not() {
         let (mut doc, _, _, art) = doc_with_masked_square();
