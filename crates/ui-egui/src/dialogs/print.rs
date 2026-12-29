@@ -2682,8 +2682,8 @@ mod plate_cache_tests {
         assert!(names_undecoded(&preview), "the image prints: {preview}");
     }
 
-    /// Before the preview has prepared its art, the pictures of the sheets show the document without the layer
-    /// of a symbol that is being edited.
+    /// Without the art of a preview, the pictures of the sheets show the document without the layer of a symbol
+    /// that is being edited.
     #[test]
     fn a_sheet_without_a_preview_leaves_out_the_editing_layer() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));

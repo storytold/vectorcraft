@@ -384,11 +384,16 @@ fn an_effect_image_takes_the_knockout_of_the_place_it_is_drawn_in() {
 fn an_effect_image_in_an_opacity_mask_takes_no_knockout_from_the_page() {
     let mut s = session();
     let masked = square(&mut s, 0, 200, Color::BLACK);
-    let (pair, _) = translucent_pair(&mut s);
+    // A mask shows its art's luminance, so the two squares are white and black.
+    let squares = [square(&mut s, 10, 100, Color::WHITE), square(&mut s, 60, 100, Color::BLACK)];
+    run(&mut s, "transparency.set", json!({"ids": squares.map(|id| id.0), "opacity": 50}));
+    let pair = group(&mut s, &squares);
     run(&mut s, "effect.apply", json!({"ids": [pair.0], "item": null, "effect": "blur.gaussian", "params": {"radius": 2}}));
     select(&mut s, &[masked, pair]);
     run(&mut s, "transparency.makeOpacityMask", json!({}));
     let normal = render(&s);
+    let (both, black) = (normal.pixel(85, 85)[0], normal.pixel(140, 140)[0]);
+    assert!(black.saturating_sub(both) > 16, "the white square shows through the black one: {both}, {black}");
     run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
     assert_eq!(differing(&normal, &render(&s)), 0, "the page does not change the mask on the canvas");
     let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).expect("the blur becomes an image");

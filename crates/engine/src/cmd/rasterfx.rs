@@ -2979,8 +2979,7 @@ fn without_art(mut n: Node) -> Node {
 /// placements make, in place of its art. `None` when the image cannot be made.
 fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenReport) -> Option<Node> {
     let undecoded = vectorcraft_render::decode_failures();
-    let settled = with_taken_knockout(n, report.knocked_out);
-    let image = raster_image_as(out, &settled, false, false, report.stored, None, Some(report))?;
+    let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
     report.record_lost(n, undecoded);
     // The placements share one image: its resolution is the first one's.
     let first = match &image.kind {
