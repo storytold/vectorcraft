@@ -1930,20 +1930,19 @@ impl<'a> Printed<'a> {
     /// do more than move it by `offset` (scale, turn, warp…): the type below it is measured in the
     /// art `n` draws ([`vectorcraft_render::effects::evaluate_container`]), unless a container
     /// around it already draws it. A container whose effects leave its members where they are (a
-    /// drop shadow) gives no art. A container with a 3D effect is kept as it is: its solids are
-    /// built for each type in it ([`Printed::find_drawn`]). Other containers are evaluated with the
-    /// art and resources used for measurement.
+    /// drop shadow) gives no art. A container with a 3D effect is not evaluated here: its solids are
+    /// built for each type in it ([`Printed::find_drawn`]). All containers use the art and resources
+    /// used for measurement ([`Self::measured_art`]).
     fn enter_drawn(&mut self, n: &Node, moved: bool, offset: Option<Vec2>) {
         if !moved || offset.is_some() || !self.own || self.pages.is_empty() || self.drawn.is_some() {
             return;
         }
+        let (changed, doc) = self.measured_art(n);
         if has_three_d(n) {
-            self.drawn = Some(std::rc::Rc::new(Drawn { art: n.clone(), shift: self.shift, raw: true }));
-        } else {
-            let (changed, doc) = self.measured_art(n);
-            if let Some(art) = vectorcraft_render::effects::evaluate_container(Some(doc), changed.as_ref().unwrap_or(n)) {
-                self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift, raw: false }));
-            }
+            let art = changed.unwrap_or_else(|| n.clone());
+            self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift, raw: true }));
+        } else if let Some(art) = vectorcraft_render::effects::evaluate_container(Some(doc), changed.as_ref().unwrap_or(n)) {
+            self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift, raw: false }));
         }
     }
 
@@ -1972,7 +1971,10 @@ impl<'a> Printed<'a> {
             let path = vectorcraft_doc::clipping_path_in(children).filter(|_| clip).and_then(|i| children.get(i));
             let clip = path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(path)), self.shift));
             self.clips.extend(clip);
-            self.clips.extend(cut_area(n, self.shift));
+            if cuts_members(n) {
+                let changed = self.measured_art(n).0;
+                self.clips.extend(cut_area(changed.as_ref().unwrap_or(n), self.shift));
+            }
         }
     }
 
@@ -2007,7 +2009,7 @@ impl<'a> Printed<'a> {
                 if !bounds.is_some_and(|b| self.crosses_a_page(b + self.shift)) {
                     return false;
                 }
-                let Some(art) = type_art(self.d, n) else { return false };
+                let Some(art) = type_art(self.measured_doc(), n) else { return false };
                 found.push((glyph_pieces(&art, framed, in_cut, self.shift), Vec::new()));
             }
         }
@@ -2024,9 +2026,10 @@ impl<'a> Printed<'a> {
         let bounds: Vec<Rect> = pieces.iter().map(|(p, _)| p.bounds).collect();
         // What the clipping paths show of each piece, cut out once, for the first page that asks.
         let cuts: Vec<std::cell::OnceCell<Option<Rect>>> = pieces.iter().map(|_| std::cell::OnceCell::new()).collect();
+        let doc = self.measured_doc();
         let shown = |i: usize| {
             let (piece, clips) = pieces[i];
-            *cuts[i].get_or_init(|| clips.iter().try_fold(piece.bounds, |b, c| c.shown(self.d, b, piece.contour.as_ref())))
+            *cuts[i].get_or_init(|| clips.iter().try_fold(piece.bounds, |b, c| c.shown(doc, b, piece.contour.as_ref())))
         };
         self.pages.iter().any(|p| shown_cut_by(*p, &bounds, &shown))
     }
@@ -2044,6 +2047,7 @@ impl<'a> Printed<'a> {
             return;
         }
         use vectorcraft_render::effects as fx;
+        let doc = self.measured_doc();
         let depth = clips.len();
         let shift = look.shift;
         if !top {
@@ -2051,17 +2055,17 @@ impl<'a> Printed<'a> {
         }
         let in_cut = look.in_cut || clips.iter().any(|c| c.cut);
         if art.id == look.id {
-            found.extend(type_art(self.d, art).map(|o| (glyph_pieces(&o, look.framed, in_cut, shift), clips.clone())));
-        } else if let Some(solids) = (evaluate && has_three_d(art)).then(|| three_d_art(self.d, &self.only_painting(art, look.id))).flatten() {
+            found.extend(type_art(doc, art).map(|o| (glyph_pieces(&o, look.framed, in_cut, shift), clips.clone())));
+        } else if let Some(solids) = (evaluate && has_three_d(art)).then(|| three_d_art(doc, &self.only_painting(art, look.id))).flatten() {
             // Only the type paints in it: the solids it builds are the type's.
             found.push((glyph_pieces(&solids, false, in_cut, shift), clips.clone()));
         } else if evaluate && cuts_members(art) && art.appearance.effects.iter().all(|e| !e.visible || fx::is_pathfinder(&e.id)) {
             clips.extend(cut_area(art, shift));
             self.find_in_members(art, look, clips, found);
-        } else if let Some(drawn) = (evaluate && fx::has_container_appearance(art)).then(|| fx::evaluate_container(Some(self.d), art)).flatten() {
+        } else if let Some(drawn) = (evaluate && fx::has_container_appearance(art)).then(|| fx::evaluate_container(Some(doc), art)).flatten() {
             self.find_in_members(&drawn, look, clips, found);
         } else if evaluate && matches!(art.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
-            for a in fx::expand_live_for_drawing(Some(self.d), art) {
+            for a in fx::expand_live_for_drawing(Some(doc), art) {
                 self.find_drawn(&a, look, true, false, clips, found);
             }
         } else {
@@ -2102,12 +2106,16 @@ impl<'a> Printed<'a> {
         use vectorcraft_render::effects as fx;
         let mut n = match &n.kind {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-                let mut g = Node::group(n.id, fx::expand_live_for_drawing(Some(self.d), n).into_iter().map(Arc::new).collect());
+                let mut g = Node::group(n.id, fx::expand_live_for_drawing(Some(self.measured_doc()), n).into_iter().map(Arc::new).collect());
                 g.visible = n.visible;
                 g
             }
             NodeKind::SymbolInstance { symbol, .. } => {
-                self.boxes.symbol(symbol).and_then(|s| fx::instance_as_art(Some(self.d), n, Some(&s.art))).unwrap_or_else(|| n.clone())
+                let (doc, shown) = match self.without_clip_copies() {
+                    Some(fits) => (&fits.d, fits.d.symbol_boxes_by(&fits.symbols).symbol(symbol)),
+                    None => (self.d, self.boxes.symbol(symbol)),
+                };
+                shown.and_then(|s| fx::instance_as_art(Some(doc), n, Some(&s.art))).unwrap_or_else(|| n.clone())
             }
             _ => n.clone(),
         };
@@ -2149,10 +2157,13 @@ impl<'a> Printed<'a> {
 
     /// The art and resources to evaluate after omitting over-limit clipping path copies.
     fn measured_art(&self, n: &Node) -> (Option<Node>, &Document) {
-        match self.without_clip_copies() {
-            Some(fits) => (vectorcraft_render::effects::clips_without_copies(n), &fits.d),
-            None => (None, self.d),
-        }
+        let changed = self.without_clip_copies().and_then(|_| vectorcraft_render::effects::clips_without_copies(n));
+        (changed, self.measured_doc())
+    }
+
+    /// The document whose symbols, patterns and placed files the art of [`Self::measured_art`] draws.
+    fn measured_doc(&self) -> &Document {
+        self.without_clip_copies().map_or(self.d, |fits| &fits.d)
     }
 
     /// Where `n` paints, its effects applied as far as the output applies them
@@ -3358,7 +3369,8 @@ mod tests {
         assert_eq!(selected.measured_clip(&Arc::new(clip.clone())).as_ref(), &clip);
     }
 
-    /// Measures a container and a Repeat using the clipping paths kept after the copy limit.
+    /// Measures containers, one with a 3D effect too, and a Repeat using the clipping paths kept after the
+    /// copy limit.
     #[test]
     fn drawn_font_art_uses_clips_without_copies_past_the_limit() {
         use craft_geom::shapes;
@@ -3374,22 +3386,24 @@ mod tests {
 
         let mut container = Node::group(NodeId(703), vec![Arc::new(clipped.clone())]);
         container.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 200}), visible: true });
+        let mut solid = Node::group(NodeId(705), vec![Arc::new(clipped.clone())]);
+        solid.appearance.effects.push(Effect { id: vectorcraft_render::effects::EXTRUDE.into(), params: json!({}), visible: true });
         let mut repeat = RepeatSpec::grid(vec![Arc::new(clipped)], 0.0, 0.0);
         let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a Grid") };
         (*rows, *cols) = (1, 1);
         let repeat = Node::new(NodeId(704), NodeKind::Repeat(repeat));
 
         let pages = [Rect::new(0.0, 0.0, 200.0, 100.0)];
-        let widths = |live, over_limit| {
+        let widths = |n: &Node, over_limit| {
             let mut walk = Printed::new(&d);
             walk.pages = &pages;
             if over_limit {
                 let _ = walk.measured.get_or_init(|| Some(WithoutClipCopies::new(d.clone())));
             }
-            if live {
-                walk.enter_live(&repeat);
+            if matches!(n.kind, NodeKind::Repeat(_)) {
+                walk.enter_live(n);
             } else {
-                walk.enter_drawn(&container, true, None);
+                walk.enter_drawn(n, true, None);
             }
             let drawn = walk.drawn.unwrap();
             let mut widths = vec![];
@@ -3401,10 +3415,12 @@ mod tests {
             });
             widths
         };
-        assert_eq!(widths(false, true), [20.0]);
-        assert_eq!(widths(true, true), [10.0]);
-        assert!(widths(false, false).iter().any(|width| *width > 20.0));
-        assert!(widths(true, false).iter().any(|width| *width > 10.0));
+        // Each type in it is measured in the solids that this art makes.
+        assert!(has_three_d(&solid));
+        for (n, without_copies) in [(&container, 20.0), (&repeat, 10.0), (&solid, 10.0)] {
+            assert_eq!(widths(n, true), [without_copies], "{:?}", n.id);
+            assert!(widths(n, false).iter().any(|width| *width > without_copies), "{:?}", n.id);
+        }
     }
 
     /// A change of the fonts that is counted while a change of the Language packs is being counted

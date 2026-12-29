@@ -483,7 +483,8 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
     let hidden = doc.with_open_fills_hidden();
     let doc = &*hidden;
-    let (pages, blank) = pages(doc, &set, saving)?;
+    let (pages, opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| pages(doc, &set, saving));
+    let (pages, blank) = pages?;
     if pages.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
@@ -534,6 +535,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { joiner: Some("_"), ..Encoded::default() };
+    enc.add_warnings(opened_clips.filter(|_| !blank));
     // See-through images over bare paper are not flattened, and neither is art that draws nothing.
     // A pattern fill that is expanded for the images in its tile counts.
     if transparent && flat_notes.flattened_on_pages {

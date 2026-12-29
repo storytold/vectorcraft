@@ -1781,9 +1781,6 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
     xf.is_finite().then_some(xf)
 }
 
-/// The warning for artboards fitted to art measured with clipping paths open ([`artboard_fit_art`]).
-const OPENED_CLIP_FIT: &str = "Artwork bounds were approximated with clipping paths open because their copies exceeded the object limit";
-
 /// Each artboard of `index` or `indices` (default: the first) fits the art on it that exports
 /// draw ([`vectorcraft_render::encode::art_bounds_on`]), with the brush art of brushed strokes:
 /// hidden objects and layers, guides and template layers don't count, nor do template sublayers in
@@ -1806,7 +1803,7 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let without_templates = d.without_template_sublayers();
     let shown = without_templates.with_open_fills_hidden();
     let opened = vectorcraft_render::encode::opened_for_size(&shown, &shown.layers, &|_| false);
-    let done = if opened.is_some() { json!({ "warning": OPENED_CLIP_FIT }) } else { Value::Null };
+    let done = if opened.is_some() { json!({ "warning": super::rasterfx::OPENED_CLIP_FIT }) } else { Value::Null };
     let art: &Document = opened.as_ref().unwrap_or(&*shown);
     for i in unlocked {
         let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;

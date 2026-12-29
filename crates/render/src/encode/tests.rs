@@ -1797,7 +1797,7 @@ fn a_size_with_open_clips_holds_the_members_and_the_painted_copies() {
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, group).unwrap();
         assert!(opened_for_size(&d, &d.layers, &|_| picked).is_none(), "the copies fit");
-        assert_eq!(shown_art_bounds(&with_clips_opened(&d, &d.layers, &|_| picked)), Some(want), "picked: {picked}");
+        assert_eq!(shown_art_bounds(&with_clips_opened(&d, &d.layers, &|_| picked, 100)), Some(want), "picked: {picked}");
     }
 }
 
@@ -1826,7 +1826,7 @@ fn a_size_with_open_clips_keeps_the_copies_that_the_holder_paints() {
         };
         holder.appearance = stroke.clone().into();
         holder.set_clips(true);
-        let opened = with_clips_opened(&d, &d.layers, &|_| false);
+        let opened = with_clips_opened(&d, &d.layers, &|_| false, 100);
         let bounds = shown_art_bounds(&opened).unwrap();
         assert!(bounds.x0 < 1.0 && bounds.x1 > 39.0, "{bounds:?}");
     }
@@ -1849,7 +1849,7 @@ fn a_picked_unpainted_clip_is_measured_by_its_region() {
     holder.set_clips(true);
     d.insert(Some(d.layers[0].id), 0, holder).unwrap();
 
-    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == id);
+    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == id, 100);
     let bounds = shown_art_bounds(&opened).unwrap();
     assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 40.0).abs() < 1e-6, "{bounds:?}");
 }
@@ -1870,9 +1870,48 @@ fn a_size_with_open_clips_holds_the_overlap_of_a_picked_path() {
     group.set_clips(true);
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, group).unwrap();
-    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == picked);
+    let opened = with_clips_opened(&d, &d.layers, &|n| n.id == picked, 100);
     let region = opened.node(picked).and_then(|n| n.geometric_bounds()).unwrap();
     assert!((region.x0 - 40.0).abs() < 1e-6 && (region.x1 - 55.0).abs() < 1e-6, "{region:?}");
+}
+
+/// The picked clipping paths share the room for their copies: one that does not fit after the first is
+/// measured without them, but what a path or its holder paints keeps its copies.
+#[test]
+fn the_picked_paths_of_a_size_with_open_clips_share_the_room_for_copies() {
+    let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 15, "copies": 2}), visible: true };
+    let square = |id, look| {
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        n.appearance.effects.push(copies.clone());
+        n.set_clipping_path(true);
+        n
+    };
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut d = Document::new(200.0, 200.0);
+    for (i, (look, holder)) in [
+        (Appearance::default(), Appearance::default()),
+        (Appearance::default(), Appearance::default()),
+        (black.clone(), Appearance::default()),
+        (Appearance::default(), black),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut group = Node::group(NodeId(800 + i as u64), vec![Arc::new(square(700 + i as u64, look))]);
+        group.appearance = holder.into();
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), i, group).unwrap();
+    }
+    // Each path makes three squares, and the first of them holds its copies in any room.
+    for (room, second) in [(1, 10.0), (5, 10.0), (6, 40.0)] {
+        let opened = with_clips_opened(&d, &d.layers, &|_| true, room);
+        let clip = |id| opened.node(NodeId(id)).unwrap();
+        let width = |id| clip(id).geometric_bounds().unwrap().width().round();
+        assert_eq!([width(700), width(701)], [40.0, second], "room for {room}");
+        for id in [702, 703] {
+            assert_eq!(clip(id).appearance.effects, std::slice::from_ref(&copies), "{id}, room for {room}");
+        }
+    }
 }
 
 #[test]

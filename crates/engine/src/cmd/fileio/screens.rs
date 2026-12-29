@@ -1589,8 +1589,11 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let trim_inner_lobes = trims_inner_lobes();
     let type_edges = s.prefs.warn_type_over_artboard_edge;
     let base = crate::cmd::links::LinkBase::of(s.doc()?);
-    let (items, crop_lobe_fallback) =
-        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, Some(base))));
+    let ((items, crop_lobe_fallback), opened_clips) = with_trim_inner_lobes(trim_inner_lobes, || {
+        crate::cmd::rasterfx::with_opened_clip_warning(|| {
+            with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, Some(base)))
+        })
+    });
     let items = items?;
     for row in &rows {
         let regions = items.iter().filter(|item| !item.is_empty_in(row)).map(|item| item.for_row(row).1);
@@ -1686,6 +1689,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         trim_inner_lobes,
         type_edges,
         crop_lobe_fallback,
+        opened_clips,
         hidden: None,
         ungrown,
         link_paths,
@@ -1808,6 +1812,8 @@ pub struct ScreenExport {
     type_edges: bool,
     /// Whether evaluating art for a crop kept a stroke's inner lobes.
     crop_lobe_fallback: bool,
+    /// The warning when a crop was measured with clipping paths open.
+    opened_clips: Option<&'static str>,
     /// The export folder and the name the request that prepared the export may see it by, when the
     /// folder came from the `exportPreset` and is outside that request's read roots: the reply and
     /// the errors of [`ScreenExport::write`] name it as [`export_for_screens`] does.
@@ -2004,7 +2010,19 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, mut rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
+    let ScreenExport {
+        o,
+        mut rows,
+        naming,
+        items,
+        unused,
+        crop_lobe_fallback,
+        opened_clips,
+        ungrown,
+        link_paths,
+        document_fonts: _document_fonts,
+        ..
+    } = export;
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let many_colors = share_pens(&mut rows, &items, base)?;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
@@ -2019,6 +2037,9 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     }
     if crop_lobe_fallback {
         add_note(&mut notes, Note::loss(STROKE_OUTLINE_LOBES));
+    }
+    if let Some(warning) = opened_clips {
+        add_note(&mut notes, Note::loss(warning));
     }
     if many_colors {
         add_note(&mut notes, Note::loss(MANY_COLORS));

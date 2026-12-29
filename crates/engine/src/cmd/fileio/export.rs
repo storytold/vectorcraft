@@ -1637,6 +1637,8 @@ struct Selected {
     bounds: craft_geom::Rect,
     /// Whether measuring the selection used an outline that kept its inner lobes.
     lobe_fallback: bool,
+    /// The warning when the crop was measured with clipping paths open.
+    opened_clips: Option<&'static str>,
     /// The notes on options that the format doesn't read.
     unused: Vec<String>,
 }
@@ -1644,7 +1646,8 @@ struct Selected {
 impl Selected {
     /// `warnings`, the encoder's, with the notes from before it ran.
     fn notes(&self, mut warnings: Vec<String>) -> Vec<String> {
-        for note in self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.unused.iter().map(String::as_str)) {
+        let measured = self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.opened_clips);
+        for note in measured.chain(self.unused.iter().map(String::as_str)) {
             if !warnings.iter().any(|w| w == note) {
                 warnings.push(note.to_owned());
             }
@@ -1675,13 +1678,14 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     let p = selection_page_params(C, f, &p)?;
     check_linked_scripts(C, f.id, s.doc()?, &p)?;
     let st = s.doc()?;
-    let (selection, lobe_fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
+    let ((selection, lobe_fallback), opened_clips) =
+        crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(|| selection_doc(st, C, f.id)));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
     let links = LinkPaths::of(st);
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
-    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, unused })
+    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 
 impl Session {

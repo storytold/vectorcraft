@@ -27,7 +27,7 @@ use vectorcraft_doc::{
     PlacedDocument, PlacementOptions, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
+use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, OPENED_CLIP_FIT, fileio};
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
 use vectorcraft_render::effects::TILES_TOO_DETAILED;
 
@@ -469,6 +469,51 @@ fn copied_clipping_paths_past_the_limit_open_for_page_and_crop_sizes() {
     let (fits, past) = (rule(), with_max_generated(2, &mut rule));
     assert!(fits.contains("width: 40px"), "{fits}");
     assert!(past.contains("width: 80px"), "{past}");
+
+    // The reply says that the size is approximate, and only for a file the size of its art.
+    let asset = s.execute("assets.add", &json!({"ids": [clipped.0]})).unwrap()["assets"][0].as_u64().unwrap();
+    let sized = [
+        ("document.exportPdf", json!({"useArtboards": false})),
+        ("document.export", json!({"format": "pdf", "useArtboards": false})),
+        ("document.exportEps", json!({"useArtboards": false})),
+        ("file.saveCopy", json!({"format": "eps", "useArtboards": false})),
+        ("document.exportSelection", json!({"format": "png"})),
+        ("document.exportSelection", json!({"format": "vectorcraft"})),
+        ("document.exportForScreens", json!({"selection": "one", "formats": [{"format": "png"}]})),
+        ("assets.export", json!({"assets": [asset], "formats": [{"format": "png"}]})),
+        ("css.selection", json!({"ids": [clipped.0], "rasterize": true})),
+    ];
+    s.execute("select.set", &json!({"ids": [clipped.0]})).unwrap();
+    for (command, params) in &sized {
+        let mut warned = || {
+            let reply = s.execute(command, params).unwrap();
+            reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(OPENED_CLIP_FIT)).count()
+        };
+        assert_eq!((warned(), with_max_generated(2, &mut warned)), (0, 1), "{command} {params}");
+    }
+
+    // The user slice has its own rectangle. Only the automatic slice uses the measured art.
+    let mut sliced = d.clone();
+    sliced.slices_clip_to_artboard = false;
+    let id = sliced.alloc_id();
+    sliced.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(20.0, 20.0, 30.0, 30.0), options: Default::default() });
+    let mut web = Session::new();
+    web.add_document(sliced, None);
+    for (clip_to_artboard, slices, expected) in [(false, "user", 1), (true, "user", 0), (true, "all", 1)] {
+        let params = json!({"format": "png24", "clipToArtboard": clip_to_artboard, "slices": slices});
+        let mut warned = || {
+            let reply = web.execute("document.exportForWeb", &params).unwrap();
+            reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(OPENED_CLIP_FIT)).count()
+        };
+        assert_eq!((warned(), with_max_generated(2, &mut warned)), (0, expected), "{params}");
+    }
+    for format in ["png", "psd", "pdf", "eps"] {
+        for use_artboards in [false, true] {
+            let export = || fileio::encode_with_warnings(&d, format, &json!({"useArtboards": use_artboards})).unwrap().1;
+            let warned = with_max_generated(2, export).iter().filter(|w| *w == OPENED_CLIP_FIT).count();
+            assert_eq!(warned, usize::from(!use_artboards), "{format}, artboards: {use_artboards}");
+        }
+    }
 }
 
 #[test]

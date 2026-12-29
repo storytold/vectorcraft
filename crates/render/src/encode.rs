@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Appearance, Document, Node, NodeKind, SliceArea, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
 use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::without_lobe_fallback;
@@ -348,32 +348,59 @@ pub fn sized_document(doc: &Document) -> Cow<'_, Document> {
 /// each one. The clip groups and clipping layers with such a path are open there, so that the size holds all
 /// that an output draws with the copies or without them. The path itself is hidden, but one that paints or
 /// whose holder paints keeps its place and its copies. A picked path without paint or a retained path
-/// that clips by overlap is measured by its clipping outline. `None` when the copies fit.
+/// that clips by overlap is measured by its clipping outline. The outlines of the picked paths without paint
+/// share that limit: after the first, one whose copies do not fit in it is measured without them. `None` when the copies fit.
+/// [`opened_sizes`] counts the documents opened.
 pub fn opened_for_size(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node) -> bool) -> Option<Document> {
-    crate::effects::sized_clip_copies_pass_limit(doc, layers).then(|| with_clips_opened(doc, layers, picked))
+    if !crate::effects::sized_clip_copies_pass_limit(doc, layers) {
+        return None;
+    }
+    OPENED_SIZES.set(OPENED_SIZES.get() + 1);
+    Some(with_clips_opened(doc, layers, picked, vectorcraft_doc::live::max_generated()))
 }
 
-/// [`opened_for_size`] of a document whose copies do not fit.
-fn with_clips_opened(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node) -> bool) -> Document {
+thread_local! {
+    static OPENED_SIZES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times [`opened_for_size`] has opened clipping paths on this thread. A caller that reads it
+/// before and after it measures art knows whether the bounds are approximate.
+pub fn opened_sizes() -> u64 {
+    OPENED_SIZES.get()
+}
+
+/// What `measure` returns, without adding to [`opened_sizes`]: for bounds that only limit the work.
+fn without_opened_sizes<T>(measure: impl FnOnce() -> T) -> T {
+    let before = OPENED_SIZES.get();
+    let measured = measure();
+    OPENED_SIZES.set(before);
+    measured
+}
+
+/// [`opened_for_size`] of a document whose copies do not fit. The outlines of the picked paths without paint
+/// hold the copies that fit in `room` objects together. The first one holds them however many it makes, so
+/// the crop of a clipping path alone is that of its copies.
+fn with_clips_opened(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node) -> bool, room: usize) -> Document {
+    use crate::effects::{clip_copies, clip_paints, clip_region, clip_without_copies, drawn_clip};
+
+    // What the outlines so far leave of `room`, `None` before the first.
+    let left = Cell::new(None::<usize>);
     crate::effects::layers_with_open_clips(doc, layers, &|holder, clip| {
-        let paint = clip.clip_paint();
-        let paints = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
-        let picked = picked(clip);
-        let holder_paints = holder.appearance.items.iter().any(crate::effects::draws);
-        if paints || picked || holder_paints {
-            if !clip.clips_by_overlap() && (paints || !picked) {
-                return clip.clone();
+        let region = picked(clip) && !clip_paints(clip);
+        if region {
+            let copies = clip_copies(clip);
+            let after = left.get().map_or(Some(room.saturating_sub(copies)), |left| left.checked_sub(copies));
+            if after.is_some() {
+                left.set(after);
+                return clip_region(clip);
             }
-            let Some((path, rule)) = crate::effects::clip_outline(clip) else {
-                return Node { visible: false, ..Node::path(clip.id, craft_geom::PathData::default(), Appearance::default()) };
-            };
-            let mut region = Node::path(clip.id, craft_geom::PathData::from_bezpath(&path), Appearance::default());
-            if let NodeKind::Path { rule: fill_rule, .. } = &mut region.kind {
-                *fill_rule = rule;
-            }
-            return region;
         }
-        Node { visible: false, ..crate::effects::clip_without_copies(clip) }
+        // An output draws what the path or its holder paints with the copies, so the size holds them.
+        if let Some(drawn) = drawn_clip(holder, clip) {
+            return drawn;
+        }
+        let plain = clip_without_copies(clip);
+        if region { clip_region(&plain) } else { Node { visible: false, ..plain } }
     })
 }
 

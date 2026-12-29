@@ -373,6 +373,18 @@ pub(crate) fn note_left_out(before: LeftOut, warnings: &mut Vec<String>) {
     warnings.extend(left_out.into_iter().map(str::to_owned));
 }
 
+/// The warning for bounds measured with clipping paths open: for artboards fitted to art, and for the page
+/// or the crop of an export.
+pub const OPENED_CLIP_FIT: &str = "Artwork bounds were approximated with clipping paths open because their copies exceeded the object limit";
+
+/// What `measure` returns, with [`OPENED_CLIP_FIT`] when it measured art with clipping paths open
+/// ([`vectorcraft_render::encode::opened_for_size`]).
+pub(crate) fn with_opened_clip_warning<R>(measure: impl FnOnce() -> R) -> (R, Option<&'static str>) {
+    let before = vectorcraft_render::encode::opened_sizes();
+    let measured = measure();
+    (measured, (vectorcraft_render::encode::opened_sizes() != before).then_some(OPENED_CLIP_FIT))
+}
+
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
@@ -1049,16 +1061,19 @@ fn rasterize_effect_image(
             (Some(report), Some(key)) => shared_raster(d, report, key, make),
             (report, _) => make(d, report.map(|r| &r.spot_plates)),
         };
+        // A shared raster can cost more than the remaining allowance.
+        let past_room = image.as_ref().is_some_and(|image| placement_cost(image) > room);
         // Without an image nothing is placed, so the placements take nothing. A refusal stays.
-        if image.is_none() && reserve_placement_work(|| 0) { Err(()) } else { Ok(image) }
+        if past_room || image.is_none() && reserve_placement_work(|| 0) { Err(past_room) } else { Ok(image) }
     });
-    let mut image = made.ok().flatten()?;
-    // A shared raster can cost more than the remaining allowance.
+    let mut image = match made {
+        Ok(image) => image?,
+        Err(past_room) => {
+            *placements_refused |= past_room;
+            return None;
+        }
+    };
     let cost = placement_cost(&image);
-    if cost > room {
-        *placements_refused = true;
-        return None;
-    }
     if !reserve_placement_work(|| cost.saturating_sub(added)) {
         return None;
     }
@@ -2959,7 +2974,7 @@ mod tests {
         let mut refused = false;
         assert!(place(&mut report, &mut left, &mut refused).is_none());
         assert!(refused);
-        assert_eq!(left, before - 4);
+        assert_eq!(left, before, "nothing is placed");
     }
 
     /// Refusing the bare copies leaves the placement budget refused.

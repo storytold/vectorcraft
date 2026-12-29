@@ -8901,14 +8901,86 @@ fn tiles_past_the_nesting_limit_take_no_clip_copies() {
     assert_eq!(width(&d), 10.0);
 }
 
-/// A count cut short on a deep walk is made again when the same art is reached higher up.
+/// The steps of a blend count like its keys, in the art it shows and in the clipping path it is.
 #[test]
-fn depth_limited_clip_counts_are_refreshed_for_shallower_art() {
+fn clipping_path_copies_count_in_blend_steps() {
+    let spec = || vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+    let blend = |a: Node, b: Node| Node::new(NodeId(730), NodeKind::Blend { children: vec![Arc::new(a), Arc::new(b)], spec: Box::new(spec()) });
+
+    // Two keys and five steps of 16 objects.
+    let mut shown = doc_with(blend(instance(731, "Clipped", Affine::IDENTITY), instance(732, "Clipped", Affine::IDENTITY)));
+    add_symbol(&mut shown, "Clipped", clipped_by_copies(15));
+    assert!(!clip_copies_over(&shown, 112));
+    assert!(clip_copies_over(&shown, 111));
+
+    // The blend, and four squares in each key and step.
+    let mut clipped = clipped_by_copies(0);
+    clipped.children_mut().unwrap()[0] = Arc::new(blend(copied_square(731, 3), copied_square(732, 3)));
+    clipped.set_clips(true);
+    let clipped = doc_with(clipped);
+    assert!(!clip_copies_over(&clipped, 29));
+    assert!(clip_copies_over(&clipped, 28));
+
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let plain_blend = || Arc::new(blend(square(731), square(732)));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![plain_blend()], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 4);
+    }
+    let repeat = Node::new(NodeId(733), NodeKind::Repeat(grid));
+    let mut transformed = Node::group(NodeId(733), vec![plain_blend()]);
+    transformed.appearance.effects.push(fx("distort.transform", json!({"moveH": 10, "copies": 3})));
+    for path in [repeat, transformed] {
+        let mut clipped = clipped_by_copies(0);
+        clipped.children_mut().unwrap()[0] = Arc::new(path);
+        clipped.set_clips(true);
+        let clipped = doc_with(clipped);
+        // Four instances of the container, its blend, two keys, and five steps.
+        let objects = 4 * (1 + 1 + 2 + 5);
+        assert!(!clip_copies_over(&clipped, objects));
+        assert!(clip_copies_over(&clipped, objects - 1));
+    }
+
+    // The steps show the hidden copies that the keys do not, in a clipping path and in shown art: a plain
+    // square in each key, and the group with a plain square and four in each step.
+    let key = |id: u64, hidden: Node| {
+        let hidden = Node { visible: false, ..hidden };
+        Node::group(NodeId(id), vec![Arc::new(hidden), Arc::new(copied_square(id + 1, 0))])
+    };
+    let hidden_copies = || blend(key(740, copied_square(745, 3)), key(750, copied_square(755, 3)));
+    let mut clipped = clipped_by_copies(0);
+    clipped.children_mut().unwrap()[0] = Arc::new(hidden_copies());
+    clipped.set_clips(true);
+    let steps_alone = 5 * 4;
+    assert!(clip_copies_over(&doc_with(clipped), steps_alone));
+
+    let clip_group = |id: u64| Node { id: NodeId(id), ..clipped_by_copies(3) };
+    let sized_over = |doc: &Document, limit| {
+        let before = made::LIMIT.replace(limit);
+        let over = sized_clip_copies_pass_limit(doc, &doc.layers);
+        made::LIMIT.set(before);
+        over
+    };
+    let shown = doc_with(blend(key(740, clip_group(745)), key(750, clip_group(755))));
+    assert!(sized_over(&shown, steps_alone - 1));
+
+    let mut plain_clip = Node::group(NodeId(750), vec![Arc::new(square(751)), Arc::new(square(752))]);
+    plain_clip.set_clips(true);
+    let shown = doc_with(blend(key(740, clip_group(745)), plain_clip));
+    // Steps that copy the nearer key keep its hidden clip group hidden. Only the keys count.
+    assert!(!sized_over(&shown, 4));
+    assert!(sized_over(&shown, 3));
+}
+
+/// The depth limit leaves out the same art of a deep placement whether the art was counted higher up
+/// before it or after it.
+#[test]
+fn depth_limited_clip_counts_do_not_depend_on_the_order_of_the_art() {
     use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 
-    let check = |mut d: Document, mut shared: Node| {
+    let check_at = |at: usize, mut d: Document, mut shared: Node| {
         let layer = d.layers[0].id;
-        d.insert(Some(layer), 1, shared.clone()).unwrap();
+        d.insert(Some(layer), at, shared.clone()).unwrap();
         // The last symbol shows `shared` at the last level, too deep to draw its referenced art.
         let links = MAX_DRAWN_DEPTH - 2;
         for i in 0..links - 1 {
@@ -8916,8 +8988,12 @@ fn depth_limited_clip_counts_are_refreshed_for_shallower_art() {
         }
         shared.id = NodeId(999);
         add_symbol(&mut d, &(links - 1).to_string(), shared);
-        assert!(!clip_copies_over(&d, 16));
-        assert!(clip_copies_over(&d, 15));
+        assert!(!clip_copies_over(&d, 16), "inserted at {at}");
+        assert!(clip_copies_over(&d, 15), "inserted at {at}");
+    };
+    let check = |d: Document, shared: Node| {
+        check_at(1, d.clone(), shared.clone());
+        check_at(0, d, shared);
     };
     let doc = || doc_with(instance(600, "0", Affine::IDENTITY));
 
@@ -9037,14 +9113,24 @@ fn a_repeat_with_one_instance_leaves_the_other_repeats_in_clipping_paths() {
     let outer = vectorcraft_doc::RepeatSpec::repeater(vec![source], Arc::new(empty));
     unplaced.children_mut().unwrap()[0] = Arc::new(Node::new(NodeId(786), NodeKind::Repeat(outer)));
     d.insert(Some(d.layers[0].id), 3, unplaced).unwrap();
-    let past = |limit| {
+    let past = |d: &Document, limit| {
         let before = made::LIMIT.replace(limit);
-        let past = left_clips::repeats_pass_limit(&d, true, &|_| ());
+        let past = left_clips::repeats_pass_limit(d, true, &|_| ());
         made::LIMIT.set(before);
         past
     };
-    assert!(!past(8));
-    assert!(past(7));
+    assert!(!past(&d, 8));
+    assert!(past(&d, 7));
+
+    // The steps of a blend of two such Repeats have as many objects as each key.
+    let mut blended = clipped(800, 0, 4);
+    let key = blended.children().unwrap()[0].clone();
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+    let children = vec![key.clone(), Arc::new(Node { id: NodeId(810), ..(*key).clone() })];
+    blended.children_mut().unwrap()[0] = Arc::new(Node::new(NodeId(811), NodeKind::Blend { children, spec: Box::new(spec) }));
+    let blended = doc_with(blended);
+    assert!(!past(&blended, 56));
+    assert!(past(&blended, 55));
 }
 
 /// The size of a file counts the copies in what shows: a hidden clip group and a pattern tile count only

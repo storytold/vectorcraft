@@ -13,11 +13,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::slice::from_ref;
 use std::sync::Arc;
 
+use vectorcraft_doc::blend::blend_steps_sum;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{Document, Effect, Node, NodeKind, PlacedDocument};
+use vectorcraft_doc::{Appearance, BlendSpec, Document, Effect, Node, NodeKind, PlacedDocument};
 
 use super::{item_effects, makes_copies};
 use crate::reshape::{geometry_copies, geometry_makes_copies};
@@ -107,6 +108,38 @@ fn repeats(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if !r.distorted())
 }
 
+/// The objects that evaluating clipping path `clip` makes, 0 when nothing in it makes copies.
+/// A count above the object limit may be partial.
+pub fn clip_copies(clip: &Node) -> usize {
+    let mut copying = false;
+    let count = objects_drawn(clip, true, super::made::limit(), &mut copying);
+    if copying { count } else { 0 }
+}
+
+/// Clipping path `clip` of `holder` as it draws when the holder is open ([`open_copied_clips`]): with its
+/// copies, and as the path of its region ([`clip_region`]) when it clips by overlap. `None` when neither the
+/// path nor the holder's own fills and strokes paint.
+pub fn drawn_clip(holder: &Node, clip: &Node) -> Option<Node> {
+    if !crate::clip_paints(clip) && !holder.appearance.items.iter().any(crate::draws) {
+        return None;
+    }
+    Some(if clip.clips_by_overlap() { clip_region(clip) } else { clip.clone() })
+}
+
+/// The region that clipping path `clip` clips to, as a path without paint that has the id of `clip`. It is
+/// empty and hidden when nothing shapes the region.
+pub fn clip_region(clip: &Node) -> Node {
+    let path = |path| Node::path(clip.id, path, Appearance::default());
+    let Some((outline, rule)) = crate::clip_outline(clip) else {
+        return Node { visible: false, ..path(craft_geom::PathData::default()) };
+    };
+    let mut region = path(craft_geom::PathData::from_bezpath(&outline));
+    if let NodeKind::Path { rule: fill_rule, .. } = &mut region.kind {
+        *fill_rule = rule;
+    }
+    region
+}
+
 /// Opens the groups and layers in `n` whose clipping paths make copies, so that they show all their
 /// members. `opened` takes the holder and its path and returns the replacement path.
 /// Returns whether any clips opened.
@@ -116,11 +149,7 @@ pub fn open_copied_clips(n: &mut Arc<Node>, opened: &dyn Fn(&Node, &Node) -> Nod
     }
     let n = Arc::make_mut(n);
     // A Repeat with one instance makes no copies.
-    let copied = n.clipping_path().is_some_and(|clip| {
-        let mut copying = false;
-        objects_drawn(clip, true, &mut copying);
-        copying
-    });
+    let copied = n.clipping_path().is_some_and(|clip| clip_copies(clip) > 0);
     let at = n.clipping_path_index().filter(|_| copied);
     if let Some(at) = at {
         if let Some(mut member) = n.clipping_path().map(|clip| opened(n, clip))
@@ -242,12 +271,45 @@ pub(super) fn drop_file_clip_copies(d: &mut Document, resources: &FileClipResour
     clips.settle_files(d);
 }
 
-/// A cached count and whether it reached the drawing depth limit.
+/// The copies in a piece of art drawn from `level`, and the deepest level that it reaches, which is past
+/// [`MAX_DRAWN_DEPTH`] when that limit leaves some of it out.
 #[derive(Clone, Copy, Default)]
 struct DrawnCount {
     copies: usize,
     level: usize,
-    cut_short: bool,
+    deepest: usize,
+}
+
+impl DrawnCount {
+    /// This count for the same art drawn from `level`, `None` when the depth limit leaves out more or less
+    /// of it there.
+    fn at(self, level: usize) -> Option<Self> {
+        let deepest = level + self.deepest.saturating_sub(self.level);
+        let same = level == self.level || self.deepest <= MAX_DRAWN_DEPTH && deepest <= MAX_DRAWN_DEPTH;
+        same.then_some(Self { level, deepest, ..self })
+    }
+}
+
+/// The counts of one piece of art from the levels it was looked into at.
+#[derive(Default)]
+struct DrawnCounts(Vec<DrawnCount>);
+
+impl DrawnCounts {
+    /// The newest count that holds from `level`.
+    fn at(&self, level: usize) -> Option<DrawnCount> {
+        self.0.iter().rev().find_map(|count| count.at(level))
+    }
+
+    /// Until [`Self::finish`], the art counts as nothing from any level: art that shows itself draws
+    /// nothing there.
+    fn start(&mut self) {
+        self.0.push(DrawnCount::default());
+    }
+
+    fn finish(&mut self, count: DrawnCount) {
+        self.0.pop();
+        self.0.push(count);
+    }
 }
 
 /// The tile costs of unmounted files, shared by all placements.
@@ -298,10 +360,10 @@ struct ClipCopies<'a, 'tiles> {
     /// The copies in the art of each symbol, opacity mask and placed file looked into, by its name, address
     /// or key and whether clipping paths outside placed files count there. The masks are held so that no
     /// other takes their address.
-    symbols: HashMap<(&'a str, bool), DrawnCount>,
+    symbols: HashMap<(&'a str, bool), DrawnCounts>,
     file_symbols: HashSet<&'a str>,
-    masks: HashMap<(*const Node, bool), (Arc<Node>, DrawnCount)>,
-    files: HashMap<String, DrawnCount>,
+    masks: HashMap<(*const Node, bool), (Arc<Node>, DrawnCounts)>,
+    files: HashMap<String, DrawnCounts>,
     /// The patterns found so far and the tiles still to count.
     patterns: HashSet<(&'a str, bool)>,
     pending_tiles: VecDeque<PendingTile<'a>>,
@@ -316,7 +378,8 @@ struct ClipCopies<'a, 'tiles> {
     files_around: usize,
     /// How deep the art looked into draws, the art around `d` included.
     level: usize,
-    cut_short: bool,
+    /// The deepest level that the walk reached, or one past [`MAX_DRAWN_DEPTH`] when it left out deeper art.
+    deepest: usize,
 }
 
 /// A tile to count with its nesting level and export settings.
@@ -347,7 +410,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             layers: None,
             files_around,
             level,
-            cut_short: false,
+            deepest: level,
         }
     }
 
@@ -367,6 +430,9 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             enter_layer(layer);
             self.set_layers(super::written_layers());
             sum = sum.saturating_add(self.within(layer, self.counted != Counted::Files));
+            if self.counted != Counted::Files && sum > super::made::limit() {
+                return sum;
+            }
         }
         self.with_tiles(sum, None).saturating_add(self.file_tiles.total())
     }
@@ -385,6 +451,9 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
     /// An unmounted file's tiles count separately from the art each placement draws.
     fn with_tiles(&mut self, mut sum: usize, file: Option<&Arc<Document>>) -> usize {
         while let Some(PendingTile { name, own, layers, depth }) = self.pending_tiles.pop_front() {
+            if self.counted != Counted::Files && sum > super::made::limit() {
+                break;
+            }
             self.set_layers(layers);
             self.tile_depth = depth;
             let tile = self.tiles[name];
@@ -398,24 +467,32 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         sum
     }
 
-    /// Reuses a count if a shallower walk would find nothing the depth limit skipped.
+    /// The copies of a `count` made before from this level, or from one where the depth limit leaves out
+    /// as much.
     fn reuse(&mut self, count: Option<DrawnCount>) -> Option<usize> {
-        let count = count.filter(|c| !c.cut_short || self.level >= c.level)?;
-        self.cut_short |= count.cut_short;
+        let count = count?;
+        self.deepest = self.deepest.max(count.deepest);
         Some(count.copies)
     }
 
-    /// Records whether this walk reached the depth limit, including through cached art.
+    /// Counts the copies that `draw` finds, with the deepest level it reaches, through reused counts too.
     fn count(&mut self, draw: impl FnOnce(&mut Self) -> usize) -> DrawnCount {
-        let previous = std::mem::take(&mut self.cut_short);
+        let before = std::mem::replace(&mut self.deepest, self.level);
         let copies = super::with_blend(false, || draw(self));
-        let count = DrawnCount { copies, level: self.level, cut_short: self.cut_short };
-        self.cut_short |= previous;
+        let count = DrawnCount { copies, level: self.level, deepest: self.deepest };
+        self.deepest = self.deepest.max(before);
         count
     }
 
     fn sum<'n>(&mut self, art: impl IntoIterator<Item = &'n Arc<Node>>, own: bool) -> usize {
-        art.into_iter().fold(0, |sum, n| sum.saturating_add(self.within(n, own)))
+        let mut sum = 0usize;
+        for n in art {
+            sum = sum.saturating_add(self.within(n, own));
+            if self.counted != Counted::Files && sum > super::made::limit() {
+                break;
+            }
+        }
+        sum
     }
 
     /// Whether the export, or the measure of its size, draws nothing of `n`.
@@ -438,10 +515,11 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
     /// draws past [`MAX_DRAWN_DEPTH`].
     fn shown(&mut self, n: &Node, own: bool) -> usize {
         if self.level >= MAX_DRAWN_DEPTH {
-            self.cut_short = true;
+            self.deepest = MAX_DRAWN_DEPTH + 1;
             return 0;
         }
         self.level += 1;
+        self.deepest = self.deepest.max(self.level);
         let copies = self.shown_here(n, own);
         self.level -= 1;
         copies
@@ -463,9 +541,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             if self.counted == Counted::Repeats {
                 return repeated_objects(clip);
             }
-            let mut copying = false;
-            let count = objects_drawn(clip, true, &mut copying);
-            if copying { count } else { 0 }
+            clip_copies(clip)
         });
         for paint in super::drawn_paints(n, super::IN_BLEND.get(), self.written.is_none()) {
             if let Paint::Pattern { pattern, .. } = paint {
@@ -481,7 +557,12 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             }
             _ => 0,
         };
-        let members = members.unwrap_or_else(|| super::for_members(n, || self.sum(n.children().into_iter().flatten(), own)));
+        let members = members.unwrap_or_else(|| {
+            super::for_members(n, || match &n.kind {
+                NodeKind::Blend { children, spec } => with_steps(children, spec, self.counted == Counted::Files, |c| self.within(c, own)),
+                _ => self.sum(n.children().into_iter().flatten(), own),
+            })
+        });
         let copies = copies.saturating_add(shows).saturating_add(members).saturating_add(self.mask(n, own));
         if copies == 0 {
             return 0;
@@ -528,12 +609,14 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         let masks = self.written.is_none_or(|masks| self.layers.map_or(masks, |l| l.masks));
         let Some(mask) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) else { return 0 };
         let key = (Arc::as_ptr(&mask.art), own);
-        if let Some(copies) = self.reuse(self.masks.get(&key).map(|(_, count)| *count)) {
+        if let Some(copies) = self.reuse(self.masks.get(&key).and_then(|(_, counts)| counts.at(self.level))) {
             return copies;
         }
-        self.masks.insert(key, (mask.art.clone(), DrawnCount::default()));
+        self.masks.entry(key).or_insert_with(|| (mask.art.clone(), DrawnCounts::default())).1.start();
         let count = self.count(|this| this.shown(&mask.art, own));
-        self.masks.insert(key, (mask.art.clone(), count));
+        if let Some((_, counts)) = self.masks.get_mut(&key) {
+            counts.finish(count);
+        }
         count.copies
     }
 
@@ -543,13 +626,14 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             self.file_symbols.insert(name);
         }
         let key = (name, own);
-        if let Some(copies) = self.reuse(self.symbols.get(&key).copied()) {
+        if let Some(copies) = self.reuse(self.symbols.get(&key).and_then(|counts| counts.at(self.level))) {
             return copies;
         }
-        // Art that shows itself counts as nothing there.
-        self.symbols.insert(key, DrawnCount::default());
+        self.symbols.entry(key).or_default().start();
         let count = self.count(|this| this.shown(art, own));
-        self.symbols.insert(key, count);
+        if let Some(counts) = self.symbols.get_mut(&key) {
+            counts.finish(count);
+        }
         count.copies
     }
 
@@ -566,12 +650,14 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         if self.written.is_some() && self.d.mounted_placement(p).is_some_and(|read| p.art_xf(read.frame).is_none()) {
             return 0;
         }
-        if let Some(copies) = self.reuse(self.files.get(&p.key).copied()) {
+        if let Some(copies) = self.reuse(self.files.get(&p.key).and_then(|counts| counts.at(self.level))) {
             return copies;
         }
-        self.files.insert(p.key.clone(), DrawnCount::default());
+        self.files.entry(p.key.clone()).or_default().start();
         let count = self.count(|this| this.file_art(p));
-        self.files.insert(p.key.clone(), count);
+        if let Some(counts) = self.files.get_mut(&p.key) {
+            counts.finish(count);
+        }
         count.copies
     }
 
@@ -590,23 +676,75 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         nested.tile_depth = self.tile_depth;
         let sum = nested.shown(read.shown_art(), true);
         let copies = nested.with_tiles(sum, Some(&read.doc));
-        self.cut_short |= nested.cut_short;
+        self.deepest = self.deepest.max(nested.deepest);
         copies
     }
 }
 
-/// Counts objects in `n`, including copies from Repeats and, with `effects`, from effects on objects, fills
-/// and strokes. Records whether the outline uses a counted effect that copies or a Repeat with more than one
-/// instance. The Repeats are laid out without a document, as [`crate::clip_outline`] lays them out.
-fn objects_drawn(n: &Node, effects: bool, copying: &mut bool) -> usize {
+/// Sums `count` over the keys and over the steps of pairs where a key counts or holds a hidden object.
+/// Each step uses its own visibility. After the sum exceeds the limit, `all_keys` keeps visiting keys
+/// to record their resources.
+fn with_steps(keys: &[Arc<Node>], spec: &BlendSpec, all_keys: bool, mut count: impl FnMut(&Node) -> usize) -> usize {
+    let limit = super::made::limit();
+    let mut sum = 0usize;
+    let mut stepped = Vec::with_capacity(keys.len());
+    for key in keys {
+        let copies = count(key);
+        sum = sum.saturating_add(copies);
+        if sum > limit && !all_keys {
+            return sum;
+        }
+        stepped.push(copies > 0 || holds(key, &|n| !n.visible));
+    }
+    if sum > limit {
+        return sum;
+    }
+    let steps = super::with_blend(false, || blend_steps_sum(keys, spec, |i| stepped[i] || stepped[i + 1], limit.saturating_sub(sum), count));
+    sum.saturating_add(steps)
+}
+
+/// Counts objects in `n`, including all blend steps, Repeat instances, and, with `effects`, copies from
+/// effects on objects, fills and strokes. Records whether the outline uses a counted effect that copies
+/// or a Repeat with more than one instance. The count can stop above the object limit. Repeats are laid
+/// out without a document, as in [`crate::clip_outline`].
+fn objects_drawn(n: &Node, effects: bool, most: usize, copying: &mut bool) -> usize {
     let made = |list: &[Effect]| if effects { geometry_copies(list) } else { 1 };
     let copies = n.appearance.items.iter().map(|item| made(item_effects(item)) - 1);
     let rows = copies.fold(1, usize::saturating_add);
     let own = made(&n.appearance.effects);
-    *copying |= rows > 1 || own > 1;
-    let members = outline_members(n).fold(rows, |sum, c| sum.saturating_add(objects_drawn(c, effects, copying)));
     let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(None) } else { 1 };
-    *copying |= repeated > 1 && repeats(n);
+    *copying |= rows > 1 || own > 1 || repeated > 1 && repeats(n);
+    let mut members = rows;
+    for child in outline_members(n) {
+        if members > most && (!effects || *copying) {
+            break;
+        }
+        members = members.saturating_add(objects_drawn(child, effects, most.saturating_sub(members), copying));
+    }
+    let steps = match &n.kind {
+        // The steps show the hidden members of keys that blend member by member.
+        NodeKind::Blend { children, spec } => {
+            let room = most.saturating_sub(members);
+            let steps =
+                if members > most { 0 } else { blend_steps_sum(children, spec, |_| true, room, |step| objects_drawn(step, effects, room, copying)) };
+            // Steps can reveal copying that was hidden in the keys.
+            if effects && !*copying && (members > most || steps > room) && clip_makes_copies(n) {
+                blend_steps_sum(
+                    children,
+                    spec,
+                    |_| true,
+                    0,
+                    |step| {
+                        objects_drawn(step, effects, 0, copying);
+                        usize::from(*copying)
+                    },
+                );
+            }
+            steps
+        }
+        _ => 0,
+    };
+    let members = members.saturating_add(steps);
     members.saturating_mul(repeated).saturating_mul(own)
 }
 
@@ -619,10 +757,20 @@ fn repeated_objects(n: &Node) -> usize {
         match r.instances(None) {
             0 => return 0,
             1 => {}
-            _ => return objects_drawn(n, false, &mut false),
+            _ => return objects_drawn(n, false, super::made::limit(), &mut false),
         }
     }
-    outline_members(n).fold(0, |sum, c| sum.saturating_add(repeated_objects(c)))
+    if let NodeKind::Blend { children, spec } = &n.kind {
+        return with_steps(children, spec, false, repeated_objects);
+    }
+    let mut sum = 0usize;
+    for child in outline_members(n) {
+        sum = sum.saturating_add(repeated_objects(child));
+        if sum > super::made::limit() {
+            break;
+        }
+    }
+    sum
 }
 
 /// The members of clipping path `n` that shape its outline.

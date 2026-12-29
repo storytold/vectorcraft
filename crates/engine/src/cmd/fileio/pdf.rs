@@ -332,7 +332,8 @@ pub const EDITING_NEEDS_THE_ARTBOARDS: &str =
 /// Editing on, the notes end with [`EDITING_NEEDS_THE_ARTBOARDS`]. `None` when `p` asks for the
 /// artboards.
 pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Option<(Vec<u8>, Vec<Note>)>> {
-    let Some((art, mut q)) = art_page(cmd, doc, p)? else { return Ok(None) };
+    let (page, opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| art_page(cmd, doc, p));
+    let Some((art, mut q)) = page? else { return Ok(None) };
     let left_out = settings(cmd, &q)?.preserve_editing;
     if left_out && let Some(o) = q.as_object_mut() {
         o.insert("preserveEditing".into(), json!(false));
@@ -340,6 +341,9 @@ pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBa
     let (bytes, mut notes) = encode_with_base(cmd, &art, &q, base)?;
     // The page is the art's bounds, so every object at its edge would count.
     notes.retain(|n| !is_short_of_bleed(&n.text));
+    if let Some(warning) = opened_clips {
+        super::encode::add_note(&mut notes, Note::loss(warning));
+    }
     if left_out {
         notes.push(Note::setting(EDITING_NEEDS_THE_ARTBOARDS));
     }
