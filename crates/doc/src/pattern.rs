@@ -6983,25 +6983,53 @@ mod tests {
         let once = used(&alone);
         assert!(once >= 20_000, "{once} for 20,000 points");
 
-        for (what, repeat) in [("a Template", template_of(&turned, 10.0, 10.0)), ("a hex grid", hex_repeater(turned.clone(), 0.0))] {
-            // The reach measures no copies here, so its work is that of the layout.
-            let reach = |_: &[Arc<Node>], m: Affine| Some(m.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0)));
+        let limited_to = |work| {
             let symbols = boxes();
-            assert!(repeat.charged_copy_reach(&symbols, reach).is_some(), "{what}");
-            assert!(used(&symbols) >= once, "{what}: {} for the layout, {once} for the art", used(&symbols));
-            let limited = boxes();
-            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - once / 2).unwrap();
-            assert_eq!(repeat.charged_copy_reach(&limited, reach), None, "{what}");
+            symbols.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - work).unwrap();
+            symbols
+        };
+        for angle in [0.0, 30.0] {
+            let mut template = template_of(&turned, 10.0, 10.0);
+            let RepeatKind::Repeater(grid) = &mut template.kind else { panic!("expected a Repeater") };
+            grid.angle = angle;
+            for (layout, repeat) in [("Template", template), ("hex grid", hex_repeater(turned.clone(), angle))] {
+                let what = format!("{layout} at {angle} degrees");
+                // The reach measures no copies here, so its work is that of the layout.
+                let reach = |_: &[Arc<Node>], m: Affine| Some(m.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0)));
+                let symbols = boxes();
+                assert!(repeat.charged_copy_reach(&symbols, reach).is_some(), "{what}");
+                assert!(used(&symbols) >= once, "{what}: {} for the layout, {once} for the art", used(&symbols));
 
-            // The bounds place the art to lay the copies out and again to measure them.
-            let symbols = boxes();
-            let bounds = repeat.bounds_in_frame(&symbols, Affine::IDENTITY, false).unwrap();
-            assert!(used(&symbols) >= 2 * once, "{what}: {} for the bounds, {once} for the art", used(&symbols));
-            let limited = boxes();
-            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - once / 2).unwrap();
-            let estimate = repeat.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
-            assert!(limited.geometric_work_limit_hit(), "{what}");
-            assert!(estimate.inflate(1e-9, 1e-9).contains_rect(bounds), "{what}: {estimate:?} does not hold {bounds:?}");
+                let symbols = boxes();
+                let bounds = repeat.bounds_in_frame(&symbols, Affine::IDENTITY, false).unwrap();
+                assert!(!symbols.geometric_work_limit_hit(), "{what}");
+                if angle == 0.0 {
+                    // The bounds place the art to lay the copies out and again to measure them.
+                    assert!(used(&symbols) >= 2 * once, "{what}: {} for the bounds, {once} for the art", used(&symbols));
+                }
+
+                let assert_estimate = |work| {
+                    assert_eq!(repeat.charged_copy_reach(&limited_to(work), reach), None, "{what}");
+                    let limited = limited_to(work);
+                    let estimate = repeat.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
+                    assert!(limited.geometric_work_limit_hit(), "{what}");
+                    assert!(estimate.inflate(1e-9, 1e-9).contains_rect(bounds), "{what}: {estimate:?} does not hold {bounds:?}");
+                };
+                assert_estimate(once / 2);
+
+                if angle != 0.0 && !repeat.template_layout() {
+                    // The first fit finishes in document axes. The fit in grid axes needs a new measurement.
+                    let limited = limited_to(once);
+                    let layout = limited.own_layout_boxes();
+                    let count = NestedCount::new(None).with_template_symbols(Some(&layout)).taking_work_from(Some(&limited));
+                    let (source, interrupted) = repeat.budget_source_bounds(&count);
+                    assert!(source.is_some() && !interrupted && !limited.geometric_work_limit_hit(), "{what}");
+                    let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("expected a Repeater") };
+                    assert_eq!(repeat.source_in_frame(grid, source, &count), Err(()), "{what}");
+                    assert!(limited.geometric_work_limit_hit(), "{what}");
+                    assert_estimate(once);
+                }
+            }
         }
     }
 
