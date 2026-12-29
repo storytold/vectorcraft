@@ -22461,8 +22461,12 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
 (`ui.relinkDialog`) with a Replace menu of these four choices. Its list groups links by their stored path and the file
 they find, if any, and gives each embedded image its own row. Rows with the same name also show the file's folder, or
-its path if the link finds a file with a different name. The list hides paths and folders outside the request's
-automation read roots.
+its path if the link finds a file with a different name. For an embedded image they show its layer and its artboard, if it is
+on one; for one in an opacity mask, the masked object as well; and for one in a symbol, graph design, pattern or brush,
+the name of that definition instead. If that text is the same for another embedded image of the name, both also show their
+positions, except in a definition. Images whose rows would still read the same are numbered from the front (`1/2`,
+`2/2`). When a linked file has the same name, the text of an embedded image starts with `Embedded:`. The list hides
+paths and folders outside the request's automation read roots.
 The web build cannot pick a file to link to, so there Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,
