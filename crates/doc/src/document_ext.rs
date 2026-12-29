@@ -6,7 +6,7 @@ use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
     Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
-    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolRegistration, placed_document,
+    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
 impl Document {
@@ -1119,9 +1119,10 @@ impl PaintedCopy {
 struct PaintedClips(std::collections::HashSet<*const Node>);
 
 impl PaintedClips {
-    /// Those of the instance `inst` of a symbol with the art `art`.
+    /// Collects the clipping paths that `inst` paints in `art`.
     fn of(art: &Node, inst: &Node) -> Self {
-        Self(inst.extras().symbol_overrides.iter().flat_map(|o| painted_clips(art, o)).map(std::ptr::from_ref).collect())
+        let overrides = overrides_by_path(inst);
+        Self(overrides.iter().flat_map(|(path, at)| painted_clips(art, path, at, &overrides)).map(std::ptr::from_ref).collect())
     }
 }
 
@@ -1365,24 +1366,35 @@ fn has_clipping_path(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. })
 }
 
-/// The objects of the symbol art `art` that draw because the instance's override `o` paints along a
-/// clipping path in them: the clipping layers and groups on the way to the path that `o` paints, and
-/// the layer or group that `o` paints, when it is or holds a clipping one. Empty when `o` paints no
-/// clipping path, or gives its paint to a fill or stroke that is hidden or at 0% opacity.
-fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> {
-    let mut clips = vec![];
-    let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
-    if !paints || !crate::symbol_overrides::part(art, &o.path).is_some_and(|n| o.draws_on(n)) {
-        return clips;
+type OverridesByPath<'a> = HashMap<&'a [u32], Vec<&'a SymbolOverride>>;
+
+/// Groups an instance's overrides by target path, preserving their order at each target.
+fn overrides_by_path(inst: &Node) -> OverridesByPath<'_> {
+    let mut paths = OverridesByPath::new();
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.path.len() <= crate::symbol_overrides::MAX_PATH_DEPTH) {
+        paths.entry(&o.path).or_default().push(o);
     }
+    paths
+}
+
+/// Returns the clipping layers and groups along a painted clipping path, or the painted container
+/// that holds clipping paths. A container's opacity override can hide paint on its descendants.
+fn painted_clips<'n>(art: &'n Node, path: &[u32], at: &[&SymbolOverride], overrides: &OverridesByPath<'_>) -> Vec<&'n Node> {
+    let mut clips = vec![];
     let (mut n, mut paints) = (art, false);
-    for &i in &o.path {
+    for (depth, &i) in path.iter().enumerate() {
         let Some(c) = crate::symbol_overrides::part(n, &[i]) else { return vec![] };
+        if overrides.get(&path[..depth]).and_then(|at| SymbolOverride::overridden_opacity(at)) == Some(0.0) {
+            return vec![];
+        }
         if has_clipping_path(n) {
             clips.push(n);
             paints |= n.clipping_path_index() == Some(i as usize);
         }
         n = c;
+    }
+    if !SymbolOverride::draws_with_overrides(n, at) {
+        return vec![];
     }
     if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && holds_clipping_path(n) {
         clips.push(n);
@@ -1391,9 +1403,10 @@ fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> 
     if paints { clips } else { vec![] }
 }
 
-/// Whether the symbol instance `inst` paints along a clipping path of its symbol's art `art`.
+/// Returns whether the symbol instance `inst` paints along a clipping path in `art`.
 fn paints_clips(art: &Node, inst: &Node) -> bool {
-    inst.extras().symbol_overrides.iter().any(|o| !painted_clips(art, o).is_empty())
+    let overrides = overrides_by_path(inst);
+    overrides.iter().any(|(path, at)| !painted_clips(art, path, at, &overrides).is_empty())
 }
 
 impl<'a> crate::SymbolBoxes<'a> {

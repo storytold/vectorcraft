@@ -122,12 +122,36 @@ impl SymbolOverride {
         }
     }
 
-    /// Whether group, layer, path or compound path `n` has a fill or stroke that draws once this
-    /// override's paints are on it: a new paint shows nothing on one that is hidden or at 0% opacity.
-    /// `true` for other objects.
-    pub(crate) fn draws_on(&self, n: &Node) -> bool {
-        !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. })
-            || self.painted(n).appearance.paints_members()
+    /// Returns whether the ordered overrides give `n` paint and leave it drawing at nonzero
+    /// opacity. Groups, layers, paths and compound paths use the resulting appearance.
+    pub(crate) fn draws_with_overrides(n: &Node, overrides: &[&Self]) -> bool {
+        if Self::overridden_opacity(overrides).unwrap_or(n.opacity) <= 0.0
+            || !overrides.iter().any(|o| o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none()))
+        {
+            return false;
+        }
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            let mut ordered = overrides.iter().rev().filter(|o| o.paints());
+            let fill = ordered.clone().find_map(|o| o.fill.as_ref());
+            let stroke = ordered.find_map(|o| o.stroke.as_ref());
+            return [fill, stroke].into_iter().flatten().any(|p| !p.is_none());
+        }
+        let mut shell = Node::group(n.id, vec![]);
+        shell.appearance = n.appearance.clone();
+        shell.opacity = n.opacity;
+        for o in overrides {
+            o.apply(&mut shell, None, None);
+        }
+        shell.appearance.paints_members()
+    }
+
+    /// Returns the last effective opacity override, if any.
+    pub(crate) fn overridden_opacity(overrides: &[&Self]) -> Option<f32> {
+        overrides.iter().rev().filter(|o| o.tint.is_none()).find_map(|o| o.object_opacity())
+    }
+
+    fn object_opacity(&self) -> Option<f32> {
+        self.opacity.filter(|o| o.is_finite()).map(|o| o.clamp(0.0, 1.0))
     }
 
     /// An empty group with the appearance of `n`, an object other than type, as this override paints
@@ -181,8 +205,8 @@ impl SymbolOverride {
                 }
             }
         }
-        if let Some(o) = self.opacity.filter(|o| o.is_finite()) {
-            n.opacity = o.clamp(0.0, 1.0);
+        if let Some(o) = self.object_opacity() {
+            n.opacity = o;
         }
         if let Some(b) = self.blend {
             n.blend = b;
