@@ -363,7 +363,6 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
         row_effects: effects::InstanceEffectTransfer::new(&symbols),
         reaches: RefCell::default(),
         ids_shared: Cell::new(false),
-        step_ids: RefCell::default(),
     };
     let placed = pass.run()?;
     cancel::check()?;
@@ -553,6 +552,21 @@ fn collect_ids(node: &Node, ids: &mut HashSet<NodeId>) {
     }
 }
 
+/// Mark the type and the objects with Crop Marks in `node` and its opacity masks that live objects made
+/// with the id 0, before they get ids of their own: the marks that their copies carry stay marks that are
+/// not told apart, as on the canvas ([`vectorcraft_doc::NodeExtras::untold_marks`]).
+fn keep_marks_untold(node: &mut Node) {
+    if node.id == NodeId(0) && (matches!(node.kind, NodeKind::Text(_)) || effects::has_crop_marks(node)) {
+        node.extras_mut().untold_marks = true;
+    }
+    if let Some(mask) = node.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        keep_marks_untold(Arc::make_mut(&mut mask.art));
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        keep_marks_untold(Arc::make_mut(child));
+    }
+}
+
 /// The objects that get new ids: those with one of these ids, or all of them for `None`.
 type Renewed<'a> = Option<&'a HashSet<NodeId>>;
 
@@ -582,8 +596,6 @@ struct CharacterOutlines<'a> {
     reaches: RefCell<ReachCache<'a>>,
     /// Outlines in the group being painted have kept the ids that their pieces share.
     ids_shared: Cell<bool>,
-    /// The ids given to the steps of blends, whose type carries no marks, as on the canvas.
-    step_ids: RefCell<HashSet<NodeId>>,
 }
 
 impl<'a> CharacterOutlines<'a> {
@@ -726,11 +738,8 @@ impl<'a> CharacterOutlines<'a> {
         }
         if matches!(node.kind, NodeKind::Blend { .. }) {
             let Some(mut art) = self.expand_character_blend(node, depth, 0)? else { return Ok(()) };
-            let (mut keys, mut steps) = (HashSet::new(), HashSet::new());
-            collect_ids(&art, &mut keys);
+            keep_marks_untold(&mut art);
             super::live::fix_ids(placed, &mut art);
-            collect_ids(&art, &mut steps);
-            self.step_ids.borrow_mut().extend(steps.difference(&keys));
             *node = Arc::new(art);
         }
         if !paints_own(node, around) {
@@ -769,7 +778,7 @@ impl<'a> CharacterOutlines<'a> {
         {
             // The envelope maps from the bounds of the art that replaces its contents, so that art is on its plane.
             let Surroundings { in_envelope, in_repeat, no_marks, frames, .. } = around;
-            let no_marks = no_marks || in_repeat || (matches!(node.kind, NodeKind::Text(_)) && self.step_ids.borrow().contains(&node.id));
+            let no_marks = no_marks || in_repeat || (matches!(node.kind, NodeKind::Text(_)) && node.extras().untold_marks);
             let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope, frames, no_marks };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
@@ -781,8 +790,9 @@ impl<'a> CharacterOutlines<'a> {
             if keeps_ids {
                 self.ids_shared.set(true);
             } else {
-                let settled = self.settled(node, None, true)?;
-                *node = Arc::new(placed.reid(settled.as_ref().unwrap_or(node)));
+                let mut settled = self.settled(node, None, true)?.unwrap_or_else(|| Node::clone(node));
+                keep_marks_untold(&mut settled);
+                *node = Arc::new(placed.reid(&settled));
             }
         } else if node.children().is_some() {
             self.replace_children(Arc::make_mut(node), placed, depth - 1, around)?;
@@ -792,8 +802,10 @@ impl<'a> CharacterOutlines<'a> {
 
     /// Paint the groups whose pieces are told by shared ids before the outlines get ids of their own.
     fn paint_groups_of_shared_ids(&self, node: &mut Arc<Node>) -> Result<()> {
-        let reserve = |nodes| self.charge(nodes).is_ok();
-        if effects::paint_groups_of_shared_ids(Some(self.doc), node, &reserve) { Ok(()) } else { Err(self.row_effect_error()) }
+        let mut left = self.remaining.get();
+        let painted = effects::paint_groups_of_shared_ids(Some(self.doc), node, &mut left);
+        self.remaining.set(left);
+        if painted { Ok(()) } else { Err(self.row_effect_error()) }
     }
 
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, around: Surroundings) -> Result<()> {
@@ -854,6 +866,7 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(settled) = self.settled(outlined, Some(&renewed), true)? {
             *outlined = Arc::new(settled);
         }
+        keep_marks_untold(Arc::make_mut(outlined));
         effects::fresh_ids_with(placed, Arc::make_mut(outlined), &mut made.clone(), Some(&made), &mut |_, _| {});
         Ok(())
     }
@@ -865,7 +878,8 @@ impl<'a> CharacterOutlines<'a> {
     /// on a key becomes the group of its keys and steps. In other blends, the opacity masks alone are
     /// settled: the steps copy those with their ids, and `own_ids` is off for the keys. The objects in a
     /// repeat and the masks in it all draw with id 0. Hidden objects and disabled masks are left as they
-    /// are, except a hidden part of a compound path or a hidden clipping path, which gives a shape.
+    /// are, except a hidden part of a compound path or a hidden clipping path, which gives a shape, and the
+    /// hidden objects in the keys of a blend, whose steps show them.
     fn settled(&self, node: &Node, renewed: Renewed<'_>, own_ids: bool) -> Result<Option<Node>> {
         let mut out = (own_ids && takes_other_shares(node, renewed)).then(|| {
             let mut own = node.clone();
@@ -893,7 +907,7 @@ impl<'a> CharacterOutlines<'a> {
         let clip = source.clipping_path_index();
         let mut members = vec![];
         for (i, child) in source.children().into_iter().flatten().enumerate() {
-            if (shapes || child.visible || clip == Some(i))
+            if (shapes || !own_ids || child.visible || clip == Some(i))
                 && let Some(child) = self.settled(child, renewed, own_ids)?
             {
                 members.push((i, child));
@@ -1014,6 +1028,9 @@ impl<'a> CharacterOutlines<'a> {
             let mut art = super::flatten::carry(self.doc, node, art, false);
             art.knockout = Knockout::Off;
             art.visible = node.visible;
+            if node.extras().untold_marks {
+                art.extras_mut().untold_marks = true;
+            }
             if let Some(projection) = projection.filter(|_| flat) {
                 art.extras_mut().flat_of = Some(Box::new(projection));
             }

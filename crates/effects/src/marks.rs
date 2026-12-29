@@ -61,10 +61,10 @@ fn outer_marks(n: &Node) -> Option<(usize, usize)> {
     (at >= from).then_some((at, from))
 }
 
-/// The marks that the effect of `n` at `at` draws around `bounds`, with the id of `n`.
-fn marks_around(n: &Node, at: usize, bounds: Rect) -> Node {
+/// The marks that the effect of `n` at `at` draws around `bounds`, with the id `id`.
+fn marks_around(n: &Node, at: usize, bounds: Rect, id: NodeId) -> Node {
     let style = n.appearance.effects.get(at).and_then(|e| e.params.get("style")?.as_str().and_then(MarkStyle::parse)).unwrap_or_default();
-    TrimMarks::of(style).group(bounds, &mut || n.id)
+    TrimMarks::of(style).group(bounds, &mut || id)
 }
 
 /// The visual bounds of `art`, symbol instances measured by their art in `doc`.
@@ -87,8 +87,9 @@ pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
 /// type, and of a group or layer holding type, whose shapes no effect changes go around the type's
 /// own box, such as its area frame, as they do when it has no copies. A painted type path whose own
 /// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]). The marks
-/// have the id of `source`, and `piece` is left without Crop Marks effects. `None` when there are no
-/// such marks or nothing to go around.
+/// have the id of `source`, or the id 0 when they are not told apart
+/// ([`vectorcraft_doc::NodeExtras::untold_marks`]), and `piece` is left without Crop Marks effects.
+/// `None` when there are no such marks or nothing to go around.
 pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
@@ -98,7 +99,8 @@ pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut N
         // The piece as each copy draws it.
         art_bounds(doc, &without_carried_marks(piece))
     };
-    Some(marks_around(source, at, bounds?))
+    let id = if source.extras().untold_marks { NodeId(0) } else { source.id };
+    Some(marks_around(source, at, bounds?, id))
 }
 
 /// Draw the painted type paths in `piece`, the art of `source` that a Transform effect is about to
@@ -411,7 +413,7 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let art = uncounted(|| if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() });
         art?.visual_bounds_with(&symbols)
     });
-    let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, n))?);
+    let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, n))?, n.id);
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.name = object.name.take();
@@ -470,6 +472,26 @@ mod tests {
         let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
         assert_eq!([art.visible, object.visible, marks.visible], [false, true, true]);
         assert_eq!([art.locked, object.locked, marks.locked], [true, false, false]);
+    }
+
+    /// The copies of an object that a live object made without an id carry marks that are not told apart,
+    /// also under the id that print gives the object.
+    #[test]
+    fn copies_of_an_object_with_untold_marks_are_no_marked_copies() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for (id, untold, told) in [(7, false, 2), (0, false, 0), (7, true, 0)] {
+            let mut n = Node::group(NodeId(id), vec![Arc::new(square.clone())]);
+            n.appearance.effects = vec![effect(CROP_MARKS, json!({})), effect("distort.transform", json!({"moveH": 200, "copies": 1}))];
+            n.extras_mut().untold_marks = untold;
+            let art = crate::evaluate_container(None, &n).unwrap();
+            let (mut marks, mut copies) = (0, 0);
+            art.walk(&mut |c| {
+                marks += usize::from(c.name.as_deref() == Some(TrimMarks::GROUP_NAME));
+                copies += usize::from(is_marked_copy(c));
+            });
+            assert_eq!((marks, copies), (2, told), "id {id}, untold: {untold}");
+        }
     }
 
     #[test]
