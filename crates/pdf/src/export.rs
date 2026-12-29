@@ -62,7 +62,7 @@ pub(crate) use nodes::{
     MEASURES, OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
-pub(crate) use paint::{GRADIENTS_KNOCK_OUT, INK_COVERAGE, PDFA_KNOCKS_OUT};
+pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, GRADIENTS_KNOCK_OUT, INK_COVERAGE, PDFA_KNOCKS_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer};
