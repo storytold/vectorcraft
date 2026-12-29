@@ -1428,8 +1428,8 @@ fn harmony(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     check_numbers(p, &["steps", "amount"], C)?;
     let mut opts = GuideOptions::default();
-    if let Some(n) = p.get("steps").and_then(Value::as_u64) {
-        opts.steps = n.min(u32::MAX as u64) as u32;
+    if let Some(n) = super::recorded_index(p, "steps", C)? {
+        opts.steps = u32::try_from(n).unwrap_or(u32::MAX);
     }
     if let Some(v) = text_param(p, "variation", C)? {
         opts.variation = harmony::parse_variation(v).ok_or_else(|| bad(C, format!("unknown variation `{v}` (tintsShades|warmCool|vividMuted)")))?;
