@@ -1007,6 +1007,53 @@ fn the_file_of_an_image_left_out_is_skipped_before_its_procedures_are_called() {
     assert_blue_square_alone(&r, "a file and procedures");
 }
 
+/// An image whose first filter reads its data to the end before a later one fails leaves the program
+/// past that data: the first filter isn't run again over what follows, which `SubFileDecode` would
+/// read to the end of the file. When the first filter itself fails, its data is still skipped if the
+/// image is left out, and an error the program catches leaves nothing to read in the filtered file.
+/// The reader holds 12 MiB here, which the rows read of the image fit in, and the data that is too
+/// large decompresses to twice that.
+#[test]
+fn the_art_after_an_image_whose_filters_fail_is_read() {
+    const LIMIT: usize = 12 << 20;
+    let after = "0 0 1 setrgbcolor 10 10 80 80 rectfill";
+    let source = "currentfile 0 (%%EndData) /SubFileDecode filter";
+    // An image of 10000 × 10000 one-bit samples is read at a lower resolution.
+    let left_out = |filters: &str| {
+        let mut program = format!("10000 10000 1 [1 0 0 1 0 0] {filters} image\n").into_bytes();
+        program.extend(crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
+        program.extend(format!("%%EndData\n{after}").as_bytes());
+        program
+    };
+    // An image whose error the program catches, with `data` after it. The program then paints only when
+    // the file the image was read from is at its end.
+    let caught = |filters: &str, data: &str| {
+        format!(
+            "/F {filters} def {{ 10000 10000 1 [1 0 0 1 0 0] F image }} stopped\n\
+             {data}{{ F read {{ pop }} {{ {after} }} ifelse }} if"
+        )
+        .into_bytes()
+    };
+    let predicted = left_out(&format!("{source} << /Predictor 15 /Columns 10000 >> /FlateDecode filter"));
+    let hex: String = predicted.iter().map(|b| format!("{b:02x}")).collect();
+    for (what, program, too_large) in [
+        ("decoded whole", predicted, true),
+        ("from a file being run", format!("<{hex}> /ReusableStreamDecode filter cvx exec").into_bytes(), true),
+        ("decoded a row at a time", left_out(&format!("{source} /FlateDecode filter /FlateDecode filter")), true),
+        ("the first filter past the limit", left_out("currentfile /FlateDecode filter /FlateDecode filter"), true),
+        ("damaged data", caught(&format!("{source} /FlateDecode filter /FlateDecode filter"), "not compressed%%EndData\n"), false),
+        // The braces after the image are no hexadecimal digits.
+        ("no data for the first filter", caught("currentfile /ASCIIHexDecode filter /FlateDecode filter", ""), false),
+    ] {
+        let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
+        file.extend(program);
+        file.extend(b"\nshowpage\n%%EOF\n");
+        let r = crate::import::data::with_data_limit(LIMIT, || import(&file)).unwrap();
+        assert_eq!(r.warnings.iter().any(|w| w.contains(crate::import::data::TOO_LARGE)), too_large, "{what}: {:?}", r.warnings);
+        assert_blue_square_alone(&r, what);
+    }
+}
+
 /// The samples made from interleaved data count against the memory budget besides the data they
 /// are split from, while both are held.
 #[test]
