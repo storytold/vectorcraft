@@ -1351,7 +1351,7 @@ fn retracked(t: &TextObject, laid: &vectorcraft_text::TextLayout, dx: &[f64]) ->
 
 /// Read an EMF or WMF file.
 pub(crate) fn import(source: Source<'_>) -> Result<Imported, ReadError> {
-    let mut file = crate::source::Metafile::new(source)?;
+    let mut file = crate::source::Metafile::new(source, chunks(source))?;
     let wire_kind = file.sniff().ok_or_else(|| "not an EMF or WMF file".to_string())?;
     let kind = match wire_kind {
         craft_metafile::Kind::Emf => Kind::Emf,

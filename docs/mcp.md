@@ -23065,7 +23065,7 @@ unit to the host's, as a symbol named after the reference; its layers, linetypes
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
-drawing, are not followed. There is no limit on the number of referenced drawings while there is free memory. A DWG still has an 8 GiB size limit.
+drawing, are not followed. There is no limit on the number of referenced drawings while there is free memory.
 Aliases share a read when they name the same version of a file. The entities of a large drawing are read again in batches for each alias. With less than about 2.5 GiB free, the next
 file can have what remains of 256 MiB for all of them, or one eighth of the free memory after reserving 512 MiB where that is more. The references of a drawing that is referenced again
 are followed again, up to 64 drawings and 256 lookups for the imported drawing and for each referenced file read; the rest are left out with a warning.
@@ -23109,11 +23109,11 @@ same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 6
 Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates (`.dwt`, format `dwt`) too, except
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
-a damaged file stops that copy, not the app; it gives up after 30 minutes. A drawing's DXF can take 8 GiB for
-each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused when it does not fit in the free memory, and one over 8 GiB is always refused. A DXF over 64 MiB goes to a temporary file, and the
+a damaged file stops that copy, not the app; it gives up after 30 minutes for each 512 MiB of the DWG. A drawing's DXF can take 8 GiB for
+each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused when it does not fit in the free memory. A DWG of any size with a section of more than 1 GiB unpacked, such as its objects, is refused too. A DXF over 64 MiB goes to a temporary file, and the
 conversion stops with an error when the disk of the temporary files has no room for it. Export to DWG refuses a DXF past the limit the free
-memory gives: a sixteenth of it, with the memory the program holds counted as free too, from 1 GiB to 8 GiB (1 GiB in
-32-bit builds). For export the free memory is read on Linux only, and on other systems the limit is 1 GiB. On every system the
+memory gives: a sixteenth of it, with the memory the program holds counted as free too, and at least 1 GiB (1 GiB in
+32-bit builds). For export the free memory is read on Linux, macOS and Windows, and on other systems the limit is 1 GiB. An exported DWG can take up to 2 GiB. On every system the
 environment variable `CADCRAFT_MEMORY_GB`, when set to a positive number, is the free memory in gigabytes to use for
 export, which then adds nothing for the memory the program holds. What the conversion skips (objects of types it can't
 read) is listed in `warnings`; the fills and
@@ -24020,7 +24020,9 @@ picture" once for all such images.
 An import of an EMF, WMF, PICT or CGM file makes up to 1,048,576 objects for each 4 MB of the file, and reads up to
 16,777,216 pixels of brush tiles into patterns for each 4 MB. It leaves out the objects past the limit with a warning,
 and fills with a tile's average color past the limit of pixels. In the web app these limits hold for the whole file. The
-readers of these formats also have limits on what one file may hold, and a warning says when a file reached one. A file
+readers of these formats also have limits on what they read, such as the number of records, and a warning says when a
+file reached one. These limits hold for each 4 MB too, and for the whole file in the web app and where the free memory
+can't be read. A file
 that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
 a file of up to 64 MB in memory and reads a larger one from disk in parts. It reads a PICT file whole if its first
 bytes look like a FreeHand drawing. These limits are VectorCraft's own.
@@ -25581,14 +25583,13 @@ Their `warnings`, and those of `links.replaceEmbedded`, say when only the previe
 
 Affinity documents (`.af`, `.afdesign`, `.afphoto`, `.afpub`) open and place as editable art. These limits hold for each
 64 MB of the file. Each part allows 1 GB of unpacked data, with up to 256 MB in one entry, and 2 GB of layer pixels.
-The work of color and gradient overlays and the objects and pixels copied from master pages also have limits per part.
-The importer keeps 512 MB free before counting how many parts fit at 3 GB each. A file gets the limits of at least
+Each part also allows 500,000 layers, 16,777,216 characters of text, 262,144 table cells, and 16,777,216 decoded values
+in one document stream. An embedded document has its own stream. The work of color and gradient overlays and the objects and pixels copied from master pages also have limits per part.
+The importer keeps 512 MB free before counting how many parts fit at 4 GB each. A file gets the limits of at least
 one part. When the document is then refused for its size, the reason given with its embedded preview or in the error
 names the free memory. A document that opens without some of its art has a warning. A file that opens only as its
 embedded preview can't be placed. An import that runs out of memory fails with an error. Where free memory can't be
-read, and in the web app, the limits hold for the whole file. The whole file can contain at most 500,000 layers,
-16,777,216 characters of text and 262,144 table cells. Each document stream has a limit of 16,777,216 decoded values.
-An embedded document has its own stream and decoded-value limit.
+read, and in the web app, the limits hold for the whole file.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/poster.psd","options":{"ppi":300,"maxEditability":true}}}

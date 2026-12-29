@@ -20,17 +20,14 @@ pub struct Imported {
 }
 
 /// The art of the Affinity document `file`, which is named `name`, or its preview when only that reads.
-/// The parts of the file that neither uses are not read. The reader limits `max_entry`, `max_total`, and
-/// `max_pixel_bytes` grow with the number of 64 MB chunks that fit in free memory, as do the limits on
-/// overlays and master pages. The other reader limits keep their values for a file of any size. When memory
-/// runs out, the import gives the preview if that reads, and otherwise an error.
+/// The parts of the file that neither uses are not read. The limits of the reader hold for each 64 MB of the
+/// file that the free memory has room for, as do the limits on overlays and master pages
+/// ([`Portion::limits`]). When the memory runs out, the import is an error, also when the file has a preview.
 pub fn import(name: &str, file: Source<'_>) -> Result<Imported> {
     import_in_chunks(name, file, Limits::default(), CHUNK_BYTES, Portion::memory_check)
 }
 
-/// This imports the document using the reader limits in `one` as the starting values. The limits `max_entry`,
-/// `max_total`, and `max_pixel_bytes` grow with the number of `chunk_bytes` chunks that fit in free memory.
-/// The other reader limits keep their values from `one` for a file of any size.
+/// [`import`] with the reader limits in `one` for each `chunk_bytes` of the file.
 fn import_in_chunks(
     name: &str,
     file: Source<'_>,
@@ -147,7 +144,7 @@ mod chunk_tests {
     use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
     /// Free memory for the limits of two chunks.
-    const ROOM: u64 = SPARE_MEMORY + (6 << 30);
+    const ROOM: u64 = SPARE_MEMORY + (8 << 30);
 
     /// A document of `count` pixel layers of 16 × 16 white pixels, for which it stores no tiles, and the
     /// bytes its layers unpack to.
@@ -208,6 +205,33 @@ mod chunk_tests {
                 .map(|i| i.preview_only)
                 .map_err(|e| e.to_string());
             assert!(whole.as_ref().is_err_and(|e| e.contains("too large") && !e.contains(LOWERED)), "{whole:?}");
+        }
+    }
+
+    /// The counts of a document are limited for each chunk too. A document past the limits of one chunk names the
+    /// free memory when that lowered them.
+    #[test]
+    fn the_counts_of_a_document_are_limited_for_each_chunk() {
+        type With = fn(usize) -> Limits;
+        let limits: [(&str, With); 5] = [
+            ("names", |max_record_name_bytes| Limits { max_record_name_bytes, ..Limits::default() }),
+            ("objects", |max_objects| Limits { max_objects, ..Limits::default() }),
+            ("values", |max_values| Limits { max_values, ..Limits::default() }),
+            ("layers", |max_layers| Limits { max_layers, ..Limits::default() }),
+            ("work", |max_work| Limits { max_work, ..Limits::default() }),
+        ];
+        let (file, _) = flat_layers(5, None);
+        let whole = Ok((5, vec![]));
+        for (name, with) in limits {
+            // The least limit that the document opens whole with.
+            let needed = (2..10_000).find(|&most| in_halves(&file, with(most), SPARE_MEMORY) == whole).unwrap();
+            let one = with(needed - 1);
+            assert_eq!(in_halves(&file, one, ROOM), whole, "{name}");
+            let lowered = match in_halves(&file, one, SPARE_MEMORY) {
+                Ok((_, warnings)) => warnings.iter().any(|w| w == LITTLE_MEMORY),
+                Err(e) => e.contains(LOWERED),
+            };
+            assert!(lowered, "{name}");
         }
     }
 
