@@ -141,6 +141,71 @@ fn rotating_a_copy_of_an_older_envelope_in_a_turned_key_keeps_the_drawn_corners(
     assert_eq!(kinds[0], kinds[1]);
 }
 
+/// Corners that an older envelope has saved stay on their anchors when its turned key is rotated.
+#[test]
+fn an_older_envelope_in_a_turned_key_keeps_its_saved_corners() {
+    let mut s = session();
+    let (e, _) = older_key(&mut s);
+    // The corners of the stored box from the opposite one on, which no turn of the key gives.
+    let saved = [3, 4, 0, 2];
+    let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
+    let NodeKind::Envelope { kind, .. } = &mut n.kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { corners, .. } = &mut **kind else { panic!("expected a top object envelope") };
+    *corners = Some(saved);
+    let (was, before) = (outline_frame(&s, e), contents(&s, e, &CONTENTS));
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let turn = outline_frame(&s, e) * was.inverse();
+    let want: Vec<Point> = before.iter().map(|p| turn * *p).collect();
+    assert_at(&contents(&s, e, &CONTENTS), &want, "the contents");
+    let NodeKind::Envelope { kind, .. } = stored(&s, e).kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { corners, .. } = *kind else { panic!("expected a top object envelope") };
+    assert_eq!(corners, Some(saved));
+}
+
+/// Puppet Warp starts the axes of an older envelope where its turned key is drawn, from the rest shape
+/// or not. The rest shape keeps none, and neither does the envelope with its pins put back.
+#[test]
+fn a_puppet_warp_starts_an_older_envelopes_axes_and_keeps_its_rest_shape() {
+    let warp = |rest: bool, to: [f64; 2]| json!({"pins": [[225, 250], [275, 250]], "moved": [[225, 250], to], "rest": rest});
+    for rest in [true, false] {
+        let mut s = session();
+        let (e, _) = older_key(&mut s);
+        let before = stored(&s, e);
+        let run = |s: &mut Session, mut params: Value| {
+            params["id"] = json!(e.0);
+            s.execute("object.puppetWarp", &params).unwrap();
+        };
+        run(&mut s, warp(rest, [275.0, 250.0]));
+        assert!(!has_corner_axes(&stored(&s, e)), "pins at rest");
+        run(&mut s, warp(rest, [265.0, 275.0]));
+        assert!(has_corner_axes(&stored(&s, e)), "from rest: {rest}");
+        if rest {
+            assert_eq!(*s.doc().unwrap().doc.puppet.as_ref().unwrap().rest[0], before);
+            run(&mut s, warp(rest, [275.0, 250.0]));
+            assert!(!has_corner_axes(&stored(&s, e)), "the pins are back");
+        }
+    }
+}
+
+/// A warp by points leaves the mask of a group alone, and an edit of the whole group takes it along.
+#[test]
+fn only_an_edit_that_moves_a_mask_starts_the_axes_in_it() {
+    let mut s = session();
+    let (e, blend) = older_key(&mut s);
+    let art = rect(&mut s, (250.0, 250.0), (20.0, 20.0));
+    let mut group = Node::new(NodeId(100), NodeKind::Group { children: vec![Arc::new(stored(&s, art))], clip: false });
+    group.extras_mut().mask = Some(Box::new(OpacityMask::new(stored(&s, blend), true)));
+    let masked = |n: &Node| {
+        let mask = n.extras().mask.clone().unwrap();
+        has_corner_axes(mask.art.children().unwrap().iter().find(|n| n.id == e).unwrap())
+    };
+    vectorcraft_tools::distort::start_warp_corner_axes(&mut group, Affine::IDENTITY, None);
+    assert!(!masked(&group));
+    group.start_corner_axes(Affine::IDENTITY, None);
+    assert!(masked(&group));
+}
+
 /// Attaching an older envelope in a turned key to a perspective plane starts its axes.
 #[test]
 fn attaching_an_older_envelope_in_a_turned_key_starts_its_axes() {

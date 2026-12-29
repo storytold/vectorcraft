@@ -543,6 +543,21 @@ mod tests {
         assert!(geom.start.distance(Point::new(0.0, 6.0)) < 1e-9 && geom.end.distance(Point::new(20.0, 6.0)) < 1e-9, "{geom:?}");
     }
 
+    /// A projection that is not finite, or whose denominator is zero everywhere, leaves the node as it is.
+    #[test]
+    fn an_unusable_projection_is_refused() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let node = Node::path(NodeId(1), square, Appearance::default_art());
+        let with_last_row = |row| Homography([[1.0, 0.0, 5.0], [0.0, 1.0, 0.0], row]);
+        for row in [[0.0, 0.0, 0.0], [0.0, 0.0, f64::NAN], [f64::INFINITY, 0.0, 1.0]] {
+            let mut n = node.clone();
+            assert!(!project_node(&mut n, &with_last_row(row)), "{row:?}");
+            assert_eq!(n, node, "{row:?}");
+            assert_eq!(affine_of(&with_last_row(row)), None, "{row:?}");
+        }
+        assert_eq!(affine_of(&with_last_row([0.0, 0.0, 1.0])), Some(Affine::translate((5.0, 0.0))));
+    }
+
     #[test]
     fn affine_near_recovers_affine_maps() {
         let a = Affine::new([2.0, 0.5, -0.3, 1.5, 10.0, -4.0]);

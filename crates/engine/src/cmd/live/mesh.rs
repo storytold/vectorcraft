@@ -1184,7 +1184,12 @@ pub(super) fn contents_edited(cmd: &str) -> EngineError {
 /// The axes along the page where blends draw envelope `id` of `d`, in which the corners of a top object
 /// without axes of its own are found. `None` for the page's.
 fn drawn_axes(d: &Document, id: NodeId) -> Option<Affine> {
-    live::CornerAxes::along_page(d.corner_placement(id)).frame()
+    axes_drawn_at(Some(&d.corner_placement(id)))
+}
+
+/// [`drawn_axes`] of an envelope with this [`Document::corner_placements`] entry.
+fn axes_drawn_at(placement: Option<&Affine>) -> Option<Affine> {
+    live::CornerAxes::along_page(*placement?).frame()
 }
 
 /// The outline of top object envelope `n`, to edit; refused while its contents are edited. `drawn` are
@@ -1418,12 +1423,12 @@ fn edit_points(
     mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
 ) -> Result<()> {
     // Taken before the first edit, which can turn the other keys of its blend.
-    let drawn: Vec<Option<Affine>> = items.iter().map(|(id, _)| drawn_axes(d, *id)).collect();
-    for ((id, points), drawn) in items.iter().zip(drawn) {
+    let placements = d.corner_placements(items.iter().map(|(id, _)| *id).filter(|_| anchors.is_some()));
+    for (id, points) in items {
         if let Some(anchors) = anchors
             && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
         {
-            edit_anchors(n, drawn, points, cmd, anchors)?;
+            edit_anchors(n, axes_drawn_at(placements.get(id)), points, cmd, anchors)?;
             continue;
         }
         edit_grid(d, *id, cmd, anchors.is_some(), |m| {
@@ -1452,6 +1457,7 @@ fn with_points(
     let envelopes = anchors.is_some();
     let doc = &s.doc()?.doc;
     let mut changes = false;
+    let placements = doc.corner_placements(items.iter().map(|(id, _)| *id).filter(|_| anchors.is_some()));
     for (id, points) in items {
         if let Some(anchors) = anchors
             && let Some(n) = doc.node(*id).filter(|n| is_top_object(n))
@@ -1460,7 +1466,7 @@ fn with_points(
                 return Err(bad(cmd, "the object is hidden or locked"));
             }
             let mut edited = n.clone();
-            edit_anchors(&mut edited, drawn_axes(doc, *id), points, cmd, anchors)?;
+            edit_anchors(&mut edited, axes_drawn_at(placements.get(id)), points, cmd, anchors)?;
             changes |= edited.kind != n.kind;
             continue;
         }

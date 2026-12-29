@@ -75,9 +75,12 @@ impl EnvelopeKind {
     /// Give a top object without corner axes the axes along the page where `placement` draws the envelope
     /// ([`CornerAxes::along_page`]). Stored corners stay; without them, the ones found there are stored.
     /// The axes keep how each side shares out the content through a shear, and find the corners again when
-    /// an edit removes one of their anchors.
+    /// an edit removes one of their anchors. A `placement` with no inverse leaves the kind as it is.
     pub(crate) fn start_axes(&mut self, placement: Affine) {
         let Self::TopObject { path, corners, axes: axes @ None } = self else { return };
+        if !usable_frame(placement) {
+            return;
+        }
         let start = CornerAxes::along_page(placement);
         if corners.is_none() {
             *corners = Coons::top_object_corners(path, None, start.frame());
@@ -96,7 +99,8 @@ impl CornerAxes {
     /// Along the page.
     pub const PAGE: Self = Self([1.0, 0.0, 0.0, 1.0]);
 
-    /// The axes, where an envelope is stored, that `placement` draws along the page.
+    /// The axes, where an envelope is stored, that `placement` draws along the page. [`Self::PAGE`] when
+    /// `placement` has no inverse.
     pub fn along_page(placement: Affine) -> Self {
         Self::PAGE.turned(placement.inverse())
     }

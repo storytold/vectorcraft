@@ -110,7 +110,8 @@ impl Node {
 
 impl Document {
     /// The transform from where object `id` is stored to where blends draw it, when it holds a top object
-    /// envelope without corner axes. The identity for any other object.
+    /// envelope without corner axes and blends draw it turned, mirrored or slanted. The identity for any
+    /// other object, also one that a blend only moves ([`crate::hit::drawn_transform`] gives its transform).
     pub fn corner_placement(&self, id: NodeId) -> Affine {
         self.corner_placements([id]).remove(&id).unwrap_or(Affine::IDENTITY)
     }
