@@ -1289,6 +1289,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
             warnings.push(note);
         }
     }
+    flavours::hide_objects_of_hidden_layers(&mut src);
     let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
         if let Some(error) = nothing_left(C, &warnings) {

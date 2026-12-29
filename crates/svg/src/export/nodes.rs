@@ -715,6 +715,10 @@ const KNOCKOUT_BLENDS: &str = "blend modes inside some knockout groups do not bl
 /// blend: SVG isolates it.
 const MASK_BLENDS: &str = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
 
+/// What SVG loses of an object that it isolates for its opacity, blend mode, clipping path or effects,
+/// when its blend modes can't go on the object itself ([`Writer::with_sole_blend`]).
+const GROUP_BLENDS: &str = "blend modes inside some translucent, clipped or filtered objects do not blend with the art below the object";
+
 /// The blend modes in an object that reach the art below it ([`Writer::blends_in`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct BlendsInside {
@@ -931,6 +935,17 @@ fn shows_searched_art(n: &Node) -> bool {
     shows_symbols(n) || matches!(n.kind, NodeKind::PlacedDocument(_)) || node_appearances(n).flat_map(open_brushed_strokes).next().is_some()
 }
 
+/// Whether `n`, which isn't a group, can hold blend modes that SVG isolates with it: a path that isn't
+/// a guide, a compound path, or type or an instance that shows art by name.
+fn is_leaf_that_blends(n: &Node) -> bool {
+    match n.kind {
+        NodeKind::Path { guide, .. } => !guide,
+        NodeKind::Compound { .. } => true,
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => shows_searched_art(n),
+        _ => false,
+    }
+}
+
 /// The strokes of `look` that draw brush art straight onto the art below. One that is translucent or
 /// has a blend mode draws its brush art in an isolated group.
 fn open_brushed_strokes(look: &vectorcraft_doc::Appearance) -> impl Iterator<Item = &StrokeLayer> {
@@ -950,6 +965,8 @@ struct Lifted {
     /// Whether the group gets the [`MIXES`] attribute: the file has a blend mode inside `node`, and
     /// `node` isn't set to isolate it.
     mixes: bool,
+    /// Whether `blend` was that of a stroke with a brush ([`take_sole_blend`]).
+    brushed: bool,
 }
 
 /// Whether `n` is written as a knockout group, inside a knockout group when `enclosing`: it is one,
@@ -1723,7 +1740,7 @@ impl Writer<'_> {
         }
         // A `<g mask>` isolates what is in it from the art below: the blend mode of the object, or the
         // one that all its paint has, goes on it.
-        let Lifted { node: mut bare, blend, lost, mixes } = self.lifted(n);
+        let Lifted { node: mut bare, blend, lost, mixes, .. } = self.lifted(n);
         if lost && !isolated && !self.over_nothing() {
             self.warn_blends(MASK_BLENDS);
         }
@@ -1763,7 +1780,31 @@ impl Writer<'_> {
         }
         let inside = if brushed { self.blends_in(&without_sole_brush(&node)) } else { self.blends_in(&node) };
         let (lost, mixes) = (!n.isolate && inside.any, !n.isolate && inside.written);
-        Lifted { node, blend, lost, mixes }
+        Lifted { node, blend, lost, mixes, brushed }
+    }
+
+    /// Object `n` with the blend mode that all the paint in it has ([`BlendsInside::sole`]) on `n`
+    /// itself, when SVG isolates `n` and the canvas doesn't: that blend mode then reaches the art below
+    /// in the file too. `None` for other objects, and for one with nothing below it (`isolated`). A
+    /// clipping layer keeps its blend modes inside: import takes a group with one for an object, not a
+    /// layer. So do a knockout group, which has a mark of its own, and the objects in SVG Source.
+    fn with_sole_blend(&self, n: &Node, isolated: bool) -> Option<Node> {
+        let holds = match n.kind {
+            NodeKind::Layer { .. } => n.opacity < 1.0,
+            NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+            _ => false,
+        };
+        let isolates = holds && svg_isolates(n) && n.blend == BlendMode::Normal && !n.isolate && !isolated;
+        if !isolates || self.tiny() || self.opts.editor_markers || self.over_nothing() || n.knocks_out(self.knockout) {
+            return None;
+        }
+        self.blends_in(n).sole?;
+        let Lifted { mut node, blend, brushed, .. } = self.lifted(n);
+        node.blend = blend;
+        // The brush art of a stroke that had the blend mode was isolated in that stroke's own group, and
+        // `n` paints nothing else.
+        node.isolate = brushed && self.blends_in(&node).any;
+        Some(node)
     }
 
     /// The [`MIXES`] attribute and the blend mode of the group that isolates an object, with the
@@ -2064,21 +2105,45 @@ impl Writer<'_> {
         self.knockout && !self.knockout_through
     }
 
-    /// Warns when SVG isolates `n` and the canvas doesn't, and something blends in it that is a
-    /// knockout group, or in a knockout group or an object with an opacity mask in it. An `isolated`
-    /// one has nothing below it ([`Writer::wrapped`]).
+    /// Warns when SVG isolates `n` and the canvas doesn't, and something in it blends with the art
+    /// below: for a knockout group, one in `n` or an object with an opacity mask in `n`, the warning
+    /// names that. An `isolated` one has nothing below it ([`Writer::wrapped`]).
     pub(super) fn warn_lost_blends(&mut self, n: &Node, isolated: bool) {
         // SVG Tiny has no blend modes.
         if isolated || n.isolate || self.hidden || self.tiny() || self.over_nothing() {
             return;
         }
         let (found, isolates) = (self.blends_in(n), svg_isolates(n));
-        if (found.any && written_as_knockout(n, self.knockout)) || (found.knockout && isolates) {
+        let knockout = (found.any && written_as_knockout(n, self.knockout)) || (found.knockout && isolates);
+        let masked = found.masked && isolates;
+        if knockout {
             self.warn_blends(KNOCKOUT_BLENDS);
         }
-        if found.masked && isolates {
+        if masked {
             self.warn_blends(MASK_BLENDS);
         }
+        // The knockout group that `n` is an element of tells what its elements lose
+        // ([`Self::blending_children`]).
+        if found.any && isolates && !knockout && !masked && !self.knockout && self.blends_in_clip(n) {
+            self.warn_blends(GROUP_BLENDS);
+        }
+    }
+
+    /// Whether some of the blend modes in `n`, which has some and which SVG isolates, are in the group
+    /// that isolates it. The stroke and the background of a clipping path are written beside the
+    /// clipped group, where they blend with the art below unless `n` is isolated for more than its
+    /// clipping path.
+    fn blends_in_clip(&self, n: &Node) -> bool {
+        if n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects) {
+            return true;
+        }
+        let Some((clip, rest)) = n.children().and_then(|children| vectorcraft_doc::split_clipping_path(children)) else { return true };
+        let paint = clip.clip_paint();
+        if paint.background.is_none() && paint.stroke.is_none() {
+            return true;
+        }
+        let clipped: Vec<Arc<Node>> = paint.fill.map(Arc::new).into_iter().chain(rest.cloned()).collect();
+        self.blends_in(&Node::group(n.id, clipped)).any
     }
 
     /// Gives warning `w` about the blend modes of the art being written, unless that is hidden. In a
@@ -3760,9 +3825,10 @@ impl Writer<'_> {
         if has_raster(&n.appearance.effects) {
             return self.filtered(n, isolated);
         }
+        let lifted = self.with_sole_blend(n, isolated);
+        let n = lifted.as_ref().unwrap_or(n);
         // A group gives its warnings as it is written, and so does a placed document, as a group.
-        let is_leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::SymbolInstance { .. });
-        if is_leaf && shows_searched_art(n) && svg_isolates(n) {
+        if is_leaf_that_blends(n) && svg_isolates(n) {
             self.warn_lost_blends(n, isolated);
         }
         // Brush art and inline graphics can be over the object's other paint.

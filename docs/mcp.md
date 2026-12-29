@@ -23095,8 +23095,7 @@ The objects of a file's layer with a look of its own, such as an opacity, an eff
 group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
 guides come in loose. The group adds a level, and a layer whose art is all left out for being nested or drawn too deep
 in it makes no group either: its guides come in loose, and the import is refused when nothing else is left. The objects
-of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too, except with
-`clipboard.importSvg`, which brings both in visible.
+of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too.
 Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
