@@ -4559,6 +4559,29 @@ fn a_refused_blend_in_a_group_with_an_effect_stays_live() {
     assert_eq!(kept.children().unwrap().as_slice(), [Arc::new(same_id), Arc::new(squares_blend(30))]);
 }
 
+/// An envelope or a repeat in a group with a geometry effect stays as it is when the generation budget
+/// refuses it, and the square beside it takes the effect. With room, neither stays live.
+#[test]
+fn a_refused_envelope_or_repeat_in_a_group_with_an_effect_stays_live() {
+    use vectorcraft_doc::live::{MAX_GENERATED, with_generation_budget};
+
+    let mut kinds = 0;
+    for (what, live) in live_kinds(300.0) {
+        if !matches!(live.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+            continue;
+        }
+        kinds += 1;
+        let group = with_effect(Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(live.clone())]), offset_10());
+        let art = |limit| with_generation_budget(limit, || evaluate_container(None, &group).unwrap());
+        let refused = art(0);
+        let [square, kept] = refused.children().unwrap().as_slice() else { panic!("{what}: a square and the live object") };
+        assert_eq!(kept.as_ref(), &live, "{what}");
+        assert!((square.geometric_bounds().unwrap().width() - 120.0).abs() < 1e-6, "{what}: the square is offset");
+        assert_eq!(live_objects(&art(MAX_GENERATED)), 0, "{what}");
+    }
+    assert_eq!(kinds, 2);
+}
+
 /// A blend that the generation budget refuses keeps the type and symbol instances it blends, also where
 /// the group around it clips to type with a fill or stroke.
 #[test]
