@@ -658,12 +658,8 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let r = r?;
-        if id == "path.appendAnchor"
-            && self.in_tool_actions
-            && self.tool.id() == "pen"
-            && let Some(st) = self.active_mut()
-        {
-            st.selection.pen_endpoint.0 = st.selection.anchors.iter().next().and_then(|(&id, refs)| refs.first().map(|&anchor| (id, anchor)));
+        if self.in_tool_actions {
+            self.mark_pen_endpoint(id);
         }
         if self.depth == 0 {
             // A color-mode history step restores exact new-art colors; selection inheritance
@@ -850,8 +846,9 @@ impl Session {
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
     /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
     /// `data` in `object.repeater.make`, reads as
-    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
-    /// checks it.
+    /// omitted, as it did before those readers refused it. So does a value of another type for a switch, a
+    /// text or a list of names that an older version recorded without checking it, such as `locked` in
+    /// `variable.lock`, and for some other params of older steps. Everything else is checked as `execute` checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
