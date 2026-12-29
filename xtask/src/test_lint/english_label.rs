@@ -121,7 +121,11 @@ fn labels_of(m: &[u8], at: usize, name: &str) -> Option<Span> {
 fn value_of_local(m: &[u8], all: &[Callable], argument: Span) -> Option<Span> {
     let (from, to) = unborrowed(m, argument);
     let text = norm(&m[from..to]);
-    let name = [".collect()", ".clone()", ".to_vec()"].iter().find_map(|end| text.strip_suffix(end)).unwrap_or(&text);
+    let collected = text.split_once(".collect").and_then(|(name, tail)| {
+        let tail = tail.as_bytes();
+        (&tail[skip_turbofish(tail, 0)..] == b"()").then_some(name)
+    });
+    let name = collected.or_else(|| [".clone()", ".to_vec()"].iter().find_map(|end| text.strip_suffix(end))).unwrap_or(&text);
     if name.is_empty() || !name.bytes().all(is_ident) {
         return None;
     }
@@ -211,7 +215,11 @@ fn is_block_value(m: &[u8], open: usize, child: usize, to: usize) -> bool {
         return false;
     }
     let next = skip_ws(m, close + 1);
-    !matches!(m.get(next), Some(b'.' | b'?')) || goes_on(m, open, to, preserves).unwrap_or(false)
+    match &m[next..] {
+        [b'.' | b'?', ..] => goes_on(m, open, to, preserves).unwrap_or(false),
+        [b'=' | b'!' | b'<' | b'>', b'=', ..] | [b'+', ..] => false,
+        _ => true,
+    }
 }
 
 /// Whether `at` is in the first of several values of the tuple that opens at `open`.
@@ -242,6 +250,7 @@ mod tests {
         for (body, line) in [
             (CHOICE, 2),
             ("ParamKind::radio(vec![(\"a\".into(), Mode::A.label().into())], None);", 2),
+            ("ParamKind::radio_with_details(vec![(\"a\".into(), Mode::A.label().into(), None)], None);", 2),
             ("let modes = Mode::ALL.map(|m| Entry::new(m, m.label()));", 2),
             ("let modes = Mode::ALL.map(|m| Entry::<Mode>::new(m, m.label()));", 2),
             ("let modes = Mode::ALL.map(|m| craft::ui::Entry::new(m, m.label()));", 2),
@@ -249,10 +258,16 @@ mod tests {
             ("let modes = Mode::ALL.map(|m| {\n        let label = m.label();\n        Entry::new(m, label)\n    });", 3),
             ("let list = Mode::ALL.map(|m| (m.id().to_string(), m.label().into())).to_vec();\n    ParamKind::choice(list, None);", 2),
             ("let list = Mode::ALL.iter().map(|m| (m.id(), m.label().into()));\n    ParamKind::choice(list.collect(), None);", 2),
+            ("let entries = Mode::ALL.iter().map(|m| (m.id(), m.label().into()));\n    ParamKind::choice(entries.collect::<Vec<_>>(), None);", 2),
             ("Entry::new(id, shown.map(|m| m.label()).unwrap_or_default());", 2),
             ("Entry::new(id, if on { m.label() } else { tl!(\"Off\") });", 2),
             ("Entry::new(id, { let mode = selected(); mode.label() });", 2),
             ("Entry::new(id, match on { true => { prepare(); m.label() } false => tl!(\"Off\"), });", 2),
+            ("Entry::new(id, match n { 0 => { m.label() } 1 => tl!(\"One\"), _ => tl!(\"Other\"), });", 2),
+            ("Entry::new(id, match on { true => { m.label() } _ => tl!(\"Off\"), });", 2),
+            ("Entry::new(id, match on { (true,) => { m.label() } (false,) => tl!(\"Off\"), });", 2),
+            ("Entry::new(id, match on { &true => { m.label() } &false => tl!(\"Off\"), });", 2),
+            ("Entry::new(id, match on { true => { m.label() } | false => tl!(\"Off\"), });", 2),
             ("let list = Mode::ALL.map(|m| (m.id(), m.label().into())).into_iter().collect::<Vec<_>>();\n    ParamKind::choice(list, None);", 2),
             // Over several lines, the hit is on the line of the label.
             (
@@ -280,10 +295,12 @@ mod tests {
             "let mut options = Mode::ALL.map(|m| (m.id(), m.label())).to_vec();\n    for o in &mut options { o.1 = tl!(o.1); }\n    ParamKind::choice(options, None);",
             // The label is also the id of the choice.
             "ParamKind::choice(Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).into())).collect(), None);",
+            "ParamKind::radio_with_details(vec![(Mode::A.label().into(), tl!(\"A\").into(), None)], None);",
             "Unit::ALL.map(|u| Entry::new(u.label().to_string(), tl!(u.label())));",
             // Another text is made of it, or the choice depends on it.
             "Mode::ALL.map(|m| Entry::new(m, m.label().replace('a', \"b\")));",
             "Mode::ALL.map(|m| Entry::new(m, if m.label() == NONE { tl!(\"None\") } else { name(m) }));",
+            "Entry::new(id, if { mode.label() } == key { tl!(\"Known\") } else { tl!(\"Other\") });",
             "Entry::new(id, if modes.iter().map(|m| m.label()).any(|s| s == key) { tl!(\"Known\") } else { tl!(\"Other\") });",
             "Entry::new(id, if [a.label(), b.label()].contains(&key) { tl!(\"Known\") } else { tl!(\"Other\") });",
             "Entry::new(id, if shown.map(|m| m.label()) == Some(key) { tl!(\"Known\") } else { tl!(\"Other\") });",

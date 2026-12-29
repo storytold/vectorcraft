@@ -51,6 +51,7 @@ use crate::preset_keys::PresetKeys;
 pub(crate) mod rows;
 use rows::{RowsData, RowsHost, RowsOutput, Sampler};
 
+/// Tracing modes as (`mode` param id, English label).
 pub(crate) const MODES: [(&str, &str); 4] = [
     ("blackAndWhite", tl_later!("Black and White")),
     ("grayscale", tl_later!("Grayscale")),
