@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the existing synthetic packaging suites together; no app build or signing."""
+"""Run the synthetic packaging suites together; no app build or signing."""
 import importlib.util
 from pathlib import Path
 import unittest
@@ -14,6 +14,7 @@ def main() -> int:
         ("vector_plist_suite", "macos/nightly_plist_tests.py"),
         ("vector_release_dispatch_suite", "nightly-release-tests.py"),
         ("vector_mac_sign_suite", "macos/nightly_sign_tests.py"),
+        ("vector_build_stage_suite", "build-stage-tests.py"),
         ("vector_freebsd_rustc_wrapper_suite", "freebsd/rustc-wrapper-tests.py"),
     ):
         spec = importlib.util.spec_from_file_location(name, here / relative)

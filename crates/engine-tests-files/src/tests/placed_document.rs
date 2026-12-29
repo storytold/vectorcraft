@@ -872,6 +872,75 @@ fn placed_art_keeps_the_look_of_its_layer() {
     }
 }
 
+/// A gradient mesh in the CMYK tints of an ink is still that mesh in the saved editing data beside a file
+/// that defines the ink in RGB, whichever of the two is placed first, also when the other file has the ink
+/// in the tints of a gradient alone. Those keep their RGB tints.
+#[test]
+fn a_placed_rgb_ink_leaves_a_mesh_in_its_cmyk_tints_editable() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{GradientMesh, MeshPoint};
+    let dir = Folder::new("placed-rgb-ink-beside-mesh");
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let file = |name: &str, source: Option<Color>, art: &dyn Fn(&Document) -> Node| {
+        let mut d = Document::new_with_mode(200.0, 200.0, vectorcraft_doc::ColorMode::Cmyk);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Quay Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+        assert!(source.is_none_or(|rgb| d.set_tint_source("Quay Ink", rgb)));
+        let mut n = art(&d);
+        n.id = d.alloc_id();
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let path = dir.file(name);
+        write(&path, &vectorcraft_format::save_file(&d));
+        path
+    };
+    let tints = [1.0, 0.5, 0.25, 0.75];
+    let mesh = file("mesh.vectorcraft", None, &|d| {
+        let corners = [(20.0, 20.0), (120.0, 20.0), (20.0, 120.0), (120.0, 120.0)];
+        let points = corners.iter().zip(tints).map(|(&(x, y), tint)| {
+            let mut p = MeshPoint::new(craft_geom::Point::new(x, y), Color::WHITE, 1.0, Default::default());
+            p.set_paint(&d.tint_paint("Quay Ink", tint).unwrap());
+            p
+        });
+        Node::new(NodeId(0), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points: points.collect() }))
+    });
+    let filled = |fill: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let full = file("full.vectorcraft", Some(rgb), &|d| filled(d.tint_paint("Quay Ink", 1.0).unwrap()));
+    let fade = file("fade.vectorcraft", Some(rgb), &|d| {
+        let stop = |at, tint| GradientStop { swatch: Some("Quay Ink".into()), tint, ..GradientStop::new(at, rgb.tinted(tint)) };
+        let mut g = Gradient::new(GradientKind::Linear, vec![stop(0.0, 0.8), stop(1.0, 0.2)]);
+        assert!(d.source_stops(&mut g));
+        filled(Paint::Gradient(Box::new(GradientPaint::new(g))))
+    });
+    for (what, first, second) in
+        [("mesh, full ink", &mesh, &full), ("full ink, mesh", &full, &mesh), ("mesh, gradient", &mesh, &fade), ("gradient, mesh", &fade, &mesh)]
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        for path in [first, second] {
+            s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+        }
+        let saved = vectorcraft_eps::export_ai_editing(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        let back = vectorcraft_eps::ai_alone(&saved.program).unwrap().0;
+        let (mut meshes, mut stops) = (vec![], vec![]);
+        back.walk(|n| match &n.kind {
+            NodeKind::Mesh(m) => meshes.push(m.points.iter().map(|p| p.color.to_rgb()).collect::<Vec<_>>()),
+            _ => {
+                if let Paint::Gradient(g) = n.appearance.fill_paint() {
+                    stops.extend(g.gradient.stops.iter().map(|s| s.color.to_rgb()));
+                }
+            }
+        });
+        let alike = |got: &[[f32; 3]], want: &[Color]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() < 0.01))
+        };
+        assert_eq!(meshes.len(), 1, "{what}: {:?}", saved.warnings);
+        assert!(alike(&meshes[0], &tints.map(|t| ink.tinted(t))), "{what}: {meshes:?}");
+        if what.contains("gradient") {
+            assert!(alike(&stops, &[0.8, 0.2].map(|t| rgb.tinted(t))), "{what}: {stops:?}");
+        }
+        assert_eq!(back.tint_paint("Quay Ink", 0.3).and_then(|p| p.color()), Some(rgb.tinted(0.3)), "{what}: a new tint");
+    }
+}
+
 /// The objects of a layer without a look of its own are placed without a group for the layer.
 #[test]
 fn a_layer_without_a_look_places_as_its_objects() {
