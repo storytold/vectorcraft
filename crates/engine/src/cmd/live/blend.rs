@@ -350,7 +350,7 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = MOVE_SPINE_ANCHOR;
     let index = index_param(p, "anchor", C)?;
     let q = finite_point(p, C)?;
-    let handle = match crate::cmd::text_param(p, "handle", C)? {
+    let handle = match crate::cmd::recorded_text(p, "handle", C)? {
         None => None,
         Some("out") => Some(true),
         Some("in") => Some(false),

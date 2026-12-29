@@ -96,7 +96,14 @@ A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `VECTORCRAFT_
 ## Add fonts in the browser
 
 In the web app, `type.addSessionFonts` with `{}` opens **Type > Add Font Files**.
-Choose TTF, OTF, TTC, or OTC files to add their faces for the current browser session.
+Choose TTF, OTF, TTC, or OTC files to add their faces. The browser keeps the files for the next visit,
+and they are not sent anywhere. The status line says when a file could not be kept; its font then works
+until the page reloads. `type.addedFonts` with `{}` opens **Type > Added Fonts**, which lists the kept
+files and removes the selected one or all of them. A removed font stays in use until the page reloads.
+`type.addedFonts` with `{"remove": "<id>"}` or `{"remove": "all"}` starts removal without the dialog
+and returns `{background: true, status}`. Follow the status line for success or failure. The dialog's
+`fonts` field has the IDs. Opening the dialog returns null.
+Both commands need the web app.
 
 ## Create a font from artboards
 
@@ -4446,8 +4453,9 @@ listed under one that is off, or that doesn't print, comes in on a layer of that
 Art that a group draws inside content that doesn't print comes in on a layer of that group that doesn't print.
 Where the file's layer order already lists that group under a visible layer that doesn't print, it comes in on the group's own sublayer there,
 which the layer round it keeps out of prints.
-Art that a membership dictionary shows comes in on the layer of the first group that is on in its `/OCGs`, or else in its visibility
-expression, where groups under a `/Not` don't count. It stays on the layer of the art round it when no group that is on is named.
+Art that a membership dictionary shows comes in on the layer of the first group that is on in its visibility expression, where groups
+under a `/Not` don't count, or in its `/OCGs` when it has no valid expression. It stays on the layer of the art round it when no such
+group is on, and when its policy is `AnyOff` or `AllOff`.
 Art of a form or image whose own group (or membership dictionary) doesn't print comes in the same way, also when nothing
 round it is marked; one whose own group has a view state that is off comes in on the hidden layer of that group. One whose own
 group leaves it as the art round it shows and prints stays on that art's layer, and so does one that a membership dictionary
@@ -5455,7 +5463,11 @@ takes an exporter plug-in's format. The error names the row (`formats[1].marks.u
 `folder` of a row that is not a string, `settings` that are not an object, and settings of a format that are not an object
 (`{"png": "transparent"}`) are errors too, and null counts as left out when reading these options. So are an EPS or PDF
 `flattener` that is not an object, a `selectedOnly` of DXF and DWG and a `useArtboards` of the plot, drawing and metafile formats that
-are not true or false. Saved steps, saved presets and the settings a document keeps leave such values out instead.
+are not true or false. Saved steps, saved presets and the settings a document keeps leave such values out instead. The one
+exception is a `flattener` of a saved step, in a row or in the format's `settings`: it is left out only when the file is
+written, so the step writes as many files as when it was recorded. In a row it still takes the place of the `flattener` in the
+format's `settings`. Two rows that are otherwise the same are two files when their `flattener` values differ, and one file when
+both have the same value, also when one of them has it from the format's `settings`.
 If the request supplies `settings`, that value replaces the preset's entire `settings` object, including when the value is null.
 A key that only another format takes is accepted and not used, and the reply's `warnings` name it as the request does
 ("`formats[0].quality` was not used: PNG files don't read it", `settings.png.quality`), with the `.ai` rules of an
@@ -5845,12 +5857,34 @@ These are some of them: `axis` in `path.average` and `path.mirrorCut`, `which` i
 `title` in `file.new`, `label` in `command.batch`, `key` and `values` in `prefs.set`, and `name`, `newName` and `names` in the
 commands that make, save, rename, delete or export symbols, brushes, styles, swatches, libraries, views and presets. The
 error names the key (`` `name` must be a string ``, `` `names` must be a list ``), and the command changes nothing.
-Omit an optional key to use its default. Some commands also treat null as omitted. The shared optional text
-and name-list readers also treat null as omitted in saved steps and in `ui.*` commands.
-A few saved steps also keep the default that they were recorded with: `path.average` averages both axes when `axis` is another
-word or type, `path.setHandle` without `proportional` moves the outgoing handle when `which` is, and `perspective.move`
+Omit an optional key to use its default. Some commands also treat null as omitted, and so do the `ui.*` commands that
+take a name or a list of names. A saved step that was recorded before these params were checked plays with the default
+when one of them is null or of another type. Of a list of names, `graphicStyle.delete`, `graphicStyle.merge` and the commands
+that add to or save a brush or symbol library leave out the entries that are not strings in such a step; the preset
+exports refuse them. A saved `prefs.set` step whose `values` is not an object sets only the preference in `key`; without a
+`key` there is nothing to set, and the step is refused.
+A command with a parameter schema, such as `view.saved.edit`, follows its schema in a new call and in a saved step alike: a
+null that the schema allows counts as left out, and a value of another type is refused (see
+[Parameter schemas](#parameter-schemas)).
+A few saved steps also keep the default for another word: `path.average` averages both axes when `axis` is another
+word or type, and `path.setHandle` without `proportional` and without a list in `with` moves the outgoing handle when
+`which` is. A saved `path.setHandle` step with `proportional` or with objects in `with` refuses such a `which`. `perspective.move`
 and `perspective.transform` use the active plane when `plane` is not a string. The other `perspective.*` commands refuse such a
 `plane` in a saved step too; a null there still counts as omitted.
+
+These commands refuse a string, a number, an explicit null or another value that is not true or false with
+`` `multiple` must be true or false ``, naming the key, and change nothing: `multiple` in `assets.add`, `apply` in
+`brush.addFromLibrary`, `place` in `symbol.addFromLibrary`, `clearOverrides` in `charStyle.apply` and `paraStyle.apply`,
+`all` in `dataset.update`, `locked` in `variable.lock`, `image` in `document.exportForWeb.preview`, `reset` in
+`webExport.settings` and `print.tiling.set`, `includeDocument` in `document.pdfSettings`, `forPrinter` in `file.print`,
+`overrideCharColor` in `graphicStyle.setOptions`, `stop` in `links.findFiles` and `text.findFontFiles`, `copy` in
+`links.relink`, `add` in `select.anchorsMany`, `appearance`, `size` and `includeCanvas` in `select.globalEditOptions` and
+when `select.globalEdit` starts, `source` in `shaper.select`, and `selectionOnly` in `text.fonts` and `text.replaceFont`.
+The `separateArtboards` option of a save in a VectorCraft format, `.ai` or `.ait` and the `selectedOnly` option of an EPS save
+are checked in the same way, but there a null counts as left out. The `range` that goes with `separateArtboards` must be a
+string or null, which saves every artboard. A save with `aiVersion` `"7"` does not read
+`separateArtboards`. `document.patch` refuses such an `editLocked`. A saved step with
+such a value plays with the default, except for a `range` in a `.ai`, `.ait` or EPS save.
 
 `text.setStyle` refuses a `size` that is neither a number nor a length with a unit (`"12 pt"`, `"5 mm"`) with
 `` `size` must be a number, not true ``, and a `tracking` that is neither a number nor a number written as a string
@@ -9366,19 +9400,29 @@ as in the `appearance.*` commands, and the compound keeps its own. A graph does 
 {"name":"run_command","arguments":{"command":"transparency.info","params":{"ids":[12,20]}}}
 ```
 
-`transparency.makeOpacityMask` rejects a `clip` or `invert` value that is not a boolean, such as `"clip": "false"`,
+`transparency.makeOpacityMask` rejects a `clip`, `invert` or `gradient` value that is not a boolean, such as `"clip": "false"`,
 and `transparency.setOpacityMask` does the same for `clip`, `invert`, `disabled` and `linked`. The toggles
 `transparency.toggleNewMasksClipping`, `transparency.toggleNewMasksInverted`, `transparency.togglePageKnockoutGroup`
 and `transparency.togglePageIsolatedBlending` reject a `value` that is not a boolean. A rejected call changes nothing.
-Omitting a param or giving null keeps its default.
+Ordinary calls require a boolean for these switches when supplied. Saved-step replay treats null as omitted.
+
+With `gradient: true`, `transparency.makeOpacityMask` requires exactly one editable, unmasked bitmap, selected or
+named in `ids`. It creates a linked white-to-black linear opacity mask over the bitmap's image frame, enters mask
+editing and brings Fill forward so the Gradient Tool can edit the mask. An existing mask, other target types,
+more than one target or an unusable image frame are refused. The command also refuses to start this mask from
+isolation mode, pattern editing mode or while an opacity mask is already being edited. Omit `gradient` or set it
+to `false` for ordinary Make Mask behavior.
 
 A path of a compound path given with other ids to `transparency.makeOpacityMask` stands for the compound path, as a
 selected one does. In `object.blend.make`, the `object.envelope.make…` commands, `object.pattern.make`,
 `object.pattern.replaceArt`, `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`,
 `object.repeater.make`, `livePaint.make`, `livePaint.merge` and `livePaint.fill` it does so given alone too, so
 `object.blend.make` and `object.envelope.makeWithTopObject`, which need two objects, refuse the paths of one compound
-path without another object. The Live Paint Bucket reads a selected path of a compound path the same way. A blend's
-`starts` entry for such a path is an error: give the id of the compound path.
+path without another object. The Live Paint Bucket reads a selected path of a compound path the same way. The Shape
+Builder tool, `shapeBuilder.merge` and `shapeBuilder.regions` leave out a selected or given path if any path in its
+compound path is hidden, locked, or on a locked artboard. `shapeBuilder.copyRegion` leaves out only the named path
+itself if it is hidden, locked, or on a locked artboard. Otherwise these commands use the compound path. A blend's
+`starts` entry for a path of a compound path is an error: give the id of the compound path.
 
 `object.blend.make`, the `object.envelope.make…` commands, `object.repeat.grid`, `object.repeat.radial`,
 `object.repeat.mirror`, `livePaint.make`, `livePaint.merge`, `livePaint.fill`, `object.intertwine.make` and
@@ -9393,11 +9437,17 @@ copy the art and leave the objects in place, so they also take hidden and locked
 The same rule holds for an object that these commands are given in `ids`, `id` or `group` and replace or change:
 `symbol.new`, `symbol.update`, `object.mesh.create`, `perspective.attach`, `perspective.release`, `perspective.move`,
 `perspective.transform`, `perspective.editText`, `livePaint.fill`, `livePaint.strokeEdge`, `livePaint.release`,
-`livePaint.expand`, `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.release` and `imageTrace.expand`. The
-objects stay as they are in `symbol.new` and `symbol.update` with `keepArt: true` and in `perspective.move` and
-`perspective.transform` with `copy: true`, so these also take hidden and locked objects. When a perspective command
-changes a named layer in place, `perspective.release` checks only the layer itself, and the other commands also check
-the objects directly in it or in its sublayers, treating each group or compound path as one object.
+`livePaint.expand`, `livePaint.gapOptions`, `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.release`,
+`imageTrace.expand`, `imageTrace.setView`, `object.expandBrush`, `object.objectsOnPath.expand`, `shaper.release`,
+`shaper.expand`, `effect.expandAppearance`, `effect.expandAsWireframes`, `type.convertToAreaType`,
+`type.convertToPointType` and `transparency.releaseOpacityMask`. `object.expandBrush` and the two type commands also
+check each object they would replace or convert inside a named group or layer, and so does `effect.expandAppearance` with
+`target: "contents"`. Without it, `effect.expandAppearance` checks only the named objects, and a hidden or locked object
+inside a named group expands with it. An object that has nothing to expand is not checked. The objects stay as they are
+in `symbol.new` and `symbol.update` with `keepArt: true` and in `perspective.move` and `perspective.transform` with
+`copy: true`, so these also take hidden and locked objects. When a perspective command changes a named layer in place,
+`perspective.release` checks only the layer itself, and the other commands also check the objects directly in it or in
+its sublayers, treating each group or compound path as one object.
 `perspective.attach` and `perspective.move` accept `onLockedArtboard: true`
 (default false) for a named object on a locked artboard if it and its ancestors are visible and unlocked.
 `bringInPerspective` sets it because its first step can put the object on a locked artboard. The Live Paint Bucket
@@ -10610,7 +10660,8 @@ the area's corners reach along its line. An angled artboard guide that misses it
 one of its corners has no line to release and stays a ruler guide. `count` is the number of guides released. `skipped`
 counts selected or indexed ruler guides without a line to release. If the command skips guides and releases none, it
 returns an error that the selected guides have no line on their artboards to release. `index` and `ids` are refused while
-guides are locked. The release is one undo step, and the released paths are selected. With the Selection, Direct Selection or Group
+guides are locked. The release is one undo step, and the released paths are selected, except hidden or locked ones and, in
+isolation mode, those outside the isolated object. With the Selection, Direct Selection or Group
 Selection tool, a double-click with Cmd/Ctrl and Shift held releases the ruler guide or guide path under the pointer
 (`pointer_gesture` with a `doubleclick` event and `mods: {cmd: true, shift: true}`), unless guides are hidden or
 locked.
@@ -10720,7 +10771,8 @@ already walks Image Trace. Short agent entry points:
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0
   or above 1 puts a guide outside the art, and the art then scales by the cells it falls in; rows of `symbol.list` carry `nineSlice`: the guides or `null`; a scaled instance of
   a symbol with guides keeps its corners at their size, and `symbol.breakLink` gives its art as it draws. A type path
-  with a brush stroke or a pattern containing symbol art uses the cell at its center when it crosses the guides.
+  with a brush stroke or a pattern containing symbol art uses the cell at its center when it crosses the guides, and
+  so does an object that would be drawn in each cell when its 3D effect shows a mapped symbol.
   Dragging a guide on the canvas in symbol editing mode sends `nineSliceGuides` in one undo step. The `type`
   option sets Symbol Type, `static` by default for the command and `dynamic` by default in the Symbol Options dialog.
   `alignToPixelGrid` is Symbol Options › Align to Pixel Grid, off by default: when it is on, the horizontal and
@@ -10766,7 +10818,7 @@ already walks Image Trace. Short agent entry points:
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
 - When the canvas outlines unevenly stretched type in a symbol instance, the instance's fill and stroke
   effects follow the corresponding character fills and strokes. This applies with or without a geometry
-  effect on the instance itself.
+  effect on the instance itself, and to an instance that takes part in a Pathfinder operation or effect.
 - Reset Transformation (the Symbols panel menu, and Reset on the Control bar while symbol instances are selected):
   `symbol.instance.resetTransform {ids?}` gives the selected symbol instances, in groups too, their symbol's own
   scale again, without rotation, shear or reflection, as one undo step. VectorCraft's own rules: each instance keeps
@@ -14376,10 +14428,13 @@ sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
-edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels, keep
-their fades. The rest of the art in the same image then has smooth edges too. When the command outlines type or replaces a symbol instance with its
-art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
-the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
+edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels or
+with an image as their opacity mask, keep their fades, also in the tiles of a pattern. A path or type that fades by an
+opacity mask still gets a hard edge. When a
+raster effect or image keeps its fade, the rest of the art in the same flattened image has smooth edges too. When the
+command outlines type or replaces a symbol instance with its art, type and instances on a perspective plane become the
+art drawn on the plane, their geometry effects applied before the projection. Type that is the clipping path of a group
+or layer, or in it, still clips by its glyph outlines alone
 (flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and
 painted frame do not clip. What type that is itself the clipping path paints becomes art of that group or layer.
 When `textToOutlines` changes selected source text outside a clipping path in a Radial Repeat, Grid Repeat, or
@@ -23548,8 +23603,9 @@ slices has an area, and `object.slice.combine` leaves a slice without an area as
 one. `object.slice.move` moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides
 is on; one in a group moves with its group. `object.slice.release` of one visible, unlocked layer leaves the layer
 targeted. In isolation mode a layer that is not inside the isolated layer is not targeted: only its visible, unlocked art
-inside the isolated layer ends up selected, and nothing does when a group is isolated. The slice of a symbol instance,
-or of a layer that holds one, covers the symbol's art.
+inside the isolated layer ends up selected, and nothing does when a group is isolated. A released object that is hidden,
+locked or outside the isolated object is not selected, and neither is the isolated group itself. The slice of a symbol
+instance, or of a layer that holds one, covers the symbol's art.
 
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
@@ -26799,7 +26855,8 @@ type also goes on clipping by its glyphs alone on the plane. Type with a visible
 outlines and keeps those outlines and the live effect.
 Type without glyphs or frame paint is removed, except type that clips a group or layer.
 Type that is the clipping path of a group or layer goes on clipping by its letters, with a path per glyph: its underline
-and strikethrough bars, its strokes and its frame do not widen the clip. When such type paints, what it paints becomes
+and strikethrough bars, its strokes and its frame do not widen the clip. Letters are one path where the boxes of two that
+wind in opposite directions, or of one that winds both ways and another, overlap, so spots open in the live type stay open. When such type paints, what it paints becomes
 art of that group or layer, outlined as other type is and drawn where the canvas drew it: the frame behind the clip
 group, the fills inside it behind the clipped art, and the strokes over it. The frame is a path, grouped with the type's effects when present.
 `ids` then lists those pieces too. Non-projected clipping type with visible geometry effects of its own becomes
@@ -30168,7 +30225,7 @@ returns the last search's state with the files found so far for each font: `sear
 and the `name`, `fvar` and `OS/2` tables of `.ttf`, `.otf`, `.ttc` and `.otc` files and, on macOS, of suitcase fonts
 (extensionless or `.suit` files whose fonts are in their resource fork), and it lists a file for a font only when adding
 the file makes the font resolve exactly as `text.fonts` resolves it. It ends after `maxSeconds` (60 by default, 1 to
-600; another number is an error, except in a saved step, which uses the nearest end of the range), at its limits on the entries listed (10,000,000), the folders waiting to be listed (1,000,000), the font files
+600; another value is an error, except in a saved step, which uses the nearest end of the range, or 60 for a value that is not a number), at its limits on the entries listed (10,000,000), the folders waiting to be listed (1,000,000), the font files
 read (10,000) and the files kept (1,000), or once every font has a file. Folders more than 64 levels below the picked
 one are skipped and counted in `skipped`. A search does not read a font file larger than 256 MB, which
 `text.addFontFiles` does not copy, or a suitcase font whose resource fork is larger than 8 MB.

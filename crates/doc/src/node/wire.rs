@@ -687,6 +687,7 @@ impl From<NodeWire> for Node {
             inline_art: false,
             operand_instance: false,
             outlined_text_stroke: false,
+            clip_type_paint: false,
             shape_source: None,
             woven: vec![],
             hidden_text_strokes: false,

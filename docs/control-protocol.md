@@ -1139,7 +1139,15 @@ running. It also returns an error under automation roots because the font store 
 `ui.missingFontsDialog {folder?}` opens the dialog for the active document, searching `folder` when given.
 `ui.findFontsInFolder {folder?}` (Find in Folder… in Type › Find Font…, shown when the document misses fonts) asks for a
 folder, then opens the dialog searching it. The web shows a status line instead of the dialog, and both commands are
-disabled there.
+disabled there. The line is updated, or goes away, when fonts arrive while it shows.
+
+Added Fonts (web only): `type.addedFonts` opens the `addedFonts` dialog, which lists the font files the browser keeps
+from Type › Add Font Files…. Fields: `selected` (the `id` of a listed font, or null) and, read only, `fonts` (`[{id,
+name, size}]`, `size` in bytes), `state` (`reading`, `ready` or `failed`) and `error` (why the list could not be read,
+else null). Its Remove and Remove All buttons remove the selected font or all of them from the
+browser; they stay in use until the page reloads. `type.addedFonts` with `{"remove": "<id>"}` or `{"remove": "all"}` does
+the same without the dialog and returns `{background: true, status}`. Follow the status line (`ui.inspect` → `ui.status`)
+for success or failure. The dialog's `fonts` field shows the refreshed list. Opening the dialog returns null.
 
 Text Import Options: placing a `.txt` file through the app (`file.place` with a file and no `text` options, the Place
 dialog, a drop) opens the `textImport` dialog (fields `platform`: `windows`/`mac`, `characterSet`: a `text.characterSet` value,

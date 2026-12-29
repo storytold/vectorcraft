@@ -1601,7 +1601,7 @@ pub fn leave_out_hidden_export_folders(prefs: &mut serde_json::Map<String, Value
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
-    match text_param(p, "key", "prefs.get")? {
+    match super::recorded_text(p, "key", "prefs.get")? {
         Some(k) if spec(k).is_some() || PREF_GROUPS.contains(&k) => Ok(all[k].clone()),
         Some(k) => Err(bad("prefs.get", format!("unknown preference `{k}`"))),
         None => Ok(json!({ "prefs": all })),
@@ -1637,11 +1637,13 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Sets preferences and reports warnings for the given build.
 pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
-    let mut values = match super::given(p, "values") {
+    let mut values = match p.get("values") {
         None => serde_json::Map::new(),
-        Some(values) => values.as_object().cloned().ok_or_else(|| bad("prefs.set", "`values` must be an object"))?,
+        Some(Value::Object(values)) => values.clone(),
+        Some(_) if super::is_reading_saved_step() => serde_json::Map::new(),
+        Some(_) => return Err(bad("prefs.set", "`values` must be an object")),
     };
-    if let Some(k) = super::text_param(p, "key", "prefs.set")? {
+    if let Some(k) = super::recorded_text(p, "key", "prefs.set")? {
         values.insert(k.to_string(), p.get("value").cloned().ok_or_else(|| bad("prefs.set", "missing `value`"))?);
     }
     if values.is_empty() {
