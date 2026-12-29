@@ -1006,6 +1006,43 @@ fn zero_size_svg_wrappers_fit_by_branch() {
     assert_eq!(left_out(&opened.warnings).len(), 1, "{:?}", opened.warnings);
 }
 
+/// A `<use>` in a zero-size SVG leads to another one, whose art nests as deep as import allows with one group
+/// more: a group around each would be one too many, although neither SVG is in the other.
+#[test]
+fn zero_size_svg_wrappers_count_along_links() {
+    let open_tag = r#"<svg width="0" height="0" overflow="visible" style="fill:red!important">"#;
+    // The root, the two SVGs, the `<use>`, the group it shows and the rectangle are the other six levels.
+    for (groups, warned) in [(MAX_ELEMENT_DEPTH - 8, 0), (MAX_ELEMENT_DEPTH - 7, 1)] {
+        let deep = format!("{}{}{}", "<g>".repeat(groups), rect(16), "</g>".repeat(groups));
+        let shown = format!(r##"{open_tag}<use href="#x"/></svg><defs><g id="x">{open_tag}{deep}</svg></g></defs>"##);
+        let opened = open(&svg(&format!("{shown}{}", rect(8))), &[]);
+        assert_eq!(widths(&opened.doc), [8], "{groups}");
+        assert_eq!(left_out(&opened.warnings).len(), warned, "{groups}: {:?}", opened.warnings);
+    }
+}
+
+/// Hidden SVGs side by side take one level together, however many there are.
+#[test]
+fn hidden_svgs_side_by_side_leave_room_around_a_zero_size_svg() {
+    let hidden = format!(r#"<svg display="none" overflow="visible">{}</svg>"#, rect(16)).repeat(MAX_ELEMENT_DEPTH);
+    let shown = format!(r##"<svg id="n" width="0" height="0" overflow="visible">{}</svg><use href="#n" width="20" height="20"/>"##, rect(8));
+    let opened = open(&svg(&format!("{hidden}{shown}")), &[]);
+    assert_eq!(widths(&opened.doc).iter().filter(|width| **width == 8).count(), 1);
+    assert_eq!(left_out(&opened.warnings), [""; 0]);
+}
+
+/// An SVG of zero size that is undisplayed too has no art to come back hidden, wherever `display` is set.
+#[test]
+fn a_hidden_svg_of_zero_size_shows_nothing() {
+    for (sheet, hidden) in
+        [("<style>.z{display:none!important}</style>", r#"class="z""#), ("", r#"display="none""#), ("", r#"style="display:none!important""#)]
+    {
+        let nested = format!(r#"<svg {hidden} width="0" height="0" overflow="visible">{}</svg>"#, rect(16));
+        let opened = open(&svg(&format!("{sheet}{nested}{}", rect(8))), &[]);
+        assert_eq!(widths(&opened.doc), [8], "{hidden}");
+    }
+}
+
 /// Style rules that select elements by the link of a `<use>` of zero size, or by where an SVG is, still reach
 /// the art beside them.
 #[test]

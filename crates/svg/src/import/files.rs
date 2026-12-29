@@ -1332,7 +1332,8 @@ impl Files {
     /// file's name: a filter kept as an effect holds it for its `<feImage>`s, not their keys
     /// ([`super::fx::sources`]). `None` for a file in a filter that nothing uses, for one that would
     /// take the filters past [`MAX_FILTER_FILES`], noted, and for a data URL longer than a filter may hold.
-    /// An entity can write one data URL many times: past the first time, it counts toward that limit too.
+    /// A data URL can be written more than once, also by an entity: past the first time, it counts toward
+    /// that limit too.
     pub(in crate::import) fn data_href(&self, h: &str) -> Option<(Arc<str>, Option<Arc<str>>)> {
         let n = self.data_number(h)?;
         let mut data = self.data.lock().ok()?;

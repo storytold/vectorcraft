@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use super::super::budget::{XLINK_NS, link_target, svg_name, value};
+use super::super::depth;
 use super::{Edits, Wrap, XNode, css, has_attribute_selectors, id_styles, is_holder, roxmltree, rules_reach_styles, sets_display_important};
 
 /// The room for what [`ZeroSize::leave_out`] writes.
@@ -80,6 +81,32 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
         self.uses.is_empty() && self.svgs.is_empty() && self.shown.is_empty() && !self.in_entity
     }
 
+    /// The `<svg>`s that show nothing where they stand.
+    pub(super) fn svg_ids(&self) -> HashSet<roxmltree::NodeId> {
+        self.svgs.iter().chain(&self.shown).map(|n| n.id()).collect()
+    }
+
+    /// Those of [`ZeroSize::shown`] that can go in a `<g>` each, together within `room`.
+    fn fitting(&self, xml: &roxmltree::Document, room: Room) -> HashSet<roxmltree::NodeId> {
+        let mut branches = None;
+        let mut within = |levels: usize| {
+            let mut wrapped: HashSet<roxmltree::NodeId> = HashSet::new();
+            // In document order: none of those in `n` is wrapped yet.
+            for &n in &self.shown {
+                let around = n.ancestors().filter(|a| wrapped.contains(&a.id())).count();
+                let fits = around < levels
+                    || branches.get_or_insert_with(|| Branches::of(xml)).as_ref().is_some_and(|branches| branches.fits(n, around, room.limit));
+                if fits {
+                    wrapped.insert(n.id());
+                }
+            }
+            wrapped
+        };
+        let wrapped = within(room.depth);
+        // A way that follows links can pass more of the `<g>`s than there are around any one element.
+        if wrapped.is_empty() || depth::height_wrapped(xml, &wrapped, room.limit).is_some() { wrapped } else { within(0) }
+    }
+
     /// Has usvg draw nothing for them, in the text `svg` of `xml`, within `room`. Gives whether style rules have
     /// to go in the elements' `style` attributes, as they could match differently, and can.
     pub(super) fn leave_out(&self, svg: &str, xml: &roxmltree::Document, room: Room, edits: &mut Edits, warnings: &mut Vec<String>) -> bool {
@@ -98,16 +125,14 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             edits.replaced.insert((n.id(), "display"));
             edits.style(svg, *n, "display:none!important");
         }
+        let fitting = self.fitting(xml, room);
         let mut wrapped = HashSet::new();
-        let mut branches = None;
         let mut wraps = Vec::new();
         let mut left_out = false;
-        // In document order: none of those in `n` is wrapped yet.
         for &n in &self.shown {
-            let around = n.ancestors().filter(|a| wrapped.contains(&a.id())).count();
-            let fits = around < room.depth
-                || branches.get_or_insert_with(|| Branches::of(xml)).as_ref().is_some_and(|branches| branches.fits(n, around, room.limit));
-            if fits && let Some(wrap) = Wrap::of(svg, n, edits) {
+            if fitting.contains(&n.id())
+                && let Some(wrap) = Wrap::of(svg, n, edits)
+            {
                 wrapped.insert(n.id());
                 wraps.push(wrap);
                 continue;
