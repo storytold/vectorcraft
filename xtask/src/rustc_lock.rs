@@ -1,10 +1,10 @@
-//! The rustc wrapper of the builds of `cargo xtask ci archive` and `ci group`: a compile starts only
-//! while the memory it needs fits the hosted runner beside the compiles already running.
+//! The rustc wrapper of the builds of `cargo xtask ci group`, `ci archive` and `ci libraries`: a
+//! compile starts only while the memory it needs fits the hosted runner beside the compiles already
+//! running. With [`stop_after`], no compile starts after a time limit, so the build ends without a
+//! compile being cut off, and a later build goes on from there.
 //!
-//! `ci archive` builds every shard's tests with one cargo command, which shares one feature
-//! resolution and one compile of each dependency. Cargo runs as many compiles at the same time as
-//! the runner has cores, whatever memory they take, and the library test harnesses of the largest
-//! crates together need more than the 16 GB hosted runner has. With [`LOCK_ENV`] set, the build's
+//! Cargo runs as many compiles at the same time as the runner has cores, whatever memory they take,
+//! and the library test harnesses of the largest crates together need more than the 16 GB hosted runner has. With [`LOCK_ENV`] set, the build's
 //! `RUSTC_WRAPPER` is xtask itself, and [`wrap`] reserves a share of [`LIMIT`] GiB for each compile:
 //! what [`LARGE`] gives for it, or [`DEFAULT`]. A compile whose share is not free waits until others
 //! end. A `RUSTC_WRAPPER` set before (sccache, say) still runs, with the share reserved. Cargo's
@@ -22,9 +22,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, ExitStatus};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The folder of the lock files of a build that runs through [`wrap`]; set only on that build's
 /// commands.
@@ -79,8 +79,53 @@ const LARGE: &[(&str, Unit, usize)] = &[
     ("vectorcraft_ui_egui", Unit::Tests, LIMIT),
 ];
 
-/// Sets `cmd`, a cargo command of `ci archive` or `ci group`, to run its compiles through [`wrap`] with the lock
-/// files in the folder `lock`; a `RUSTC_WRAPPER` already in the environment runs inside it.
+/// The time after which [`wrap`] starts no compile, in seconds since the Unix epoch.
+const DEADLINE_ENV: &str = "XTASK_RUSTC_DEADLINE";
+
+/// The file in the lock folder that [`wrap`] writes when it leaves a compile out.
+const STOPPED: &str = "stopped";
+
+/// The file in the lock folder that [`wrap`] writes when a compile failed.
+const FAILED: &str = "failed";
+
+/// Sets `cmd`, a cargo command that [`locked`] prepared, to start no compile once `limit` has passed.
+/// Cargo then fails after the running compiles have ended, and [`stopped`] tells that apart from a
+/// build that failed.
+pub fn stop_after(cmd: &mut Command, limit: Duration) -> Result<(), String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("rustc lock: the clock: {e}"))?;
+    cmd.env(DEADLINE_ENV, (now + limit).as_secs().to_string());
+    Ok(())
+}
+
+/// Whether a build with its lock files in the folder `lock` left out a compile after its time limit,
+/// and no compile of it failed.
+pub fn stopped(lock: &Path) -> bool {
+    lock.join(STOPPED).exists() && !lock.join(FAILED).exists()
+}
+
+/// Writes the file `name`, [`STOPPED`] or [`FAILED`], in the folder `lock`, for [`stopped`].
+fn note(lock: &Path, name: &str) {
+    if let Err(e) = std::fs::write(lock.join(name), "") {
+        eprintln!("xtask: rustc locks in {}: {e}", lock.display());
+    }
+}
+
+/// Whether `now` is past the time `deadline` names ([`DEADLINE_ENV`]).
+fn past(deadline: Option<&OsStr>, now: SystemTime) -> bool {
+    let deadline = deadline.and_then(OsStr::to_str).and_then(|d| d.parse().ok()).map(Duration::from_secs);
+    deadline.is_some_and(|d| now.duration_since(UNIX_EPOCH).is_ok_and(|now| now >= d))
+}
+
+/// Whether a build script started this compile, as a probe for a compiler feature. It runs after the
+/// deadline too, because the script would take its failure for a missing feature, and its failure is
+/// none of the build's. Cargo sets `NUM_JOBS` only for build scripts.
+fn in_build_script() -> bool {
+    std::env::var_os("NUM_JOBS").is_some()
+}
+
+/// Sets `cmd`, a cargo command of `ci group`, `ci archive` or `ci libraries`, to run its compiles
+/// through [`wrap`] with the lock files in the folder `lock`; a `RUSTC_WRAPPER` already in the
+/// environment runs inside it.
 pub fn locked(cmd: &mut Command, lock: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("rustc lock: the path of xtask, for RUSTC_WRAPPER: {e}"))?;
     if let Some(inner) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
@@ -109,8 +154,9 @@ fn weight(args: &[OsString]) -> Option<usize> {
 }
 
 /// rustc's `--crate-name`, or `None` for an invocation that compiles no crate (`-vV`, `--print`).
+/// Cargo asks rustc for the target's file names and settings with a crate name of its own, `___`.
 fn crate_name(args: &[OsString]) -> Option<&OsString> {
-    args.windows(2).find(|w| w[0] == "--crate-name").map(|w| &w[1])
+    args.windows(2).find(|w| w[0] == "--crate-name").map(|w| &w[1]).filter(|name| *name != "___")
 }
 
 /// Cargo runs `xtask <rustc> <args>...` as `RUSTC_WRAPPER`: runs rustc (through the wrapper that
@@ -121,8 +167,9 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
         eprintln!("xtask: {LOCK_ENV} is set, and cargo passed no rustc to wrap");
         return ExitCode::from(2);
     };
+    let weight = weight(args);
     // The reservation ends when `_held` drops, after rustc exits.
-    let _held = match weight(args).map(|gib| reserve(lock, gib, LIMIT, || JobServer::from_env(cargo))) {
+    let _held = match weight.map(|gib| reserve(lock, gib, LIMIT, || JobServer::from_env(cargo))) {
         Some(Err(e)) => {
             eprintln!("xtask: rustc locks in {}: {e}", lock.display());
             return ExitCode::from(2);
@@ -130,6 +177,13 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
         Some(Ok(held)) => held,
         None => Vec::new(),
     };
+    // After the wait for memory, which can outlast the limit.
+    let own = weight.is_some() && !in_build_script();
+    if own && past(std::env::var_os(DEADLINE_ENV).as_deref(), SystemTime::now()) {
+        eprintln!("xtask: the time for this build is over, so a later build compiles this crate");
+        note(lock, STOPPED);
+        return ExitCode::FAILURE;
+    }
     let mut c = match std::env::var_os(INNER_ENV).filter(|w| !w.is_empty()) {
         Some(inner) => {
             let mut c = Command::new(inner);
@@ -139,7 +193,11 @@ pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
         None => Command::new(rustc),
     };
     c.args(args).env_remove(LOCK_ENV).env_remove(INNER_ENV);
-    match c.status() {
+    let status = c.status();
+    if own && !status.as_ref().is_ok_and(ExitStatus::success) {
+        note(lock, FAILED);
+    }
+    match status {
         Ok(status) => status.code().and_then(|code| u8::try_from(code).ok()).map_or(ExitCode::FAILURE, ExitCode::from),
         Err(e) => {
             eprintln!("xtask: failed to run {}: {e}", rustc.to_string_lossy());
@@ -273,7 +331,7 @@ impl JobServer {
 
     /// Waits for a token. The compile goes on without one when the pipe fails or has ended, and when
     /// Cargo has ended: the tokens it held are then lost, and this process keeps the pipe open. The
-    /// pipe serves only that Cargo, which `ci archive` starts outside any other build, so a token
+    /// pipe serves only that Cargo, which xtask starts outside any other build, so a token
     /// that the thread below reads after that is missed by nobody.
     fn acquire(&self) {
         use std::io::{ErrorKind, Read};
@@ -320,6 +378,30 @@ mod tests {
     }
 
     #[test]
+    fn a_deadline_passes_at_its_time_and_a_build_without_one_has_none() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let deadline = Some(OsStr::new("100"));
+        assert_eq!([at(99), at(100)].map(|now| past(deadline, now)), [false, true]);
+        assert!(!past(None, at(100)));
+        // The value that a build gets is one that its compiles read.
+        let mut build = Command::new("cargo");
+        stop_after(&mut build, Duration::from_secs(3600)).unwrap();
+        let deadline = build.get_envs().find(|(k, _)| *k == DEADLINE_ENV).and_then(|(_, v)| v);
+        assert_eq!([at(0), at(u32::MAX.into())].map(|now| past(deadline, now)), [false, true]);
+    }
+
+    #[test]
+    fn a_build_that_left_out_a_compile_is_told_apart_from_one_that_failed() {
+        let lock = tempfile::tempdir().unwrap();
+        assert!(!stopped(lock.path()));
+        note(lock.path(), STOPPED);
+        assert!(stopped(lock.path()));
+        // A compile that was running at the deadline failed.
+        note(lock.path(), FAILED);
+        assert!(!stopped(lock.path()));
+    }
+
+    #[test]
     fn a_large_crate_s_test_harness_reserves_its_own_memory_and_others_the_default() {
         let ui = listed("vectorcraft_ui_egui", Unit::Tests);
         assert!(ui > DEFAULT);
@@ -335,6 +417,7 @@ mod tests {
         assert_eq!(weight(&args(&["--crate-name", "vectorcraft_ui_egui_tests_new", "src/lib.rs"])), Some(DEFAULT));
         assert_eq!(weight(&args(&["--crate-name", "vectorcraft_ui_egui_tests", "--test", "src/lib.rs"])), Some(TEST_CRATE));
         assert_eq!(weight(&args(&["-vV"])), None);
+        assert_eq!(weight(&args(&["-", "--crate-name", "___", "--print=file-names", "--crate-type", "lib"])), None);
     }
 
     #[test]

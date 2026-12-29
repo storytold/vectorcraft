@@ -9002,6 +9002,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "uuid",
  "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-doc",
