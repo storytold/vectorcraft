@@ -6086,13 +6086,24 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed; a call of
   `importPerspectiveGridPreset` counts, since the saved presets are kept with the preferences).
 - `problems` lists what would stop the script loading as written (strings, comments, regular expressions,
-  template literals and XML literals that aren't closed, brackets that don't match, syntax newer than ES3 and
-  unknown directives) and notes on its text (bytes that aren't valid UTF-8, mixed line endings, and nesting deeper
+  template literals and XML literals that aren't closed, brackets that don't match, syntax newer than ES3,
+  unknown directives and the preprocessor lines below) and notes on its text (bytes that aren't valid UTF-8, mixed line endings, and nesting deeper
   than the check follows: more than 4,096 open brackets, or XML literals and the code in their braces nested more
   than 4,096 levels deep). Newer syntax includes a private name (`#name`, given with its escapes read, unless the
   name they spell would make the line a directive) and a `\u{…}` escape in a name (given as written). A `#` and a
   name at the start of a line is a private name, not a directive, when the name starts with an escape, or when the
   line is inside braces and the name is not a directive's.
+- `problems` also lists the preprocessor lines that `script.run` ends at for their value or place, with the line, cut
+  as other echoed text is, as `detail`. A file an `#include` line names that is not found is in `includes` instead.
+  `refusedDirective` is a line whose value a run does not take: a name on a `#targetengine` or `#engine` line that
+  breaks the rules under Script engines below, a `#strict` value other than `on` and `off`, an `#include`, `#script` or
+  `#target` line without a value, a value of more than 4,096 bytes, or a value that starts with a quote and does not
+  end with the same quote. A run reads the whole line as the value, so a `;` or a `//` comment after an engine's name
+  is reported, and so is one after the closing quote of any directive's value unless it ends with that quote too.
+  `misplacedEngine` is a `#targetengine` or `#engine` line after the script's
+  code or an `#include` line, or in an included file, and `repeatedEngine` is a second one. An engine line in the
+  wrong place is listed once, and its name is not checked. A `#engine` line inside braces is listed as newer syntax,
+  since a class may have a private member with that name.
 
 Each entry of `targets`, `directives`, `includes` and `problems` has the `line` it is on (a problem with the whole
 text has none) and, when it is in an included file, that file's path as `file`. `features`, `menuCommands.strings`
@@ -9584,10 +9595,12 @@ which it would take into mask editing; a call returns an error that ends "exit i
 `object.isolate` and `perspective.editText` are off, and a call returns an error that ends "stop editing the opacity
 mask first". Pattern editing mode does not count as isolation mode here.
 
-`view.transparencyGrid {on?}` (View → Show Transparency Grid; default: toggle) is view state of each open document,
-like the mask view: the grid shows behind the artboards of the documents that turn it on, on the canvas and in
-`ui.screenshot`, never in exports. It returns `{on}`, isn't undoable and doesn't mark the document changed.
-The command rejects an `on` value that is not a boolean. Omitting `on` toggles the current value.
+`view.transparencyGrid {on?}` (View → Show Transparency Grid; default: toggle) sets a document's view state.
+Documents without a saved choice use the `transparencyGridByDefault` preference, which starts off. A View menu
+choice overrides it, and native saves preserve explicit on and off choices. The grid appears behind transparent
+artboards on the canvas and in `ui.screenshot`. It stays outside exported artwork and undo history and leaves the
+document's modified state untouched. The command returns `{on}`. Omitting `on` or passing `null` toggles the
+effective visibility. Other inputs must be booleans.
 
 `view.globalRulers {global?}` (View → Rulers → Change to Global / Artboard Rulers, Cmd+Alt+R; default: toggle) is
 saved with the document and undoable. With artboard rulers (a new document's) the rulers count from the active
@@ -11509,7 +11522,7 @@ already walks Image Trace. Short agent entry points:
   link in `destinationFolder` is a file of its own there, a hard link to the source file and a link that leads nowhere
   included. A write into `destinationFolder`, or a folder inside it, that would replace a file or link there that the
   batch did not write fails instead, other than
-  the source file (for data sets, the document's own file), so a write these names do not foresee, such as an
+  the source file (for data sets, the document's own file) and, when that is a link, the file it leads to, so a write these names do not foresee, such as an
   artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
   `images: link`, or a DXF or DWG export with images, does not write an image again when the file by its name is a
   plain file that is not read-only, that Batch can read under the file access in force, and that holds its bytes
@@ -12571,7 +12584,15 @@ characters too; `item` aims at one appearance item, and with `aligned: true` at 
 without `item`, `fill` on a grayscale or 1-bit image colorized by
 `paint.setFill` sets whether its color overprints) and `attributes.info {ids?}` reads it back (`null` where the
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
-it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). The faces
+it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). In an object
+or group with a blend mode, an overprinting paint leaves a plate that gets no ink from it as it is, unless the object or
+a group around it is isolated: there it covers what is below it in the group. A single plate in Separations Preview shows
+that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
+not for brushed strokes, pattern paints, colorized images, placed files, live blends, a Repeater that samples its
+colors and objects with effects such as shadows or 3D, nor for what is below the paint in the same isolated group, nor
+for a symbol that is also drawn in type, in an isolated group or by an instance that repaints it, nor for the art of a
+symbol whose blend mode comes from the overrides of an instance. Several plates together and Overprint Preview show it
+for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape
@@ -16124,6 +16145,8 @@ complex regions (areas the raster/vector balance rasterizes whole), all rasteriz
 flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
 `outlinedText` and `expandedPatterns` list the stroked, type and patterned objects in it with their own ids.
 `rasterizedRegions` and `allRasterized` list areas, with their bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
+In a CMYK document, a report on the whole document that preserves overprints counts the areas that an export draws as images because the
+ink below an overprint shows. A report on `ids` does not, as `object.flattenTransparency` does not draw them as images.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or
@@ -16321,8 +16344,11 @@ C, M, Y and K through its own profiles and mixes the inks. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
-and strokes stay on copies of it in paint order. The tiles of a fill that overprints overprint too, but for a
-color over another color of its tile that it would mix with. Tiles stay isolated and do not overprint when their art
+and strokes stay on copies of it in paint order. The canvas draws patterns nested more than 4 deep in one color, and
+they keep it: the patterns in the tiles that hold one become copies with swatches of their own.
+Patterns used by symbols and brushes in the tiles can draw differently after expansion.
+The tiles of a fill that overprints overprint too, but for a color over another color of its tile that it would mix with.
+Tiles stay isolated and do not overprint when their art
 holds a symbol, a placed document, an image in text, a visible effect, a brush or a blend mode. Letters of different
 colors that overlap inside one type object of a tile mix their inks. The tiles' stroke weights and effect distances scale with the
 pattern, and opacity masks in the tile art, unlinked ones included, move with each tile. When the pattern is rotated,
@@ -21300,8 +21326,8 @@ color profiles, or the working spaces where it has none. That is VectorCraft's o
 The shipped Film & Video profile starts its documents with View › Show Transparency Grid on
 (`view.transparencyGrid`), as the profile that has transparency grid options
 ([reference guide, page 68](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68)).
-The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
-setting applies to its documents.
+The other shipped profiles, and documents made with `profile: null`, follow the `transparencyGridByDefault`
+preference. An edited profile's explicit on or off choice applies to its documents.
 
 A profile can supply a customized Default Graphic Style. `file.new` starts new art with that style's fills,
 strokes, and effects at full opacity. The new art has no link to the style. `paint.default` (Default Fill and Stroke)
@@ -22456,8 +22482,12 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
 (`ui.relinkDialog`) with a Replace menu of these four choices. Its list groups links by their stored path and the file
 they find, if any, and gives each embedded image its own row. Rows with the same name also show the file's folder, or
-its path if the link finds a file with a different name. The list hides paths and folders outside the request's
-automation read roots.
+its path if the link finds a file with a different name. For an embedded image they show its layer and its artboard, if it is
+on one; for one in an opacity mask, the masked object as well; and for one in a symbol, graph design, pattern or brush,
+the name of that definition instead. If that text is the same for another embedded image of the name, both also show their
+positions, except in a definition. Images whose rows would still read the same are numbered from the front (`1/2`,
+`2/2`). When a linked file has the same name, the text of an embedded image starts with `Embedded:`. The list hides
+paths and folders outside the request's automation read roots.
 The web build cannot pick a file to link to, so there Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,

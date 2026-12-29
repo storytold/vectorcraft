@@ -352,6 +352,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The text under each row's name in the dialog opened on `ids`, sorted. Every row has the same name.
+    fn row_details(app: VectorcraftApp, ids: &[u64]) -> Vec<String> {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::runtime::windows::WindowHost;
+
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.app().run("ui.relinkDialog", json!({"ids": ids})).unwrap();
+        panel.frame();
+        let links = fields(&panel.app())["links"].clone();
+        let name = links[0]["name"].as_str().unwrap();
+        let tree = WindowHost::of(panel.ctx()).access_tree(egui::ViewportId::ROOT).expect("an accessibility tree");
+        let mut details: Vec<String> = tree
+            .keys()
+            .into_iter()
+            .filter(|&key| tree.name_of(key) == Some(name))
+            .filter_map(|key| tree.description_of(key).map(str::to_owned))
+            .collect();
+        details.sort_unstable();
+        details
+    }
+
+    #[test]
+    fn rows_for_embedded_images_of_one_name_show_where_each_image_is() {
+        let (mut app, dir) = setup("embedded-places", &["one.png"]);
+        app.run("view.globalRulers", json!({"global": true})).unwrap();
+        app.run("artboard.new", json!({"x": 500, "y": 0, "width": 200, "height": 200, "name": "Back"})).unwrap();
+        let front = app.session.active().unwrap().doc.layers[0].id.0;
+        app.run("layer.setProps", json!({"id": front, "name": "Front"})).unwrap();
+        let photos = app.run("layer.new", json!({"name": "Photos"})).unwrap()["id"].as_u64().unwrap();
+        let path = dir.join("one.png");
+        let ids = [(100, 100, front), (250, 200, front), (600, 100, front), (100, 200, photos)].map(|(x, y, layer)| {
+            let placed = app.run("file.place", json!({"path": path.to_string_lossy(), "at": [x, y], "parent": layer})).unwrap();
+            placed["ids"][0].as_u64().unwrap()
+        });
+        app.run("links.embed", json!({"ids": ids})).unwrap();
+        // Two images on one layer and artboard also show the positions the Transform panel gives them.
+        let shown = ["Front, Artboard 1, X: 100 pt, Y: 100 pt", "Front, Artboard 1, X: 250 pt, Y: 200 pt", "Front, Back", "Photos, Artboard 1"];
+        assert_eq!(row_details(app, &ids), shown);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With Use Preview Bounds on, the position of an image with a drop shadow counts the shadow, as in the Transform panel.
+    #[test]
+    fn rows_for_embedded_images_show_the_positions_of_the_transform_panel() {
+        let (mut app, dir) = setup("embedded-preview-bounds", &["one.png"]);
+        let ids = [100, 250].map(|x| {
+            let placed = app.run("file.place", json!({"path": dir.join("one.png").to_string_lossy(), "at": [x, 100]})).unwrap();
+            placed["ids"][0].as_u64().unwrap()
+        });
+        app.run("links.embed", json!({"ids": ids})).unwrap();
+        app.run("effect.apply", json!({"effect": "stylize.dropShadow", "ids": [ids[0]], "params": {"x": 20, "y": 0, "blur": 0}})).unwrap();
+        app.run("prefs.set", json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        app.run("select.set", json!({"ids": [ids[0]]})).unwrap();
+        let center = app.selection_page_box().unwrap().rect.center();
+        assert!(center.x > 100.5, "the shadow widens the box to the right: {center:?}");
+        let shown = format!("X: {}, Y: {}", app.session.general_unit().format(center.x), app.session.general_unit().format(center.y));
+        let details = row_details(app, &ids);
+        assert!(details.iter().any(|detail| detail.ends_with(&shown)), "{shown}: {details:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rows_for_embedded_images_outside_the_layers_show_what_holds_them() {
+        let (mut app, dir) = setup("embedded-holders", &["one.png"]);
+        let path = dir.join("one.png");
+        let front = app.session.active().unwrap().doc.layers[0].id.0;
+        app.run("layer.setProps", json!({"id": front, "name": "Front"})).unwrap();
+        for name in ["Leaf", "Mark"] {
+            let id = place(&mut app, &path);
+            app.run("links.embed", json!({"ids": [id]})).unwrap();
+            app.run("symbol.new", json!({"name": name, "ids": [id]})).unwrap();
+        }
+        let id = place(&mut app, &path);
+        app.run("links.embed", json!({"ids": [id]})).unwrap();
+        app.run("brush.new", json!({"type": "scatter", "name": "Contact Sheet", "ids": [id]})).unwrap();
+        app.run("edit.clear", json!({"ids": [id]})).unwrap();
+        let [below, square] = [80, 60]
+            .map(|side| app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap());
+        app.run("object.setProps", json!({"id": square, "name": "Square"})).unwrap();
+        let mask = app.run("file.place", json!({"path": path.to_string_lossy(), "at": [40, 40]})).unwrap()["ids"][0].as_u64().unwrap();
+        app.run("links.embed", json!({"ids": [mask]})).unwrap();
+        app.run("transparency.makeOpacityMask", json!({"ids": [square, mask]})).unwrap();
+        // The masked square is the opacity mask of another object, which is on the canvas.
+        app.run("transparency.makeOpacityMask", json!({"ids": [below, square]})).unwrap();
+        let list = app.run("links.list", json!({})).unwrap();
+        let ids: Vec<u64> = list["links"].as_array().unwrap().iter().map(|row| row["id"].as_u64().unwrap()).collect();
+        assert_eq!(row_details(app, &ids), ["Brushes: Contact Sheet", "Opacity Mask: Square, Front, Artboard 1", "Symbols: Leaf", "Symbols: Mark"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two images of one symbol read the same but for their numbers, which count from the front whatever the order of the
+    /// rows. An embedded image with a name of its own shows no place.
+    #[test]
+    fn rows_for_stacked_embedded_images_are_numbered_from_the_front() {
+        use crate::tests::panel_harness::Panel;
+
+        let (mut app, dir) = setup("embedded-stacked", &["one.png", "two.png"]);
+        let pair = [(); 2].map(|()| place(&mut app, &dir.join("one.png")));
+        app.run("links.embed", json!({"ids": pair})).unwrap();
+        app.run("symbol.new", json!({"name": "Pair", "ids": pair})).unwrap();
+        let single = place(&mut app, &dir.join("two.png"));
+        app.run("links.embed", json!({"ids": [single]})).unwrap();
+        let doc = app.session.active().unwrap().doc.clone();
+        let mut stored = vec![];
+        doc.visit_stored(|node, place| {
+            if !place.in_layers() && matches!(node.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                stored.push(node.id.0);
+            }
+        });
+        // A definition stores the backmost object first.
+        let [back, front] = stored[..] else { panic!("the symbol holds two images: {stored:?}") };
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.app().run("ui.relinkDialog", json!({"ids": [back, front, single]})).unwrap();
+        panel.frame();
+        let row = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("no {text}: {:?}", panel.texts())).center().y;
+        assert!(row("Symbols: Pair, 2/2") < row("Symbols: Pair, 1/2"), "the row of the back image is first");
+        assert!(!panel.texts().iter().any(|(text, _)| text.contains("Artboard 1")), "a name of its own shows no place");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_unknown_id_prevents_the_relink_dialog_from_opening() {
         let (mut app, dir) = setup("unknown-id", &["one.png"]);
