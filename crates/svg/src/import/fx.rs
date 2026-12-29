@@ -169,7 +169,12 @@ pub(super) fn outlined_sources(xml: &roxmltree::Document, ids: &HashSet<&str>) -
     if ids.is_empty() {
         return HashMap::new();
     }
-    sources_matching(xml, xml.input_text(), |_| None, |n, id| ids.contains(id) && !n.children().any(|p| p.tag_name().name() == "feImage"))
+    let keep = |n: roxmltree::Node, id: &str| ids.contains(id) && !n.children().any(|p| p.tag_name().name() == "feImage");
+    let mut sources = sources_matching(xml, xml.input_text(), |_| None, keep);
+    // Without its primitives a source is found by its id alone ([`source_of`]): a filter that is not kept
+    // can have the same ones.
+    sources.values_mut().for_each(|s| s.primitives.clear());
+    sources
 }
 
 /// Builds sources only for filters selected by `keep`.

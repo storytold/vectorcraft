@@ -9,7 +9,8 @@ use super::glow::glow_paint;
 use super::nodes::{MASK, doc_path, node_appearances, preserves_stroke_width, visible_compound_paths};
 use super::paint::{blur_filter, blur_room, feather_fade, filters_paint_silhouette, pixel_gradient, wide_feather_filter};
 use super::{
-    AppearanceItem, BezPath, BlendMode, FillRule, Node, NodeKind, PathData, Props, Rect, StrokeAlign, StrokeLayer, Writer, blend_css, fmt_num, stroke,
+    AppearanceItem, BezPath, BlendMode, CharStyle, FillRule, Node, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeLayer, Writer,
+    blend_css, fmt_num, stroke,
 };
 use vectorcraft_effects::RasterFx;
 
@@ -24,9 +25,9 @@ pub(crate) const FEATHER: &str = "feather";
 const KEPT: &str = "kept";
 
 /// The fill of the silhouette of a [`GLOW`], whose filter reads its alpha alone.
-pub(crate) const GLOW_FILL: &str = "#000";
+const GLOW_FILL: &str = "#000";
 /// The fill of the silhouette in a mask, which shows the art where it is opaque.
-pub(crate) const MASK_FILL: &str = "#fff";
+const MASK_FILL: &str = "#fff";
 
 /// The warning for a stroked image with an Inner Glow, which on the canvas shows only inside the frame.
 const IMAGE_GLOW: &str = "an Inner Glow on an image with a stroke also covers the part of the stroke outside the image";
@@ -47,16 +48,18 @@ impl EffectGroup {
     }
 }
 
-/// The value of [`OUTLINED`] for an effect of `kind` whose silhouette has the path data `d` and the
-/// even-odd fill rule or not. Import compares it, so a silhouette that another program changed stays.
-pub(crate) fn outlined_as(kind: &str, d: &str, even_odd: bool) -> String {
-    format!("{kind} {:x}", crate::fnv1a(d.as_bytes()) ^ u64::from(even_odd))
+/// The value of [`OUTLINED`] for an effect of `kind` that the elements with the text `parts` draw: the
+/// text of a filter or a mask is what follows its id. Import compares it, so an effect that another
+/// program changed stays as it is.
+pub(crate) fn outlined_as(kind: &str, parts: &[&str]) -> String {
+    format!("{kind} {:x}", crate::fnv1a(parts.join("\n").as_bytes()))
 }
 
 /// The silhouette that the effects of an object start at.
 pub(super) struct Silhouette {
     /// Its path data.
     d: String,
+    /// Whether its path has the even-odd fill rule.
     even_odd: bool,
     /// Whether the art that import makes of the file has this outline too, so that a live effect on it
     /// looks as the file does.
@@ -69,17 +72,20 @@ impl Silhouette {
         format!("d=\"{}\"{}", self.d, if self.even_odd { " fill-rule=\"evenodd\"" } else { "" })
     }
 
-    /// The attribute, after a space, of the group of an effect of `kind` that starts at it.
-    fn mark(&self, kind: &str) -> String {
-        let value = if self.reopens && kind != KEPT { outlined_as(kind, &self.d, self.even_odd) } else { KEPT.to_string() };
+    /// The attribute, after a space, of the group of an effect of `kind` that `parts` draw from it
+    /// ([`outlined_as`]).
+    fn mark(&self, kind: &str, parts: &[&str]) -> String {
+        let value = if self.reopens { outlined_as(kind, parts) } else { KEPT.to_string() };
         format!(" {OUTLINED}=\"{value}\"")
     }
 }
 
-/// The effect `at` of the raster effects `fx` of an object.
+/// One of the raster effects of an object.
 #[derive(Clone, Copy)]
 pub(super) struct ListedFx<'a> {
+    /// All raster effects of the object, in the order they apply.
     pub(super) fx: &'a [RasterFx],
+    /// The index of the effect in `fx`.
     pub(super) at: usize,
 }
 
@@ -118,7 +124,7 @@ impl Writer<'_> {
     }
 
     /// Is a fill or stroke in the art of `n` written as other shapes than the path it is on, such as a
-    /// stroke with a width profile as its filled outline?
+    /// stroke with a width profile as its filled outline, or a contour gradient as an image?
     fn writes_other_shapes(&self, n: &Node) -> bool {
         let mut art = n.clone();
         art.opacity = 1.0;
@@ -131,9 +137,14 @@ impl Writer<'_> {
                 _ => BezPath::new(),
             };
             let outlined = |s: &StrokeLayer| s.brush.is_some() || pixel_gradient(&s.paint, false).is_some() || stroke::writes_outline(&path, s);
-            let other = |i: &AppearanceItem| reshapes(i) || matches!(i, AppearanceItem::Stroke(s) if outlined(s));
+            let pixels = |fill: &Paint| pixel_gradient(fill, true).is_some();
+            let other = |i: &AppearanceItem| match i {
+                AppearanceItem::Stroke(s) => reshapes(i) || outlined(s),
+                AppearanceItem::Fill(_) => reshapes(i) || pixels(i.paint()),
+            };
+            let other_type = |st: &CharStyle| pixels(&st.fill) || st.has_stroke() && (self.opts.outline_text || outlined(&st.stroke_layer()));
             node_appearances(c).any(|ap| ap.items.iter().any(|i| self.item_draws(i, DrawnPlace::default()) && other(i)))
-                || !self.drawn_styles(c, |st| st.has_stroke() && (self.opts.outline_text || outlined(&st.stroke_layer()))).is_empty()
+                || !self.drawn_styles(c, other_type).is_empty()
         })
     }
 
@@ -178,15 +189,14 @@ impl Writer<'_> {
         let shape = silhouette.shape();
         let around = blur_room(f);
         let region = self.rect_attrs(region.inflate(around, around));
+        // Writes a filter, and gives its id and its text after that.
         let filter = |w: &mut Self, more: &str, body: &str| {
             let id = w.fresh_id("filter");
-            w.def(
-                1,
-                &format!("<filter id=\"{id}\" filterUnits=\"userSpaceOnUse\"{region}{more} color-interpolation-filters=\"sRGB\">{body}</filter>"),
-            );
-            id
+            let text = format!(" filterUnits=\"userSpaceOnUse\"{region}{more} color-interpolation-filters=\"sRGB\">{body}</filter>");
+            w.def(1, &format!("<filter id=\"{id}\"{text}"));
+            (id, text)
         };
-        let (marker, fades, blurs) = match f {
+        let (fades, blurs) = match f {
             RasterFx::InnerGlow { mode, opacity, blur, color, center } => {
                 if matches!(n.kind, NodeKind::Image(_)) {
                     // The canvas takes the glow of an image from its pixels.
@@ -201,35 +211,38 @@ impl Writer<'_> {
                     blend.push(("mix-blend-mode", blend_css(*mode).into()));
                     recorded = format!(" {}=\"{}\"", crate::import::BLEND, blend_css(*mode));
                 }
-                let id = filter(self, &recorded, &glow_paint(*blur, *center, &flood, None));
+                let (id, text) = filter(self, &recorded, &glow_paint(*blur, *center, &flood, None));
+                let blend = self.attrs(&blend);
+                let over = format!("<path {shape} fill=\"{GLOW_FILL}\" pointer-events=\"none\" filter=\"url(#{id})\"{blend}/>");
                 let mut fade = fade.take();
                 // The glow blends in an isolated object, and the group is all that holds both.
                 if let Some(props) = fade.as_mut().filter(|_| n.isolate) {
                     props.push(("isolation", "isolate".into()));
                 }
                 let isolates = fade.as_ref().is_some_and(|props| !props.is_empty());
-                self.open_effect(n, &silhouette.mark(GLOW), fade, mixes);
-                let blend = self.attrs(&blend);
-                return Some(vec![EffectGroup {
-                    over: Some(format!("<path {shape} fill=\"{GLOW_FILL}\" pointer-events=\"none\" filter=\"url(#{id})\"{blend}/>")),
-                    isolates,
-                }]);
+                self.open_effect(n, &silhouette.mark(GLOW, &[&text, &over]), fade, mixes);
+                return Some(vec![EffectGroup { over: Some(over), isolates }]);
             }
-            // Import has no live effect for this fade, so the mask stays one there.
-            RasterFx::Feather { radius, wide: true } => (silhouette.mark(KEPT), wide_feather_filter(*radius), None),
+            RasterFx::Feather { radius, wide: true } => (wide_feather_filter(*radius), None),
             RasterFx::Feather { radius, .. } => {
                 let inside = "<feComposite in=\"SourceGraphic\" in2=\"fade\" operator=\"in\"/>";
-                (silhouette.mark(FEATHER), format!("{}{inside}", feather_fade(*radius)), Some(blur_filter(*radius, false)))
+                (format!("{}{inside}", feather_fade(*radius)), Some(blur_filter(*radius, false)))
             }
             _ => return None,
         };
-        let fades = filter(self, "", &fades);
+        let (fades, fades_text) = filter(self, "", &fades);
         let mask = self.fresh_id("mask");
-        self.def(1, &format!("<mask id=\"{mask}\" {MASK}{region}><path {shape} fill=\"{MASK_FILL}\" filter=\"url(#{fades})\"/></mask>"));
-        self.open_effect(n, &format!("{marker} mask=\"url(#{mask})\""), fade.take(), mixes);
+        let mask_text = format!(" {MASK}{region}><path {shape} fill=\"{MASK_FILL}\" filter=\"url(#{fades})\"/></mask>");
+        self.def(1, &format!("<mask id=\"{mask}\"{mask_text}"));
+        let blurs = blurs.map(|blurs| filter(self, "", &blurs));
+        let mark = match &blurs {
+            Some((_, blurs_text)) => silhouette.mark(FEATHER, &[&fades_text, &mask_text, blurs_text]),
+            // Import has no live effect for the wide fade, so the mask stays one there.
+            None => format!(" {OUTLINED}=\"{KEPT}\""),
+        };
+        self.open_effect(n, &format!("{mark} mask=\"url(#{mask})\""), fade.take(), mixes);
         let mut groups = vec![EffectGroup::isolated()];
-        if let Some(blurs) = blurs {
-            let blurs = filter(self, "", &blurs);
+        if let Some((blurs, _)) = blurs {
             self.open_effect(n, &format!(" filter=\"url(#{blurs})\""), None, "");
             groups.push(EffectGroup::isolated());
         }

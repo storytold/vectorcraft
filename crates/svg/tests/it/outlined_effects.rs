@@ -5,10 +5,11 @@ use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use craft_svg::tree::draw::resvg;
 use serde_json::json;
 use std::sync::Arc;
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextObject, WidthProfile,
 };
+use vectorcraft_effects::RasterFx;
 use vectorcraft_svg::{ExportOptions, base64_encode, export, export_full, import_with_report};
 use vectorcraft_testkit::raster::{Image, assert_rgb, assert_similar, render_artboard, render_region};
 
@@ -71,16 +72,21 @@ fn drawn(svg: &str) -> Image {
     Image { width: 200 * SCALE, height: 120 * SCALE, rgba: pm.data().to_vec() }
 }
 
+/// The largest difference between two colors in one channel.
+fn apart(a: [u8; 3], b: [u8; 3]) -> u8 {
+    (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap()
+}
+
 /// The canvas and the exported file, after checking that they look alike.
 #[track_caller]
 fn alike(what: &str, d: &Document, opts: &ExportOptions) -> (Image, Image, String) {
     let svg = export(d, opts);
     let (canvas, file) = (render_region(d, d.artboards[0].rect, f64::from(SCALE)), drawn(&svg));
-    let apart = |x: u32| {
+    let at = |x: u32| {
         let (c, f) = (canvas.over_white(x, 60 * SCALE), file.over_white(x, 60 * SCALE));
-        (c.iter().zip(f).map(|(c, f)| c.abs_diff(f)).max().unwrap(), x, c, f)
+        (apart(c, f), x, c, f)
     };
-    let (most, x, c, f) = (0..200 * SCALE).map(apart).max_by_key(|(most, ..)| *most).unwrap();
+    let (most, x, c, f) = (0..200 * SCALE).map(at).max_by_key(|(most, ..)| *most).unwrap();
     assert!(most <= 40, "{what}, {} pt: canvas {c:?}, file {f:?}\n{svg}", f64::from(x) / f64::from(SCALE));
     assert_similar(&canvas, &file, 40.0, 0.02);
     (canvas, file, svg)
@@ -110,7 +116,7 @@ fn glows_and_feathers_start_at_the_path_of_a_stroke() {
             let past = if effect.id == "stylize.feather" { [255; 3] } else { [0, 0, 255] };
             for (which, image) in [("canvas", &canvas), ("file", &file)] {
                 let c = image.over_white(57 * SCALE, 60 * SCALE);
-                assert!(c.iter().zip(past).all(|(c, p)| c.abs_diff(p) <= 3), "{what}: the {which} has {c:?} outside the path");
+                assert!(apart(c, past) <= 3, "{what}: the {which} has {c:?} outside the path");
             }
         }
     }
@@ -275,12 +281,18 @@ fn other_effects_have_no_outline() {
     straight.kind = Node::path(NodeId(0), shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 60.0)), Appearance::default()).kind;
     let mut unstroked = square(StrokeAlign::Center, vec![feather(4.0)]);
     unstroked.appearance.stroke_mut().unwrap().paint = Paint::None;
+    let drawn_by_effects = |id: &str| {
+        let own_art = Effect { id: id.into(), params: json!({}), visible: true };
+        square(StrokeAlign::Center, vec![feather(4.0), own_art])
+    };
     for (what, n) in [
         ("an effect of the stroke", on_stroke),
         ("a radius of 0", square(StrokeAlign::Center, vec![feather(0.0)])),
         ("a clear glow", square(StrokeAlign::Center, vec![clear])),
         ("a straight path", straight),
         ("a stroke without paint", unstroked),
+        ("crop marks", drawn_by_effects(vectorcraft_effects::CROP_MARKS)),
+        ("a halftone", drawn_by_effects(vectorcraft_effects::addons::halftone::HALFTONE)),
     ] {
         let svg = export(&doc(n), &ExportOptions::default());
         assert!(!svg.contains(OUTLINED), "{what}: {svg}");
@@ -292,6 +304,11 @@ fn other_effects_have_no_outline() {
 fn a_changed_outlined_group_is_not_reopened() {
     let from = |effect: Effect| export(&doc(square(StrokeAlign::Center, vec![effect])), &ExportOptions::default());
     let (glowing, feathered) = (from(glow(12.0, "edge", "normal")), from(feather(12.0)));
+    /// The end of the definitions, with one more filter.
+    const BLUR: &str = r#"<filter id="more" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="1"/></filter></defs>"#;
+    let marked = format!("<g {OUTLINED}=");
+    let glow_filter = glowing.split("<filter id=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap();
+    let shared = format!(r#"<rect width="4" height="4" filter="url(&#35;{glow_filter})"/>"#);
     let rect = r#"<rect width="4" height="4"/>"#;
     let at_end = |svg: &str| svg.replacen("</g>", &format!("{rect}</g>"), 1);
     let start = glowing.find(&format!("<g {OUTLINED}")).unwrap();
@@ -317,14 +334,68 @@ fn a_changed_outlined_group_is_not_reopened() {
         ("a narrower mask", &feathered, feathered.replace(mask_tag, &mask_tag.replace(&format!(" width=\"{mask_width}\""), " width=\"50\""))),
         ("a missing mask", &feathered, feathered.replace("<mask id=\"", "<mask id=\"x")),
         ("another blur", &feathered, feathered.replace("<feGaussianBlur in=\"SourceGraphic\"", "<feOffset in=\"SourceGraphic\"")),
+        ("another operator", &feathered, feathered.replace(r#"in2="fade" operator="in""#, r#"in2="fade" operator="out""#)),
+        ("other mask units", &feathered, feathered.replace("<mask ", r#"<mask maskContentUnits="objectBoundingBox" "#)),
+        ("a style on the silhouette", &glowing, glowing.replace("</defs>", "</defs><style>path[pointer-events] { fill: none }</style>")),
+        ("one filter linked by a character reference", &glowing, glowing.replace("</svg>", &format!("{shared}</svg>"))),
+        ("a filter on the group", &glowing, glowing.replace("</defs>", BLUR).replace(&marked, &format!("<g filter=\"url(#more)\" {OUTLINED}="))),
     ] {
         assert_ne!(svg, &changed, "{what}: the file is changed");
-        let (back, _) = import_with_report(&changed).unwrap();
-        let live = live(&back);
-        assert!(
-            !live.iter().any(|f| matches!(f, vectorcraft_effects::RasterFx::InnerGlow { .. } | vectorcraft_effects::RasterFx::Feather { .. })),
-            "{what}: {live:?}"
-        );
+        for source in [&changed, &as_image(&changed)] {
+            let (back, _) = import_with_report(source).unwrap();
+            let live = live(&back);
+            assert!(!live.iter().any(|f| matches!(f, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. })), "{what}: {live:?}");
+            // Without its mask, the group is drawn in other ways.
+            if what != "a missing mask" {
+                assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&changed), 40.0, 0.02);
+            }
+        }
+    }
+}
+
+/// A transform or a filter on other art in the file does not keep an effect from reopening live.
+#[test]
+fn other_art_does_not_keep_an_outlined_effect_from_reopening() {
+    for effect in [feather(12.0), glow(12.0, "edge", "normal")] {
+        let svg = export(&doc(square(StrokeAlign::Center, vec![effect.clone()])), &ExportOptions::default());
+        let other = r#"<style>.other { transform: scale(1, 0.5) }</style><rect class="other" width="4" height="4"/><g transform="scale(1 0.5)"><rect width="4" height="4"/></g>"#;
+        let (back, _) = import_with_report(&svg.replace("</svg>", &format!("{other}</svg>"))).unwrap();
+        assert_eq!(live(&back), vectorcraft_effects::raster_effects(&[effect]), "{svg}");
+    }
+}
+
+/// An image element that stretches an SVG scales its effects unevenly, so they keep their silhouette.
+#[test]
+fn outlined_effects_keep_their_appearance_in_a_stretched_image() {
+    for effect in [feather(12.0), glow(12.0, "edge", "normal")] {
+        let svg = export(&doc(square(StrokeAlign::Center, vec![effect.clone()])), &ExportOptions::default());
+        let stretched =
+            as_image(&svg).replace("<image width=\"200\" height=\"120\"", "<image preserveAspectRatio=\"none\" width=\"200\" height=\"60\"");
+        let skewed = as_image(&svg).replace("<image ", "<image transform=\"scale(1 0.5)\" ");
+        for source in [&stretched, &skewed] {
+            let (back, _) = import_with_report(source).unwrap();
+            assert!(!live(&back).iter().any(|f| matches!(f, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. })), "{}: {source}", effect.id);
+            assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(source), 40.0, 0.02);
+        }
+    }
+}
+
+/// A contour gradient is written as an image of the box of its path, which a live effect would follow.
+#[test]
+fn effects_on_a_contour_fill_keep_the_outline_of_the_path() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.5, 1.0))];
+    let fill = GradientPaint {
+        contour: Some(ContourGradient { distance: 5.0, ..Default::default() }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+    };
+    for effect in [feather(12.0), glow(12.0, "edge", "normal")] {
+        let look = Appearance::basic(Paint::Gradient(Box::new(fill.clone())), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 12.0);
+        let mut n = Node::path(NodeId(100), shapes::ellipse(Rect::new(60.0, 20.0, 140.0, 100.0)), look);
+        n.appearance.effects.push(effect.clone());
+        let svg = export(&doc(n), &ExportOptions::default());
+        assert!(svg.contains(KEPT), "{}: {svg}", effect.id);
+        let (back, _) = import_with_report(&svg).unwrap();
+        assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&svg), 40.0, 0.02);
     }
 }
 
@@ -365,7 +436,7 @@ fn a_glowing_group_still_blends_with_the_art_below() {
     assert!(svg.contains(OUTLINED), "{svg}");
     let (canvas, file) = (render_artboard(&d), drawn(&svg));
     let (c, f) = (canvas.over_white(100, 60), file.over_white(100 * SCALE, 60 * SCALE));
-    assert!(c.iter().zip(f).all(|(c, f)| c.abs_diff(f) <= 3), "canvas {c:?}, file {f:?}\n{svg}");
+    assert!(apart(c, f) <= 3, "canvas {c:?}, file {f:?}\n{svg}");
 }
 
 /// The glow of an isolated object does not blend with the art below it: yellow multiplied by blue would
@@ -385,5 +456,5 @@ fn the_glow_of_an_isolated_object_blends_in_the_object_alone() {
     // 7 points inside the path, where the object has no paint but the glow.
     let (c, f) = (canvas.over_white(67, 60), file.over_white(67 * SCALE, 60 * SCALE));
     assert!(f[0] > 60, "the glow is yellow over the blue: {f:?}\n{svg}");
-    assert!(c.iter().zip(f).all(|(c, f)| c.abs_diff(f) <= 40), "canvas {c:?}, file {f:?}\n{svg}");
+    assert!(apart(c, f) <= 40, "canvas {c:?}, file {f:?}\n{svg}");
 }

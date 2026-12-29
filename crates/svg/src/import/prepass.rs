@@ -338,7 +338,7 @@ pub(super) fn prepass<'s>(
     if markers.contains(crate::export::MIXES) {
         found.mixing = mixing(svg, xml, &mut edits);
     }
-    let _ = outlined::reopen(svg, xml, &mut edits);
+    let _ = outlined::reopen(svg, xml, &mut edits, false);
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
     }

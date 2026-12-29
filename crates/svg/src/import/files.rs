@@ -129,6 +129,8 @@ pub(in crate::import) struct Files {
     svg_text: AtomicU64,
     /// SVG images were left out for exceeding [`MAX_NESTED_SVG_READS`] or [`MAX_NESTED_SVG_TEXT`].
     too_much_svg_read: AtomicBool,
+    /// An SVG read so far can scale its images unevenly ([`Files::note_stretching`]).
+    stretches: AtomicBool,
     /// Images are left out because the limits on reading linked files prevent reading or decoding them.
     too_much_linked: AtomicBool,
     /// The identity of each linked SVG file and the hrefs of its images left out for the linked-file
@@ -1201,6 +1203,12 @@ impl Files {
         }
     }
 
+    /// Notes whether `xml` can scale the SVG images in it unevenly ([`super::outlined::stretches_images`]).
+    /// An SVG that holds images is noted before they are read.
+    pub(in crate::import) fn note_stretching(&self, xml: &roxmltree::Document) {
+        self.stretches.fetch_or(super::outlined::stretches_images(xml), Ordering::Relaxed);
+    }
+
     /// What usvg makes of the SVG holding the images ([`budget::check`], [`circles::measure`]): its
     /// images make at most what is left of [`budget::Cost::limits()`]. `images` is what usvg does
     /// with them, by the `href`s it asks for them by.
@@ -1658,7 +1666,8 @@ impl Files {
             return leave_out(&self.too_much_svg_read, true);
         };
         self.take_data_urls(&xml, &HashMap::new(), &mut edits);
-        let kept = super::outlined::reopen(text, &xml, &mut edits);
+        let kept = super::outlined::reopen(text, &xml, &mut edits, self.stretches.load(Ordering::Relaxed));
+        self.note_stretching(&xml);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
         // What the edits add counts as text read, as above. What usvg makes of it is measured below.

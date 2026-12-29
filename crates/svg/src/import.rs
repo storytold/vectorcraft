@@ -341,6 +341,7 @@ fn import_after(
     let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
     files.note_outside(read.input_text(), None, reuse.outside);
+    files.note_stretching(read);
     files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     let tree = {

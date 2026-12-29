@@ -41,7 +41,7 @@ pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
 use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
-pub(crate) use outlined::{FEATHER, GLOW, GLOW_FILL, MASK_FILL, OUTLINED, outlined_as};
+pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 pub use paint::SHARED_IMAGE_SIZE;
