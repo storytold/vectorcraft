@@ -860,6 +860,33 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
             whole,
             [true, true],
         ),
+        (
+            "too many copies on a fill row without paint",
+            Affine::IDENTITY,
+            |n| {
+                with_copies(n, |n| {
+                    n.opacity = 1.0;
+                    let mut fill = n.appearance.fill().unwrap().clone();
+                    fill.paint = vectorcraft_color::Paint::None;
+                    fill.effects = std::mem::take(&mut n.appearance.effects);
+                    n.appearance.items.push(AppearanceItem::Fill(fill));
+                });
+            },
+            |_| {},
+            whole,
+            [true, true],
+        ),
+        (
+            "a see-through guide in the tiles",
+            Affine::IDENTITY,
+            |n| {
+                n.opacity = 0.5;
+                guide(n);
+            },
+            |_| {},
+            whole,
+            [false, false],
+        ),
         ("a clipping path", Affine::IDENTITY, see_through, clip, whole, [false, false]),
         ("a compound clipping path", Affine::IDENTITY, see_through, compound_clip, whole, [false, false]),
         ("a guide", Affine::IDENTITY, see_through, guide, whole, [false, false]),

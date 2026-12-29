@@ -398,7 +398,8 @@ fn a_see_through_pattern_fill_past_the_limit_is_not_flattened_for_eps() {
     let mut clear = black(&mut d);
     clear.opacity = 0.5;
     let instance = node(&mut d, NodeKind::SymbolInstance { symbol: "squares".into(), xf: Affine::IDENTITY });
-    d.patterns.push(PatternDef::new("tile", vec![Arc::new(clear), Arc::new(instance)]));
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("tile", vec![Arc::new(clear), Arc::new(instance)]) });
 
     for (limit, one_color) in [(MAX_GENERATED, false), (LIMIT, true)] {
         let (_, warnings) = with_max_generated(limit, || fileio::encode_with_warnings(&d, "eps", &json!({}))).unwrap();

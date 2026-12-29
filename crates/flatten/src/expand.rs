@@ -538,7 +538,9 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
 /// Tile art `n` without guides or hidden or clear objects and paint rows. Blend members stay for the steps.
 fn without_undrawn(n: &Node) -> Option<Node> {
     let mut n = (n.visible && n.opacity > 0.0 && !matches!(n.kind, NodeKind::Path { guide: true, .. })).then(|| n.clone())?;
-    n.appearance.items.retain(|i| i.visible() && i.opacity() > 0.0);
+    // An overprinting row without a paint is written on separation plates.
+    let written = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && (!i.paint().is_none() || i.overprint());
+    n.appearance.items.retain(written);
     if !matches!(n.kind, NodeKind::Blend { .. })
         && let Some(children) = n.children_mut()
     {
@@ -743,7 +745,7 @@ impl<'a> TileSearch<'a> {
     /// [`brush_art_shows_transparency`](crate::brush_art_shows_transparency).
     fn art(&self, n: &Node, on: bool, levels: u32) -> bool {
         let (d, colorize) = (self.d, self.colorize);
-        if !n.visible {
+        if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
             return false;
         }
         let on = on || blended(n) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
