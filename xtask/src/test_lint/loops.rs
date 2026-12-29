@@ -141,9 +141,9 @@ fn list_start(m: &[u8], from: usize) -> Option<usize> {
     }
 }
 
-/// The brace of the body of the `while` whose condition starts at `from`. The braces in the pattern of
-/// a `let` are not it.
-fn checked_open(m: &[u8], from: usize) -> Option<usize> {
+/// The brace of the body of the `while` or `if` whose condition starts at `from`. The braces in the
+/// pattern of a `let` are not it.
+pub(super) fn checked_open(m: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     loop {
         match m.get(i)? {
@@ -157,7 +157,7 @@ fn checked_open(m: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Whether the word `word` is at `at`.
-fn is_word(m: &[u8], at: usize, word: &[u8]) -> bool {
+pub(super) fn is_word(m: &[u8], at: usize, word: &[u8]) -> bool {
     m.get(at..).is_some_and(|rest| rest.starts_with(word))
         && !m[..at].last().copied().is_some_and(is_ident)
         && !m.get(at + word.len()).copied().is_some_and(is_ident)

@@ -8,19 +8,20 @@ use serde_json::json;
 use super::{PLACEHOLDER, named, plugin_revision, shown_document};
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
-use crate::panels::action_studio::{NOTHING_RECORDED, PLAY_ENTRY, TOGGLE_RECORDING, shown_rows, still_playing};
+use crate::panels::action_studio::{NOTHING_RECORDED, PLAY_ENTRY, TOGGLE_RECORDING, amounts_key, shown_rows, still_playing};
 
 /// What precedes the name of an entry in a group.
 const INDENT: &str = "    ";
 
 /// What the rows are made from: the list's version, `None` with no document open; whether an entry can play; the
-/// interface language; and the plug-ins, whose effects name entries.
-pub(super) type Key = (Option<u64>, bool, &'static str, u64);
+/// interface language; the plug-ins, whose effects name entries; and what the distances and angles after the names are
+/// written with ([`amounts_key`]).
+pub(super) type Key = (Option<u64>, bool, &'static str, u64, u64);
 
 /// The [`Key`] of the rows `app` lists now.
 pub(super) fn key(app: &VectorcraftApp) -> Key {
     let list = app.session.active().map(|st| st.action_studio.revision());
-    (list, can_play(app), crate::i18n::current().code(), plugin_revision())
+    (list, can_play(app), crate::i18n::current().code(), plugin_revision(), amounts_key(app))
 }
 
 /// Whether the entries can play: the document is shown, and no playback still runs.
@@ -293,6 +294,32 @@ mod tests {
         }
     }
 
+    /// Both Edit menu labels show move distances. They follow the unit, nudge preferences, and number format
+    /// while recording is paused.
+    #[test]
+    fn a_move_shows_its_distance_in_the_documents_unit() {
+        let (app, ctx) = recording_app();
+        let mut app = crate::testing::windowed_in(app, &ctx);
+        crate::testing::set_number_region(&mut app, &ctx, "en-US");
+        rectangle(&mut app, 10);
+        run(&mut app, "object.move", json!({ "dx": 72, "dy": 0 }));
+        run(&mut app, "object.nudge", json!({ "dx": 0, "dy": -1 }));
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +72 pt", "Nudge Y -1 pt"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge Y -1 pt");
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": true }));
+        app.session.prefs.keyboard_increment = 36.0;
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +72 pt", "Nudge Y -36 pt"]);
+        run(&mut app, "document.setUnits", json!({ "units": "in" }));
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +1 in", "Nudge Y -0.5 in"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge Y -0.5 in");
+        run(&mut app, "prefs.set", json!({ "key": "constrainAngle", "value": 90 }));
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +1 in", "Nudge X -0.5 in"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge X -0.5 in");
+        crate::testing::set_number_region(&mut app, &ctx, "de-DE");
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +1 in", "Nudge X -0,5 in"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge X -0,5 in");
+    }
+
     /// A fill or stroke of none says which of the two it is, in the submenu and in Edit › Replay.
     #[test]
     fn a_paint_of_none_names_its_command() {
@@ -304,6 +331,28 @@ mod tests {
             let name = format!("none [{label}]");
             assert_eq!(listed(&mut app, &ctx).last(), Some(&name));
             assert_eq!(replay_row(&mut app, &ctx).0, format!("Replay {name}"));
+        }
+    }
+
+    /// A renamed matrix transform, effect or paint of none keeps its kind in brackets, after the amount when it has one.
+    /// A renamed command of one kind shows no brackets.
+    #[test]
+    fn a_renamed_entry_keeps_its_kind() {
+        let (app, ctx) = recording_app();
+        let mut app = crate::testing::windowed_in(app, &ctx);
+        crate::testing::set_number_region(&mut app, &ctx, "en-US");
+        rectangle(&mut app, 10);
+        for (command, params, shown) in [
+            ("object.transform", json!({ "matrix": [1, 0, 0, 1, 72, 0] }), "Mine X +72 pt [Move]"),
+            ("object.move", json!({ "dx": 72, "dy": 0 }), "Mine X +72 pt"),
+            ("effect.apply", json!({ "effect": "stylize.dropShadow" }), "Mine [Drop Shadow]"),
+            ("paint.setFill", json!({ "none": true }), "Mine [none]"),
+        ] {
+            run(&mut app, command, params);
+            let id = app.session.active().and_then(|st| st.action_studio.newest_entry()).expect("the entry").id;
+            run(&mut app, "actionStudio.rename", json!({ "id": id, "name": "Mine" }));
+            assert_eq!(listed(&mut app, &ctx).last().map(String::as_str), Some(shown), "{command}");
+            assert_eq!(replay_row(&mut app, &ctx).0, format!("Replay {shown}"), "{command}");
         }
     }
 
@@ -341,7 +390,7 @@ mod tests {
         menu.frame();
         let before = undo_steps(&menu.app());
         open(&mut menu);
-        menu.click_menu_item("Rotate…");
+        menu.click_menu_item("Rotate 30°");
         assert!(!menu.app().any_dialog_open(), "the row opens no dialog");
         assert_eq!(undo_steps(&menu.app()), before + 1);
     }
