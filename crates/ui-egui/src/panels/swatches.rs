@@ -12,7 +12,6 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, IconId, Selection};
@@ -1151,8 +1150,11 @@ pub(super) fn paint_swatch(
     }
 }
 
+/// The number of pattern swatch images above which those no longer shown are dropped.
+const PATTERN_IMAGES_KEPT: usize = 256;
+
 /// The pattern swatch images. Each has which making of it this is: one made again takes the place of the one before.
-type PatternImages = crate::graphics::ShownPictures<PatternKey, (u64, Option<egui::TextureHandle>, Rc<PatternUses>), 256>;
+type PatternImages = crate::graphics::ShownPictures<PatternKey, (u64, Option<egui::TextureHandle>, Arc<PatternUses>), PATTERN_IMAGES_KEPT>;
 
 thread_local! {
     static PATTERN_IMAGES: crate::graphics::TexCache<PatternImages> = crate::graphics::TexCache::default();
@@ -1173,14 +1175,14 @@ fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, pai
     let Some((key, uses)) = pattern_key(doc, &cms, pattern, px) else { return false };
     let kept = crate::ink_retry::KeptPicture::new(ctx, "pattern-swatches", &key);
     let tries = kept.tries();
-    let shown = PATTERN_IMAGES.with(|c| c.borrow_mut().get(&key).filter(|(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone()));
+    let shown = PATTERN_IMAGES.with(|c| c.borrow_mut().get(ctx, &key, |(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone()));
     let tex = shown.unwrap_or_else(|| {
         #[cfg(test)]
         PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
         let tex = kept
             .draw(|| pattern_image(doc, pattern, px))
             .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
-        PATTERN_IMAGES.with(|c| c.borrow_mut().insert(key, (tries, tex.clone(), uses)));
+        PATTERN_IMAGES.with(|c| c.borrow_mut().insert(ctx, key, (tries, tex.clone(), uses)));
         tex
     });
     let Some(tex) = tex else { return false };
@@ -1208,8 +1210,8 @@ struct PatternUses {
 }
 
 /// The resources the art of pattern `def` of `doc` uses, worked out once while that version of the document is shown.
-fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Rc<PatternUses> {
-    type ByName = RefCell<HashMap<String, Rc<PatternUses>>>;
+fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Arc<PatternUses> {
+    type ByName = RefCell<HashMap<String, Arc<PatternUses>>>;
     thread_local! {
         static MEMO: RefCell<Memo<Document, ByName>> = RefCell::new(Memo::default());
     }
@@ -1217,17 +1219,17 @@ fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Rc<PatternUses> {
     let by_name = MEMO.with(|m| m.borrow_mut().get(doc, 0, ByName::default));
     let mut by_name = by_name.borrow_mut();
     if let Some(uses) = by_name.get(&def.name) {
-        return Rc::clone(uses);
+        return Arc::clone(uses);
     }
     let deps = art_resources(doc, def.art.iter().map(|a| &**a));
-    let uses = Rc::new(PatternUses { art: def.art.iter().map(Arc::downgrade).collect(), deps });
-    by_name.insert(def.name.clone(), Rc::clone(&uses));
+    let uses = Arc::new(PatternUses { art: def.art.iter().map(Arc::downgrade).collect(), deps });
+    by_name.insert(def.name.clone(), Arc::clone(&uses));
     uses
 }
 
 /// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`, and what
 /// keeps the key's addresses; `None` when `doc` has no such pattern.
-fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<(PatternKey, Rc<PatternUses>)> {
+fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<(PatternKey, Arc<PatternUses>)> {
     let def = doc.pattern(name)?;
     let uses = pattern_uses(doc, def);
     let key = (

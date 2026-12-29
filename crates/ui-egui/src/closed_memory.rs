@@ -63,6 +63,7 @@ pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
     vectorcraft_render::release_kept_renderers();
     panels::navigator::retain_open(ctx, open);
     panels::transparency::retain_open(ctx, open);
+    panels::graphic_styles::retain_open(ctx, open);
     forget_dropped_art(ctx);
     asset_export::forget_thumbs();
 }
