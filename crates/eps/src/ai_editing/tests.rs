@@ -6751,6 +6751,31 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_defined_by_one_repeat() {
     assert!(!text.contains("%AI3_BeginPattern"));
 }
 
+/// An opaque path that lies exactly on a copy of another one is written once, also when the paths have
+/// been scaled, which leaves them the axes of their connector ports.
+#[test]
+fn a_scaled_path_hides_the_equal_copy_under_it_in_a_pattern() {
+    let tiled = |scaled: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = [0.0, 20.0].map(|x| square(&mut doc, Rect::new(x, 4.0, x + 12.0, 16.0), Color::rgb(1.0, 0.0, 0.0)));
+        if scaled {
+            for n in &mut art {
+                n.transform(Affine::scale(0.5), false);
+                n.transform(Affine::scale(2.0), false);
+                assert!(n.extras().port_frame.is_some());
+            }
+        }
+        let mut def = vectorcraft_doc::PatternDef::new("Twice", art.map(Arc::new).to_vec());
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        doc.patterns.push(def);
+        filled_with(&mut doc, "Twice", Rect::new(20.0, 20.0, 180.0, 80.0));
+        let text = program(&doc);
+        let (_, definition) = text.split_once("%AI3_BeginPattern: (Twice)").unwrap();
+        definition.split_once("%AI3_EndPattern").unwrap().0.to_owned()
+    };
+    assert_eq!(tiled(true), tiled(false));
+}
+
 /// A document with a pattern "Weave" of a 63 pt tile holding `png` (7 × 7 pixels) at 70 × 70 pt
 /// nine times, on the tile's own place and those of its eight neighbors, and shapes of 900 × 900 pt
 /// filled with it, `fills` of them.

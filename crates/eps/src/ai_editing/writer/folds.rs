@@ -280,7 +280,14 @@ impl Writer<'_> {
             || n.opacity < 1.0
             || n.blend != BlendMode::Normal
             || !ap.effects.is_empty()
-            || *e != (NodeExtras { embedded_profile: e.embedded_profile, pixelated: e.pixelated, ..NodeExtras::default() })
+            || *e
+                != (NodeExtras {
+                    embedded_profile: e.embedded_profile,
+                    pixelated: e.pixelated,
+                    port_frame: e.port_frame,
+                    port_segment_delta: e.port_segment_delta,
+                    ..NodeExtras::default()
+                })
         {
             return false;
         }

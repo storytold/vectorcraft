@@ -239,6 +239,12 @@
 //!   draws ([`private_guides`]).
 //! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
 //!   merge into a list that does not compile ([`counted_rows`]).
+//! - `replaced-window`: a test gives its app a new window after a dialog opened in the old one, so the
+//!   dialog is gone ([`replaced_window`]).
+//! - `unmade-folder`: a test saves a file in a folder of its test folder that nothing made
+//!   ([`unmade_folder`]).
+//! - `split-canvas`: a panel moved into the frame of the canvas, which takes no other panel
+//!   ([`split_canvas`]).
 //! - `unseeded-random`: random input that the seed of the test run does not set ([`unseeded_random`]).
 //! - `copied-message`: a test that looks for words copied from a message that has a constant, so a
 //!   change of the message breaks the test, or leaves it looking for words that nothing gives
@@ -263,7 +269,12 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
-//! Two read code that ships for a wrong answer:
+//! `joined-values` reads code that ships for a message that stays in English: its text has two values side
+//! by side, and no row of a catalog can match it ([`joined_values`]).
+//!
+//! Three read code that ships for a wrong answer:
+//! - `default-extras`: the rarely set parts of an object compared with their default, which a path that was
+//!   scaled or turned never equals ([`default_extras`]).
 //! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
 //!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
@@ -370,6 +381,7 @@ mod copied_message;
 mod counted_rows;
 mod deep_stack;
 mod default_brush;
+mod default_extras;
 mod default_swatch;
 mod direct_files;
 mod document_date;
@@ -398,6 +410,7 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod joined_values;
 mod last_by_name;
 mod link_time;
 mod loaded;
@@ -424,6 +437,7 @@ mod reach;
 mod refused_boolean;
 mod render_origin;
 mod repeat_scan;
+mod replaced_window;
 mod section_name;
 mod session_fonts;
 mod set_compare;
@@ -432,6 +446,7 @@ mod shared_process;
 mod shared_state;
 mod shared_test;
 mod silent_cut;
+mod split_canvas;
 mod subset;
 mod tag_count;
 mod test_only_fn;
@@ -443,6 +458,7 @@ mod unbounded_wait;
 mod uncut_outline;
 mod unheld_answer;
 mod unknown_command;
+mod unmade_folder;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unseeded_random;
@@ -575,6 +591,11 @@ pub enum Rule {
     PairedSearch,
     RefusedBoolean,
     UncutOutline,
+    JoinedValues,
+    DefaultExtras,
+    ReplacedWindow,
+    UnmadeFolder,
+    SplitCanvas,
     UnseededRandom,
     CopiedFile,
     ThreadSpawn,
@@ -676,6 +697,11 @@ impl Rule {
         Rule::PairedSearch,
         Rule::RefusedBoolean,
         Rule::UncutOutline,
+        Rule::JoinedValues,
+        Rule::DefaultExtras,
+        Rule::ReplacedWindow,
+        Rule::UnmadeFolder,
+        Rule::SplitCanvas,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::ThreadSpawn,
@@ -777,6 +803,11 @@ impl Rule {
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
             Rule::UncutOutline => "uncut-outline",
+            Rule::JoinedValues => "joined-values",
+            Rule::DefaultExtras => "default-extras",
+            Rule::ReplacedWindow => "replaced-window",
+            Rule::UnmadeFolder => "unmade-folder",
+            Rule::SplitCanvas => "split-canvas",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
@@ -992,6 +1023,21 @@ impl Rule {
             Rule::RefusedBoolean => {
                 "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
             }
+            Rule::JoinedValues => {
+                "write one whole sentence for each case, or put words between the values: a catalog row can't have two placeholders side by side"
+            }
+            Rule::DefaultExtras => {
+                "ask `NodeExtras::only_ports()`, or give the compared `NodeExtras` the `port_frame` and `port_segment_delta` of the object: every transform but a move sets them on a path, and they draw nothing"
+            }
+            Rule::ReplacedWindow => {
+                "use `threaded_in_window`, which keeps the window of the app, or give the app its jobs before the dialog opens: the dialogs stay in the old window"
+            }
+            Rule::UnmadeFolder => {
+                "make the folder first, with `std::fs::create_dir_all(dir.file(\"doc\"))`: the folder of a test is empty, and a save makes no folders"
+            }
+            Rule::SplitCanvas => {
+                "dock the panel at a side of the docked area with `DockPlacement::Edge(…)`, or beside another panel: the canvas takes neither tabs nor splits"
+            }
             Rule::CopiedFile => {
                 "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
             }
@@ -1141,6 +1187,7 @@ fn route_gate_changed(
 /// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`,
 /// `foreign-href` and `english-label`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
+/// `joined-values` and `default-extras` read the code that ships as well.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1149,6 +1196,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::PairedSearch
             | Rule::RefusedBoolean
             | Rule::UncutOutline
+            | Rule::JoinedValues
+            | Rule::DefaultExtras
             | Rule::CopiedFile
             | Rule::ThreadSpawn
             | Rule::RandomSource
@@ -3884,6 +3933,11 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(repeat_scan::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
+    hits.extend(joined_values::hits(&file, inherited_cfgs));
+    hits.extend(default_extras::hits(&file, inherited_cfgs));
+    hits.extend(replaced_window::hits(&file));
+    hits.extend(unmade_folder::hits(&file));
+    hits.extend(split_canvas::hits(&file));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));

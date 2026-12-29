@@ -548,6 +548,14 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     gradient_art: None,
 };
 
+impl NodeExtras {
+    /// Whether nothing is set but the axes of the object's connector ports ([`Self::port_frame`] and
+    /// [`Self::port_segment_delta`]). They draw nothing, and scaling or turning a path sets them.
+    pub fn only_ports(&self) -> bool {
+        *self == NodeExtras { port_frame: self.port_frame, port_segment_delta: self.port_segment_delta, ..NodeExtras::default() }
+    }
+}
+
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
 /// none.
 #[derive(Clone, Debug, Default)]

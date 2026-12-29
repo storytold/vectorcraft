@@ -1757,7 +1757,7 @@ fn opaque_warp_mask_art(art: &Node) -> bool {
         && art.visible
         && art.opacity == 1.0
         && art.blend == BlendMode::Normal
-        && art.extras == Default::default()
+        && art.extras().only_ports()
         && art.appearance.effects.is_empty()
         && *fill == FillLayer::new(Paint::solid(Color::WHITE))
         && *stroke == StrokeLayer::new(Paint::None, 0.0)
@@ -2538,6 +2538,22 @@ mod warp_tests {
             let mut shrunk = (**piece).clone();
             shrink_image(&mut shrunk, 0.98);
             assert_eq!(images_reach_outlines(&[&shrunk]), [false], "piece {at}, shrunk");
+        }
+    }
+
+    /// The opaque triangle that masks a piece still counts as opaque after the piece was scaled.
+    #[test]
+    fn the_mask_of_a_scaled_warp_piece_is_opaque() {
+        let im =
+            ImageObject { key: "pic".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mut mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, true);
+        mesh.transform(Affine::scale(2.0), false);
+        for piece in mesh.children().unwrap() {
+            let mask = piece.extras().mask.as_deref().unwrap();
+            assert!(mask.art.extras().port_frame.is_some());
+            assert!(opaque_warp_mask_art(&mask.art));
+            assert!(shows_image_plainly(piece));
         }
     }
 

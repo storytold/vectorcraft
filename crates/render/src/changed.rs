@@ -1359,9 +1359,10 @@ fn ends_closed(n: &Node) -> bool {
 }
 
 /// Are `a` and `b` the same but for where the anchors of their paths are: two paths, or two
-/// compound paths with the same members by id, without extras, live shapes, guides or clipping?
+/// compound paths with the same members by id, without live shapes, guides, clipping or extras that draw
+/// something?
 fn same_but_anchors(a: &Node, b: &Node) -> bool {
-    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
+    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras: _ } = a;
     let kinds = match (kind, &b.kind) {
         (
             NodeKind::Path { path: p, rule: r, live: None, clipping: false, guide: false },
@@ -1376,7 +1377,6 @@ fn same_but_anchors(a: &Node, b: &Node) -> bool {
         }
         _ => false,
     };
-    let none = vectorcraft_doc::Extras::default();
     kinds
         && *id == b.id
         && *name == b.name
@@ -1389,8 +1389,8 @@ fn same_but_anchors(a: &Node, b: &Node) -> bool {
         && *knockout_shape == b.knockout_shape
         && *appearance == b.appearance
         && *bbox_angle == b.bbox_angle
-        && *extras == none
-        && b.extras == none
+        && a.extras().only_ports()
+        && b.extras().only_ports()
 }
 
 /// Does `n` paint each pixel from the segments near it alone: no effects, every visible fill and

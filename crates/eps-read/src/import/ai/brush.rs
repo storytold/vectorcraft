@@ -1799,7 +1799,7 @@ fn unpainted_rectangle(n: &Node) -> bool {
             _ => false,
         });
     n.name.is_none()
-        && *n.extras() == vectorcraft_doc::NodeExtras::default()
+        && n.extras().only_ports()
         && n.visible
         && !n.locked
         && n.opacity >= 1.0

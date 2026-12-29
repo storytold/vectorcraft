@@ -108,6 +108,22 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(n.extras(), &NodeExtras::default());
 }
 
+/// Scaling a path sets the axes of its ports, which no other part of the extras goes with.
+#[test]
+fn a_scaled_path_has_only_ports() {
+    let line = craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(4.0, 2.0)], false);
+    let mut n = Node::path(NodeId(7), PathData::single(line), Appearance::default_art());
+    assert!(n.extras().only_ports(), "a node without extras");
+    n.transform(Affine::scale(2.0), false);
+    assert_ne!(n.extras(), &NodeExtras::default());
+    assert!(n.extras().only_ports(), "scaled");
+    n.transform(Affine::scale_non_uniform(1.0, 0.0), false);
+    assert!(n.extras().port_segment_delta.is_some());
+    assert!(n.extras().only_ports(), "flattened");
+    n.extras_mut().pixel_aligned = true;
+    assert!(!n.extras().only_ports(), "a setting beside the ports");
+}
+
 /// A copy of a node has the node's own value of every field, with each switch on by itself, and
 /// shares the appearance and the children.
 #[test]

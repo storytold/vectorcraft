@@ -321,6 +321,7 @@ fn alias_comment(ns: &str, name: &str, alias: &Alias, registry: &Registry) -> Re
         AliasForm::First(_) => "[1]",
         AliasForm::Default => "[@xml:lang=\"x-default\"]",
     };
+    // test-lint: allow joined-values the text is a comment in a file and is not translated
     let words = format!("{} is an alias of {}{step}", qualified(registry, ns, name)?, qualified(registry, &alias.ns, &alias.name)?);
     // A comment cannot hold two hyphens in a row, which a name can.
     let mut comment = String::from("<!-- ");

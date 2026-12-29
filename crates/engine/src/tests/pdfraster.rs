@@ -74,14 +74,22 @@ fn shadow_passes(d: &Document) -> usize {
 
 #[test]
 fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
-    let mut d = Document::new(240.0, 100.0);
-    for x in [10.0, 60.0, 110.0, 160.0] {
-        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
-        add(&mut d, with(n, shadow()));
+    // Scaling a rectangle sets the axes of its connector ports, which draw nothing.
+    for scaled in [false, true] {
+        let mut d = Document::new(240.0, 100.0);
+        for x in [10.0, 60.0, 110.0, 160.0] {
+            let mut n = with(rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75)), shadow());
+            if scaled {
+                n.transform(Affine::scale(0.5), false);
+                n.transform(Affine::scale(2.0), false);
+                assert!(n.extras().port_frame.is_some());
+            }
+            add(&mut d, n);
+        }
+        assert_eq!(shadow_passes(&d), 1, "scaled: {scaled}");
+        d.raster_effects_ppi = 300.0;
+        assert_eq!(shadow_passes(&d), 4, "scaled: {scaled}");
     }
-    assert_eq!(shadow_passes(&d), 1);
-    d.raster_effects_ppi = 300.0;
-    assert_eq!(shadow_passes(&d), 4);
 }
 
 fn live_rectangle_shadow_passes(radius: f64) -> usize {
