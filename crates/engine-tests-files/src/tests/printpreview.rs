@@ -1398,12 +1398,15 @@ fn a_3d_effect_after_a_vector_bevel_names_no_type_of_the_brushes() {
     }
 }
 
-/// The brushes in a blend, envelope, repeat or symbol instance draw where the object draws its art, so
-/// their type is named on a page with drawn copies, and not on a page inside a drawn rectangle.
+/// The brushes in a blend, envelope, repeat, Intertwine or symbol instance draw where the object draws
+/// its art, so their type is named on a page with drawn copies, and not on a page inside a drawn
+/// rectangle. An effect that moves the art moves them, and a repeat of an instance shows its art again.
 #[test]
 fn the_type_of_brushes_in_live_objects_and_instances_is_named_where_it_shows() {
     // The left edge of a page that shows art the object makes: beside the rectangle, or around it.
-    for (kind, left) in [("repeat", 300), ("blend", 300), ("symbol", 300), ("envelope", -60)] {
+    for (kind, left) in
+        [("repeat", 300), ("moved repeat", 300), ("blend", 300), ("symbol", 300), ("repeated symbol", 300), ("envelope", -60), ("intertwine", -60)]
+    {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
         scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
@@ -1420,18 +1423,92 @@ fn the_type_of_brushes_in_live_objects_and_instances_is_named_where_it_shows() {
                 s.execute("symbol.new", &json!({"name": "Brushed Rectangle", "ids": [id.0]})).unwrap();
                 s.execute("symbol.place", &json!({"name": "Brushed Rectangle", "x": 440, "y": 90}))
             }
+            "repeated symbol" => {
+                s.execute("symbol.new", &json!({"name": "Brushed Rectangle", "ids": [id.0]})).unwrap();
+                // Over the instance that the symbol leaves in place of the rectangle.
+                let placed = s.execute("symbol.place", &json!({"name": "Brushed Rectangle", "x": 140, "y": 90})).unwrap()["id"].clone();
+                s.execute("object.repeat.grid", &json!({"ids": [placed], "rows": 1, "cols": 2, "hSpacing": 100}))
+            }
+            "moved repeat" => {
+                let repeat = s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 1, "cols": 2, "hSpacing": 100})).unwrap()["id"].clone();
+                s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [repeat], "item": null, "params": {"moveV": 400}}))
+            }
+            "intertwine" => {
+                let over = s.execute("shape.rectangle", &json!({"x": 100, "y": 60, "width": 200, "height": 100})).unwrap()["id"].clone();
+                s.execute("object.intertwine.make", &json!({"ids": [id.0, over]}))
+            }
             _ => s.execute("object.envelope.makeWithWarp", &json!({"ids": [id.0], "style": "arc", "bend": 20})),
         }
         .unwrap();
-        for board in
-            [json!({"index": 0, "x": 137, "y": 87, "width": 6, "height": 6}), json!({"index": 1, "x": left, "y": -100, "width": 300, "height": 400})]
-        {
+        // Both pages are where the effect moves the art, clear of the place it leaves.
+        let down = if kind == "moved repeat" { 400 } else { 0 };
+        for board in [
+            json!({"index": 0, "x": 137, "y": 87 + down, "width": 6, "height": 6}),
+            json!({"index": 1, "x": left, "y": down - 100, "width": 300, "height": 400}),
+        ] {
             s.execute("artboard.setProps", &board).unwrap();
         }
         let named = ["1", "2"].map(|range| preview_fallback(&mut s, json!({"artboards": "range", "range": range})));
         assert_eq!(named[0], Vec::<String>::new(), "{kind}: inside the rectangle");
         assert_eq!(named[1].len(), 1, "{kind}: on its art: {named:?}");
         assert!(named[1][0].contains("Nonexistent Sans Probe"), "{kind}: {}", named[1][0]);
+    }
+}
+
+/// The art of a live object or symbol instance is made while the objects in it fit in what is left, and
+/// each object made comes off that.
+#[test]
+fn the_brush_art_of_live_objects_stays_within_its_limit() {
+    for kind in ["repeat", "symbol"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+        let id = brushed_rectangle(&mut s, "Words");
+        let made = match kind {
+            "repeat" => s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 2, "cols": 3})),
+            _ => {
+                let more = s.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].clone();
+                s.execute("symbol.new", &json!({"name": "Two Rectangles", "ids": [id.0, more]})).unwrap();
+                s.execute("symbol.place", &json!({"name": "Two Rectangles", "x": 440, "y": 90}))
+            }
+        };
+        let id = NodeId(made.unwrap()["id"].as_u64().unwrap());
+        let d = &s.doc().unwrap().doc;
+        let made = [1, 1000].map(|limit| {
+            let mut left = limit;
+            let art = vectorcraft_render::live_brush_art(&d.symbol_boxes(), d.node(id).unwrap(), &mut left);
+            let objects = art.map_or(0, |art| art.count_with_masks());
+            (objects > 1, objects <= limit - left)
+        });
+        assert_eq!(made, [(false, true), (true, true)], "{kind}: over the limit and within it");
+    }
+}
+
+/// A shadow of a brushed stroke draws around the pieces of its brush. A Radial Blur turns a piece about
+/// the center of all of them, and an SVG filter can offset it, so those can draw it elsewhere.
+#[test]
+fn raster_effects_that_move_a_brushed_stroke_leave_its_place_open() {
+    use vectorcraft_render::BrushPlace;
+    let offset = json!({"xml": r#"<filter id="Offset"><feOffset dx="40"/></filter>"#});
+    for (effect, params, want) in [
+        ("stylize.dropShadow", json!({}), BrushPlace::Around),
+        ("blur.radial", json!({"amount": 10}), BrushPlace::Anywhere),
+        (vectorcraft_render::effects::SVG_FILTER, offset, BrushPlace::Anywhere),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+        let id = brushed_rectangle(&mut s, "Words");
+        s.edit("Add an effect to the stroke", |d, _| {
+            let stroke = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+            stroke.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+            Ok(())
+        })
+        .unwrap();
+        let d = &s.doc().unwrap().doc;
+        let mut places = vec![];
+        vectorcraft_render::each_brushed_stroke(&Default::default(), d, d.node(id).unwrap(), None, &mut |_, place, _| places.push(place));
+        assert_eq!(places, [want], "{effect}");
     }
 }
 

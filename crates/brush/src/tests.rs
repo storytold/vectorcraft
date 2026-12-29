@@ -7201,7 +7201,7 @@ fn an_end_tile_without_a_width_is_not_among_the_drawn_art() {
 }
 
 /// The tiles that a pattern brush can draw along a path hold the art that the stroke draws from them: no
-/// start and end tiles on a closed path without dashes, and no type.
+/// start and end tiles on a closed path, also when its stroke has dashes, and no type.
 #[test]
 fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
     let gray = |gray: u8| Color::rgb8(gray, gray, gray);
@@ -7232,7 +7232,7 @@ fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
     for (what, path, dashed, want) in [
         ("open", line(0.0, 0.0, 100.0, 0.0), false, vec![10, 110, 160]),
         ("closed", closed.clone(), false, vec![10]),
-        ("closed with dashes", closed, true, vec![10, 110, 160]),
+        ("closed with dashes", closed, true, vec![10]),
     ] {
         let mut stroke = stroke(1.0);
         stroke.brush = Some("Tiles".into());

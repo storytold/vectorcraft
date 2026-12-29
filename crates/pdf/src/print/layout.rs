@@ -271,7 +271,8 @@ impl<'a> Blanks<'a> {
 
     /// [`Self::draws`] without the opacity mask of `n` itself. The members of layers and groups are
     /// looked at one by one, inside their clipping path. A symbol instance or live object draws
-    /// wherever its box is.
+    /// wherever its box is, also when only Crop Marks inside it draw. So do the copies that a Transform
+    /// effect makes of an object with its marks.
     fn draws_unmasked(&mut self, n: &Node, r: Rect) -> bool {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
             return self.draws_in_its_box(n, r);

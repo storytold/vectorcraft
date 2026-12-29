@@ -1333,13 +1333,13 @@ impl BrushLookup {
 
     /// The tiles that the stroke's pattern brush can draw along `path`, each once, with the art in them
     /// that is bent along a path. Closed paths use no start or end tiles, and paths without corners use
-    /// no corner tiles. All tiles count for a stroke with dashes. `None` for another kind of brush and
-    /// without a brush.
+    /// no corner tiles. A pattern brush does not draw the dashes of its stroke, so they change nothing
+    /// here. `None` for another kind of brush and without a brush.
     pub fn tiles_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         let brush = with_stroke_settings(&brush, &stroke);
         let BrushKind::Pattern(pattern) = &brush.kind else { return None };
-        let drawn = if stroke.dash.is_some() { [true; 5] } else { warp::drawn_pattern_tiles(pattern, path) };
+        let drawn = warp::drawn_pattern_tiles(pattern, path);
         Some(brush.numbered_art().into_iter().filter(|(tile, _)| drawn[*tile]).filter_map(|(_, art)| warp::tile_art(art)).collect())
     }
 

@@ -171,7 +171,8 @@ pub enum BrushPlace {
     /// On the pieces and around them, as far as the raster effects of the stroke itself reach
     /// ([`effects::outset`]).
     Around,
-    /// Possibly elsewhere.
+    /// Possibly elsewhere, as with a Radial Blur or an SVG filter, which can move a piece farther than
+    /// they reach around all of them.
     Anywhere,
 }
 
@@ -229,8 +230,9 @@ fn brushed_strokes(
 /// the brushes on its strokes, for [`each_brushed_stroke_in_art`]. It leaves out the Crop Marks around
 /// `n`. The objects made come off `left`. `symbols`: those of the document that holds `n`. `None` for
 /// another kind of object, without a brushed stroke in what `n` shows, and when the art needs more than
-/// `left`. Also `None` for `n` in perspective, with a 3D effect, a Vector Bevel or a Vector Halftone, and
-/// when it shows a placed document, whose brushes are those of its own file.
+/// `left`. Also `None` for `n` in perspective, with a 3D effect, a Vector Bevel or a Vector Halftone, for
+/// a live object whose effects are only raster effects or color adjustments, and when it shows a placed
+/// document, whose brushes are those of its own file.
 pub fn live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Node> {
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. });
@@ -349,8 +351,9 @@ impl Place {
 
     /// The place of a stroke with the effects `list` of its own, on a path that no other effect changes.
     fn after_own(list: &[Effect]) -> Self {
+        let stays_around = |e: &Effect| effects::is_raster(&e.id) && e.id != "blur.radial" && e.id != effects::SVG_FILTER;
         let mut shown = list.iter().filter(|e| e.visible).skip_while(|e| effects::is_geometry(&e.id)).peekable();
-        if shown.peek().is_some() && shown.all(|e| effects::is_raster(&e.id)) { Self::Around } else { Self::after(list) }
+        if shown.peek().is_some() && shown.all(stays_around) { Self::Around } else { Self::after(list) }
     }
 
     /// The place after the effects of every brushed stroke of `n` and of its type path, and those of a
