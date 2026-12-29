@@ -1,11 +1,14 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+use vectorcraft_color::{BlendMode as Blend, Paint};
 
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
 use super::{
-    Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject, TypeAntiAlias,
-    fx, kurbo, live,
+    Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, NodeKind, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject,
+    TypeAntiAlias, fx, kurbo, live,
 };
 
 /// Hasher for pointer-keyed caches: a multiply-xorshift (SipHash showed up in frame profiles).
@@ -32,13 +35,27 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, whether its editor marks paint neutrally and whether a
-/// transparent Bitmap effect around it paints its ink passes ([`Renderer::raster_key`]).
-pub(crate) type RasterKey = (usize, usize, Ink, bool, bool);
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and whether Rasterize
+/// bands are planned for coverage.
+pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
 pub(crate) type StrokeKey = (usize, usize, u64, i32);
+
+/// A plain stroke on an immutable live-effect path. The exact width and tolerance, cap, join,
+/// miter and curve fitting mode distinguish the outlines this path can draw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct EffectStrokeKey {
+    pub(crate) geometry: usize,
+    pub(crate) width: u64,
+    pub(crate) tolerance: u64,
+    pub(crate) cap: vectorcraft_doc::LineCap,
+    pub(crate) join: vectorcraft_doc::LineJoin,
+    pub(crate) miter: u64,
+    pub(crate) fine: bool,
+    pub(crate) trim: u64,
+}
 
 /// What the [`StrokeKey`] of the latest outline of an object's stroke is found under once the
 /// object has changed: (the object's id, the stroke's place in its appearance items, width bits,
@@ -62,12 +79,14 @@ pub(crate) struct StrokeEntry {
 pub(crate) type Slices = Arc<Vec<(BezPath, vectorcraft_color::Paint, Rect)>>;
 
 /// The key of cached [`Slices`]: ([`Renderer::stroke_owner`] of the stroke's object, stroke layer
-/// address, tolerance level).
-pub(crate) type SliceKey = (usize, usize, i32);
+/// address, tolerance level, hash of the stops with two spot inks printed over each other
+/// ([`Frame::spot_mixes`]) and of whether they are cut as inks, or 0 without them).
+pub(crate) type SliceKey = (usize, usize, i32, u64);
 
 /// What the [`SliceKey`] of the latest slices of an object's stroke is found under once the object
-/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level).
-pub(crate) type MovedSliceKey = (u64, usize, i32);
+/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level, the
+/// key's hash).
+pub(crate) type MovedSliceKey = (u64, usize, i32, u64);
 
 /// [`Slices`] cached for a stroke: (owning node, the node whose path and stroke the slices were
 /// made from, either the owning node or an earlier copy of it that the owning node is moved from,
@@ -90,26 +109,127 @@ pub(crate) struct GeomEntry {
     pub(crate) node: Arc<Node>,
     pub(crate) bounds: Option<Rect>,
     pub(crate) path: Option<Arc<BezPath>>,
+    /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
+    pub(crate) raster_ppi: u64,
+    /// The most that strokes drawn wider at any zoom can paint past `bounds`, in output pixels, two
+    /// of them included (`Renderer::hairlines_of`), once measured.
+    pub(crate) hairlines: Option<f64>,
+    /// The bits of a frame's points per output pixel and `bounds` grown by what the strokes drawn
+    /// wider at that zoom paint past them (`Renderer::with_widened_strokes`), once measured.
+    pub(crate) widened: Option<(u64, Rect)>,
     pub(crate) stamp: u64,
 }
 
-/// A clipping path (kept alive so its address can't be reused), the region it clips to, and whether
-/// a trimmed stroke fell back to keeping its lobes.
-pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
+/// A clipping path (kept alive so its address can't be reused), the region it clips to, whether a
+/// trimmed stroke fell back to keeping its lobes, whether it holds type, and the sizes its type
+/// was laid out with.
+pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool, bool, InlineSizes);
+
+/// The art is held weakly so its address cannot be reused. The entry also holds the clip region,
+/// whether a trimmed stroke fell back to keeping its lobes, the sizes its type was laid out with, the
+/// edge smoothing it was drawn with, and the grids of the members drawn on one of their own.
+pub(crate) type SnappedClipEntry = (std::sync::Weak<Node>, Option<Arc<(BezPath, FillRule)>>, bool, InlineSizes, AntiAlias, MemberGrids);
+
+/// The address of some art and the bits of the coefficients of the view it is drawn through.
+pub(crate) type ArtInView = (usize, [u64; 6]);
+
+/// The address of some art, the bits of the view's linear coefficients, and the fractional
+/// translation in steps of 2^-30 pixels. Views offset by whole pixels share a type grid.
+pub(crate) type ArtInTypeGrid = (usize, [u64; 4], [i64; 2]);
+
+/// The view and edge smoothing that the type of members of a group is drawn with, for those drawn in a
+/// raster of their own whose view or edge smoothing differs from the group's, or in the image of a
+/// Rasterize effect of their own.
+pub(crate) type MemberGrids = std::collections::HashMap<ArtInTypeGrid, (Affine, AntiAlias)>;
+
+/// The [`ArtInView`] of `n` drawn through `view`.
+pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
+    (Arc::as_ptr(n) as usize, view.as_coeffs().map(f64::to_bits))
+}
+
+/// The [`ArtInTypeGrid`] of `n` drawn through `view`.
+pub(crate) fn art_in_type_grid(n: &Arc<Node>, view: Affine) -> ArtInTypeGrid {
+    let [a, b, c, d, _, _] = view.as_coeffs();
+    (Arc::as_ptr(n) as usize, [a, b, c, d].map(f64::to_bits), type_phase(view))
+}
+
+/// Where `view` puts the document's origin between whole pixels, in steps of 2^-30 pixels.
+fn type_phase(view: Affine) -> [i64; 2] {
+    const STEPS: i64 = 1 << 30;
+    let part = |v: f64| ((v - v.floor()) * STEPS as f64).round() as i64 % STEPS;
+    let at = view.translation();
+    [part(at.x), part(at.y)]
+}
+
+/// The names of the symbols that the inline graphics in some art show, each once, with the bounds
+/// of their art in the document. Type is laid out around those bounds.
+#[derive(Clone, Default)]
+pub(crate) struct InlineSizes(Box<[(String, Option<Rect>)]>);
+
+impl InlineSizes {
+    /// Those of the type in `art` of `doc`.
+    pub(crate) fn of(doc: &Document, art: &Node) -> Self {
+        let mut names: Vec<&str> = vec![];
+        art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
+            }
+        });
+        if names.is_empty() {
+            return Self::default();
+        }
+        names.sort_unstable();
+        names.dedup();
+        let inline_bounds = doc.inline_bounds();
+        Self(names.into_iter().map(|name| (name.to_owned(), inline_bounds.bounds(name))).collect())
+    }
+
+    /// Whether the art holds no inline graphic.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the symbols have the same bounds in `doc`.
+    pub(crate) fn hold_in(&self, doc: &Document) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let inline_bounds = doc.inline_bounds();
+        self.0.iter().all(|(name, bounds)| inline_bounds.bounds(name) == *bounds)
+    }
+
+    /// The bytes held on the heap.
+    pub(crate) fn bytes(&self) -> usize {
+        size_of_val(&*self.0) + self.0.iter().map(|(name, _)| name.capacity()).sum::<usize>()
+    }
+}
 
 /// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
+/// A layer (kept alive) whose evaluated art was measured, the painted boxes of each piece in that art,
+/// and the brush art the measure made.
+pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrushes);
+
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
 /// colors shaded through the color settings (`fx::reads_outside`), the inputs it was made with
-/// ([`live::Found`]). The last field records a stroke lobe fallback.
-pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, bool);
+/// ([`live::Found`]). The last field records warnings from making the art and
+/// the pattern tiles in it.
+pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, FxArtWarnings);
+
+#[derive(Clone, Default)]
+pub(crate) struct FxArtWarnings {
+    pub(crate) lobes: bool,
+    pub(crate) export: crate::paint::DrawWarnings,
+    /// The pattern tiles painted to make the art (Vector Halftone's dots).
+    pub(crate) nesting: crate::pattern::Nesting,
+}
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
-/// the art's address, the bits of the transform's coefficients, whether strokes scale with it, and
-/// the stain ([`stain_bits`]).
-pub(crate) type PlacedKey = (usize, [u64; 6], bool, [u32; 6]);
+/// the art's address, the bits of the transform's coefficients, the bits of what its strokes scale
+/// by (`None` when they keep their weights), and the stain ([`stain_bits`]).
+pub(crate) type PlacedKey = (usize, [u64; 6], Option<u64>, [u32; 6]);
 
 /// Symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`].
 pub(crate) struct PlacedEntry {
@@ -121,10 +241,28 @@ pub(crate) struct PlacedEntry {
     /// The layout inputs ([`vectorcraft_text::layout_inputs`]) the art was placed with, when it
     /// holds type: the art is placed again when the fonts or the hyphenation exceptions change.
     pub(crate) fonts: Option<u64>,
-    /// The 9-slice map the art was placed through ([`Renderer::sliced_art`]), or `None` for art
+    /// How the art was placed through 9-slice guides ([`Renderer::sliced_art`]), or `None` for art
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
-    /// function that made it, with the same map.
-    pub(crate) slice: Option<vectorcraft_doc::NineSliceMap>,
+    /// function that made it.
+    pub(crate) slice: Option<PlacedSlice>,
+    /// The stain of the instance before the visible plates changed it, which brushed strokes in the
+    /// art keep: two stains can look the same on a plate.
+    pub(crate) plate_stain: Option<Paint>,
+}
+
+/// What symbol art kept by [`Renderer::sliced_art`] was placed with.
+#[derive(Clone)]
+pub(crate) struct PlacedSlice {
+    /// The 9-slice map: the art is placed again through any other.
+    pub(crate) map: vectorcraft_doc::NineSliceMap,
+    /// The most objects placing the art could make ([`vectorcraft_doc::NineSliceMap::most_placed`]).
+    pub(crate) most: u64,
+    /// The document's inputs when the art shows pattern, symbol or brush art
+    /// ([`fx::Reads::shows_definitions`]). An object that crosses a guide is placed as one piece
+    /// when the tile of a pattern it is painted with draws a symbol, and otherwise in clip groups
+    /// for the cells, so the art is placed again when the patterns change
+    /// ([`fx::DocInputs::same_patterns`]).
+    pub(crate) patterns: Option<Arc<fx::DocInputs>>,
 }
 
 /// Type drawn with an anti-aliasing method other than Sharp, as [`Renderer::draw_type_edges`] drew
@@ -146,8 +284,17 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) origin: (f64, f64),
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing these pixels.
     pub(crate) lobe_fallback: bool,
+    /// The pattern tiles in these pixels.
+    pub(crate) nesting: crate::pattern::Nesting,
     pub(crate) image: Arc<Pixmap>,
-    pub(crate) contour_fallbacks: usize,
+    /// The made art that each reuse of these pixels counts again ([`Renderer::made_art`]).
+    pub(crate) made: u64,
+    /// The contour gradients that each reuse of these pixels counts again.
+    pub(crate) contours: crate::contour::ContourCounts,
+    /// Export warnings that each reuse of these pixels reports.
+    pub(crate) warnings: crate::paint::DrawWarnings,
+    /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
+    pub(crate) band_pixels: fx::BandPixels,
 }
 
 pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
@@ -159,27 +306,41 @@ pub(crate) static MISSING_INLINE_LOGGED: std::sync::atomic::AtomicBool = std::sy
 pub struct FrameStats {
     pub drawn: usize,
     pub culled: usize,
+    /// How many times the frame looked up or measured the cull bounds of an object
+    /// (`Renderer::bounds_with_patch`).
+    pub(crate) bounds_looked_up: usize,
     /// Contour gradients drawn with their first stop when rasterization could not proceed.
     /// A raster drawn at reduced resolution does not add to this count.
     pub contour_fallbacks: usize,
+    /// Contour gradients drawn at a lower resolution than the view's to fit the cell or work limit.
+    /// Thin parts may be missing. A frame that draws them from a kept raster counts them too.
+    /// A draft ([`Self::drafted`]) does not add to this count.
+    pub contour_reduced: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles
     /// and placed documents measure with symbol boxes of their own, which are not counted.
     pub symbol_art: usize,
     /// The drop shadows, outer glows and filtered contents the frame drew from rasters made before
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
-    /// drew at a drag's lower resolution ([`Self::previewed`]).
+    /// drew at a drag's lower resolution ([`Self::previewed`]) or as a draft ([`Self::drafted`]).
     pub moved: usize,
+    /// The contour gradients the frame sampled with fewer cells during an interaction, or drew
+    /// with their first stop when sampling exceeded the draft work limit
+    /// ([`RenderOptions::interacting`]). [`Self::moved`] counts them too, so no raster made over
+    /// one is kept for a still frame.
+    pub drafted: usize,
     /// The filtered contents, shadows and glows the frame filtered at a drag's lower resolution
     /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too, and counts alone a raster a
     /// drag's earlier frame kept that this frame draws again.
     pub previewed: usize,
     /// What the frame drew in a way that depends on the frame's size: effect rasters and filter
     /// layers cropped to it or made at a lower resolution, blending groups drawn as layers past its
-    /// offscreen budget, gradient meshes drawn quad by quad past the mesh buffer, and every filter
-    /// layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen in a
-    /// group or an effect's raster. A part of the frame rendered on its own can draw that art with
-    /// other pixels than the whole frame does.
+    /// offscreen budget, gradient meshes drawn quad by quad past the mesh buffer, contour gradients
+    /// with larger cells because the view shows more than one picture holds or takes too long to
+    /// sample, patterns squeezed so far that a large frame draws their tiles averaged down, and every
+    /// filter layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen
+    /// in a group or an effect's raster. A part of the frame rendered on its own can draw that art
+    /// with other pixels than the whole frame does.
     pub view_sized: usize,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
@@ -191,7 +352,8 @@ pub struct FrameStats {
     /// counted.
     pub type_edges: usize,
     /// The art of 3D effects (Revolve, Extrude & Bevel, Inflate, Rotate) this renderer made for the
-    /// objects it draws or measures itself (`Renderer::bounds_of`) since its last frame
+    /// objects it draws or measures itself (`Renderer::bounds_of`), and for the members of the groups
+    /// and layers it evaluated, whose effects reshape that art, since its last frame
     /// began: none it found kept, and none made by measures without a renderer (the free bounds
     /// functions), which this renderer doesn't see. A view that measured what changed through the
     /// renderer ([`crate::Renderer::changed`]) made the art then, and draws it with none made.
@@ -317,15 +479,25 @@ pub(crate) struct Frame<'a> {
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
-    /// Original resources and their shared symbol index while drawing separated art.
+    /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
+    /// Original colors prepared for overprinting inside an effect that reads whole colors, such as
+    /// a transparent Bitmap.
+    pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
+    /// Original resources for opacity masks, also while drawing a Bitmap source.
+    pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,
     /// Visible region in document coordinates (for culling).
     pub(crate) visible: Rect,
-    /// Size of one of this frame's pixels in document units.
+    /// Size of one of this frame's pixels in document units (of the full-size frame's: [`Self::coarser`]).
     pub(crate) px: f64,
+    /// How many times larger than `px` this frame's pixels are: 1, except in the silhouette of a
+    /// shadow or glow made coarser to fit its budget, and in what is drawn for it. Art drawn there
+    /// keeps the least stroke width and the level of detail of the full-size frame (`px`), and the
+    /// effects in it are measured in the silhouette's own pixels ([`Self::own_px`]).
+    pub(crate) coarser: f64,
     pub(crate) opts: &'a RenderOptions,
     /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
     pub(crate) hidden_inputs: u64,
@@ -338,7 +510,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) output: Affine,
     /// With Separations Preview, the tables placed images show the visible plates through.
     pub(crate) plates: Option<&'a crate::proof::PlateLut>,
-    /// Editor marks use blend-neutral coverage samples in the reference.
+    /// Editor marks use blend-neutral coverage samples in the reference. With `editor_probe` set,
+    /// the art pass omits only the marks restored by the probes.
     pub(crate) neutral_editor_marks: bool,
     /// Reference paint, retaining an outer no-op boundary through nested groups.
     pub(crate) editor_reference: u8,
@@ -349,7 +522,8 @@ pub(crate) struct Frame<'a> {
     /// Track marks whose contribution depends on group blending.
     pub(crate) blended_editor_marks: Option<&'a std::cell::Cell<bool>>,
     pub(crate) blending_editor_marks: bool,
-    /// Paint complex editor marks white or black in a visibility probe.
+    /// Paint complex editor marks white or black in a visibility probe. With `neutral_editor_marks`
+    /// set, draw the art pass with those marks omitted and other marks in their own colors.
     pub(crate) editor_probe: Option<u8>,
 }
 
@@ -358,7 +532,18 @@ pub(crate) fn source_symbols_read() -> usize {
     SOURCE_SYMBOLS_READ.with(std::cell::Cell::get)
 }
 
+/// Text space → device pixels where a drawing through a view, with the edge smoothing `anti_alias`,
+/// snaps type `t` to the pixel grid ([`AntiAlias::Type`]).
+pub(crate) fn text_snap((view, anti_alias): (Affine, AntiAlias), t: &TextObject) -> Option<Affine> {
+    (anti_alias == AntiAlias::Type).then(|| view * t.xf)
+}
+
 impl Frame<'_> {
+    /// The size of this frame's own pixels in document units, which raster effects measure in.
+    pub(crate) fn own_px(&self) -> f64 {
+        self.px * self.coarser
+    }
+
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
         let symbols = self.unseparated?;
         #[cfg(test)]
@@ -396,11 +581,57 @@ impl Frame<'_> {
         }
         let probe = self.editor_probe.filter(|_| self.blending_editor_marks && rgba[..3] != [255; 3]);
         let probe = probe.filter(|_| self.editor_reference != 0 || rgba[..3] != [0; 3]);
+        if self.neutral_editor_marks && self.editor_probe.is_some() {
+            return self.ink.fixed(if probe.is_some() { [rgba[0], rgba[1], rgba[2], 0] } else { rgba });
+        }
         let neutral = if self.neutral_editor_marks { Some(self.editor_reference) } else { probe };
         // Black is neutral for these blends only where a backdrop exists. Omitting the mark
         // also avoids inventing ink coverage where the backdrop is transparent.
         let alpha = if self.neutral_editor_marks && neutral == Some(0) { 0 } else { rgba[3] };
         self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, alpha]))
+    }
+
+    /// This frame inside a layer composited with `blend`: editor marks take the paint that is
+    /// neutral in that mode in the reference, and are followed in the visibility probes.
+    pub(crate) fn blended(&self, blend: Blend) -> Self {
+        // An outer no-op boundary must continue omitting the mark through nested blends.
+        // Other boundaries keep the inner blend's reference for artwork inside that layer.
+        let editor_reference = if self.blending_editor_marks && self.editor_reference == 0 {
+            self.editor_reference
+        } else {
+            match blend {
+                Blend::Normal => self.editor_reference,
+                Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
+                Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
+                _ => 255,
+            }
+        };
+        Self { editor_reference, blending_editor_marks: self.blending_editor_marks || blend != Blend::Normal, ..*self }
+    }
+
+    /// The frame that sets `paint` of a fill or stroke composited with `blend`. Only pattern paints
+    /// draw editor marks (those in their tiles, or the placeholder of a missing pattern).
+    pub(crate) fn paint_frame(&self, paint: &Paint, blend: Blend) -> Cow<'_, Self> {
+        if blend == Blend::Normal || !self.follows_marks() || !matches!(paint, Paint::Pattern { .. }) {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(self.blended(blend))
+    }
+
+    /// Whether what this frame draws for editor marks depends on the blend modes around them.
+    pub(crate) fn follows_marks(&self) -> bool {
+        self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some()
+    }
+
+    /// Whether a fill or stroke of `paint` composited with `blend` is drawn as a group that can
+    /// hold editor marks ([`Renderer::paint_probe`](crate::Renderer::paint_probe)) in this frame.
+    /// The art pass of such a group keeps the paint's own blend.
+    pub(crate) fn probes_paint(&self, paint: &Paint, blend: Blend) -> bool {
+        self.editor_probe.is_some()
+            && !self.neutral_editor_marks
+            && blend != Blend::Normal
+            && matches!(paint, Paint::Pattern { .. })
+            && crate::proof::paint_can_hold_editor_marks(self, paint)
     }
 
     pub(crate) fn track_blended_editor_mark(&self, drawn: bool) {
@@ -455,9 +686,17 @@ impl Frame<'_> {
         self.patch.is_some_and(std::cell::Cell::get)
     }
 
-    /// Text space → device pixels when type is snapped to the pixel grid (Type anti-aliasing).
+    /// [`text_snap`] of `t` in this frame.
     pub(crate) fn text_snap(&self, t: &TextObject) -> Option<Affine> {
-        (self.opts.anti_alias == AntiAlias::Type).then(|| self.view * t.xf)
+        text_snap((self.view, self.opts.anti_alias), t)
+    }
+
+    /// Where the view puts the document's origin between whole pixels, when the frame snaps type to
+    /// the pixel grid and what it draws holds type (`text`). Two frames at one zoom and rotation move
+    /// each glyph by the same part of a pixel when this is the same. The steps of 2^-30 pixels are
+    /// wider than the rounding errors that a pan by whole pixels adds.
+    pub(crate) fn type_phase(&self, text: bool) -> Option<[i64; 2]> {
+        (text && self.opts.anti_alias == AntiAlias::Type).then(|| type_phase(self.view))
     }
 
     /// Stroke `st` as this frame draws it: a copy without its dashes when the frame draws dashed
@@ -476,6 +715,16 @@ impl Frame<'_> {
         #[cfg(test)]
         OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
         let mut ctx = single_threaded_context(w, h);
+        ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
+        ctx
+    }
+
+    /// [`Self::offscreen_context`] that rasterizes on `threads` threads, for art drawn apart from the
+    /// frame's own multithreaded context.
+    pub(crate) fn threaded_context(&self, w: u16, h: u16, threads: u16) -> RenderContext {
+        #[cfg(test)]
+        OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
+        let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: threads, ..Default::default() });
         ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
         ctx
     }

@@ -1,0 +1,1 @@
+Effect › Rasterize makes an image that ends at the art of a scaled or turned symbol instance. A white background used to reach as far past a stroked instance as the stroke's miter limit allows, for example 200 points around a 40-point stroke. Use Preview Bounds measures the same image.

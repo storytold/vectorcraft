@@ -169,7 +169,12 @@ fn run_reports_errors() {
 #[test]
 fn a_missing_font_folder_is_reported() {
     let empty = empty_dir(tmp("no-font-folder"));
-    let out = Command::new(crate::bin()).env("VECTORCRAFT_FONTS_DIR", &empty).args(["run", "--cmd", "text.fontList"]).output().unwrap();
+    let out = Command::new(crate::bin())
+        .env("VECTORCRAFT_FONTS_DIR", &empty)
+        .env("VECTORCRAFT_CONFIG_DIR", config_dir("no-font-folder"))
+        .args(["run", "--cmd", "text.fontList"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     let lines = json_lines(&out.stdout);
@@ -260,7 +265,7 @@ fn run_refuses_malformed_commands_naming_the_step() {
         let path = tmp(name);
         std::fs::write(&path, text).unwrap();
         let (e, printed) = fails(&["run", "--cmd", "file.new", "--commands", path.to_str().unwrap()]);
-        assert!(wanted.iter().all(|w| e.contains(w)), "{name}: {e}");
+        assert!(!wanted.is_empty() && wanted.iter().all(|w| e.contains(w)), "{name}: {e}");
         assert_eq!(printed, 0, "{name}: nothing runs");
     };
     bad("number.json", b"[1]", &["step 1 (entry 1)", "must be an object"]);
@@ -764,6 +769,35 @@ fn run_with_a_closed_stdout_ends_quietly_and_finishes_the_batch() {
     assert!(!out.status.success());
 }
 
+/// Messages to a stderr whose reader has gone are dropped: a failing command keeps exit status 1
+/// instead of a panic's 101, and the MCP server still starts and answers.
+#[test]
+fn a_closed_stderr_keeps_the_exit_status() {
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let status = Command::new(crate::bin()).arg("not-a-subcommand").stderr(closed()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+
+    let root = tmp("closed-stderr");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.to_str().unwrap();
+    let mut server = Command::new(crate::bin())
+        .args(["mcp", "--headless", "--automation-read-root", root, "--automation-write-root", root])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(closed())
+        .spawn()
+        .unwrap();
+    // The server may be gone already when this is written: the empty answer below then says so.
+    let _ = writeln!(server.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}));
+    let out = server.wait_with_output().unwrap();
+    let answer = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && answer.contains(r#""id":1"#), "{:?}: {answer}", out.status);
+}
+
 /// A fresh settings folder for one test (`VECTORCRAFT_CONFIG_DIR`), so no run reads or writes the
 /// developer's real profile.
 fn config_dir(name: &str) -> std::path::PathBuf {
@@ -800,6 +834,22 @@ fn icc_file_named(path: &std::path::Path, name: &str) {
 
 fn profile_names(settings: &Value) -> Vec<&str> {
     settings["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect()
+}
+
+/// The first font scan of a run saves its list of fonts, and the next run uses that list: it finds
+/// the same fonts, and does not write a list again as a run that could not use the list does.
+#[test]
+fn the_next_run_uses_the_saved_font_list() {
+    let config = config_dir("font-list");
+    let families = || run_in(&config, &[("text.fontList", json!({}))]).remove(0)["families"].clone();
+    let first = families();
+    let lists: Vec<_> = std::fs::read_dir(config.join("Font List/cli")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    let [list] = &lists[..] else { panic!("one list: {lists:?}") };
+    // A list written again gets the time of the write.
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(list).unwrap().set_modified(long_ago).unwrap();
+    assert_eq!(families(), first);
+    assert_eq!(std::fs::metadata(list).unwrap().modified().unwrap(), long_ago, "the second run wrote the list again");
 }
 
 /// #2168, #2174: the PDF presets saved and the ICC profiles loaded in one headless run are there in
@@ -847,7 +897,7 @@ fn saved_pdf_presets_and_loaded_profiles_survive_a_restart() {
 fn runs_without_preferences_remember_nothing() {
     let config = config_dir("noprefs");
     let out = Command::new(crate::bin())
-        .args(["run", "--cmd", "pdf.preset.save", "--params", r#"{"name":"Press"}"#])
+        .args(["run", "--cmd", "pdf.preset.save", "--params", r#"{"name":"Press"}"#, "--cmd", "text.fontList"])
         .env("VECTORCRAFT_CONFIG_DIR", &config)
         .env("VECTORCRAFT_NO_PREFS", "1")
         .output()
@@ -855,7 +905,9 @@ fn runs_without_preferences_remember_nothing() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!config.exists(), "nothing written");
     let r = run_in(&config, &[("pdf.preset.list", json!({}))]);
-    assert!(r[0]["presets"].as_array().unwrap().iter().all(|p| p["builtIn"] == true));
+    let presets = r[0]["presets"].as_array().unwrap();
+    assert!(!presets.is_empty(), "the built-in presets");
+    assert!(presets.iter().all(|p| p["builtIn"] == true));
 }
 
 /// Plain `mcp` takes `--when-closed` for the open window only, and `--connect` still works for one

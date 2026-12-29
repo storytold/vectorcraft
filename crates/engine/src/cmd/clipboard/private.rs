@@ -1,0 +1,465 @@
+//! VectorCraft's private clipboard flavour: a copy as bytes another VectorCraft process pastes
+//! exactly.
+//!
+//! Layout: [`MAGIC`], the format version (`u32`), the side record's length and the document's
+//! length (`u64`s), then the side record (JSON) and the document (a native `.vectorcraft` file).
+//! All numbers are little-endian. The lengths let a read ignore the zero bytes a Windows read may
+//! return past the data.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::sync::Arc;
+
+use craft_geom::Rect;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, SymbolVariant, TypeFragment, Unit};
+
+#[cfg(feature = "craft-objects")]
+use craft_objects::Report;
+
+use super::{Clipboard, NormalType, SourceLayer, SourceSettings, SymbolOptions};
+#[cfg(feature = "craft-objects")]
+use super::{OBJECTS, objects};
+use crate::cmd::repeater::stored_art_has_wrap;
+use crate::cmd::textwrap::{refresh_stored_alone_after_measurement, track_rewrapped_designs};
+use crate::cmd::{Result, bad};
+
+/// The private flavour's MIME type.
+pub const PRIVATE: &str = "application/x-vectorcraft-clip-v1";
+
+const MAGIC: &[u8; 8] = b"VCCLIP\r\n";
+/// The version this build writes and the newest it reads.
+const VERSION: u32 = 1;
+/// The bytes before the side record.
+const HEADER: usize = MAGIC.len() + 4 + 8 + 8;
+/// The largest side record read (the copied type and the Symbol Set densities are its large parts).
+const MAX_SIDE: u64 = 64 << 20;
+/// The most the document's JSON, and the images and profiles after it, each unpack to: the Craft clipboard's
+/// limit on an app type's flavour (`ClipboardLimits::app_bytes`), as the bytes come from another
+/// process.
+const MAX_DOCUMENT: u64 = 128 << 20;
+const CMD: &str = "clipboard.private";
+
+/// What a copy holds besides the document [`Clipboard::own_document`] makes.
+#[derive(Serialize, Deserialize)]
+struct Side {
+    /// The symbols whose Symbol Options the document keeps.
+    symbol_options: Vec<String>,
+    /// Which symbols are variants of a dynamic symbol; missing from a copy that holds none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    symbol_variants: BTreeMap<String, SymbolVariant>,
+    source_artboard: Option<Rect>,
+    source_layers: Vec<Option<(Vec<NodeId>, Vec<String>)>>,
+    /// The process [`Self::source_doc`] belongs to ([`process_tag`](super::process_tag)).
+    process: u64,
+    source_doc: Option<u64>,
+    artboards: Vec<Artboard>,
+    guides: Vec<Guide>,
+    set_densities: BTreeMap<NodeId, Value>,
+    source_profiles: Option<[String; 2]>,
+    colors_converted: bool,
+    units: Unit,
+    type_range: Option<TypeFragment>,
+    /// Left out by versions that do not write it.
+    #[serde(default)]
+    normal_type: NormalType,
+    /// Standard in a copy from a version that did not write it.
+    #[serde(default)]
+    source_canvas: CanvasKind,
+    /// A new document's in a copy from a version that did not write them.
+    #[serde(default)]
+    source_settings: SourceSettings,
+    /// Graph designs whose instances need to redraw on paste.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rewrapped_designs: BTreeSet<String>,
+}
+
+/// Returning an error stops serialization instead of allocating data that the clipboard must drop.
+struct ClipboardWriter {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl Write for ClipboardWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.max_bytes.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::other("private clipboard data exceeds the byte limit"));
+        }
+        // The buffer doubles as usual, but never past the limit.
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.bytes.capacity() {
+            let target = needed.max(self.bytes.capacity().saturating_mul(2)).min(self.max_bytes);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Clipboard {
+    /// The clipboard as the private flavour's bytes ([`PRIVATE`]); none when it holds more than a read takes.
+    pub fn to_private(&self) -> Vec<u8> {
+        self.private_from(super::process_tag())
+    }
+
+    /// [`Self::to_private`] as the process tagged `process` ([`process_tag`](super::process_tag)) writes it.
+    fn private_from(&self, process: Option<u64>) -> Vec<u8> {
+        self.private_with_limit(process, usize::MAX).unwrap_or_default()
+    }
+
+    /// Encodes the private clipboard flavour up to the system clipboard's byte limit. `None` past it, and
+    /// for a copy that holds more than [`Self::from_private`] takes.
+    pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        self.private_with_limit(super::process_tag(), max_bytes)
+    }
+
+    fn private_with_limit(&self, process: Option<u64>, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut profiles = self.source_settings.carried_profiles();
+        // A read takes the images and the profiles together up to a limit.
+        let unpacked = self.images.values().map(|i| i.bytes.len()).chain(profiles.values().map(Vec::len)).fold(0_u64, |sum, n| sum + n as u64);
+        if unpacked > MAX_DOCUMENT {
+            profiles.clear();
+        }
+        let carries = !profiles.is_empty();
+        let limits = (max_bytes, MAX_DOCUMENT);
+        let bytes = self.private_with_profiles(process, limits, profiles);
+        // Without room for the profiles, the copy goes without them.
+        if bytes.is_none() && carries { self.private_with_profiles(process, limits, BTreeMap::new()) } else { bytes }
+    }
+
+    /// The private flavour in at most `max_bytes` bytes, with `profiles`. `max_document`: the most the
+    /// document's JSON, and the images and profiles after it, may each unpack to.
+    fn private_with_profiles(
+        &self,
+        process: Option<u64>,
+        (max_bytes, max_document): (usize, u64),
+        profiles: BTreeMap<String, Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let mut d = self.own_document();
+        d.images = self.images.clone();
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
+        let side = Side {
+            symbol_options: self.symbol_options.keys().cloned().collect(),
+            symbol_variants: self.symbol_variants.clone(),
+            source_artboard: self.source_artboard,
+            source_layers: self.source_layers.iter().map(|l| l.as_ref().map(|l| (l.ids.clone(), l.names.clone()))).collect(),
+            process: process.unwrap_or_default(),
+            // Without a tag, no process can tell that the document is its own.
+            source_doc: self.source_doc.filter(|_| process.is_some()),
+            artboards: self.artboards.clone(),
+            guides: self.guides.clone(),
+            set_densities: self.set_densities.clone(),
+            source_profiles: self.source_profiles.clone(),
+            colors_converted: self.colors_converted,
+            units: self.units,
+            type_range: self.type_range.as_deref().cloned(),
+            normal_type: self.normal_type.clone(),
+            source_canvas: self.source_canvas,
+            source_settings: self.source_settings.clone(),
+            rewrapped_designs: self.rewrapped_designs.clone(),
+        };
+        // A read takes a side record up to a limit of its own.
+        let max_side = usize::try_from(MAX_SIDE).map_or(usize::MAX, |side| side.saturating_add(HEADER));
+        let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes: max_bytes.min(max_side) };
+        out.write_all(&[0; HEADER]).ok()?;
+        serde_json::to_writer(&mut out, &side).ok()?;
+        let side_len = out.bytes.len() - HEADER;
+        out.max_bytes = max_bytes;
+        let options = vectorcraft_format::SaveOptions {
+            compress: true,
+            include_linked: true,
+            version: vectorcraft_format::version_for(&d),
+            profiles,
+            ..Default::default()
+        };
+        vectorcraft_format::save_to_capped(&d, &options, max_document, &mut out).ok()?;
+        let doc_len = out.bytes.len() - HEADER - side_len;
+        let header = &mut out.bytes[..HEADER];
+        let mut header_writer = header;
+        header_writer.write_all(MAGIC).ok()?;
+        header_writer.write_all(&VERSION.to_le_bytes()).ok()?;
+        header_writer.write_all(&(side_len as u64).to_le_bytes()).ok()?;
+        header_writer.write_all(&(doc_len as u64).to_le_bytes()).ok()?;
+        Some(out.bytes)
+    }
+
+    /// The clipboard the private flavour's `bytes` hold. Refused when they are not one, come from
+    /// a newer version, or unpack to more than the clipboard carries. A copy from another process
+    /// has no source document here.
+    pub fn from_private(bytes: &[u8]) -> Result<Self> {
+        let rest = bytes.strip_prefix(MAGIC).ok_or_else(|| bad(CMD, "not a VectorCraft copy"))?;
+        let (version, rest) = rest.split_first_chunk::<4>().ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let version = u32::from_le_bytes(*version);
+        if version > VERSION {
+            return Err(bad(CMD, format!("the copy comes from a newer VectorCraft (version {version})")));
+        }
+        let (side_len, rest) = rest.split_first_chunk::<8>().ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let (doc_len, rest) = rest.split_first_chunk::<8>().ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let (side_len, doc_len) = (u64::from_le_bytes(*side_len), u64::from_le_bytes(*doc_len));
+        if side_len > MAX_SIDE {
+            return Err(bad(CMD, "the copy's details are too large"));
+        }
+        let side_len = usize::try_from(side_len).map_err(|_| bad(CMD, "the copy is cut short"))?;
+        let (side, rest) = rest.split_at_checked(side_len).ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let doc_len = usize::try_from(doc_len).map_err(|_| bad(CMD, "the copy is cut short"))?;
+        let doc = rest.get(..doc_len).ok_or_else(|| bad(CMD, "the copy is cut short"))?;
+        let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
+        let fonts = crate::cmd::fonts::generation();
+        let file = vectorcraft_format::load_file_capped(doc, MAX_DOCUMENT).map_err(|e| bad(CMD, e.to_string()))?;
+        let mut read_warnings = file.depth_notes;
+        let mut source_settings = side.source_settings.within_limits();
+        source_settings.adopt_profiles(&file.profiles);
+        let mut d = file.doc;
+        // An Auto Size frame grows within the limit of the canvas it was copied from.
+        if side.source_canvas == CanvasKind::Infinite {
+            d.canvas = CanvasKind::Infinite;
+        }
+        // The copy stores no bounds for its type, which a paste centers on. The objects' own type keeps
+        // its wrap shapes: the copy holds objects of several layers in one. Symbols, graph designs,
+        // patterns and opacity masks are copied whole, so the type in them wraps in the fonts now.
+        let mut rewrapped_designs = side.rewrapped_designs;
+        let kept_shapes = {
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(d.coord_limit());
+            let own = d.composite_fonts.clone();
+            let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
+            let before = stored_art_has_wrap(&d).then(|| d.clone());
+            crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
+            before.and_then(|before| track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| refresh_stored_alone_after_measurement(&before, d)))
+        };
+        read_warnings.extend(kept_shapes.map(str::to_string));
+        d.type_measured.set(fonts);
+        let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
+        let here = Clipboard {
+            images: d.images.clone(),
+            symbol_options,
+            symbol_variants: side.symbol_variants,
+            source_artboard: side.source_artboard,
+            source_layers: side.source_layers.into_iter().map(|l| l.map(|(ids, names)| SourceLayer { ids, names })).collect(),
+            source_doc: side.source_doc.filter(|_| super::process_tag() == Some(side.process)),
+            artboards: side.artboards,
+            guides: side.guides,
+            set_densities: side.set_densities,
+            source_profiles: side.source_profiles,
+            colors_converted: side.colors_converted,
+            units: side.units,
+            dont_fill_open_paths: d.setup.dont_fill_open_paths,
+            type_range: side.type_range.map(Arc::new),
+            normal_type: side.normal_type,
+            type_measured: d.type_measured.clone(),
+            rewrapped_designs,
+            source_canvas: side.source_canvas,
+            source_settings,
+            read_warnings,
+            ..Clipboard::default()
+        };
+        Ok(here.with_document(&d))
+    }
+}
+
+#[cfg(feature = "craft-objects")]
+impl Clipboard {
+    /// The clipboard as the Craft apps' objects ([`OBJECTS`]): a craft-objects bundle of
+    /// [`objects::to_objects_with_limit`]. `None` when it can't be encoded, or when a paste would refuse it
+    /// under the clipboard's limits ([`craft_objects::Limits::DEFAULT`], which the paste decodes under).
+    pub fn to_objects_bundle(&self) -> Option<Vec<u8>> {
+        self.to_objects_bundle_bounded(usize::MAX)
+    }
+
+    /// Leaves out the bundle when its stored image members already exceed the offer limit.
+    pub fn to_objects_bundle_bounded(&self, offer_limit: usize) -> Option<Vec<u8>> {
+        let payload = objects::to_objects_with_limit(self, offer_limit)?;
+        craft_objects::bundle::encode(&payload, &craft_objects::Limits::DEFAULT).inspect_err(|e| log::warn!("clipboard craft-objects: {e}")).ok()
+    }
+
+    /// The clipboard a copy of type `mime` (one of [`COPIES`](super::COPIES)) holds, and what the
+    /// paste drops or replaces (nothing for VectorCraft's own copy). An error when `bytes` don't
+    /// decode within the format's limits, or hold no objects or artboards this app can paste: the
+    /// paste then takes the next type on offer.
+    pub fn from_copy(mime: &str, bytes: &[u8]) -> Result<(Self, Report)> {
+        Self::from_copy_in(mime, bytes, &vectorcraft_color::cms::active())
+    }
+
+    /// Decode the shared copy into the destination's color spaces.
+    pub fn from_copy_in(mime: &str, bytes: &[u8], destination: &vectorcraft_color::cms::Cms) -> Result<(Self, Report)> {
+        let (clip, report) = match mime {
+            PRIVATE => (Self::from_private(bytes)?, Report::default()),
+            OBJECTS => {
+                let decoded = craft_objects::bundle::decode(bytes, &craft_objects::Limits::DEFAULT).map_err(|e| bad(CMD, e.to_string()))?;
+                objects::from_objects_in(decoded, destination)
+            }
+            _ => return Err(bad(CMD, format!("`{mime}` is not a copy"))),
+        };
+        if !clip.has_art() {
+            return Err(bad(CMD, format!("the `{mime}` copy holds nothing to paste")));
+        }
+        Ok((clip, report))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Affine, PathData, Point, SubPath};
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+
+    fn copy() -> Clipboard {
+        let png = {
+            let mut out = Vec::new();
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        let corners = [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 20.0)];
+        let path = Node::path(NodeId(1), PathData::single(SubPath::polyline(&corners, true)), Default::default());
+        let image = ImageObject {
+            key: "img1".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::translate((30.0, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(NodeId(2), NodeKind::Image(Box::new(image)));
+        Clipboard {
+            nodes: vec![path, image],
+            images: BTreeMap::from([("img1".to_string(), ImageBlob::new("image/png", png))]),
+            source_artboard: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            source_layers: vec![Some(SourceLayer { ids: vec![NodeId(7)], names: vec!["Art".into()] }), None],
+            source_doc: Some(3),
+            symbol_variants: BTreeMap::from([(
+                "Card [0: Star]".to_string(),
+                SymbolVariant {
+                    of: "Card".into(),
+                    swaps: vec![vectorcraft_doc::SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [0.5, 2.0] }],
+                },
+            )]),
+            source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
+            units: Unit::Millimeters,
+            source_canvas: CanvasKind::Infinite,
+            source_settings: SourceSettings {
+                color_mode: vectorcraft_doc::ColorMode::Cmyk,
+                color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },
+                raster_effects: vectorcraft_doc::RasterEffectsSettings { add_around: 12.0, ..Default::default() },
+                raster_effects_ppi: 150.0,
+                ..Default::default()
+            },
+            ..Clipboard::default()
+        }
+    }
+
+    #[test]
+    fn bounded_private_copy_keeps_the_exact_limit_and_refuses_one_byte_less() {
+        let clip = copy();
+        let full = clip.to_private();
+        let bounded = clip.to_private_bounded(full.len()).expect("the complete copy fits");
+        assert!(bounded.capacity() <= full.len(), "the buffer grew to {} bytes past the {}-byte limit", bounded.capacity(), full.len());
+        assert!(Clipboard::from_private(&bounded).is_ok());
+        assert!(clip.to_private_bounded(full.len() - 1).is_none());
+    }
+
+    /// A copy is encoded only when its document fits the limit a read has. Profiles add to that document,
+    /// so a copy with no room for them there is encoded without them.
+    #[test]
+    fn a_copy_counts_its_document_against_the_limit_of_a_read() {
+        let clip = copy();
+        let made = |limit: u64, profiles: BTreeMap<String, Vec<u8>>| clip.private_with_profiles(Some(1), (usize::MAX, limit), profiles);
+        let (mut refused, mut taken) = (0, 1 << 20);
+        while taken - refused > 1 {
+            let limit = (refused + taken) / 2;
+            if made(limit, BTreeMap::new()).is_some() {
+                taken = limit;
+            } else {
+                refused = limit;
+            }
+        }
+        let bytes = made(taken, BTreeMap::new()).expect("the copy fits");
+        let side: [u8; 8] = bytes[MAGIC.len() + 4..][..8].try_into().unwrap();
+        let document = &bytes[HEADER + usize::try_from(u64::from_le_bytes(side)).unwrap()..];
+        assert!(vectorcraft_format::load_file_capped(document, taken).is_ok(), "{taken}");
+        assert!(vectorcraft_format::load_file_capped(document, refused).is_err(), "{refused}");
+        let profile = BTreeMap::from([("Carried".to_string(), vec![7; 8])]);
+        assert!(made(1 << 20, profile.clone()).is_some());
+        assert!(made(taken, profile).is_none());
+    }
+
+    #[test]
+    fn a_copy_round_trips_through_the_private_flavour() {
+        let clip = copy();
+        let mut bytes = clip.to_private();
+        // A Windows read may return zero bytes past the data.
+        bytes.extend([0; 16]);
+        assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    /// A copy's raster effects settings are held to the limits a document's file is.
+    #[test]
+    fn a_copys_raster_effects_settings_are_kept_within_limits() {
+        for ((ppi, around), want) in [((1e300, 1e9), (2400.0, 1000.0)), ((-300.0, -5.0), (1.0, 0.0))] {
+            let mut clip = copy();
+            clip.source_settings.raster_effects_ppi = ppi;
+            clip.source_settings.raster_effects.add_around = around;
+            let back = Clipboard::from_private(&clip.to_private()).unwrap().source_settings;
+            assert_eq!((back.raster_effects_ppi, back.raster_effects.add_around), want);
+        }
+    }
+
+    /// A copy holding an object past a standard canvas's limit keeps it through the private flavour;
+    /// a copy within the limit is written as version 5.
+    #[test]
+    fn a_copy_of_far_art_round_trips_through_the_private_flavour() {
+        let mut clip = copy();
+        let near = clip.to_private();
+        let far = [Point::new(9.0e8, 0.0), Point::new(9.0e8 + 10.0, 0.0), Point::new(9.0e8, 10.0)];
+        clip.nodes.push(Node::path(NodeId(3), PathData::single(SubPath::polyline(&far, true)), Default::default()));
+        let back = Clipboard::from_private(&clip.to_private()).unwrap();
+        assert_eq!(back.nodes.len(), 3, "the far path is kept");
+        assert_eq!(back, clip);
+        let version = |bytes: &[u8]| {
+            let side = u64::from_le_bytes(bytes[MAGIC.len() + 4..MAGIC.len() + 12].try_into().unwrap());
+            let doc = &bytes[HEADER + usize::try_from(side).unwrap()..];
+            vectorcraft_format::load_file(doc).unwrap().info.version
+        };
+        assert_eq!(version(&near), vectorcraft_format::LIVE_STAR_SINCE);
+    }
+
+    #[test]
+    fn a_copy_from_another_process_has_no_source_document() {
+        let clip = copy();
+        let tag = super::super::process_tag().unwrap();
+        assert_eq!(Clipboard::from_private(&clip.private_from(Some(tag))).unwrap(), clip);
+        // `None` is a process without random numbers.
+        for process in [Some(!tag), None] {
+            let back = Clipboard::from_private(&clip.private_from(process)).unwrap();
+            assert_eq!(back, Clipboard { source_doc: None, ..clip.clone() }, "{process:?}");
+        }
+    }
+
+    #[test]
+    fn a_newer_or_cut_short_copy_is_refused() {
+        let bytes = copy().to_private();
+        let mut newer = bytes.clone();
+        newer[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        assert!(Clipboard::from_private(&newer).is_err());
+        assert!(Clipboard::from_private(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// A copy that decodes to nothing pastable is refused, so the paste takes the next type on offer.
+    #[cfg(feature = "craft-objects")]
+    #[test]
+    fn a_copy_with_nothing_to_paste_is_refused() {
+        let empty = craft_objects::Payload::new(craft_objects::model::Generator { app: "Test".into(), version: "1".into() });
+        let bytes = craft_objects::bundle::encode(&empty, &craft_objects::Limits::DEFAULT).unwrap();
+        assert!(Clipboard::from_copy(OBJECTS, &bytes).is_err());
+        assert!(Clipboard::from_copy(PRIVATE, &Clipboard::default().to_private()).is_err());
+        assert!(Clipboard::from_copy(OBJECTS, &copy().to_objects_bundle().unwrap()).is_ok());
+    }
+}
