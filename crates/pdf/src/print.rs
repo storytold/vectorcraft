@@ -749,7 +749,7 @@ impl Placing {
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
         g.take_effects_as_group(n);
-        if vectorcraft_effects::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
+        if vectorcraft_doc::live::draws_as_one_element(n) || vectorcraft_effects::draws_without_knockout(doc, n, &g) {
             g.knockout = vectorcraft_doc::Knockout::Off;
         }
         g.extras_mut().attrs = n.extras().attrs.clone();

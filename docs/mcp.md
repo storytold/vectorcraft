@@ -25345,7 +25345,8 @@ with the twist and taper undone, a Revolve's surface the point of the profile th
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
 gradient that the clipping path shows. The points of a freeform gradient spread by the size of that layout, or of the
-whole art; on a type path with a fill or stroke of its own, they spread by the size of the path.
+whole art; on a type path with a fill or stroke of its own, they spread by the size of the path. After an effect before
+the 3D effect, and on type in perspective in a group with the 3D effect, they spread by the size of the outlines drawn.
 The effects before the 3D effect, of the object, its groups, and its fill or stroke, move the paint as they
 move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
 place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
@@ -25365,9 +25366,10 @@ one export (VectorCraft's own value), curves counted as the lines they are drawn
 counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
 profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
 exported in one color and `warnings` says that its picture passes the limits. The outline of the art whose gradient or
-pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
-effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
-stretched or sheared type is exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on copies that are one solid, on art that any effect reshapes after a clipping path cuts it, on type
+in perspective with a 3D effect of its own or on the characters of stretched or sheared type is exported in one color.
+So is one on type that an effect reshapes, or in perspective in a group, when the type path has a fill or stroke of its
+own or when the paint is that of characters in several styles. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's

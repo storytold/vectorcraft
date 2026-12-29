@@ -789,6 +789,11 @@ pub(crate) struct Profile {
     /// Is it type? Its placed gradients follow the effects that leave those of other objects in
     /// place too, by the box of the outline ([`crate::Carry::of_type`]).
     pub(crate) is_type: bool,
+    /// Does its outline have the box of the art that its paints cover on the canvas? Not for a piece that
+    /// a clipping path left of a shape, for type with a painted type path, and for the characters of
+    /// type in several runs. A freeform gradient on such a shape has no size to spread by once an effect
+    /// ran ([`carried::Adrift`]).
+    pub(crate) whole_outline: bool,
     /// For a piece that a clipping path left of a shape, the whole art whose outline the gradient of
     /// the piece follows ([`vectorcraft_doc::NodeExtras::gradient_art`]).
     pub(crate) whole: Option<Arc<Node>>,
@@ -819,6 +824,7 @@ impl Profile {
             reshaped: false,
             moved: false,
             is_type: false,
+            whole_outline: true,
             whole: None,
             share: 1,
             is_copy: false,
@@ -828,10 +834,16 @@ impl Profile {
 
     /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
     /// once an effect reshaped that, unless it is type, or of the type path that gives the paint
-    /// ([`Self::frame`]): a gradient without a place then fits the new outline, and a freeform one is
-    /// [`carried::Adrift`].
+    /// ([`Self::frame`]): a gradient without a place then fits the new outline. The points of a freeform
+    /// one spread by the size of [`Self::spread_box`].
     pub(crate) fn gradient_box(&self) -> Option<Rect> {
         self.fit.filter(|_| self.frame.is_some() || self.is_type || !self.adrift.freeform()).or_else(|| self.path.bounds())
+    }
+
+    /// The box by whose size the points of its freeform gradients spread: the box its gradients fit, and
+    /// for type that geometry effects ran on, which is drawn as outlines, the box of its outline.
+    pub(crate) fn spread_box(&self) -> Option<Rect> {
+        if self.is_type && self.reshaped && self.whole_outline { self.path.bounds() } else { self.gradient_box() }
     }
 }
 
@@ -930,6 +942,7 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
             }
             let mut shapes = vec![Profile { opacity, scopes, ..carried::profile_of(c, path, rule, solid_paints(c)) }];
             carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), w.room());
+            carried::onto_plane(c, &mut shapes);
             // The effects of the groups around it measure no strokes, as on flat art: `strokeBounds` takes
             // in the strokes of a path under its own effects alone.
             shapes.iter_mut().for_each(|s| s.stroke_scale = None);

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::live::{EffectCopies, PlacementCharges};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeId, NodeKind};
 use vectorcraft_three_d::spend_geometry_work;
 
 use super::{Profile, placing_work, union_bounds};
@@ -85,6 +85,8 @@ impl Room {
 pub(crate) struct Adrift {
     /// Every gradient but the freeform ones.
     gradients: bool,
+    /// Those whose points have no size to spread by: on copies in one outline, and after an effect on a
+    /// shape whose outline is not that of the whole art ([`Profile::whole_outline`]).
     freeform: bool,
     patterns: bool,
 }
@@ -165,7 +167,43 @@ pub(super) fn profile_of(n: &Node, path: PathData, rule: FillRule, items: Vec<Ap
         _ => (n.extras().gradient_box, None),
     };
     let is_type = matches!(n.kind, NodeKind::Text(_));
-    Profile { one_color: Adrift::of(n), fit, frame, is_type, whole: n.extras().gradient_art.clone(), ..Profile::new(path, rule, items) }
+    let whole_outline = match &n.kind {
+        // The object's fills and strokes paint the outline of all of its characters, and those of a run
+        // paint that run alone.
+        NodeKind::Text(t) => {
+            let own = n.appearance.items.iter().any(crate::paints);
+            !crate::reshape::has_painted_type_frame(n) && (own || t.runs.iter().filter(|r| !r.text.is_empty()).count() < 2)
+        }
+        _ => n.extras().gradient_box.is_none(),
+    };
+    let whole = n.extras().gradient_art.clone();
+    Profile { one_color: Adrift::of(n), fit, frame, is_type, whole_outline, whole, ..Profile::new(path, rule, items) }
+}
+
+/// Draw `shapes`, what the geometry effects of object `n` left of it, on the plane of `n` when it is type in
+/// perspective, as the canvas draws it for the effects of the groups around it. Type with a 3D effect of
+/// its own has the solid of its flat art, and other objects stay as they are.
+pub(super) fn onto_plane(n: &Node, shapes: &mut [Profile]) {
+    if !matches!(n.kind, NodeKind::Text(_)) || crate::live::makes_solid(n) {
+        return;
+    }
+    let Some(h) = n.projection() else { return };
+    for s in shapes.iter_mut() {
+        // The box of the flat type fits its gradients before they are projected with the outline.
+        if s.fits_type() {
+            s.pin(s.fit);
+        }
+        let look = Appearance { items: std::mem::take(&mut s.items), ..Default::default() };
+        let mut art = crate::group::shape_node(NodeId(0), std::mem::take(&mut s.path), s.rule, look);
+        crate::reshape::project_leaves(&mut art, &h, None);
+        s.items = std::mem::take(&mut art.appearance.items);
+        if let NodeKind::Path { path, .. } = art.kind {
+            s.path = path;
+        }
+        (s.fit, s.frame, s.reshaped) = (None, None, true);
+        s.adrift.freeform |= !s.whole_outline;
+        spend_geometry_work(s.path.anchor_count().saturating_mul(ANCHOR_WORK));
+    }
 }
 
 /// The shapes Revolve on object `n` itself builds from its outline `path`, filled under `rule` and
@@ -304,6 +342,7 @@ impl Own<'_> {
             reshaped: self.shape.reshaped,
             moved: self.shape.moved,
             is_type: self.shape.is_type,
+            whole_outline: self.shape.whole_outline,
             whole: self.shape.whole.clone(),
             stroke_scale: self.shape.stroke_scale,
             ..Profile::new(self.shape.path.clone(), self.shape.rule, vec![item.clone()])
@@ -316,10 +355,10 @@ impl Own<'_> {
 /// art:
 ///
 /// * A gradient follows Transform, Free Distort and the Warp effects ([`Carry`]), and on type every
-///   effect that reshapes the outlines ([`Carry::of_type`]). A freeform one that an effect moves is
-///   [`Adrift`]: its points spread by the size of a box the moved outline does not give. So is one on type or on a piece that a clipping path cut ([`Profile::fit`]) after
-///   any of the effects: flat art then spreads its points by the box of the outlines of the type, or
-///   of the whole shape, as the effect leaves them. Any other gradient fitted to the type path that
+///   effect that reshapes the outlines ([`Carry::of_type`]). The points of a freeform one spread by the
+///   box of the outline that the effects leave ([`Profile::spread_box`]). It is [`Adrift`] where the
+///   outline does not give the box of the art that flat art spreads its points by
+///   ([`Profile::whole_outline`]). Any other gradient fitted to the type path that
 ///   gives the paint fits that path as the effects leave it ([`Profile::frame`]). A gradient that
 ///   follows an outline (a contour gradient, or one along or across a stroke) follows the outline the
 ///   effects leave, and on a piece that a clipping path cut the whole art it was cut from, which only
@@ -370,7 +409,7 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
                 skipped = true;
                 continue;
             };
-            s.adrift.freeform |= s.fit.is_some();
+            s.adrift.freeform |= s.fit.is_some() && !s.whole_outline;
             if let Some(frame) = s.frame.take() {
                 // The gradients with a place follow the box of the whole type. Those fitted to the type
                 // path fit it again as the effect leaves it, unless the effect gives them a place.
@@ -465,7 +504,7 @@ impl Profile {
         if carry.is_empty() {
             return;
         }
-        self.adrift.freeform = true;
+        self.adrift.freeform |= !self.whole_outline;
         let fit = self.fit.take();
         self.paints(|ap| {
             if let Some(fit) = fit {
@@ -521,7 +560,7 @@ impl Profile {
     fn settled(&self) -> Self {
         let mut s = self.clone();
         if let Some(fit) = s.fit {
-            s.adrift.freeform = true;
+            s.adrift.freeform |= !s.whole_outline;
             if s.frame.is_none() {
                 s.paints(|ap| ap.pin_gradients(fit));
             }
@@ -538,7 +577,7 @@ impl Profile {
         if let Some(frame) = frame {
             copy.fit_frame(Some(frame.transformed(map)));
         }
-        copy.adrift.freeform = true;
+        copy.adrift.freeform |= !copy.whole_outline;
         copy.paints(|ap| {
             if let Some(fit) = fit {
                 ap.pin_gradients(fit);

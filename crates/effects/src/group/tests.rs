@@ -2340,6 +2340,38 @@ fn the_solids_of_a_live_member_never_knock_each_other_out() {
     }
 }
 
+/// In a group with a geometry effect, a blend whose 3D effect builds nothing, as a key holds an image,
+/// draws its flat steps with its own Knockout Group, as it does outside the group.
+#[test]
+fn a_live_member_whose_3d_effect_builds_nothing_keeps_its_knockout_group() {
+    use vectorcraft_doc::Knockout;
+    let picture = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let picture = Node::new(NodeId(41), NodeKind::Image(Box::new(picture)));
+    let mut blend = blend_of_squares();
+    for (key, with_picture) in blend.children_mut().unwrap().iter_mut().zip([true, false]) {
+        let key = Arc::make_mut(key);
+        key.opacity = 0.5;
+        if with_picture {
+            *key = Node::group(NodeId(40), vec![Arc::new(key.clone()), Arc::new(picture.clone())]);
+        }
+    }
+    let blend = with_effect(blend, effect(crate::solids::EXTRUDE, serde_json::json!({})));
+    for set in [Knockout::On, Knockout::Neutral, Knockout::Off] {
+        let member = Node { knockout: set, ..blend.clone() };
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+        let art = evaluate_container(None, &g).unwrap();
+        assert_eq!(art.children().unwrap()[0].knockout, set);
+    }
+}
+
 /// An envelope or a repeat without effects of its own never knocks out its parts in the art made of
 /// what is around it: a group with a geometry effect, or another repeat with a raster effect.
 #[test]

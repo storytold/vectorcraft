@@ -3077,7 +3077,7 @@ fn live_effects_as_drawn(
             {
                 INLINES_DROPPED.set(true);
             }
-            art.knockout = live_knockout(n, &art);
+            art.knockout = live_knockout(doc, n, &art);
             *n = art;
         }
         return true;
@@ -4653,14 +4653,14 @@ fn art_with_own_effects(
         art.appearance.effects.retain(|e| !crate::is_three_d(&e.id));
     }
     art.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
-    art.knockout = live_knockout(n, &art);
+    art.knockout = live_knockout(symbols, n, &art);
     Some(art)
 }
 
-/// Do the visible 3D effects of live object `n` build a solid from its art ([`crate::solids::resolves_live`])?
-/// Such solids never knock each other out, whatever the Knockout Group of `n` and of the group
-/// around it. A group that takes the place of `n` with its 3D effects must therefore have
-/// [`vectorcraft_doc::Knockout::Off`] to draw the same.
+/// Are the visible 3D effects of live object `n` ones that build a solid from its art
+/// ([`crate::solids::resolves_live`])? Such solids never knock each other out, whatever the Knockout
+/// Group of `n` and of the group around it. The art can still hold something no solid is built from:
+/// [`crate::draws_without_knockout`] tells what a group in the place of `n` needs to draw the same.
 pub fn builds_solid(n: &Node) -> bool {
     crate::solids::resolves_live(n) && (crate::has_solid(n) || crate::has_revolve(n))
 }
@@ -4668,9 +4668,11 @@ pub fn builds_solid(n: &Node) -> bool {
 /// The Knockout Group of `art`, the art of live object `n`, whatever is around `n`: that of a blend,
 /// except that On is Off when its steps show no knockout, and Off when a 3D effect of `n` builds a
 /// solid ([`builds_solid`]) and for the other live objects
-/// ([`vectorcraft_doc::live::draws_as_one_element`]).
-fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
-    if builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
+/// ([`vectorcraft_doc::live::draws_as_one_element`]). A blend whose 3D effect builds nothing draws its
+/// steps flat ([`crate::bake::draws_flat_steps`]), which matters only when their knockout shows.
+fn live_knockout(doc: Option<&Document>, n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
+    let flat = || vectorcraft_doc::blend::knockout_shows(art) && crate::bake::draws_flat_steps(doc, n);
+    if vectorcraft_doc::live::draws_as_one_element(n) || builds_solid(n) && !flat() {
         return vectorcraft_doc::Knockout::Off;
     }
     if n.knockout == vectorcraft_doc::Knockout::On && !vectorcraft_doc::blend::knockout_shows(art) {
