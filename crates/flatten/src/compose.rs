@@ -2390,12 +2390,13 @@ mod tests {
     fn registration_beside_a_placed_ink_has_the_plates_that_ink_does_not_print_on() {
         let gold = Color::cmyk(0.1, 0.3, 0.8, 0.0);
         let mut doc = super::super::Document::new(10.0, 10.0);
-        let others = [("Leaf", Color::cmyk(0.8, 0.0, 1.0, 0.2)), ("Sky", Color::cmyk(0.6, 0.1, 0.0, 0.0)), ("Rose", Color::cmyk(0.0, 0.7, 0.3, 0.0))];
+        let others =
+            [("Leaf", Color::cmyk(0.8, 0.0, 1.0, 0.2)), ("Sky", Color::cmyk(0.6, 0.1, 0.0, 0.0)), ("Shell", Color::cmyk(0.0, 0.7, 0.3, 0.0))];
         doc.swatches.push(spot_swatch("Gold", gold));
         doc.swatches.extend(others.map(|(name, color)| spot_swatch(name, color)));
         let placed = [("a", gold), ("b", Color::cmyk(0.0, 0.5, 0.8, 0.1))].map(|(key, color)| (key.to_owned(), spot_swatch("Gold", color)));
         let (placed, converted) = (placed.into(), Default::default());
-        let names = ["Gold", "Leaf", "Sky", "Rose"].map(str::to_owned).to_vec();
+        let names = ["Gold", "Leaf", "Sky", "Shell"].map(str::to_owned).to_vec();
         let mut inks = SpotInks {
             doc: &doc,
             placed: &placed,
