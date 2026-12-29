@@ -12,6 +12,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::cms::lab::{D50, Lab, XYZ_TO_SRGB, lab_to_roots, lab_to_srgb, roots_to_lab};
+use vectorcraft_color::gradient::RunColors;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::image_quad::max_stretch;
@@ -561,6 +562,12 @@ pub(crate) fn joined_page_pieces(children: &[Arc<Node>]) -> Cow<'_, [Arc<Node>]>
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// The colors of the stops that the runs of gradient `g` get on the curves of its midpoints: the ones
+/// between two colors in inks mix their inks, as [`Writer::process_stops`] mixes the others.
+fn run_colors(g: &vectorcraft_color::Gradient) -> RunColors {
+    if g.has_ink_colors() { RunColors::Inks } else { RunColors::Shown }
 }
 
 /// The spot swatch of `doc` that gradient stop `s` is linked to.
@@ -2523,7 +2530,7 @@ impl<'a> Scene<'a> {
     }
 
     /// The process color space a gradient's stops are written in, and its stops in it (midpoints
-    /// as stops of their own, black ink alone between two amounts of it). Two spot inks side by side
+    /// as stops of their own, in inks between two colors in inks). Two spot inks side by side
     /// are printed over each other, as the canvas shows them
     /// ([`vectorcraft_doc::inks::shown_gradient`]), in at most
     /// [`vectorcraft_color::gradient::MAX_SPREAD_STOPS`] stops.
@@ -2533,7 +2540,7 @@ impl<'a> Scene<'a> {
             .map(|shown| vectorcraft_color::Gradient { spread: vectorcraft_color::GradientSpread::Pad, ..shown });
         let fitted = shown.as_ref().map(|shown| shown.fitted(vectorcraft_color::gradient::MAX_SPREAD_STOPS));
         let g = fitted.as_deref().unwrap_or(g);
-        let black = g.with_black_midpoints();
+        let black = g.with_ink_midpoints();
         let stops = black.as_ref().unwrap_or(g).expanded_stops();
         let space = if self.cmyk || stops.iter().any(|(_, c, _)| matches!(c, Color::Cmyk { .. })) {
             Space::Cmyk
@@ -2592,7 +2599,7 @@ impl<'a> Scene<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() && g.gradient.kind != GradientKind::Conic {
             self.warn(SPREAD_CAPPED);
-            let (unrolled, simplified) = g.gradient.unrolled_simplified(g.gradient.has_ink_colors());
+            let (unrolled, simplified) = g.gradient.unrolled_simplified(run_colors(&g.gradient));
             let paint = GradientPaint { gradient: unrolled.into_owned(), ..g.clone() };
             if paint.gradient.straightens(&g.gradient) {
                 self.warn(SPREAD_STRAIGHTENED);
@@ -2626,7 +2633,7 @@ impl<'a> Scene<'a> {
     /// shows of an area that needs too many of them
     /// ([`vectorcraft_color::Gradient::padded_on_page`]). The stops on the curves of its midpoints keep
     /// the amounts of ink of its CMYK and gray stops
-    /// ([`vectorcraft_color::Gradient::padded_within`]). Where its spot inks can't be kept, the stops
+    /// ([`run_colors`]). Where its spot inks can't be kept, the stops
     /// the canvas shows between two of them ([`vectorcraft_doc::inks::shown_gradient`]) are added
     /// before that, so they are worked out once and count toward the limit on repeated stops. The
     /// result then has colors without swatch links. If the added stops change the place or number of
@@ -2638,11 +2645,11 @@ impl<'a> Scene<'a> {
         area: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
         let page = self.region;
-        let (own, _) = g.runs_on_page(geom, area, page, g.has_ink_colors())?;
+        let (own, _) = g.runs_on_page(geom, area, page, run_colors(g))?;
         if g.mixes_inks()
             && self.ink_stops(&own.gradient).is_none()
             && let Some(mut shown) =
-                vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|mix| g.runs_as(&mix, geom, area, page, mix.has_ink_colors()))
+                vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|mix| g.runs_as(&mix, geom, area, page, run_colors(&mix)))
         {
             self.warn_registration(g);
             for stop in &mut shown.gradient.stops {

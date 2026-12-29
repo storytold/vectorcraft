@@ -995,6 +995,7 @@ fn flatten_for(
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
     o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
+    o.prints_overprints = o.preserve_overprints;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
@@ -1047,7 +1048,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
 /// template layers and, unless includeNonPrinting or createLayers keeps them, those whose Print
 /// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
 /// they are evaluated.
-fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
+pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
     match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
         Some(layers) => {
             let mut d = doc.clone();

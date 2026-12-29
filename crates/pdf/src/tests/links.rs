@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Dict, Name};
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
@@ -205,6 +205,33 @@ fn linked_live_objects_keep_their_links_in_a_group_with_an_effect() {
         let urls: Vec<&str> = pages[0].iter().map(|(uri, _)| uri.as_str()).collect();
         let want = ["blend", "envelope", "repeat", "instance"].map(|name| format!("https://example.com/{name}"));
         assert_eq!(urls, want, "offset {offset:?}");
+    }
+}
+
+/// A linked image with moved corners has one link, alone and in a group with a Transform effect, which
+/// moves the link with the image.
+#[test]
+fn a_linked_distorted_image_has_one_link() {
+    for moved in [None, Some(20.0)] {
+        let mut d = doc(200.0, 100.0);
+        let mut n = super::missing_image(Affine::translate((20.0, 30.0)) * Affine::scale(10.0));
+        n.set_image_corners([(20.0, 30.0), (70.0, 30.0), (60.0, 50.0), (20.0, 50.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+        n.edit_attrs(|a| a.url = "https://example.com/picture".into());
+        if let Some(by) = moved {
+            n = Node::group(NodeId(0), vec![Arc::new(d.reid(&n))]);
+            n.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": by}),
+                visible: true,
+            });
+        }
+        add(&mut d, n);
+        let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+        let [(uri, rect)] = pages[0].as_slice() else { panic!("one link, moved by {moved:?}: {pages:?}") };
+        assert_eq!(uri, "https://example.com/picture");
+        let by = moved.unwrap_or_default() as f32;
+        // y up: 100 − 50 to 100 − 30.
+        assert!(near(*rect, [20.0 + by, 50.0, 70.0 + by, 70.0]), "moved by {moved:?}: {rect:?}");
     }
 }
 

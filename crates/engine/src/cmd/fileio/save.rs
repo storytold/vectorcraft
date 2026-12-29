@@ -281,10 +281,14 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let st = s.doc()?;
     let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
-    let format = match (mode, str_param(p, "format"), path.as_deref().and_then(format_for_name)) {
-        // `.ait` when the format or else the path's extension names it; else a native template.
+    let saved_template = mode == SaveMode::Template && crate::cmd::is_reading_saved_step();
+    let asked = if saved_template { str_param(p, "format") } else { crate::cmd::text_param(p, "format", cmd)? };
+    let format = match (mode, asked, path.as_deref().and_then(format_for_name)) {
         (SaveMode::Template, f, by_name) => match f.map_or(by_name, format).filter(|f| TEMPLATE_FORMATS.contains(&f.id)) {
             Some(f) => f,
+            None if f.is_some() && !saved_template => {
+                return Err(bad(cmd, format!("`format` must be one of {}", TEMPLATE_FORMATS.join(", "))));
+            }
             None => checked(cmd, "template")?,
         },
         (_, Some(f), _) => checked(cmd, f)?,
@@ -895,7 +899,7 @@ fn separate_boards(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<V
     if !is_native(f) || f.id == "eps" || !bool_or(p, "separateArtboards", false) || super::legacy_ai::wanted(cmd, f, p)? {
         return Ok(vec![]);
     }
-    let range = str_param(p, "range").filter(|r| !r.trim().is_empty()).map(str::to_string);
+    let range = crate::cmd::text_param(p, "range", cmd)?.filter(|r| !r.trim().is_empty()).map(str::to_string);
     let n = doc.artboards.len();
     let picked = ArtboardPick { range, ..Default::default() }.resolve(n).map_err(|e| bad(cmd, e))?;
     Ok(picked.unwrap_or_else(|| (0..n).collect()))
@@ -2169,7 +2173,7 @@ fn carried_to_new_documents(key: &str) -> bool {
 fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.formatOptions";
     let st = s.active();
-    let id = str_param(p, "format").or(st.map(|d| d.format)).unwrap_or("vectorcraft");
+    let id = crate::cmd::text_param(p, "format", C)?.or(st.map(|d| d.format)).unwrap_or("vectorcraft");
     let f = format(id)
         .filter(|f| f.write || SAVE_FORMATS.contains(&f.id) || TEMPLATE_FORMATS.contains(&f.id))
         .ok_or_else(|| bad(C, format!("`{id}` is no writable format (see document.formats)")))?;

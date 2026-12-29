@@ -21,6 +21,7 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
@@ -1926,7 +1927,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(m);
     }
     if let Some(g) = placed_symbol(out, n) {
-        return Some(walk(out, &g, report).unwrap_or(g));
+        return Some(report.in_instance(n.id, |report| walk(out, &g, report)).unwrap_or(g));
     }
     let below = below_only(n);
     // The object's own Rasterize effect, last of its raster effects, makes one image of all its fills and
@@ -2397,7 +2398,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
     let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
     let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
     let symbols: Vec<Option<Arc<Node>>> =
-        symbols.iter().map(|(name, art)| report.in_definition(name, |report| symbol(&mut *out, art, report)).map(Arc::new)).collect();
+        symbols.iter().map(|(name, art)| report.in_definition(false, name, |report| symbol(&mut *out, art, report)).map(Arc::new)).collect();
     let painted = masks.map(|masks| {
         let held = out.symbols.clone();
         put(&mut out.symbols, &symbols);
@@ -2411,7 +2412,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
             if let Some(painted) = &painted {
                 report.keeps_live = !painted.contains(name);
             }
-            report.in_definition(name, |report| tile(&mut *out, art, report))
+            report.in_definition(true, name, |report| tile(&mut *out, art, report))
         })
         .collect();
     let mut changed = symbols.iter().any(Option::is_some);
@@ -2556,7 +2557,9 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
+    report.staging = true;
     let pre = effects::evaluating_before_raster(|| staged_document(doc, report));
+    report.staging = false;
     report.placed_rasters.clear();
     report.clear_prepared_masks();
     let doc = pre.as_ref().unwrap_or(doc);
@@ -2649,6 +2652,47 @@ pub fn export_pdf_with_report(
     export_pdf_noting(doc, opts).map(|(r, _)| r)
 }
 
+/// Keep in `report` the resolution reductions of the images that the pages of a PDF with `opts` show:
+/// those of objects on the pages, and those in the symbols and patterns that the pages of `written`
+/// use. `written` is `doc` with its raster effects as images. An image that staging made for a symbol
+/// or pattern can be drawn into another image, so it counts when the pages of `doc` use that symbol or
+/// pattern. An image made for a symbol instance that has raster effects of its own counts when the pages
+/// show the instance, and one made for an object in a placed file when the pages show the file. An
+/// object that is not in the trees of `doc` or of a placed file counts wherever it is.
+fn keep_written_reductions(
+    report: &mut FlattenReport,
+    doc: &Document,
+    written: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<(), vectorcraft_pdf::PdfError> {
+    use super::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, ids_with_masks, pdf::pdf_art, shown_art};
+
+    let hidden = if vectorcraft_pdf::writes_hidden_layers(written, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+    // The pages write the objects within 1 pt of their area.
+    let pages: Vec<Rect> = vectorcraft_pdf::page_art_areas(written, opts)?.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    let (before, after) = (OnceCell::new(), OnceCell::new());
+    let art_before = || {
+        before.get_or_init(|| {
+            // Flattening mounts the files that brushes place, too.
+            let scoped = vectorcraft_brush::with_placed_brushes(doc);
+            shown_art(&pdf_art(&scoped.with_placed_art(), &opts.settings), &pages, hidden)
+        })
+    };
+    let art_after = || after.get_or_init(|| shown_art(&pdf_art(written, &opts.settings), &pages, hidden));
+    let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
+    let (in_layers, on_pages) = (OnceCell::new(), OnceCell::new());
+    let shown_ids = || &drawn_ids(art_before()) | &drawn_ids(art_after());
+    let drawn_before = || used_before.get_or_init(|| drawn_definitions(art_before()));
+    let drawn_after = || used_after.get_or_init(|| drawn_definitions(art_after()));
+    let shows = |id: NodeId, definition: Option<&report::Definition>| match definition {
+        Some(made) if made.staged => drawn_before().0.contains(&made.key),
+        Some(made) => drawn_after().0.contains(&made.key),
+        None => !in_layers.get_or_init(|| ids_with_masks(doc)).contains(&id) || on_pages.get_or_init(shown_ids).contains(&id),
+    };
+    report.keep_reductions(shows, |file| drawn_before().1.contains(file) || drawn_after().1.contains(file));
+    Ok(())
+}
+
 /// [`export_pdf_with_report`], with the images that failed to decode in the raster effects.
 pub(super) fn export_pdf_noting(
     doc: &Document,
@@ -2662,7 +2706,9 @@ pub(super) fn export_pdf_noting(
     let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(|| flatten_noting(doc, &mut report));
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
-    let mut exported = vectorcraft_pdf::export_with_report(flat.as_ref().unwrap_or(doc), opts)?;
+    let written = flat.as_ref().unwrap_or(doc);
+    let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
+    keep_written_reductions(&mut report, doc, written, opts)?;
     exported.warnings.extend(report.warnings());
     let warning = effects::stroke::STROKE_OUTLINE_LOBES;
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
@@ -3128,15 +3174,25 @@ mod tests {
         }
 
         let key = "engine-file-high-id";
-        let child = Node::group(NodeId(1000), vec![]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 60.0, 60.0));
+        let child = Node::path(NodeId(1000), square, vectorcraft_doc::Appearance::default_art());
         let (mut d, _) = placing(key, 59, Document::new(100.0, 100.0), vec![child]);
         d.reserve_ids(100);
         d.raster_effects_ppi = 300.0;
-        let mut report = super::FlattenReport::new(super::Which::All, &d);
-        let mut mounted = d.with_placed_art().into_owned();
-        assert!(super::placed_file_images(&mut mounted, &mut report, |_| true, prepare).is_empty());
-        let warnings = report.warnings();
-        assert!(matches!(&warnings[..], [w] if w.contains("object 1000:") && w.contains("achieved 36.0 ppi")), "{warnings:?}");
+        let second = vectorcraft_doc::Artboard { id: 2, rect: craft_geom::Rect::new(0.0, 200.0, 100.0, 300.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let mounted = d.with_placed_art().into_owned();
+        // The warnings of a PDF of one artboard: the file shows on the first.
+        let warnings = |artboard: usize| {
+            let mut report = super::FlattenReport::new(super::Which::All, &d);
+            assert!(super::placed_file_images(&mut mounted.clone(), &mut report, |_| true, prepare).is_empty());
+            let opts = vectorcraft_pdf::PdfOptions { artboards: Some(vec![artboard]), ..Default::default() };
+            super::keep_written_reductions(&mut report, &d, &mounted, &opts).unwrap();
+            report.warnings()
+        };
+        let shown = warnings(0);
+        assert!(matches!(&shown[..], [w] if w.contains("object 1000:") && w.contains("achieved 36.0 ppi")), "{shown:?}");
+        assert_eq!(warnings(1), Vec::<String>::new());
     }
 
     /// Art that did not fit is warned of once, also beside the warning of a distorted Repeater.
