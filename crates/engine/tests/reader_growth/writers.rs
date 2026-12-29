@@ -407,6 +407,31 @@ fn a_see_through_pattern_fill_past_the_limit_is_not_flattened_for_eps() {
         assert_eq!(warnings.iter().any(|w| w.contains("flattened")), !one_color, "limit {limit}: {warnings:?}");
         assert_eq!(warnings.iter().any(|w| w == TILES_TOO_DETAILED), one_color, "limit {limit}: {warnings:?}");
     }
+
+    // The same when the symbol is what is see-through, and for a fill in a group.
+    let mut see_through_symbol = d.clone();
+    Arc::make_mut(&mut see_through_symbol.patterns[0].art[0]).opacity = 1.0;
+    Arc::make_mut(&mut see_through_symbol.symbols[0].art).opacity = 0.5;
+    let mut grouped = d.clone();
+    let layer = Arc::make_mut(&mut grouped.layers[0]).children_mut().unwrap();
+    let fill = layer.remove(0);
+    let holder = group(&mut grouped, vec![(*fill).clone()]);
+    let id = grouped.default_layer().unwrap();
+    grouped.insert(Some(id), 0, holder).unwrap();
+    // A second fill of the same pattern that fits is flattened.
+    let mut beside_small = d.clone();
+    let paint = Paint::Pattern { pattern: "tile".into(), xf: craft_geom::rotate_deg(90.0) };
+    let look = Appearance::basic(paint, Paint::None, 0.0);
+    let small = Node::path(beside_small.alloc_id(), shapes::rectangle(Rect::new(120.0, 120.0, 130.0, 130.0)), look);
+    beside_small.insert(Some(id), 0, small).unwrap();
+    let cases = [("see-through symbol", see_through_symbol, false), ("in a group", grouped, false), ("beside a small fill", beside_small, true)];
+    for (case, d, flattened) in cases {
+        for (limit, expected) in [(MAX_GENERATED, true), (LIMIT, flattened)] {
+            let (_, warnings) = with_max_generated(limit, || fileio::encode_with_warnings(&d, "eps", &json!({}))).unwrap();
+
+            assert_eq!(warnings.iter().any(|w| w.contains("flattened")), expected, "{case}, limit {limit}: {warnings:?}");
+        }
+    }
 }
 
 #[test]

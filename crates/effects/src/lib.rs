@@ -114,8 +114,8 @@ pub use clip::{
     unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
 };
 pub use distort::{
-    TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
-    transform_growth, transform_move, valid_placement_map,
+    TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, moves_patterns, pick_reference,
+    same_reference_maps, transform_growth, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws};
 pub use group::{

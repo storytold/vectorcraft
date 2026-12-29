@@ -4267,6 +4267,21 @@ pub fn unexpanded_tiles_show_transparency(doc: &Document, o: &FlattenOptions, pa
     !doc.patterns.is_empty() && doc.layers.iter().any(keeps)
 }
 
+/// Whether the pattern tiles, placed documents, symbols and brushes that `doc` draws show transparency
+/// that `o` flattens. Its pattern fills are expanded already ([`expand_transparent_tile_images`]). The
+/// tiles of a fill that the EPS and PostScript writers draw in one paint do not count, whatever they hold
+/// ([`unexpanded_tiles_show_transparency`]).
+pub fn drawn_art_shows_transparency(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -> bool {
+    let shows = |d: &Document| placed_art_shows_transparency(d, o) || symbol_art_shows_transparency(d, o) || brush_art_shows_transparency(d, o);
+    if unexpanded_tiles_show_transparency(doc, o, pages) {
+        return true;
+    }
+    if o.over_white.is_none() || doc.patterns.is_empty() {
+        return shows(doc);
+    }
+    crate::expand::shows_past_one_paint_fills(doc, pages, &shows)
+}
+
 /// A document whose pattern fills with image tiles that need transparency flattening are expanded.
 pub struct ExpandedTiles {
     pub doc: Document,
@@ -5552,10 +5567,7 @@ fn flatten_expanded_with(
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
         })
-        || unexpanded_tiles_show_transparency(doc, o, note_regions.unwrap_or_default())
-        || placed_art_shows_transparency(doc, o)
-        || symbol_art_shows_transparency(doc, o)
-        || brush_art_shows_transparency(doc, o);
+        || drawn_art_shows_transparency(doc, o, note_regions.unwrap_or_default());
     if !needs_flatten {
         note_flattened(notes, changed_art);
         return Ok(None);

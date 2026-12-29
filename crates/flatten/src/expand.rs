@@ -472,6 +472,8 @@ pub(crate) fn keeps_transparent_tiles(
             n.appearance.items.iter().any(keeps) && !only_shapes(d, n)
         }
         _ => {
+            // Fills drawn at another size than their own can fit there.
+            let written = if members_keep_size(n) { written } else { TilesWritten::All };
             let clip_at = n.clipping_path_index();
             n.children()
                 .into_iter()
@@ -479,6 +481,69 @@ pub(crate) fn keeps_transparent_tiles(
                 .enumerate()
                 .any(|(index, child)| clip_at != Some(index) && keeps_transparent_tiles(d, child, see_through, colorize, written))
         }
+    }
+}
+
+/// Whether `n` is a group or layer that draws its members at their own size: one without geometry effects.
+/// The other containers are live objects, which can draw theirs at another size.
+fn members_keep_size(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && !vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+}
+
+/// Whether `shows` finds something in `d` when nothing shows in the tiles of the pattern fills that a writer
+/// with limits on the tiles of a page draws in one paint ([`TilesWritten::WithinLimits`] of `pages`).
+pub(crate) fn shows_past_one_paint_fills(d: &Document, pages: &[Rect], shows: &dyn Fn(&Document) -> bool) -> bool {
+    if !shows(d) {
+        return false;
+    }
+    // Measuring the tiles takes longer than the search, so it waits until the answer depends on them.
+    let Some(bare) = without_fills(d, &|_, _| true) else { return true };
+    let one_paint = |n: &Node, i: &AppearanceItem| !lays_tiles(d, n, i, TilesWritten::WithinLimits(pages));
+    shows(&bare) || without_fills(d, &one_paint).is_none_or(|d| shows(&d))
+}
+
+/// `d` without the pattern fills that `left_out` picks, or `None` when it picks none. Fills in live objects,
+/// and in groups and layers with geometry effects, stay: they are drawn at other sizes than their own. So
+/// do those of clipping paths.
+fn without_fills(d: &Document, left_out: &dyn Fn(&Node, &AppearanceItem) -> bool) -> Option<Document> {
+    let mut found = vec![];
+    for layer in &d.layers {
+        collect_fills(d, layer, left_out, &mut found);
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let mut stripped = d.clone();
+    for (id, rows) in found {
+        let items = &mut stripped.node_mut(id)?.appearance.items;
+        let mut at = 0..;
+        items.retain(|_| at.next().is_none_or(|at| !rows.contains(&at)));
+    }
+    Some(stripped)
+}
+
+/// Add the paths under `n` with a fill that [`without_fills`] leaves out to `found`, each with the places of
+/// those fills in its appearance.
+fn collect_fills(d: &Document, n: &Node, left_out: &dyn Fn(&Node, &AppearanceItem) -> bool, found: &mut Vec<(NodeId, Vec<usize>)>) {
+    if !drawn(n) || n.is_clipping_path() {
+        return;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } => {}
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let picked = |i: &AppearanceItem| pattern_fill(d, i).is_some() && left_out(n, i);
+            let rows: Vec<usize> = n.appearance.items.iter().enumerate().filter(|(_, i)| picked(i)).map(|(at, _)| at).collect();
+            if !rows.is_empty() {
+                found.push((n.id, rows));
+            }
+        }
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if members_keep_size(n) => {
+            let clip_at = n.clipping_path_index();
+            for (_, child) in children.iter().enumerate().filter(|(index, _)| clip_at != Some(*index)) {
+                collect_fills(d, child, left_out, found);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -493,11 +558,14 @@ pub(crate) enum TilesWritten<'a> {
 }
 
 /// Whether pattern fill `item` of path `l` lays tiles over the shape it paints that `written` says are
-/// written. The copies that the effects of the tiles make count.
+/// written. The copies that the effects of the tiles make count. A fill whose pattern an effect of `l` or of
+/// the fill moves is not measured, as the writers draw its tiles where the effect puts them.
 fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritten<'_>) -> bool {
     use vectorcraft_brush::BrushLookup;
-    use vectorcraft_render::effects::{TileWork, TileWriter, TypeStrokes, copied_size};
+    use vectorcraft_render::effects::{TileWork, TileWriter, TypeStrokes, copied_size, moves_patterns};
 
+    let moved = moves_patterns(&l.appearance.effects) || moves_patterns(item.effects());
+    let written = if moved { TilesWritten::All } else { written };
     let reshaped = reshaped(d, l);
     let l = reshaped.as_ref().unwrap_or(l);
     let bounds = node_path(l).and_then(|(path, _)| {
@@ -540,12 +608,21 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
 fn without_undrawn(n: &Node) -> Option<Node> {
     let mut n = (n.visible && n.opacity > 0.0 && !matches!(n.kind, NodeKind::Path { guide: true, .. })).then(|| n.clone())?;
     // An overprinting row without a paint is written on separation plates.
-    let written = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && (!i.paint().is_none() || i.overprint());
+    let written = |i: &AppearanceItem| {
+        let wide = !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
+        wide && i.visible() && i.opacity() > 0.0 && (!i.paint().is_none() || i.overprint())
+    };
     n.appearance.items.retain(written);
     if !matches!(n.kind, NodeKind::Blend { .. })
         && let Some(children) = n.children_mut()
     {
         *children = children.iter().filter_map(|c| without_undrawn(c)).map(Arc::new).collect();
+    }
+    // A compound path is written as one path of its members' outlines, without their paint and effects.
+    if matches!(n.kind, NodeKind::Compound { .. })
+        && let Some((path, _)) = node_path(&n)
+    {
+        n = with_path(&n, path);
     }
     Some(n)
 }
