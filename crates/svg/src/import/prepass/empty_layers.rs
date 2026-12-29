@@ -8,12 +8,13 @@ use super::{
     rules_reach_styles,
 };
 use crate::import::{
-    budget::{is_part, link_target, svg_name},
+    budget::{first_ids, is_part, link_target, svg_name},
     circles::outside::switch_child,
     depth::by_id,
     foreign_object::usvg_reads,
     layers::marked_layer,
 };
+use craft_svg::tree::usvg;
 
 /// The declarations of a shape that paints nothing.
 const UNPAINTED: &str = "fill:none;stroke:none;marker-start:none;marker-mid:none;marker-end:none";
@@ -34,8 +35,8 @@ impl EmptyClips<'_> {
     }
 }
 
-/// The clip paths of `xml` that show nothing: they hold no shape, or an empty one clips them or each of
-/// their shapes.
+/// The clip paths of `xml` that show nothing: they hold no shape, an empty one clips them or each of
+/// their shapes, or a transform scales them or each of their shapes to nothing.
 pub(super) fn empty_clip_paths<'a>(markers: &str, xml: &'a roxmltree::Document) -> EmptyClips<'a> {
     let mut clips = EmptyClips::default();
     if !markers.contains("clipPath") {
@@ -78,8 +79,9 @@ struct ClipReader<'a, 'i> {
     css: css::Styles,
     /// Of each element in a clip path, and of those they lead to.
     links: HashMap<roxmltree::NodeId, Links<'a, 'i>>,
-    /// Of each of those that leads into no circle of links. usvg cuts a link of a circle, so what
-    /// leads into one counts as showing something.
+    /// Of each of those that leads into no circle of links. usvg cuts a link of a circle, also of one
+    /// that goes through a group. So what links to an element without a look takes it as showing
+    /// something. A clip path that holds no shape is empty in a circle too.
     looks: HashMap<roxmltree::NodeId, Look>,
 }
 
@@ -132,6 +134,7 @@ impl<'a, 'i> ClipReader<'a, 'i> {
         let links = self.links.get(&n.id());
         let clip = links.and_then(|l| l.clip);
         let own = match n.tag_name().name() {
+            _ if is_scaled_away(n, &self.css) => Look::LeftOut,
             "clipPath" => n.children().map(|c| self.look_in_clip(c)).max().unwrap_or(Look::LeftOut),
             _ if self.css.display_in_usvg(n) == "none" || !usvg_reads(n) => Look::LeftOut,
             // A `<use>` is a group, whatever it shows, but for a symbol.
@@ -176,15 +179,10 @@ impl<'a, 'i> ClipReader<'a, 'i> {
     }
 }
 
-/// The elements a `<use>` finds by their ids: the first one with each.
-fn first_ids<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
-    let mut ids = HashMap::new();
-    for n in xml.descendants() {
-        if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(n);
-        }
-    }
-    ids
+/// Does `n` have a transform that usvg leaves it out for, such as `scale(0)`?
+fn is_scaled_away(n: XNode, css: &css::Styles) -> bool {
+    let transform = css.own_as(n, "transform", |v| v.parse::<svgtypes::Transform>().ok());
+    transform.is_some_and(|t| !usvg::Transform::from_row(t.a as f32, t.b as f32, t.c as f32, t.d as f32, t.e as f32, t.f as f32).is_valid())
 }
 
 /// Does usvg read `n`? Import gives it a `<flowRoot>` as a text.
@@ -206,11 +204,11 @@ struct LeftOut<'a> {
 }
 
 impl LeftOut<'_> {
-    /// An undisplayed `<svg>` or `<switch>` clipped to nothing is not in it: the `<g>` around it that keeps
-    /// it hidden ([`hidden_objects`](super::hidden_objects)) has no clip path.
+    /// An undisplayed `<svg>` or `<switch>` clipped or scaled to nothing is not in it: the `<g>` around it
+    /// that keeps it hidden ([`hidden_objects`](super::hidden_objects)) has no clip path or transform.
     fn holds(&self, n: XNode, css: &css::Styles) -> bool {
         let is_wrapped = || matches!(n.tag_name().name(), "svg" | "switch") && css.display_in_usvg(n) == "none";
-        self.unread.contains(&n.id()) || is_clipped_by(n, self.clips, css) && !is_wrapped()
+        self.unread.contains(&n.id()) || (is_clipped_by(n, self.clips, css) || is_scaled_away(n, css)) && !is_wrapped()
     }
 }
 
