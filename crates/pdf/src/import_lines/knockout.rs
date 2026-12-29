@@ -126,7 +126,8 @@ fn larger(b: OrientedBox, reach: f64) -> OrientedBox {
 struct TypeArt<'a> {
     node: &'a Node,
     text: &'a TextObject,
-    /// The ink of its glyphs, strokes left out. `None`: it has none.
+    /// The ink of its glyphs, strokes left out. `None`: it has none, or no paint ([`has_paint`]). Where only
+    /// some glyphs have paint, the boxes of all of them count: a group with type that is apart draws the same.
     ink: Option<Boxes>,
     /// How far its strokes reach past the ink, by half their width.
     reach: f64,
@@ -247,6 +248,7 @@ impl Told<'_> {
             let upright = if line.ink_turned.is_empty() { line.ink.as_slice() } else { &[] };
             line.ink_turned.iter().copied().chain(upright.iter().copied().map(OrientedBox::aligned))
         });
+        let painted = has_paint(n, text);
         let widths = text.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_width);
         let half_width = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { s.width / 2.0 } else { 0.0 };
         let characters = widths.fold(0.0, f64::max) / 2.0 * text.xf.determinant().abs().sqrt();
@@ -257,8 +259,15 @@ impl Told<'_> {
             items.iter().filter(|i| is_see_through(i)).map(half_width).reduce(f64::max)
         };
         let corners = text.char_paint_reach().max(n.appearance.outset());
-        Some((object, TypeArt { node: n, text, ink: Boxes::of(ink.collect()), reach, corners, shows, drawn: OnceCell::new() }))
+        let ink = if painted { Boxes::of(ink.collect()) } else { None };
+        Some((object, TypeArt { node: n, text, ink, reach, corners, shows, drawn: OnceCell::new() }))
     }
+}
+
+/// Does the type object `n`, whose type is `t`, have a fill or a stroke? Paint at an opacity of 0 counts: it
+/// replaces what is below it in its text object. Invisible type (text rendering mode 3) has neither.
+fn has_paint(n: &Node, t: &TextObject) -> bool {
+    n.appearance.items.iter().any(|i| !i.paint().is_none()) || t.runs.iter().any(|r| !r.style.fill.is_none() || r.style.has_stroke())
 }
 
 /// Does `item` show what is below it?
@@ -347,10 +356,10 @@ pub(super) fn knock_out_text_objects(
 
 #[cfg(test)]
 mod tests {
-    use super::{Boxes, Looks};
-    use kurbo::Rect;
-    use std::cell::Cell;
-    use vectorcraft_doc::OrientedBox;
+    use super::{Boxes, Looks, TypeArt, group_sizes};
+    use kurbo::{Point, Rect};
+    use std::cell::{Cell, OnceCell};
+    use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, OrientedBox, TextObject};
 
     /// Boxes 10 wide and 12 apart from `x` on.
     fn row(x: f64, count: usize) -> Boxes {
@@ -368,5 +377,23 @@ mod tests {
         let meets = |reach: f64, looks: usize| row(0.0, 4).meet(reach, &narrow, 0.0, &Looks(Cell::new(looks)));
         assert_eq!([(0.0, 100), (1.0, 100), (0.0, 8), (0.0, 3)].map(|(reach, looks)| meets(reach, looks)), [false, true, true, true]);
         assert!(!row(0.0, 4).meet(0.0, &row(48.0, 4), 0.0, &Looks(Cell::new(0))));
+    }
+
+    /// See-through type is compared with the 64 type objects of its text object before it. One further down
+    /// that it is over stays out of a group with it.
+    #[test]
+    fn type_is_compared_with_the_64_objects_before_it() {
+        let text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+        let node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+        let element = |x: f64, shows: Option<f64>| {
+            let ink = Some(row(x, 1));
+            Some((0, vec![TypeArt { node: &node, text: &text, ink, reach: 0.0, corners: 0.0, shows, drawn: OnceCell::new() }]))
+        };
+        let sizes = |between: usize| {
+            let clear = (1..=between).map(|i| element(20.0 * i as f64, None));
+            let elements: Vec<_> = std::iter::once(element(0.0, None)).chain(clear).chain([element(5.0, Some(0.0))]).collect();
+            group_sizes(&elements)
+        };
+        assert_eq!([sizes(63), sizes(64)], [vec![65], vec![1; 66]]);
     }
 }
