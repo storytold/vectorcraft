@@ -29,7 +29,8 @@ use super::fonts::PrintedImage;
 use super::printadvanced::JobFormat;
 use super::rasterfx::{LostImages, any_undecodable};
 use super::{
-    CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, text_param, u64_req,
+    CommandSpec, EngineError, Result, Session, always, bad, bristle_strokes, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param,
+    u64_req,
 };
 
 const SETUP: &str = "print.setup";
@@ -1028,7 +1029,7 @@ fn print_request(s: &Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         set,
         postscript,
         spooler_copies,
-        for_printer: bool_or(p, "forPrinter", false),
+        for_printer: recorded_switch_or(p, "forPrinter", false, PRINT)?,
         colors,
         level,
         data,

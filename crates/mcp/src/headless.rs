@@ -185,8 +185,8 @@ impl Headless {
                 ));
             }
             None if crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| *cid == id) => {
-                if id == "type.addSessionFonts" {
-                    return Err("`type.addSessionFonts` is available only in the VectorCraft web app".into());
+                if matches!(id, "type.addSessionFonts" | "type.addedFonts") {
+                    return Err(format!("`{id}` is available only in the VectorCraft web app"));
                 }
                 return Err(format!("`{id}` is a desktop UI command (`ui: true`): it {}", crate::agents::NEEDS_WINDOW));
             }
