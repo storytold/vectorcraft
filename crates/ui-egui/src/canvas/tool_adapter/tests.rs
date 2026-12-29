@@ -481,3 +481,122 @@ fn a_pencil_pass_of_four_moves_off_the_canvas_previews_once() {
     assert_eq!(revision(&app) - before, one, "a pass of 4 moves off the canvas previews the stroke once");
     assert!(craft::ui::runtime::drag::active::<crate::canvas::drops::CarriedArt>(&ctx).is_none(), "a stroke carries no art");
 }
+
+#[test]
+fn rotate_view_drag_shows_angle_guide_without_compass_or_cursor_readout() {
+    assert_eq!(format_rotate_degrees(0.0), "0°");
+    assert_eq!(format_rotate_degrees(-0.02), "0°");
+    assert_eq!(format_rotate_degrees(45.0), "45°");
+    assert_eq!(format_rotate_degrees(-12.5), "-12.5°");
+
+    fn run(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn collect_texts(shapes: &[egui::Shape], out: &mut Vec<String>) {
+        for s in shapes {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => collect_texts(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn has_compass_rose(shapes: &[egui::Shape]) -> bool {
+        shapes.iter().any(|s| match s {
+            egui::Shape::Path(p) => p.closed && p.points.len() == 16,
+            egui::Shape::Vec(v) => has_compass_rose(v),
+            _ => false,
+        })
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rotateView");
+    let ctx = crate::testing::ui_context();
+    run(&mut app, &ctx, vec![]);
+
+    let center = app.canvas_view().unwrap().rect.center();
+    let start = center + egui::vec2(0.0, -80.0);
+    let end = center + egui::vec2(80.0, 0.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+
+    run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    let during = run(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    let rot = app.canvas_view().unwrap().rotation;
+    assert!((rot - 90.0).abs() < 1.0, "expected ~90° rotation, got {rot}");
+    assert!(!has_compass_rose(&during), "compass rose must not be drawn while dragging");
+    let mut texts = Vec::new();
+    collect_texts(&during, &mut texts);
+    assert_eq!(texts.iter().filter(|t| t.as_str() == "90°").count(), 1, "exactly one 90° readout (no cursor-tracking duplicate): {texts:?}");
+
+    let after = run(&mut app, &ctx, vec![button(end, false)]);
+    let mut after_texts = Vec::new();
+    collect_texts(&after, &mut after_texts);
+    assert!(!after_texts.iter().any(|t| t.as_str() == "90°"), "angle guide hides on release: {after_texts:?}");
+}
+
+#[test]
+fn shift_space_momentary_rotate_view_uses_angle_guide() {
+    fn run(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn collect_texts(shapes: &[egui::Shape], out: &mut Vec<String>) {
+        for s in shapes {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => collect_texts(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn has_compass_rose(shapes: &[egui::Shape]) -> bool {
+        shapes.iter().any(|s| match s {
+            egui::Shape::Path(p) => p.closed && p.points.len() == 16,
+            egui::Shape::Vec(v) => has_compass_rose(v),
+            _ => false,
+        })
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    run(&mut app, &ctx, vec![]);
+
+    let shift = egui::Modifiers { shift: true, ..Default::default() };
+    let key = |k, pressed, modifiers| egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers };
+    let center = app.canvas_view().unwrap().rect.center();
+    let start = center + egui::vec2(0.0, -80.0);
+    let end = center + egui::vec2(80.0, 0.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: shift };
+
+    run(&mut app, &ctx, vec![key(egui::Key::Space, true, egui::Modifiers::NONE)]);
+    assert!(view_tool_held(&app), "Space starts momentary hold");
+    run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    let during = run(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    let rot = app.canvas_view().unwrap().rotation;
+    assert!((rot - 90.0).abs() < 1.0, "expected ~90° rotation from Shift+Space drag, got {rot}");
+    assert!(!has_compass_rose(&during), "Shift+Space must not draw compass rose");
+    let mut texts = Vec::new();
+    collect_texts(&during, &mut texts);
+    assert_eq!(texts.iter().filter(|t| t.as_str() == "90°").count(), 1, "exactly one 90° readout: {texts:?}");
+
+    let after = run(&mut app, &ctx, vec![button(end, false)]);
+    let mut after_texts = Vec::new();
+    collect_texts(&after, &mut after_texts);
+    assert!(!after_texts.iter().any(|t| t.as_str() == "90°"), "angle guide hides on release: {after_texts:?}");
+    run(&mut app, &ctx, vec![key(egui::Key::Space, false, egui::Modifiers::NONE)]);
+    assert!(!view_tool_held(&app), "releasing Space ends momentary hold");
+}
