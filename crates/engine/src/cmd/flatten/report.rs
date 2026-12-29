@@ -78,6 +78,7 @@ impl Session {
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
         o.in_layers = named_ids(p)?.is_some();
+        o.prints_overprints = o.preserve_overprints && !o.in_layers;
         let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
             let (targets, groups, art) = match o.in_layers {
                 true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
