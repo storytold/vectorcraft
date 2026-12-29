@@ -848,7 +848,9 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
 #[test]
 fn an_expanded_overprinting_gradient_leaves_the_ink_below_it() {
     let stops = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "swatch": "Blue Ink"}]);
-    for stops in [stops, red_to(json!({"offset": 1, "swatch": "Blue Ink"}))] {
+    // Each ink has faded out in half of the last one.
+    let faded = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.4, "swatch": "Blue Ink"}, {"offset": 0.6, "color": {"gray": 0}}, {"offset": 1, "color": {"gray": 0}}]);
+    for stops in [stops, red_to(json!({"offset": 1, "swatch": "Blue Ink"})), faded] {
         let mut s = two_inks("cmyk");
         square(&mut s, 0.0, 200.0, json!({"color": {"c": 0, "m": 0, "y": 60, "k": 0}}));
         let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": stops}}));

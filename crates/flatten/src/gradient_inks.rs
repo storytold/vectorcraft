@@ -313,6 +313,18 @@ pub fn flat_paint(d: &Document, s: &GradientStop) -> Paint {
     s.swatch.as_ref().filter(|_| s.tint > NO_INK).and_then(|name| d.tint_paint(name, s.tint)).unwrap_or_else(|| Paint::solid(s.color))
 }
 
+/// The fill of an overprinting step of `g` that prints nothing, `s`: `None` for one that prints. Discard
+/// White Overprint, which is on in a new document, makes paper white knock out what is below it, and the
+/// gradient has no ink there but lets the inks below print. So the step is a trace of a spot ink of `g`,
+/// too little to print.
+pub fn unprinted_paint(d: &Document, g: &Gradient, s: &GradientStop) -> Option<Paint> {
+    let inks = (s.swatch.is_some() && s.tint > NO_INK) || s.plates.is_some_and(|p| p.iter().any(|v| *v > NO_INK));
+    if inks || s.color.to_rgb().iter().any(|v| *v < 0.999) {
+        return None;
+    }
+    spot_names(d, g).first().and_then(|name| d.tint_paint(name, NO_INK))
+}
+
 /// Is `g` one color of a spot ink with process inks ([`flat_paint`])? Expanding it would only repeat it.
 pub fn is_flat_mix(g: &Gradient) -> bool {
     let first = g.stops.first();

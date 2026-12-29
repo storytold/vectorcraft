@@ -34,7 +34,7 @@ pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, 
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
 use vectorcraft_flatten::gradient_inks::{
-    Expanded, InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, prints_both, settle_links, stacked,
+    Expanded, InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, prints_both, settle_links, stacked, unprinted_paint,
 };
 use vectorcraft_flatten::outline::stand_in;
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
@@ -1617,6 +1617,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
 /// linked to the swatches of its stops. Two spot inks that mix are in parts of their own, multiplied
 /// over each other ([`ink_layers`]). `None` when it needs more runs than are written ([`padded_on`]).
 fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint: bool, to: GradientTo) -> Option<Vec<Node>> {
+    let all = &g.gradient;
     // `None` as well for a mesh whose points would print process inks with a spot ink.
     let art_of = |d: &mut Document, gradient: &Gradient, in_layers: bool| -> Option<Vec<Node>> {
         // A gradient that repeats or reflects expands as its stops repeated over the box (and
@@ -1637,7 +1638,8 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
                 .pieces(&mixed, n as usize, runs, in_layers && overprint)
                 .into_iter()
                 .map(|(shape, stop)| {
-                    let fill = FillLayer { opacity: stop.opacity, overprint, ..FillLayer::new(flat_paint(d, &stop)) };
+                    let unprinted = if in_layers && overprint { unprinted_paint(d, all, &stop) } else { None };
+                    let fill = FillLayer { opacity: stop.opacity, overprint, ..FillLayer::new(unprinted.unwrap_or_else(|| flat_paint(d, &stop))) };
                     Node::path(d.alloc_id(), shape, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() })
                 })
                 .collect(),
