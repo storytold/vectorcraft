@@ -8,9 +8,10 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_geometry_work};
 
 use super::{
-    ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, geometry, has_no_points, reshapes, shape_node, shaped_leaf,
-    shows_shape, top_painting_fill,
+    ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, fills_open_subpaths, geometry, has_no_points, reshapes,
+    shape_node, shaped_leaf, shows_shape, top_painting_fill,
 };
+use crate::open_operands::{close_filled, close_outline, subpath_without_area};
 use crate::reshape::SymbolNodes;
 
 /// How closely the paths that [`cut_to_clip`] gives follow the ones it cuts, in points: the finest
@@ -130,26 +131,6 @@ fn segments_of(p: &PathData) -> usize {
     p.subpaths.iter().map(|sp| sp.segment_count()).sum()
 }
 
-/// Close `sp` when it is open, as a fill does: with a straight line when its ends are apart, or by
-/// joining the two end anchors into one when they meet.
-fn close_outline(sp: &mut SubPath) {
-    let (Some(&first), Some(&last)) = (sp.anchors.first(), sp.anchors.last()) else { return };
-    if sp.closed || sp.anchors.len() < 2 {
-        return;
-    }
-    sp.closed = true;
-    let joined = first.p.distance(last.p) <= 1e-6 && sp.anchors.len() > 2;
-    if joined {
-        sp.anchors.pop();
-    } else if let Some(end) = sp.anchors.last_mut() {
-        // A handle that points past an end would bend the closing line.
-        end.h_out = last.p;
-    }
-    if let Some(start) = sp.anchors.first_mut() {
-        start.h_in = if joined { last.h_in } else { first.p };
-    }
-}
-
 impl ClipRegion {
     fn of(clip: Option<&Node>) -> Self {
         let outline = clip.and_then(crate::clip::clip_outline);
@@ -212,7 +193,8 @@ impl ClipRegion {
 /// Cut leaf `l` to what `region` shows of it, or leave it without points when that is nothing. The
 /// effects that its fills and strokes share reshape it first ([`shaped_leaf`]), and a gradient fitted to
 /// `l` stays where it is. A contour is cut as a line when it encloses no area, as a straight line does,
-/// or when it is open and [`OwnPaint::lines`] is set, and as the area it fills otherwise. When the
+/// or when it is open, [`OwnPaint::lines`] is set and no fill of `l` gives it an area ([`close_filled`]),
+/// and as the area it fills otherwise. When the
 /// region's outline can cross `l`, the segments of `l` and those of the outline within its bounds count
 /// in `nodes`, and for an area so do all the segments of the outline it is cut with
 /// ([`ClipRegion::around`]). So does each pass over the region's outline. `l` stays whole past that
@@ -228,7 +210,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
             return nodes.spend();
         }
     }
-    let Some((path, rule)) = geometry(l) else { return };
+    let Some((mut path, rule)) = geometry(l) else { return };
     // The region itself, as a fill of the clip group paints it.
     if path == region.path && rule == region.rule {
         return;
@@ -252,8 +234,17 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
     }
     let mut shown = vec![];
     if near > 0 {
-        if !nodes.charge_count((segments_of(&path) + near) as u64) {
+        let segments = segments_of(&path);
+        if !nodes.charge_count((segments + near) as u64) {
             return;
+        }
+        let filled = fills_open_subpaths(l);
+        if paint.lines && filled {
+            close_filled(&mut path, rule);
+            // The edges that close it count too.
+            if !nodes.charge_count(segments_of(&path).saturating_sub(segments) as u64) {
+                return;
+            }
         }
         // An area that can't be measured counts as an area.
         let flat = |sp: &SubPath| {
@@ -288,9 +279,11 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
             }
             match line_inside(&sp, region, nodes, &mut work) {
                 Some(parts) if closed => shown.extend(closed_lines(parts)),
-                Some(parts) if paint.lines => shown.extend(parts),
+                Some(parts) if paint.lines && !filled => shown.extend(parts),
                 // The operation fills an open part, which can enclose an area that the whole contour does not.
-                Some(parts) => shown.extend(parts.into_iter().map(|part| if flat(&part) { part } else { there_and_back(part) })),
+                Some(parts) => {
+                    shown.extend(parts.into_iter().map(|part| if subpath_without_area(&part, rule) { part } else { there_and_back(part) }))
+                }
                 None => return nodes.spend(),
             }
         }

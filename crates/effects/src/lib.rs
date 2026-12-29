@@ -51,6 +51,7 @@ mod live;
 mod marks;
 mod member_images;
 mod offset;
+pub mod open_operands;
 mod passes;
 mod piece_boxes;
 pub mod pixel;

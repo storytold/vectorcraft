@@ -41,6 +41,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
+use crate::open_operands::close_filled;
 use crate::reshape::{MarkedCharacterStrokes, SymbolNodes};
 
 mod clipped;
@@ -626,7 +627,8 @@ struct OwnPaint {
     /// their members ([`clipped::keep_shown`])? Otherwise it takes the members whole and the clipping path
     /// as a shape below them.
     shown: bool,
-    /// Does the operation cut along open contours, as Divide does, instead of the areas they fill?
+    /// Does the operation cut along the open contours that no fill gives an area, as Divide does, instead of
+    /// closing them all?
     lines: bool,
     /// Does the operation crop to the object in front, as Crop does?
     crops: bool,
@@ -1847,6 +1849,48 @@ fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
     }
 }
 
+/// Does a visible fill of `n` paint its open subpaths too, and not only its closed ones?
+fn fills_open_subpaths(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| i.is_fill() && paints(i) && !open_fills::fills_only_closed(i))
+}
+
+/// The [`geometry`] of leaf `l` as an operand of `op`. Divide cuts along open subpaths, so those that a
+/// fill gives an area are closed for it ([`close_filled`]). The other operations close them all themselves.
+fn operand_geometry(op: PathfinderOp, l: &Node) -> Option<(PathData, FillRule)> {
+    let (mut path, rule) = geometry(l)?;
+    if op == PathfinderOp::Divide && fills_open_subpaths(l) {
+        close_filled(&mut path, rule);
+    }
+    Some((path, rule))
+}
+
+/// Do the `leaves` that `op` takes stay within [`PATHFINDER_MAX_SEGMENTS`] with the edges that
+/// [`operand_geometry`] can add to close them? Past it Divide would leave out its cutting lines.
+fn closing_edges_fit<'a>(op: PathfinderOp, leaves: impl Iterator<Item = &'a Node> + Clone) -> bool {
+    if op != PathfinderOp::Divide {
+        return true;
+    }
+    let segments = |path: &PathData| path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>();
+    let open = |path: &PathData| path.subpaths.iter().filter(|sp| !sp.closed).count();
+    // The paths are only measured when an edge for each open subpath would pass the limit.
+    let most: usize = leaves.clone().filter_map(geometry).map(|(path, _)| segments(&path) + open(&path)).sum();
+    most <= PATHFINDER_MAX_SEGMENTS
+        || leaves.filter_map(|l| operand_geometry(op, l)).map(|(path, _)| segments(&path)).sum::<usize>() <= PATHFINDER_MAX_SEGMENTS
+}
+
+/// Check an empty Divide result for refusal. Open paths use Divide's cutting map at the effect's
+/// precision. Closed paths use the boolean probe.
+fn refused_divide(op: PathfinderOp, shapes: &[po::Shape], faces: &[po::Shape], precision: f64) -> bool {
+    if op != PathfinderOp::Divide || faces.iter().any(|f| !f.path.is_empty()) {
+        return false;
+    }
+    if po::has_open_path(shapes) {
+        return po::try_pathfinder_with(op, shapes, precision).is_err();
+    }
+    let paths: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
+    matches!(po::try_boolean_n(&paths, |_| false), Err(po::PathOpsError::TooComplex))
+}
+
 /// The operation that combines a compound shape's member in `mode` with the area below it.
 fn shape_op(mode: ShapeMode) -> po::BoolOp {
     match mode {
@@ -2324,7 +2368,7 @@ fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     if left.is_empty() {
         return false;
     }
-    let fills_open = n.appearance.items.iter().any(|i| i.is_fill() && paints(i) && !open_fills::fills_only_closed(i));
+    let fills_open = fills_open_subpaths(n);
     let closed = |p: &PathData| p.subpaths.iter().all(|sp| sp.closed);
     let mut parts: Vec<(PathData, FillRule)> = left.iter().filter_map(|l| geometry(l)).filter(|(p, _)| fills_open || closed(p)).collect();
     if parts.is_empty() {
@@ -3142,7 +3186,8 @@ fn pathfinder_pieces(
         } else {
             vec![]
         };
-        let Some(raised) = fitting_raised(all.iter().flatten().chain(&crop_region), raised, nodes) else {
+        let raised = fitting_raised(all.iter().flatten().chain(&crop_region), raised, nodes);
+        let Some(raised) = raised.filter(|_| closing_edges_fit(op, all.iter().flatten())) else {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         };
         taken_in = true;
@@ -3222,7 +3267,7 @@ fn pathfinder_pieces(
                         collapsed.push(key);
                         shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
                         sources.push(l);
-                    } else if let Some((p, r)) = geometry(&l) {
+                    } else if let Some((p, r)) = operand_geometry(op, &l) {
                         shapes.push(po::Shape::new(p, r, sources.len() as u64));
                         sources.push(l);
                     }
@@ -3260,6 +3305,11 @@ fn pathfinder_pieces(
                 .map(|r| Arc::new(hard_mix_face(tidy(r.path), &r.sources, &shapes, &sources)))
                 .collect()
         } else {
+            let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
+            let faces = po::pathfinder_woven(op, &shapes, &weaves, options.precision);
+            if refused_divide(op, &shapes, &faces, options.precision) {
+                return past_budget(sources, members, nodes, taken_in);
+            }
             // Divide and Outline Will Remove Unpainted Artwork: the pieces of members with no
             // visible fill go.
             let unpainted = options.remove_unpainted
@@ -3270,8 +3320,7 @@ fn pathfinder_pieces(
                 };
             let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
             let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
-            let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
-            po::pathfinder_woven(op, &shapes, &weaves, options.precision)
+            faces
                 .into_iter()
                 .filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))))
                 .map(|r| {

@@ -307,6 +307,40 @@ fn an_open_contour_in_a_nested_clip_group_is_cut_to_the_parts_its_clip_shows() {
     assert!((area(&filled[0]) - 60.0).abs() < 0.01, "{filled:?}");
 }
 
+/// Divide takes the area that a fill gives an open contour in a nested clip group, cut to the clip.
+#[test]
+fn divide_takes_the_shown_area_of_a_filled_open_contour_in_a_nested_clip_group() {
+    let line = [(-5.0, 2.0), (15.0, 2.0), (15.0, 8.0), (-5.0, 8.0)].map(|(x, y)| Point::new(x, y));
+    let clipped = |closed: bool| {
+        let member = Node::path(NodeId(5), PathData::single(SubPath::polyline(&line, closed)), black());
+        clip_group(11, bare_sq(4, 0.0), vec![Arc::new(member)])
+    };
+    let (cut, _) = operands_of(&clipped(false), PathfinderOp::Divide, crate::SYMBOL_ART_MAX_NODES);
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    let parts = &cut[0].path_data().unwrap().subpaths;
+    assert!(parts.len() == 1 && parts[0].closed, "{parts:?}");
+    assert!((area(&cut[0]) - 60.0).abs() < 0.01, "{parts:?}");
+
+    // The edge that closes it counts in the budget, as the same edge of a closed contour does.
+    let least = |closed: bool| (0..200).find(|&left| !operands_of(&clipped(closed), PathfinderOp::Divide, left).1);
+    let open = least(false);
+    assert!(open.is_some_and(|left| left > 0) && open == least(true), "{open:?}");
+}
+
+/// A filled open contour that goes back along itself has no area, and the part of it that a nested clip
+/// group shows gets none in Divide either.
+#[test]
+fn divide_gives_no_area_to_the_shown_part_of_a_filled_contour_without_one() {
+    // The part inside the clipping path, 0 to 10, has a corner, which would enclose a triangle once closed.
+    let back = [(2.0, 2.0), (8.0, 2.0), (8.0, 15.0), (8.0, 2.0)].map(|(x, y)| Point::new(x, y));
+    let fill = Appearance::basic(Paint::solid(super::BLUE), Paint::None, 0.0);
+    let member = Node::path(NodeId(5), PathData::single(SubPath::polyline(&back, false)), fill);
+    let clipped = clip_group(11, bare_sq(4, 0.0), vec![Arc::new(member)]);
+    let members = vec![(*sq(1, 0.0, super::RED)).clone(), clipped];
+    let (red, blue, _) = red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", members);
+    assert!((red - 100.0).abs() < 0.01 && blue == 0.0, "red {red}, blue {blue}");
+}
+
 fn stroked_line(id: u64, line: SubPath) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), PathData::single(line), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)))
 }

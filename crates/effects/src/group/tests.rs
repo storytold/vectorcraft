@@ -6740,6 +6740,127 @@ fn red_and_blue(doc: &Document, id: &str, members: Vec<Node>) -> (f64, f64, usiz
     (area_of(&pieces, RED), area_of(&pieces, BLUE), pieces.len())
 }
 
+/// The Divide effect takes a filled open path as the area its fill rule gives it, and cuts along the lines
+/// of any other open path.
+#[test]
+fn a_divide_effect_keeps_the_area_of_a_filled_open_path() {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    let divided = |points: &[(f64, f64)], fill: Paint, fill_rule: FillRule| {
+        let line = craft_geom::SubPath::polyline(&points.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), false);
+        let mut open = Node::path(NodeId(2), PathData::single(line), Appearance::basic(fill, Paint::solid(Color::BLACK), 1.0));
+        if let NodeKind::Path { rule, .. } = &mut open.kind {
+            *rule = fill_rule;
+        }
+        red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", vec![(*sq(1, 0.0, RED)).clone(), open])
+    };
+
+    // A triangle of 50 square points that covers 12.5 of the red square.
+    let corner = [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0)];
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let (red, blue, _) = divided(&corner, Paint::solid(BLUE), rule);
+        assert!(near(red, 87.5) && near(blue, 50.0), "{rule:?}: red {red}, blue {blue}");
+    }
+    let (red, blue, _) = divided(&corner, Paint::None, FillRule::NonZero);
+    assert!(near(red, 100.0) && blue == 0.0, "without a fill: red {red}, blue {blue}");
+
+    // Two sides of a triangle traced twice: the first one runs across the square, and so does the way back.
+    let twice = [(-5.0, 5.0), (15.0, 5.0), (15.0, 20.0)].repeat(2);
+    let (red, blue, pieces) = divided(&twice, Paint::solid(BLUE), FillRule::EvenOdd);
+    assert!(near(red, 100.0) && blue == 0.0 && pieces == 3, "red {red}, blue {blue}, {pieces} pieces");
+    let (_, blue, _) = divided(&twice, Paint::solid(BLUE), FillRule::NonZero);
+    assert!(near(blue, 150.0), "blue {blue}");
+}
+
+/// A fill that is hidden, or that paints only closed subpaths, gives an open path no area in a Divide effect.
+#[test]
+fn a_divide_effect_goes_by_the_fills_that_paint_open_paths() {
+    let corner = craft_geom::SubPath::polyline(&[Point::new(5.0, 5.0), Point::new(15.0, 5.0), Point::new(15.0, 15.0)], false);
+    let mut hidden = FillLayer::new(Paint::solid(BLUE));
+    hidden.visible = false;
+    let mut closed_only = FillLayer::new(Paint::solid(BLUE));
+    closed_only.effects.push(effect(CLOSED_PARTS, serde_json::Value::Null));
+    for (fill, area) in [(FillLayer::new(Paint::solid(BLUE)), 50.0), (hidden, 0.0), (closed_only, 0.0)] {
+        let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+        let open = Node::path(NodeId(2), PathData::single(corner.clone()), appearance);
+        let (path, _) = operand_geometry(PathfinderOp::Divide, &open).unwrap();
+        assert_eq!(path.subpaths[0].closed, area > 0.0, "{open:?}");
+        assert!(!operand_geometry(PathfinderOp::Trim, &open).unwrap().0.subpaths[0].closed);
+    }
+}
+
+/// A Divide effect draws its members when a filled open path crosses itself too often to be combined.
+#[test]
+fn a_divide_effect_draws_its_members_when_an_open_path_is_too_complex() {
+    // 2,200 lines across and 2,200 down in one path: 4,840,000 pairs of them can cross.
+    let (step, side) = (|i: u32| f64::from(i) * 0.25, |i: u32| 550.0 * f64::from(i % 2));
+    let across = (0..=2200).map(|i| Point::new(side(i), step(i)));
+    let down = (0..=2200).map(|i| Point::new(step(i), side(i)));
+    let tangle = PathData::single(craft_geom::SubPath::polyline(&across.chain(down).collect::<Vec<_>>(), false));
+    assert_eq!(po::try_area(&tangle, FillRule::EvenOdd), Err(po::PathOpsError::TooComplex));
+    let mut tangle = Node::path(NodeId(2), tangle, Appearance::basic(Paint::solid(BLUE), Paint::None, 0.0));
+    if let NodeKind::Path { rule, .. } = &mut tangle.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    let g = with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, RED), Arc::new(tangle)]), effect("pathfinder.divide", serde_json::json!({})));
+    assert_eq!(pathfinder_children(None, &g, None).as_deref(), g.children().map(|c| c.as_slice()));
+}
+
+#[test]
+fn divide_of_an_unfilled_open_path_is_empty_without_refusal() {
+    let op = PathfinderOp::Divide;
+    let precision = po::DEFAULT_PRECISION;
+    let open = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], false);
+    let shapes = [po::Shape::new(PathData::single(open), FillRule::NonZero, 0)];
+    assert!(po::pathfinder_with(op, &shapes, precision).is_empty());
+    assert!(!refused_divide(op, &shapes, &[], precision));
+}
+
+#[test]
+fn divide_refuses_open_lines_past_the_map_edge_cap() {
+    // The 90,000 crossings split the lines into more than 131,072 edges.
+    let lines = (1..=300).flat_map(|i| {
+        let p = f64::from(i);
+        [
+            craft_geom::SubPath::polyline(&[Point::new(0.0, p), Point::new(301.0, p)], false),
+            craft_geom::SubPath::polyline(&[Point::new(p, 0.0), Point::new(p, 301.0)], false),
+        ]
+    });
+    let shapes = [
+        po::Shape::new(shapes::rectangle(Rect::new(0.0, 0.0, 301.0, 301.0)), FillRule::NonZero, 0),
+        po::Shape::new(PathData::new(lines.collect()), FillRule::NonZero, 1),
+    ];
+    assert!(refused_divide(PathfinderOp::Divide, &shapes, &[], po::DEFAULT_PRECISION));
+}
+
+/// The edges that close the filled open paths of a Divide effect count toward its segments: past the limit
+/// the group draws its members.
+#[test]
+fn the_closing_edges_of_filled_open_paths_count_in_a_divide_effect() {
+    // Two segments each, three once closed.
+    let corners = |count: usize, fill: Paint| {
+        let corner = |i: usize| {
+            let x = 20.0 + 2.0 * i as f64;
+            craft_geom::SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 1.0, 0.0), Point::new(x + 1.0, 1.0)], false)
+        };
+        Node::path(NodeId(2), PathData::new((0..count).map(corner).collect()), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let many = PATHFINDER_MAX_SEGMENTS / 3 + 1;
+    let filled = corners(many, Paint::solid(BLUE));
+    assert!(within_budget([&filled]) && !closing_edges_fit(PathfinderOp::Divide, [&filled].into_iter()));
+    assert!(closing_edges_fit(PathfinderOp::Trim, [&filled].into_iter()));
+    assert!(closing_edges_fit(PathfinderOp::Divide, [&corners(many, Paint::None)].into_iter()));
+    assert!(closing_edges_fit(PathfinderOp::Divide, [&corners(many - 1, Paint::solid(BLUE))].into_iter()));
+    // Straight lines have no area, so they stay open and get no edge.
+    let line = |i: usize| craft_geom::SubPath::polyline(&[Point::new(i as f64, 0.0), Point::new(i as f64, 1.0)], false);
+    let lines = PathData::new((0..=PATHFINDER_MAX_SEGMENTS / 2).map(line).collect());
+    let lines = Node::path(NodeId(3), lines, Appearance::basic(Paint::solid(BLUE), Paint::None, 0.0));
+    assert!(closing_edges_fit(PathfinderOp::Divide, [&lines].into_iter()));
+
+    let members = vec![(*sq(1, 0.0, RED)).clone(), filled];
+    let g = with_effect(Node::group(NodeId(10), members.into_iter().map(Arc::new).collect()), effect("pathfinder.divide", serde_json::json!({})));
+    assert_eq!(pathfinder_children(None, &g, None).as_deref(), g.children().map(|c| c.as_slice()));
+}
+
 /// Divide, Trim and Merge give the part of the overlap where the back square is raised its paint, and
 /// Crop does inside the cropping shape: wherever the Intertwine is in the group, in a symbol, and also
 /// once it is expanded among the members of the group.
