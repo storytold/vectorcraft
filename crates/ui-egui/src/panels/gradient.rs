@@ -1117,6 +1117,12 @@ pub(crate) fn edit_stop(
     let previous = previous.filter(|(command, previous)| {
         app.session.previews_stop() || matching_preview(command, previous, "paint.editGradient", index, !app.session.fill_active)
     });
+    let previous = previous.or_else(|| {
+        if ramp_owns_open_preview(app) && ramp_marks(app, index) {
+            return app.session.active()?.interaction.as_ref()?.preview.clone();
+        }
+        None
+    });
     if let Some((command, previous)) = previous {
         let mut batch = if command == "command.batch" { previous.clone() } else { json!({}) };
         let mut commands = if command == "command.batch" {
@@ -1178,6 +1184,11 @@ fn select_written_stop(app: &mut VectorcraftApp, select: Option<usize>, phase: L
     {
         select_stop(app, Some(i));
     }
+}
+
+/// Fade just the selected stop, preserving each gradient's other stops and color links.
+pub(crate) fn set_stop_opacity(app: &mut VectorcraftApp, index: usize, opacity: f32, phase: Live) -> Result<(), String> {
+    super::color::recolor_stop(app, index, |app| edit_stop(app, index, json!({"opacity": opacity.clamp(0.0, 1.0)}), true, None, phase))
 }
 
 /// Paint the active proxy with the linear White, Black gradient, as one undo step (a solid or no
@@ -1911,11 +1922,9 @@ fn stop_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 .show(ui);
             apply_number(app, &opacity.edit, |app, v, phase| {
                 let Some(i) = shown_at else { return };
-                let mut v2 = stops.clone();
-                if let Some(s) = v2.get_mut(i) {
-                    s.opacity = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if let Err(error) = set_stop_opacity(app, i, (v / 100.0) as f32, phase) {
+                    app.status(error);
                 }
-                set_stops(app, &v2, Some(i), phase);
             });
         });
         Row::new().show(ui, |ui, _| {
