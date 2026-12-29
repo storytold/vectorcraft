@@ -2588,6 +2588,9 @@ type paths of the text frames selected then, also when they are selected as obje
 is refused without editing when anything else, or nothing, is selected, and a missing row leaves typing in progress as
 it is. A freeform point edit without `index` keeps the point and row it edited. Recorded with one frame selected, it
 needs one frame; recorded with several, it edits the frame at the same place in the selection.
+A `paint.editGradient` step recorded with several editable type paths selected also keeps its fill or stroke and
+its frame row. It replays on the selected text frames, including when they are selected as objects. A legacy
+step recorded with one frame keeps its single-frame replay requirement.
 The gradient placement and freeform edits leave out art of graph designs on replay as they do live. A step given
 `typePath: objectId` keeps that id, and still needs that type path selected.
 With `aligned: true` and an explicit `item`, fill, stroke, gradient,
