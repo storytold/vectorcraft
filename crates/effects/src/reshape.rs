@@ -8763,24 +8763,74 @@ pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&D
     linking_design_masks(art, Some(h), &outlined, |art| project_art(art, h, false, None));
 }
 
-/// The projection of `n` followed by `h`, or `None` when they do not make a map together.
+/// The place in the effects of `n` of the 3D effect on the object itself that builds its solid.
+fn three_d_at(n: &Node) -> Option<usize> {
+    let at = |found: fn(&str) -> bool| n.appearance.effects.iter().position(|e| e.visible && found(&e.id));
+    // Revolve builds the solids of an object that also has another 3D effect.
+    at(crate::is_revolve).or_else(|| at(crate::is_three_d))
+}
+
+/// The projection of `n` followed by `h`, or `None` when they do not make a map together. An instance
+/// with a 3D effect draws the solid of its flat art, so its own projection is left out.
 fn projection_through(n: &Node, h: &craft_geom::Homography) -> Option<craft_geom::Homography> {
-    match n.projection() {
+    match n.projection().filter(|_| three_d_at(n).is_none()) {
         Some(existing) => h.checked_then_after(&existing).and_then(|map| craft_geom::Homography::from_array(map.to_array())),
         None => Some(*h),
     }
 }
 
-/// Draw the symbol instances in `n` through `h` and call `projected` on each instance that moves.
-fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn Fn(&mut Node)) {
+/// Draw symbol instance `n` through `projection` in place of the perspective it has.
+fn set_projection(n: &mut Node, projection: &craft_geom::Homography) {
+    n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection.to_array()), ..Default::default() }));
+}
+
+/// Symbol instance `n`, whose 3D effect is at `index` ([`three_d_at`]), as a group with that effect that
+/// holds the instance drawn through `h`. The group draws the solid of what the plane shows, as a group or
+/// path with a 3D effect does. The geometry effects listed before the 3D effect run on the flat art, as
+/// those of other instances do. The group takes the other effects, transparency, opacity mask and
+/// attributes of `n`. `None` without an effect at `index`.
+fn solid_on_plane(n: &Node, index: usize, h: &craft_geom::Homography) -> Option<Node> {
+    let effects = &n.appearance.effects;
+    let (before, rest) = effects.split_at_checked(index)?;
+    let (solid, after) = rest.split_first()?;
+
+    let mut group = one_piece(n);
+    for flat in group.children_mut().into_iter().flatten().map(Arc::make_mut) {
+        (flat.name, flat.visible) = (None, true);
+        flat.appearance.effects = before.iter().filter(|e| e.visible && is_geometry(&e.id)).cloned().collect();
+        set_projection(flat, h);
+    }
+    let mut group = dressed(group, n);
+    group.stand_in_for(n);
+    let mut around = crate::solids::past_effect(effects, index, n.id.0);
+    around.insert(around.len().saturating_sub(after.len()), solid.clone());
+    // A Pathfinder effect does nothing on an instance, and would combine the members of the group.
+    around.retain(|e| !crate::is_pathfinder(&e.id));
+    group.appearance.effects = around;
+    Some(group)
+}
+
+/// Draw the symbol instances in `n` through `h` and call `projected` on each instance that moves, or on
+/// the group that takes the place of one with a 3D effect ([`solid_on_plane`]). `reserve` is charged for
+/// each group before it is made, and the instances stay as they are once it refuses.
+fn project_instances(n: &mut Node, h: &craft_geom::Homography, reserve: Option<ReserveArtwork<'_>>, projected: &dyn Fn(&mut Node)) {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        if let Some(projection) = projection_through(n, h) {
-            n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection.to_array()), ..Default::default() }));
-            projected(n);
+        let Some(projection) = projection_through(n, h) else { return };
+        let solid = three_d_at(n);
+        if reserve.is_some_and(|charge| !charge(usize::from(solid.is_some()))) {
+            return;
         }
+        match solid.and_then(|index| solid_on_plane(n, index, &projection)) {
+            Some(group) => *n = group,
+            None => set_projection(n, &projection),
+        }
+        projected(n);
     } else if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         for c in n.children_mut().into_iter().flatten() {
-            project_instances(Arc::make_mut(c), h, projected);
+            if reserve.is_some_and(|charge| !charge(0)) {
+                return;
+            }
+            project_instances(Arc::make_mut(c), h, reserve, projected);
         }
     }
 }
@@ -8788,7 +8838,7 @@ fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn F
 /// [`project_instances`], with the linked opacity mask of each instance that moves drawn through `h` as
 /// well, its art as `outlined` gives it. An unlinked mask stays where it is.
 fn project_instances_with_masks(n: &mut Node, h: &craft_geom::Homography, outlined: &dyn Fn(&Node) -> Node) {
-    project_instances(n, h, &|symbol| {
+    project_instances(n, h, None, &|symbol| {
         if let Some(m) = symbol.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
             m.art = Arc::new(outlined(&m.art));
             project_placed_mask(symbol, h, None);
@@ -8798,7 +8848,9 @@ fn project_instances_with_masks(n: &mut Node, h: &craft_geom::Homography, outlin
 
 /// [`project_leaves`] for print artwork, whose live objects are evaluated first, as a projection reaches
 /// only the paths, images and meshes in groups and layers. The symbol instances left in what they make
-/// are drawn through `h` too, with their linked masks. The images and gradient meshes beside them stay
+/// are drawn through `h` too, with their linked masks. One with a 3D effect on the object itself becomes a
+/// group with its id and that effect, which holds the instance on the plane of `h` without the
+/// perspective it had, and the group is charged to `reserve` as one object. The images and gradient meshes beside them stay
 /// whole, but for the meshes whose own effects run before the projection. The art that this
 /// and evaluating and outlining linked masks make is charged to `reserve`, live art while it is
 /// generated. `false` once `reserve` refuses, and `art` is then incomplete.
@@ -8831,7 +8883,7 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
             project_placed_mask(symbol, h, Some(&charge));
         }
     };
-    project_instances(art, h, &project_mask);
+    project_instances(art, h, Some(&charge), &project_mask);
     !refused.get()
 }
 
@@ -8879,19 +8931,20 @@ fn put_placed_back(art: &mut Node, placed: &mut HashMap<NodeId, Arc<Node>>) {
 fn project_art(art: &mut Node, h: &craft_geom::Homography, own: bool, reserve: Option<ReserveArtwork<'_>>) {
     project_paths(art, h);
     let project_symbol_mask = |symbol: &mut Node| {
-        if reserve.is_none_or(|charge| charge(0)) {
+        // `each_linked_mask_mut` reaches the mask of the group made for an instance with a 3D effect.
+        if matches!(symbol.kind, NodeKind::SymbolInstance { .. }) && reserve.is_none_or(|charge| charge(0)) {
             project_placed_mask(symbol, h, reserve);
         }
     };
     if own {
-        project_instances(art, h, &project_symbol_mask);
+        project_instances(art, h, reserve, &project_symbol_mask);
     }
     each_linked_mask_mut(art, own, 0, &mut |m| {
         if reserve.is_some_and(|charge| !charge(0)) {
             return;
         }
         project_paths(m, h);
-        project_instances(m, h, &project_symbol_mask);
+        project_instances(m, h, reserve, &project_symbol_mask);
         project_image_masks(m, h, reserve);
     });
     project_image_masks(art, h, reserve);
