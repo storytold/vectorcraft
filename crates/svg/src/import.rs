@@ -48,7 +48,7 @@ use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
-pub(crate) use layers::SUBLAYER;
+pub(crate) use layers::{GUIDE_LAYER, SUBLAYER};
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub use note_kind::is_loss;
 pub(super) use prepass::Edits;
@@ -411,8 +411,11 @@ fn import_after(
         events: found.events,
         foreign: found.foreign,
         sublayers: found.sublayers,
+        empty_layer_clip: found.empty_layer_clip,
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
+        guide_marks: found.guide_marks,
+        marked_layers: HashMap::new(),
         filter_wrappers: HashSet::new(),
         imported_filters: HashSet::new(),
         knockouts: found.knockouts,
@@ -478,16 +481,13 @@ fn import_after(
     let page = base;
     // The layers may sit in more wrappers (a transform on all the art, a `<switch>`'s group).
     let (art, base) = im.unwrapped(art, base, background, layer_mode);
-    if layer_mode(&im, art) {
-        im.check_layer_filters(art, base)?;
-    }
     // Reserve destinations in the same depth-first layer order used by attachment. A
     // later empty namesake has no destination role and must not consume the node budget.
     if let Some((_, guides)) = &settings {
+        im.reserve_guide_marks(guides.iter().filter_map(|g| g.layer_mark.as_deref()).collect());
         let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
         let layers = layer_mode(&im, art);
         im.discover_filter_wrappers(art, base, &names, |im, c| layers && is_layer(im, c))?;
-        let layers = layer_mode(&im, art);
         // Prefer layers that survive the first depth normalization. If every match is
         // too deep, retain the first one so normalization still reports that branch.
         for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
@@ -570,7 +570,7 @@ fn import_after(
         if extra > im.max_nodes.saturating_sub(im.converted_nodes) {
             return Err(SvgError::TooLarge(im.max_nodes));
         }
-        apply_settings(&mut im.doc, settings, background_layer);
+        apply_settings(&mut im.doc, settings, background_layer, &im.marked_layers);
         // A retained layer can sit at MAX_DEPTH: its newly attached guides add another
         // level. Merge that branch with the same policy used for imported artwork.
         im.doc.limit_depth_noting(&mut im.warnings);
@@ -673,6 +673,12 @@ struct Importer {
     sublayer_groups: HashSet<NodeId>,
     /// First marked destinations for retained settings guides, even when empty.
     guide_layers: HashSet<String>,
+    /// The clip path that keeps layers in the tree while clipping away all their art.
+    empty_layer_clip: Option<String>,
+    /// The numbers of the layers that saved guides name by number ([`GUIDE_LAYER`]), by element id.
+    guide_marks: HashMap<String, String>,
+    /// The layers made of those, by number.
+    marked_layers: HashMap<String, NodeId>,
     /// Groups whose imported filter prevents the inner art from becoming a direct child, by address in the usvg tree.
     filter_wrappers: HashSet<usize>,
     /// Groups whose filters produced effects during guide discovery, by address in the usvg tree.

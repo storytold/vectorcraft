@@ -225,7 +225,11 @@ impl Importer {
     /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
     /// groups around its elements ([`Self::wraps_elements`]) take their place, each with the blend
     /// mode that its group has instead of it (Normal for none): such a group holds one element.
+    /// A layer with a synthetic empty clip has no members to convert.
     fn members<'g>(&self, g: &'g usvg::Group) -> Vec<(&'g usvg::Node, BlendMode)> {
+        if g.clip_path().is_some_and(|cp| self.is_empty_layer_clip(cp)) {
+            return vec![];
+        }
         if !self.knocks_out(g) {
             return g.children().iter().map(|c| (c, BlendMode::Normal)).collect();
         }
@@ -372,6 +376,10 @@ impl Importer {
         cp.id() != UNCLIPPED && !self.marks_link(cp.id())
     }
 
+    fn is_empty_layer_clip(&self, cp: &usvg::ClipPath) -> bool {
+        self.empty_layer_clip.as_deref() == Some(cp.id())
+    }
+
     /// The mask of `g`, unless it only marks a link.
     fn mask<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Mask> {
         g.mask().filter(|m| !self.marks_link(m.id()))
@@ -388,17 +396,16 @@ impl Importer {
         if self.sublayers.contains(g.id()) && g.filters().is_empty() || !g.id().is_empty() && !made_up(g.id()) && self.only_clips(g) {
             return Some(g);
         }
-        self.wrapped_top_layer(g).map(|(layer, _)| layer)
+        self.wrapped_top_layer(g)
     }
 
-    /// The marked layer inside a chain of single-child wrappers, and whether a filter needs
-    /// its region checked before the chain can be read as a layer.
-    fn wrapped_top_layer<'g>(&self, g: &'g usvg::Group) -> Option<(&'g usvg::Group, bool)> {
+    /// The marked layer inside a chain of single-child wrappers.
+    fn wrapped_top_layer<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
         let mut inner = g;
         let (mut filtered, mut masked) = (false, false);
         while !self.sublayers.contains(inner.id()) {
             let child = self.only_group(inner)?;
-            if !self.layer_wrapper(inner) || self.filter_wrappers.contains(&(inner as *const usvg::Group as usize)) {
+            if !self.layer_wrapper(inner) {
                 return None;
             }
             if self.mask(inner).is_some() {
@@ -413,7 +420,22 @@ impl Importer {
             }
             inner = child;
         }
-        ((filtered || masked) && self.mask(inner).is_none() && inner.filters().is_empty()).then_some((inner, filtered))
+        ((filtered || masked) && self.mask(inner).is_none() && inner.filters().is_empty()).then_some(inner)
+    }
+
+    /// Keep marked layers that saved guides name by number. Top-level layer conversion keeps empty layers itself.
+    pub(super) fn reserve_guide_marks(&mut self, marks: HashSet<&str>) {
+        self.guide_layers.extend(
+            self.guide_marks.iter().filter(|(id, mark)| self.sublayers.contains(*id) && marks.contains(mark.as_str())).map(|(id, _)| id.clone()),
+        );
+    }
+
+    /// Note `node`, made of element `id`, for the guides that name the element by its number. The last
+    /// one noted counts: a top-level layer is noted after the group in it that holds the element.
+    pub(super) fn note_guide_layer(&mut self, id: &str, node: NodeId) {
+        if let Some(mark) = self.guide_marks.get(id) {
+            self.marked_layers.insert(mark.clone(), node);
+        }
     }
 
     /// An unnamed group with no clip, link or metadata of its own.
@@ -618,20 +640,6 @@ impl Importer {
         })
     }
 
-    /// Check filter regions on top-level layer wrappers before choosing the layer layout.
-    pub(super) fn check_layer_filters(&mut self, art: &[usvg::Node], base: Affine) -> Result<(), SvgError> {
-        let filtered = |c: &&usvg::Node| matches!(c, usvg::Node::Group(g) if self.wrapped_top_layer(g).is_some_and(|(_, filtered)| filtered));
-        let wrappers: Vec<&usvg::Node> = art.iter().filter(filtered).collect();
-        if wrappers.is_empty() {
-            return Ok(());
-        }
-        self.observe_filters(|im| {
-            for c in wrappers {
-                drop(im.node(c, base));
-            }
-        })
-    }
-
     /// Convert art to observe filter wrappers without retaining the converted objects.
     fn observe_filters(&mut self, convert: impl FnOnce(&mut Self)) -> Result<(), SvgError> {
         let doc = self.doc.clone();
@@ -658,6 +666,7 @@ impl Importer {
         self.image_keys.clear();
         self.hidden_images.clear();
         self.sublayer_groups.clear();
+        self.marked_layers.clear();
         self.found.clear();
         self.nested_svg_images = 0;
         match self.error.take() {
@@ -932,6 +941,7 @@ impl Importer {
         n.knockout = self.knockout_of(g);
         if !is_text && self.sublayers.contains(g.id()) {
             self.sublayer_groups.insert(n.id);
+            self.note_guide_layer(g.id(), n.id);
         }
         Some(n)
     }
@@ -1177,6 +1187,9 @@ impl Importer {
     /// turn (`<clipPath clip-path>`) nests one clip group in another, so the clips intersect.
     /// `None` when the clip path has no shape (nothing shows).
     pub(super) fn clipped(&mut self, cp: &usvg::ClipPath, ts: Affine, mut children: Vec<Arc<Node>>, label: &str) -> Option<Vec<Arc<Node>>> {
+        if self.is_empty_layer_clip(cp) {
+            return None;
+        }
         let mut clips = vec![self.clip_node(cp, ts)?];
         let mut next = cp.clip_path();
         while let Some(c) = next {
@@ -1729,8 +1742,11 @@ mod tests {
             events: HashMap::new(),
             foreign: HashMap::new(),
             sublayers: HashSet::new(),
+            empty_layer_clip: None,
             sublayer_groups: HashSet::new(),
             guide_layers: HashSet::new(),
+            guide_marks: HashMap::new(),
+            marked_layers: HashMap::new(),
             filter_wrappers: HashSet::new(),
             imported_filters: HashSet::new(),
             knockouts: HashMap::new(),

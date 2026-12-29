@@ -3445,8 +3445,8 @@ them out, and they reopen hidden. An object's own data (`object.setProps {data: 
 markup around it: if edits outside metadata invalidate that hash, `document.open` reads it as plain SVG and says so in
 `warnings`. Metadata-only edits keep matching, readable native data in use without a stale-data warning. Such an
 SVG also keeps the document's units and ruler guides in a `<vectorcraft:settings>` element of `<metadata>`, and
-that plain read restores them (at most 10,000 valid guides, each on the first matching layer depth first, else
-on the default layer). Pixel documents with no retained guides omit the element when the root reopens in pixels.
+that plain read restores them (at most 10,000 valid guides, each on the first layer of its name depth first, else
+on the default layer; a layer the file gives no name is matched by the number in `data-vc-guide-layer`). Pixel documents with no retained guides omit the element when the root reopens in pixels.
 A single-artboard export omits guides on other artboards; an all-art export keeps them but restores artboard
 guides as canvas guides when the document has multiple artboards. Root transforms apply to settings and page
 bounds; transforms on child art groups do not. A vertical or horizontal guide that a root transform makes diagonal,

@@ -310,6 +310,7 @@ fn write(
         colorized: HashMap::new(),
         layer_nest: 0,
         wrapped_layer: None,
+        guide_marks: HashMap::new(),
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
@@ -318,6 +319,7 @@ fn write(
         noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
+    w.assign_guide_marks();
     w.assign_bound_ids();
     // Page Isolated Blending / Page Knockout Group: the page content is one isolated group.
     let page_group = doc.page_isolate || doc.page_knockout;
@@ -919,6 +921,9 @@ struct Writer<'a> {
     layer_nest: usize,
     /// The layer whose identity is being written inside a mask or filter.
     wrapped_layer: Option<NodeId>,
+    /// The layers that hold saved ruler guides and have no name in the file, each with the number that
+    /// marks it ([`crate::import::GUIDE_LAYER`]).
+    guide_marks: HashMap<NodeId, usize>,
     /// An emitted attribute name requires an encoding wider than Latin-1.
     non_latin1_names: bool,
     /// The prefix written for each namespace of other applications' attributes, by its URI

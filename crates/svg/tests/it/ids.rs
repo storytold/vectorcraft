@@ -320,19 +320,177 @@ fn text_beside_a_masked_layer_stays_outside_the_mask() {
     assert!(text.extras().mask.is_none());
 }
 
+/// A layer whose filter region cuts what it paints is a layer clipped to the region, which holds the
+/// filtered layer. The other layers stay as they are.
 #[test]
-fn a_filter_region_that_clips_its_layer_stays_a_group() {
+fn a_filter_region_clips_only_its_own_layer() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
         <defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
             <feGaussianBlur stdDeviation="2"/>
         </filter></defs>
         <g id="First"><rect width="10" height="10"/></g>
         <g filter="url(#Blur)"><g id="Blurred" data-vc-layer="layer"><rect x="10" width="20" height="20"/></g></g>
+        <g id="Last"><rect x="40" width="10" height="10"/></g>
     </svg>"##;
     let back = import(svg).unwrap();
-    assert_eq!(back.layers.len(), 1);
-    let art = back.layers[0].children().unwrap();
-    assert!(art.iter().any(|n| n.clips()), "{svg}");
+    assert_eq!(outline(&back), "L[o] L[o L[o]] L[o]");
+    let named: Vec<Option<&str>> = back.layers.iter().map(|l| l.name.as_deref()).collect();
+    assert_eq!(named, [Some("First"), Some("Blurred"), Some("Last")]);
+    let clips: Vec<bool> = back.layers.iter().map(|l| l.clips()).collect();
+    assert_eq!(clips, [false, true, false]);
+    let filtered = &back.layers[1].children().unwrap()[1];
+    assert_eq!((filtered.name.as_deref(), filtered.appearance.effects.len()), (Some("Blurred"), 1));
+}
+
+/// A layer whose clip path has no shape in it stays, empty, in its place: one named by its id alone,
+/// also inside a group that only moves the layers, and a marked one without an id.
+#[test]
+fn a_layer_with_an_empty_clip_path_stays() {
+    let layers = r##"<g id="First"><rect width="10" height="10"/></g>
+        <g id="Named" clip-path="url(#Open)"><rect width="10" height="10"/></g>
+        <g data-vc-layer="layer" style="clip-path:url(#Closed)" opacity="0.5"><rect width="10" height="10"/></g>
+        <g id="Last"><rect width="10" height="10"/><g id="Group" clip-path="url(#Open)"><rect width="5" height="5"/></g></g>"##;
+    for (open, close) in [("", ""), (r#"<g transform="translate(5 5)">"#, "</g>")] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"></clipPath><clipPath id="Closed"/></defs>{open}{layers}{close}</svg>"#
+        );
+        let back = import(&svg).unwrap();
+        assert_eq!(outline(&back), "L[o] L[] L[] L[o]", "{svg}");
+        let named: Vec<Option<&str>> = back.layers.iter().map(|l| l.name.as_deref()).collect();
+        assert_eq!(named, [Some("First"), Some("Named"), Some("Layer 3"), Some("Last")], "{svg}");
+        assert_eq!((back.layers[2].opacity, back.layers[2].clips()), (0.5, false), "{svg}");
+    }
+}
+
+#[test]
+fn a_layer_with_a_degenerate_clip_shape_stays_empty() {
+    for shape in [r#"<path d="M1 1z"/>"#, r#"<rect width="0px" height="10px"/>"#, r#"<rect width="10" height="-1"/>"#, r#"<circle r="0"/>"#] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                <defs><clipPath id="Empty">{shape}</clipPath></defs>
+                <g id="Clipped" clip-path="url(#Empty)"><rect width="10" height="10"/></g>
+            </svg>"##
+        );
+        let doc = import(&svg).unwrap();
+        assert_eq!(outline(&doc), "L[]", "{shape}");
+        assert_eq!(doc.layers[0].name.as_deref(), Some("Clipped"), "{shape}");
+    }
+}
+
+#[test]
+fn art_clipped_to_nothing_uses_no_node_budget() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><clipPath id="Empty"/></defs>
+        <g id="Clipped" clip-path="url(#Empty)"><rect width="10" height="10"/><rect x="20" width="10" height="10"/></g>
+    </svg>"##;
+    let (doc, _) = vectorcraft_svg::import_within(svg, &Default::default(), 2).unwrap();
+    assert_eq!(outline(&doc), "L[]");
+    assert_eq!(doc.layers[0].name.as_deref(), Some("Clipped"));
+}
+
+#[test]
+fn definitions_do_not_supply_bounds_to_a_filtered_layer() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><filter id="Blur"><feGaussianBlur stdDeviation="2"/></filter></defs>
+        <g id="First"><rect width="10" height="10"/></g>
+        <g filter="url(#Blur)"><title>Wrapper</title><defs><rect width="10" height="10"/></defs><g id="Empty" data-vc-layer="layer"><path d=""/>
+            <defs><rect width="10" height="10"/></defs>
+            <symbol id="Unused"><rect width="10" height="10"/></symbol>
+            <clipPath id="UnusedClip"><rect width="10" height="10"/></clipPath>
+        </g></g>
+    </svg>"##;
+    let doc = import(svg).unwrap();
+    assert_eq!(outline(&doc), "L[o] L[]");
+    assert_eq!(doc.layers[1].name.as_deref(), Some("Empty"));
+}
+
+/// Art clipped to nothing that would be no layer stays left out, and the layers beside it stay layers.
+/// An empty sublayer in a filter leaves the box that a clip path around it is measured against as it is.
+#[test]
+fn left_out_art_that_is_no_layer_changes_nothing_around_it() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/>
+            <clipPath id="Half" clipPathUnits="objectBoundingBox"><rect width="0.5" height="1"/></clipPath>
+            <filter id="Blur"><feGaussianBlur stdDeviation="2"/></filter></defs>
+        <g id="First"><rect width="10" height="10"/></g>
+        <g id="Faded" opacity="0.5" clip-path="url(#Open)"><rect width="10" height="10"/></g>
+        <g id="Last"><g clip-path="url(#Half)"><rect x="50" width="10" height="10"/><g filter="url(#Blur)"><g id="Sub" data-vc-layer="layer"/></g></g></g>
+    </svg>"##;
+    let back = import(svg).unwrap();
+    let named: Vec<Option<&str>> = back.layers.iter().map(|l| l.name.as_deref()).collect();
+    assert_eq!(named, [Some("First"), Some("Last")]);
+    let clipped = &back.layers[1].children().unwrap()[0];
+    let region = clipped.children().unwrap()[0].geometric_bounds().unwrap();
+    assert_eq!((region.x0, region.x1), (50.0, 55.0));
+}
+
+/// Beside loose text, a layer clipped to nothing stays only if it has no opacity: text joins a layer
+/// that has none, and one with opacity would make one layer of all art.
+#[test]
+fn a_layer_clipped_to_nothing_leaves_the_layers_beside_loose_text_apart() {
+    for (look, expected) in [("", "L[o] L[] L[o o]"), (r#"opacity="0.5""#, "L[o] L[o o]")] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>
+                <g id="First"><rect width="10" height="10"/></g>
+                <g data-vc-layer="layer" clip-path="url(#Open)" {look}><rect width="10" height="10"/></g>
+                <g id="Last"><rect width="10" height="10"/></g><text x="10" y="50">Label</text></svg>"##
+        );
+        assert_eq!(outline(&import(&svg).unwrap()), expected, "{svg}");
+    }
+}
+
+/// Style rules, also with `!important`, paint nothing in an empty layer in a filter, and a layer in an
+/// XML entity leaves the file readable.
+#[test]
+fn empty_layers_open_beside_style_rules_and_in_entities() {
+    for rule in ["marker-end: url(#Arrow)", "fill: red !important; stroke: red !important"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><style>path {{ {rule} }}</style><defs>
+                <marker id="Arrow" markerWidth="4" markerHeight="4"><rect width="4" height="4"/></marker>
+                <filter id="Blur"><feGaussianBlur stdDeviation="2"/></filter></defs>
+                <g id="First"><rect width="10" height="10"/></g><g filter="url(#Blur)"><g id="Empty" data-vc-layer="layer"/></g></svg>"##
+        );
+        assert_eq!(outline(&import(&svg).unwrap()), "L[o] L[]", "{svg}");
+    }
+    let entity = r##"<!DOCTYPE svg [<!ENTITY layer "<g id='Clipped' clip-path='url(#Open)'><g data-vc-guide-layer='1'><rect width='9' height='9'/></g></g>">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>
+        <g id="First"><rect width="10" height="10"/></g>&layer;<g id="Last"><rect width="10" height="10"/></g></svg>"##;
+    assert_eq!(outline(&import(entity).unwrap()), "L[o] L[o]");
+}
+
+/// An empty layer with a raster effect, and a clipping layer whose clipping path has no outline, come
+/// back from an export with either kind of object id.
+#[test]
+fn empty_layers_with_effects_and_layers_clipped_to_nothing_come_back() {
+    let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut d = Document::new(200.0, 200.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), look());
+    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+    let mut shadow = Node::layer(d.alloc_id(), "Shadow", LayerColor::Preset(0));
+    shadow.opacity = 0.5;
+    shadow.appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 2, "y": 0, "blur": 2, "mode": "normal"}),
+        visible: true,
+    });
+    d.layers.push(Arc::new(shadow));
+    let mut clipped = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(0));
+    let clip = Node::path(d.alloc_id(), craft_geom::PathData::default(), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 10.0, 40.0, 20.0)), look());
+    clipped.children_mut().unwrap().extend([Arc::new(clip), Arc::new(art)]);
+    clipped.set_clips(true);
+    d.layers.push(Arc::new(clipped));
+
+    for (object_ids, expected_names) in
+        [(ObjectIds::LayerNames, ["Layer 1", "Shadow", "Clipped"]), (ObjectIds::Minimal, ["Layer 1", "Layer 2", "Layer 3"])]
+    {
+        let svg = export(&d, &ExportOptions { object_ids, ..Default::default() });
+        let back = import(&svg).unwrap();
+        assert_eq!(outline(&back), "L[o] L[] L[]", "{svg}");
+        assert_eq!(back.layers.iter().map(|l| l.name.as_deref().unwrap()).collect::<Vec<_>>(), expected_names, "{svg}");
+        let shadow = &back.layers[1];
+        assert_eq!(shadow.opacity, 0.5, "{svg}");
+        assert_eq!(shadow.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"], "{svg}");
+    }
 }
 
 #[test]
