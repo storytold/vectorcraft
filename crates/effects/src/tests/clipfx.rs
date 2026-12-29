@@ -3423,7 +3423,7 @@ fn effects_after_limited_copies_of_clipping_pieces_use_what_is_drawn() {
         vectorcraft_doc::live::with_copy_room(room, || crate::reshape::reshape_leaves(&mut art, &listed, &effects, None));
         let mut found = vec![];
         art.walk(&mut |c| {
-            if matches!(c.kind, NodeKind::Path { .. }) {
+            if matches!(c.kind, NodeKind::Path { .. }) && (c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke()) {
                 found.extend(c.geometric_bounds());
             }
         });
