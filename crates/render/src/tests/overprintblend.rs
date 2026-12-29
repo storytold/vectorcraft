@@ -10,7 +10,7 @@ use crate::{Arc, RenderOptions, Renderer, proof};
 
 const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
 /// The blend modes besides Normal that Separations Preview and printed plates blend each plate in.
-const MODES: [BlendMode; 11] = [
+const MODES: &[BlendMode] = &[
     BlendMode::Multiply,
     BlendMode::Screen,
     BlendMode::Overlay,
@@ -70,7 +70,7 @@ fn inks(d: &Document) -> [f64; 3] {
 /// #16206: the yellow has no black and none of the spot ink.
 #[test]
 fn an_overprinting_object_leaves_the_inks_it_lacks_in_every_blend_mode() {
-    for mode in MODES {
+    for &mode in MODES {
         let [_, black, red] = inks(&over_inks(blended(square(yellow(), true), mode)));
         assert_eq!([black, red], [50.0, 60.0], "{mode:?}");
         let [_, black, _] = inks(&over_inks(blended(square(red_ink(0.9), true), mode)));
@@ -157,18 +157,19 @@ fn the_combined_previews_do_not_darken_below_an_overprinting_object_in_multiply(
         proof::ProofSetup { separations: Some(["Cyan", "Magenta", "Yellow", "Black", "Red Ink"].map(String::from).to_vec()), ..Default::default() };
     let overprint = RenderOptions { background: Some([255; 4]), overprint_preview: true, ..Default::default() };
     let separations = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+    let cyan = || Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
     for (what, opts) in [("Overprint Preview", overprint), ("Separations Preview", separations)] {
         let pixel = |art: Node| Renderer::new().render(&over_inks(art), 100, 100, Affine::IDENTITY, &opts).pixel(50, 50);
-        let multiplied = |overprint| pixel(blended(square(yellow(), overprint), BlendMode::Multiply));
+        let multiplied = |overprint| pixel(blended(square(cyan(), overprint), BlendMode::Multiply));
         assert_eq!(multiplied(true), multiplied(false), "{what}");
-        assert_ne!(multiplied(true), pixel(square(Paint::None, false)), "{what}: the yellow shows");
+        assert_ne!(multiplied(true), pixel(square(Paint::None, false)), "{what}: the cyan shows");
         // Type, whose characters overprint.
         let darkest = |blend, overprint| {
             let fill = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
             let style = CharStyle { font_family: "Source Sans 3".into(), size: 90.0, fill, overprint_fill: overprint, ..Default::default() };
             let text = Node::new(NodeId(903), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 90.0), "H", style))));
             let shown = Renderer::new().render(&over_inks(blended(text, blend)), 100, 100, Affine::IDENTITY, &opts);
-            shown.pixels.chunks_exact(4).map(|p| [p[1], p[0], p[2]]).min().unwrap()
+            shown.pixels.as_chunks::<4>().0.iter().map(|p| [p[1], p[0], p[2]]).min().unwrap()
         };
         assert_eq!(darkest(BlendMode::Multiply, true), darkest(BlendMode::Multiply, false), "{what}: type");
         assert_ne!(darkest(BlendMode::Multiply, true), darkest(BlendMode::Normal, false), "{what}: type multiplies");
