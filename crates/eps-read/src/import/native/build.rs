@@ -2479,8 +2479,8 @@ fn take_unread_type(
 }
 
 /// The group of `art` that takes the place of `editing`: it has the id, name, visibility, lock, text
-/// wrap options, perspective plane and attributes ([`Node::stand_in_for`]: its note, Show Center, URL
-/// and data) of that object.
+/// wrap options and perspective plane of that object, and what [`Node::stand_in_for`] copies: its
+/// attributes (note, Show Center, URL and data among them), compound shape mode and slice options.
 fn stand_in(editing: &Node, art: Vec<Arc<Node>>) -> Node {
     let mut group = Node::group(editing.id, art);
     group.stand_in_for(editing);
