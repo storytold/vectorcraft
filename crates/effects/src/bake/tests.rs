@@ -8781,6 +8781,74 @@ fn repeats_in_copying_clipping_paths_count_each_instance() {
     assert!(clip_copies_over(&d, 50));
 }
 
+/// A Template Repeat in a clipping path counts a source only where a placement draws it, and the boundary
+/// that clips it once.
+#[test]
+fn template_repeats_in_copying_clipping_paths_count_drawn_sources() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    for clipped in [false, true] {
+        let named = |id, copies, name: &str| Arc::new(Node { name: Some(name.into()), ..copied_square(id, copies) });
+        let mut r = RepeatSpec::repeater(vec![named(710, 1, "Shown"), named(711, 50, "Unused")], Arc::new(copied_square(712, 0)));
+        let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("expected a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.clipped = clipped;
+        let area = TemplateArea { name: "Shown".into(), bounds: Rect::new(0.0, 0.0, 5.0, 10.0) };
+        grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+        let mut group = clipped_by_copies(0);
+        let repeat = Arc::new(Node::new(NodeId(713), NodeKind::Repeat(r)));
+        group.children_mut().unwrap()[0] = repeat.clone();
+        let d = doc_with(group);
+        let NodeKind::Repeat(r) = &repeat.kind else { panic!("expected a Repeat") };
+        let instances = r.instances(Some(&d));
+        assert!(instances > 1);
+
+        // Each instance counts the Repeat, its shown source and that source's copy.
+        let drawn = 3 * instances + usize::from(clipped);
+        assert!(!clip_copies_over(&d, drawn), "clipped: {clipped}");
+        assert!(clip_copies_over(&d, drawn - 1), "clipped: {clipped}");
+    }
+}
+
+/// The copies that a Repeater's boundary makes by distorting all its copies as one group count, and are
+/// left out with the others. A Repeater that places nothing counts nothing.
+#[test]
+fn distorted_repeaters_in_clipping_paths_count_the_copies_of_the_distortion() {
+    let three_copies = || vec![fx("distort.transform", json!({"moveH": 20, "copies": 3}))];
+    for clipped in [false, true] {
+        let mut repeat = distorted_repeater(710);
+        let NodeKind::Repeat(r) = &mut repeat.kind else { panic!("expected a Repeat") };
+        Arc::make_mut(r.source.last_mut().unwrap()).appearance.effects = three_copies();
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut r.kind else { panic!("expected a Repeater") };
+        grid.clipped = clipped;
+        grid.boundary_distortion.as_mut().unwrap().effects = three_copies();
+        let instances = r.instances(None);
+        assert!(instances > 1);
+        let mut empty = r.clone();
+        empty.source.remove(0);
+        assert_eq!(empty.instances(None), 0);
+
+        let mut group = clipped_by_copies(0);
+        group.children_mut().unwrap()[0] = Arc::new(repeat);
+        let mut d = doc_with(group.clone());
+        // Each instance counts the Repeat and its source, four times with the copies.
+        let drawn = 4 * (2 * instances + usize::from(clipped));
+        assert!(!clip_copies_over(&d, drawn), "clipped: {clipped}");
+        assert!(clip_copies_over(&d, drawn - 1), "clipped: {clipped}");
+
+        let plain = clip_without_copies(group.clipping_path().unwrap());
+        let NodeKind::Repeat(r) = &plain.kind else { panic!("expected a Repeat") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind else { panic!("expected a Repeater") };
+        assert_eq!(grid.boundary_distortion.as_ref().unwrap().effects, []);
+
+        group.children_mut().unwrap()[0] = Arc::new(Node::new(NodeId(720), NodeKind::Repeat(empty)));
+        d = doc_with(group);
+        assert!(!clip_copies_over(&d, 0), "clipped: {clipped}");
+    }
+}
+
 /// A tile reached through shared symbol or mask art counts once.
 #[test]
 fn pattern_tiles_count_once_through_cached_art() {
@@ -8851,14 +8919,15 @@ fn tiles_past_the_nesting_limit_take_no_clip_copies() {
     assert_eq!(width(&d), 10.0);
 }
 
-/// A count cut short on a deep walk is made again when the same art is reached higher up.
+/// A count made at one level is not reused at another where the depth limit leaves out more or less of the
+/// same art, whichever of the two is reached first.
 #[test]
-fn depth_limited_clip_counts_are_refreshed_for_shallower_art() {
+fn clip_counts_are_made_again_where_the_depth_limit_cuts_differently() {
     use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 
-    let check = |mut d: Document, mut shared: Node| {
+    let check_at = |mut d: Document, mut shared: Node, at: usize| {
         let layer = d.layers[0].id;
-        d.insert(Some(layer), 1, shared.clone()).unwrap();
+        d.insert(Some(layer), at, shared.clone()).unwrap();
         // The last symbol shows `shared` at the last level, too deep to draw its referenced art.
         let links = MAX_DRAWN_DEPTH - 2;
         for i in 0..links - 1 {
@@ -8866,8 +8935,13 @@ fn depth_limited_clip_counts_are_refreshed_for_shallower_art() {
         }
         shared.id = NodeId(999);
         add_symbol(&mut d, &(links - 1).to_string(), shared);
-        assert!(!clip_copies_over(&d, 16));
-        assert!(clip_copies_over(&d, 15));
+        assert!(!clip_copies_over(&d, 16), "at {at}");
+        assert!(clip_copies_over(&d, 15), "at {at}");
+    };
+    // Below the deep chain, and above it.
+    let check = |d: Document, shared: Node| {
+        check_at(d.clone(), shared.clone(), 1);
+        check_at(d, shared, 0);
     };
     let doc = || doc_with(instance(600, "0", Affine::IDENTITY));
 
@@ -8881,6 +8955,20 @@ fn depth_limited_clip_counts_are_refreshed_for_shallower_art() {
     let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
     let placed = placed_in(&mut files, "clips-at-depth", 710, Affine::IDENTITY, file);
     check(files, placed);
+}
+
+/// Symbols that each show the next at two levels are counted once a level, and only as deep as art draws.
+#[test]
+fn symbols_shown_at_many_levels_count_nothing_past_the_depth_limit() {
+    let mut d = doc_with(instance(600, "0", Affine::IDENTITY));
+    let last = 200;
+    for i in 0..last {
+        let next = |id| Arc::new(instance(id, &(i + 1).to_string(), Affine::IDENTITY));
+        let deeper = Node::group(NodeId(1000 + i), vec![next(2000 + i)]);
+        add_symbol(&mut d, &i.to_string(), Node::group(NodeId(3000 + i), vec![next(4000 + i), Arc::new(deeper)]));
+    }
+    add_symbol(&mut d, &last.to_string(), clipped_by_copies(15));
+    assert!(!clip_copies_over(&d, 0));
 }
 
 /// Symbols that show one another as inline graphics are looked into only as deep as art draws.

@@ -100,9 +100,9 @@ pub(crate) use brush_reach::{
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
 pub(crate) use pixels::{DrawWork, paint_names};
+pub use predicates::keeps_undrawn;
 pub(crate) use predicates::{
-    draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects,
-    without_own_effects,
+    draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects,
 };
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,

@@ -17,7 +17,7 @@ use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{Document, Effect, Node, NodeKind, PlacedDocument};
+use vectorcraft_doc::{Document, Effect, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec};
 
 use super::{holds_copying_effects, item_effects, makes_copies};
 use crate::reshape::{geometry_copies, geometry_makes_copies};
@@ -137,12 +137,46 @@ pub(super) fn drop_file_clip_copies(d: &mut Document) {
     }
 }
 
-/// A cached count and whether it reached the drawing depth limit.
-#[derive(Clone, Copy, Default)]
+/// The copies counted in a piece of art where it is drawn at one level.
+#[derive(Clone, Copy)]
 struct DrawnCount {
     copies: usize,
-    level: usize,
-    cut_short: bool,
+    /// How many levels the art draws below that one. `None` when the drawing depth limit cut the count short.
+    levels: Option<usize>,
+}
+
+/// What is known of the copies in a piece of art that can be drawn at several levels.
+#[derive(Default)]
+struct DrawnCounts {
+    /// Whether the art is being counted. Art that shows itself counts as nothing there.
+    counting: bool,
+    /// The copies in all of the art and the levels it draws.
+    whole: Option<(usize, usize)>,
+    /// The copies above the drawing depth limit, by the level that the art is drawn at.
+    cut_short: HashMap<usize, usize>,
+}
+
+impl DrawnCounts {
+    /// The count at `level`, when it is known.
+    fn at(&self, level: usize) -> Option<DrawnCount> {
+        if self.counting {
+            return Some(DrawnCount { copies: 0, levels: Some(0) });
+        }
+        let whole = self.whole.filter(|(_, levels)| level + levels <= MAX_DRAWN_DEPTH);
+        whole
+            .map(|(copies, levels)| DrawnCount { copies, levels: Some(levels) })
+            .or_else(|| self.cut_short.get(&level).map(|&copies| DrawnCount { copies, levels: None }))
+    }
+
+    /// Keeps the `count` made at `level`.
+    fn keep(&mut self, level: usize, count: DrawnCount) {
+        self.counting = false;
+        if let Some(levels) = count.levels {
+            self.whole = Some((count.copies, levels));
+        } else {
+            self.cut_short.insert(level, count.copies);
+        }
+    }
 }
 
 /// The tile costs of unmounted files, shared by all placements.
@@ -181,9 +215,9 @@ struct ClipCopies<'a, 'tiles> {
     /// The copies in the art of each symbol, opacity mask and placed file looked into, by its name, address
     /// or key and whether clipping paths outside placed files count there. The masks are held so that no
     /// other takes their address.
-    symbols: HashMap<(&'a str, bool), DrawnCount>,
-    masks: HashMap<(*const Node, bool), (Arc<Node>, DrawnCount)>,
-    files: HashMap<String, DrawnCount>,
+    symbols: HashMap<(&'a str, bool), DrawnCounts>,
+    masks: HashMap<(*const Node, bool), (Arc<Node>, DrawnCounts)>,
+    files: HashMap<String, DrawnCounts>,
     /// The patterns found so far and the tiles still to count.
     patterns: HashSet<(&'a str, bool)>,
     pending_tiles: VecDeque<PendingTile<'a>>,
@@ -196,6 +230,8 @@ struct ClipCopies<'a, 'tiles> {
     files_around: usize,
     /// How deep the art looked into draws, the art around `d` included.
     level: usize,
+    /// The deepest level that the art being counted draws at, and whether the depth limit left some of it out.
+    deepest: usize,
     cut_short: bool,
 }
 
@@ -224,6 +260,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             layers: None,
             files_around,
             level,
+            deepest: level,
             cut_short: false,
         }
     }
@@ -276,20 +313,25 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         sum
     }
 
-    /// Reuses a count if a shallower walk would find nothing the depth limit skipped.
+    /// The copies of a `count` known at this level ([`DrawnCounts::at`]), noting how deep its art draws.
     fn reuse(&mut self, count: Option<DrawnCount>) -> Option<usize> {
-        let count = count.filter(|c| !c.cut_short || self.level >= c.level)?;
-        self.cut_short |= count.cut_short;
+        let count = count?;
+        match count.levels {
+            Some(levels) => self.deepest = self.deepest.max(self.level + levels),
+            None => self.cut_short = true,
+        }
         Some(count.copies)
     }
 
-    /// Records whether this walk reached the depth limit, including through cached art.
+    /// Counts what `draw` draws at this level, with how deep it draws, through cached art too.
     fn count(&mut self, draw: impl FnOnce(&mut Self) -> usize) -> DrawnCount {
-        let previous = std::mem::take(&mut self.cut_short);
+        let deepest = std::mem::replace(&mut self.deepest, self.level);
+        let cut_short = std::mem::take(&mut self.cut_short);
         let copies = super::with_blend(false, || draw(self));
-        let count = DrawnCount { copies, level: self.level, cut_short: self.cut_short };
-        self.cut_short |= previous;
-        count
+        let levels = if self.cut_short { None } else { Some(self.deepest - self.level) };
+        self.deepest = self.deepest.max(deepest);
+        self.cut_short |= cut_short;
+        DrawnCount { copies, levels }
     }
 
     fn sum<'n>(&mut self, art: impl IntoIterator<Item = &'n Arc<Node>>, own: bool) -> usize {
@@ -320,6 +362,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             return 0;
         }
         self.level += 1;
+        self.deepest = self.deepest.max(self.level);
         let copies = self.shown_here(n, own);
         self.level -= 1;
         copies
@@ -366,7 +409,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
     }
 
     /// Counts each drawn Repeat source at every placement and the clipping boundary's mask once.
-    fn written_repeat_members(&mut self, n: &Node, r: &vectorcraft_doc::RepeatSpec, own: bool) -> Option<usize> {
+    fn written_repeat_members(&mut self, n: &Node, r: &RepeatSpec, own: bool) -> Option<usize> {
         let doc = Some(self.d);
         let members = super::for_members(n, || {
             if let Some(placed) = r.selected_source_counts(doc) {
@@ -402,25 +445,25 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         let masks = self.written.is_none_or(|masks| self.layers.map_or(masks, |l| l.masks));
         let Some(mask) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) else { return 0 };
         let key = (Arc::as_ptr(&mask.art), own);
-        if let Some(copies) = self.reuse(self.masks.get(&key).map(|(_, count)| *count)) {
+        if let Some(copies) = self.reuse(self.masks.get(&key).and_then(|(_, counts)| counts.at(self.level))) {
             return copies;
         }
-        self.masks.insert(key, (mask.art.clone(), DrawnCount::default()));
+        let held = || (mask.art.clone(), DrawnCounts::default());
+        self.masks.entry(key).or_insert_with(held).1.counting = true;
         let count = self.count(|this| this.shown(&mask.art, own));
-        self.masks.insert(key, (mask.art.clone(), count));
+        self.masks.entry(key).or_insert_with(held).1.keep(self.level, count);
         count.copies
     }
 
     fn symbol(&mut self, name: &str, own: bool) -> usize {
         let Some((&name, &art)) = self.art.get_key_value(name) else { return 0 };
         let key = (name, own);
-        if let Some(copies) = self.reuse(self.symbols.get(&key).copied()) {
+        if let Some(copies) = self.reuse(self.symbols.get(&key).and_then(|counts| counts.at(self.level))) {
             return copies;
         }
-        // Art that shows itself counts as nothing there.
-        self.symbols.insert(key, DrawnCount::default());
+        self.symbols.entry(key).or_default().counting = true;
         let count = self.count(|this| this.shown(art, own));
-        self.symbols.insert(key, count);
+        self.symbols.entry(key).or_default().keep(self.level, count);
         count.copies
     }
 
@@ -429,12 +472,12 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         if self.written.is_some() && self.d.mounted_placement(p).is_some_and(|read| p.art_xf(read.frame).is_none()) {
             return 0;
         }
-        if let Some(copies) = self.reuse(self.files.get(&p.key).copied()) {
+        if let Some(copies) = self.reuse(self.files.get(&p.key).and_then(|counts| counts.at(self.level))) {
             return copies;
         }
-        self.files.insert(p.key.clone(), DrawnCount::default());
+        self.files.entry(p.key.clone()).or_default().counting = true;
         let count = self.count(|this| this.file_art(p));
-        self.files.insert(p.key.clone(), count);
+        self.files.entry(p.key.clone()).or_default().keep(self.level, count);
         count.copies
     }
 
@@ -453,25 +496,58 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         let sum = nested.shown(read.shown_art(), true);
         let copies = nested.with_tiles(sum, Some(&read.doc));
         self.cut_short |= nested.cut_short;
+        self.deepest = self.deepest.max(nested.deepest);
         copies
     }
 }
 
 /// Counts objects in `n`, including copies from effects on objects, fills and strokes, and from Repeats.
-/// Records whether the outline uses a copying effect.
+/// A Repeat counts itself for each instance, each source where a placement draws it, and the boundary that
+/// clips it once, all again for each copy that the distortion of the boundary makes. Records whether the outline uses a copying effect.
 fn objects_drawn(d: &Document, n: &Node, copying: &mut bool) -> usize {
     let copies = n.appearance.items.iter().map(|item| geometry_copies(item_effects(item)) - 1);
     let rows = copies.fold(1, usize::saturating_add);
     let own = geometry_copies(&n.appearance.effects);
     *copying |= rows > 1 || own > 1;
+    if let NodeKind::Repeat(r) = &n.kind {
+        return repeat_objects_drawn(d, r, rows, copying).saturating_mul(own);
+    }
     let count = |sum: usize, c: &Arc<Node>| sum.saturating_add(objects_drawn(d, c, copying));
     let members = if vectorcraft_doc::live::is_live(n) {
         n.children().into_iter().flatten().fold(rows, count)
     } else {
         crate::clip_members(n).map(|(_, c)| c).fold(rows, count)
     };
-    let repeated = if let NodeKind::Repeat(r) = &n.kind { r.instances(Some(d)) } else { 1 };
-    members.saturating_mul(repeated).saturating_mul(own)
+    members.saturating_mul(own)
+}
+
+/// [`objects_drawn`] for Repeat `r`, which counts as `rows` objects itself, without the copies that its own
+/// effects make.
+fn repeat_objects_drawn(d: &Document, r: &RepeatSpec, rows: usize, copying: &mut bool) -> usize {
+    let doc = Some(d);
+    let instances = r.instances(doc);
+    if instances == 0 {
+        return 0;
+    }
+    let sources = if let Some(placed) = r.selected_source_counts(doc) {
+        placed.into_iter().fold(0, |sum: usize, (source, count)| sum.saturating_add(objects_drawn(d, source, copying).saturating_mul(count)))
+    } else {
+        let art = r.drawn_art(doc);
+        art.iter().fold(0, |sum: usize, source| sum.saturating_add(objects_drawn(d, source, copying))).saturating_mul(instances)
+    };
+    // The boundary clips as one path without its own appearance.
+    let boundary = usize::from(super::clipping_boundary(r).is_some());
+    let distortion = geometry_copies(boundary_distortion(r));
+    *copying |= distortion > 1;
+    rows.saturating_mul(instances).saturating_add(sources).saturating_add(boundary).saturating_mul(distortion)
+}
+
+/// The effects of the boundary that distort all the copies of Repeat `r` as one group.
+fn boundary_distortion(r: &RepeatSpec) -> &[Effect] {
+    match &r.kind {
+        RepeatKind::Repeater(grid) if grid.distorted => grid.boundary_distortion.as_deref().map_or(&[], |distortion| &distortion.effects),
+        _ => &[],
+    }
 }
 
 /// The objects looked into so far, each by its address and whether it is part of a clipping path, with
@@ -514,8 +590,17 @@ impl Clips {
 
     fn make(&mut self, n: &Node, clipping: bool) -> Option<Node> {
         let mut out = None;
+        let plain = |effects: &mut Vec<Effect>| effects.retain(|e| !geometry_makes_copies(from_ref(e)));
+        // A Repeater keeps the distortion of its boundary apart from the boundary.
+        if clipping
+            && matches!(&n.kind, NodeKind::Repeat(r) if geometry_makes_copies(boundary_distortion(r)))
+            && let NodeKind::Repeat(r) = &mut out.get_or_insert_with(|| n.clone()).kind
+            && let RepeatKind::Repeater(grid) = &mut r.kind
+            && let Some(distortion) = &mut grid.boundary_distortion
+        {
+            plain(&mut distortion.effects);
+        }
         if clipping && makes_copies(n) {
-            let plain = |effects: &mut Vec<Effect>| effects.retain(|e| !geometry_makes_copies(from_ref(e)));
             let appearance = &mut out.get_or_insert_with(|| n.clone()).appearance;
             plain(&mut appearance.effects);
             appearance.items.iter_mut().for_each(|item| plain(item.effects_mut()));
