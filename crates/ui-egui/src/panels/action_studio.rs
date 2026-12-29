@@ -1555,7 +1555,9 @@ pub(crate) fn advance_playback(app: &mut VectorcraftApp, ctx: &egui::Context, no
     }
     let id = playing.entries[playing.next];
     playing.next += 1;
-    if let Err(e) = app.run("actionStudio.play", json!({ "id": id })) {
+    // An entry can write a file at its recorded path: a name that an open dialog holds stays noted as free.
+    let played = vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.run("actionStudio.play", json!({ "id": id })));
+    if let Err(e) = played {
         app.status(e);
         queue_played(app, playing.next - 1);
         return;

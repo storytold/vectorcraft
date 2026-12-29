@@ -2004,3 +2004,39 @@ fn flat_colors_and_stroke_slices_of_every_ink_warn_in_pdf_a_when_converted_to_rg
         assert_eq!(count(&r, PDFA_KNOCKS_OUT), 1, "slices: {slices}: {:?}", r.warnings);
     }
 }
+
+/// In a PDF/X-4 file, where grays are black ink, a gray piece of a mesh in all four process inks sets their
+/// plates too: as black ink alone it would keep the inks below it, which the mesh knocks out.
+#[test]
+fn the_gray_pieces_of_a_see_through_mesh_set_every_plate_in_pdf_x_4() {
+    let rich = Paint::solid(Color::Cmyk { c: 0.4, m: 0.3, y: 0.2, k: 0.9 });
+    let d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &rich, 0.5), |st| st.overprint = true);
+    let mut opts = PdfOptions { created: Some(0), ..options() };
+    opts.settings.standard = Standard::PdfX4;
+    opts.settings.compatibility = Standard::PdfX4.version();
+    let pdf = text(&export_with_report(&d, &opts).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
+    // Grays alone in an RGB document stay gray, which sets every plate: black ink would show lighter.
+    let mut d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &Paint::solid(Color::gray(0.3)), 0.5), |st| st.overprint = true);
+    d.color_mode = ColorMode::Rgb;
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+}
+
+/// A 0% gray shape in the brush art of an overprinting stroke knocks out in PDF/X-4 too with Discard White
+/// Overprint on: it is not written as black ink, which would keep the inks below it.
+#[test]
+fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
+    for discard in [true, false] {
+        let mut d = brushed(square(0.0, 10.0, Paint::solid(Color::gray(0.0))), |st| st.overprint = true);
+        d.setup.discard_white_overprint = discard;
+        let mut opts = PdfOptions { created: Some(0), ..options() };
+        opts.settings.standard = Standard::PdfX4;
+        opts.settings.compatibility = Standard::PdfX4.version();
+        let pdf = text(&export_with_report(&d, &opts).unwrap());
+        assert!(pdf.contains("/OP true"), "{pdf}");
+        let written = |op: &str| pdf.contains(&format!(" {op} "));
+        assert_eq!((written("1 scn"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+    }
+}

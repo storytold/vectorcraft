@@ -66,7 +66,7 @@ pub(crate) use nodes::{
 pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, COVERED_SPOTS_SHOW, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
-pub(crate) use writer::{Sheet, Writer};
+pub(crate) use writer::{Sheet, Writer, luminosity_mask_groups, mask_art};
 
 /// Layout against the document's current inline symbol dimensions.
 pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
