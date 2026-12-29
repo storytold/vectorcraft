@@ -8,7 +8,8 @@ use vectorcraft_engine::Prefs;
 pub(crate) use vectorcraft_engine::cmd::prefscmds::CONSTRUCTION_ANGLES as ANGLE_SETS;
 use vectorcraft_ui_dialogs::menus::smart_guides::tip;
 pub(crate) use vectorcraft_ui_dialogs::menus::smart_guides::{
-    ANGLE_TICKS, ANGLES, CONSTRUCTION, Group, GuideOption, LEVEL_GUIDES, OPTIONS, idle_reason, option,
+    ANGLE_TICKS, ANGLES, CONSTRUCTION, Group, GuideOption, LEVEL_GUIDES, OPTIONS, SHIFT_STEP, STEP_CHOICES, STEPS, StepOption, TICK_STEP,
+    idle_reason, option, step,
 };
 
 use super::{Node, Sep, Value, VectorcraftApp, c, cp, heading, json, sub};
@@ -41,12 +42,17 @@ pub(crate) fn angles_tip(guides: bool) -> String {
     tip(ANGLES, ANGLES_KEY, guides)
 }
 
-/// Why the rows of [`ANGLES`] are dimmed, in English: Construction Guides is off.
+/// Why the rows of command `id` are dimmed, in English: Construction Guides is off for [`ANGLES`], or Angle Ticks While
+/// Rotating for [`TICK_STEP`].
 pub(crate) fn off_reason(prefs: &Prefs, id: &str) -> Option<&'static str> {
-    (id == ANGLES && !prefs.construction_guides).then_some("turn on Construction Guides first")
+    match id {
+        ANGLES if !prefs.construction_guides => Some("turn on Construction Guides first"),
+        TICK_STEP if !prefs.rotation_angle_ticks => Some("turn on Angle Ticks While Rotating first"),
+        _ => None,
+    }
 }
 
-/// Whether the submenu with the rows `children` is the one of [`ANGLES`] and its rows are dimmed ([`off_reason`]).
+/// Whether the submenu with the rows `children` is one whose rows are dimmed ([`off_reason`]).
 pub(super) fn dims_submenu(prefs: &Prefs, children: &[Node]) -> bool {
     matches!(children.first(), Some(Node::Item(it)) if off_reason(prefs, &it.command.id).is_some())
 }
@@ -65,6 +71,21 @@ pub(crate) fn states(prefs: &Prefs) -> States {
     std::array::from_fn(|i| OPTIONS[i].is_on(prefs))
 }
 
+/// The steps of [`STEPS`] in use, in their order, in degrees.
+pub(crate) fn steps(prefs: &Prefs) -> [f64; 2] {
+    std::array::from_fn(|i| STEPS[i].step(prefs))
+}
+
+/// The option of [`STEPS`] whose submenu comes right under the row of option `id`: the ticks' step under Angle Ticks While
+/// Rotating, and Shift's, which needs no guides, under the last row of the Angles section.
+pub(crate) fn step_under(id: &str) -> Option<&'static StepOption> {
+    if id == ANGLE_TICKS.id {
+        return step(TICK_STEP);
+    }
+    let last = OPTIONS.iter().rfind(|option| option.group == Group::Angles)?;
+    step(SHIFT_STEP).filter(|_| id == last.id)
+}
+
 /// The options of `group`, each with its place in [`OPTIONS`] and [`States`].
 pub(crate) fn of_group(group: Group) -> impl Iterator<Item = (usize, &'static GuideOption)> {
     OPTIONS.iter().enumerate().filter(move |(_, option)| option.group == group)
@@ -75,8 +96,14 @@ pub(crate) fn icon(id: &str) -> Option<IconId> {
     crate::custom_toolbars::items::icon(id, crate::icons::ToolIcons::Current).map(IconId::new)
 }
 
-/// The rows of View › Smart Guides: the switch, the sections, with the angles under Construction Guides, and the way to
-/// the Preferences page.
+/// The submenu of `step`: the ready steps, then the row that asks for another.
+fn step_menu(step: &StepOption) -> Node {
+    let ready = STEP_CHOICES.iter().map(|(label, degrees)| cp(label, step.id, json!({ "angle": degrees })));
+    sub(step.label, ready.chain([Sep, c(step.other, step.id)]).collect())
+}
+
+/// The rows of View › Smart Guides: the switch, the sections, with the angles under Construction Guides and the rotation
+/// steps ([`step_under`]), and the way to the Preferences page.
 pub(super) fn menu_items() -> Vec<Node> {
     let mut items = vec![c("Smart Guides", SMART_GUIDES)];
     for (group, title) in SECTIONS {
@@ -87,6 +114,7 @@ pub(super) fn menu_items() -> Vec<Node> {
                 let sets = ANGLE_SETS.iter().map(|(set, label)| cp(label, ANGLES, json!({ "angles": set })));
                 items.push(sub(ANGLES_LABEL, sets.collect()));
             }
+            items.extend(step_under(option.id).map(step_menu));
         }
     }
     items.extend([Sep, c(PREFERENCES_LABEL, PREFERENCES)]);
@@ -130,6 +158,45 @@ pub(super) fn run_angles(app: &mut VectorcraftApp, params: &Value) -> Result<Val
 /// Whether the row of [`ANGLES`] with `params` names the set in use.
 pub(super) fn is_angle_set(prefs: &Prefs, params: &Value) -> bool {
     params.get("angles").and_then(Value::as_str) == Some(ANGLE_SETS[angle_set(prefs)].0)
+}
+
+/// Sets `step` to `angle` degrees, or with no parameters reads it. Returns the step in use. The options that use it stay
+/// as they are, and a refused call changes nothing.
+pub(super) fn run_step(app: &mut VectorcraftApp, step: &StepOption, params: &Value) -> Result<Value, String> {
+    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
+        let angle = params
+            .as_object()
+            .filter(|p| p.len() == 1)
+            .and_then(|p| p.get("angle"))
+            .filter(|angle| angle.is_number())
+            .ok_or_else(|| format!("{} takes only `angle`, a number of degrees", step.id))?;
+        app.run("prefs.set", json!({"key": step.key, "value": angle}))?;
+        crate::prefs_dialog::snapshot(app);
+    }
+    Ok(json!({"angle": step.step(&app.session.prefs)}))
+}
+
+/// Whether a row of `step` with `params` names the step in use. An `angle` that is not a number names no step, and
+/// [`run_step`] refuses it.
+pub(super) fn is_step(prefs: &Prefs, step: &StepOption, params: &Value) -> bool {
+    // test-lint: allow ignored-type this only marks the row, and `run_step` refuses an angle of another type
+    params.get("angle").and_then(Value::as_f64).is_some_and(|angle| same_step(angle, step.step(prefs)))
+}
+
+/// Whether two steps are the same one, but for rounding.
+pub(crate) fn same_step(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+/// The parameters of the dialog (`ui.paramDialog`) that asks for the values of command `id`, opened on the ones in use;
+/// `None` for a command that is not [`ANGLES`] or one of [`STEPS`].
+pub(crate) fn dialog(prefs: &Prefs, id: &str) -> Option<Value> {
+    let (label, params) = match step(id) {
+        Some(step) => (step.label, json!({"angle": step.step(prefs)})),
+        None if id == ANGLES => (ANGLES_LABEL, json!({"angles": ANGLE_SETS[angle_set(prefs)].0})),
+        None => return None,
+    };
+    Some(json!({"command": id, "label": label, "params": params}))
 }
 
 /// Opens Preferences at Smart Guides.
