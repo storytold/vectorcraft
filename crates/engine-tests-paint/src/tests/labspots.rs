@@ -120,9 +120,12 @@ fn spot_colors_options_switch_lab_spots_between_lab_and_cmyk() {
 fn saved_libraries_hold_a_lab_spot_as_the_spot_colors_option_shows_it() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut s, _) = lab_ink();
-    let cmyk = cmyk_of(LAB);
-    assert_ne!(LAB.to_rgba8(1.0), cmyk.to_rgba8(1.0), "the two show different colors");
-    for (use_lab, shown) in [(true, LAB), (false, cmyk)] {
+    // A green that the working CMYK space can't hold.
+    const GREEN: Color = Color::Lab { l: 87.0, a: -86.0, b: 83.0 };
+    run(&mut s, "swatch.edit", json!({"name": "Lab Ink", "color": {"l": 87, "a": -86, "b": 83}}));
+    let cmyk = cmyk_of(GREEN);
+    assert_ne!(GREEN.to_rgba8(1.0), cmyk.to_rgba8(1.0), "the two show different colors");
+    for (use_lab, shown) in [(true, GREEN), (false, cmyk)] {
         run(&mut s, "swatch.spotOptions", json!({ "useLab": use_lab }));
         let save = |s: &mut Session, format: &str| {
             let r = run(s, "swatch.library.save", json!({"format": format, "names": ["Lab Ink"]}));
@@ -131,7 +134,7 @@ fn saved_libraries_hold_a_lab_spot_as_the_spot_colors_option_shows_it() {
         let [r, g, b, _] = shown.to_rgba8(1.0);
         let css = save(&mut s, "css");
         assert!(css.contains(&format!("  --lab-ink: #{r:02x}{g:02x}{b:02x};")), "Lab values {use_lab}: {css}");
-        for (format, want) in [("gpl", Color::rgb8(r, g, b)), ("vcswatches", LAB)] {
+        for (format, want) in [("gpl", Color::rgb8(r, g, b)), ("vcswatches", GREEN)] {
             let lib = vectorcraft_color::palette_io::read(&save(&mut s, format), "Saved").unwrap();
             let got = lib.swatch("Lab Ink").unwrap().paint.color().unwrap();
             assert_eq!((got.model(), got.to_rgba8(1.0)), (want.model(), want.to_rgba8(1.0)), "{format}, Lab values {use_lab}");
@@ -142,7 +145,7 @@ fn saved_libraries_hold_a_lab_spot_as_the_spot_colors_option_shows_it() {
         let ink = lib.swatch("Lab Ink").unwrap();
         assert!(ink.spot, "ASE, Lab values {use_lab}");
         let got = ink.paint.color().unwrap();
-        let (Color::Lab { l, a, b }, Color::Lab { l: want_l, a: want_a, b: want_b }) = (got, LAB) else {
+        let (Color::Lab { l, a, b }, Color::Lab { l: want_l, a: want_a, b: want_b }) = (got, GREEN) else {
             panic!("ASE, Lab values {use_lab}: {got:?}");
         };
         assert!([l - want_l, a - want_a, b - want_b].iter().all(|delta| delta.abs() < 0.01), "ASE, Lab values {use_lab}: {got:?}");
