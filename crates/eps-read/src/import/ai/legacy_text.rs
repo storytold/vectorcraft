@@ -876,6 +876,35 @@ impl Default for TypeState {
 }
 
 impl TypeState {
+    /// The state that the reader of a definition in this file starts with: the file's encodings, font
+    /// names and CMaps and what is counted toward its limits, lent until [`Self::take_back`], and the
+    /// default type attributes. The attributes of this state stay as they are.
+    pub(super) fn lend(&mut self) -> Self {
+        let mut lent = Self { own_file: self.own_file, ..Self::default() };
+        lent.swap_file_tables(self);
+        lent.totals = self.totals;
+        lent
+    }
+
+    /// Take back from `lent` what [`Self::lend`] lent it, with the fonts and encodings it added and
+    /// the characters it read.
+    pub(super) fn take_back(&mut self, lent: &mut Self) {
+        self.swap_file_tables(lent);
+        self.totals = lent.totals;
+    }
+
+    /// Swap what holds for all the type of a file with `other`: the encodings, the font names, the CMaps
+    /// and the count of characters.
+    fn swap_file_tables(&mut self, other: &mut Self) {
+        use std::mem::swap;
+        swap(&mut self.encoding, &mut other.encoding);
+        swap(&mut self.fonts, &mut other.fonts);
+        swap(&mut self.font_encodings, &mut other.font_encodings);
+        swap(&mut self.paired_fonts, &mut other.paired_fonts);
+        swap(&mut self.cmaps, &mut other.cmaps);
+        swap(&mut self.chars, &mut other.chars);
+    }
+
     /// Older files VectorCraft wrote hold no vertical type. In those files, `Tv` marks whether
     /// Roman characters stand upright.
     fn set_direction(&mut self, on: bool) {
@@ -1161,10 +1190,10 @@ impl Reader<'_> {
         self.text.as_ref().is_some_and(|t| t.in_path)
     }
 
-    /// `type To`: a text object begins.
+    /// `type To`: a text object begins. Art with type isn't read as a brush's.
     pub(super) fn begin_text(&mut self, vals: &[V], hidden: bool) {
         self.end_path_quietly();
-        if self.pattern.is_some() {
+        if self.in_brush_art {
             self.unreadable("type in a pattern", false);
         }
         let kind = nums::<1>(vals).map_or(0, |[k]| k as i64);
@@ -1570,6 +1599,7 @@ impl Reader<'_> {
 
     /// Characters in the current style and paint (`overflow`: read by `TX`).
     fn add_chars(&mut self, overflow: bool, decoded: String) {
+        self.no_cut_type_in_tile(&decoded);
         let st = &mut self.type_state;
         let Some(t) = self.text.as_mut() else { return };
         if decoded.is_empty() {
@@ -1743,8 +1773,8 @@ impl Reader<'_> {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
         // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
-        // what shows.
-        if !(t.hidden || hidden) || self.in_mask() {
+        // what shows, and a pattern's art is written on them.
+        if !(t.hidden || hidden) || self.in_mask() || self.pattern.is_some() {
             let line_breaking = self.type_state.line_breaking
                 && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
@@ -1817,6 +1847,7 @@ impl Reader<'_> {
             self.warn(STYLES_LEFT_OUT);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
+        self.no_linked_type_in_tile(frames.len() > 1 || areas_left_out);
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames
         // of linked areas are one mask: they become one clipping path when the container around them
         // closes ([`Reader::group_linked_type`]). The art of opacity masks, symbols and patterns is
@@ -1865,6 +1896,23 @@ impl Reader<'_> {
             self.doc.text_threads.push(frames);
         }
         Ok(())
+    }
+
+    /// Mark a pattern's tile as not read when a text object just read in it has `linked` areas: their
+    /// frames would be threaded, and type in a tile has no threads.
+    fn no_linked_type_in_tile(&mut self, linked: bool) {
+        if linked && self.pattern.is_some() {
+            self.unreadable("type in a pattern", false);
+        }
+    }
+
+    /// Mark a pattern's tile as not read when the characters `decoded` of its type are more than the file
+    /// may still have ([`MAX_CHARS`]): the tile would repeat a part of its type.
+    fn no_cut_type_in_tile(&mut self, decoded: &str) {
+        let room = MAX_CHARS.saturating_sub(self.type_state.chars);
+        if self.pattern.is_some() && self.text.is_some() && decoded.chars().count() > room {
+            self.unreadable("type in a pattern", false);
+        }
     }
 
     /// The frames after the first of the threaded text object just read, whose first frame is the last
@@ -1961,6 +2009,33 @@ mod tests {
     /// The runs of [`MIXED`] with its block marked, and without.
     fn mixed_runs() -> (Marks, Marks) {
         (vec![("A".into(), false), ("1".into(), true), ("B".into(), false)], vec![("A1B".into(), false)])
+    }
+
+    /// The reader of a definition has the file's font names and goes on from its count of characters,
+    /// with the default attributes. Both come back with what it added, and the file's attributes stay.
+    #[test]
+    fn a_definition_borrows_the_fonts_and_the_count_of_characters() {
+        let mut file = TypeState { chars: 5, render: 1, ..TypeState::default() };
+        file.font_names("_A", "Arial");
+        let mut lent = file.lend();
+        assert_eq!((lent.chars, lent.fonts.len(), lent.render), (5, 1, 0));
+        lent.chars = 9;
+        lent.font_names("_B", "Courier");
+        file.take_back(&mut lent);
+        assert_eq!((file.chars, file.fonts.len(), file.render), (9, 2, 1));
+    }
+
+    /// A tile whose type has more characters than the file may still have isn't read.
+    #[test]
+    fn a_tile_whose_type_would_be_cut_is_not_read() {
+        for (left, unread) in [(2, 0), (1, 1)] {
+            let mut reader = Reader::new(b"");
+            reader.pattern = Some(super::super::types::PatternHead::default());
+            reader.type_state.chars = MAX_CHARS - left;
+            reader.begin_text(&[V::Num(0.0)], false);
+            reader.add_chars(false, "Hi".to_string());
+            assert_eq!(reader.unsupported.len(), unread, "room for {left}");
+        }
     }
 
     /// The most horizontal blocks marked in a file counts those of all its text objects.

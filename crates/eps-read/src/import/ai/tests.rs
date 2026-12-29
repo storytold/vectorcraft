@@ -2492,6 +2492,96 @@ fn type_in_a_pattern_is_kept_as_a_slot_for_its_story() {
     }
 }
 
+/// The definition of the pattern Words with a tile of 100 points and the operators `art` in it.
+fn operator_tile(art: &str) -> String {
+    format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 100 100\n{art}E\n%AI3_EndPattern\n")
+}
+
+/// Type in the legacy format (`To` … `TO`) in a pattern's tile and in a symbol is a text object where
+/// its matrix puts it. Its characters are decoded by the encodings the file defines before it, which
+/// also hold for the type of the layers after it. The tile is read in both forms of a definition.
+#[test]
+fn legacy_type_in_a_pattern_or_a_symbol_is_text_in_the_encodings_of_the_file() {
+    let encodings = "[39/quoteright\nTE\n%AI3_BeginEncoding: _Helvetica Helvetica\n[ 113/eacute\n/_Helvetica/Helvetica 0 0 1 TZ\n\
+                     %AI3_EndEncoding AdobeType\n";
+    let type_ = point_type("", "it's q");
+    let version_7 = format!(
+        "%AI3_BeginPattern: (Words)\n(Words) 0 0 100 100 [\n%AI3_Tile\n(0 O 0 R 0 g) @\n({}) &\n] E\n%AI3_EndPattern\n",
+        type_.replace('\n', "\r")
+    );
+    let read_with = |definition: &str| {
+        let setup = format!("%%BeginSetup\n{encodings}{definition}%%EndSetup");
+        let file = stream(&layer(&type_)).replacen("%%BeginSetup\n%%EndSetup", &setup, 1);
+        read(file.as_bytes()).unwrap()
+    };
+    let words = |t: &vectorcraft_doc::TextObject| t.plain_text();
+    for definition in [operator_tile(&type_), operator_tile(&on_hidden_lines(&type_)), version_7] {
+        let r = read_with(&definition);
+        let pattern = r.doc.pattern("Words").unwrap_or_else(|| panic!("{definition}: {:?}", r.warnings));
+        let [node] = pattern.art.as_slice() else { panic!("{definition}: {:?}", pattern.art) };
+        let NodeKind::Text(t) = &node.kind else { panic!("{definition}: {node:?}") };
+        assert_eq!(words(t), "it’s é", "{definition}");
+        assert!(same_matrix(t.xf, Affine::translate((10.0, -50.0))), "{definition}: {:?}", t.xf);
+        assert_eq!(art_texts(&r.doc).iter().map(words).collect::<Vec<_>>(), ["it’s é"], "{definition}");
+    }
+    let r = read_with(&symbols(&symbol("Sign", &type_, 5)));
+    let [sign] = r.doc.symbols.as_slice() else { panic!("{:?} {:?}", r.doc.symbols, r.warnings) };
+    let mut found = vec![];
+    sign.art.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            found.push(words(t));
+        }
+    });
+    assert_eq!(found, ["it’s é"]);
+}
+
+/// Each layer of a version 7 definition starts with the default type attributes, as it starts with the
+/// definition's paint.
+#[test]
+fn legacy_type_attributes_end_with_their_pattern_layer() {
+    let tile_layer = |type_: String| format!("(0 O 0 R 0 g) @\n({}) &\n", type_.replace('\n', "\r"));
+    let layers = tile_layer(point_type("200 Tt", "A")) + &tile_layer(point_type("", "B"));
+    let definition = format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 100 100 [\n{layers}] E\n%AI3_EndPattern\n");
+    let r = read_ok(&format!("{definition}{}", layer("")));
+    let words = r.doc.pattern("Words").expect("the pattern");
+    let mut tracked = vec![];
+    for n in &words.art {
+        let NodeKind::Text(t) = &n.kind else { panic!("{n:?}") };
+        tracked.push((t.plain_text(), t.runs[0].style.tracking));
+    }
+    assert_eq!(tracked, [("A".to_string(), 200.0), ("B".to_string(), 0.0)]);
+}
+
+/// A setting of the type in a tile that isn't kept gives its note on `%_` lines too, where a
+/// definition has its art.
+#[test]
+fn a_setting_left_out_of_type_in_a_tile_is_noted_on_both_kinds_of_lines() {
+    let type_ = point_type("0 1 120 150 Xu", "a");
+    let [plain, commented] = [type_.clone(), on_hidden_lines(&type_)].map(|art| {
+        let r = read_ok(&format!("{}{}", operator_tile(&art), layer("")));
+        assert_eq!(r.doc.patterns.len(), 1, "{art}");
+        r.warnings
+    });
+    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(commented, plain);
+}
+
+/// A tile whose legacy type has linked areas, or whose text object doesn't end, isn't read.
+#[test]
+fn legacy_type_a_tile_cannot_hold_leaves_the_pattern_out() {
+    let areas = |second: &str| {
+        let area = format!("1 0 0 1 10 40 0 Tp\n{}n\nTP\n", rect_path(10.0, 10.0, 60.0, 40.0));
+        format!("1 To\n{area}0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Linked) Tx\n{second}TO\n")
+    };
+    let linked = areas(&format!("1 0 0 1 10 90 0 Tp\n{}n\nTP\n( areas) Tx\n", rect_path(10.0, 50.0, 60.0, 90.0)));
+    let whole = point_type("", "Hi");
+    let unended = whole.strip_suffix("TO\n").unwrap().to_string();
+    for (art, kept) in [(areas(""), 1), (linked, 0), (whole.clone(), 1), (unended, 0)] {
+        let r = read_ok(&format!("{}{}", operator_tile(&art), layer("")));
+        assert_eq!(r.doc.patterns.len(), kept, "{art}");
+    }
+}
+
 /// A pattern whose definition paints with a pattern it doesn't have isn't kept, on `%_` lines or
 /// not: a fill with it is something the file has that isn't read.
 #[test]
