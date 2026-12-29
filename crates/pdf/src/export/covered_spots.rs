@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use vectorcraft_brush::serde_json::Value;
 use vectorcraft_brush::{Brush, BrushKind, Colorization, colorize};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::live::shows_hidden_members;
@@ -190,8 +191,7 @@ impl SpotInks {
     }
 
     /// The inks of the swatches that the settings `params` of an effect name.
-    fn settings(&mut self, doc: &Document, params: &serde_json::Value) -> InkSet {
-        use serde_json::Value;
+    fn settings(&mut self, doc: &Document, params: &Value) -> InkSet {
         let (mut inks, mut rest) = (0, vec![params]);
         while let Some(v) = rest.pop() {
             match v {
