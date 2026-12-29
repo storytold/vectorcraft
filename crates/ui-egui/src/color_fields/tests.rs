@@ -32,8 +32,9 @@ fn app() -> VectorcraftApp {
     app.run("swatch.new", json!({"name": "Ramp", "gradient": ramp})).unwrap();
     for (at, swatch) in [(10, "Warm"), (100, "Ink")] {
         app.run("shape.rectangle", json!({"x": at, "y": at, "width": 60, "height": 60})).unwrap();
-        app.run("paint.setFill", json!({"swatch": swatch})).unwrap();
         app.run("paint.setStroke", json!({"none": true})).unwrap();
+        // Last, so the fill is the active one: a swatch dropped on art paints that.
+        app.run("paint.setFill", json!({"swatch": swatch})).unwrap();
     }
     app
 }
