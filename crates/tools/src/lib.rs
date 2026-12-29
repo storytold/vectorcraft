@@ -484,8 +484,8 @@ pub trait Tool: Send {
     fn pressed_art(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
-    /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
+    /// The anchors of other paths that move with the direct-selected ones and the shapes selected whole when an
+    /// arrow key nudges them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }

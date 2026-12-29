@@ -265,7 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Break Link to Symbol",
             [],
             None,
-            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses → {ids, warning?: art lost the text wrap options of its instance because wrapping text around it would take too much work, warningDetails?: [the warning]}",
+            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses. The own fills and strokes of a group or layer around an instance become paths among its members, so they do not paint the instance's art; where they can't (such as under an effect that reshapes the members), the instance stays, and the command fails when all of them do → {ids, leftLive?: [the instances that stay], warning?: instances stayed, or art lost the text wrap options of its instance because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings}",
             has_selection,
             symbol_break_link
         ),
@@ -301,7 +301,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Symbol",
             [],
             None,
-            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false) → nothing, or {warning, warningDetails: [the warning]} when expanded art lost the text wrap options of its instance because wrapping text around it would take too much work",
+            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false), with the own fills and strokes of a group around one made paths as symbol.breakLink makes them; where they can't be, they paint the art too → nothing, or {warning, warningDetails: [the warnings]} when they do, or when expanded art lost the text wrap options of its instance because wrapping text around it would take too much work",
             has_doc,
             symbol_delete
         ),
