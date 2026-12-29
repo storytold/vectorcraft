@@ -321,16 +321,18 @@ pub(crate) fn with_readable_settings_folder(doc: &vectorcraft_doc::Document) -> 
     std::borrow::Cow::Owned(kept)
 }
 
-/// `doc` as a native file holds it: [`with_readable_settings_folder`] and, unless the file keeps its
-/// linked images whole (`include_linked`), with a preview for each way its objects show a linked image
-/// ([`crate::cmd::links::with_previews_apart`]).
+/// `doc` as a native file holds it: [`with_readable_settings_folder`], the previews of its placed
+/// documents in its color settings ([`crate::cmd::place::document::with_current_previews`]) and, unless
+/// the file keeps its linked images whole (`include_linked`), with a preview for each way its objects
+/// show a linked image ([`crate::cmd::links::with_previews_apart`]).
 pub(super) fn for_native_file(doc: &vectorcraft_doc::Document, include_linked: bool) -> std::borrow::Cow<'_, vectorcraft_doc::Document> {
     use std::borrow::Cow;
+    let previews: fn(&vectorcraft_doc::Document) -> Cow<'_, vectorcraft_doc::Document> =
+        if include_linked { crate::cmd::place::document::with_current_previews } else { crate::cmd::links::with_previews_apart };
     match with_readable_settings_folder(doc) {
-        kept if include_linked => kept,
-        Cow::Borrowed(doc) => crate::cmd::links::with_previews_apart(doc),
+        Cow::Borrowed(doc) => previews(doc),
         Cow::Owned(kept) => {
-            let apart = match crate::cmd::links::with_previews_apart(&kept) {
+            let apart = match previews(&kept) {
                 Cow::Borrowed(_) => None,
                 Cow::Owned(apart) => Some(apart),
             };

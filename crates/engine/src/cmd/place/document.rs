@@ -24,12 +24,16 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
-use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for, unread_links};
+use vectorcraft_doc::placed_document::{
+    MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes_cached, key_for, link_folder, read,
+    saved_preview, unread_links,
+};
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
+use vectorcraft_render::placed_document::{note_preview_colors, preview_shows};
 
 use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
 use super::super::fileio;
@@ -460,6 +464,10 @@ pub(crate) struct Source {
     spot_psd_profile_ids: (Option<u64>, Option<u64>),
     /// [`DocumentArt::editing_data`].
     pub editing_data: bool,
+    /// Whether the preview was made from the file with every file it links to.
+    whole_preview: bool,
+    /// The folder its relative links start in.
+    folder: String,
 }
 
 impl Source {
@@ -476,6 +484,8 @@ impl Source {
             spot_psd_settings: None,
             spot_psd_profile_ids: (None, None),
             editing_data: false,
+            whole_preview: false,
+            folder: link_folder(&p.link.path).to_owned(),
         }
     }
 
@@ -582,6 +592,9 @@ fn read_source(
         if let Some(inks) = &inks {
             note_inks(inks);
         }
+        if let Some(preview) = &source.blob.proxy {
+            note_preview_colors(&source.key, preview, &active);
+        }
         return Ok(source);
     }
     // What the preview shows can depend on more settings than the art: it draws the files placed in
@@ -626,7 +639,22 @@ fn read_source(
             warnings.push(NO_PREVIEW_INKS.into());
         }
         vectorcraft_doc::cancel::check()?;
-        let source = Source { blob, key: placed_key, page_box, frame, warnings, color_mode, spot_psd_settings, spot_psd_profile_ids, editing_data };
+        if let Some(preview) = &blob.proxy {
+            note_preview_colors(&placed_key, preview, &active);
+        }
+        let source = Source {
+            blob,
+            key: placed_key,
+            page_box,
+            frame,
+            warnings,
+            color_mode,
+            spot_psd_settings,
+            spot_psd_profile_ids,
+            editing_data,
+            whole_preview: is_whole(&read, 0, &mut BTreeSet::new()),
+            folder: link_folder(&shown.link.path).to_owned(),
+        };
         Ok((source, unread))
     });
     if let Some(inks) = &inks {
@@ -768,12 +796,165 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
 }
 
 /// `s` stored in `d` (objects showing the same thing share one blob). A file stored without a
-/// preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has.
+/// preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has, and so does a file whose
+/// preview shows other color settings than the active ones, when that of `s` shows these and every
+/// object showing the key links to the same folder as `s`.
 pub(crate) fn store(d: &mut Document, s: &Source) {
     let blob = d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
-    if blob.proxy.is_none() {
+    let Some(old) = &blob.proxy else {
         blob.proxy.clone_from(&s.blob.proxy);
+        return;
+    };
+    let Some(new) = s.blob.proxy.as_ref().filter(|_| s.whole_preview) else { return };
+    let active = cms::active();
+    if preview_shows(&s.key, old, &active) != Some(false) || preview_shows(&s.key, new, &active) != Some(true) {
+        return;
     }
+    let mut other_folder = false;
+    super::super::links::with_brush_art(d).visit_placed(|_, p| {
+        other_folder |= p.key == s.key && link_folder(&p.link.path) != s.folder;
+    });
+    if !other_folder && let Some(blob) = d.images.get_mut(&s.key) {
+        if blob.is_proxy() {
+            *blob = s.blob.clone();
+        } else {
+            blob.proxy = Some(new.clone());
+        }
+    }
+}
+
+/// The previews of `d`'s placed documents of which nothing is known, as in a document just opened,
+/// count as made with the color settings of `d` ([`preview_shows`]).
+pub(crate) fn note_previews(d: &Document) {
+    if d.images.values().all(|blob| blob.proxy.is_none()) {
+        return;
+    }
+    let cms = super::super::colormgmt::doc_cms(d);
+    let stored = super::super::links::with_brush_art(d);
+    let mut seen = BTreeSet::new();
+    stored.visit_placed(|_, p| {
+        if seen.insert(p.key.as_str())
+            && let Some(preview) = d.images.get(&p.key).and_then(saved_preview)
+            && preview_shows(&p.key, preview, &cms).is_none()
+        {
+            note_preview_colors(&p.key, preview, &cms);
+        }
+    });
+}
+
+/// `d` as a file that stores the previews of its placed documents holds it: a preview made with other
+/// color settings than those of `d` ([`preview_shows`]) is made again from the file, when the file's
+/// bytes are at hand, all objects showing it link to one folder, and the caller can read every file
+/// it links to. Those are read when no read of the file is kept in the color settings of `d`.
+pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
+    if d.images.values().all(|blob| blob.proxy.is_none()) {
+        return Cow::Borrowed(d);
+    }
+    let cms = super::super::colormgmt::doc_cms(d);
+    let stored = super::super::links::with_brush_art(d);
+    // By key: the first object that shows the file, or None if the links span folders.
+    let mut placed: BTreeMap<&str, Option<&PlacedDocument>> = BTreeMap::new();
+    stored.visit_placed(|_, p| {
+        placed
+            .entry(p.key.as_str())
+            .and_modify(|first| {
+                if first.is_some_and(|first| link_folder(&first.link.path) != link_folder(&p.link.path)) {
+                    *first = None;
+                }
+            })
+            .or_insert(Some(p));
+    });
+    let mut out: Option<Document> = None;
+    for (key, p) in placed {
+        let Some(p) = p else { continue };
+        let Some(blob) = d.images.get(key) else { continue };
+        if saved_preview(blob).is_none_or(|preview| preview_shows(key, preview, &cms) != Some(false)) {
+            continue;
+        }
+        let Some(preview) = current_preview(p, blob, &cms) else { continue };
+        let blob = if blob.is_proxy() {
+            let mime = if preview.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+            ImageBlob { mime: mime.into(), bytes: preview.clone(), proxy: Some(preview), file_font: Default::default() }
+        } else {
+            ImageBlob { proxy: Some(preview), ..blob.clone() }
+        };
+        out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), blob);
+    }
+    out.map_or(Cow::Borrowed(d), Cow::Owned)
+}
+
+/// Whether `read`, `depth` files deep, shows every file it links to, and so do the files placed in it as
+/// deep as they are drawn. `seen` has the keys of those looked at; more than [`MAX_PLACED_READS`] count
+/// as not whole.
+fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<String>) -> bool {
+    if read.is_stand_in() || unread_links(&read.doc) > 0 {
+        return false;
+    }
+    if depth + 1 >= MAX_DEPTH {
+        return true;
+    }
+    let mut placed = BTreeMap::new();
+    let mut add = |n: &Node| {
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            placed.entry(p.key.clone()).or_insert_with(|| (**p).clone());
+        }
+    };
+    read.art.walk(&mut add);
+    read.doc.visit_placed(|n, _| add(n));
+    placed.into_iter().all(|(key, p)| {
+        if !seen.insert(key) {
+            return true;
+        }
+        let inner = || self::read(&p, &full_bytes_cached(&p, read.doc.images.get(&p.key)?)?);
+        seen.len() <= MAX_PLACED_READS && inner().is_some_and(|inner| is_whole(&inner, depth + 1, seen))
+    })
+}
+
+/// The preview of `p`'s file (`blob`) in the color settings `cms`, made from the bytes at hand and
+/// remembered, so that the next save doesn't draw it again. `None` when it can't be made whole.
+fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) -> Option<Arc<Vec<u8>>> {
+    /// A preview made lately, for the callers that may read the same files.
+    struct Made {
+        key: String,
+        folder: String,
+        caller: u64,
+        colors: ColorsShown,
+        /// The plug-ins, fonts and stroke trimming it was drawn with.
+        drawn_with: [u64; 3],
+        preview: Arc<Vec<u8>>,
+    }
+    /// The most recent one last.
+    static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+    /// The most bytes of previews remembered.
+    const MOST_BYTES: usize = 64 << 20;
+    // Entries are only pushed and removed: a panic while held leaves it whole.
+    let made = || MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let (folder, caller, colors) = (link_folder(&p.link.path), caller_number(), ColorsShown::of(cms));
+    let drawn_with =
+        [vectorcraft_render::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), vectorcraft_doc::stroke_geometry::trim_key()];
+    let is_it = |m: &&Made| m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors && m.drawn_with == drawn_with;
+    if let Some(preview) = made().iter().find(is_it).map(|m| m.preview.clone()) {
+        note_preview_colors(&p.key, &preview, cms);
+        return Some(preview);
+    }
+    let bytes = full_bytes_cached(p, blob)?;
+    let preview = cms::with_active(cms.clone(), || {
+        let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeSet::new()))?;
+        let failed = vectorcraft_render::decode_failures();
+        let preview = preview(&read.doc, &read.art, read.frame)?;
+        let whole = !vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() && !vectorcraft_doc::cancel::is_cancelled();
+        whole.then(|| Arc::new(preview))
+    })?;
+    note_preview_colors(&p.key, &preview, cms);
+    let mut made = made();
+    // One drawn with other plug-ins, fonts or trimming makes room for it.
+    made.retain(|m| !(m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors));
+    made.push(Made { key: p.key.clone(), folder: folder.to_owned(), caller, colors, drawn_with, preview: preview.clone() });
+    while made.iter().map(|m| m.preview.len()).sum::<usize>() > MOST_BYTES {
+        made.remove(0);
+    }
+    Some(preview)
 }
 
 /// A new placed document of `d` showing `s` at 100%, where its art lies in the file.

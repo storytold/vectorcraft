@@ -637,6 +637,109 @@ fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
     }
 }
 
+/// A document that places `card` and is assigned other CMYK profile `cmyk` after that, with the key of
+/// the file, the preview made as it was placed, and the one made in the document's color settings.
+fn placed_before_a_profile(card: &str, cmyk: &str) -> (Session, String, [std::sync::Arc<Vec<u8>>; 2]) {
+    let mut s = session();
+    let id = place(&mut s, card);
+    let key = placed(&s, id).key;
+    let old = s.doc().unwrap().doc.images[&key].proxy.clone().unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cmyk})).unwrap();
+    let bytes = std::fs::read(card).unwrap();
+    let now = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    let source = || cmd::place::document::source(card, &bytes, Some(card), 1, false, vectorcraft_doc::PageBox::Crop, "file.place").unwrap();
+    let new = vectorcraft_color::cms::with_active(now, source).blob.proxy.unwrap();
+    (s, key, [old, new])
+}
+
+/// A save and a recovery copy store the preview of a placed file in the colors its inks have in the
+/// document, also when a profile was assigned after the file was placed. The open document keeps its own.
+#[test]
+fn a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors() {
+    use vectorcraft_color::cms;
+    let dir = Folder::new("placed-saved-colors");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, cmyk) in [cms::DEVICE_CMYK, cms::FOGRA52_CMYK].into_iter().enumerate() {
+        let (mut s, key, [old, new]) = placed_before_a_profile(&card, cmyk);
+        assert!(old != new, "{cmyk}: the inks show in other colors");
+        let stored = cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[&key].proxy.clone().unwrap();
+        assert!(stored == new, "{cmyk}: what a save stores");
+        let host = dir.file(&format!("host-{i}.vectorcraft"));
+        save(&mut s, &host);
+        assert!(s.doc().unwrap().doc.images[&key].proxy.as_ref() == Some(&old), "{cmyk}: the open document's own");
+        let saved = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+        let blob = &saved.images[&key];
+        assert!(blob.is_proxy() && blob.bytes == new, "{cmyk}: the saved file's");
+        seen.insert(blob.bytes.to_vec());
+    }
+    assert_eq!(seen.len(), 2, "a preview for each profile");
+}
+
+/// The preview in an opened file counts as made in the document's color settings, so a save after a
+/// profile is assigned makes it again from the file, though nothing drew the document before.
+#[test]
+fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
+    use vectorcraft_color::cms;
+    let dir = Folder::new("placed-opened-colors");
+    let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
+    card_with_image(&dir, &card, true);
+    let (mut s, key, [_, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
+    save(&mut s, &host);
+    // A preview that was never seen before.
+    let mut d = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+    let mut blob = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(31, 3, RED));
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(key.clone(), blob.clone());
+    write(&host, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    open(&mut s, &host);
+    let stored = |s: &Session| cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[&key].bytes.clone();
+    s.doc().unwrap().doc.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::full_bytes(p, &blob).is_some()));
+    assert!(stored(&s) == blob.bytes, "the document's own color settings");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    let other = stored(&s);
+    assert!(other != blob.bytes && other != new, "another profile");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    assert!(stored(&s) == blob.bytes, "the first profile again");
+}
+
+/// Placing a file again after a profile was assigned gives the document the preview made then.
+#[test]
+fn placing_a_file_again_replaces_a_preview_in_other_colors() {
+    let dir = Folder::new("placed-again-colors");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let (mut s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let id = place(&mut s, &card);
+    assert_eq!(placed(&s, id).key, key, "one file, one key");
+    let blob = &s.doc().unwrap().doc.images[&key];
+    assert!(!blob.is_proxy() && blob.proxy.as_ref() == Some(&new));
+}
+
+#[test]
+fn equal_placed_files_in_different_folders_keep_the_stored_preview() {
+    let dir = Folder::new("placed-colors-first");
+    let other = Folder::new("placed-colors-second");
+    let card = dir.file("card.vectorcraft");
+    let copy = other.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    std::fs::copy(&card, &copy).unwrap();
+    std::fs::copy(dir.file("inks.tif"), other.file("inks.tif")).unwrap();
+
+    let (mut s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let id = place(&mut s, &copy);
+    assert_eq!(placed(&s, id).key, key, "equal files share one key");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.images[&key].proxy.as_ref() == Some(&old), "placing keeps the stored preview");
+    let saved = cmd::links::with_previews_apart(d);
+    assert!(saved.images[&key].proxy.as_ref() == Some(&old), "saving keeps the stored preview");
+}
+
 /// A caller confined to some folders and the person at the keyboard each get reads of their own of a
 /// placed file, in each color settings and whoever placed and drew it first: a linked image outside the
 /// folders shows its stored preview to the confined caller alone.

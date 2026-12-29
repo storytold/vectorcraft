@@ -2284,13 +2284,27 @@ impl ShownInks {
     }
 }
 
-/// `d` as a file that stores only the previews of its linked images holds it. Where linked objects
-/// show one CMYK image both through the document's profile and through the one its file embeds, each
+/// `d` as a file that stores only the previews of its linked images holds it: its placed documents
+/// with previews in its color settings ([`super::place::document::with_current_previews`]), and a
+/// preview for each way its objects show a linked image ([`with_image_previews_apart`]).
+pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
+    let current = match super::place::document::with_current_previews(d) {
+        Cow::Borrowed(d) => return with_image_previews_apart(d),
+        Cow::Owned(current) => current,
+    };
+    let apart = match with_image_previews_apart(&current) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(apart) => Some(apart),
+    };
+    Cow::Owned(apart.unwrap_or(current))
+}
+
+/// `d` with an image for each way its objects show one. Where linked objects show one CMYK image both through the document's profile and through the one its file embeds, each
 /// way of showing it has an image with a preview of its own: the objects that show it through the
 /// embedded profile get a copy of the image, its key with a copy number ([`matches_image_key`]).
 /// An image whose pixels `d` does not have stays as it is, and one whose previews can't both be made,
 /// such as for lack of memory, is stored whole.
-pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
+fn with_image_previews_apart(d: &Document) -> Cow<'_, Document> {
     if d.color_mode == ColorMode::Cmyk || d.images.values().all(|b| b.proxy.is_none()) {
         return Cow::Borrowed(d);
     }
