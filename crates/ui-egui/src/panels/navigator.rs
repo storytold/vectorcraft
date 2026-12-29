@@ -140,6 +140,11 @@ fn nav_key(uid: u64, options: &PanelOptions) -> NavKey {
     NavKey { uid, artboard_only: options.view_artboard_contents_only, solid_dashes: options.solid_dashes }
 }
 
+/// Keeps the pictures of the documents `open`, by uid.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    Thumbnails::<NavKey>::in_context(ctx, "navigator", ThumbnailOptions::new()).retain(ctx, |key| open.contains(&key.uid));
+}
+
 /// The color the view box is drawn in: [`PanelOptions::color`], or Light Red when it is not a color.
 fn proxy_color(options: &PanelOptions) -> ProxyColor {
     ProxyColor::Custom(resolve(&options.color).unwrap_or(VIEW_BOX_RED))
@@ -221,11 +226,11 @@ fn image_options(key: NavKey) -> vectorcraft_render::RenderOptions {
 
 thread_local! {
     /// Renders the pictures on the thread of the lane that makes them.
-    static NAV_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static NAV_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     /// Renders the images with Draw Dashed Lines as Solid Lines on, on the thread that renders
     /// them: each renderer draws every image it makes with one setting, so the art it keeps from
     /// one image is drawn the same way in the next.
-    static SOLID_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static SOLID_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 /// `view` with its centre moved into the region's frame: the framework's document is

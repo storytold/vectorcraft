@@ -5528,6 +5528,91 @@ fn a_newer_job_frees_the_document_of_the_one_waiting() {
     assert!(edits[99].upgrade().is_none(), "nothing keeps its document once it is done");
 }
 
+/// When a document closes, its job that waits and its finished frames are dropped, and those of an open one are kept.
+#[test]
+fn a_closed_documents_job_and_frames_are_dropped() {
+    let (doc, key) = pan_doc();
+    let open = key.doc as u64;
+    let closed = CacheKey { doc: key.doc + 1, ..key.clone() };
+    let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
+
+    assert!(worker.submit(pan_job(&doc, &closed, (0.0, 0.0))));
+    worker.release_closed(&[open]);
+    assert!(worker.pending.is_none() && jobs.try_recv().is_err(), "the closed document's job is gone");
+
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    worker.release_closed(&[open]);
+    assert!(worker.pending.is_some());
+    assert!(matches!(jobs.next(), Ok(crate::render_worker::Work::Release)), "the release goes before the job");
+    let job = jobs.try_recv().expect("the open document's job stays");
+    done.send(finished(&job)).unwrap();
+    worker.forget_closed(&[open]);
+    assert!(worker.poll().is_some(), "the open document's frame stays");
+
+    // A frame that was rendering when its document closed.
+    done.send(finished(&pan_job(&doc, &closed, (0.0, 0.0)))).unwrap();
+    done.fail(closed.clone()).unwrap();
+    worker.forget_closed(&[open]);
+    assert!(worker.poll().is_none() && !worker.failed_in(closed.doc));
+}
+
+/// The worker thread keeps its last frame, with that frame's document, until a document closes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_thread_lets_go_of_a_closed_document() {
+    let (doc, key) = pan_doc();
+    let doc = std::sync::Arc::new((*doc).clone());
+    let snapshot = std::sync::Arc::downgrade(&doc);
+    let (held, holds) = std::sync::mpsc::channel();
+    let watched = snapshot.clone();
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        || 0,
+        move |renderer, kept, job| {
+            held.send((kept.is_some(), watched.strong_count())).unwrap();
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    drop(worker.wait_for_completion().expect("the frame"));
+    assert!(!holds.recv().unwrap().0);
+    drop(doc);
+    assert!(snapshot.strong_count() > 0, "the kept frame holds the document");
+
+    worker.release_closed(&[]);
+    let (other, other_key) = pan_doc();
+    assert!(worker.submit(pan_job(&other, &other_key, (0.0, 0.0))));
+    assert_eq!(holds.recv().unwrap(), (false, 0), "nothing of the closed document is left");
+    drop(worker.wait_for_completion().expect("the second frame"));
+    assert!(worker.forget_closed(&[other_key.doc as u64]), "the thread released its caches");
+    assert!(!worker.forget_closed(&[other_key.doc as u64]), "the release was already reported");
+}
+
+/// Closing a document drops the canvas's frame of it, and closing another one leaves the frame shown.
+#[test]
+fn a_close_drops_the_frame_of_the_closed_document_only() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, _) = isolation_canvas(&ctx);
+    let first = app.session.active().unwrap().uid;
+    app.tick(&ctx);
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    app.tick(&ctx);
+    shapes(&mut app, &ctx);
+    let shown = app.canvas.key.clone().expect("the second document is shown");
+    assert_ne!(shown.doc, first as usize);
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.tick(&ctx);
+    assert_eq!(app.canvas.key, Some(shown), "the first document's close leaves the second one's frame");
+    assert!(app.canvas.texture.is_some());
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.tick(&ctx);
+    let canvas = &app.canvas;
+    assert!(canvas.key.is_none() && canvas.shown.is_none() && canvas.texture.is_none() && canvas.isolation_frame.is_none());
+}
+
 /// A worker that stops frees the document of the job that waits, and one that has stopped keeps no
 /// document: the canvas is told its job was not queued.
 #[test]

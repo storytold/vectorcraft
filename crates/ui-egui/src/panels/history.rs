@@ -286,7 +286,7 @@ fn picture_region(doc: &Document) -> DRect {
 /// them, as exported (template layers and guides left out).
 fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u32>> {
     thread_local! {
-        static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     let region = picture_region(doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);

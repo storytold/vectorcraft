@@ -199,6 +199,7 @@ impl Renderer {
             stats: FrameStats::default(),
             brushes: Default::default(),
             shadows: PtrMap::default(),
+            shadows_kept: 0,
             pixel_fx: PtrMap::default(),
             prepaid_effect: None,
             filter_effect_owner: None,
@@ -844,9 +845,7 @@ impl Renderer {
             let slices = &self.stroke_slices;
             self.moved_slices.retain(|_, k| slices.contains_key(k));
         }
-        if self.shadows.len() > 256 {
-            self.shadows.retain(|_, e| recent(e.stamp));
-        }
+        self.sweep_shadows(recent);
         self.fx_geom.sweep(g);
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));

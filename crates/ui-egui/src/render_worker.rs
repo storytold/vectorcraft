@@ -5,6 +5,7 @@
 //! too: the UI thread waits for it only briefly (`canvas::raster::FIRST_FRAME_GRACE`).
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvError, SyncSender, TrySendError, channel, sync_channel};
 #[cfg(test)]
 use std::sync::mpsc::{Sender, TryRecvError};
@@ -139,11 +140,27 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
     }
 }
 
-/// The job that waits for the worker thread: a newer one replaces it.
-type Waiting = Mutex<Option<Job>>;
+/// What waits for the worker thread.
+#[derive(Default)]
+struct Next {
+    /// The worker drops what it keeps of the documents drawn so far, before the job ([`Worker::release_closed`]).
+    release: bool,
+    /// The job: a newer one replaces it.
+    job: Option<Job>,
+}
 
-fn lock(waiting: &Waiting) -> MutexGuard<'_, Option<Job>> {
+type Waiting = Mutex<Next>;
+
+fn lock(waiting: &Waiting) -> MutexGuard<'_, Next> {
     waiting.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the worker thread does next.
+pub(crate) enum Work {
+    /// Drop what it keeps of the documents drawn so far.
+    Release,
+    /// Render a frame.
+    Render(Box<Job>),
 }
 
 /// The canvas's end of the jobs. It does not keep the job that waits: the worker thread frees it
@@ -158,7 +175,25 @@ impl Queue {
     fn send(&self, job: Job) -> bool {
         let Some(waiting) = self.waiting.upgrade() else { return false };
         // Freed at the end of this call, after the lock: a document takes time to free.
-        let _replaced = lock(&waiting).replace(job);
+        let _replaced = lock(&waiting).job.replace(job);
+        self.signal()
+    }
+
+    /// Ask the thread to drop what it keeps of the documents drawn so far, and take back the job that waits when its
+    /// document is not in `open`.
+    fn release(&self, open: &[u64]) -> Option<Job> {
+        let waiting = self.waiting.upgrade()?;
+        let closed = {
+            let mut next = lock(&waiting);
+            next.release = true;
+            next.job.take_if(|job| !is_open(&job.key, open))
+        };
+        self.signal();
+        closed
+    }
+
+    /// Wake the thread. False when it has ended.
+    fn signal(&self) -> bool {
         !matches!(self.signal.try_send(()), Err(TrySendError::Disconnected(())))
     }
 
@@ -183,13 +218,32 @@ impl Jobs {
         (Queue { waiting: Arc::downgrade(&waiting), signal }, Self { waiting, queued })
     }
 
-    /// The newest job, waiting for one; an error once the worker's owner has dropped it.
+    /// The next work, a release before the newest job, waiting for some; an error once the worker's owner has dropped it.
+    pub(crate) fn next(&self) -> Result<Work, RecvError> {
+        loop {
+            if let Some(work) = self.take_work() {
+                return Ok(work);
+            }
+            // The work signaled can have been taken for the signal before: then this loops once more.
+            self.queued.recv()?;
+        }
+    }
+
+    /// The next work, if any waits.
+    fn take_work(&self) -> Option<Work> {
+        let mut next = lock(&self.waiting);
+        if std::mem::take(&mut next.release) {
+            return Some(Work::Release);
+        }
+        next.job.take().map(|job| Work::Render(Box::new(job)))
+    }
+
+    /// The newest job, waiting for one.
+    #[cfg(test)]
     pub(crate) fn recv(&self) -> Result<Job, RecvError> {
         loop {
-            self.queued.recv()?;
-            // Empty when the job signaled replaced one that was then taken for the signal before.
-            if let Some(job) = self.take() {
-                return Ok(job);
+            if let Work::Render(job) = self.next()? {
+                return Ok(*job);
             }
         }
     }
@@ -201,9 +255,15 @@ impl Jobs {
         self.take().ok_or(signal.err().unwrap_or(TryRecvError::Empty))
     }
 
+    #[cfg(test)]
     fn take(&self) -> Option<Job> {
-        lock(&self.waiting).take()
+        lock(&self.waiting).job.take()
     }
+}
+
+/// Whether the document of frame `key` is one of `open`, by uid.
+fn is_open(key: &CacheKey, open: &[u64]) -> bool {
+    open.iter().any(|uid| *uid as usize == key.doc)
 }
 
 pub struct Worker {
@@ -215,6 +275,8 @@ pub struct Worker {
     failure: Option<Failure>,
     /// The documents ([`CacheKey::doc`]) with a frame whose render failed.
     failed_docs: HashSet<usize>,
+    /// The thread dropped its renderer's caches and last frame.
+    released: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -235,13 +297,25 @@ impl Worker {
         }
         let (tx, jobs) = Jobs::channel();
         let (done_tx, rx) = channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let thread_released = Arc::clone(&released);
         std::thread::Builder::new()
             .name("vectorcraft-render".into())
             .spawn(move || {
                 let mut r = Renderer::new();
                 let mut kept = None;
                 let mut logged = None;
-                while let Ok(job) = jobs.recv() {
+                while let Ok(work) = jobs.next() {
+                    let job = match work {
+                        Work::Render(job) => *job,
+                        Work::Release => {
+                            r.release();
+                            kept = None;
+                            thread_released.store(true, Ordering::Release);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    };
                     let key = job.key.clone();
                     let trim_before = generation();
                     // The frame draws strokes as the job's key asks, whatever the process-wide setting.
@@ -272,7 +346,7 @@ impl Worker {
                 }
             })
             .ok()?;
-        Some(Self { tx, rx, ready: None, pending: None, disconnected: false, failure: None, failed_docs: HashSet::new() })
+        Some(Self { tx, rx, ready: None, pending: None, disconnected: false, failure: None, failed_docs: HashSet::new(), released })
     }
 
     /// A controlled worker: tests receive jobs and decide when a frame completes.
@@ -280,7 +354,16 @@ impl Worker {
     pub(crate) fn test_channel() -> (Self, Jobs, TestDoneSender) {
         let (tx, jobs) = Jobs::channel();
         let (done_tx, rx) = channel();
-        let worker = Self { tx, rx, ready: None, pending: None, disconnected: false, failure: None, failed_docs: HashSet::new() };
+        let worker = Self {
+            tx,
+            rx,
+            ready: None,
+            pending: None,
+            disconnected: false,
+            failure: None,
+            failed_docs: HashSet::new(),
+            released: Arc::new(AtomicBool::new(false)),
+        };
         (worker, jobs, TestDoneSender(done_tx))
     }
 
@@ -296,6 +379,34 @@ impl Worker {
             self.mark_disconnected();
         }
         sent
+    }
+
+    /// Drop what the worker keeps of documents that are not in `open`, by uid: the job that waits, and on the thread its
+    /// renderer's caches and last frame, once it has finished the frame it is rendering. The next frame of an open
+    /// document renders whole.
+    pub(crate) fn release_closed(&mut self, open: &[u64]) {
+        if let Some(job) = self.tx.release(open)
+            && self.pending.as_ref() == Some(&job.key)
+        {
+            self.pending = None;
+        }
+        self.drop_closed_frames(open);
+    }
+
+    /// Drop closed documents' finished frames and failures. Return whether the thread has released its caches since the
+    /// last call.
+    pub(crate) fn forget_closed(&mut self, open: &[u64]) -> bool {
+        let released = self.released.swap(false, Ordering::Acquire);
+        self.drop_closed_frames(open);
+        released
+    }
+
+    /// Drop finished frames and failures of documents that are not in `open`, by uid.
+    fn drop_closed_frames(&mut self, open: &[u64]) {
+        self.look();
+        self.ready.take_if(|done| !is_open(&done.key, open));
+        self.failure.take_if(|f| !is_open(&f.key, open));
+        self.failed_docs.retain(|doc| open.iter().any(|uid| *uid as usize == *doc));
     }
 
     fn mark_disconnected(&mut self) {

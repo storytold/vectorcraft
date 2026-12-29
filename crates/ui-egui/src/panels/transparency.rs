@@ -4,7 +4,6 @@
 //! neutral → off) and Opacity & Mask Define Knockout Shape; the menu's Page Isolated Blending and
 //! Page Knockout Group.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use craft::behavior::EditPolicy;
@@ -98,6 +97,11 @@ pub(crate) struct MaskKey {
     own_mask: bool,
 }
 
+/// Keeps the pictures of the documents `open`, by uid.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    Thumbnails::<MaskKey>::in_context(ctx, "vc-mask-thumbs", ThumbnailOptions::new()).retain(ctx, |key| open.contains(&key.uid));
+}
+
 /// The mask row's pictures, rendered as jobs so a drag never waits for them.
 pub(crate) struct MaskThumbs<'a> {
     doc: &'a Arc<Document>,
@@ -107,7 +111,7 @@ pub(crate) struct MaskThumbs<'a> {
 }
 
 thread_local! {
-    static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
+    static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 /// The picture of `obj` (without its mask) or of its mask's art, `px` on a side; `None` when there is nothing to draw.

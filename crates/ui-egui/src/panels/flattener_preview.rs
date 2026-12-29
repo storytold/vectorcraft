@@ -141,6 +141,17 @@ impl Default for FlattenerPreviewModel {
     }
 }
 
+impl FlattenerPreviewModel {
+    /// Drops the renderer, and the snapshot and its picture when its document is not in `open`, by uid.
+    pub(crate) fn release_closed(&mut self, open: &[u64]) {
+        self.renderer = None;
+        self.refused.take_if(|r| !open.contains(&r.taken.doc_uid));
+        if self.shot.take_if(|s| !open.contains(&s.taken.doc_uid)).is_some() {
+            *self.drawn.borrow_mut() = Drawn::default();
+        }
+    }
+}
+
 /// The snapshot and render inputs of the preview texture. The texture covers the whole `fit` rect.
 type Key = (u64, Highlight, bool, u32, egui::Color32, u64, u64);
 

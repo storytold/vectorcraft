@@ -181,7 +181,7 @@ fn thumbnails(ctx: &egui::Context, salt: &'static str) -> Thumbnails<StyleKey> {
 
 thread_local! {
     // PLAN: the sheet drops RENDERER, but `render` and `render_object` need one renderer that outlives a call.
-    static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
+    static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 // ---------- thumbnails ----------

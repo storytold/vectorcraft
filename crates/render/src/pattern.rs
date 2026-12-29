@@ -217,6 +217,19 @@ impl KeptRenderer {
     }
 }
 
+/// Drop this thread's tiles and the renderers kept for them, with the art of the patterns they drew. Nothing changes
+/// while a tile draws.
+pub(crate) fn release() {
+    CACHE.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut()
+            && c.depth == 0
+        {
+            (c.page.renderer, c.swatches.renderer) = (None, None);
+            c.tiles.iter_mut().for_each(FrameCache::clear);
+        }
+    });
+}
+
 /// A new renderer for tiles.
 fn tile_renderer() -> Box<Renderer> {
     let mut r = Renderer::new();

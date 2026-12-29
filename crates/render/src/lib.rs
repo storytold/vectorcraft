@@ -25,6 +25,8 @@ mod images;
 pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted};
 mod ink;
 pub use ink::{CmykProfiles, cmyk_rgba, display_inks, keep_cmyk_profiles};
+mod kept_renderer;
+pub use kept_renderer::{KeptRenderer, release_kept_renderers};
 pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
@@ -400,6 +402,8 @@ pub struct Renderer {
     live: live::LiveCache,
     /// Blurred, tinted drop shadow / outer glow rasters per object and effect (see `fx`).
     shadows: PtrMap<crate::frame::RasterKey, fx::ShadowEntry>,
+    /// How many entries `shadows` kept when it was last swept ([`Self::sweep_shadows`]).
+    shadows_kept: usize,
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,

@@ -205,6 +205,32 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
     }
 }
 
+/// The records of a closed document's saves stay while it can be reopened, and go once it can't.
+#[test]
+fn save_records_go_when_the_closed_document_can_no_longer_reopen() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().unwrap();
+    new_doc(&mut app, "A");
+    rect(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.tick(&ctx);
+    app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+    close(&mut app, 0);
+    app.tick(&ctx);
+    assert_eq!(listed(&app).len(), 1);
+    assert!(app.saves.has_records(uid) && app.closed_memory.keeps_records());
+
+    run(&mut app, LAST, json!({}));
+    app.tick(&ctx);
+    assert!(app.saves.has_records(uid) && !app.closed_memory.keeps_records(), "the reopened document has them again");
+
+    close(&mut app, 0);
+    app.tick(&ctx);
+    app.session.clear_closed(&[]);
+    app.tick(&ctx);
+    assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
+}
+
 /// A document made from the file as a template while the closed one's file is read is a new one: the closed document
 /// stays on the list for the file still being read.
 #[test]
