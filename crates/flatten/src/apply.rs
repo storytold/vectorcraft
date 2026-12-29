@@ -871,10 +871,11 @@ fn plan_keeping(
         };
         // A plate of PostScript separations holds the amounts of one ink, as an ink image does of four.
         let inks = o.ink_images || o.plate;
-        let tiles = o.over_white.is_some() && g.iter().any(|&i| shows_transparent_tiles(&sc.doc, &plain[i], o));
-        let fading = tiles
-            || (o.over_white.is_some() && g.iter().any(|&i| o.draws_see_through_image(&plain[i])))
-            || (inks && g.iter().any(|&i| fades_by_image(&plain[i])));
+        let tiled = |i: usize| o.over_white.is_some() && shows_transparent_tiles(&sc.doc, &plain[i], o);
+        let fades_out =
+            |i: usize| (o.over_white.is_some() && o.draws_see_through_image(&plain[i])) || (inks && fades_by_image(&plain[i])) || tiled(i);
+        let tiles = g.iter().any(|&i| tiled(i));
+        let fading = tiles || g.iter().any(|&i| fades_out(i));
         // Over bare paper the file writes the images as they look.
         let mut painted_under = vec![];
         if fading
@@ -893,19 +894,6 @@ fn plan_keeping(
             out.kept.extend(g.iter().map(|&i| roots[i]));
             continue;
         }
-        // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
-        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to.
-        let fading_options;
-        // Print has found such images above.
-        let faded_image = |i: usize| !inks && (fades_by_image(&plain[i]) || shows_faded_image(&sc.doc, &plain[i]));
-        let fades = || fading || g.iter().any(|&i| fades_by_effect(&plain[i]) || faded_image(i));
-        // A group without transparency stays as it is, so its images aren't read.
-        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && fades() {
-            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
-            &fading_options
-        } else {
-            o
-        };
         // Where the file writes clear pixels white, the raster is clipped to its art, so that it
         // hides nothing beside that art.
         let clip_art = fading && o.whitens_clear_pixels();
@@ -944,6 +932,19 @@ fn plan_keeping(
         let under_shown = under.iter().copied().filter(|&i| backdrop && Some(layer_state(src, roots[i])) == state && !blends(i) && drawn_plainly(i));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
+        // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
+        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to. The
+        // option is for the whole image, so only the objects drawn into it count. A group without
+        // transparency stays as it is, so its images aren't read.
+        let fading_options;
+        let fades =
+            |i: usize| fades_out(i) || fades_by_effect(&plain[i]) || (!inks && (fades_by_image(&plain[i]) || shows_faded_image(&sc.doc, &plain[i])));
+        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && composited.iter().any(|&i| fades(i)) {
+            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
+            &fading_options
+        } else {
+            o
+        };
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
         let mut shown = |nodes: &[Node]| -> Vec<Node> {
             let mut seen = vec![];

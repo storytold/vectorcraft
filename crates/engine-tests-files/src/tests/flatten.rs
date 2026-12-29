@@ -3187,13 +3187,54 @@ fn soft_effects_keep_their_fade_with_every_preset() {
             run(&mut s, "effect.apply", json!({"effect": effect, "params": params}));
             if expanded {
                 run(&mut s, "effect.expandAppearance", json!({}));
+                // The image of a blur or a Feather has nothing to flatten at full opacity.
+                run(&mut s, "transparency.set", json!({"opacity": 50}));
             }
             let place = Point::new(x, 90.5);
             let before = pixel(&picture(&s), place);
             assert!(before[1] > 100 && before[1] < 240, "{what}: {before:?} is part of the fade");
+            let unflattened = s.doc().unwrap().doc.clone();
             run(&mut s, "object.flattenTransparency", json!({"preset": preset, "preserveAlpha": preserve_alpha}));
+            assert_ne!(s.doc().unwrap().doc, unflattened, "{what}: nothing flattened");
             let after = pixel(&picture(&s), place);
             assert!(before.iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 6), "{what}: {after:?}, not {before:?}");
         }
+    }
+}
+
+/// With High Resolution, see-through art in a clip group whose clipping path has a fill flattens to an
+/// image of its own. A feathered object below it doesn't soften the edges in that image, except where
+/// the image is composited over it, with Preserve Alpha off.
+#[test]
+fn a_soft_effect_softens_only_the_image_it_is_drawn_into() {
+    for preserve_alpha in [true, false] {
+        let mut s = session();
+        let tile = run(&mut s, "path.create", json!({"d": "M0 0L10 0L5 5Z"}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"color": "#0000ff"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "object.pattern.make", json!({"ids": [tile], "name": "Tile", "width": 10, "height": 10, "edit": false}));
+        let feathered = rect(&mut s, 20.0, 20.0, 80.0, 80.0, "#d0202a");
+        run(&mut s, "effect.apply", json!({"effect": "stylize.feather", "params": {"radius": 10}}));
+        let tiled = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#000000");
+        run(&mut s, "paint.setFill", json!({"swatch": "Tile"}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let clip = run(&mut s, "path.create", json!({"d": "M70 50L170 90L150 170L65 150Z"}))["id"].as_u64().unwrap();
+        run(&mut s, "object.clippingMask.make", json!({"ids": [tiled, clip]}));
+        run(&mut s, "paint.setFill", json!({"ids": [clip], "color": "#ffee00"}));
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [feathered, tiled], "preset": "high", "preserveAlpha": preserve_alpha}));
+        assert_eq!(rasterized, 2, "Preserve Alpha {preserve_alpha}");
+        // How many amounts of opacity each image has, from the bottom up.
+        let doc = &s.doc().unwrap().doc;
+        let mut opacities = vec![];
+        for id in ids {
+            doc.node(NodeId(id)).unwrap().walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let (.., alpha) = doc.image_blob(im).unwrap().alpha().unwrap();
+                    opacities.push(alpha.into_iter().collect::<std::collections::BTreeSet<u8>>().len());
+                }
+            });
+        }
+        assert!(opacities.len() == 2 && opacities[0] > 50, "Preserve Alpha {preserve_alpha}: {opacities:?}");
+        assert_eq!(opacities[1] <= 3, preserve_alpha, "Preserve Alpha {preserve_alpha}: {opacities:?}");
     }
 }
