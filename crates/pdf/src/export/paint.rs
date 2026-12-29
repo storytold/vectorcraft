@@ -2242,7 +2242,7 @@ impl Exporter<'_> {
         if grays && self.grays_are_ink() {
             share_noise(&mut raster.rgba);
         }
-        let keeps_rgb = self.out.keeps_neutral_rgb() && !grays;
+        let keeps_rgb = self.keeps_neutral_rgb() && !grays;
         let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels, keeps_rgb)?;
         let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
         if clip.is_some() {
@@ -2437,7 +2437,7 @@ impl Exporter<'_> {
                     share_noise(&mut rgba);
                 }
                 let pixels = if self.convert { self.out.pixels() } else { None };
-                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.out.keeps_neutral_rgb() && !grays)
+                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.keeps_neutral_rgb() && !grays)
             }
         }
     }

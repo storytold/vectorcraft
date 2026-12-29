@@ -57,6 +57,9 @@ pub(crate) fn untagged(pdf: Vec<u8>, version: PdfVersion) -> Result<Vec<u8>, Pdf
     }
     let (inside, elsewhere) = mask_art(&pdf);
     images.retain(|(n, .., space)| (elsewhere.contains(n) || !inside.contains(n)) && spaces.iter().any(|(n, _)| *n as usize == *space));
+    if images.is_empty() {
+        return Ok(pdf);
+    }
     let numbers = images.iter().map(|(n, ..)| *n).collect();
     let mut masks = MaskCopies { pdf: &pdf, xref: &xref, patch: Patch::new(&xref), images: numbers, elsewhere, copies: HashMap::new() };
     for (at, group) in luminosity_mask_groups(&pdf) {
