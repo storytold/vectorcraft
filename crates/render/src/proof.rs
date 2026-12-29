@@ -1220,15 +1220,15 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 /// Hidden instances don't, nor those that the view leaves out (`hidden`, [`RenderOptions::hidden`]), but for the hidden
 /// keys that the steps of a blend show.
 fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, Around> {
-    /// The art of each symbol by name, with what is around the instances of it found so far and the least depth of
+    /// The art of each symbol by name, with what is around the instances of it found so far, each with the depth of
     /// inline graphics it was found at.
-    type Drawn<'a> = HashMap<&'a str, (&'a Node, HashSet<Around>, u32)>;
+    type Drawn<'a> = HashMap<&'a str, (&'a Node, HashSet<(Around, u32)>)>;
     fn walk<'a>(n: &'a Node, around: Around, (in_blend, inline): (bool, u32), hidden: &HashSet<NodeId>, drawn: &mut Drawn<'a>) {
         let around = around.with(n);
         let in_blend = shows_hidden_members(n, in_blend);
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && let Some((art, known, _)) = drawn.get_mut(symbol.as_str())
-            && known.insert(around)
+            && let Some((art, known)) = drawn.get_mut(symbol.as_str())
+            && known.insert((around, inline))
         {
             let art = *art;
             walk(art, around, (in_blend, inline), hidden, drawn);
@@ -1236,15 +1236,13 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
         if let NodeKind::Text(t) = &n.kind {
             let isolated = Around { isolated: true, ..Around::default() };
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                if let Some((art, known, least)) = drawn.get_mut(graphic.symbol.as_str())
-                    && (known.insert(isolated) || inline < *least)
+                // The renderer draws none deeper.
+                if inline < MAX_INLINE_DEPTH
+                    && let Some((art, known)) = drawn.get_mut(graphic.symbol.as_str())
+                    && known.insert((isolated, inline + 1))
                 {
-                    *least = inline.min(*least);
-                    // The renderer draws none deeper.
                     let art = *art;
-                    if inline < MAX_INLINE_DEPTH {
-                        walk(art, isolated, (false, inline + 1), hidden, drawn);
-                    }
+                    walk(art, isolated, (false, inline + 1), hidden, drawn);
                 }
             }
         }
@@ -1257,16 +1255,16 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
     }
     let mut drawn = Drawn::new();
     for symbol in &doc.symbols {
-        drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), HashSet::new(), u32::MAX));
+        drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), HashSet::new()));
     }
     for layer in doc.layers.iter().filter(|l| l.visible && !hidden.contains(&l.id)) {
         walk(layer, Around::default(), (false, 0), hidden, &mut drawn);
     }
-    let all = |known: &HashSet<Around>| {
-        let any = |of: fn(&Around) -> bool| known.iter().any(of);
+    let all = |known: &HashSet<(Around, u32)>| {
+        let any = |of: fn(&Around) -> bool| known.iter().any(|(around, _)| of(around));
         Around { blends: any(|a| a.blends), isolated: any(|a| a.isolated), needs_paints: any(|a| a.needs_paints) }
     };
-    let drawn = drawn.into_iter().map(|(name, (_, known, _))| (name.to_string(), all(&known)));
+    let drawn = drawn.into_iter().map(|(name, (_, known))| (name.to_string(), all(&known)));
     drawn.filter(|(_, around)| *around != Around::default()).collect()
 }
 
