@@ -382,11 +382,13 @@ fn shortcuts_beside_the_first_typed_text_run_in_the_order_they_came() {
         let runs: Vec<(&str, bool)> = t.runs.iter().map(|r| (r.text.as_str(), r.style.size > 12.0)).collect();
         assert_eq!(runs, [("a", true), (" two", false)], "{shortcut}: the step enlarged the selected word: {}", app.ui.status);
     }
-    let events = [tap(Key::F13, Modifiers::NONE, None), typed()].concat();
-    let (mut app, id) = frame_of_first_text(Some(("help.commandPalette", "F13")), events, |_, _| {});
-    app.session.keep_typing().unwrap();
-    assert_eq!(app.session.active().unwrap().doc.story_text(vectorcraft_doc::NodeId(id)), "one two");
-    assert!(app.ui.palette_open);
+    for command in ["help.commandPalette", "app.home"] {
+        let events = [tap(Key::F13, Modifiers::NONE, None), typed()].concat();
+        let (mut app, id) = frame_of_first_text(Some((command, "F13")), events, |_, _| {});
+        app.session.keep_typing().unwrap();
+        assert_eq!(app.session.active().unwrap().doc.story_text(vectorcraft_doc::NodeId(id)), "one two", "{command}");
+        assert_eq!((app.ui.palette_open, app.ui.home.is_some()), (command == "help.commandPalette", command == "app.home"), "{command}");
+    }
 
     // The text that Alt+K would type stays out, as its command runs.
     for (shortcut, key, mods, text) in [("F13", Key::F13, Modifiers::NONE, None), ("Alt+K", Key::K, Modifiers::ALT, Some("k"))] {

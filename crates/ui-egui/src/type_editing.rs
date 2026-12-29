@@ -812,7 +812,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<e
 /// Types the text of the pass's events in the edited text, deletes there with Backspace and Delete, and runs the commands
 /// the pass's keys fired, in the order they came. The keys that type or delete run no command
 /// ([`crate::caches::CanvasCache::typed_first_text`]). Skips later text and deletions if the edit ends, a question has
-/// the keys, or the Command Palette is open. Without text to type, the commands are left for the end of the pass.
+/// the keys, or a file dialog, the Command Palette, or the Home screen opens. Without text to type, the commands wait
+/// until the end of the pass.
 fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let events = ctx.input(|i| i.events.clone());
     if !events.iter().any(|event| matches!(event, egui::Event::Text(_)) || deletion(event).is_some()) {
@@ -828,7 +829,7 @@ fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
         while let Some(command) = fired.next_if(|command| command.place.is_some_and(|place| place < at)) {
             app.run_keys_fired(ctx, [command]);
         }
-        if !app.session.tool_wants_text() || app.modal_pending() || app.ui.palette_open {
+        if !accepts_first_text(app) {
             continue;
         }
         match input {
@@ -840,6 +841,10 @@ fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
     }
     app.run_keys_fired(ctx, fired);
+}
+
+fn accepts_first_text(app: &VectorcraftApp) -> bool {
+    app.session.tool_wants_text() && !app.modal_pending() && !app.ui.palette_open && !app.file_dialog_open() && app.ui.home.is_none()
 }
 
 /// Text or a deletion in the pass that starts an edit.
