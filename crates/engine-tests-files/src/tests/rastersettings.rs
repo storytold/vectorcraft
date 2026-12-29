@@ -386,6 +386,47 @@ fn a_clipped_rasterize_image_has_room_for_the_letters_on_its_own_pixels() {
     }
 }
 
+/// The clipping mask of an image with Type anti-aliasing ends where the image draws the bar, on whole
+/// pixels: for Object › Rasterize, with the image from the page corner and from half a point into the
+/// page, for Expand Appearance and for PDF export. The column that the bar covers a sixth of is in it.
+#[test]
+fn a_clipping_mask_shows_the_letters_that_the_rasterize_image_moves_to_whole_pixels() {
+    // On the pixels from 0, the bar at 10.5 is drawn at 11, up to 20 1/6. On those from 1/2, the bar at
+    // 10.25 is drawn at 10.5, up to 19 2/3.
+    let whole = json!({"ppi": 72, "antiAlias": "type", "background": "transparent", "clippingMask": true});
+    let mut part = whole.clone();
+    part["clipBounds"] = json!([0.5, 0, 60, 60]);
+    let effect = json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type", "clippingMask": true});
+    let cases = [
+        ("Object > Rasterize", 10.5, &whole, 21, 20.0 + 1.0 / 6.0),
+        ("Object > Rasterize with clipBounds", 10.25, &part, 20, 19.0 + 2.0 / 3.0),
+        ("Expand Appearance", 10.5, &effect, 21, 20.0 + 1.0 / 6.0),
+        ("PDF export", 10.5, &effect, 21, 20.0 + 1.0 / 6.0),
+    ];
+    for (what, x, params, columns, right) in cases {
+        let (d, group) = barred_group(x);
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let mut params = params.clone();
+        if what.starts_with("Object") {
+            params["ids"] = json!([group.0]);
+            s.execute("object.rasterize", &params).unwrap();
+        } else {
+            s.execute("effect.apply", &json!({"effect": "rasterize", "params": params, "ids": [group.0]})).unwrap();
+        }
+        if what == "Expand Appearance" {
+            s.execute("effect.expandAppearance", &json!({"ids": [group.0]})).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        let flat = if what == "PDF export" { crate::flatten_raster_effects(d).unwrap() } else { (**d).clone() };
+        let (width, _, _, png, clip) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert_eq!(width, columns, "{what}: the image holds the bar");
+        assert!(end_of_bar(&png, columns).abs_diff(43) <= 4, "{what}: the bar covers a sixth of the last column");
+        let end = clip.unwrap().bounds().unwrap().x1;
+        assert!((end - right).abs() < 1e-3, "{what}: the clipping mask ends at {end}, the bar at {right}");
+    }
+}
+
 /// A bar below `clipBounds`, 30 pt or less than a point past its lower edge, adds no column.
 #[test]
 fn a_letter_below_the_clip_does_not_widen_the_rasterize_image() {

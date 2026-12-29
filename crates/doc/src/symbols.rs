@@ -113,7 +113,8 @@ pub(crate) struct ArtBox {
     /// it when nothing in it is drawn ([`SymbolBoxes::drawn_art`]).
     pub(crate) geometric: Rect,
     /// The geometric bounds of all of the art, hidden members included: the box that the symbol's
-    /// 9-slice guides cut ([`SymbolBoxes::art_bounds`]).
+    /// 9-slice guides cut ([`SymbolBoxes::art_bounds`]). In a document that keeps the boxes of another
+    /// ([`Document::keep_slice_boxes_of`]) it is the box there, which the art can reach past.
     pub(crate) frame: Rect,
     /// Nested placements or rotated or reflected Repeat copies need outline measurement even for a translation.
     has_transformed_placements: bool,
@@ -628,7 +629,8 @@ pub(crate) fn outside_inputs() -> OutsideInputs {
 }
 
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
-/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), what
+/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), the
+/// boxes the guides cut that the document keeps ([`Document::keep_slice_boxes_of`]), what
 /// boxes depend on outside the document ([`OutsideInputs`]), the symbols' natural sizes (how far
 /// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]), which symbols are variants
 /// of others (the area of a Template Repeater that draws an instance,
@@ -646,6 +648,7 @@ pub(crate) struct KeptKey {
     open_fills_hidden: bool,
     guides: Option<serde_json::Value>,
     placed_guides: Arc<BTreeMap<String, crate::SymbolNineSlice>>,
+    slice_boxes: crate::symbol_nine_slice::KeptSliceBoxes,
     sizes: Option<serde_json::Value>,
     placed_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     variants: Option<serde_json::Value>,
@@ -670,6 +673,7 @@ impl KeptKey {
             open_fills_hidden: doc.hides_open_fills() || doc.setup.dont_fill_open_paths,
             guides: doc.unknown.get(Self::GUIDES).cloned(),
             placed_guides: doc.placed_reads.symbol_guides.clone(),
+            slice_boxes: doc.kept_slice_boxes.clone(),
             sizes: doc.unknown.get(SYMBOL_SIZES).cloned(),
             placed_sizes: doc.placed_reads.symbol_sizes.clone(),
             variants: doc.unknown.get(crate::SYMBOL_VARIANTS).cloned(),
@@ -689,6 +693,7 @@ impl KeptKey {
             && self.open_fills_hidden == (doc.hides_open_fills() || doc.setup.dont_fill_open_paths)
             && self.guides.as_ref() == doc.unknown.get(Self::GUIDES)
             && self.placed_guides == doc.placed_reads.symbol_guides
+            && self.slice_boxes.same(&doc.kept_slice_boxes)
             && self.sizes.as_ref() == doc.unknown.get(SYMBOL_SIZES)
             && (Arc::ptr_eq(&self.placed_sizes, &doc.placed_reads.symbol_sizes) || self.placed_sizes == doc.placed_reads.symbol_sizes)
             && self.variants.as_ref() == doc.unknown.get(crate::SYMBOL_VARIANTS)
@@ -707,6 +712,7 @@ impl KeptKey {
             && self.open_fills_hidden == other.open_fills_hidden
             && self.guides == other.guides
             && self.placed_guides == other.placed_guides
+            && self.slice_boxes.same(&other.slice_boxes)
             && self.sizes == other.sizes
             && self.placed_sizes == other.placed_sizes
             && self.variants == other.variants
@@ -1434,7 +1440,8 @@ impl<'a> SymbolBoxes<'a> {
         #[cfg(any(test, feature = "symbol-read-count"))]
         ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
         let measure = |art: &Arc<Node>| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)));
-        self.with_all_copy_work(|| self.measure_art(name, measure)).flatten()
+        let art = self.with_all_copy_work(|| self.measure_art(name, measure)).flatten()?;
+        Some(ArtBox { frame: self.doc.kept_slice_boxes.get(name).unwrap_or(art.frame), ..art })
     }
 
     /// How far the strokes in the inline graphics of type `t` can paint past the room the layout
@@ -3863,6 +3870,9 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
             let mut own = ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects().iter()));
             effects |= own.any(|e| e.visible);
         }
+        // Kept for every use of the symbol, so the Crop Marks of a type path count wherever this is
+        // measured, also under a `MarkedFramesLeftOut`.
+        effects |= n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.has_marked_type_path());
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             sliced |= symbols.doc.symbol_nine_slice(symbol).is_some();
             scales_art_strokes |= crate::symbol_overrides::scales_art_strokes(n);
@@ -4686,6 +4696,29 @@ mod tests {
             assert!(n.appearance.effects.is_empty());
             symbol(&mut d, "Framed", vec![n]);
             assert_eq!(d.symbol_boxes().has_effects("Framed"), !perspective, "perspective: {perspective}");
+        }
+    }
+
+    /// The Crop Marks of an unpainted type frame in a symbol's art count as the art's effect wherever the
+    /// symbol is first measured, also where such frames are left out. Hidden ones do not.
+    #[test]
+    fn the_crop_marks_of_a_type_frame_count_wherever_the_symbol_is_measured() {
+        for visible in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", Default::default());
+            t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+            let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+            look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: Default::default(), visible });
+            t.type_path_paint = Some(Box::new(look));
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            symbol(&mut d, "Framed", vec![text]);
+            assert_eq!(d.symbol_boxes().has_effects("Framed"), visible, "visible: {visible}");
+            let boxes = d.symbol_boxes();
+            {
+                let _frames = crate::marks::MarkedFramesLeftOut::enter();
+                assert_eq!(boxes.has_effects("Framed"), visible, "visible: {visible}, measured where frames are left out");
+            }
+            assert_eq!(boxes.has_effects("Framed"), visible, "visible: {visible}, measured before");
         }
     }
 
