@@ -5342,6 +5342,12 @@ impl GroupPaint {
         }
     }
 
+    /// How far the paint in member `n` and the paint of the groups round it, which reaches `groups`,
+    /// reach together. `inner` is as in [`point_pair_reach_with`].
+    fn reach_round(self, n: &Arc<Node>, groups: GroupReach, inner: &impl Fn(&Arc<Node>, f64) -> f64) -> f64 {
+        groups.beyond + if self.masks { groups.widest + inner(n, 0.0) } else { inner(n, groups.widest) }
+    }
+
     /// How far the steps between members `x` and `y` paint when they are copies of the nearer one, with
     /// all of its paint, inside group paint that is between that of the keys. `None` when that is not
     /// past what the keys paint there. A member without a counterpart is copied for all the steps. Paths are
@@ -5353,8 +5359,7 @@ impl GroupPaint {
         if !sides.iter().any(|(_, own)| own.is_narrower_than(self.step)) {
             return None;
         }
-        let reach =
-            |n: &Arc<Node>, groups: GroupReach| groups.beyond + if self.masks { groups.widest + inner(n, 0.0) } else { inner(n, groups.widest) };
+        let reach = |n: &Arc<Node>, groups: GroupReach| self.reach_round(n, groups, inner);
         let widened = sides.iter().filter(|(_, own)| own.is_narrower_than(self.step));
         let copies = widened.filter_map(|(n, _)| Some(reach((*n)?, self.step))).fold(0.0, f64::max);
         let held = sides.iter().map(|(n, own)| n.map_or(own.beyond + own.widest, |n| reach(n, *own)));
@@ -5422,25 +5427,37 @@ fn point_pair_reach_with(
         _ => {
             let extra = around.extra;
             let widest = || inner(a, 0.0).max(inner(b, 0.0));
+            // How far steps reach whose own strokes reach `step`. `extra` counts strokes only, and the
+            // fill of a group can reach farther than its strokes.
+            let grown = |step: f64, paths: bool| {
+                let groups = around.step;
+                if paths {
+                    let along = if around.masks { groups.widest + step } else { groups.widest.max(step) };
+                    (extra + step).max(groups.beyond + along)
+                } else if groups.beyond + groups.widest > extra {
+                    let filled = around.reach_round(a, groups, inner).max(around.reach_round(b, groups, inner));
+                    step + (extra + widest()).max(filled)
+                } else {
+                    step + extra + widest()
+                }
+            };
             let reach = |point: &Node, shape: &Node| {
                 if supplies_point_paint(shape) {
                     let mut painted = (*point.appearance).clone();
                     paint_like(&mut painted, &shape.appearance, None);
-                    step_stroke_reach(&painted, &shape.appearance)
+                    grown(step_stroke_reach(&painted, &shape.appearance), true)
                 } else {
-                    let own = step_stroke_reach(&point.appearance, &shape.appearance);
-                    own + widest()
+                    grown(step_stroke_reach(&point.appearance, &shape.appearance), false)
                 }
             };
-            // `extra` counts strokes only, and the fill of a group can reach farther than its strokes.
             let copies = || around.reach_round_copies(Some(a), Some(b), inner);
             match (is_point_key(a), is_point_key(b)) {
                 (true, false) => {
-                    let o = (extra + reach(a, b)).max(copies().unwrap_or(0.0));
+                    let o = reach(a, b).max(copies().unwrap_or(0.0));
                     (both().map(|r| r.inflate(o, o)), o)
                 }
                 (false, true) => {
-                    let o = (extra + reach(b, a)).max(copies().unwrap_or(0.0));
+                    let o = reach(b, a).max(copies().unwrap_or(0.0));
                     (both().map(|r| r.inflate(o, o)), o)
                 }
                 (true, true) => {
@@ -5451,7 +5468,7 @@ fn point_pair_reach_with(
                     let step = step_stroke_reach(&a.appearance, &b.appearance);
                     let paths = supplies_point_paint(a) && supplies_point_paint(b);
                     let outgrown = around.outgrown || outgrows(step, &a.appearance, &b.appearance);
-                    let own = outgrown.then(|| extra + step + if paths { 0.0 } else { widest() });
+                    let own = outgrown.then(|| grown(step, paths));
                     let Some(o) = own.into_iter().chain(copies()).reduce(f64::max) else { return (None, 0.0) };
                     (both().map(|r| r.inflate(o, o)), o)
                 }
@@ -20157,6 +20174,26 @@ mod tests {
                 assert_steps_within(a, b, point_pair_reach(a, b, None).expect("the steps paint past the keys"));
             }
         }
+        // With the same fill in both keys, it goes round strokes of a clipping path that outgrow them.
+        let clipped = |x: f64, rows: [AppearanceItem; 2]| {
+            let mut mask = filled_square(x, 0.0, 10.0);
+            mask.appearance = Appearance { items: rows.into(), ..Appearance::default() }.into();
+            mask.set_clipping_path(true);
+            let mut n = group_of(vec![Node::new(
+                NodeId(3),
+                NodeKind::Group { children: vec![Arc::new(mask), Arc::new(filled_square(x, 0.0, 10.0))], clip: true },
+            )]);
+            n.appearance = Appearance { items: vec![AppearanceItem::Fill(crate::FillLayer::new(grown.clone()))], ..Appearance::default() }.into();
+            Arc::new(n)
+        };
+        let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], None, 0.0);
+        let (a, b) = (clipped(0.0, [narrow(), thin()]), clipped(100.0, [thin(), narrow()]));
+        assert_eq!((outset(&a), outset(&b)), (64.0, 64.0));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.5).visual_bounds().expect("the step has bounds");
+        assert!(step.y0 < -68.0, "the step paints past the 64 pt of the keys: {step:?}");
+        assert_steps_within(&a, &b, point_pair_reach(&a, &b, None).expect("the steps paint past the keys"));
+        let blend = blend_of((*a).clone(), (*b).clone(), BlendSpacing::Steps(1));
+        assert!(outset(&blend) >= -step.y0, "{} holds {step:?}", outset(&blend));
     }
 
     /// Early steps from a group with a long width profile on its own stroke hold a copy of that
