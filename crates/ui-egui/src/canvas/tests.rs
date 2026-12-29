@@ -5640,7 +5640,7 @@ fn a_release_wakes_an_idle_worker() {
     assert!(snapshot.upgrade().is_some(), "the last frame holds the document");
 
     for _ in 0..2 {
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
     }
     assert!(!ctx.has_requested_repaint(), "the render's repaint request has been serviced");
     let (repaint, repaints) = std::sync::mpsc::channel();
