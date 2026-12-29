@@ -31,7 +31,7 @@ mod text;
 pub use linked::LinkedGraphic;
 pub use text::TEXT_ITEM_LOSSES;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -108,6 +108,19 @@ pub struct Library {
     /// written. Another one in a library file says that the file is a copy ([`linked`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links_owner: Option<String>,
+    /// The last move that brought each linked file here ([`linked`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links_moved: BTreeMap<String, LinkMove>,
+}
+
+/// The source and count recorded when a linked file moves to another library.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkMove {
+    /// The ID of the library the linked file came from.
+    pub from: String,
+    /// One more than the highest count of any claim to the linked file at the time of the move.
+    pub count: u32,
 }
 
 /// A user-named group of a library's items.
@@ -667,6 +680,7 @@ impl Library {
             name: String::new(),
             groups: vec![],
             links_owner: None,
+            links_moved: BTreeMap::new(),
             colors: self.colors.iter().filter(|c| has(ItemKind::Color, &c.name)).cloned().collect(),
             color_themes: self.color_themes.iter().filter(|t| has(ItemKind::ColorTheme, &t.name)).cloned().collect(),
             gradients: self.gradients.iter().filter(|g| has(ItemKind::Gradient, &g.name)).cloned().collect(),
@@ -2096,9 +2110,7 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
     }
     // The library has the art by now: a file that can't be written leaves only the links behind, until the
     // next save, which tries again also when nothing changed since.
-    if let Err(e) = s.libraries.write_links_of(at, changed) {
-        warnings.push(format!("the graphic was saved, but its linked copies still show the art from before: {e}"));
-    }
+    warnings.extend(s.libraries.write_links_of(at, changed));
     Ok(json!({ "library": at.library, "kind": at.item.kind, "item": at.item.item, "name": name, "warnings": warnings }))
 }
 
@@ -2760,11 +2772,12 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     // The file is written also when `to` has every item already: another program may have changed it.
     let links: Vec<Vec<String>> = items.graphics.iter().map(|g| g.linked_files.clone()).collect();
     let moved_links = links.concat();
+    let moves = s.libraries.next_link_moves(&from, lib, &moved_links)?;
     let ((got, handed), unflushed) = s
         .libraries
         .change_noting(&to, |lib| {
             let got = lib.receive(items, cmd)?;
-            let handed = lib.take_over_links(&got, links);
+            let handed = lib.take_over_links(&got, links, moves);
             Ok((got, handed))
         })
         .map_err(|e| e.error)?;

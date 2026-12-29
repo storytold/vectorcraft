@@ -156,6 +156,159 @@ fn a_failed_move_leaves_a_linked_graphics_file_with_one_library() {
     }
 }
 
+/// A session whose library Zulu has a graphic placed linked and open for editing, beside an empty library
+/// Alpha → (session, the graphic's id, its linked file).
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_in_zulu(dir: &vectorcraft_testkit::TempDir) -> (Session, String, String) {
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    run(&mut s, "library.create", json!({"name": "Alpha"}));
+    run(&mut s, "library.create", json!({"name": "Zulu"}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    let g = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let file = std::fs::read_dir(dir.join("Linked Graphics")).unwrap().next().unwrap().unwrap().path();
+    (s, g, file.to_string_lossy().to_string())
+}
+
+/// The library that has the graphic of linked file `file` in a session that starts now, of the libraries that
+/// both have the graphic.
+#[cfg(not(target_arch = "wasm32"))]
+fn owner_after_restart(dir: &vectorcraft_testkit::TempDir, file: &str) -> String {
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    assert_eq!(graphic(&s, "Alpha").data, graphic(&s, "Zulu").data);
+    s.linked_graphic(file).unwrap().unwrap().library
+}
+
+/// Moves graphic `item` of `from` to `to` while no library file can be written after that of `to`: the graphic
+/// is in both then.
+#[cfg(not(target_arch = "wasm32"))]
+fn move_refused_after(s: &mut Session, from: &str, item: &str, to: &str) {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let refused = Some(Left::Unchanged);
+    WRITES_LEAVE.with(|w| w.borrow_mut().extend([None, refused, refused]));
+    let moved = s.execute("library.moveItems", &json!({"library": from, "items": [{"kind": "graphic", "item": item}], "to": to}));
+    let unused = WRITES_LEAVE.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    assert!(moved.is_err() && unused.is_empty(), "{moved:?}, {unused:?}");
+}
+
+/// A move whose files can't be written leaves the link with the library the graphic was in, also after a
+/// restart, when the libraries are read in name order.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_move_keeps_the_link_in_its_library_after_a_restart() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-restart");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    move_refused_after(&mut s, "Zulu", &g, "Alpha");
+    assert_eq!(owner_after_restart(&dir, &file), "Zulu");
+}
+
+/// A move that stops before the graphic has left the first library's file leaves the link there; one that is
+/// done gives it to the other library, which keeps it when moving the graphic back fails.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_interrupted_move_leaves_the_link_with_one_library() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-interrupted");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let zulu = dir.join("Zulu.vclibrary");
+    let before = std::fs::read(&zulu).unwrap();
+    let moved = run(&mut s, "library.moveItems", json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"}));
+    let g = moved["items"][0]["item"].as_str().unwrap().to_string();
+    let after = std::fs::read(&zulu).unwrap();
+    std::fs::write(&zulu, before).unwrap();
+    assert_eq!(owner_after_restart(&dir, &file), "Zulu", "the files as they were between the two writes");
+
+    std::fs::write(&zulu, after).unwrap();
+    move_refused_after(&mut s, "Alpha", &g, "Zulu");
+    assert_eq!(owner_after_restart(&dir, &file), "Alpha");
+}
+
+/// A later move wins over the claim left by a failed move without rewriting that library.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_later_move_wins_over_the_link_claim_left_by_a_failed_move() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-stale");
+    let mut early = session();
+    early.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    move_refused_after(&mut s, "Zulu", &g, "Alpha");
+    let alpha = dir.join("Alpha.vclibrary");
+    let stale = std::fs::read(&alpha).unwrap();
+    run(&mut s, "library.create", json!({"name": "Client"}));
+    let moved = run(&mut s, "library.moveItems", json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    let g = moved["items"][0]["item"].as_str().unwrap();
+    assert_eq!(early.linked_graphic(&file).unwrap().unwrap().library, "Client");
+    run(&mut s, "library.moveItems", json!({"library": "Client", "items": [{"kind": "graphic", "item": g}], "to": "Zulu"}));
+    assert_eq!(owner_after_restart(&dir, &file), "Zulu");
+    assert_eq!(std::fs::read(&alpha).unwrap(), stale);
+}
+
+/// A window with a cached link sees a move away even when a failed move back leaves the link in both files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cached_link_follows_a_move_when_the_move_back_fails() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-cached");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let moved = run(&mut s, "library.moveItems", json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"}));
+    let g = moved["items"][0]["item"].as_str().unwrap();
+    let mut window = session();
+    window.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    assert!(!graphic(&window, "Alpha").linked_files.is_empty());
+
+    let moved = run(&mut s, "library.moveItems", json!({"library": "Alpha", "items": [{"kind": "graphic", "item": g}], "to": "Zulu"}));
+    let g = moved["items"][0]["item"].as_str().unwrap();
+    move_refused_after(&mut s, "Zulu", g, "Alpha");
+    assert_eq!(window.linked_graphic(&file).unwrap().unwrap().library, "Zulu");
+}
+
+/// Even an unfinished move in an unloaded library can exhaust the count. The next move writes nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_exhausted_link_move_count_leaves_both_libraries_unchanged() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-overflow");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let paths = [dir.join("Zulu.vclibrary"), dir.join("Alpha.vclibrary")];
+    let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    let mut stale: Value = serde_json::from_slice(&before[0]).unwrap();
+    let name = std::path::Path::new(&file).file_name().unwrap().to_str().unwrap();
+    stale["linksOwner"] = json!("Unloaded");
+    stale["linksMoved"] = json!({(name): {"from": "Zulu", "count": u32::MAX}});
+    let bytes = serde_json::to_vec(&stale).unwrap();
+    let unloaded = dir.join("Unloaded.vclibrary");
+    std::fs::write(&unloaded, &bytes).unwrap();
+
+    let moved = s.execute("library.moveItems", &json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"}));
+    let error = moved.unwrap_err().to_string();
+    assert!(error.contains("move count limit"), "{error}");
+    assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), before);
+    assert_eq!(std::fs::read(&unloaded).unwrap(), bytes);
+}
+
+/// A save whose linked file is overwritten only in part warns that the file is damaged, and a save without
+/// changes writes it whole.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_file_damaged_by_a_save_is_written_by_the_next_one() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-damaged");
+    let (mut s, _, file) = linked_in_zulu(&dir);
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    // The library's file is written first.
+    WRITES_LEAVE.with(|w| w.borrow_mut().extend([None, Some(Left::Damaged)]));
+    let saved = run(&mut s, "document.save", json!({}));
+    let unused = WRITES_LEAVE.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    assert!(unused.is_empty(), "{unused:?}");
+    let warnings = saved["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{saved}");
+    assert!(warnings[0].as_str().unwrap().contains("is damaged"), "{saved}");
+    let art = vectorcraft_format::base64_decode(&graphic(&s, "Zulu").data).unwrap();
+    assert_ne!(std::fs::read(&file).unwrap(), art);
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+}
+
 /// A move that added nothing to the other library, and whose items can't leave theirs, does not write
 /// the other file a second time.
 #[cfg(not(target_arch = "wasm32"))]
