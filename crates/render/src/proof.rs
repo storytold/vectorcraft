@@ -46,7 +46,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
 use vectorcraft_doc::placed_document::{PlacedInputs, PlacedSources, reads_revision};
-use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints};
+use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints, repaints};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
@@ -1185,12 +1185,15 @@ struct Around {
     blends: bool,
     /// The node, or a group around it, is isolated: the art below that group is out of reach.
     isolated: bool,
+    /// The node is, or is in the symbol of, an instance that gives its art other paints
+    /// ([`vectorcraft_doc::symbol_overrides::repaints`]) when it is drawn.
+    repainted: bool,
 }
 
 impl Around {
     /// For the paints of `n` and for its members, in what is around `n`.
     fn with(self, n: &Node) -> Self {
-        Self { blends: self.blends || n.blend != BlendMode::Normal, isolated: self.isolated || n.isolate }
+        Self { blends: self.blends || n.blend != BlendMode::Normal, isolated: self.isolated || n.isolate, repainted: self.repainted || repaints(n) }
     }
 }
 
@@ -1198,7 +1201,7 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 
 /// What is around the symbols that `doc`'s layers draw in a blend mode or an isolated group, when a symbol has
 /// overprints. Every instance of a symbol shares the art prepared for it, so one in an isolated group, where that
-/// art covers what is below it, counts for all.
+/// art covers what is below it, counts for all, and so does one that repaints the art. Hidden instances don't.
 fn drawn_symbols(doc: &Document) -> BTreeMap<String, Around> {
     /// The art of each symbol by name, with what is around the instances of it found so far.
     type Drawn<'a> = HashMap<&'a str, (&'a Node, Vec<Around>)>;
@@ -1212,7 +1215,7 @@ fn drawn_symbols(doc: &Document) -> BTreeMap<String, Around> {
             let art = *art;
             walk(art, around, drawn);
         }
-        for child in n.children().into_iter().flatten() {
+        for child in n.children().into_iter().flatten().filter(|c| c.visible) {
             walk(child, around, drawn);
         }
     }
@@ -1223,12 +1226,21 @@ fn drawn_symbols(doc: &Document) -> BTreeMap<String, Around> {
     for symbol in &doc.symbols {
         drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), Vec::new()));
     }
-    for layer in &doc.layers {
+    for layer in doc.layers.iter().filter(|l| l.visible) {
         walk(layer, Around::default(), &mut drawn);
     }
-    let all = |known: &[Around]| Around { blends: known.iter().any(|a| a.blends), isolated: known.iter().any(|a| a.isolated) };
+    let all = |known: &[Around]| {
+        let any = |of: fn(&Around) -> bool| known.iter().any(of);
+        Around { blends: any(|a| a.blends), isolated: any(|a| a.isolated), repainted: any(|a| a.repainted) }
+    };
     let drawn = drawn.into_iter().map(|(name, (_, known))| (name.to_string(), all(&known)));
     drawn.filter(|(_, around)| *around != Around::default()).collect()
+}
+
+/// Whether Separations Preview draws the symbols of `new` otherwise than those of `old` because of what is around
+/// their instances ([`drawn_symbols`]), also those of the instances that did not change.
+pub(crate) fn drawn_symbols_changed(old: &Document, new: &Document, opts: &RenderOptions) -> bool {
+    separates(opts) && drawn_symbols(old) != drawn_symbols(new)
 }
 
 /// Whether `n`, an object in Multiply or Color Burn, only holds paths, type and groups of them, all in the
@@ -1329,10 +1341,11 @@ impl How<'_> {
     /// In a blend mode, leave out the overprinting paints of `a` that put no ink on the visible plates, as
     /// printed separations do ([`Self::apply`] has darkened the others). Darken leaves the art below such a
     /// paint as it is, but in a group that blends, that art would then blend with itself. In an isolated
-    /// group the paint covers what is below it there, on the plates too.
+    /// group the paint covers what is below it there, on the plates too. The art of a symbol that an instance
+    /// repaints keeps its paints for that.
     fn clear_inkless_overprints(&self, a: &mut Arc<Node>) {
         let Some((c, proof, visible)) = self.plates else { return };
-        if self.around.get() != (Around { blends: true, isolated: false }) {
+        if self.around.get() != (Around { blends: true, ..Around::default() }) {
             return;
         }
         let none = |ink: vectorcraft_doc::inks::Inks| visible.iter().all(|plate| ink.on_plate(plate) <= 0.0);

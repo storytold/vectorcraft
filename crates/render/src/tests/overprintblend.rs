@@ -2,9 +2,9 @@
 //! a paint keeps what is below it, as on printed plates.
 
 use craft_geom::{Affine, Point, Rect, shapes};
-use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::text::{CharStyle, TextObject};
-use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, FillLayer, Node, NodeId, NodeKind, Symbol};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -127,21 +127,69 @@ fn an_isolated_group_still_blends_as_one_picture() {
     };
     assert_eq!(isolated(BlendMode::Multiply), [100.0, 50.0, 60.0]);
     assert_eq!(isolated(BlendMode::Screen), [0.0, 0.0, 0.0]);
-    // As a symbol. Another instance of it doesn't change that.
+    // As a symbol. Another instance of it, which adds its yellow above, doesn't change that.
     let instance = || Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
     let mut one = blended(instance(), BlendMode::Screen);
     one.isolate = true;
     let mut other = blended(instance(), BlendMode::Multiply);
-    (other.id, other.visible) = (NodeId(904), false);
-    let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(one), Arc::new(other)]));
-    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
-    assert_eq!(inks(&d), [0.0, 0.0, 0.0]);
+    other.id = NodeId(904);
+    let of = |one: &Node, other: &Node| {
+        let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(one.clone()), Arc::new(other.clone())]));
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
+        inks(&d)
+    };
+    assert_eq!(of(&one, &other), [100.0, 0.0, 0.0]);
+    // A hidden one does nothing, alone or in a hidden group.
+    one.visible = false;
+    assert_eq!(of(&one, &other), [100.0, 50.0, 60.0], "hidden");
+    one.visible = true;
+    let mut hidden = Node::group(NodeId(905), vec![Arc::new(one)]);
+    hidden.visible = false;
+    assert_eq!(of(&hidden, &other), [100.0, 50.0, 60.0], "in a hidden group");
     // Also where the symbol's own art has the blend mode, and its instance is isolated.
     let mut alone = instance();
     alone.isolate = true;
     let mut d = over_inks(alone);
     d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(blended(square(yellow(), true), BlendMode::Screen)) });
     assert_eq!(inks(&d)[1..], [0.0, 0.0]);
+}
+
+/// A symbol instance in Multiply that stains its art black prints on the black plate, though the symbol's own yellow
+/// doesn't.
+#[test]
+fn a_stained_instance_in_multiply_keeps_its_stain() {
+    let mut instance = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    instance.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)))));
+    let mut d = over_inks(blended(instance, BlendMode::Multiply));
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
+    assert_eq!(inks(&d)[1], 100.0);
+}
+
+/// Type whose characters overprint, and a gradient with no black in any stop, leave the black below them too.
+#[test]
+fn overprinting_type_and_gradients_leave_the_inks_they_lack() {
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 90.0, fill: yellow(), overprint_fill: true, ..Default::default() };
+    let text = Node::new(NodeId(903), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 90.0), "H", style))));
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 1.0, 0.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.5, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    for (what, art) in [("type", text), ("a gradient", square(gradient, true))] {
+        let d = over_inks(blended(art, BlendMode::Multiply));
+        // The lightest and darkest pixel of a plate.
+        let range = |plate: &str| {
+            let separations = Some(vec![plate.to_string()]);
+            let proof = proof::ProofSetup { separations, ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+            let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+            let levels = || shown.pixels.as_chunks::<4>().0.iter().map(|p| p[0]);
+            (levels().min().unwrap(), levels().max().unwrap())
+        };
+        let (dark, light) = range("Black");
+        assert!(dark == light && (126..=129).contains(&dark), "{what}: 50% black everywhere, {dark} to {light}");
+        let (dark, light) = range("Red Ink");
+        assert_eq!(dark, light, "{what}: the spot ink");
+        let (dark, light) = range("Yellow");
+        assert!(dark < light, "{what} shows, {dark} to {light}");
+    }
 }
 
 /// The preview keeps the art it prepared between frames, for the plate shown. The member of the group is the same

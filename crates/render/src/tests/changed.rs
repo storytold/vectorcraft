@@ -503,6 +503,36 @@ fn an_unchanged_document_changes_nothing_and_a_new_symbol_everything() {
     assert_eq!(redraw(&old, &new), Changed::Everything);
 }
 
+/// The instances of a symbol share the art prepared for Separations Preview, which depends on whether one of them is
+/// isolated: isolating one, or releasing it, changes the others too.
+#[test]
+fn isolating_an_instance_of_an_overprinting_symbol_changes_all_in_separations_preview() {
+    let mut old = Document::new(110.0, 80.0);
+    old.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut art = rect(&mut old, Rect::new(0.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    art.appearance.fill_mut().unwrap().overprint = true;
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+    let l = old.layers[0].id;
+    let mut ids = vec![];
+    for (i, x) in [10.0, 60.0].into_iter().enumerate() {
+        let id = old.alloc_id();
+        let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((x, 10.0)) });
+        n.blend = vectorcraft_color::BlendMode::Multiply;
+        ids.push(old.insert(Some(l), i, n).unwrap());
+    }
+    let mut new = old.clone();
+    new.node_mut(ids[0]).unwrap().isolate = true;
+    let proof = crate::proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let separations = RenderOptions { proof: Some(proof), ..Default::default() };
+    let changed = |old: &Document, new: &Document, opts: &RenderOptions| Renderer::new().changed(old, new, opts);
+    assert_eq!(changed(&old, &new, &separations), Changed::Everything, "isolated");
+    assert_eq!(changed(&new, &old, &separations), Changed::Everything, "released");
+    assert!(matches!(changed(&old, &new, &RenderOptions::default()), Changed::Area(_)), "without the preview");
+    let mut moved = old.clone();
+    moved.node_mut(ids[0]).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+    assert!(matches!(changed(&old, &moved, &separations), Changed::Area(_)), "moved");
+}
+
 /// While a pattern is edited its art also draws in the copies round it: an edit of it changes
 /// everything.
 #[test]
