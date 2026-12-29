@@ -1306,12 +1306,16 @@ fn shaper_keeps_a_stroke_under_the_closing_line_of_an_open_path() {
 }
 
 /// The closing line of an open path that crosses its own fill divides the fill into two faces, but
-/// nothing shows between them, so a scribble in one erases both.
+/// nothing shows between them, so a new fill for one goes to both and a scribble in one erases both.
 #[test]
 fn shaper_scribble_erases_a_fill_on_both_sides_of_its_closing_line() {
     let mut s = session();
     let loop_inside = [(30.0, 50.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0), (70.0, 50.0)];
     open_path(&mut s, &loop_inside, Paint::solid(Color::BLACK));
+    let g = scribble(&mut s, &[[102.0, 20.0], [102.0, 30.0]]);
+    let lower = face(&s, g, 50.0, 75.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [lower.0]})).unwrap();
+    assert_eq!([45.0, 75.0].map(|y| fill(&s, g, 50.0, y)), [Some("#00ff00".into()), Some("#00ff00".into())]);
     let g = scribble(&mut s, &[[45.0, 70.0], [55.0, 80.0]]);
     assert_eq!([45.0, 75.0].map(|y| fill(&s, g, 50.0, y)), [None, None]);
     assert!(!stroke(&s, g, 50.0, 50.0));
@@ -1346,6 +1350,9 @@ fn shaper_scribble_keeps_a_different_fill_across_its_closing_line() {
         .unwrap();
         move_source(&mut s, source, 10.0);
         assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 60.0, y)), [expected.clone(), original]);
+        let lower = face(&s, g, 60.0, 75.0);
+        s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [lower.0]})).unwrap();
+        assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 60.0, y)), [expected.clone(), Some(("#00ff00".to_owned(), 1.0))]);
         let g = scribble(&mut s, &[[55.0, 70.0], [65.0, 80.0]]);
         assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 60.0, y)), [expected, None]);
     }
