@@ -117,7 +117,7 @@ pub use export::{
 };
 pub(crate) use export::{
     contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over,
-    uncut_strokes_warning_over,
+    uncut_strokes_warning_over, writes_blend_loss,
 };
 pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
