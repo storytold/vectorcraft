@@ -93,17 +93,8 @@ fn close_filled_subpaths(n: &Node, path: &mut PathData) {
         return;
     }
     for sub in path.subpaths.iter_mut().filter(|s| !s.closed) {
-        let mut closed = sub.clone();
-        // The handles that point away from the path at its ends would bend the line.
-        if let Some(first) = closed.anchors.first_mut() {
-            first.h_in = first.p;
-        }
-        if let Some(last) = closed.anchors.last_mut() {
-            last.h_out = last.p;
-        }
-        if po::encloses_area(&closed) {
-            closed.closed = true;
-            *sub = closed;
+        if po::encloses_area(sub) {
+            *sub = sub.closed_for_fill();
         }
     }
 }
