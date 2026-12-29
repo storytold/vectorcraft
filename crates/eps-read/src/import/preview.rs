@@ -137,6 +137,7 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
     if let Some(board) = doc.artboards.first_mut() {
         board.rect = frame;
     }
+    doc.recenter_canvas();
     doc.layers.iter().any(|l| l.children().is_some_and(|c| !c.is_empty())).then_some(doc)
 }
 

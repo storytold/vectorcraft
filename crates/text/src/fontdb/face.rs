@@ -242,8 +242,8 @@ pub(crate) struct Shaping {
     pub(crate) shaper: harfrust::ShaperData,
     /// [`FontFace::variations`] for the shaper (advances, kerning, feature variations).
     pub(crate) instance: Option<harfrust::ShaperInstance>,
-    /// The copy of the font file the face is shaped from when its `kern` table's pairs are out of
-    /// order. Everything else (outlines, embedding, packaging) reads the font's own bytes.
+    /// The copy of the font file the face is shaped from when its tables or its `kern` table's pairs
+    /// are out of order. Everything else (outlines, embedding, packaging) reads the font's own bytes.
     sorted_kern: Option<Arc<super::kern_order::SortedKern>>,
 }
 
@@ -296,6 +296,9 @@ pub struct FontFace {
     /// carries ([`FontDb::keep_file_font`]) or uses from a file of its own ([`FontDb::use_document_fonts`]) has none and
     /// draws its stored points: the instructions of a hostile font can take seconds for each glyph.
     pub(super) programs: std::sync::OnceLock<craft::font_instructions::FontPrograms>,
+    /// Has only some glyphs of the font it is named after: a font kept with a document
+    /// ([`FontDb::keep_file_font`]), built from the glyphs its file shows.
+    pub(crate) partial: bool,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,
@@ -423,7 +426,7 @@ impl FontFace {
     pub(crate) fn shaping(&self) -> Option<&Shaping> {
         self.shaping.get_or_init(|| Shaping::of(&self.bytes, self.index, &self.variations)).as_ref()
     }
-    /// The face as the shaper reads it: from the copy with sorted `kern` pairs when it has one, as
+    /// The face as the shaper reads it: from the sorted copy ([`Shaping`]) when it has one, as
     /// [`Self::shaping`] and the shaping plans were made.
     pub(crate) fn hb(&self) -> Option<harfrust::FontRef<'_>> {
         let sorted_kern = self.shaping()?.sorted_kern.as_ref();
@@ -769,6 +772,11 @@ impl FontFace {
             let gid = ['国', 'あ', '一'].into_iter().map(|c| self.glyph_for(c)).find(|g| *g != 0);
             gid.and_then(|g| self.vertical_glyph(g)).map_or(0.38, |(advance, origin)| (origin - advance * 0.5) / self.upem)
         })
+    }
+    /// Give the face `centre` as its [`Self::ideographic_centre`], which nothing has read yet.
+    #[cfg(test)]
+    pub(crate) fn set_ideographic_centre(&self, centre: f64) {
+        assert_eq!(self.ideographic_centre.set(centre), Ok(()), "the face's own centre was read before");
     }
     /// The ideographic character face as margins inside the em box ([`IcfMargins`]): from the
     /// font's BASE table as the OpenType baseline tags define it (`icfb`, `icft` against `ideo`,

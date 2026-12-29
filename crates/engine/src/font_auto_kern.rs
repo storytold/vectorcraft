@@ -15,7 +15,7 @@ use vectorcraft_doc::{Document, cancel};
 
 use crate::cmd::bad;
 use crate::font_design::{Letters, MAX_PAIRS, parse_pairs, parse_pairs_up_to};
-use crate::font_export::{KEY, OutlineUse, Settings};
+use crate::font_export::{KEY, OutlineUse, Settings, check_saved_option_shape, read_saved_settings};
 use crate::font_kerning::ClassAmounts;
 
 pub const COMMAND: &str = "document.autoSpaceAndKern";
@@ -65,7 +65,7 @@ pub struct AutoKerning {
 /// `saved` for `doc`. Custom glyph metrics stay. Pairs set by hand stay unless `replace` is set. It reports its
 /// progress to [`cancel::progress`] and stops when the work on this thread is canceled.
 pub fn auto_space_and_kern(doc: &Document, saved: &Value, margin: Option<u16>, replace: bool) -> crate::Result<AutoKerning> {
-    let mut settings: Settings = serde_json::from_value(saved.clone()).map_err(|e| bad(COMMAND, e.to_string()))?;
+    let mut settings: Settings = read_saved_settings(saved).map_err(|e| bad(COMMAND, e))?;
     settings.auto_space = true;
     settings.margin = margin.unwrap_or(settings.margin);
     if settings.margin > 500 {
@@ -119,10 +119,9 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
         .map(|n| n as u16);
     let replace = params.get("replace").map(|v| v.as_bool().ok_or_else(|| bad(COMMAND, "replace must be a boolean."))).transpose()?;
     let st = session.doc()?;
-    let mut saved = st.doc.unknown.get(KEY).cloned().unwrap_or_else(|| json!({}));
-    if !saved.is_object() {
-        return Err(bad(COMMAND, "The font settings saved in the drawing cannot be read."));
-    }
+    let saved = st.doc.unknown.get(KEY);
+    check_saved_option_shape(saved, COMMAND)?;
+    let mut saved = saved.cloned().unwrap_or_else(|| json!({}));
     if let Some(family) = params.get("family") {
         let family = family.as_str().ok_or_else(|| bad(COMMAND, "family must be text."))?;
         saved["family"] = family.into();
@@ -538,6 +537,18 @@ mod tests {
         pairs.extend(delta.map(|delta| format!("{ab} {delta}")));
         settings["pairs"] = pairs.join(", ").into();
         session.execute("document.setFontSettings", &settings).unwrap();
+    }
+
+    #[test]
+    fn auto_kerning_refuses_saved_lists() -> crate::Result<()> {
+        let mut session = session(&[('A', TRIANGLE)]);
+        let list = json!(["Proof", {}, false, 70, "", 800, "", "", "", {}]);
+        std::sync::Arc::make_mut(&mut session.doc_mut()?.doc).unknown.insert(KEY.into(), list.clone());
+        let result = session.execute(COMMAND, &json!({"family": "Proof"}));
+        let expected = format!("{}\nSpecify a font settings object.", crate::font_export::UNREADABLE_SETTINGS);
+        assert!(matches!(&result, Err(EngineError::BadParams { msg, .. }) if msg == &expected), "{result:?}");
+        assert_eq!(session.doc()?.doc.unknown.get(KEY), Some(&list));
+        Ok(())
     }
 
     #[test]

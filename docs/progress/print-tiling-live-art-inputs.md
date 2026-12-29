@@ -1,0 +1,1 @@
+Show Print Tiling refreshes its page guides when a linked document finishes loading or when available fonts or plug-in effects change. The guides follow Ignore Artboards and Skip Blank Artboards even when the open document has had no edits. The printed area and both of those options count the brush art of a linked document, which can reach past its box.

@@ -36,7 +36,7 @@ use craft_cfb::CompoundFile;
 use flate2::read::ZlibDecoder;
 use vectorcraft_doc::cancel;
 
-use super::super::docx::pictures::{Drawings, LeftOut, Limits, MAX_PICTURE, Space, unless_cropped};
+use super::super::docx::pictures::{Drawings, LeftOut, Limits, Space, unless_cropped};
 use super::super::pictures::{Picture, Pictures, Readers, Source};
 use super::{bytes_at, u16_at, u32_at};
 
@@ -239,12 +239,16 @@ impl<'a> Inline<'a> {
 /// The `Data` stream of `file`, whose bytes count towards the limit on all pictures.
 fn data(file: Option<&CompoundFile<'_>>, drawings: &mut Drawings<'_>) -> Result<Vec<u8>, LeftOut> {
     let file = file.ok_or(LeftOut::Unreadable)?;
-    let data = file.read_path_capped("Data", drawings.limits.bytes).map_err(|error| match error {
-        craft_cfb::Error::LimitExceeded(_) => LeftOut::Limit,
-        _ => LeftOut::Unreadable,
-    })?;
-    drawings.spend(data.len() as u64)?;
-    Ok(data)
+    let size = file.find("Data").ok().and_then(|id| file.entry(id)).ok_or(LeftOut::Unreadable)?.size;
+    // Taken before the stream is read, which can need more memory than is free.
+    drawings.spend(size)?;
+    file.read_path_capped("Data", size).map_err(|error| {
+        drawings.give_back(size);
+        match error {
+            craft_cfb::Error::LimitExceeded(_) => LeftOut::Limit,
+            _ => LeftOut::Unreadable,
+        }
+    })
 }
 
 /// A record of \[MS-ODRAW\] (§2.2.1).
@@ -674,10 +678,7 @@ fn load(kind: u16, body: &[u8], name: &str, drawings: &mut Drawings<'_>) -> Resu
 
 /// The file `bytes`, taken of the limits.
 fn stored<'d>(bytes: &'d [u8], drawings: &mut Drawings<'_>) -> Result<&'d [u8], LeftOut> {
-    if bytes.len() > MAX_PICTURE {
-        return Err(LeftOut::Limit);
-    }
-    drawings.spend(bytes.len() as u64)?;
+    drawings.spend_file(bytes.len())?;
     Ok(bytes)
 }
 
@@ -698,10 +699,7 @@ fn metafile(body: &[u8], name: &str, drawings: &mut Drawings<'_>) -> Result<Sour
     }
     // Compressed bytes that unpack to little take as long to read as ones that unpack to more.
     let cost = size.max(bytes.len());
-    if cost > MAX_PICTURE {
-        return Err(LeftOut::Limit);
-    }
-    drawings.spend(cost as u64)?;
+    drawings.spend_file(cost)?;
     // A metafile that unpacks to more than the size it gives is damaged, and isn't unpacked further.
     let mut unpacked = vec![];
     let read = ZlibDecoder::new(bytes).take(size as u64 + 1).read_to_end(&mut unpacked);
@@ -717,6 +715,7 @@ mod tests {
     use vectorcraft_metafile::Kind;
 
     use super::*;
+    use crate::docx::pictures::MAX_PICTURE;
     use crate::tests::{
         EMF as EMF_BLIP, PIB as PIB_PROPERTY, READERS, Stored, WMF as WMF_BLIP, blip, compound_file, metafile, metafile_blip, png, png_blip, record,
         shape, zlib,

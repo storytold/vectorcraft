@@ -8,7 +8,8 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
 use crate::import::native::{
-    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, SHOWN_ART_LEFT_OUT, SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT,
+    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, SHOWN_ART_LEFT_OUT,
+    SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT,
 };
 
 /// `data` as ASCII85, up to the `~>`.
@@ -1446,6 +1447,19 @@ fn unread_mask_leaves_with_an_unread_owner() {
         assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`, placed files)")]);
     }
 
+    // So does a mask that is read, turned off too.
+    let masked = masked_by(&square(30, 30));
+    let read = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let off = read.replacen("%_1 /Bool (Clipping) ,\n", "%_1 /Bool (Clipping) ,\n%_1 /Bool (Disabled) ,\n", 1);
+    assert_ne!(off, read);
+    for mask in [read, off.as_str()] {
+        let art = native(&layer("Art", true, &format!("{}\n{bounded}{mask}", square(10, 10))));
+        let (doc, notes) = alone_leaving_out(&art).unwrap();
+        let [path] = doc.layers[0].children().unwrap().as_slice() else { panic!("one surviving path: {notes:?}") };
+        assert!(path.extras().mask.is_none(), "{mask}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (placed files)")], "{notes:?}");
+    }
+
     for before in [String::new(), format!("{bounded}0 w\n")] {
         let art = native(&(layer("Live", true, &square(80, 80)) + &layer("Masked", true, &format!("{before}{dictionary}"))));
         let error = alone_leaving_out(&art).unwrap_err();
@@ -1508,14 +1522,26 @@ fn ruler_guides_do_not_count_as_remaining_art() {
     assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet");
 }
 
-/// The transparency written after an object that is left out isn't given to the group before it.
+/// The transparency written after an object that is left out isn't given to the group before it, nor to
+/// the layer, whose own is still read after it.
 #[test]
 fn what_follows_an_object_that_is_left_out_is_not_the_group_before_its() {
-    let body = os1_group(&square(50, 10)) + "/SymbolInstance :\n(Gone) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n2 0.5 0 0 0 Xy\n9 () XW\n";
-    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
-    let [group] = doc.layers[0].children().unwrap().as_slice() else { panic!("a group alone: {notes:?}") };
-    assert_eq!((group.opacity, group.blend), (1.0, vectorcraft_color::BlendMode::Normal));
-    assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (symbols)")], "{notes:?}");
+    use vectorcraft_color::BlendMode::{Multiply, Normal, Screen};
+    let gone = "/SymbolInstance :\n(Gone) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n";
+    let (own, layers) = ("2 0.5 0 0 0 Xy\n9 () XW\n", "1 0.25 0 0 0 Xy\n0 0 Xd\n7 () XW\n");
+    for (after, state) in [
+        (own.to_string(), (1.0, Normal)),
+        (layers.to_string(), (0.25, Multiply)),
+        (format!("{own}{layers}"), (0.25, Multiply)),
+        ("2 0.5 0 0 0 Xy\n".into(), (0.5, Screen)),
+    ] {
+        let body = os1_group(&square(50, 10)) + gone + &after;
+        let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+        let [group] = doc.layers[0].children().unwrap().as_slice() else { panic!("a group alone: {notes:?}") };
+        assert_eq!((group.opacity, group.blend), (1.0, Normal), "{after}");
+        assert_eq!((doc.layers[0].opacity, doc.layers[0].blend), state, "the layer after {after}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (symbols)")], "{notes:?}");
+    }
 }
 
 /// Does `n` have a fill, and a stroke, that paints something?
@@ -1547,6 +1573,12 @@ fn a_pattern_that_is_not_in_the_file_paints_with_nothing() {
         assert_eq!(painted(&art[0]), paints, "{what}");
         assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (pattern fills)")], "{what}: {notes:?}");
     }
+    // On the copy of an object that its drawn look stands for, the pattern is no part of what shows.
+    let copy: String = format!("0 1 1 0 k\n{stroke}\n{path}\n1 BB").lines().map(|l| format!("%_{l}\n")).collect();
+    let body = format!("{}9 () XW\n{copy}1 (Missing) XW\n", os1_group(&square(50, 10)));
+    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"], "{notes:?}");
+    assert_eq!(left_out_art(&notes), Vec::<&str>::new(), "{notes:?}");
 }
 
 /// A file whose layers have nothing but art that can't be read still says why it doesn't open, and one
@@ -8758,6 +8790,18 @@ fn page_art_of_an_eps_that_its_layers_dont_have_stays_above_them() {
     }
 }
 
+/// The page's type of a text object with a name of its own takes that name, as other art takes its object's.
+#[test]
+fn the_page_type_of_an_eps_takes_the_name_of_its_text() {
+    let words = format!("{}\n{}", legacy_text(10, 50, "Hi"), vectorcraft_testkit::ai::named("Title"));
+    let layers = [layer("Words", true, &words), layer("Art", true, &format!("{}\n{UNDRAWN}", square(10, 10)))].concat();
+    let page = format!("0 0 0 1 setcmykcolor /Helvetica findfont 12 scalefont setfont 10 50 moveto (Hi) show\n{}", page_square(10, 10));
+    let r = import(&eps(&page, &native(&layers))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+    let art: Vec<_> = r.document.layers[0].children().unwrap().iter().map(|n| n.name.as_deref()).collect();
+    assert_eq!(art, [Some("Title")], "{:?}", r.warnings);
+}
+
 /// The art of a large canvas editing copy is matched at the page's size.
 #[test]
 fn the_page_art_of_a_large_canvas_eps_goes_on_its_layers() {
@@ -8905,6 +8949,114 @@ fn type_asked_for_as_outlines_leaves_a_file_whose_type_shows_as_its_pdf_part() {
     let hidden = native_with_text(&(layer("Art", true, &square(10, 10)) + &layer("Notes", false, &text_object(0))), &doc);
     let (d, w, _) = crate::layered_ai(&private(&hidden), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();
     assert_eq!(names(&d), ["Art", "Notes"], "{w:?}");
+}
+
+/// Stand-ins for the outlines of two lines of 11 letters, 12 points apart: a black box for each letter.
+fn two_outlined_lines() -> String {
+    let letter = |x: u32, y: u32| format!("{x} {y} m\n{} {y} L\n{} {} L\n{x} {} L\nf\n", x + 3, x + 3, y + 5, y + 5);
+    let letters: String = [70, 58].into_iter().flat_map(|y| (0..11).map(move |i| letter(12 + 4 * i, y))).collect();
+    format!("0 0 0 1 k\n{letters}")
+}
+
+/// [`pdf_part`] with a line of 11 letters of 8 points on each baseline of `lines`, each a text object.
+fn pdf_part_with_lines(lines: &[f64]) -> Document {
+    let mut page = pdf_part(10.0, 86.0);
+    let layer = page.layers[0].id;
+    for y in lines {
+        let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(12.0, *y), "Hello all you", style);
+        let id = page.alloc_id();
+        page.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    }
+    page
+}
+
+/// [`pdf_part_with_lines`] with the type of [`two_outlined_lines`], its lines 10 points apart.
+fn pdf_part_with_two_lines() -> Document {
+    pdf_part_with_lines(&[30.0, 40.0])
+}
+
+/// A file whose page has live type where its layers have the outlines of that type opens from the
+/// layers: the outlines stay outlines, art outside the artboard and the type of a hidden layer come in,
+/// and a note says so.
+#[test]
+fn a_page_with_live_type_where_the_layers_have_outlines_opens_from_the_layers() {
+    let doc = unsplit_text_document(&[("Hi\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let words = two_outlined_lines();
+    let layers = [
+        layer("Art", true, &square(10, 10)),
+        layer("Words", true, &words),
+        layer("Scraps", true, &square(120, 10)),
+        layer("Notes", false, &text_object(0)),
+    ];
+    let noted = |notes: &[String]| notes.iter().any(|n| n.ends_with(PAGE_TYPE_AS_OUTLINES));
+    let file = private(&native_with_text(&layers.concat(), &doc));
+    let (d, notes, read) = crate::layered_ai(&file, pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    assert_eq!(names(&d), ["Art", "Words", "Scraps", "Notes"], "{notes:?}");
+    assert_eq!(kinds(&d.layers[1]), ["path"; 22], "{notes:?}");
+    assert!(d.layers[2].visual_bounds().is_some_and(|b| b.x0 > d.artboards[0].rect.x1), "{notes:?}");
+    assert_eq!(all_texts(&d), ["Hi"], "{notes:?}");
+    assert!(noted(&notes) && !notes.iter().any(|n| crate::is_loss(n)), "{notes:?}");
+    // So does a file without any text object, and an EPS.
+    let art = native(&(layer("Art", true, &square(10, 10)) + &layer("Words", true, &words)));
+    // The second line of the page is clear of its outlines, which are above it.
+    let (_, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_lines(&[30.0, 60.0]), vec![], false, false, 1.0).unwrap();
+    assert!(read && noted(&notes), "{notes:?}");
+    let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
+    assert!(read && noted(&notes), "{notes:?}");
+    assert_eq!((names(&d), all_texts(&d).len()), (vec!["Art".into(), "Words".into()], 0), "{notes:?}");
+    let page = format!(
+        "{}\n0 0 0 1 setcmykcolor /Helvetica findfont 8 scalefont setfont 12 70 moveto (Hello all you) show 12 60 moveto (Hello all you) show",
+        page_square(10, 10)
+    );
+    let r = import(&eps(&page, &art)).unwrap();
+    assert!(noted(&r.warnings), "{:?}", r.warnings);
+    assert_eq!((names(&r.document), all_texts(&r.document).len()), (vec!["Art".into(), "Words".into()], 0), "{:?}", r.warnings);
+}
+
+/// Layers whose type the page shows and that were not read completely, or that have no outlines where
+/// the page has type, are not used: the file comes in as its PDF part.
+#[test]
+fn page_type_without_outlines_or_beside_unread_art_keeps_the_pdf_part() {
+    let doc = unsplit_text_document(&[("Hi\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let words = two_outlined_lines();
+    let one_box = "0 0 0 1 k\n12 58 m\n76 58 L\n76 75 L\n12 75 L\nf\n";
+    // The first contours of the outlines, fewer than half as many as the letters.
+    let few = words.split_inclusive("f\n").take(10).collect::<String>();
+    let unread = os1_group(&(square(50, 10) + "\nZZ"));
+    for (what, art, story, hidden) in [
+        ("no outlines", String::new(), 0, ""),
+        ("one box over the type", one_box.to_string(), 0, ""),
+        ("a few outlines", few, 0, ""),
+        ("an unread object", words.clone() + &unread, 0, ""),
+        ("an unread object on a hidden layer", words.clone(), 0, unread.as_str()),
+        ("a text object without its story", words, 5, ""),
+    ] {
+        let notes = text_object(story) + "\n" + hidden;
+        let layers = layer("Art", true, &(square(10, 10) + "\n" + &art)) + &layer("Notes", false, &notes);
+        let file = private(&native_with_text(&layers, &doc));
+        let (d, notes, read) = crate::layered_ai(&file, pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d).len()), (vec!["Layer 1".into()], 2), "{what}: {notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.contains(PAGE_TYPE_ALONE)), "{what}: {notes:?}");
+    }
+}
+
+/// Layers with the outlines of the page's type are still compared with the page away from that type:
+/// art that only the page has keeps the PDF part.
+#[test]
+fn art_only_the_page_has_beside_outlined_type_keeps_the_pdf_part() {
+    let art = native(&(layer("Art", true, &square(10, 10)) + &layer("Words", true, &two_outlined_lines())));
+    let mut page = pdf_part_with_two_lines();
+    let other = craft_geom::shapes::rectangle(craft_geom::Rect::new(80.0, 80.0, 90.0, 90.0));
+    let look = (*page.layers[0].children().unwrap()[0].appearance).clone();
+    let (id, layer) = (page.alloc_id(), page.layers[0].id);
+    page.insert(Some(layer), 0, Node::path(id, other, look)).unwrap();
+    let (d, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+    assert!(!read, "{notes:?}");
+    assert_eq!(names(&d), ["Layer 1"], "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && !n.contains(PAGE_TYPE_ALONE)), "{notes:?}");
 }
 
 /// A point of the art (y up) on the canvas of a file whose template box is centred at (50, 50).

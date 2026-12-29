@@ -2,10 +2,10 @@ use super::actual_text::{ActualGlyph, ActualLetter};
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART, HIDDEN_ART_MOVED,
-    LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
-    OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW, SPAN_OUTLINES_OVER_LETTERS,
-    SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
+    LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OBJECT_MEMORY, OUTLINE_MEMORY, OUTLINED_TEXT_NOTE,
+    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW,
+    SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
 };
 use super::layer_clips::{Part, SharedClip};
 use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
@@ -22,12 +22,13 @@ use super::{
     gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, note_added_stops,
     shading_gradient,
 };
-use crate::import_fonts::program_facts;
+use crate::import_fonts::{FileProgram, program_facts};
 use crate::import_scan::MAX_NESTING;
 use crate::import_text::{LineFacts, LineStrokes, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
-use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, shown_scale};
+use vectorcraft_doc::source::{Chunks, Room};
+use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -111,6 +112,11 @@ impl<'p> Builder<'p> {
         Self {
             colors,
             next,
+            first: next,
+            room: None,
+            most_objects: max_objects().saturating_add(max_objects() / 4),
+            most_outlined: MAX_OUTLINED,
+            outline_room: Room::new(MAX_OUTLINED, OUTLINE_MEMORY),
             stack: vec![],
             root_groups: vec![],
             drawn: vec![],
@@ -227,49 +233,104 @@ impl<'p> Builder<'p> {
             && self.cover_corners_left >= MAX_COVER_CORNERS.div_ceil(2)
             && self.below_frames_left >= MAX_BELOW_FRAMES.div_ceil(2)
             && self.line_pairs_left >= crate::import_reach::MAX_LINE_PAIRS.div_ceil(2)
-            && self.outlined <= MAX_OUTLINED / 2
+            && self.outlined <= self.most_outlined / 2
     }
 
+    /// The id of the next object. Without memory for more objects than one chunk of the file may make,
+    /// nothing more is added to the art ([`Self::out_of_memory`]).
     pub(super) fn id(&mut self) -> NodeId {
         let id = NodeId(self.next);
         self.next += 1;
+        self.out_of_memory();
         id
     }
 
-    /// A deep copy of `node` with fresh ids.
-    fn reid(&mut self, node: &Node) -> Node {
-        // Each copy counts against the import's objects: once they are spent nothing more is
-        // drawn through a mask, so the copying stops too.
+    /// Checks the memory for the objects past those of one chunk: the ones made, or the ones counted against
+    /// the import's objects where those are more, as the uses of a mask that share its art are copies of it in
+    /// the document ([`Self::fresh_mask`]). Whether the memory ran out, so that some of the art is missing.
+    pub(super) fn out_of_memory(&mut self) -> bool {
+        self.out_of_memory_for(0)
+    }
+
+    /// Checks the memory for `objects` more objects before making them.
+    fn out_of_memory_for(&mut self, objects: usize) -> bool {
+        let Some(room) = &mut self.room else { return false };
+        let made = usize::try_from(self.next.saturating_sub(self.first)).unwrap_or(usize::MAX);
+        let left = self.objects_left.saturating_add(self.split_objects_left);
+        let full = room.check(made.max(self.most_objects.saturating_sub(left)).saturating_add(objects)).is_err();
+        if full {
+            (self.objects_left, self.split_objects_left) = (0, 0);
+        }
+        full
+    }
+
+    /// Checks whether another outline may be made and whether there is memory for its `points`.
+    pub(super) fn outlines_fit(&mut self, points: usize) -> Result<(), &'static str> {
+        if self.outlined >= self.most_outlined {
+            return Err(MEAN_WEIGHTS);
+        }
+        if self.most_outlined > MAX_OUTLINED {
+            self.outline_room.check(self.outlined.saturating_add(points)).map_err(|_| MEAN_WEIGHTS_MEMORY)?;
+        }
+        Ok(())
+    }
+
+    /// Allows the import the objects and the outlines of lines of one chunk for each of the file's `chunks`.
+    pub(super) fn in_chunks(mut self, chunks: Chunks) -> Self {
+        self.most_outlined = chunks.count(MAX_OUTLINED);
+        self.objects_left = chunks.count(max_objects());
+        self.split_objects_left = self.objects_left / 4;
+        self.most_objects = self.objects_left.saturating_add(self.split_objects_left);
+        self.room = (chunks != Chunks::default()).then(|| Room::new(max_objects(), OBJECT_MEMORY));
+        self
+    }
+
+    /// Makes a deep copy of `node` with fresh ids after [`Self::fresh_mask`] checks memory for the whole copy.
+    fn reid(&mut self, node: &Node) -> Option<Node> {
+        // Each copy counts against the import's objects.
         self.objects_left = self.objects_left.saturating_sub(1);
+        let id = self.id();
+        if self.room.as_ref().is_some_and(Room::is_full) {
+            return None;
+        }
         let mut n = node.clone();
-        n.id = self.id();
+        n.id = id;
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
-            *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
+            *ch = old.iter().map(|c| self.reid(c).map(Arc::new)).collect::<Option<Vec<_>>>()?;
         }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.clone()) {
-            n.extras_mut().mask = Some(Box::new(self.copied_mask(*m)));
+            n.extras_mut().mask = Some(Box::new(self.copied_mask(*m)?));
         }
-        n
+        Some(n)
     }
 
-    /// `m` with a copy of its art, with fresh ids.
-    fn copied_mask(&mut self, mut m: OpacityMask) -> OpacityMask {
-        m.art = Arc::new(self.reid(&m.art));
-        m
+    /// Copies the art of `m` with fresh ids if there is memory for it.
+    fn copied_mask(&mut self, mut m: OpacityMask) -> Option<OpacityMask> {
+        m.art = Arc::new(self.reid(&m.art)?);
+        Some(m)
     }
 
-    /// `m` with fresh ids for its art: a mask read once can mask several objects. Without enough left of
-    /// [`MAX_MASK_COPY_POINTS`], `m` with the art read, which draws the same. Its objects count as those
-    /// of a copy do: the finished document gives each of them an id of its own
-    /// ([`vectorcraft_doc::Document::fix_next_id`]), which copies the object and its
-    /// [`MaskCopy::unshared`] points. Those count as objects too.
-    fn fresh_mask(&mut self, m: OpacityMask) -> OpacityMask {
+    /// Gives the art of `m` fresh ids so that a mask read once can mask several objects. When
+    /// [`MAX_MASK_COPY_POINTS`] is spent, the mask shares its art until the document gives each object
+    /// a fresh id ([`vectorcraft_doc::Document::fix_next_id`]). The objects and their [`MaskCopy::unshared`]
+    /// points count toward the object budget. Returns `None` when memory runs out.
+    fn fresh_mask(&mut self, m: OpacityMask) -> Option<OpacityMask> {
+        if self.out_of_memory() {
+            return None;
+        }
         let copy = self.mask_copy(&m);
         let Some(left) = self.mask_points_left.checked_sub(copy.points) else {
-            self.objects_left = self.objects_left.saturating_sub(copy.objects_of_shared());
-            return m;
+            let objects = copy.objects_of_shared();
+            if self.out_of_memory_for(objects) {
+                return None;
+            }
+            self.objects_left = self.objects_left.saturating_sub(objects);
+            return Some(m);
         };
+        if self.out_of_memory_for(copy.objects) {
+            return None;
+        }
         self.mask_points_left = left;
         self.copied_mask(m)
     }
@@ -615,6 +676,7 @@ impl<'p> Builder<'p> {
         let objects = 1 + usize::from(n.extras().mask.is_some());
         let Some(left) = self.objects_left.checked_sub(objects) else {
             self.lines.remove(&n.id);
+            self.pages.round_strokes.remove(&n.id);
             self.warn(TOO_MANY_OBJECTS);
             return;
         };
@@ -850,7 +912,7 @@ impl<'p> Builder<'p> {
                 }
             }
             MaskSpec::Mask(m) => {
-                let m = self.fresh_mask(m.clone());
+                let Some(m) = self.fresh_mask(m.clone()) else { return };
                 let node = match <[Arc<Node>; 1]>::try_from(art) {
                     Ok([one]) if one.extras().mask.is_none() => self.masked_object(Arc::unwrap_or_clone(one), m),
                     Ok([one]) => self.masked_group(vec![one], m),
@@ -971,7 +1033,7 @@ impl<'p> Builder<'p> {
     /// The object `n`, all the art of a group, drawn through a copy of `mask`, the mask of the group. One with
     /// a mask of its own gets one mask that is both ([`Self::both_masks`]).
     fn through_group_mask(&mut self, mut n: Node, mask: OpacityMask) -> Node {
-        let mask = self.fresh_mask(mask);
+        let Some(mask) = self.fresh_mask(mask) else { return n };
         let own = n.extras_if_any().and_then(|e| e.mask.take());
         match own {
             None => self.masked_object(n, mask),
@@ -1098,13 +1160,12 @@ impl<'p> Builder<'p> {
     }
 
     /// Can the object `only` of a group take what the group has ([`Self::folded`]): its blend mode,
-    /// isolation (`isolate`) and `mask`? One with a mask and a blend mode of its own does not take the
-    /// mask of a group with another blend mode, unless the group isolates, so that both blend modes stay.
+    /// isolation (`isolate`) and `mask`? Keep both blend modes of a non-isolated group and its child.
     fn takes_group(&mut self, only: &Arc<Node>, blend: BlendMode, isolate: bool, mask: Option<&OpacityMask>) -> bool {
         let both_blend = !isolate && blend != BlendMode::Normal && only.blend != BlendMode::Normal;
         (!only.is_container() || (blend == BlendMode::Normal && self.open_groups.draws_elements() && blended_shading(only)))
             && (!isolate || isolates_inside(only, &self.cell_blends))
-            && !(both_blend && mask.is_some() && only.extras().mask.is_some())
+            && !both_blend
             && self.takes_mask(only, mask)
     }
 
@@ -1368,7 +1429,15 @@ impl<'p> Builder<'p> {
             }
             FrameKind::Clip(clip, opened) => {
                 let area = clip.path_data().map(|p| p.to_bezpath()).filter(is_rectangle).map(|p| p.bounding_box().inflate(0.01, 0.01));
-                let noop = area.is_some_and(|r| bounds(&f.children).is_some_and(|b| contains(r, b)));
+                let noop = area.is_some_and(|r| {
+                    if self.pages.round_strokes.is_empty() {
+                        return bounds(&f.children).is_some_and(|b| contains(r, b));
+                    }
+                    !f.children.is_empty()
+                        && f.children
+                            .iter()
+                            .all(|n| crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_some_and(|b| contains(r, b)))
+                });
                 let art = grouped(f.children, f.child_groups, rest);
                 if noop {
                     // A rectangle around all of its art (a form's box) clips nothing.
@@ -1497,7 +1566,7 @@ impl<'p> Builder<'p> {
                     } else if off {
                         g.knockout = Knockout::Off;
                     }
-                    g.extras_mut().mask = mask.map(|m| Box::new(self.fresh_mask(m)));
+                    g.extras_mut().mask = mask.and_then(|m| self.fresh_mask(m)).map(Box::new);
                     Some(g)
                 };
                 clips.into_iter().rev().fold(node, |inner, mut clip| {
@@ -1677,9 +1746,14 @@ impl<'p> Builder<'p> {
             return children.iter().filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b));
         }
         let shown = n.visual_bounds();
-        let Some(ink) = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b))) else { return shown };
-        let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
-        Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
+        let ink = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b)));
+        let shown = if let Some(ink) = ink {
+            let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
+            Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
+        } else {
+            shown
+        };
+        craft_geom::union_opt(shown, crate::import_lines::pending_round_bounds(n, &self.pages.round_strokes, shown))
     }
 
     /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
@@ -2045,7 +2119,7 @@ impl<'p> Builder<'p> {
                 c.blend = n.blend;
             }
             if let Some(m) = mask {
-                c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())));
+                c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())?));
             }
             c.isolate |= n.isolate;
             if !n.passes_knockout_through() && c.passes_knockout_through() {
@@ -2753,6 +2827,7 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
+        let programs = std::mem::take(&mut line.programs);
         let unlike_type = |&(at, own): &(usize, Option<usize>)| glyphs.get(at).is_some_and(|g| unlike(&glyphs, own, g));
         let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
         over.append(&mut line.strokes_apart);
@@ -2775,6 +2850,7 @@ impl<'p> Builder<'p> {
                 None
             };
             let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, opacity, &strokes) } else { None });
+            self.license_text_line(programs, note);
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -2783,7 +2859,17 @@ impl<'p> Builder<'p> {
                     facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                 }
-                self.push_line(t, opacity, facts, strokes);
+                let round_stroke =
+                    if opacity >= 0.999 && crate::import_lines::round_stroke(&t, &facts).is_some() && round_strokes_clear_of_later_fills(&glyphs) {
+                        glyphs
+                            .iter()
+                            .filter(|glyph| glyph.stroke.is_some() && !glyph.path.elements().is_empty())
+                            .map(|glyph| glyph.ink().bounds())
+                            .reduce(|a, b| a.union(b))
+                    } else {
+                        None
+                    };
+                self.push_line(t, opacity, facts, strokes, round_stroke);
                 if !over.is_empty() {
                     self.note_covering_outlines(&glyphs, &over);
                     self.outline_line(glyphs_at(glyphs, &over), OUTLINED_TEXT_NOTE);
@@ -2801,6 +2887,14 @@ impl<'p> Builder<'p> {
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
             self.push_node(n);
+        }
+    }
+
+    /// Count the programs of live type. A reshaped line can also become type on a second reading
+    /// with the fonts kept on the first.
+    fn license_text_line(&mut self, programs: HashSet<FileProgram>, note: Option<&str>) {
+        if matches!(note, None | Some(RESHAPED_TEXT_NOTE)) {
+            self.file_glyphs.license_line(programs);
         }
     }
 
@@ -2917,9 +3011,12 @@ impl<'p> Builder<'p> {
 
     /// Type `t` of a finished line, which told `facts`, comes in at `opacity`, and the lines of
     /// `strokes` over it ([`TextLine::split_strokes`]), which are of its text object and operators.
-    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: LineStrokes) {
+    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: LineStrokes, round_stroke: Option<Rect>) {
         let (knockout_object, fill_stroke) = (facts.knockout_object, facts.fill_stroke);
         let line = self.id();
+        if let Some(bounds) = round_stroke {
+            self.pages.round_strokes.insert(line, bounds);
+        }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
             let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
@@ -4170,18 +4267,22 @@ impl<'p> Builder<'p> {
             None => line.push(&look, at, opacity, advance, &text),
         };
         let stroking = look.fill.is_none() && look.stroke.is_some();
+        let shown = self.glyph_text();
+        let operator = shown.fill_stroke.then_some(shown.operator);
         // A see-through stroke, or one over a see-through fill, goes on a line of such strokes
         // alone: [`import_lines`] makes one object of it and the line filled below it.
-        let over_fill = stroking && self.fill_pass.stroke(key, at, opacity, &text);
+        let over_fill = stroking && self.fill_pass.stroke(operator, key, at, opacity, &text);
+        let separate_pass = over_fill && operator.is_some();
         if look.fill.is_some() {
-            self.fill_pass.fill(key, at, opacity, &text);
+            self.fill_pass.fill(operator, key, at, opacity, &text);
         }
         // A stroke over a glyph filled before it, on the open line or one the same operator's
         // kerning finished: matched once its stroke pass ends.
         if let Some(s) = &look.stroke
             && stroking
+            && !separate_pass
         {
-            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text());
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, shown);
             let (text, stroke) = (text.clone(), s.clone());
             let h = HeldStroke { font: key, at, opacity, text, stroke, overprint, glyph, actual: None, apart: false, first: (0, 0) };
             if self.hold_stroke(h) {
@@ -4193,6 +4294,7 @@ impl<'p> Builder<'p> {
         // A stroke over the glyph just filled (fill and stroke rendering).
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
             && stroking
+            && !separate_pass
             && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
         {
             // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
@@ -4215,16 +4317,15 @@ impl<'p> Builder<'p> {
         let outline = o.outline();
         // A font the file carries for a family that isn't available: the glyph goes into the font
         // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
-        if let Some(font) = self.file_font(key, o, &look) {
+        if let Some(program) = self.file_font(key, o, &look) {
             // A glyph set vertically has no horizontal width: its column's, twice its center.
             let advance = match vx {
                 Some(vx) => 2.0 * vx,
                 None => width.map_or(500.0, f64::from),
             };
-            let kept = self.file_glyphs.gather_or_match(font, &logical, &outline, advance);
+            let kept = self.file_glyphs.gather_or_match(program, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
-                line.file_font = true;
-                line.file_conflict |= !kept;
+                line.note_file_glyph(program, &outline, !kept);
                 if kept && top.is_none() {
                     line.remember_file_glyph_text(logical);
                 }
@@ -4245,14 +4346,14 @@ impl<'p> Builder<'p> {
     }
 
     /// The font among the glyphs gathered for fonts kept with the document that glyphs of font
-    /// `key` (drawn with `look`) go into: when the file carries the font's program, no installed
-    /// face has its PostScript name, and its family and style aren't available as named. Decided
-    /// once per font.
-    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
+    /// `key` (drawn with `look`) go into, with the program's license flags: when the file carries
+    /// the font's program, no installed face has its PostScript name, and its family and style
+    /// aren't available as named. Decided once per font.
+    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<FileProgram> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
-        let font = self.keeps_file_font(key, o, look).then(|| {
+        let program = self.keeps_file_font(key, o, look).then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -4263,10 +4364,10 @@ impl<'p> Builder<'p> {
             };
             let (ascent, descent) = metrics.unwrap_or_default();
             let info = || FileFontInfo { family: look.family.clone(), style: look.style.clone(), postscript, ascent, descent, fs_type };
-            self.file_glyphs.font(&look.family, &look.style, info)
+            FileProgram { font: self.file_glyphs.font(&look.family, &look.style, info), fs_type }
         });
-        self.file_fonts.insert(key, font);
-        font
+        self.file_fonts.insert(key, program);
+        program
     }
 
     /// Whether the font qualifies to be kept with the document.
@@ -4289,6 +4390,23 @@ fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
         same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own).zip(line(stroke)).is_some_and(|(a, b)| a == b)
     };
     !own.and_then(|own| glyphs.get(own)).is_some_and(|own| own.draws_as(stroke) || alike(own))
+}
+
+/// Moving the character strokes above the fills is safe when no later text show paints over
+/// an earlier stroke. Keep the overlap work bounded on very long lines of type.
+fn round_strokes_clear_of_later_fills(glyphs: &[GlyphRun]) -> bool {
+    let Some(first) = glyphs.first() else { return true };
+    if glyphs.iter().all(|glyph| glyph.text.operator == first.text.operator) || glyphs.iter().all(|glyph| glyph.stroke.is_some()) {
+        return true;
+    }
+    if glyphs.len() > 256 {
+        return false;
+    }
+    let fills: Vec<_> = glyphs.iter().filter(|g| g.stroke.is_none()).map(|g| (g.text.operator, g.ink().bounds())).collect();
+    glyphs.iter().filter(|g| g.stroke.is_some()).all(|g| {
+        let ink = g.ink().bounds();
+        fills.iter().all(|&(operator, fill)| operator <= g.text.operator || !fill.overlaps(ink))
+    })
 }
 
 /// Those of `glyphs` whose indices are in `at`, which is sorted.
@@ -4787,6 +4905,64 @@ mod tests {
         out
     }
 
+    /// A soft mask needs memory for its whole copy before any of its objects get fresh ids.
+    #[test]
+    fn a_mask_copy_checks_memory_for_all_its_objects() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        for (free, copied) in [(OBJECT_MEMORY, false), (2 * OBJECT_MEMORY, true)] {
+            with_builder(16, usize::MAX, |b| {
+                b.most_objects = b.objects_left + b.split_objects_left;
+                b.room = Some(Room::new(4, OBJECT_MEMORY));
+                let mut child = Node::group(b.id(), vec![]);
+                child.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(b.id(), vec![]), true)));
+                let mask = OpacityMask::new(Node::group(b.id(), vec![Arc::new(child)]), true);
+                let next = b.next;
+                with_free(Some(SPARE_MEMORY + free), None, || {
+                    let copy = b.fresh_mask(mask.clone());
+                    assert_eq!(copy.is_some(), copied);
+                    if let Some(copy) = copy {
+                        assert!(!Arc::ptr_eq(&copy.art, &mask.art));
+                        assert_eq!(b.next - next, 3);
+                    } else {
+                        assert_eq!(b.next, next);
+                        assert!(b.out_of_memory());
+                        assert!(b.fresh_mask(mask).is_none());
+                    }
+                });
+            });
+        }
+    }
+
+    /// One stretched line can cross a chunk's outline limit only where there is room for its outline.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn an_outline_that_crosses_the_first_chunk_needs_memory() {
+        use super::super::stretched::DrawnLine;
+        use vectorcraft_doc::source::with_free;
+
+        let mut path = BezPath::new();
+        path.move_to((10.0, 15.0));
+        path.line_to((15.0, 75.0));
+        path.line_to((20.0, 15.0));
+        let ctm = Affine::scale_non_uniform(1.0, 3.0);
+        let stroke = StrokeProps { line_width: 1.0, ..StrokeProps::default() };
+        for (chunks, free, note) in [(1, 0, None), (2, 0, Some(MEAN_WEIGHTS_MEMORY)), (2, 1 << 40, None)] {
+            with_builder(16, usize::MAX, |b| {
+                b.most_outlined = Chunks::of(chunks, 1).count(MAX_OUTLINED);
+                b.outlined = MAX_OUTLINED - 1;
+                let drawn = with_free(Some(free), None, || b.draw_line(&path, ctm, &stroke));
+                if note.is_none() {
+                    assert!(matches!(drawn, DrawnLine::Outline(outline) if outline.elements().len() > 1));
+                } else {
+                    let mean = super::super::state::mean_scale(ctm);
+                    assert!(matches!(drawn, DrawnLine::Stroke((weight, dashes)) if (weight, dashes) == (mean, mean)));
+                }
+                assert_eq!(b.warnings, note.map(String::from).into_iter().collect::<Vec<_>>());
+            });
+        }
+    }
+
     /// Each copy of a soft mask takes its points off those left, whatever ends the run of objects drawn
     /// through it. The runs that only an overlap ends have points of their own. Without enough of those,
     /// objects that overlap share a mask. Without enough of the others, a run is drawn through the art read,
@@ -4846,7 +5022,7 @@ mod tests {
                 let art = art(b);
                 let id = art.id;
                 b.mask_points_left = 0;
-                let used = b.fresh_mask(OpacityMask::new(art, true));
+                let used = b.fresh_mask(OpacityMask::new(art, true)).unwrap();
                 assert_eq!(used.art.id, id, "not a copy");
                 100_000 - b.objects_left
             })
@@ -4874,7 +5050,7 @@ mod tests {
             let read = OpacityMask::new(text(b, 10 * POINTS_PER_OBJECT), true);
             let masked = |b: &mut Builder<'_>| {
                 let mut n = Node::group(b.id(), vec![]);
-                n.extras_mut().mask = Some(Box::new(b.fresh_mask(read.clone())));
+                n.extras_mut().mask = Some(Box::new(b.fresh_mask(read.clone()).unwrap()));
                 Arc::new(n)
             };
             let children = vec![masked(b), masked(b)];

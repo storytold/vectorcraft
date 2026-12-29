@@ -2250,7 +2250,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 }
                 // The boundary, filled and with the effects that distort it, holds the clipped copies.
                 let RepeatKind::Repeater(grid) = &r.kind else { return None };
-                let mut filled = (**r.boundary()?).clone();
+                let mut filled = r.boundary_area()?;
                 filled.appearance = Appearance::default_art().into();
                 let mut group = Node::group(n.id, vec![Arc::new(filled)]);
                 group.appearance.effects.clone_from(&grid.boundary_distortion.as_ref()?.effects);

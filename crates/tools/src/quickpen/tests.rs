@@ -218,7 +218,7 @@ fn the_first_click_starts_a_path() {
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 10.0, 10.0));
     assert!(matches!(&a[0], Action::Exec(c, v) if c == COMMAND && v["start"] == json!([10.0, 10.0]) && v["pieces"] == json!([])), "{a:?}");
     assert_eq!(a[1], Action::Notify("created".into()));
-    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::Pen);
+    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::QuickPen);
 }
 
 /// With no path being drawn, the cursor over a selected path shows what a press there does: an
@@ -234,7 +234,7 @@ fn a_selected_paths_anchors_and_segments_show_the_edit_cursors() {
     let mut t = QuickPenTool::default();
     assert_eq!(t.cursor(&cx, pt(100.0, 100.0), Mods::default()), Cursor::DirectAnchor);
     assert_eq!(t.cursor(&cx, pt(150.0, 100.0), Mods::default()), Cursor::Move);
-    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::Pen);
+    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::QuickPen);
     assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 100.0)).is_empty());
     assert!(t.busy());
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 130.0));

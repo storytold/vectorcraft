@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_object, drawn_transform};
 use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, Node, NodeKind, Selection, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
+pub use vectorcraft_tools::draw2::ease_arc_ends;
 
 use super::newart::NewArt;
 use super::oncanvas::{CanvasArt, drawing_into};
@@ -196,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Segment",
             [],
             None,
-            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index (default: the last open subpath)}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} → {id, joined?}. With `join`, an end of the line on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the line to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). `joinStart` and `joinEnd` (only with `join`) name the path ends that (x1, y1) and (x2, y2) are on, and then only the ends named join; one that is not an end of an editable open path at that point is an error. With `join`, a line whose ends are the same point is an error, and nothing is drawn",
             has_doc,
             line
         ),
@@ -214,7 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds), select?: bool = true (false keeps the prior selection)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds), select?: bool = true (false keeps the prior selection)} (0: upright); easeEnds true draws an open arc whose slope is between 0 and ±100 as the quarter ellipse of slope ±100 blended with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds), join?: bool (default false), joinStart?, joinEnd?, select?: bool = true (false keeps the prior selection)} (0: upright); easeEnds true draws an open arc whose slope is between 0 and ±100 as the quarter ellipse of slope ±100 blended with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing; `join` joins an open arc to the open paths whose ends its ends are on, and `joinStart` and `joinEnd` name the path ends that its first and last points are on, as in shape.line (the result then has `joined: true`), and with a closed arc, or one whose ends are the same point, is an error → {id, joined?}",
             has_doc,
             arc
         ),
@@ -223,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Three-Point Arc",
             [],
             None,
-            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
+            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
             has_doc,
             three_point_arc
         ),
@@ -939,6 +940,10 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
+    line_with_join(s, p, false)
+}
+
+fn line_with_join(s: &mut Session, p: &Value, on_plane: bool) -> Result<Value> {
     let a = Point::new(f64_req(p, "x1", "shape.line")?, f64_req(p, "y1", "shape.line")?);
     let b = Point::new(f64_req(p, "x2", "shape.line")?, f64_req(p, "y2", "shape.line")?);
     let live = LiveShape::Line { a, b };
@@ -950,7 +955,125 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     let select = switch_or(p, "select", true, "shape.line")?;
+    if join_asked(p, "shape.line")? {
+        if a.distance(b) < SAME_POINT {
+            return Err(bad("shape.line", "`join` needs a line with a length"));
+        }
+        let ends = join_ends(s, p, a, b, "shape.line")?;
+        if ends.0.is_some() || ends.1.is_some() {
+            return unselected_if_asked(s, p, "shape.line", |s| joined(s, "Line", &live.to_path(), ends, on_plane));
+        }
+    }
     insert_look(s, "Line", path_kind(live.to_path(), Some(live)), look, None, select)
+}
+
+/// How near (document units) the two ends of a line or arc count as one point, and an end of a path as
+/// on one of them ([`super::path::open_end_at`]).
+const SAME_POINT: f64 = 1e-6;
+
+/// An end of an open subpath, as [`super::path::open_end_at`] gives it.
+type OpenEnd = (NodeId, usize, bool);
+
+/// Finds open path ends at `a` and `b`. Skips the second if it repeats the first or would remove a clipping path.
+fn open_ends_at(s: &Session, a: Point, b: Point) -> Result<(Option<OpenEnd>, Option<OpenEnd>)> {
+    let st = s.doc()?;
+    let find = |at| super::path::open_end_at(&st.doc, st.isolation, &st.selection.objects, at);
+    let (start, end) = (find(a), find(b));
+    Ok((start, end.filter(|end| Some(*end) != start && !takes_clipping_path(&st.doc, start, *end))))
+}
+
+/// Whether joining `end` into `start` takes away a clipping path ([`Document::join_takes_clipping_path`]).
+fn takes_clipping_path(d: &Document, start: Option<OpenEnd>, end: OpenEnd) -> bool {
+    start.is_some_and(|start| d.join_takes_clipping_path(start.0, end.0))
+}
+
+/// The `join` of `p`, off by default. `joinStart` or `joinEnd` without it is an error.
+fn join_asked(p: &Value, cmd: &str) -> Result<bool> {
+    let join = switch_or(p, "join", false, cmd)?;
+    match ["joinStart", "joinEnd"].into_iter().find(|key| !join && p.get(*key).is_some()) {
+        Some(key) => Err(bad(cmd, format!("{key} needs `join`"))),
+        None => Ok(join),
+    }
+}
+
+/// The path ends that the `join` of the line or arc from `a` to `b` joins: those that `joinStart` and
+/// `joinEnd` of `p` name, and with neither given the ones [`open_ends_at`] finds.
+fn join_ends(s: &Session, p: &Value, a: Point, b: Point, cmd: &str) -> Result<(Option<OpenEnd>, Option<OpenEnd>)> {
+    let named = (named_end(s, p, "joinStart", a, cmd)?, named_end(s, p, "joinEnd", b, cmd)?);
+    if named.0.is_none() && named.1.is_none() {
+        return open_ends_at(s, a, b);
+    }
+    let doc = &s.doc()?.doc;
+    // Both ends of a subpath of one anchor are that anchor.
+    let anchor = |(id, si, at_first): OpenEnd| {
+        let count = doc.node(id).and_then(|n| n.path_data()?.subpaths.get(si)).map_or(0, |sp| sp.anchors.len());
+        (id, si, if at_first { 0 } else { count.saturating_sub(1) })
+    };
+    if named.0.map(anchor) == named.1.map(anchor) {
+        return Err(bad(cmd, "joinStart and joinEnd must name different path ends"));
+    }
+    if named.1.is_some_and(|end| takes_clipping_path(doc, named.0, end)) {
+        return Err(bad(cmd, "joinEnd is an end of a clipping path, which is not joined on to another path"));
+    }
+    Ok(named)
+}
+
+/// The path end that `key` of `p` names, `{id, end, subpath?}` with the last open subpath by default. One
+/// that is not an end of an editable open path at `at` is an error.
+fn named_end(s: &Session, p: &Value, key: &str, at: Point, cmd: &str) -> Result<Option<OpenEnd>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    let id = object_param(v, "id", cmd)?.ok_or_else(|| bad(cmd, format!("{key} needs id")))?;
+    let at_first = match str_param(v, "end") {
+        Some("start") => true,
+        Some("end") => false,
+        _ => return Err(bad(cmd, format!("{key} end must be \"start\" or \"end\""))),
+    };
+    let st = s.doc()?;
+    let last_open = || st.doc.node(id)?.path_data()?.subpaths.iter().rposition(|sp| !sp.closed && !sp.anchors.is_empty());
+    index_opt(v, "subpath", cmd)?
+        .or_else(last_open)
+        .map(|si| (id, si, at_first))
+        .filter(|end| super::path::is_open_end_at(&st.doc, st.isolation, *end, at))
+        .map(Some)
+        .ok_or_else(|| bad(cmd, format!("{key} is not an end of an editable open path at that end")))
+}
+
+/// Joins the open path to at least one of the given ends and selects the result in one undo step.
+/// A perspective preflight refuses the join before editing.
+fn joined(s: &mut Session, label: &str, path: &PathData, ends: (Option<OpenEnd>, Option<OpenEnd>), on_plane: bool) -> Result<Value> {
+    if on_plane {
+        refuse_perspective_join(s)?;
+    }
+    let sub = path.subpaths.first().ok_or_else(|| EngineError::Other("nothing to join".into()))?;
+    let id = s.edit(label, |d, sel| {
+        let id = super::path::join_arc(d, sub, ends.0, ends.1)?;
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0, "joined": true }))
+}
+
+/// Refuses to project a joined path onto a perspective plane, except when replaying a saved step.
+pub(super) fn refuse_perspective_join(s: &Session) -> Result<()> {
+    if s.replaying() {
+        return Ok(());
+    }
+    Err(bad("perspective.draw", "a line or arc that joins a path is not drawn on a perspective plane"))
+}
+
+/// Runs a shape up to its first edit and refuses any join that would project the existing path.
+pub(super) fn check_perspective_shape(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<()> {
+    s.check_before_edit(|s| {
+        if p.get("join").and_then(Value::as_bool) == Some(true) {
+            match spec.id {
+                "shape.line" => return line_with_join(s, p, true),
+                "shape.arc" => return arc_with_join(s, p, true),
+                "shape.threePointArc" => return three_point_arc_with_join(s, p, true),
+                _ => {}
+            }
+        }
+        super::run_spec(s, spec, p)
+    })
 }
 
 fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
@@ -979,11 +1102,19 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn arc(s: &mut Session, p: &Value) -> Result<Value> {
+    arc_with_join(s, p, false)
+}
+
+fn arc_with_join(s: &mut Session, p: &Value, on_plane: bool) -> Result<Value> {
     let rotation = if p.get("rotation").is_some() { f64_req(p, "rotation", "shape.arc")? } else { 0.0 };
     if !rotation.is_finite() {
         return Err(bad("shape.arc", "rotation must be finite"));
     }
     let closed = switch_or(p, "closed", false, "shape.arc")?;
+    let join = join_asked(p, "shape.arc")?;
+    if join && closed {
+        return Err(bad("shape.arc", "`join` needs an open arc"));
+    }
     let fill_arc = switch_or(p, "fillArc", false, "shape.arc")?;
     // A saved step without `easeEnds` was recorded before the preference existed and draws as then.
     let ease_ends = switch_or(p, "easeEnds", s.prefs.ease_arc_ends && !s.replaying(), "shape.arc")?;
@@ -1038,6 +1169,19 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         let c = pivot.to_vec2();
         path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
+    if join {
+        let sub = path.subpaths.first();
+        let (Some(a), Some(b)) = (sub.and_then(|sp| sp.anchors.first()).map(|a| a.p), sub.and_then(|sp| sp.anchors.last()).map(|a| a.p)) else {
+            return Err(bad("shape.arc", "`join` needs an open arc"));
+        };
+        if a.distance(b) < SAME_POINT {
+            return Err(bad("shape.arc", "`join` needs an arc with two ends"));
+        }
+        let ends = join_ends(s, p, a, b, "shape.arc")?;
+        if ends.0.is_some() || ends.1.is_some() {
+            return joined(s, "Arc", &path, ends, on_plane);
+        }
+    }
     let fill = if fill_arc { s.paint.fill.clone() } else { vectorcraft_color::Paint::None };
     let look = s.new_art_look(
         fill,
@@ -1045,28 +1189,6 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, Placing::ALIGNED)
-}
-
-/// Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
-/// first segment, as [`shapes::arc`] and [`arc_between`] build it) into its quarter ellipse (the arc
-/// at a slope of ±100) blended with the straight chord between its ends, the chord weighted by
-/// `1 − |slope| / 100`. `path` already holds the quarter ellipse's share, so each handle moves along the
-/// chord by the chord's weight times a third of the chord, so an end leaves between its base axis and the
-/// chord. At a slope of ±100 (a quarter ellipse) and at 0 (the straight chord) the path is left
-/// as it is, and so is a closed arc: its ends are corners where the arc meets its straight sides,
-/// and easing them could narrow those corners into miter spikes. Arc Segment Tool
-/// Options' picture calls it too, so it shows the arc `shape.arc` draws.
-pub fn ease_arc_ends(path: &mut PathData, slope: f64) {
-    let chord_share = 1.0 - slope.abs() / 100.0;
-    if !(chord_share > 0.0 && chord_share < 1.0) {
-        return;
-    }
-    let Some(anchors) = path.subpaths.first_mut().filter(|sp| !sp.closed).map(|sp| &mut sp.anchors).filter(|a| a.len() >= 2) else {
-        return;
-    };
-    let third = (anchors[1].p - anchors[0].p) / 3.0 * chord_share;
-    anchors[0].h_out += third;
-    anchors[1].h_in -= third;
 }
 
 /// The arc of `shape.arc`'s `x1`, `y1`, `x2`, `y2` form, from `a` to `b`. With its base along x
@@ -1094,6 +1216,10 @@ fn arc_between(a: Point, b: Point, slope: f64, closed: bool, base_x: bool) -> Pa
 /// leaving the end `at` names toward `toward`. With `join`, joined to the open paths whose ends
 /// its ends lie on ([`super::path::join_arc`]). One undo step, named as an Arc tool drag is.
 fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
+    three_point_arc_with_join(s, p, false)
+}
+
+fn three_point_arc_with_join(s: &mut Session, p: &Value, on_plane: bool) -> Result<Value> {
     const C: &str = "shape.threePointArc";
     let point = |key: &str| finite_numbers::<2>(&p[key]).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, format!("`{key}` must be [x, y]")));
     let (start, end) = (point("start")?, point("end")?);
@@ -1126,24 +1252,11 @@ fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let arc = arc.ok_or_else(|| bad(C, "no arc fits these points: two are the same or all three lie on one line"))?;
     let path = via.map_or_else(|| arc.to_path(), |v| arc.to_path_via(v));
-    let ends = if join {
-        let st = s.doc()?;
-        let selected = st.selection.objects.clone();
-        let find = |at| super::path::open_end_at(&st.doc, st.isolation, &selected, at);
-        (find(start), find(end))
-    } else {
-        (None, None)
-    };
+    let ends = if join { open_ends_at(s, start, end)? } else { (None, None) };
     if ends.0.is_some() || ends.1.is_some() {
-        let sub = path.subpaths.first().cloned().ok_or_else(|| bad(C, "no arc fits these points"))?;
-        let id = s.edit("Arc", |d, sel| {
-            let id = super::path::join_arc(d, &sub, ends.0, ends.1)?;
-            sel.set([id]);
-            Ok(id)
-        })?;
-        return Ok(
-            json!({ "id": id.0, "joined": true, "cx": arc.center.x, "cy": arc.center.y, "radius": arc.radius, "sweep": arc.sweep.to_degrees() }),
-        );
+        let mut out = joined(s, "Arc", &path, ends, on_plane)?;
+        measure_arc(&mut out, &arc);
+        return Ok(out);
     }
     let look = s.new_art_look(
         vectorcraft_color::Paint::None,
@@ -1152,11 +1265,16 @@ fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
     );
     // Not pixel-aligned: the ends stay on the given points.
     let mut out = insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, 0.0, Placing::UNALIGNED)?;
+    measure_arc(&mut out, &arc);
+    Ok(out)
+}
+
+/// Adds the center, radius and sweep of `arc` to the result `out` of a `shape.threePointArc`.
+fn measure_arc(out: &mut Value, arc: &shapes::CircularArc) {
     out["cx"] = json!(arc.center.x);
     out["cy"] = json!(arc.center.y);
     out["radius"] = json!(arc.radius);
     out["sweep"] = json!(arc.sweep.to_degrees());
-    Ok(out)
 }
 
 /// The grid `paths` (bottom first) as one selected group in the new-art stroke, filled with the

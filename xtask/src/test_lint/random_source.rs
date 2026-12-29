@@ -16,18 +16,21 @@
 //!   error is dropped (`let _ = …;`, `.ok();`) or gives another value (`.unwrap_or_default()`).
 //!
 //! It does not follow the time into another function or a field, and it does not read `Instant::now()`, which
-//! code uses for deadlines. It does not find an error that a `match` or an `if` drops. `RandomState` is a
-//! row of [`super::shared_method`].
+//! code uses for deadlines. A parameter of a closure, a loop or a match arm hides a local of its name, and a
+//! default is no other value when it is that of an `Option`. The rule does not find an error that a `match` or
+//! an `if` drops. `RandomState` is a row of [`super::shared_method`].
 
 use std::collections::BTreeMap;
 
 use super::empty_maximum::{call_end, last_value};
 use super::flow::{Callable, arguments, callables, receiver};
 use super::loops::shipped;
+use super::name_scopes::binders;
 use super::thread_spawn::{Import, builds, ends_with_word, imports};
 use super::{
-    CfgSpan, File, Hit, Rule, angle_end, annotation_start, calls_at, cfg_spans_of, contains, enclosing_block, enclosing_open, inline_module_name,
-    is_ident, let_pattern_end, matching, skip_ws, stamp_after_attrs, statement_end, statement_start, words,
+    CfgSpan, File, Hit, Rule, angle_end, annotation_start, calls_at, cfg_spans_of, closure_body_start, closure_params_end, contains, enclosing_block,
+    enclosing_open, inline_module_name, is_assignment, is_ident, let_pattern_end, loop_open, matching, name_at, norm, skip_ws, split_args,
+    stamp_after_attrs, statement_end, statement_start, turbofish_head, words,
 };
 
 type Span = (usize, usize);
@@ -59,6 +62,10 @@ const HASHERS: &[&str] = &["Digest", "Hasher", "Hmac", "Md5", "RandomState", "Sh
 
 /// The methods that write into a buffer.
 const FILLS: &[&str] = &["copy_from_slice", "extend", "extend_from_slice", "fill"];
+
+/// The macros that make a text of the names in the braces of a string, with the place of that string among the
+/// arguments. <https://doc.rust-lang.org/std/fmt/#named-parameters>
+const FORMATS: &[(&str, usize)] = &[("format", 0), ("format_args", 0), ("write", 1), ("writeln", 1)];
 
 /// The functions of `getrandom`, with the one that it had before version 0.3.
 const SYSTEM: &[&str] = &["fill", "fill_uninit", "getrandom", "u32", "u64"];
@@ -150,14 +157,24 @@ fn statics(m: &[u8], functions: &[Callable]) -> Vec<Callable> {
     words(m, b"static", 0, m.len()).into_iter().filter(is_item).filter_map(value).collect()
 }
 
+/// The value that a `let` or an assignment gives.
+struct Local<'a> {
+    /// Where the `let` or the assignment is.
+    at: usize,
+    names: Vec<&'a [u8]>,
+    /// Where the names hold the value.
+    holds: Span,
+    /// Whether the value is the time or the process id.
+    clock: bool,
+}
+
 /// The locals of one function that hold the time or the process id.
 struct Timed<'a> {
     src: &'a [u8],
     m: &'a [u8],
     clocks: Vec<usize>,
-    /// Each `let` and each assignment in its order: the names, where they hold the value, and whether that is
-    /// the time or the process id.
-    locals: Vec<(Vec<&'a [u8]>, Span, bool)>,
+    /// Each `let` and each assignment in its order.
+    locals: Vec<Local<'a>>,
 }
 
 impl<'a> Timed<'a> {
@@ -180,13 +197,27 @@ impl<'a> Timed<'a> {
             let annotation = annotation_start(m, pattern, equals);
             let names = names(m, (pattern, annotation)).map(|(_, name)| name).collect();
             let clock = timed.reads((equals, end));
-            timed.locals.push((names, holds, clock));
+            timed.locals.push(Local { at, names, holds, clock });
         }
         timed
     }
 
+    /// The last `let` or assignment of the local `name` that holds at `at`.
+    fn local(&self, name: &[u8], at: usize) -> Option<&Local<'a>> {
+        self.locals.iter().rfind(|local| local.names.contains(&name) && local.holds.0 <= at && at < local.holds.1)
+    }
+
+    /// Whether the `name` at `at` is a local that holds the time or the process id. A parameter of a closure,
+    /// a loop or a match arm that hides the local holds what it is made from: `now.map(|now| now.as_nanos())`.
+    fn holds_clock(&self, name: &[u8], at: usize) -> bool {
+        let Some(local) = self.local(name, at).filter(|local| local.clock) else { return false };
+        let hides = inner_binder(self.m, name, at).filter(|&(from, _)| from > local.at);
+        hides.is_none_or(|(_, source)| source.is_some_and(|source| self.reads(source)))
+    }
+
     /// Takes in the assignment to the local `name` at `at`, if it is one. The time stays in the local until
     /// its own block ends, and another value only until the block of the assignment ends, which may not run.
+    /// A parameter that hides the local keeps the time until its closure, loop or match arm ends.
     fn assign(&mut self, own: &Callable, at: usize, name: &'a [u8]) {
         let m = self.m;
         let next = skip_ws(m, at + name.len());
@@ -194,37 +225,117 @@ impl<'a> Timed<'a> {
             return;
         }
         let Some(value) = assigned(m, next) else { return };
-        let Some(&(_, (_, until), _)) = self.locals.iter().rfind(|(names, (from, to), _)| names.contains(&name) && *from <= at && at < *to) else {
-            return;
-        };
+        let Some(local) = self.local(name, at) else { return };
+        let mut until = local.holds.1;
+        if let Some((from, _)) = inner_binder(m, name, at).filter(|&(from, _)| from > local.at) {
+            let around = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open));
+            until = around.take_while(|&open| open > from).last().and_then(|open| matching(m, open)).unwrap_or(until);
+        }
         let clock = self.reads(value);
         let block = enclosing_open(m, at).and_then(|open| matching(m, open)).unwrap_or(until);
         // `n += 1` keeps what `n` had.
         if clock || m[next] == b'=' {
-            self.locals.push((vec![name], (value.1, if clock { until } else { until.min(block) }), clock));
+            let holds = (value.1, if clock { until } else { until.min(block) });
+            self.locals.push(Local { at, names: vec![name], holds, clock });
         }
     }
 
     /// Whether the code of `span` reads a clock or a local that holds one, also in the text of a `format!`.
     fn reads(&self, (from, to): Span) -> bool {
-        let (src, m) = (self.src, self.m);
-        // The last `let` of the name gives it the value.
-        let is_local = |name: &[u8], at: usize| {
-            let holds = |(names, (from, to), _): &&(Vec<&[u8]>, Span, bool)| names.contains(&name) && *from <= at && at < *to;
-            self.locals.iter().rfind(holds).is_some_and(|&(_, _, clock)| clock)
-        };
+        let m = self.m;
         self.clocks.iter().any(|&at| from <= at && at < to)
             || names(m, (from, to)).any(|(at, name)| {
                 let before = m[..at].trim_ascii_end();
                 let field = before.ends_with(b".") && !before.ends_with(b"..");
-                let path = before.ends_with(b"::") || m[skip_ws(m, at + name.len())..].starts_with(b"::");
-                !field && !path && is_local(name, at)
+                let next = skip_ws(m, at + name.len());
+                let path = before.ends_with(b"::") || m[next..].starts_with(b"::");
+                // `n = 3` gives a value to `n`, or to a parameter of a macro.
+                !field && !path && !is_assignment(m, next) && self.holds_clock(name, at)
             })
-            || (from..to).filter(|&at| src[at] == b'{' && m[at] != b'{').any(|at| {
-                let len = src[at + 1..to].iter().take_while(|&&c| is_ident(c)).count();
-                matches!(src.get(at + 1 + len), Some(b'}' | b':')) && is_local(&src[at + 1..at + 1 + len], at)
-            })
+            || captures(self.src, m, (from, to)).into_iter().any(|(at, name)| self.holds_clock(name, at))
     }
+}
+
+/// The innermost parameter of a closure, a loop or a match arm that binds `name` at `at`: where it starts, and
+/// the code that its value is made from. A closure gets the value that its method is called on.
+fn inner_binder(m: &[u8], name: &[u8], at: usize) -> Option<(usize, Option<Span>)> {
+    let known = binders(m);
+    let closure = known.closure_at(name, at).map(|pipe| (pipe, passed_to(m, pipe)));
+    let each = known.for_at(name, at).map(|from| (from, looped_over(m, from)));
+    let arm = known.arm_at(name, at).map(|from| (from, matched(m, from)));
+    closure.max(each).max(arm)
+}
+
+/// The value that the method with the closure at `pipe` as an argument is called on, with the arguments before
+/// the closure: `rows.fold(now, |now, row| …)` passes on both.
+fn passed_to(m: &[u8], pipe: usize) -> Option<Span> {
+    let head = turbofish_head(m[..enclosing_open(m, pipe).filter(|&open| m[open] == b'(')?].trim_ascii_end());
+    let method = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    head[..method].trim_ascii_end().ends_with(b".").then(|| (receiver(m, method).0, pipe))
+}
+
+/// What the `for` at `from` goes over.
+fn looped_over(m: &[u8], from: usize) -> Option<Span> {
+    let block = enclosing_open(m, from).and_then(|open| matching(m, open)).unwrap_or(m.len());
+    let over = words(m, b"in", from, block).first()? + "in".len();
+    Some((over, loop_open(m, over, block)?))
+}
+
+/// What the `match` with the arm at `from` reads.
+fn matched(m: &[u8], from: usize) -> Option<Span> {
+    let (open, start) = enclosing_block(m, from)?;
+    Some((words(m, b"match", start, open).last()? + "match".len(), open))
+}
+
+/// The names that the texts of the formatting macros in `span` capture: `n` in `format!("{n:x}")`.
+fn captures<'a>(src: &'a [u8], m: &[u8], span: Span) -> Vec<(usize, &'a [u8])> {
+    let mut found = vec![];
+    for (at, name) in names(m, span) {
+        let Some(&(_, text)) = FORMATS.iter().find(|(format, _)| format.as_bytes() == name) else { continue };
+        let bang = skip_ws(m, at + name.len());
+        let open = skip_ws(m, bang + 1);
+        let Some(close) = matching(m, open).filter(|_| m[bang] == b'!') else { continue };
+        let arguments = split_args(m, open + 1, close);
+        let Some((&text, given)) = arguments.get(text..).and_then(<[Span]>::split_first) else { continue };
+        // `format!("{n}", n = 3)` captures no local.
+        let is_given = |name: &[u8]| {
+            given.iter().any(|&(from, _)| {
+                let (from, to) = name_at(m, from);
+                &m[from..to] == name && is_assignment(m, skip_ws(m, to))
+            })
+        };
+        found.extend(placeholders(src, m, text).into_iter().filter(|(_, name)| !is_given(name)));
+    }
+    found
+}
+
+/// The names in the braces of a format text. `{{` is a brace of the text.
+fn placeholders<'a>(src: &'a [u8], m: &[u8], (from, to): Span) -> Vec<(usize, &'a [u8])> {
+    let mut found = vec![];
+    let mut at = skip_ws(m, from);
+    // The braces of `\u{e9}` hold a character, except in a raw string or after a `\\`.
+    let is_raw = m.get(at) == Some(&b'r');
+    let is_character = |brace: usize| {
+        let escape = src[..brace].strip_suffix(b"u").unwrap_or_default();
+        !is_raw && escape.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1
+    };
+    // A comment is blank here, also one after the text.
+    let to = m[..to].trim_ascii_end().len();
+    while at < to {
+        let name = at + 1;
+        if src[at] != b'{' || m[at] == b'{' {
+            at += 1;
+        } else if src.get(name) == Some(&b'{') {
+            at += 2;
+        } else {
+            let end = name + src[name..to].iter().take_while(|&&c| is_ident(c)).count();
+            if end > name && matches!(src.get(end), Some(b'}' | b':')) && !is_character(at) {
+                found.push((name, &src[name..end]));
+            }
+            at = end;
+        }
+    }
+    found
 }
 
 /// The names in `span`, with their places.
@@ -361,23 +472,29 @@ fn dropped_errors(m: &[u8]) -> Vec<(usize, String)> {
     calls_at(m, 0, m.len())
         .into_iter()
         .filter_map(|(at, name, method)| {
-            let path = m[..at].trim_ascii_end();
-            let called = if method {
-                (name == "try_fill_bytes").then_some(name)
-            } else if path.ends_with(b"::") {
-                match call_owner(m, &imported, at)? {
-                    "TryRng" if name == "try_fill_bytes" => Some("TryRng::try_fill_bytes".to_owned()),
-                    "getrandom" if SYSTEM.contains(&name.as_str()) => Some(format!("getrandom::{name}")),
-                    _ => None,
-                }
-            } else if ends_with_word(path, "fn") {
-                None
-            } else {
-                imported_function(m, &imported, at, &name).map(|function| format!("getrandom::{function}"))
-            }?;
-            drops_error(m, at).then_some((at, called))
+            let called = system_call(m, &imported, at, &name, method)?;
+            drops_error(m, &imported, at).then_some((at, called))
         })
         .collect()
+}
+
+/// The function that the call of `name` at `at` is, if it reads the system's random numbers.
+fn system_call(m: &[u8], imported: &[Import], at: usize, name: &str, method: bool) -> Option<String> {
+    let path = m[..at].trim_ascii_end();
+    if method {
+        return (name == "try_fill_bytes").then(|| name.to_owned());
+    }
+    if path.ends_with(b"::") {
+        return match call_owner(m, imported, at)? {
+            "TryRng" if name == "try_fill_bytes" => Some("TryRng::try_fill_bytes".to_owned()),
+            "getrandom" if SYSTEM.contains(&name) => Some(format!("getrandom::{name}")),
+            _ => None,
+        };
+    }
+    if ends_with_word(path, "fn") {
+        return None;
+    }
+    imported_function(m, imported, at, name).map(|function| format!("getrandom::{function}"))
 }
 
 /// Finds the imported system random function visible at the call.
@@ -420,8 +537,10 @@ fn visible_import<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) ->
 }
 
 /// Whether nothing sees the error of the call at `at`.
-fn drops_error(m: &[u8], at: usize) -> bool {
+fn drops_error(m: &[u8], imported: &[Import], at: usize) -> bool {
     let Some(mut end) = call_end(m, at) else { return false };
+    // Whether the value of the chain is an `Option` once the error is gone.
+    let mut optional = false;
     loop {
         let next = skip_ws(m, end);
         if m.get(next) != Some(&b'.') {
@@ -430,20 +549,21 @@ fn drops_error(m: &[u8], at: usize) -> bool {
         let method = skip_ws(m, next + 1);
         let len = m[method..].iter().take_while(|&&c| is_ident(c)).count();
         let Some(after) = call_end(m, method) else { return false };
+        let argument = arguments(m, method).first().copied().unwrap_or((after, after));
         match &m[method..method + len] {
-            b"and_then" | b"inspect" | b"inspect_err" | b"map" | b"map_err" | b"ok" => end = after,
+            b"inspect" | b"inspect_err" | b"map_err" | b"ok" => {}
+            b"and_then" => optional = false,
+            b"map" => optional = gives_some(m, argument),
+            // The default of an `Option` is no value.
+            b"unwrap_or_default" if optional => optional = false,
+            b"map_or_default" if gives_some(m, argument) => optional = false,
             b"map_or_default" | b"unwrap_or_default" => return true,
-            // The fallback can give no value, return an error, stop the work or retry.
-            b"map_or" | b"map_or_else" | b"or" | b"or_else" | b"unwrap_or" | b"unwrap_or_else" => {
-                let (from, to) = arguments(m, method).first().copied().unwrap_or((after, after));
-                let has = |names: &[&str]| names.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty());
-                if !has(&["Err", "None", "abort", "exit", "getrandom", "panic", "resume_unwind", "try_fill_bytes"]) {
-                    return true;
-                }
-                end = after;
-            }
+            b"or" | b"or_else" if keeps_failure(m, imported, argument) => {}
+            b"map_or" | b"map_or_else" | b"unwrap_or" | b"unwrap_or_else" if keeps_failure(m, imported, argument) => optional = false,
+            b"map_or" | b"map_or_else" | b"or" | b"or_else" | b"unwrap_or" | b"unwrap_or_else" => return true,
             _ => return false,
         }
+        end = after;
     }
     let next = skip_ws(m, end);
     match m.get(next) {
@@ -452,6 +572,27 @@ fn drops_error(m: &[u8], at: usize) -> bool {
         Some(b')') => enclosing_open(m, at).is_some_and(|open| ends_with_word(m[..open].trim_ascii_end(), "drop")),
         _ => false,
     }
+}
+
+/// Whether the fallback in `span` can give no value, return an error, stop the work or ask the system again.
+fn keeps_failure(m: &[u8], imported: &[Import], (from, to): Span) -> bool {
+    ["Err", "None", "abort", "exit", "getrandom", "panic", "resume_unwind", "try_fill_bytes"]
+        .iter()
+        .any(|name| !words(m, name.as_bytes(), from, to).is_empty())
+        || calls_at(m, from, to).into_iter().any(|(at, name, method)| system_call(m, imported, at, &name, method).is_some())
+}
+
+/// Whether the function in `span` puts its value into a `Some`: `Some` itself or `|n| Some(n)`.
+fn gives_some(m: &[u8], (from, to): Span) -> bool {
+    let is_some = |(from, to): Span| {
+        let path = norm(&m[from..to]);
+        path == "Some" || path == "Option::Some" || path.ends_with("::Option::Some")
+    };
+    let from = skip_ws(m, from);
+    let Some(end) = closure_params_end(m, from, to).filter(|_| m[from] == b'|') else { return is_some((from, to)) };
+    let body = closure_body_start(m, end, to);
+    let Some(open) = (body..to).find(|&at| m[at] == b'(') else { return false };
+    is_some((body, open)) && matching(m, open).is_some_and(|close| skip_ws(m, close + 1) >= to)
 }
 
 /// Checks whether the statement leaves the result unused.
@@ -510,6 +651,20 @@ mod tests {
             ("let mut n = now_unix();\nif first {\n    n = 0;\n}\nlet salt = n;", vec![5]),
             ("let mut seed = 7;\nseed ^= now_unix();", vec![2]),
             ("static RUN_TOKEN: LazyLock<u32> = LazyLock::new(|| std::process::id());", vec![1]),
+            // A closure reads the locals around it, and a parameter can be made from one of its own name.
+            ("let n = now_unix();\nlet make = |m: u64| {\n    let seed = n;\n    seed + m\n};", vec![3]),
+            ("let now = SystemTime::now().elapsed();\nnow.map(|now| {\n    let seed = now.as_nanos();\n    seed\n})", vec![3]),
+            ("let now = SystemTime::now().elapsed();\nnow.map::<u64, _>(|now| {\n    let seed = now.as_secs();\n    seed\n})", vec![3]),
+            ("let now = SystemTime::now().elapsed();\nmatch now {\n    Ok(now) => {\n        let seed = now.as_nanos();\n    }\n}", vec![4]),
+            ("let now = now_unix();\nfor now in now..LAST {\n    let seed = now;\n}", vec![3]),
+            ("let n = 1;\nlet make = |mut n: u64| {\n    n = now_unix();\n    let seed = n;\n};\nlet salt = n;", vec![4]),
+            ("let n = 1;\nlet make = |mut n: u64| {\n    if first {\n        n = now_unix();\n    }\n    let seed = n;\n};\nlet salt = n;", vec![6]),
+            ("let now = now_unix();\nrows.iter().fold(now, |now, _| {\n    let seed = now;\n    seed\n})", vec![3]),
+            // A text that captures a local.
+            ("let n = now_unix();\nlet key = format!(r\"\\u{n}\");", vec![2]),
+            ("let n = now_unix();\nlet key = format!(\"\\\\u{n}\");", vec![2]),
+            ("let n = now_unix();\nlet key = format!(\"{{{n}}}\");", vec![2]),
+            ("let n = now_unix();\nlet key = {\n    let mut text = String::new();\n    write!(text, \"{n:x}\")?;\n    text\n};", vec![2]),
             // A hash repeats with what it reads.
             ("let mut h = DefaultHasher::new();\nh.write_u32(std::process::id());\nh.finish()", vec![2]),
             ("let mut h = DefaultHasher::new();\nSystemTime::now().hash(&mut h);\nh.finish()", vec![2]),
@@ -597,6 +752,19 @@ mod tests {
             "let mut h = DefaultHasher::new();\nlet now = now_unix();\nself.h.update(now);\nview.update(now);",
             "let now = now_unix();\nlet field = |key: &str| list(now).get(key);",
             "let text = \"SystemTime::now()\";\nlet salt = text;",
+            // A parameter that hides the local.
+            "let n = now_unix();\nlet make = |n: u64| { let seed = n; seed };\nmake(7)",
+            "let n = now_unix();\nlet make = |n: u64| -> Result<u64, E> { let seed = n; Ok(seed) };\nmake(7)",
+            "let n = now_unix();\nrows.iter().map(|n| { let seed = n; seed })",
+            "let n = now_unix();\nfor n in 0..3 {\n    let seed = n;\n}",
+            "let n = now_unix();\nmatch count {\n    Some(n) => {\n        let seed = n;\n    }\n    None => log(n),\n}",
+            // A text that captures no local.
+            "let n = now_unix();\nlet key = \"{n}\";",
+            "let n = now_unix();\nlet key = format!(\"{{n}}\");",
+            "let n = now_unix();\nlet key = format!(\"{}\", \"{n}\");",
+            "let n = now_unix();\nlet key = format!(\"{n}\", n = 3);",
+            "let n = now_unix();\nlet key = format!(\"{}\" /* {n} */, 3);",
+            "let e9 = now_unix();\nlet key = format!(\"\\u{e9}\");",
         ] {
             assert_eq!(lines(body), [0; 0], "{body}");
         }
@@ -622,6 +790,17 @@ mod tests {
             ("let _ = rng.try_fill_bytes(&mut salt);", vec![1]),
             ("let _ = TryRng::try_fill_bytes(&mut rng, &mut salt);", vec![1]),
             ("getrandom::fill(&mut salt).or_else(|_| getrandom::fill(&mut salt)).ok();", vec![1]),
+            // The value that is no longer an `Option`, or never was one.
+            ("let id = getrandom::u64().ok().unwrap_or_default();", vec![1]),
+            ("let id = getrandom::u64().map(Some).unwrap_or_default().unwrap_or_default();", vec![1]),
+            ("let id = getrandom::u64().map(Some).unwrap_or(None).unwrap_or_default();", vec![1]),
+            ("let id = getrandom::u64().map(Some).map(count).unwrap_or_default();", vec![1]),
+            ("let on = getrandom::u64().map(|n| Some(n).is_some()).unwrap_or_default();", vec![1]),
+            ("let id = getrandom::u64().map_or_default(mix);", vec![1]),
+            ("let id = getrandom::u64().map(Key::Some).unwrap_or_default();", vec![1]),
+            // A second source that is no random one, and a retry whose error is replaced.
+            ("use other as os_random;\nlet id = getrandom::u64().or_else(|_| os_random::u64())?;", vec![2]),
+            ("use getrandom as os_random;\nlet id = getrandom::u64().or_else(|_| os_random::u64()).unwrap_or(7);", vec![2]),
         ] {
             assert_eq!(lines(body), found, "{body}");
         }
@@ -663,6 +842,11 @@ mod tests {
             "let id = getrandom::u64().unwrap_or_else(|e| panic!(\"{e}\"));",
             "let id = getrandom::u64().or_else(|_| getrandom::u64())?;",
             "let id = getrandom::u64().or(getrandom::u64())?;",
+            "use getrandom as os_random;\nlet id = getrandom::u64().or_else(|_| os_random::u64())?;",
+            "use getrandom::u64 as next;\nlet id = getrandom::u64().or_else(|_| next())?;",
+            "let id = getrandom::u64().map(Some).unwrap_or_default();",
+            "let id = getrandom::u64().map(|n| Some(n)).ok().unwrap_or_default();",
+            "let id = getrandom::u64().map_or_default(Option::Some);",
             "let os = getrandom::fill(&mut salt).map(|()| salt);",
             "let _value = getrandom::u64();\nlet value = _value?;",
             "getrandom::u64().ok()",

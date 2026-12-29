@@ -13,6 +13,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use crate::ImageBlob;
+use crate::source::{Chunks, need_memory};
 use crate::tiff_page::{ShownPage, later_shown_page, shown_page};
 
 /// The pixels a CMYK image may have on any computer: as many as [`crate::MAX_RASTER_ALLOC`] holds
@@ -205,8 +206,21 @@ enum Frames {
     Fit,
     /// The width and height of the first frame header the check refuses.
     Misfit(u16, u16),
-    /// The steps ran past [`MAX_JPEG_HEADER_STEPS`].
+    /// No steps are left ([`header_steps`]).
     OverBudget,
+}
+
+/// The steps that reading the JPEG headers of `chunks` strips or tiles may take:
+/// [`MAX_JPEG_HEADER_STEPS`] for every [`MAX_TIFF_CHUNKS`] of them.
+fn header_steps(chunks: u64) -> u64 {
+    Chunks::of(chunks, MAX_TIFF_CHUNKS).most(MAX_JPEG_HEADER_STEPS)
+}
+
+/// Takes one of the steps `left`; `false` when there is none.
+fn step(left: &mut u64) -> bool {
+    let next = left.checked_sub(1);
+    *left = next.unwrap_or(0);
+    next.is_some()
 }
 
 /// Checks the width and height each 8-bit baseline, extended or progressive frame header in the
@@ -214,8 +228,8 @@ enum Frames {
 /// `parts[0]` followed by `parts[1]`. The headers are read as the decoder reads them, up to the
 /// first start-of-scan or end-of-image marker: every other marker is followed by its segment's
 /// length, and bytes between segments are passed over, as are fill bytes (0xFF, and 0x00 after
-/// one) before a marker. `steps` counts each byte looked at and each segment passed over.
-fn jpeg_frames(parts: [&[u8]; 2], steps: &mut u64, fits: impl Fn(u16, u16) -> bool) -> Frames {
+/// one) before a marker. Each byte looked at and each segment passed over takes one of the steps `left`.
+fn jpeg_frames(parts: [&[u8]; 2], left: &mut u64, fits: impl Fn(u16, u16) -> bool) -> Frames {
     let byte = |i: usize| match i.checked_sub(parts[0].len()) {
         None => parts[0].get(i).copied(),
         Some(j) => parts[1].get(j).copied(),
@@ -223,8 +237,7 @@ fn jpeg_frames(parts: [&[u8]; 2], steps: &mut u64, fits: impl Fn(u16, u16) -> bo
     let u16_at = |i: usize| Some(u16::from_be_bytes([byte(i)?, byte(i.checked_add(1)?)?]));
     let mut p = 0usize;
     loop {
-        *steps += 1;
-        if *steps > MAX_JPEG_HEADER_STEPS {
+        if !step(left) {
             return Frames::OverBudget;
         }
         let Some(b) = byte(p) else { return Frames::Fit };
@@ -234,8 +247,7 @@ fn jpeg_frames(parts: [&[u8]; 2], steps: &mut u64, fits: impl Fn(u16, u16) -> bo
         }
         while matches!(byte(p), Some(0xFF | 0)) {
             p += 1;
-            *steps += 1;
-            if *steps > MAX_JPEG_HEADER_STEPS {
+            if !step(left) {
                 return Frames::OverBudget;
             }
         }
@@ -260,17 +272,34 @@ fn jpeg_frames(parts: [&[u8]; 2], steps: &mut u64, fits: impl Fn(u16, u16) -> bo
     }
 }
 
-/// Most strips or tiles an image of a TIFF may have: VectorCraft's own limit, 1/1024 of
-/// [`crate::MAX_RASTER_ALLOC`] (524,288 in the web app, 2,097,152 on the desktop). The decoder
-/// reads an offset and a byte count of 8 bytes each for every one into memory before anything else.
+/// Most strips or tiles an image of a TIFF may have without a look at the free memory
+/// ([`chunk_tables_fit`]): VectorCraft's own limit, 1/1024 of [`crate::MAX_RASTER_ALLOC`] (524,288 in
+/// the web app, 2,097,152 on the desktop). The decoder reads an offset and a byte count for every one
+/// into memory before anything else.
 pub const MAX_TIFF_CHUNKS: u64 = crate::MAX_RASTER_ALLOC / 1024;
+
+/// The bytes held at once for each strip or tile while a table is read again beside the decoder's: 8
+/// each for the offset and the byte count the decoder keeps, 32 for a value it reads, and 8 for the
+/// value given.
+const CHUNK_TABLE_BYTES: u64 = 56;
+
+/// Most strips or tiles whose tables the decoder reads: its first directory's values take at most 256 MiB,
+/// 32 bytes each, whatever the limits it is given.
+const MAX_DECODER_CHUNKS: u64 = (256 << 20) / 32;
+
+/// Whether the tables of `chunks` strips or tiles may be read into memory: those of up to
+/// [`MAX_TIFF_CHUNKS`] always, those of up to [`MAX_DECODER_CHUNKS`] when that much memory is known to be
+/// free, so never in the web app.
+pub(crate) fn chunk_tables_fit(chunks: u64) -> bool {
+    chunks <= MAX_TIFF_CHUNKS || (chunks <= MAX_DECODER_CHUNKS && need_memory(chunks * CHUNK_TABLE_BYTES).is_ok())
+}
 
 /// Most pixels the JPEG of a JPEG-compressed TIFF tile may declare when it declares more pixels
 /// than the whole image has: VectorCraft's own limit (2048 × 2048, 16 MB as CMYK).
 pub const MAX_JPEG_TILE_PIXELS: u64 = 1 << 22;
 
-/// Most steps reading the JPEG headers of a TIFF's strips or tiles may take (a byte looked at, a
-/// segment passed over or a strip offset read): VectorCraft's own limit.
+/// Most steps reading the JPEG headers of [`MAX_TIFF_CHUNKS`] strips or tiles of a TIFF may take (a
+/// byte looked at, a segment passed over or a strip offset read): VectorCraft's own limit.
 const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 
 /// The width and height of the image TIFF or BigTIFF `bytes` are shown as when it is too large for
@@ -283,7 +312,8 @@ const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 /// image, when it is at least a pixel wide, claims at least 2^32 samples.
 /// It also gives them for an image with more than [`MAX_TIFF_CHUNKS`] strips or tiles, counted from
 /// its size or from the number of values its StripOffsets and StripByteCounts tags hold, or its
-/// TileOffsets and TileByteCounts tags for a tiled image. An image the decoder reads as strips (it
+/// TileOffsets and TileByteCounts tags for a tiled image, unless the file holds both of its tables
+/// whole and there is memory for them ([`chunk_tables_fit`]). An image the decoder reads as strips (it
 /// has both strip tables and neither tile table) counts strips, and one it reads as tiles counts
 /// tiles; the decoder refuses an image with any other mix of these tags before it reads a table.
 /// For a JPEG-compressed image (Compression 7) it gives the width and height a strip's or tile's
@@ -292,7 +322,7 @@ const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 /// than [`MAX_JPEG_TILE_PIXELS`] pixels and more than the image has. The decoder allocates the
 /// pixels the JPEG declares. It gives the image's width and height when reading those headers
 /// takes more than 16,777,216 steps (a byte looked at, a segment passed over or a strip offset
-/// read), when the strip or tile offsets are of a type other than BYTE, UNDEFINED, SHORT, LONG,
+/// read) for every [`MAX_TIFF_CHUNKS`] strips or tiles, when the strip or tile offsets are of a type other than BYTE, UNDEFINED, SHORT, LONG,
 /// IFD, LONG8 or IFD8, and when the image's width and height, a striped image's RowsPerStrip or a
 /// tiled image's tile size isn't a single value of one of those types.
 /// Where a tag repeats, the value giving the most strips or tiles counts, and the JPEG check uses
@@ -421,12 +451,21 @@ fn oversized_page(bytes: &[u8], shown: Option<ShownPage>) -> Option<(u32, u32)> 
     // The decoder reads strips when the image has both strip tables and neither tile table, tiles
     // in the opposite case, and refuses every other image before it reads a table.
     let layout = match [273, 279, 324, 325].map(|tag| last_of(tag).is_some()) {
-        [true, true, false, false] => Some((273, striped.max(u128::from(strip_chunks)))),
-        [false, false, true, true] => Some((324, tiled.max(u128::from(tile_chunks)))),
+        [true, true, false, false] => Some((273, 279, striped.max(u128::from(strip_chunks)))),
+        [false, false, true, true] => Some((324, 325, tiled.max(u128::from(tile_chunks)))),
         _ => None,
     };
-    let (offsets_tag, chunks) = layout?;
-    if chunks > u128::from(MAX_TIFF_CHUNKS) {
+    let (offsets_tag, lengths_tag, chunks) = layout?;
+    // Whether the file holds a value of `tag` for each strip or tile.
+    let held = |tag: u16| {
+        last_of(tag).is_some_and(|(ty, count, at)| {
+            let len = usize::try_from(count).ok().and_then(|count| count.checked_mul(width_of(ty)));
+            let end = at.zip(len).and_then(|(at, len)| at.checked_add(len));
+            u128::from(count) == chunks && end.is_some_and(|end| end <= bytes.len())
+        })
+    };
+    let fit = |count| count <= MAX_TIFF_CHUNKS || (held(offsets_tag) && held(lengths_tag) && chunk_tables_fit(count));
+    if !u64::try_from(chunks).is_ok_and(fit) {
         return Some((width, height));
     }
     if value_of(259) != Some(Some(7)) {
@@ -472,12 +511,13 @@ fn oversized_page(bytes: &[u8], shown: Option<ShownPage>) -> Option<(u32, u32)> 
     if !matches!(ty, 1 | 3 | 4 | 7 | 13 | 16 | 18) {
         return Some((width, height));
     }
-    let mut steps = 0u64;
+    let mut left = header_steps(count);
     for i in 0..count {
-        steps += 1;
+        // Reading the headers finds that none is left.
+        let _taken = step(&mut left);
         let Some(at) = nth(ty, at, i).and_then(|o| usize::try_from(o).ok()) else { break };
         let part = bytes.get(at.saturating_add(2)..).unwrap_or_default();
-        match jpeg_frames([tables, part], &mut steps, fits) {
+        match jpeg_frames([tables, part], &mut left, fits) {
             Frames::Fit => {}
             Frames::Misfit(w, h) => return Some((u32::from(w), u32::from(h))),
             Frames::OverBudget => return Some((width, height)),
@@ -1070,11 +1110,12 @@ pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
         ChunkType::Strip => Tag::StripOffsets,
         ChunkType::Tile => Tag::TileOffsets,
     });
-    let mut steps = 0u64;
+    let offsets = offsets.ok()?;
+    let mut left = header_steps(offsets.len() as u64);
     let mut components = None::<u8>;
-    for at in offsets.ok()? {
+    for at in offsets {
         let part = usize::try_from(at).ok().and_then(|at| bytes.get(at.checked_add(2)?..)).unwrap_or_default();
-        if let Some(n) = jpeg_coefficient_components([table_part, part], &mut steps)? {
+        if let Some(n) = jpeg_coefficient_components([table_part, part], &mut left)? {
             components = Some(components.map_or(n, |c| c.max(n)));
         }
     }
@@ -1091,8 +1132,8 @@ pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
 /// progressive frame, or a sequential one whose first scan carries fewer components than the
 /// frame. `Some(None)` for an interleaved sequential frame and for headers without a frame and a
 /// scan. The JPEG is the bytes after its start-of-image marker, `parts[0]` followed by `parts[1]`,
-/// read as [`jpeg_frames`] reads them; `None` when `steps` runs past [`MAX_JPEG_HEADER_STEPS`].
-fn jpeg_coefficient_components(parts: [&[u8]; 2], steps: &mut u64) -> Option<Option<u8>> {
+/// read as [`jpeg_frames`] reads them; `None` when no steps are `left`.
+fn jpeg_coefficient_components(parts: [&[u8]; 2], left: &mut u64) -> Option<Option<u8>> {
     let byte = |i: usize| match i.checked_sub(parts[0].len()) {
         None => parts[0].get(i).copied(),
         Some(j) => parts[1].get(j).copied(),
@@ -1102,8 +1143,7 @@ fn jpeg_coefficient_components(parts: [&[u8]; 2], steps: &mut u64) -> Option<Opt
     // The frame's components, and whether it is progressive.
     let mut frame = None::<(u8, bool)>;
     loop {
-        *steps += 1;
-        if *steps > MAX_JPEG_HEADER_STEPS {
+        if !step(left) {
             return None;
         }
         let Some(b) = byte(p) else { return Some(None) };
@@ -1113,8 +1153,7 @@ fn jpeg_coefficient_components(parts: [&[u8]; 2], steps: &mut u64) -> Option<Opt
         }
         while matches!(byte(p), Some(0xFF | 0)) {
             p += 1;
-            *steps += 1;
-            if *steps > MAX_JPEG_HEADER_STEPS {
+            if !step(left) {
                 return None;
             }
         }
@@ -1204,6 +1243,26 @@ pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
     (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
 }
 
+/// The TIFF tags besides Photoshop's whose values are copied when a page opens in bands: the ICC
+/// profile, the XMP packet, and the description, make, model, software, date, artist and copyright.
+const COPIED_TAGS: [u16; 9] = [34675, 700, 270, 271, 272, 305, 306, 315, 33432];
+
+/// Bytes of the ICC, XMP, text, layer and resource payloads copied when the default TIFF page opens in
+/// bands. Reads the tag entries without copying their values. The values of the Exif and GPS
+/// directories are not counted.
+pub fn tiff_band_metadata_bytes(bytes: &[u8]) -> Option<u64> {
+    let page = craft_image_codecs::tiff_default_page(bytes).ok()?;
+    let entries = ShownEntries::at(bytes, usize::try_from(page.ifd_offset).ok()?)?;
+    let size = |tag| entries.byte_tag_len(bytes, tag);
+    let (resources, layers) = if page.index == 0 {
+        let (resources, layers) = craft_image_codecs::tiff_photoshop_tags(bytes);
+        (resources.map_or(0, |b| b.len() as u64), layers.map_or(0, |b| b.len() as u64))
+    } else {
+        (size(34377), size(37724))
+    };
+    Some(COPIED_TAGS.into_iter().map(size).fold(resources.saturating_add(layers), u64::saturating_add))
+}
+
 /// The entries of the directory of the image a TIFF or BigTIFF is shown as ([`shown_page`]).
 struct ShownEntries<'a> {
     /// The offset of the first entry.
@@ -1232,7 +1291,10 @@ impl<'a> ShownEntries<'a> {
     /// `None` for bytes that aren't a TIFF or a BigTIFF, and for a directory cut off by the end of
     /// the file.
     fn new(bytes: &'a [u8]) -> Option<Self> {
-        let ifd = shown_page(bytes)?.ifd;
+        Self::at(bytes, shown_page(bytes)?.ifd)
+    }
+
+    fn at(bytes: &'a [u8], ifd: usize) -> Option<Self> {
         // A BigTIFF counts and points with 8 bytes where a TIFF uses 2 and 4.
         let (count_len, len) = if crate::ppi::is_big_tiff(bytes) { (8, 20) } else { (2, 12) };
         let first = ifd.checked_add(count_len)?;
@@ -1240,6 +1302,13 @@ impl<'a> ShownEntries<'a> {
         let count = usize::try_from(uint(bytes.get(ifd..first)?, le)).ok()?;
         let raw = bytes.get(first..first.checked_add(count.checked_mul(len)?)?)?;
         Some(Self { first, raw, len, le })
+    }
+
+    /// Length of the first recognized entry for a byte tag, when its payload fits in the file.
+    fn byte_tag_len(&self, bytes: &[u8], tag: u16) -> u64 {
+        let Some(entry) = self.iter().find(|e| e.tag == tag && matches!(e.ty, 1..=13 | 16..=18)) else { return 0 };
+        let at = if entry.count <= self.word() as u64 { entry.value_at as u64 } else { entry.points_to };
+        if matches!(entry.ty, 1 | 2 | 6 | 7) && at.checked_add(entry.count).is_some_and(|end| end <= bytes.len() as u64) { entry.count } else { 0 }
     }
 
     /// How many bytes an entry's word has: 4 in a TIFF, 8 in a BigTIFF.
@@ -4696,7 +4765,8 @@ mod tests {
     }
 
     /// The decoder reads every strip's offset and byte count before anything else: an image with
-    /// more than MAX_TIFF_CHUNKS strips, counted from its size or from its tables, is refused.
+    /// more than MAX_TIFF_CHUNKS strips, counted from its size or from its tables, is refused when the
+    /// file doesn't hold those tables.
     #[test]
     fn tiffs_with_more_strips_than_their_tables_may_hold_are_refused() {
         let file = |height: u64, count: u32| {
@@ -4740,6 +4810,37 @@ mod tests {
         };
         assert_eq!(strips_with_tile_sizes(None), None, "a strip image with tile sizes of one pixel");
         assert_eq!(strips_with_tile_sizes(Some(324)), None, "strip and tile tables: the decoder refuses it unread");
+    }
+
+    /// An image with more than MAX_TIFF_CHUNKS strips opens when the file holds the whole tables and
+    /// there is memory for them. Its JPEG headers may take as many steps for each MAX_TIFF_CHUNKS.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_tiff_with_more_strips_than_one_chunk_opens_with_memory_for_their_tables() {
+        use crate::source::{SPARE_MEMORY, with_free};
+        let strips = MAX_TIFF_CHUNKS + 1;
+        let table = |value| vec![value; usize::try_from(strips).unwrap()];
+        let entries = [
+            (256, 4, vec![1]),
+            (257, 4, vec![strips]),
+            (258, 3, vec![8]),
+            (262, 3, vec![1]),
+            (273, 4, table(8)),
+            (278, 4, vec![1]),
+            (279, 4, table(1)),
+        ];
+        let file = tiff_file(false, &entries, &[7]);
+        let refused = Some((1, u32::try_from(strips).unwrap()));
+        let needed = SPARE_MEMORY + strips * CHUNK_TABLE_BYTES;
+        with_free(Some(needed), None, || {
+            assert_eq!(oversized_tiff(&file), None);
+            assert_eq!(tiff(&file).map(|(color, _)| color), Some(tiff::ColorType::Gray(8)), "decoded");
+            assert_eq!(oversized_tiff(&file[..file.len() - 1]), refused, "a byte count is missing");
+        });
+        assert_eq!(with_free(Some(needed - 1), None, || oversized_tiff(&file)), refused, "too little memory");
+        let read = with_free(Some(u64::MAX), None, || [0, 1].map(|more| chunk_tables_fit(MAX_DECODER_CHUNKS + more)));
+        assert_eq!(read, [true, false], "the most the decoder reads");
+        assert_eq!([1, MAX_TIFF_CHUNKS, strips].map(header_steps), [1, 1, 2].map(|chunks| chunks * MAX_JPEG_HEADER_STEPS));
     }
 
     /// Strips whose JPEG headers take more than MAX_JPEG_HEADER_STEPS steps to read refuse the

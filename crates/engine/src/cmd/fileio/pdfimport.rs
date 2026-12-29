@@ -337,8 +337,10 @@ pub(super) fn import(
     opened: &vectorcraft_pdf::Opened,
     o: &LoadOptions,
     editor_document: bool,
+    original_len: Option<u64>,
 ) -> Result<vectorcraft_pdf::ImportReport> {
-    let options = o.import_options(opened, editor_document)?;
+    let mut options = o.import_options(opened, editor_document)?;
+    options.original_len = original_len;
     vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(import_error)
 }
 
@@ -386,11 +388,11 @@ fn page_options(page: usize, o: &LoadOptions) -> ImportOptions {
     }
 }
 
-/// Whether `document.open`'s `linkPages` takes the file `name` holding `bytes`: a PDF or a
+/// Whether `document.open`'s `linkPages` takes the file `name` (`file`): a PDF or a
 /// PDF-compatible `.ai` or `.ait` of at most [`document::MAX_FILE`] bytes. Its path, a password
 /// and `textAs` are checked apart ([`linked_pages`]).
-pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
-    bytes.len() <= document::MAX_FILE && document::is_pdf(name, bytes)
+pub fn pages_can_link(name: &str, file: Source<'_>) -> bool {
+    file.len() <= document::MAX_FILE as u64 && document::is_pdf(name, file.head())
 }
 
 /// Whether each of the `pages` (0-based; `None`: every page) of the PDF `bytes`, read as `opened`, holds
@@ -538,6 +540,7 @@ pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>,
         doc.artboards.push(Artboard { id: i as u32 + 1, name: format!("Artboard {}", i + 1), rect, ..board.clone() });
         x = rect.x1 + doc_right.max(right) + gap;
     }
+    doc.recenter_canvas();
     // Pages painted mostly in CMYK read as CMYK documents, as opening them as art does: the
     // document opens in CMYK (with the CMYK default swatches) when most of its pages do.
     if cmyk_pages * 2 > picked.len() {

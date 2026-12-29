@@ -15,14 +15,8 @@ use std::sync::Arc;
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
 use vectorcraft_text::embed::stricter_fs_type;
 use vectorcraft_text::{
-    FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, can_write_file_glyph, cased_chars, shaped_texts,
+    FileFontInfo, FileGlyph, FontDb, FontFace, GlyphNeeds, MAX_FILE_GLYPHS, build_file_font, can_write_file_advance, can_write_file_glyph,
 };
-
-/// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
-/// Layout can take missing whitespace from a fallback face.
-fn subset_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
-    cased_chars(text, st).filter(|ch| !ch.is_whitespace())
-}
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes).
 const MAX_GLYPHS: usize = 200_000;
@@ -92,8 +86,9 @@ impl FileFontGlyphs {
 
     /// Can `glyphs` all be drawn in font `font`: no character among them has a glyph there, or
     /// earlier in `glyphs`, that differs in outline or advance (a font keeps one glyph per
-    /// character), and the font has room for the characters it doesn't have yet? Each glyph is
-    /// compared with the one its character has, once, as PDF import does.
+    /// character), and the font has room for the characters it doesn't have yet and can be written
+    /// with their outlines and advances ([`can_write_file_glyph`], [`can_write_file_advance`])? Each
+    /// glyph is compared with the one its character has, once, as PDF import does.
     pub fn fits(&self, font: usize, glyphs: &[FileGlyph]) -> bool {
         let Some(f) = self.fonts.get(font) else { return false };
         let mut new: HashMap<char, &FileGlyph> = HashMap::new();
@@ -106,6 +101,7 @@ impl FileFontGlyphs {
             match kept {
                 Some(k) if k.outline != g.outline || k.advance != g.advance => return false,
                 Some(_) => {}
+                None if !can_write_file_glyph(&g.outline) || !can_write_file_advance(g.advance) => return false,
                 None => {
                     new.insert(g.ch, g);
                 }
@@ -383,22 +379,23 @@ impl PageFonts {
             let Some(index) = *indices.entry((family, style)).or_insert_with(|| {
                 let (name, candidates) = self.fonts.get_key_value(&(family.to_owned(), style.to_owned()))?;
                 let index = groups.len();
-                groups.push((name, candidates, HashSet::new(), false));
+                groups.push((name, candidates, GlyphNeeds::default(), false));
                 Some(index)
             }) else {
                 continue;
             };
             groups[index].3 |= r.inline.is_none() && !r.text.is_empty();
         }
-        for (st, text) in shaped_texts(&t.runs) {
-            if let Some(Some(index)) = indices.get(&(st.font_family.as_str(), st.font_style.as_str())) {
-                groups[*index].2.extend(subset_chars(&text, st));
+        let group_of = |st: &CharStyle| indices.get(&(st.font_family.as_str(), st.font_style.as_str())).copied().flatten();
+        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| group_of(st).is_some()) {
+            if let Some(index) = group_of(st) {
+                groups[index].2.extend(needs);
             }
         }
         let mut out = vec![];
-        for (name, candidates, chars, has_text) in groups {
+        for (name, candidates, needs, has_text) in groups {
             if (!require_text || has_text)
-                && let Some(font) = candidates.iter().find(|(_, face)| can_draw_editable_text(face, name, &chars, t))
+                && let Some(font) = candidates.iter().find(|(_, face)| needs.drawn_by(face, &name.0, &name.1, &[t]))
             {
                 out.push((name, font));
             }
@@ -453,33 +450,6 @@ impl PageFonts {
         vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key));
         true
     }
-}
-
-/// A ligature component has a mapping but may have no ink or advance unless it joins its neighbors.
-fn can_draw_editable_text(face: &FontFace, name: &FontStyle, chars: &HashSet<char>, text: &TextObject) -> bool {
-    if !chars.iter().all(|&ch| face.covers(ch)) {
-        return false;
-    }
-    let Some(components) = face.file_ligature_components() else { return true };
-    let matching = |run: &vectorcraft_doc::TextRun| run.style.font_family == name.0 && run.style.font_style == name.1;
-    let whitespace = text.runs.iter().filter(|r| r.inline.is_none() && matching(r)).flat_map(|r| r.text.chars()).filter(|c| c.is_whitespace());
-    if !chars.iter().copied().chain(whitespace).any(|ch| components.contains(&face.glyph_for(ch))) {
-        return true;
-    }
-    let matches = |run: &vectorcraft_doc::TextRun| run.inline.is_none() && matching(run);
-    text.runs.chunk_by(|a, b| matches(a) == matches(b)).filter(|runs| runs.first().is_some_and(matches)).all(|runs| {
-        let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
-        probe.para = text.para.clone();
-        probe.vertical = text.vertical;
-        probe.runs = runs.to_vec();
-        for run in &mut probe.runs {
-            run.style.file_font_id = Some(face.id());
-            run.style.font_style = face.style.clone();
-            run.style.font_version = None;
-            run.style.font_axes.clear();
-        }
-        !vectorcraft_text::layout(FontDb::global(), &probe).glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid))
-    })
 }
 
 /// Measure `t` again in the fonts just bound to it: its layout bounds, baselines and ink.
@@ -636,6 +606,36 @@ mod tests {
         assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "fi", style), false).len(), 1);
     }
 
+    /// A letter and a mark that compose into a ligature component are drawn with its empty glyph.
+    #[test]
+    fn a_composed_ligature_component_cannot_supply_a_standalone_glyph() {
+        use vectorcraft_text::{FileLigature, build_merged_file_font};
+
+        let name = ("Page Font".to_owned(), "Regular".to_owned());
+        let info = FileFontInfo { family: name.0.clone(), style: name.1.clone(), ..Default::default() };
+        let ligatures = [FileLigature { text: "éf".to_owned(), outline: glyph('f').outline, advance: 850.0 }];
+        let style = CharStyle { font_family: name.0.clone(), font_style: name.1.clone(), ..Default::default() };
+        for split in [false, true] {
+            let mut glyphs = vec![glyph('c'), glyph('e')];
+            let mut t = TextObject::point(kurbo::Point::ORIGIN, "e\u{301}", style.clone());
+            if split {
+                glyphs.push(glyph('\u{301}'));
+                t.runs[0].text = "e".into();
+                let other = CharStyle { font_family: "Other Font".to_owned(), ..style.clone() };
+                t.runs.push(vectorcraft_doc::TextRun::new("", other));
+                t.runs.push(vectorcraft_doc::TextRun::new("\u{301}", style.clone()));
+            }
+            let bytes = build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+            let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+            let face = FontDb::global().keep_file_font(&blob).unwrap();
+            assert!(face.covers('é'), "the font maps é for its ligature");
+            assert_eq!(face.covers('\u{301}'), split);
+            let page = PageFonts { fonts: HashMap::from([(name.clone(), vec![(blob, face)])]) };
+            assert!(page.taken(&t, false).is_empty(), "split runs: {split}");
+            assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "ec", style.clone()), false).len(), 1);
+        }
+    }
+
     /// A glyph too far out to be written isn't in the kept font, so the license of its program doesn't
     /// restrict the font, whether it is shown before or after the glyphs the font has. With a glyph
     /// that is written beside it, it does.
@@ -674,6 +674,17 @@ mod tests {
         }
         assert!(g.fits(f, &[glyph(chars[0]), glyph(chars[1])]));
         assert!(!g.fits(f, &[glyph(chars[0]), glyph('A')]));
+    }
+
+    /// A glyph whose advance the kept font would store as another width doesn't fit: the type is
+    /// spaced by the file's advances.
+    #[test]
+    fn a_glyph_with_an_advance_the_font_cannot_hold_does_not_fit() {
+        let mut g = FileFontGlyphs::default();
+        let f = g.font("F", "Regular", FileFontInfo::default);
+        for (advance, fits) in [(30_000.0, true), (40_000.0, false), (-100.0, false)] {
+            assert_eq!(g.fits(f, &[FileGlyph { advance, ..glyph('A') }]), fits, "{advance}");
+        }
     }
 
     /// A long string of one character compares each glyph with that character's once, not with

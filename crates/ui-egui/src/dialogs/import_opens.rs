@@ -63,13 +63,37 @@ struct Waiting {
     background: bool,
 }
 
-/// What is kept of a file that waits for its dialog.
-#[derive(Debug)]
-enum Held {
+/// What is kept of a file that waits for its dialog, or that an open dialog asks about.
+#[derive(Clone, Debug)]
+pub(crate) enum Held {
     /// All its bytes.
     Bytes(Arc<Vec<u8>>),
     /// The open file, left on disk.
     OnDisk(Arc<OpenFile>),
+}
+
+impl Held {
+    /// The file, for a reader that takes parts of it.
+    pub(crate) fn source(&self) -> Source<'_> {
+        match self {
+            Self::Bytes(bytes) => Source::Shared(bytes),
+            Self::OnDisk(file) => Source::File(file),
+        }
+    }
+
+    /// All the bytes of the file. One on disk is read whole.
+    pub(super) fn bytes(&self) -> Result<Arc<Vec<u8>>, String> {
+        match self.source().whole().map_err(|e| e.to_string())? {
+            Source::Shared(bytes) => Ok(Arc::clone(bytes)),
+            whole => Ok(Arc::new(whole.head().to_vec())),
+        }
+    }
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Self::Bytes(Arc::default())
+    }
 }
 
 /// The path of a file that was asked about, `None` for one without, and the opening of the dialog that asks.
@@ -108,18 +132,20 @@ pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<Fi
 }
 
 /// [`offer`] of `file`, opened at `path` and left on disk for its reader ([`fileio::opens_in_parts`]):
-/// only a PSD file asks, and not when `p` names an importer to read it. A file without a question is
-/// given back.
+/// only a PSD file, a drawing and a text file ask, and not when `p` names an importer to read it. A file
+/// without a question is given back.
 pub(crate) fn offer_on_disk(app: &mut VectorcraftApp, path: &str, file: OpenFile, p: &Value) -> Option<OpenFile> {
-    if gives_layers(p) || p.get("importer").is_some_and(|importer| !importer.is_null()) {
+    if p.get("importer").is_some_and(|importer| !importer.is_null()) {
         return Some(file);
     }
-    if app.import_opens.is_empty() && !asking(app) {
+    let text = text_import::asks(app, path, file.head(), p);
+    if app.import_opens.is_empty() && !asking(app) && !(text && app.dialog_has_keys()) {
         let file = Arc::new(file);
         // The dialog holds the file it asks about.
         return if ask_on_disk(app, path, &file, p) { None } else { Arc::into_inner(file) };
     }
-    if !psd_import::asks(Source::File(&file)) {
+    // A drawing that can't be read has no question once its turn comes, and opening it says why.
+    if !text && !dxf_import::is_drawing(path, file.head()) && (gives_layers(p) || !psd_import::asks(Source::File(&file))) {
         return Some(file);
     }
     wait(app, path, Held::OnDisk(Arc::new(file)), Some(path), p);
@@ -218,7 +244,9 @@ fn ask(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<&
 
 /// [`ask`] about `file`, opened at `path` and left on disk.
 fn ask_on_disk(app: &mut VectorcraftApp, path: &str, file: &Arc<OpenFile>, p: &Value) -> bool {
-    let asks = !gives_layers(p) && psd_import::offer_on_disk(app, path, file);
+    let asks = dxf_import::offer_on_disk(app, path, file)
+        || text_import::offer_open_on_disk(app, path, file, p)
+        || (!gives_layers(p) && psd_import::offer_on_disk(app, path, file));
     if asks {
         note_asked(app, Some(path));
     }

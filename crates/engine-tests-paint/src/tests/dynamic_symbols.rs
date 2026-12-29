@@ -2206,7 +2206,8 @@ fn a_placed_template_repeater_keeps_the_copies_of_a_changed_instance() {
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     s.execute("file.place", &place).unwrap();
     let d = &s.doc().unwrap().doc;
-    assert!(d.symbol_variants().is_empty());
+    let variants: Vec<(String, String)> = d.symbol_variants().into_iter().map(|(name, variant)| (name, variant.of)).collect();
+    assert_eq!(variants, [("Card [0: Star]".to_string(), "Card".to_string())], "the placed instance keeps its link to the dynamic symbol");
     let mut counts = vec![];
     let mut count = |n: &Node| {
         if let NodeKind::Repeat(spec) = &n.kind {

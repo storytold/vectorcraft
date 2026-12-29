@@ -240,8 +240,9 @@ pub(crate) fn preserves_editing(doc: &Document, p: &Value) -> bool {
 
 /// The native document Preserve Editing embeds: `doc`, without an Export for Screens `folder`
 /// outside the read roots of the request being served (the open document keeps it).
-fn native_attachment(doc: &Document) -> Vec<u8> {
-    vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false)
+fn native_attachment(doc: &Document) -> Result<Vec<u8>, vectorcraft_format::FormatError> {
+    let doc = super::access::with_readable_settings_folder(doc);
+    vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() })
 }
 
 /// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and
@@ -298,7 +299,7 @@ fn encode_flattening(
     flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses),
 ) -> Result<Encoded, String> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let (opts, boards, chosen) = plan(doc, p)?;
+    let (mut opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
     // Draw linked files as vectors when available, or their previews with a warning. Keep
@@ -355,6 +356,8 @@ fn encode_flattening(
     let contours = contour_counts();
     let ((flat, previews, lost, blends_lost), outline, band) = without_lobe_fallback(|| prepare(doc));
     let drew_contours = contour_warnings(contours).next().is_some();
+    let native = native.and_then(|saved| super::encode::editing_attachment(saved, |warning| warnings.push(warning)));
+    opts.preserve_editing = native.is_some();
     let mut enc = Encoded { warnings, ..Encoded::default() };
     if outline {
         let regions = regions.as_deref().unwrap_or_default();

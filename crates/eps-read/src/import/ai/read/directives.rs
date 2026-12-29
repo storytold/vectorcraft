@@ -8,8 +8,8 @@ use super::placed_pdf::PlacedParts;
 use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
-    APPEARANCE_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS,
-    MAX_SYMBOLS, PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    APPEARANCE_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
+    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use crate::import::ai::envelope::show_members;
@@ -545,7 +545,7 @@ impl<'a> Reader<'a> {
         if !name.trim().is_empty() && !self.custom_colors.iter().any(|n| n.name == name) {
             // A gradient or pattern defined after it does not take its swatch's name.
             self.global_names.reserve(&name);
-            self.custom_colors.push(super::Named { name, color, tint: 1.0, spot: true });
+            self.custom_colors.push(super::Named { name, color, rgb: None, tint: 1.0, spot: true });
         }
     }
 
@@ -841,7 +841,7 @@ impl<'a> Reader<'a> {
     /// [`cut_to_tile`] within the object limit: past it, the art stays intact without the tile clip,
     /// with a warning.
     fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
-        if self.nodes > MAX_NODES - 2 && !within_tile(&self.doc, &art, tile) {
+        if self.nodes > self.node_room.most - 2 && !within_tile(&self.doc, &art, tile) {
             self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2).saturating_sub(self.design_objects));
             self.warn("a pattern's tile could not clip its art within the object limit");
             return art;
@@ -1138,7 +1138,7 @@ impl<'a> Reader<'a> {
     /// Keeps the graphic style links `links` of art read apart for each of its copies in the document
     /// (`ids`: [`pair_ids`]).
     fn link_copies(&mut self, ids: &HashMap<NodeId, Vec<NodeId>>, links: Vec<(NodeId, String)>) {
-        let room = MAX_NODES.saturating_sub(self.style_links.len());
+        let room = self.node_room.most.saturating_sub(self.style_links.len());
         let copies = links.iter().flat_map(|(id, style)| ids.get(id).into_iter().flatten().map(move |copy| (*copy, style.clone())));
         self.style_links.extend(copies.take(room));
     }
@@ -1377,15 +1377,17 @@ impl<'a> Reader<'a> {
     /// swatch names of gradient mesh points and what geometry effects make for the comparisons with
     /// drawn looks ([`Reader::take_back_budgets`] takes back what is left; only a kept definition
     /// commits its mesh link bytes), with the scale to compare the outlines at and the patterns and spot
-    /// inks kept from placed PDFs, and whether VectorCraft wrote the file's type. What it reads is
-    /// finished with what this reader reads.
+    /// inks kept from placed PDFs, the room for objects, and whether VectorCraft wrote the file's type.
+    /// What it reads is finished with what this reader reads.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.finishes = self.finishes;
+        sub.node_room = self.node_room;
         sub.mesh_link_bytes = self.mesh_link_bytes;
         sub.type_state.totals = self.type_state.totals;
         sub.type_state.own_file = self.type_state.own_file;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
+        sub.live_paint.work = std::mem::take(&mut self.live_paint.work);
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
@@ -1418,9 +1420,11 @@ impl<'a> Reader<'a> {
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
     /// the patterns its art paints with, whether it left out a paint that waited for the color mode,
     /// which blacks it set and in which modes the definitions left out for their clipping paths can be
-    /// read.
+    /// read. Settle unclosed plug-in art before the definition takes its art.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.settle_unclosed_plugins();
         self.painted_patterns.extend(std::mem::take(&mut sub.painted_patterns));
+        self.node_room = sub.node_room;
         // The objects `sub` counted go on from this reader's, its designs among them.
         self.refused_nodes = self.refused_nodes.min(sub.refused_nodes.saturating_sub(self.design_objects));
         self.unset_black_dropped |= sub.unset_black_dropped;
@@ -1430,6 +1434,7 @@ impl<'a> Reader<'a> {
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
+        self.live_paint.work = std::mem::take(&mut sub.live_paint.work);
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
@@ -1818,6 +1823,7 @@ pub(super) fn symbol_registration(v: f64) -> Option<SymbolRegistration> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::MAX_NODES;
     use super::*;
 
     /// A header string that no line ends takes [`MAX_OPEN`] bytes at most, however many lines go on
@@ -2230,6 +2236,32 @@ mod tests {
             reader.define_symbol(symbol_section("Plain", "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n").as_bytes());
             let names: Vec<&str> = reader.doc.symbols.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, kept, "{nodes}");
+        }
+    }
+
+    /// The objects of the data are limited for each chunk of it, for the readers of its definitions too, and
+    /// the error names the memory when that runs out.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_objects_limit_holds_for_each_chunk_of_the_data() {
+        use crate::import::ai::read::art::MIN_SYMBOL_PDF_OBJECTS;
+        use vectorcraft_doc::source::{with_art_chunk, with_free};
+        let refused = Err(format!("it has more than {MAX_NODES} objects"));
+        for (chunk, free, chunks, counted) in [
+            (1 << 20, Some(1 << 40), 1, refused.clone()),
+            (10, None, 1, refused),
+            (10, Some(1 << 40), 3, Ok(())),
+            (10, Some(0), 3, Err("there is not enough memory to read it".to_string())),
+        ] {
+            with_free(free, None, || {
+                with_art_chunk(chunk, || {
+                    let mut reader = Reader::new(b"twenty one bytes here");
+                    assert_eq!(reader.symbol_pdfs.objects, chunks * 64 * MIN_SYMBOL_PDF_OBJECTS);
+                    let mut sub = Reader::new(b"");
+                    reader.lend_budgets(&mut sub);
+                    assert_eq!(sub.count_copies(MAX_NODES + 1), counted, "chunks of {chunk} bytes, {free:?} bytes free");
+                });
+            });
         }
     }
 

@@ -47,6 +47,10 @@ pub struct PropertiesUi {
     pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+    /// The values of the tool's option rows during an edit that has not ended.
+    rows_draft: Option<tool_rows::RowsDraft>,
+    /// What the tool's option rows remember beside the saved options.
+    remembered: tool_rows::Remembered,
 }
 
 impl PropertiesUi {
@@ -54,6 +58,7 @@ impl PropertiesUi {
     pub(crate) fn memo_pending(&self) -> bool {
         self.focus_selection.is_some()
             || self.tool_draft.is_some()
+            || self.rows_draft.is_some()
             || self.global_edit_open
             || self.more_options_open
             || self.grid_options_open
@@ -192,7 +197,6 @@ pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else if let Some(first) = first_selected(app) {
         if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
             super::image_trace::trace_button(app, ui);
-            super::image_trace::enlarge::show_for_selection(app, ui);
         }
         quick_action_buttons(app, ui);
         let mut open = app.ui.properties_panel.quick_actions_global_edit_open;
@@ -678,6 +682,11 @@ pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     multi
 }
 
+/// How many objects are selected (`n`), as the panel's heading and the status bar's Selected Objects readout show it.
+pub(crate) fn object_count(n: usize) -> String {
+    crate::i18n::tn(n as u64, "{n} Object", "{n} Objects")
+}
+
 /// The panel's heading: what the sections are for (the artboards with the Artboard tool, the
 /// selected ruler guides), No Selection with nothing selected (the Document section follows it), else the
 /// selection's kind.
@@ -686,7 +695,7 @@ fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboard
         _ if editing_artboards => tl!("Artboard").to_string(),
         (None, _) if guides => tl!("Guides").to_string(),
         (None, _) => tl!("No Selection").to_string(),
-        (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
+        (_, n) if n > 1 => object_count(n),
         (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
         (Some(n), _) => tl!(n.kind_label()).to_string(),
     }
@@ -704,6 +713,7 @@ mod document_sections;
 mod grid_options;
 mod object_sections;
 mod selection_sections;
+mod tool_rows;
 mod tool_section;
 mod transform_section;
 mod type_sections;
@@ -711,10 +721,12 @@ mod type_sections;
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
 pub(crate) use object_sections::objects_on_path_detachable;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use tool_section::commit_tool_draft;
 pub use tool_section::install_tool_draft_input;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use tool_section::note_routed_text_input;
-pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
+pub(crate) use tool_section::{commit_tool_draft_on_press, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
 pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;

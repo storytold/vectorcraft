@@ -131,7 +131,7 @@ const DIRECT: &[Direct<'_>] = &[
         &[("changed_in_file", 1), ("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
         "the libraries in the app's own folder",
     ),
-    ("crates/engine/src/cmd/linkfiles.rs", &[("items", 2)], "a file that a search found in a folder it checked"),
+    ("crates/engine/src/cmd/linkfiles.rs", &[("items_until", 2)], "a file that a search found in a folder it checked"),
     ("crates/engine/src/cmd/links.rs", &[("copy_or_remove", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
     (
         "crates/engine/src/cmd/materials.rs",
@@ -182,7 +182,6 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/text/src/fontdb/type1.rs", &[("installed_type1_fonts", 4), ("read_font", 2)], "the font folders, each compared with its real path"),
     ("crates/text/src/suitcase.rs", &[("fork_len", 1), ("is_suitcase", 1), ("read_fork_within", 1)], "a file that the caller found in a font folder"),
     ("crates/ui-egui/src/agents/setup.rs", &[("of", 1)], "the app's own program"),
-    ("crates/ui-egui/src/artcraft_generate/place.rs", &[("read", 1)], "a picture in the app's own folder"),
     ("crates/ui-egui/src/closed_docs.rs", &[("reopen", 1), ("show_open", 1)], "`of_command` offers only documents whose file may be read"),
     ("crates/ui-egui/src/dialogs/file_info.rs", &[("save_template", 1)], "the answer of a save dialog; the write checks its path"),
     ("crates/ui-egui/src/dialogs/missing_links.rs", &[("real", 1)], "compares the files that warnings name"),
@@ -203,7 +202,6 @@ const OWN_FILES: &[(&str, &str)] = &[
     ("crates/engine/src/store.rs", "the preferences folder; the callers of `open_plain` and `open_no_link` check the open file"),
     ("crates/engine/src/store/grant_keys.rs", "the preferences folder"),
     ("crates/ui-dialogs/src/preview_folders.rs", "the folders of browser previews"),
-    ("crates/ui-egui/src/artcraft_generate/desktop.rs", "the folder of generated pictures"),
 ];
 
 /// Fails when shipped code reads or writes a file directly in a way that [`DIRECT`] does not allow.
@@ -345,7 +343,9 @@ fn member(m: &[u8], from: usize) -> Option<(usize, usize)> {
 /// The places where a function or a method is called by `name`, each with the opening parenthesis.
 fn called<'a>(m: &'a [u8], name: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
     let is_call = |at: usize| {
-        let end = m[..at].trim_ascii_end().len();
+        // `fn r#check_read` declares `check_read` too.
+        let before = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]);
+        let end = before.trim_ascii_end().len();
         words(m, b"fn", end.saturating_sub("fn".len()), end).is_empty()
     };
     words(m, name.as_bytes(), 0, m.len()).into_iter().filter(move |&at| is_call(at)).filter_map(move |at| Some((at, opens_call(m, at + name.len())?)))
@@ -430,7 +430,8 @@ mod tests {
             "fn f(p: &Path) {\n    check_read(p)?;\n    fn g(p: &Path) {\n        fs::read(p);\n    }\n}\nfn h(p: &Path) {\n    fs::read(p);\n}\n";
         assert_eq!(found(split), [("g".to_owned(), vec![4]), ("h".to_owned(), vec![8])]);
         assert_eq!(found("fn check_read(p: &Path) {\n    fs::read(p);\n}\n"), [("check_read".to_owned(), vec![2])], "a definition is no check");
-        for space in [" ", "   ", "\n", " /* the name */ "] {
+        assert_eq!(in_function("r#check_read(p)?;\nfs::read(p);"), 0, "a call by the raw name");
+        for space in [" ", "   ", "\n", " /* the name */ ", " r#"] {
             assert_eq!(in_function(&format!("fn{space}check_read(_: &Path) {{}}\nfs::read(p);")), 1, "a definition inside, after {space:?}");
         }
         let inner = "fn f(p: &Path) {\n    fn g(p: &Path) {\n        check_read(p);\n    }\n    fs::read(p);\n}\n";

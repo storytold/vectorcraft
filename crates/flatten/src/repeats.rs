@@ -84,7 +84,7 @@ impl<'a> RepeatExpansion<'a> {
     pub fn new(placed: &'a mut HashSet<NodeId>) -> Self {
         Self {
             placed,
-            copies_left: vectorcraft_doc::live::MAX_GENERATED,
+            copies_left: vectorcraft_doc::live::max_generated(),
             symbols_left: crate::symbols::MAX_EXPAND_NODES as u64,
             linked_sampled_symbols: Vec::new(),
             painting: false,

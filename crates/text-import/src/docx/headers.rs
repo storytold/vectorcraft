@@ -23,6 +23,7 @@
 
 use std::collections::HashSet;
 
+use super::super::limits;
 use super::alternate::contents;
 use super::pictures::Drawings;
 use super::{Archive, El, MAX_DEPTH, MAX_FILES, Reader, Room, attr, child, local, on};
@@ -182,6 +183,7 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     references.sort_by_key(|r| r.shown.unwrap_or(usize::MAX));
     // The relationships looked at, each one once: the names of their parts can be long. At most as many
     // are looked at as a package can hold files.
+    let most = limits::packed(MAX_FILES);
     let mut looked_at: HashSet<&str> = HashSet::new();
     // The package's parts found, in lowercase: it matches names in any ASCII case.
     let mut seen: HashSet<String> = HashSet::new();
@@ -191,9 +193,9 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
             if found || !looked_at.insert(reference.id) {
                 continue;
             }
-            if looked_at.len() > MAX_FILES {
+            if looked_at.len() > most {
                 if shown {
-                    out.unread.get_or_insert_with(|| format!("it refers to more than {MAX_FILES}"));
+                    out.unread.get_or_insert_with(|| format!("it refers to more than {most}"));
                 }
                 break;
             }
@@ -220,7 +222,7 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
         // Is the part that `id` names none of those looked for, under this id or another one?
         let other = |id: &&str| !looked_at.contains(id) && drawings.target(id).is_none_or(|name| !seen.contains(&name.to_ascii_lowercase()));
         // The names of at most as many parts as a package can hold are compared.
-        if shown && (second.len() > MAX_FILES || second.iter().any(other)) {
+        if shown && (second.len() > most || second.iter().any(other)) {
             out.unread.get_or_insert_with(|| "a section refers to two for the same pages".to_string());
         }
     }
@@ -294,9 +296,11 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
+    use vectorcraft_doc::source::{SourceError, with_free};
     use vectorcraft_zip as zip;
 
-    use super::super::{FileSource, MAX_PARAGRAPHS, MAX_PART, W, import, parse, pictures};
+    use super::super::{FileSource, MAX_PARAGRAPHS, MAX_PART, W, import, import_package, parse, pictures};
     use super::*;
     use crate::tests::READERS;
 
@@ -386,6 +390,49 @@ mod tests {
         assert_eq!(room.left, MAX_PART - packed);
     }
 
+    /// The parts of a longer package may share more than [`MAX_PART`] bytes, when there is the memory for
+    /// them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_parts_past_the_first_chunk_need_their_memory() {
+        let (main, part) = (" ".repeat(MAX_PART), part_of("hdr", ""));
+        let package = zip::deflate(&[(MAIN, &main), ("word/h.xml", &part)], zip::FIXED_TIME, || false).unwrap();
+        let archive = Archive::open(&package, MAX_FILES).unwrap();
+        let read = |free: u64| {
+            let mut room = Room::after(&archive, MAIN, 2 * MAX_PART);
+            with_free(Some(free), None, || room.read(&archive, "word/h.xml", &["hdr"], "a header", "test")).map(|_| room.left)
+        };
+        assert_eq!(read(0), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(1 << 40), Ok(MAX_PART - archive.work("word/h.xml").unwrap()));
+    }
+
+    /// Without the memory for a part past the first chunk's bytes, the ones that fit in those are still read,
+    /// as when no package could have more.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn parts_within_the_first_chunk_are_read_when_memory_is_short() {
+        let small = part_of("hdr", "");
+        let large = [small.as_str(), &" ".repeat(MAX_PART)].concat();
+        let parts = [(MAIN, " "), ("word/a.xml", large.as_str()), ("word/b.xml", small.as_str())];
+        let package = zip::deflate(&parts, zip::FIXED_TIME, || false).unwrap();
+        let archive = Archive::open(&package, MAX_FILES).unwrap();
+        let after = MAX_PART - 1 - archive.work("word/b.xml").unwrap();
+        // A package of three chunks, one of whose parts may unpack to more than one chunk's bytes.
+        let checked = limits::reading_package((3 * 64) << 10, || {
+            assert_eq!(limits::unpack(MAX_PART), 3 * MAX_PART);
+            for (free, read) in [(0, Err(SourceError::Memory.to_string())), (1 << 40, Ok(()))] {
+                let mut room = Room::after(&archive, MAIN, 3 * MAX_PART);
+                let mut part =
+                    |name: &str, free: u64| with_free(Some(free), None, || room.read(&archive, name, &["hdr"], "a header", "test")).map(drop);
+                assert_eq!(part("word/a.xml", free), read);
+                assert_eq!(part("word/b.xml", 0), Ok(()));
+                assert_eq!((room.most, room.left), (MAX_PART, after), "{free}");
+            }
+            Ok(())
+        });
+        checked.unwrap();
+    }
+
     /// The headers, the settings and the relationships of the headers share the bytes that the main part
     /// leaves. The ones that a page shows come before the others.
     #[test]
@@ -432,7 +479,10 @@ mod tests {
             let mut part = part_of("hdr", text);
             part.push_str(&" ".repeat(MAX_PART - main.len() - part.len()));
             let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/settings.xml", &settings), ("word/h.xml", &part)];
-            let (story, warnings) = import(FileSource::Borrowed(&zip::store(&files).unwrap()), READERS, "test").unwrap();
+            let package = zip::store(&files).unwrap();
+            // Its parts have the room of a short package.
+            let zip = Archive::open(&package, MAX_FILES).unwrap();
+            let (story, warnings) = import_package(zip, pictures::Limits::default(), READERS, "test").unwrap();
             (story.paras.len(), warnings)
         };
         let past = |name: &str| format!("with the parts before it, `word/{name}.xml` unpacks to more than 16 MB");

@@ -37,7 +37,7 @@ use std::collections::HashSet;
 
 use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::hit::{HitOptions, ancestor_clips_show_anchor, click_reaches, hit_test, hit_test_hiding_art, still_hides, walk_drawn};
+use vectorcraft_doc::hit::{HitOptions, ancestor_clips_show_anchor, click_reaches, hit_test_hiding_art, hit_test_passing, still_hides, walk_drawn};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection};
 
 use crate::direct::{Masks, above, hit_handle_over, paint_order};
@@ -196,9 +196,12 @@ pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Poi
     Some((path_node.id, si, first, last.p, last.h_out))
 }
 
+/// An end of an open subpath (path, subpath, whether it is the first anchor) and its distance.
+type PathEndAt = ((NodeId, usize, bool), f64);
+
 /// The end of an open subpath of the editable path `id` nearest to `p`, within `tol`, and its distance. An
 /// end that `masks` hide is passed over. Where a subpath's two ends are equally near, its last one wins.
-fn endpoint_on(masks: &Masks, id: NodeId, p: Point, tol: f64) -> Option<((NodeId, usize, bool), f64)> {
+fn endpoint_on(masks: &Masks, id: NodeId, p: Point, tol: f64) -> Option<PathEndAt> {
     let cx = masks.cx;
     if !cx.doc.is_editable(id) || cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Path { guide: true, .. })) {
         return None;
@@ -223,50 +226,62 @@ fn endpoint_on(masks: &Masks, id: NodeId, p: Point, tol: f64) -> Option<((NodeId
 /// ([`end_to_join`]), and whether it's the path's first anchor. An end that a clipping mask hides is passed
 /// over ([`Masks`]).
 pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> Option<(NodeId, usize, bool)> {
+    open_end_where(cx, p, tol, except, &|_| true)
+}
+
+/// [`open_end_at`] among the paths that `takes` allows: one it refuses does not hide the end of another at
+/// the same place.
+pub(crate) fn open_end_where(
+    cx: &ToolContext,
+    p: Point,
+    tol: f64,
+    except: Option<(NodeId, usize)>,
+    takes: &dyn Fn(NodeId) -> bool,
+) -> Option<(NodeId, usize, bool)> {
     if let Some(drawn) = except {
-        return end_to_join(cx, p, tol, drawn);
+        return end_to_join(cx, p, tol, drawn, takes);
     }
     let masks = Masks::new(cx);
-    let mut best: Option<((NodeId, usize, bool), f64)> = None;
+    let nearest = |ids: &[NodeId]| {
+        let ends = ids.iter().filter_map(|id| endpoint_on(&masks, *id, p, tol));
+        ends.fold(None, |best: Option<PathEndAt>, end| if best.is_some_and(|(_, d)| d <= end.1) { best } else { Some(end) })
+    };
     // 1. Shown paths (anchors visible because object, group, or compound path is selected).
-    for id in shown_paths(cx) {
-        if let Some(cand) = endpoint_on(&masks, id, p, tol)
-            && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
-        {
-            best = Some(cand);
+    let shown: Vec<NodeId> = shown_paths(cx).into_iter().filter(|id| takes(*id)).collect();
+    if let Some((end, _)) = nearest(&shown) {
+        return Some(end);
+    }
+    // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path), or the one below
+    // it when its end here is of a path that is not taken. A blend is hit all over its box once its keys are
+    // passed over, so the one that holds such a path is passed over with it.
+    let mut passed: Vec<NodeId> = vec![];
+    loop {
+        let leaf = hit_test_passing(cx.doc, p, cx.hit_options(), &|id| passed.contains(&id))?.leaf;
+        if passed.contains(&leaf) || !cx.doc.is_editable(leaf) {
+            return None;
         }
-    }
-    if best.is_some() {
-        return best.map(|(res, _)| res);
-    }
-    // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path).
-    if let Some(hit) = hit_test(cx.doc, p, cx.hit_options()) {
-        let leaf = hit.leaf;
-        if cx.doc.is_editable(leaf) {
-            if let Some(cand) = endpoint_on(&masks, leaf, p, tol) {
-                return Some(cand.0);
-            }
-            if let Some(n) = cx.doc.node(leaf)
-                && let NodeKind::Compound { children, .. } = &n.kind
-            {
-                for c in children {
-                    if let Some(cand) = endpoint_on(&masks, c.id, p, tol)
-                        && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
-                    {
-                        best = Some(cand);
-                    }
-                }
-            }
+        if passed.iter().any(|id| cx.doc.ancestry(*id).is_some_and(|held_by| held_by.contains(&leaf))) {
+            passed.push(leaf);
+            continue;
         }
+        let ids: Vec<NodeId> = match cx.doc.node(leaf).map(|n| &n.kind) {
+            Some(NodeKind::Compound { children, .. }) => children.iter().map(|c| c.id).collect(),
+            _ => vec![leaf],
+        };
+        let (taken, refused): (Vec<NodeId>, Vec<NodeId>) = ids.into_iter().partition(|id| takes(*id));
+        if let Some((end, _)) = nearest(&taken) {
+            return Some(end);
+        }
+        nearest(&refused)?;
+        passed.push(leaf);
     }
-    best.map(|(res, _)| res)
 }
 
 /// The end of an open path that the subpath `drawn` joins at `p`: the nearest within `tol` that a click
 /// there reaches and that nothing hides, whatever lies above its path. An end of a path that shows its
 /// anchors ([`shown_paths`]) needs no click on it, and art above does not hide it, but the clipping mask of a
 /// selected group does ([`Masks`]). One of another member of the compound path being drawn on needs no click
-/// on it. The clipping path of a group or layer is not joined. Where two are equally near,
+/// on it. The clipping path of a group or layer is not joined, nor a path that `takes` refuses. Where two are equally near,
 /// a shown path comes first, then the one drawn on top ([`paint_order`]).
 ///
 /// An end is hidden where a clipping mask that holds its path cuts it off, or where art above the path
@@ -276,7 +291,7 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
 /// stop or a point below 100% opacity never covers, nor does an image without pixels to show. A template
 /// layer covers while the view shows it, whatever its Preview. The path being drawn and its compound path do
 /// not count, nor does art outside the isolated object or the pattern being edited. Outline view hides nothing.
-fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> Option<(NodeId, usize, bool)> {
+fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize), takes: &dyn Fn(NodeId) -> bool) -> Option<(NodeId, usize, bool)> {
     let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
     let open = |n: &Node| matches!(&n.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.iter().any(|sp| !sp.closed));
     // Each end with its distance, where it is drawn and where a blend that moves its path stores it.
@@ -309,7 +324,6 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
     ends.sort_by(|(d, on, order, ..), (e, other_on, other, ..)| d.total_cmp(e).then_with(|| other_on.cmp(on)).then_with(|| other.cmp(order)));
 
     let editable = cx.doc.editable();
-    let clipping = |id: NodeId| cx.doc.node(id).is_some_and(Node::is_clipping_path);
     let compound = |id: NodeId| cx.doc.parent_of(id).filter(|up| matches!(cx.doc.node(*up).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
     let around = compound(drawn.0);
     let holders = scope.and_then(|id| cx.doc.ancestry(id)).unwrap_or_default();
@@ -342,8 +356,7 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
     let found = ends.into_iter().find(|&(.., at, stored, (id, ..))| {
         let whole = compound(id);
         // A join removes the path it takes, and a group without its clipping path would clip to other art.
-        let clips = id != drawn.0 && (clipping(id) || whole != around && whole.is_some_and(clipping));
-        if clips || !editable(id) {
+        if cx.doc.join_takes_clipping_path(drawn.0, id) || !editable(id) || !takes(id) {
             return false;
         }
         if shown.contains(&id) {

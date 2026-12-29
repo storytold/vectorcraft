@@ -255,6 +255,12 @@ pub struct ToolContext<'a> {
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
     pub revision: (u64, u64),
+    /// The newest step in the current undo history, even when `doc` is an older snapshot on
+    /// screen. The number is unique to the step and survives Undo and Redo. It is 0 with no step.
+    pub undo_step: u64,
+    /// Whether Undo took back the step with this number (see [`Self::undo_step`]). A step that the
+    /// history no longer keeps but that is still in effect was not undone.
+    pub step_undone: Option<&'a dyn Fn(u64) -> bool>,
     /// The document is still the snapshot of an unapplied typing preview. The Type tool's
     /// pending runs are current text, rather than an edit from outside the tool.
     pub deferred_text_preview: bool,
@@ -291,6 +297,9 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
+    /// The Allow Snapping preference. When off, the session clears `smart_guides`, `snap_to_grid`, `snap_to_pixel` and `snap_to_point`.
+    /// The slice tools read this field for their own ruler-guide pass.
+    pub allow_snapping: bool,
     /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
     /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
@@ -400,6 +409,9 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Ease Arc Ends Toward the Chord, the preference `shape.arc` draws with
+    /// ([`crate::draw2::ease_arc_ends`]).
+    pub ease_arc_ends: bool,
     /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
@@ -466,6 +478,9 @@ pub struct ToolContext<'a> {
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Arrow Keys Move Selected Handles (off by default): on, the
+    /// arrow keys nudge the direction handles picked with Direct Selection or Shared Points.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
     /// default): on, a drag that has shown a copy goes on copying once Alt is let go
     /// ([`Self::drag_copies`]).
@@ -474,6 +489,9 @@ pub struct ToolContext<'a> {
     /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
     /// or came in the batch of samples being handled now.
     pub copy_shown: bool,
+    /// Selection & Anchor Display → Draw the Reflect Axis with One Drag (off by default): on, a drag
+    /// with the Reflect tool draws the axis from the point it starts on, not from the reference point.
+    pub reflect_drag_draws_axis: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,

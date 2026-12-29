@@ -1066,6 +1066,7 @@ fn listed(text: &str, start: &str, end: char) -> Vec<String> {
 /// can't have list exactly the formats a row writes.
 #[test]
 fn the_params_and_the_refusal_list_every_format_a_row_writes() {
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(1);
     let (mut written, mut refusals) = (vec![], vec![]);
     for f in FORMATS.iter().filter(|f| f.write) {
@@ -1080,8 +1081,14 @@ fn the_params_and_the_refusal_list_every_format_a_row_writes() {
     }
     written.sort();
     let params = crate::cmd::find_command("document.exportForScreens").unwrap().params;
-    assert_eq!(listed(params, "[{format: ", ','), written, "a row's format");
-    assert_eq!(listed(params, "settings?: {", ':'), written, "the keys of settings");
+    // The text is the same in builds that can't write DWG.
+    let named = |before: &str, end: char| {
+        let mut ids = listed(params, before, end);
+        ids.retain(|id| vectorcraft_cad::dwg::DECODES || id != "dwg");
+        ids
+    };
+    assert_eq!(named("[{format: ", ','), written, "a row's format");
+    assert_eq!(named("settings?: {", ':'), written, "the keys of settings");
     assert!(!refusals.is_empty());
     for msg in refusals {
         let list = msg.strip_prefix("Export for Screens writes ").unwrap_or_else(|| panic!("{msg}"));
@@ -1343,6 +1350,22 @@ fn a_resolution_is_used_in_a_row_and_noted_in_a_formats_settings() {
     assert_eq!(size(png), (167, 125), "the 40 × 30 pt artboard at 300 ppi");
     let (x, y) = super::ppi::resolution(png).expect("the resolution is stored");
     assert!((x - 300.0).abs() < 0.1 && (y - 300.0).abs() < 0.1, "{x} × {y}");
+}
+
+/// Open Location set on its own keeps the last export's folder per format, and an asset export then writes into it. One
+/// that turns Create Sub-folders off itself writes no folder.
+#[test]
+fn an_asset_export_keeps_a_saved_folder_per_format() {
+    let mut s = session(1);
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("assets.add", &json!({"multiple": false})).unwrap();
+    s.keep_screen_export(json!({"folders": "format", "subfolders": false, "formats": []}).as_object().cloned().unwrap());
+    s.execute("assets.settings.set", &json!({"openLocation": false})).unwrap();
+    let mut name = |params: Value| files(&s.execute("assets.export", &params).unwrap())[0].0.clone();
+    let sorted = name(json!({"formats": [{"format": "svg"}]}));
+    let flat = name(json!({"formats": [{"format": "svg"}], "subfolders": false}));
+    assert_eq!(sorted, format!("svg/{flat}"));
+    assert!(!flat.contains('/'), "{flat}");
 }
 
 /// The Asset Export panel's export notes the options of its request, not those of the settings

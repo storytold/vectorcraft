@@ -1,12 +1,12 @@
 //! Placing a plain-text file (Text Import Options): its bytes decoded by character set and
 //! platform, extra returns and spaces cleaned up, the text set as area type.
 
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Source, need_memory};
 use vectorcraft_doc::text::{LIST_HANGING_INDENT, MAX_PARA_DISTANCE, ParaList};
 use vectorcraft_engine_art::type_layout::refresh_bounds;
 use vectorcraft_engine_art::{position_in, utf16_order_without_mark};
 
-use super::files::small;
+use super::files::whole;
 use super::pictures::Pictures;
 use super::{Format, Point, Rect, Result, TEXT_EXTS, shapes};
 
@@ -14,9 +14,11 @@ use super::{Format, Point, Rect, Result, TEXT_EXTS, shapes};
 pub const FORMAT: Format =
     Format { id: "txt", label: "Text", extensions: TEXT_EXTS, mime: "text/plain", read: true, write: false, raster: false, options: &[], reader: () };
 
-/// The most bytes a text or RTF file placed as type may have, and the most bytes of text a Word
-/// document may give.
+/// The bytes of a text or RTF file in one chunk, and the most bytes of text that one chunk of a Word
+/// document may give ([`super::limits`]).
 pub(super) const MAX_TEXT: usize = 4 << 20;
+/// The memory for a byte when reading large RTF files or Word XML parts.
+pub(super) const COPIES: u64 = 4;
 /// The most bytes of right-aligned list markers laid out to measure them.
 const MAX_MEASURED: usize = 1 << 20;
 /// The most of those markers laid out at once, since a layout holds each glyph's outline.
@@ -103,9 +105,28 @@ pub struct TextOptions {
 }
 
 /// The text of the text file `file`, decoded and cleaned up as `o` says: paragraphs separated by `\n`.
-/// A file that is too large to place as type is an error, and isn't read.
+/// A file of more than [`MAX_TEXT`] bytes that doesn't fit in the free memory is an error, and so is any
+/// file of more than that in the web app.
 pub fn import(file: Source<'_>, o: TextOptions, cmd: &str) -> Result<String> {
-    Ok(clean(&decode(small(file, "text", cmd)?, o), o))
+    /// The memory for a line of the file while its text is cleaned up.
+    const LINE: u64 = 96;
+    let bytes = whole(file, "text", cmd)?;
+    let large = bytes.len() > MAX_TEXT;
+    if large {
+        let size = bytes.len() as u64;
+        let same_size =
+            if o.character_set == CharacterSet::Unicode { !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() } else { bytes.is_ascii() };
+        // Allow three UTF-8 bytes per input byte and both buffers during growth.
+        need_memory(if same_size { size } else { size.saturating_add(4).saturating_mul(9) })?;
+    }
+    let decoded = decode(bytes, o);
+    if large {
+        let lines = decoded.bytes().filter(|b| matches!(b, b'\n' | b'\r')).count() as u64;
+        // Keep the decoded text, the filtered text, and room for growing paragraphs.
+        let strings = (decoded.capacity() as u64).saturating_add((decoded.len() as u64).saturating_mul(4));
+        need_memory(strings.saturating_add(lines.saturating_add(1).saturating_mul(LINE)))?;
+    }
+    Ok(clean(&decoded, o))
 }
 
 /// `bytes` as text: Unicode (UTF-8, or UTF-16 with a byte-order mark, or without one when the
@@ -167,13 +188,21 @@ fn mac_roman(b: u8) -> char {
 /// each line is a paragraph and blank lines go. Other control characters than tabs are dropped,
 /// and so are blank lines at the end.
 fn clean(text: &str, o: TextOptions) -> String {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let mut filtered = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            let _ = chars.next_if_eq(&'\n');
+            filtered.push('\n');
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
+            filtered.push(c);
+        }
+    }
     let blank = |l: &str| l.trim().is_empty();
     let mut paras: Vec<String> = vec![];
     if o.remove_line_returns {
         let mut block: Option<String> = None;
-        for line in text.split('\n') {
+        for line in filtered.split('\n') {
             if blank(line) {
                 paras.extend(block.take());
                 if !o.remove_paragraph_returns {
@@ -191,12 +220,14 @@ fn clean(text: &str, o: TextOptions) -> String {
         }
         paras.extend(block);
     } else {
-        paras = text.split('\n').filter(|l| !(o.remove_paragraph_returns && blank(l))).map(str::to_string).collect();
+        paras = filtered.split('\n').filter(|l| !(o.remove_paragraph_returns && blank(l))).map(str::to_string).collect();
     }
+    drop(filtered);
     while paras.last().is_some_and(|p| blank(p)) {
         paras.pop();
     }
     let out = paras.join("\n");
+    drop(paras);
     match o.spaces_to_tab {
         Some(n) => tabs_for_spaces(&out, n),
         None => out,
@@ -239,6 +270,9 @@ pub struct Story {
     pub(crate) right_markers: Vec<(usize, vectorcraft_doc::TextRun)>,
     /// The pictures that the inline graphics in `runs` show.
     pub pictures: Pictures,
+    /// It is the text of an RTF file of one chunk, whose list markers and note numbers can make it longer than
+    /// [`MAX_TEXT`] characters. No memory is asked for then.
+    pub(crate) one_chunk: bool,
 }
 
 impl Story {
@@ -249,12 +283,33 @@ impl Story {
             paras: vec![],
             right_markers: vec![],
             pictures: Pictures::default(),
+            one_chunk: false,
         }
     }
 
     /// The text without its formatting.
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// An error when its longest paragraph needs more memory to be set than is free, which is checked for
+    /// a story of more than [`MAX_TEXT`] characters from a file of several chunks. The text of one chunk can
+    /// take more bytes than that as UTF-8. Nothing is checked in the web app, where every file is one chunk and
+    /// the free memory isn't known.
+    pub fn check_memory(&self) -> Result<()> {
+        /// The memory for a byte of a paragraph while its lines are set.
+        const GLYPH: u64 = 512;
+        if cfg!(target_family = "wasm") || self.one_chunk || self.runs.iter().map(|run| run.text.chars().count()).sum::<usize>() <= MAX_TEXT {
+            return Ok(());
+        }
+        let (mut longest, mut len) = (0, 0);
+        for run in &self.runs {
+            for (i, piece) in run.text.split('\n').enumerate() {
+                len = if i == 0 { len + piece.len() } else { piece.len() };
+                longest = longest.max(len);
+            }
+        }
+        Ok(need_memory((longest as u64).saturating_mul(GLYPH))?)
     }
 }
 

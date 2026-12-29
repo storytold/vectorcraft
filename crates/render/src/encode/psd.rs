@@ -533,8 +533,8 @@ const SLICES: u16 = 1050;
 /// The image resource that holds the XMP packet, as UTF-8 (ISO 16684-3).
 const XMP: u16 = 1060;
 
-/// The most slices one file holds (as many as `document.open` reads).
-pub(crate) const MAX_SLICES: usize = 10_000;
+/// The most slices one file holds in the web app (as many as `document.open` reads there).
+const MAX_SLICES: usize = 10_000;
 
 /// The longest text of a slice, in UTF-16 units (as long as `document.open` reads).
 pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
@@ -548,8 +548,9 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 /// each way. Every slice is written as one the user made (origin 2): an object slice keeps its
 /// rectangle and options. Auto slices aren't written; a reader lays them out again. An HTML Text
 /// slice is written as No Image with its type's text as HTML. Text alignment is written as the
-/// default. An error when a slice's bounds aren't finite, or there are more than [`MAX_SLICES`]
-/// slices, a text longer than [`MAX_SLICE_TEXT`], or more than 4 GB of slices ([`room`]).
+/// default. An error when a slice's bounds aren't finite, or there is a text longer than
+/// [`MAX_SLICE_TEXT`], or more than 4 GB of slices ([`room`]), and in the web app for more than
+/// [`MAX_SLICES`] slices.
 fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Result<Option<Vec<u8>>, String> {
     let users: HashMap<NodeId, &SliceOptions> = doc.slices.iter().map(|s| (s.id, &s.options)).collect();
     let mut found = vec![];
@@ -590,7 +591,7 @@ fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Resul
     if found.is_empty() {
         return Ok(None);
     }
-    if found.len() > MAX_SLICES {
+    if cfg!(target_family = "wasm") && found.len() > MAX_SLICES {
         let count = found.len();
         return Err(format!("the document has {count} slices, more than the {MAX_SLICES} a PSD file holds"));
     }

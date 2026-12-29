@@ -18,7 +18,7 @@ use vectorcraft_doc::{Node, NodeKind, PatternDef};
 use super::bitmaps::{image_kind, mono_colors, shows_pixels};
 use super::shapes::{Builder, affine};
 
-/// The most pattern swatches made from one drawing: as many as the `.ai` importer makes.
+/// The most pattern swatches made for each chunk of a drawing: as many as the `.ai` importer makes.
 pub(super) const MAX_PATTERNS: usize = 4096;
 /// The most tiles one fill may lay over its shape's box, a margin of [`TILE_MARGIN`] rows and
 /// columns included. The canvas draws one tile and repeats it, and what places tiles one by one
@@ -31,8 +31,8 @@ pub(super) const MIN_TILE: f64 = 0.01;
 const MAX_VECTOR_PIXELS: u64 = 1 << 14;
 /// The most rectangles one two-color picture is drawn with; a busier one becomes an image.
 const MAX_CELLS: usize = 4096;
-/// The most rectangles all two-color pictures of a drawing are drawn with; the pictures after them
-/// become images.
+/// The most rectangles all two-color pictures are drawn with for each chunk of a drawing; the pictures
+/// after them become images.
 pub(super) const MAX_ALL_CELLS: usize = 1 << 18;
 
 /// A color as a map key: its model, its values' bits, and a spot color's name.
@@ -48,7 +48,7 @@ impl Builder {
     /// Whether the pattern limit is reached. It holds for the swatches of all fills, those of vector
     /// patterns included, and for the pictures tried here.
     fn patterns_full(&self) -> bool {
-        self.doc.patterns.len().max(self.patterns.len()) >= MAX_PATTERNS
+        self.doc.patterns.len().max(self.patterns.len()) >= self.chunks.count(MAX_PATTERNS)
     }
 
     /// Whether a gray mask tile can reuse a pattern or has room for a new one.
@@ -480,6 +480,14 @@ mod tests {
         assert!(b.tile_fill(&picture, Affine::IDENTITY, AREA).is_some());
         assert_eq!(b.notes, [Warning::UnsupportedFills]);
         assert_eq!(b.doc.patterns.len(), MAX_PATTERNS);
+
+        #[cfg(not(target_family = "wasm"))]
+        for (made, opens) in [(MAX_PATTERNS, true), (2 * MAX_PATTERNS, false)] {
+            let mut two = Builder::in_chunks(vectorcraft_doc::source::Chunks::of(2, 1));
+            two.doc.patterns.resize(made, PatternDef::new("Tile", vec![]));
+            assert_eq!(two.tile_fill(&picture, Affine::IDENTITY, AREA).is_some(), opens);
+            assert_eq!(two.doc.patterns.len(), made + usize::from(opens));
+        }
     }
 
     /// A swatch uses an image when its paths need too many anchors. A swatch that exceeds the
@@ -557,6 +565,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let doc = Builder::new().document(&d);
         let [def] = doc.patterns.as_slice() else { panic!("{:?}", doc.patterns) };

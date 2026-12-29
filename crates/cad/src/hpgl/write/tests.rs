@@ -2284,6 +2284,84 @@ fn symbol_doc(art: Node, instance: impl FnOnce(&mut Node)) -> Document {
     d
 }
 
+/// `p` with a black stroke that a Transform effect copies `copies` times, each 0.1 pt to the right of the
+/// one before.
+fn copied(d: &mut Document, p: PathData, copies: usize) -> Node {
+    let mut n = stroked(d, p, Color::BLACK);
+    let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+    n.appearance.stroke_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    n
+}
+
+/// The copies that effects make in the art of all the instances of a plot count together. An instance
+/// whose copies do not fit is drawn without them, with a warning.
+#[test]
+fn copies_in_symbol_art_stop_at_the_limit() {
+    const COPIES: usize = 400;
+    // Two instances fit the limit of 1,000 objects.
+    for (instances, lines) in [(2, 2 * (COPIES + 1)), (4, 2 * (COPIES + 1) + 2)] {
+        let mut d = doc_with(|d| {
+            let place = |i: u32| NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((0.0, 20.0 * f64::from(i))) };
+            (0..instances).map(|i| Node::new(d.alloc_id(), place(i))).collect()
+        });
+        let art = copied(&mut d, rect(10.0, 10.0, 20.0, 20.0), COPIES);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::ART_LEFT_OUT), instances == 4, "{:?}", out.warnings);
+        assert_eq!(text(&out).matches("PD").count(), lines, "{instances} instances");
+    }
+}
+
+/// A plot of an instance of a symbol of each of `arts`, in order, and whether it warns of effects that
+/// were left out.
+fn plot_symbols(d: &mut Document, arts: Vec<Node>) -> (String, bool) {
+    let layer = d.layers[0].id;
+    for (i, art) in arts.into_iter().enumerate() {
+        let (id, name) = (d.alloc_id(), format!("s{i}"));
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: Affine::IDENTITY })).unwrap();
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name, art: Arc::new(art) });
+    }
+    let out = plot(d, &opts(d));
+    (text(&out), out.warnings.iter().any(|w| w == vectorcraft_effects::ART_LEFT_OUT))
+}
+
+/// Once the copies in the art of a symbol did not fit, an effect in a later symbol that makes no copies
+/// still moves its art, and one that makes copies is left out.
+#[test]
+fn effects_without_copies_apply_in_symbols_after_the_limit() {
+    let moved = |x: f64| {
+        let mut d = doc_with(|_| vec![]);
+        let past = copied(&mut d, rect(10.0, 10.0, 20.0, 20.0), 1_100);
+        let mut later = stroked(&mut d, line((x, 50.0), (x + 10.0, 50.0)), Color::BLACK);
+        if x == 10.0 {
+            let params = serde_json::json!({"moveH": 30.0, "copies": 0});
+            later.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        let copies = copied(&mut d, rect(60.0, 10.0, 70.0, 20.0), 5);
+        plot_symbols(&mut d, vec![past, later, copies])
+    };
+    let (plotted, warned) = moved(10.0);
+    assert!(warned);
+    assert_eq!(plotted.matches("PD").count(), 3, "no copy is drawn: {plotted}");
+    assert_eq!((plotted, warned), moved(40.0), "the line is drawn where the effect moves it");
+}
+
+/// The copies of a hidden object in the art of a symbol take nothing from what those of the shown
+/// objects may make.
+#[test]
+fn copies_of_hidden_symbol_art_leave_room_for_the_shown() {
+    const COPIES: usize = 400;
+    let mut d = doc_with(|_| vec![]);
+    let hidden = Node { visible: false, ..copied(&mut d, rect(10.0, 40.0, 20.0, 50.0), COPIES) };
+    let shown = copied(&mut d, rect(10.0, 10.0, 20.0, 20.0), COPIES);
+    let both = Node::group(d.alloc_id(), vec![Arc::new(hidden), Arc::new(shown)]);
+    let second = copied(&mut d, rect(60.0, 10.0, 70.0, 20.0), COPIES);
+    // The copies of the two shown objects fit the limit of 1,000 objects. Those of all three do not.
+    let (plotted, warned) = plot_symbols(&mut d, vec![both, second]);
+    assert!(!warned);
+    assert_eq!(plotted.matches("PD").count(), 2 * (COPIES + 1));
+}
+
 /// Symbols nested more than 8 deep are left out with a warning.
 #[test]
 fn symbols_nested_too_deep_are_left_out_with_a_warning() {

@@ -498,7 +498,7 @@ fn an_insert_drawn_as_art_gets_back_its_unused_symbol_s_objects_at_the_object_li
     entities.extend([(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "0"), (20, "0")]);
     let r = import(&with_blocks(&blocks, &entities, &def("1F", "scan.png")), &points()).unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("clip boundaries reach out of range")), "{:?}", r.warnings);
-    assert!(!r.warnings.iter().any(|w| w.contains("objects: the rest")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w == super::build::TOO_MANY), "{:?}", r.warnings);
     let lines = nodes(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })).count();
     assert_eq!(lines, 99_997, "the lines and B's line");
     assert!(r.document.symbols.is_empty());
@@ -525,7 +525,7 @@ fn copies_drawn_as_art_past_the_object_limit_stop_without_looking_at_the_block()
     }
     entities.extend([(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "-35"), (20, "0"), (70, "10000"), (44, "10")]);
     let r = import(&with_blocks(&blocks, &entities, &def("1F", "scan.png")), &points()).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("objects: the rest")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == super::build::TOO_MANY), "{:?}", r.warnings);
     assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
 }
 
@@ -550,7 +550,7 @@ fn copies_of_a_symbol_taken_out_at_the_object_limit_are_not_drawn_again() {
     }
     entities.extend([(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "-25"), (20, "0"), (70, "10000"), (44, "-10")]);
     let r = import(&with_blocks(&blocks, &entities, &def("1F", "scan.png")), &points()).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("objects: the rest")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == super::build::TOO_MANY), "{:?}", r.warnings);
     assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
 }
 

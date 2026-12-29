@@ -30,6 +30,7 @@ use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
+use crate::dialogs::import_opens::Held;
 use crate::export_progress::Shown;
 use crate::placing::ReadOrigin;
 
@@ -140,14 +141,16 @@ struct Reading {
 /// What [`start_then`] runs once the file opens.
 pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 
-/// What converting a DWG drawing hands back: its bytes, and its layouts and units with the
-/// conversion kept for its dialog's reads, or why it can't be read.
-pub(crate) type Conversion = (Arc<Vec<u8>>, Result<(vectorcraft_cad::DxfInfo, vectorcraft_cad::dwg::Held), String>);
+/// The drawing's layouts and units, with its DWG conversion if it has one.
+type DrawingInfo = Result<(vectorcraft_cad::DxfInfo, Option<vectorcraft_cad::dwg::Held>), String>;
 
-/// A DWG drawing being converted to DXF off the UI thread before its import options open
-/// ([`convert_drawing`]).
+/// The drawing and the result of reading it before its import options open.
+pub(crate) type Conversion = (Held, DrawingInfo);
+
+/// A DWG drawing being converted to DXF, or a large drawing being read from disk, off the UI thread before
+/// its import options open ([`convert_drawing`]).
 pub struct Converting {
-    /// What the status bar shows ("Converting Plan.dwg").
+    /// What the status bar shows ("Converting Plan.dwg", "Opening Plan.dxf").
     pub label: String,
     /// Where it is, when it was read from a file.
     pub path: Option<String>,
@@ -160,6 +163,8 @@ pub struct Converting {
     /// Where it is placed, when it is placed.
     placed_in: Option<Placement>,
     pub(crate) done: Receiver<Conversion>,
+    /// Stops the read.
+    token: CancelToken,
     /// The automation roots in force where the open or place started.
     scope: ScopeHandle,
     /// Continue in Background: the progress window no longer shows it.
@@ -342,7 +347,7 @@ pub fn start_with(app: &mut VectorcraftApp, path: &str, input: impl Into<FileInp
 }
 
 /// Start a read with its completion already attached to the pending file.
-fn start_with_then(app: &mut VectorcraftApp, path: &str, input: FileInput, params: Value, hidden: bool, then: Option<Then>) -> Value {
+pub(crate) fn start_with_then(app: &mut VectorcraftApp, path: &str, input: FileInput, params: Value, hidden: bool, then: Option<Then>) -> Value {
     // A plug-in still loading may be the importer that reads the file.
     app.session.finish_plugin_loads();
     let name = path.to_string();
@@ -433,17 +438,32 @@ pub(crate) fn continue_read(
     track(app, path, reading, scope, template, hidden, then)
 }
 
-/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file, with what it was when
-/// it was read), to DXF and read its layouts and units on a job of its own. Its DXF Import Options
+/// Convert `file`, the drawing `name` (at `path`, if read from a file, with what it was when
+/// it was read), to DXF when it is a DWG and read its layouts and units on a job of its own. Its DXF Import Options
 /// open once that is done ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the
 /// `file.place` params `place` in the document active now, where new art goes now and, with
 /// `replace`, in place of the object selected now, or else to open it.
-pub(crate) fn convert_drawing(
+pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, file: Held, origin: (Option<String>, ReadOrigin), place: Option<Value>) {
+    convert_drawing_with(app, name, file, origin, place, read_drawing);
+}
+
+/// The layouts and units of the drawing `file`, with its DWG conversion when it `converts` one. When the
+/// file changed meanwhile, the error says that, also where what it holds now can't be read.
+fn read_drawing(file: &Held, converts: bool) -> DrawingInfo {
+    let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose();
+    let read = held.and_then(|held| Ok((vectorcraft_cad::info_of(file.source())?, held)));
+    file.source().finish().map_err(|e| e.to_string())?;
+    read
+}
+
+/// Runs the drawing reader in a background job under the conversion's cancellation token.
+fn convert_drawing_with(
     app: &mut VectorcraftApp,
     name: &str,
-    bytes: Arc<Vec<u8>>,
+    file: Held,
     (path, origin): (Option<String>, ReadOrigin),
     place: Option<Value>,
+    read: impl FnOnce(&Held, bool) -> DrawingInfo + Send + 'static,
 ) {
     let replace = place.as_ref().is_some_and(|p| p.get("replace").and_then(Value::as_bool) == Some(true));
     let placed_in = match place {
@@ -462,27 +482,41 @@ pub(crate) fn convert_drawing(
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
     let run = scope.clone();
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let converts = crate::dialogs::dxf_import::converts(&file);
     app.jobs().spawn(
         "vectorcraft-dwg",
         Box::new(move || {
             let info = run
-                .run(|| {
-                    vectorcraft_engine::guard::catch_panic(|| {
-                        // Held first, so that reading its layouts reuses the one conversion.
-                        let held = vectorcraft_cad::dwg::hold(&bytes)?;
-                        Ok((vectorcraft_cad::info(&bytes)?, held))
-                    })
-                })
+                .run(|| cancel::scope(&stop, None, || vectorcraft_engine::guard::catch_panic(|| read(&file, converts))))
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+            let file = match file {
+                Held::Bytes(bytes) => Held::Bytes(trimmed(bytes)),
+                on_disk => on_disk,
+            };
             // The app may have quit meanwhile: nothing to hand it to.
-            let _ = tx.send((trimmed(bytes), info));
+            let _ = tx.send((file, info));
         }),
     );
+    let name_only = fileio::file_name(name);
     // Named `{name}`, whose value `i18n::message` shows as it is, also when a file is named like a message.
-    let label = format!("Converting {name}", name = fileio::file_name(name));
+    let label = if converts { format!("Converting {name}", name = name_only) } else { format!("Opening {name}", name = name_only) };
     app.status(format!("{label}…"));
     let started = crate::export_progress::now(app);
-    app.opening.converting.push(Converting { label, path, origin, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
+    app.opening.converting.push(Converting {
+        label,
+        path,
+        origin,
+        name: name.to_string(),
+        place,
+        placed_in,
+        done,
+        token,
+        scope,
+        hidden: false,
+        started,
+    });
 }
 
 /// Lists the file being read for `path`, with the token Cancel raises and the pages its thread
@@ -503,17 +537,29 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     // Deferred questions and unconsumed answers still belong to the current file, even when
     // no dialog is visibly asking.
     if app.file_asks.waiting_for_pick()
-        || app.asking_dialog_open()
         || app.plugin_dialog.is_some()
         || app.pending_plugin_install.is_some()
-        || app.pending_profile_open.is_some()
-        || !app.queued_profile_opens.is_empty()
         || !app.import_opens.is_empty()
-        || crate::dialogs::missing_fonts::waiting(app)
+        || asks_about_file(app)
     {
         return false;
     }
     !crate::canvas::edit_in_progress(app)
+}
+
+/// Whether a dialog asks something, or an opened file's question about its profile or fonts waits to be asked or for
+/// its answer to be used.
+fn asks_about_file(app: &mut VectorcraftApp) -> bool {
+    app.asking_dialog_open()
+        || app.pending_profile_open.is_some()
+        || !app.queued_profile_opens.is_empty()
+        || crate::dialogs::missing_fonts::waiting(app)
+}
+
+/// Whether files are being read, wait their turn or have questions left to answer, so that a message about one of them
+/// may still come.
+pub(crate) fn under_way(app: &mut VectorcraftApp) -> bool {
+    can_cancel(app) || !app.opening.activate.is_empty() || asks_about_file(app)
 }
 
 /// Replays queued activations in order and returns whether the active document may still change.
@@ -556,7 +602,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     if !drain_activations(app) {
         return;
     }
-    // A DWG drawing that has been converted asks for its import options. `drain_activations` returned
+    // A drawing that has been converted or read asks for its import options. `drain_activations` returned
     // above while another file asks for its own or waits to, so no open dialog is replaced.
     let mut i = 0;
     while let Some(c) = app.opening.converting.get(i) {
@@ -566,7 +612,9 @@ pub fn poll(app: &mut VectorcraftApp) {
                 i += 1;
                 continue;
             }
-            Err(TryRecvError::Disconnected) => (Arc::default(), Err("the drawing stopped being converted (please report this bug)".to_string())),
+            Err(TryRecvError::Disconnected) => {
+                (Held::Bytes(Arc::default()), Err("the drawing stopped being converted (please report this bug)".to_string()))
+            }
         };
         let c = app.opening.converting.remove(i);
         // The status bar no longer says it is converting.
@@ -622,18 +670,18 @@ pub fn poll(app: &mut VectorcraftApp) {
 }
 
 /// The progress window's Cancel: the files being read, the files picked with them that wait their
-/// turn ([`queue`]) and the files that wait to ask for their import options don't open, and the DWG
-/// drawings being converted don't open or place.
-/// A PDF page import stops before its next page, reading linked files stops, and converting the
-/// colors of an image file stops. An importer plug-in stops between two slices of its budget. Other
+/// turn ([`queue`]) and the files that wait to ask for their import options don't open, and the
+/// drawings being converted or read don't open or place.
+/// A PDF page import stops before its next page, reading linked files and drawings stops, and converting
+/// the colors of an image file stops. An importer plug-in stops between two slices of its budget. Other
 /// built-in readers and conversions run to completion, and their results are dropped. Returns
 /// `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let unanswered = cancel_unanswered(app);
     let cancelled = std::mem::take(&mut app.opening.pending);
     let placing = std::mem::take(&mut app.opening.converting);
-    for p in &cancelled {
-        p.token.cancel();
+    for token in cancelled.iter().map(|p| &p.token).chain(placing.iter().map(|c| &c.token)) {
+        token.cancel();
     }
     clear_status(app, cancelled.iter().map(|p| &p.label).chain(placing.iter().map(|c| &c.label)));
     let read: Vec<&str> = cancelled.iter().map(|p| p.path.as_str()).collect();
@@ -646,6 +694,7 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
 pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
     let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
     app.opening.converting = placing;
+    opening.iter().for_each(|c| c.token.cancel());
     clear_status(app, opening.iter().map(|c| &c.label));
     let asking = app.import_opens.cancel_waiting();
     let read: Vec<&str> = opening.iter().map(|c| c.path.as_deref()).chain(asking.iter().map(Option::as_deref)).flatten().collect();

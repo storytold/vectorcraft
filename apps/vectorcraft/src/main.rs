@@ -40,7 +40,6 @@ mod compositor_gpu;
 mod crash_notice;
 mod cursor_theme;
 mod display_profile;
-mod enlarger;
 #[cfg(feature = "wgpu")]
 mod gpu;
 mod hang_watch;
@@ -245,10 +244,44 @@ fn tell_opengl_start(app: &mut VectorcraftApp, gl: &eframe::glow::Context) {
     let version = gl.version();
     let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
     log::info!("rendering with {summary}");
-    app.status(format!(
+    app.status_first(format!(
         "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
     ));
     app.graphics_adapter = Some(summary);
+}
+
+/// Tells why the app started on `summary` instead of the graphics it tries first: no graphics processor could show the
+/// window (`software`), the ones in `skipped` could not, or the last start ended in `crash`. `chosen_gpu` says whether
+/// the user chose the processor.
+#[cfg(feature = "wgpu")]
+fn tell_graphics_start(app: &mut VectorcraftApp, summary: &str, software: bool, skipped: &[String], chosen_gpu: bool, crash: Option<&gpu::Crash>) {
+    let notice = if software {
+        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
+        format!(
+            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
+            gpu::NEEDS
+        )
+    } else if !skipped.is_empty() {
+        // A processor chosen in Settings can be the one that can't show the window.
+        if chosen_gpu {
+            format!(
+                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
+            )
+        } else {
+            format!("The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}")
+        }
+    } else {
+        match crash {
+            Some(gpu::Crash::Adapter { name, .. }) => format!(
+                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
+            ),
+            Some(gpu::Crash::Listing) => format!(
+                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
+            ),
+            None => return,
+        }
+    };
+    app.status_first(notice);
 }
 
 /// "name (backend, kind)" of the adapter the window renders with, for Help › About and bug reports.
@@ -307,7 +340,7 @@ struct App {
     /// ([`prefs::save_at_exit`]).
     ctx: egui::Context,
     /// The crash log entries the launch notice is about, with the log folder, until the status bar
-    /// has drawn the notice; then they are marked reported (`crash_notice::mark_reported`).
+    /// has drawn the notice first in its message. Then they are marked reported (`crash_notice::mark_reported`).
     pending_crash_notice: Option<(std::path::PathBuf, crash_notice::Previous)>,
     /// The preferences, written through [`prefs::save_tick`] and on exit.
     settings: SharedSettings<AppSettings>,
@@ -729,12 +762,33 @@ fn control_channel(control: &automation_args::ControlArg, nightly: bool) -> Resu
         }
         return Ok((None, None));
     }
-    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?;
+    token_of(&ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?)
+}
+
+/// The port of `options` and, with a port, the token that every connection sends first: the one given or a new one.
+fn token_of(options: &ControlOptions) -> Result<ControlChannel, String> {
     let port = options.port;
     // Read before the window opens: a token file that can't be read keeps the app from starting
     // rather than leaving the channel open without one.
     let token = port.map(|_| options.server_token()).transpose().map_err(|e| e.to_string())?;
     Ok((port, token.map(|token| (options.token_notice(&token), token))))
+}
+
+/// The library folders next to the preferences, each named by `folder`, and the library panels that show them.
+fn attach_libraries(app: &mut VectorcraftApp, folder: &impl Fn(&str) -> Option<String>) {
+    // User Defined swatch, graphic style, symbol and brush libraries live next to the preferences.
+    app.session.swatch_libraries.set_user_dir(folder("Swatches"));
+    app.session.style_libraries.set_user_dir(folder("Graphic Styles"));
+    app.session.symbol_libraries.set_user_dir(folder("Symbols"));
+    app.session.brush_libraries.set_user_dir(folder("Brushes"));
+    app.session.material_library_dir = folder("Materials");
+    // With the User Defined libraries listed, the persistent library panels reopen.
+    vectorcraft_ui_egui::panels::library_panel::restore(app);
+    // So do the Libraries panel's libraries; runs without preferences (agents' test
+    // runs) keep theirs for the session only, never touching the user's.
+    if prefs_enabled() {
+        app.session.libraries.set_dir(folder("Libraries"));
+    }
 }
 
 /// A nightly's own session record: whether the previous session did not finish normally, to be
@@ -773,18 +827,28 @@ fn finish_pending_update(nightly: bool) {
 }
 
 /// macOS: queues the files an earlier start was asked to open before it started this one on
-/// another renderer. Returns the error when they could not be read, for the window to report.
+/// another renderer. Returns the error when that start could not pass them on or they could not be
+/// read, for the window to report.
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 fn queue_open_handoff() -> Option<String> {
     match gpu::take_open_handoff() {
         Ok(paths) => {
             open_documents::queue(paths);
-            None
+            gpu::open_handoff_error()
         }
         Err(e) => {
             log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
             Some(e)
         }
+    }
+}
+
+/// Tells that the files Finder or the Dock asked the earlier start to open were lost on the way
+/// ([`queue_open_handoff`]).
+#[cfg(any(all(target_os = "macos", feature = "wgpu"), test))]
+fn tell_lost_files(app: &mut VectorcraftApp, error: Option<&str>) {
+    if let Some(e) = error {
+        app.status_first(format!("VectorCraft started again, but the files it was asked to open were lost ({e}). Open them again"));
     }
 }
 
@@ -908,7 +972,7 @@ fn main() -> std::process::ExitCode {
     };
     let (settings, settings_report) = open_store();
     if settings_report.has_problems() {
-        log::warn!("the preferences were not read as saved: {settings_report:?}");
+        log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
     }
     let unsaved = prefs::Unsaved::new(&settings_report);
     // An engine preference the window's start reads before the app exists.
@@ -1220,19 +1284,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(w) = &winit_window {
                     set_taskbar_icon(w);
                 }
-                // User Defined swatch, graphic style, symbol and brush libraries live next to the preferences.
-                app.session.swatch_libraries.set_user_dir(folder("Swatches"));
-                app.session.style_libraries.set_user_dir(folder("Graphic Styles"));
-                app.session.symbol_libraries.set_user_dir(folder("Symbols"));
-                app.session.brush_libraries.set_user_dir(folder("Brushes"));
-                app.session.material_library_dir = folder("Materials");
-                // With the User Defined libraries listed, the persistent library panels reopen.
-                vectorcraft_ui_egui::panels::library_panel::restore(&mut app);
-                // So do the Libraries panel's libraries; runs without preferences (agents' test
-                // runs) keep theirs for the session only, never touching the user's.
-                if prefs_enabled() {
-                    app.session.libraries.set_dir(folder("Libraries"));
-                }
+                attach_libraries(&mut app, &folder);
                 // Data Recovery copies live next to the preferences too (none for runs without
                 // preferences, such as agents' test runs, unless the recoveryFolder preference is set).
                 if std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() {
@@ -1246,33 +1298,8 @@ fn main() -> std::process::ExitCode {
                     created.created(&cc.egui_ctx);
                     // On macOS wgpu draws a fallback start only when `WGPU_BACKEND` or
                     // `WGPU_ADAPTER_NAME` names the graphics, and then it draws on the GPU (#11042).
-                    if gpu::software_start() && !cfg!(target_os = "macos") {
-                        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
-                        app.status(format!(
-                            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
-                            gpu::NEEDS
-                        ));
-                    } else if !gpu::skipped().is_empty() {
-                        // A processor chosen in Settings can be the one that can't show the window.
-                        if chosen_gpu {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
-                            ));
-                        } else {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"
-                            ));
-                        }
-                    } else if let Some(crash) = &crash {
-                        app.status(match crash {
-                            gpu::Crash::Adapter { name, .. } => format!(
-                                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
-                            ),
-                            gpu::Crash::Listing => format!(
-                                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
-                            ),
-                        });
-                    }
+                    let software = gpu::software_start() && !cfg!(target_os = "macos");
+                    tell_graphics_start(&mut app, &summary, software, &gpu::skipped(), chosen_gpu, crash.as_ref());
                     app.graphics_adapter = Some(summary);
                     app.services.invert_triangles = vectorcraft_overlay_gpu::invert_triangles(rs).map(|invert| Arc::new(invert) as _);
                     app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
@@ -1378,11 +1405,6 @@ fn main() -> std::process::ExitCode {
                 {
                     app = app.with_agents(agents);
                 }
-                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
-                if !nightly && prefs_enabled() {
-                    app.services.artcraft = host_services::artcraft();
-                    app.services.enlarger = enlarger::enlarger();
-                }
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
@@ -1397,15 +1419,15 @@ fn main() -> std::process::ExitCode {
                     let _ = in_window_menus;
                     single_instance::set_ui(&cc.egui_ctx);
                 }
+                // After the notices about an earlier session, which show only in an empty status bar.
+                prefs::tell_reset(&mut app, &settings_report);
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                tell_lost_files(&mut app, handoff_error.as_deref());
+                // The files and the scripts below write their own messages: the notices so far stay
+                // before them.
+                vectorcraft_ui_egui::start_notices::keep(&mut app);
                 let held_files = file_access::unconfined(|| open_or_hold(&mut app, command_line_files));
                 report_not_unicode(&mut app, &not_unicode);
-                // The files Finder or the Dock asked the earlier start to open were lost on the way.
-                // This is set after the renderer notice and the command line's opens, so their
-                // status messages do not replace it.
-                #[cfg(all(target_os = "macos", feature = "wgpu"))]
-                if let Some(e) = &handoff_error {
-                    app.status(format!("VectorCraft started again, and the files it was asked to open could not be read ({e}). Open them again"));
-                }
                 // With General › Run Startup Scripts on and Safe Mode off, the startup scripts run
                 // now, as the person's own; in Safe Mode they wait for the choice that ends it.
                 file_access::unconfined(|| vectorcraft_ui_egui::script_runs::run_at_launch(&mut app));

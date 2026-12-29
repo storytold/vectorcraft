@@ -70,6 +70,7 @@ pub mod links;
 pub mod live;
 pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
+pub mod lost;
 pub mod marks;
 mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
@@ -101,7 +102,8 @@ mod raster_limit;
 #[doc(hidden)]
 pub use raster_limit::with_max_raster_alloc;
 pub use raster_limit::{
-    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, raster_allowance, too_large_to_draw,
+    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, length_reads_in_parts, max_raster_alloc, most_decoded,
+    raster_allowance, reads_in_parts, too_large_to_draw,
 };
 pub mod rastersettings;
 mod reach;
@@ -115,6 +117,7 @@ pub mod repeater_shapes;
 pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
+pub mod scribble;
 pub mod segment_length;
 pub mod selection;
 pub mod separated;
@@ -244,7 +247,7 @@ pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]
 use limits::MAX_NEXT_ID;
-pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
+pub use limits::{DRAWING_AREA_HALF, DRAWING_AREA_SIDE, DocError, FORMAT_VERSION, LARGE_CANVAS_HALF, LARGE_CANVAS_SIDE, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
 pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
@@ -399,6 +402,10 @@ pub struct Document {
     /// as before.
     #[serde(default, skip_serializing_if = "skip::is_default")]
     pub canvas: CanvasKind,
+    /// Center of the document's drawing area (canvas).
+    /// Fixed at document creation time so moving or resizing artboards does not move the canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_center: Option<Point>,
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
@@ -409,6 +416,10 @@ pub struct Document {
     pub swatches: Shared<Vec<Swatch>>,
     #[serde(default)]
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
+    /// By name, the spot swatches whose tints are mixed from an RGB color and not from the CMYK color
+    /// the swatch shows ([`Document::own_ink`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tint_sources: Shared<BTreeMap<String, vectorcraft_color::gradient::TintSource>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
     /// Materials available in this document. Applied surfaces are copied into the 3D effect.
@@ -535,6 +546,11 @@ pub struct Document {
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub export_settings: serde_json::Map<String, serde_json::Value>,
+    /// Whether this document was created or imported in Large Canvas mode (10x canvas scale,
+    /// 163,830 pt Drawing Area). When false, a document with artboards > 16,383 pt still qualifies
+    /// via [`Document::is_large_canvas`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub large_canvas: bool,
     /// Top-level keys this version doesn't know (written by a newer one), kept so saving doesn't
     /// lose them. Separate from [`Document::unknown`], which holds foreign data by design.
     #[serde(flatten)]

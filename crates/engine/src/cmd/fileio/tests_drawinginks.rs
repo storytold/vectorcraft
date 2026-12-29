@@ -62,8 +62,8 @@ fn svg(see_through: bool) -> Vec<u8> {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">{image}</svg>"#).into_bytes()
 }
 
-/// A Word file whose text holds the TIFF [`tiff`] gives as a picture.
-fn docx(see_through: bool) -> Vec<u8> {
+/// The parts of a Word file whose text holds the TIFF [`tiff`] gives as a picture.
+fn docx_parts(see_through: bool) -> Vec<(&'static str, Vec<u8>)> {
     let draw = "http://schemas.openxmlformats.org/drawingml/2006";
     let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let size = r#"cx="508000" cy="508000""#;
@@ -76,9 +76,12 @@ fn docx(see_through: bool) -> Vec<u8> {
     );
     let image = format!(r#"<Relationship Id="rId1" Type="{office}/image" Target="media/image1.tif"/>"#);
     let rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{image}</Relationships>"#);
-    let files =
-        [("word/document.xml", main.into_bytes()), ("word/_rels/document.xml.rels", rels.into_bytes()), ("word/media/image1.tif", tiff(see_through))];
-    zip::store(&files).unwrap()
+    vec![("word/document.xml", main.into_bytes()), ("word/_rels/document.xml.rels", rels.into_bytes()), ("word/media/image1.tif", tiff(see_through))]
+}
+
+/// A Word file of [`docx_parts`].
+fn docx(see_through: bool) -> Vec<u8> {
+    zip::store(&docx_parts(see_through)).unwrap()
 }
 
 /// An EPS drawing of a 1-bit image whose 1 bits, which it holds alone, show the palette's magenta, and
@@ -227,6 +230,64 @@ fn a_drawing_on_disk_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
         read_before.finish_read().unwrap();
     });
     assert_eq!(colors(read_before.document()), BTreeSet::from([SHOWN]));
+}
+
+/// Drawings and a Word file of more than [`MAX_HELD_DRAWING`] bytes whose inks become RGB, with their names.
+fn large_converted() -> [(&'static str, Vec<u8>); 4] {
+    let unused = MAX_HELD_DRAWING as usize;
+    let (cdr, svg, eps) = (cdr(true), String::from_utf8(svg(true)).unwrap(), String::from_utf8(eps_1_bit()).unwrap());
+    // A chunk that no reader uses, before the others.
+    let mut large_cdr = [&cdr[..12], b"JUNK", &(unused as u32).to_le_bytes()].concat();
+    large_cdr.resize(large_cdr.len() + unused, 0);
+    large_cdr.extend(&cdr[12..]);
+    let size = u32::try_from(large_cdr.len() - 8).unwrap();
+    large_cdr[4..8].copy_from_slice(&size.to_le_bytes());
+    let svg = svg.replace("</svg>", &format!("<desc>{}</desc></svg>", "x".repeat(unused)));
+    let eps = eps.replace("showpage\n", &format!("showpage\n{}", "%x\n".repeat(unused / 3 + 1)));
+    let mut docx = docx_parts(true);
+    docx.push(("word/unused.bin", vec![0; unused]));
+    let docx = zip::store(&docx).unwrap();
+    [("picture.cdr", large_cdr), ("picture.svg", svg.into_bytes()), ("line-art.eps", eps.into_bytes()), ("picture.docx", docx)]
+}
+
+/// A large file whose inks became RGB is not held whole for the second decode, which reads the file on
+/// disk again. One that was changed or removed by then keeps the colors it was read in, with a note. One
+/// that is in memory already is decoded from there.
+#[test]
+fn a_large_file_whose_inks_became_rgb_is_not_held_whole() {
+    let dir = vectorcraft_testkit::TempDir::new("large-drawing-inks");
+    for (name, bytes) in large_converted() {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{name}: {} bytes", bytes.len());
+        let path = dir.join(name);
+        for (then, held) in [("kept", false), ("changed", false), ("removed", false), ("removed", true)] {
+            std::fs::write(&path, &bytes).unwrap();
+            let file = OpenFile::open(&path).unwrap();
+            if held {
+                reader::Source::File(&file).whole().unwrap();
+            }
+            let open = || load::read_open_file_for_open(name, &file, load::ReadFrom::default(), &json!({}), false, false, false);
+            let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+            assert_eq!(file.is_held_whole(), held, "{name}");
+            let first = colors(read.document());
+            assert!(first.len() == 1 && !first.contains(&SHOWN), "{name}: {first:?}");
+            match then {
+                // The same art in another version of the file.
+                "changed" => std::fs::write(&path, [bytes.as_slice(), b"\n"].concat()).unwrap(),
+                "removed" => std::fs::remove_file(&path).unwrap(),
+                _ => {}
+            }
+            let decoded_again = held || then == "kept";
+            cms::with_active(under(cms::DEVICE_CMYK), || {
+                assert!(read.read_left(), "{name}, {then}, held {held}: to decode again");
+                read.finish_read().unwrap();
+                let want = if decoded_again { BTreeSet::from([SHOWN]) } else { first };
+                assert_eq!(colors(read.document()), want, "{name}, {then}, held {held}");
+                let r = open_read(&mut Session::new(), read).unwrap();
+                let notes = r["warnings"].as_array().map_or(0, |all| all.iter().filter(|w| *w == load::OLD_INK_COLORS).count());
+                assert_eq!(notes, usize::from(!decoded_again), "{name}, {then}, held {held}: {r}");
+            });
+        }
+    }
 }
 
 /// A drawing whose bitmaps keep their inks is decoded once, whatever the working CMYK space becomes

@@ -65,11 +65,12 @@
 //! [`MAX_NESTING`] deep, and a document with more than [`MAX_BOXES`] text boxes, or whose main text,
 //! text boxes, notes, headers and footers together have more than [`MAX_PARAGRAPHS`] paragraphs,
 //! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as
-//! text and note marks included; a marker that a list draws is not text) are refused. A document is
+//! text and note marks included; a marker that a list draws is not text) are refused. All of these
+//! limits but that on nesting hold for each chunk of the document ([`limits`]). A document is
 //! placed without its lists, notes, headers or footers when their parts can't be read, with a
 //! warning. The main part, the footnotes, the endnotes, the settings, the headers and footers, and the
 //! relationships of the theme and the numbering part that name their pictures share [`MAX_PART`] bytes
-//! unpacked ([`Room`]), in that order, and a part that doesn't fit in what the ones before it leave
+//! unpacked for each chunk of the package ([`Room`]), in that order, and a part that doesn't fit in what the ones before it leave
 //! can't be read. Settings that only the page background asks for come after the headers and footers,
 //! whose text is placed. Notes are numbered without settings that can't be read, with a warning. A
 //! document whose package lacks the numbering, styles or theme part that a relationship names is placed
@@ -79,13 +80,14 @@
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::source::{Source as FileSource, SourceError};
+use vectorcraft_doc::source::{Chunks, Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 use vectorcraft_zip::{self as zip, Archive, ReadError};
 
 pub(super) use self::lists::{Changed, Format, Legal, Level, Lists, MAX_MARKER, Marker, marker_stop, settle, symbol_font};
 use super::files::{self, Failed};
+use super::limits::{self, past};
 use super::pictures::Readers;
 use super::text::{self, Story};
 use super::{DOCX_EXTS, EngineError, Format as FileFormat, Paint, Result, bad, extension};
@@ -116,12 +118,18 @@ pub const FORMAT: FileFormat = FileFormat {
     reader: (),
 };
 
-/// The most files a Word document's package may hold.
+/// The most files a Word document's package may hold for each [`text::MAX_TEXT`] bytes of it.
 const MAX_FILES: usize = 10_000;
-/// The most bytes a part read from the package may unpack to.
-const MAX_PART: usize = 16 << 20;
-/// The most XML nodes a part read from the package may have.
-const MAX_NODES: u32 = 2_000_000;
+/// The most bytes a part read from the package may unpack to, for each chunk of the package.
+pub(super) const MAX_PART: usize = 16 << 20;
+/// The most XML nodes a part read from the package may have for each [`MAX_PART`] bytes of it.
+const MAX_NODES: usize = 2_000_000;
+/// The memory for a byte of an XML part that is kept with more than [`MAX_PART`] bytes of others: its
+/// bytes, its text and its elements.
+const TREE: u64 = 16;
+/// The memory for a tag, and for an attribute, of an XML part of more than [`MAX_PART`] bytes.
+const TAG: u64 = 192;
+const ATTRIBUTE: u64 = 128;
 /// The deepest nesting of XML elements a part read from the package may have.
 const MAX_NESTING: usize = 256;
 /// The deepest nesting of tables, content controls and other containers read; deeper ones are
@@ -139,11 +147,11 @@ const MAX_NAME: usize = 256;
 /// where it is defined and where it is used, since every paragraph and run looks its style up by
 /// it.
 const MAX_STYLE_ID: usize = 256;
-/// The most paragraphs placed type takes from one Word document.
+/// The most paragraphs placed type takes from one chunk of a Word document.
 const MAX_PARAGRAPHS: usize = 100_000;
-/// The most runs of one character formatting placed type takes from one Word document.
+/// The most runs of one character formatting placed type takes from one chunk of a Word document.
 const MAX_RUNS: usize = 100_000;
-/// The most text boxes placed type takes from one Word document, blank ones included.
+/// The most text boxes placed type takes from one chunk of a Word document, blank ones included.
 const MAX_BOXES: usize = 10_000;
 
 /// WordprocessingML's namespaces: Transitional, then Strict.
@@ -169,7 +177,8 @@ const NAMESPACES: [(&str, &str); 13] = [
 ];
 
 /// Is `file`, named `name`, a Word document: a ZIP archive named `.docx`, or one that holds
-/// `word/document.xml`? An error when the list of its files can't be read from the disk.
+/// `word/document.xml`? One with more files than one chunk may have isn't known as one by its files when there
+/// isn't the memory for their list: another format's reader may take it. An error when a read fails.
 pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, SourceError> {
     if !zip::is_zip(file.head()) {
         return Ok(false);
@@ -178,28 +187,42 @@ pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, So
         return Ok(true);
     }
     let failed = Failed::default();
-    let found = files::archive(file, MAX_FILES, &failed).is_ok_and(|z| z.contains("word/document.xml"));
-    failed.check()?;
-    Ok(found)
+    let found = files::archive(file, MAX_FILES..=max_files(file), &failed).is_ok_and(|z| z.contains("word/document.xml"));
+    match failed.check() {
+        Err(SourceError::Memory) => Ok(false),
+        read => read.map(|()| found),
+    }
+}
+
+/// The most files that the package `file` may hold.
+fn max_files(file: FileSource<'_>) -> usize {
+    files::chunks(file).count(MAX_FILES)
 }
 
 /// The text of the Word document `file` (a ZIP package) with its character and paragraph formatting
 /// and its pictures, and warnings about what it changed. For a file on disk, the list of parts
 /// and the parts needed for import are read on demand.
 pub fn import(file: FileSource<'_>, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
-    import_within(file, pictures::Limits::default(), readers, cmd)
+    import_within(file, pictures::Limits::of(files::chunks(file)), readers, cmd)
 }
 
-/// [`import`], with its pictures within `limits`.
-fn import_within(file: FileSource<'_>, limits: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
+/// [`import`], with its pictures within `allowed`.
+fn import_within(file: FileSource<'_>, allowed: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     let failed = Failed::default();
-    let read = files::archive(file, MAX_FILES, &failed).map_err(|e| package_error(cmd, e)).and_then(|zip| import_package(zip, limits, readers, cmd));
+    let most = max_files(file);
+    let read = limits::reading_package(file.len(), || {
+        let zip = files::archive(file, MAX_FILES..=most, &failed).map_err(|e| match e {
+            ReadError::TooManyFiles => too_many_files(cmd, most),
+            e => package_error(cmd, e),
+        })?;
+        import_package(zip, allowed, readers, cmd)
+    });
     failed.check()?;
     read
 }
 
 /// [`import_within`] of the package `zip`.
-fn import_package(zip: Archive<'_>, limits: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
+fn import_package(zip: Archive<'_>, allowed: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     let main = relationship(&zip, "", "officeDocument", cmd)?.unwrap_or_else(|| "word/document.xml".into());
     let Some(xml) = part(&zip, &main, cmd)? else { return Err(bad(cmd, "not a Word document: its package has no main document part")) };
     let doc = parse(&xml, &main, cmd)?;
@@ -210,7 +233,7 @@ fn import_package(zip: Archive<'_>, limits: pictures::Limits, readers: Readers, 
     let (notes, headers);
     // The theme and the numbering part, whose drawings the reader refers to.
     let (mut theme_doc, mut numbering_doc) = (None, None);
-    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, readers, cmd)?, ..Reader::default() };
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, allowed, readers, cmd)?, ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
@@ -249,7 +272,7 @@ fn import_package(zip: Archive<'_>, limits: pictures::Limits, readers: Readers, 
     }
     let mut headers_placed = false;
     let body = child(&doc, "body");
-    let mut room = Room::after(&zip, &main, MAX_PART);
+    let mut room = Room::after(&zip, &main, limits::unpack(MAX_PART));
     // The styles tell which references are in hidden text. The text's pictures, which can tell which
     // text boxes are placed, share their limits with those of the theme and the picture bullets.
     let alone = !theme_drawings.into_iter().chain(numbering_drawings).any(pictures::shown_in_other_parts);
@@ -289,17 +312,23 @@ fn reason(e: EngineError) -> String {
     if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() }
 }
 
+/// The error for a package with more than `most` files.
+fn too_many_files(cmd: &str, most: usize) -> EngineError {
+    bad(cmd, format!("the Word document's package has more than {most} files"))
+}
+
 /// The error for a package (or a part of it) the ZIP reader can't read.
 fn package_error(cmd: &str, e: ReadError) -> EngineError {
     bad(
         cmd,
         match e {
             ReadError::NotZip => "not a Word document: it isn't a ZIP package".to_string(),
-            ReadError::TooManyFiles => format!("the Word document's package has more than {MAX_FILES} files"),
-            ReadError::Zip64 => "the Word document's package uses ZIP64 records, which VectorCraft doesn't read".to_string(),
+            ReadError::TooManyFiles => "the Word document's package has too many files".to_string(),
             ReadError::Encrypted(name) => format!("`{name}` in the Word document is encrypted"),
             ReadError::Method(name, m) => format!("`{name}` in the Word document uses compression method {m}, which VectorCraft doesn't read"),
-            ReadError::TooLarge(name) => format!("`{name}` in the Word document is too large to place (at most {} MB unpacked)", MAX_PART >> 20),
+            ReadError::TooLarge(name) => {
+                format!("`{name}` in the Word document is too large to place (at most {} MB unpacked)", limits::unpack(MAX_PART) >> 20)
+            }
             ReadError::Damaged(name) if name.is_empty() => "the Word document's package is damaged".to_string(),
             ReadError::Damaged(name) => format!("the Word document's package is damaged: `{name}` can't be read"),
         },
@@ -309,18 +338,33 @@ fn package_error(cmd: &str, e: ReadError) -> EngineError {
 /// The part `name` of the package as text (UTF-8, or UTF-16 with a byte-order mark); None: the
 /// package has no such part.
 fn part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
-    text_of(zip.read(name, MAX_PART), name, cmd)
+    unpacked_to(zip, name, tree_room(zip, name)?.max(MAX_PART), cmd)
+}
+
+/// The size the package gives the part `name`, at most what a part may unpack to. An error when the
+/// part is read for more than [`MAX_PART`] bytes and the memory for them and their text isn't free.
+fn tree_room(zip: &Archive, name: &str) -> Result<usize> {
+    let (size, most) = (zip.size(name).unwrap_or_default(), limits::unpack(MAX_PART));
+    if size > MAX_PART && size <= most {
+        need_memory((size as u64).saturating_mul(text::COPIES))?;
+    }
+    Ok(size.min(most))
+}
+
+/// The text of the part `name`, unpacked to at most `size` bytes: one that unpacks to more is damaged,
+/// or too large when a part may not have more.
+fn unpacked_to(zip: &Archive, name: &str, size: usize, cmd: &str) -> Result<Option<String>> {
+    let bytes = zip.read(name, size).map_err(|e| match e {
+        ReadError::TooLarge(name) if size < limits::unpack(MAX_PART) => ReadError::Damaged(name),
+        e => e,
+    });
+    text_of(bytes, name, cmd)
 }
 
 /// [`part`], unpacked no further than the size the package gives it: one that unpacks to more is
 /// damaged.
 fn sized_part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
-    let size = zip.size(name).unwrap_or_default().min(MAX_PART);
-    let bytes = zip.read(name, size).map_err(|e| match e {
-        ReadError::TooLarge(name) if size < MAX_PART => ReadError::Damaged(name),
-        e => e,
-    });
-    text_of(bytes, name, cmd)
+    unpacked_to(zip, name, tree_room(zip, name)?, cmd)
 }
 
 /// The text of the part `name`, whose bytes the package gives as `read`.
@@ -336,7 +380,9 @@ fn text_of(read: std::result::Result<Option<Vec<u8>>, ReadError>, name: &str, cm
         [0xFE, 0xFF, rest @ ..] => Ok(utf16(rest, false)),
         _ => std::str::from_utf8(&bytes).map(str::to_string),
     };
-    text.map(Some).map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))
+    let text = text.map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))?;
+    limits::unpacked(name, bytes.len());
+    Ok(Some(text))
 }
 
 /// What the settings part (§17.15.1.78) says of how the document's pages look and its notes are
@@ -357,6 +403,9 @@ struct Room {
     /// The bytes for all of them, and the ones left.
     most: usize,
     left: usize,
+    /// The bytes left of [`MAX_PART`] by the parts that fit in them, which are all there are once there isn't
+    /// the memory for more ([`Self::keep_to_one_chunk`]).
+    first: usize,
     /// The settings, or why they can't be read, once they have been asked for.
     settings: Option<std::result::Result<Settings, String>>,
 }
@@ -364,13 +413,28 @@ struct Room {
 impl Room {
     /// What the main part `main` leaves of `most` bytes.
     fn after(zip: &Archive, main: &str, most: usize) -> Self {
-        Self { most, left: most.saturating_sub(zip.size(main).unwrap_or_default()), settings: None }
+        let size = zip.size(main).unwrap_or_default();
+        Self { most, left: most.saturating_sub(size), first: most.min(MAX_PART).saturating_sub(size), settings: None }
+    }
+
+    /// Takes `size` bytes; false when they don't fit.
+    fn take(&mut self, size: usize) -> bool {
+        let Some(left) = self.left.checked_sub(size) else { return false };
+        self.left = left;
+        self.first = self.first.checked_sub(size).unwrap_or(self.first);
+        true
+    }
+
+    /// Keeps to what the parts of a package of one chunk may unpack to: there isn't the memory for more.
+    fn keep_to_one_chunk(&mut self) {
+        self.most = self.most.min(MAX_PART);
+        self.left = self.left.min(self.first);
     }
 
     /// Takes the bytes of the relationships of the part `source`; false when they don't fit.
     fn take_rels(&mut self, zip: &Archive, source: &str) -> bool {
         let size = zip.work(&rels_part(source).1).unwrap_or_default();
-        self.left.checked_sub(size).map(|left| self.left = left).is_some()
+        self.take(size)
     }
 
     /// The settings of the document whose main part is `main`, read the first time they are asked
@@ -406,18 +470,34 @@ impl Room {
 
     /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
     /// elements `roots`. It takes the bytes of the part and of its relationships. An error is why the
-    /// part can't be read.
+    /// part can't be read, which is that there isn't the memory for a part past the first chunk's bytes: the
+    /// document is placed without it, as without one that doesn't fit.
     fn read(&mut self, zip: &Archive, name: &str, roots: &[&str], what: &str, cmd: &str) -> std::result::Result<El, String> {
         // The name is kept as short as a font's.
         let shown = font_name(name);
         let Some(size) = zip.work(name) else { return Err(format!("its package has no `{shown}`")) };
         let size = size.saturating_add(zip.work(&rels_part(name).1).unwrap_or_default());
-        let Some(left) = self.left.checked_sub(size) else {
+        // The parts read before it are kept.
+        let after = self.left.checked_sub(size);
+        if after.is_some_and(|left| self.most - left > MAX_PART)
+            && let Err(e) = need_memory((size as u64).saturating_mul(TREE))
+        {
+            self.keep_to_one_chunk();
+            if size > self.left {
+                return Err(e.to_string());
+            }
+        }
+        if !self.take(size) {
             return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", self.most >> 20));
-        };
-        self.left = left;
-        let xml = sized_part(zip, name, cmd).map_err(reason)?.unwrap_or_default();
-        let doc = parse(&xml, name, cmd).map_err(reason)?;
+        }
+        let read = sized_part(zip, name, cmd).and_then(|xml| parse(&xml.unwrap_or_default(), name, cmd));
+        let doc = read.map_err(|e| {
+            let why = reason(e);
+            if why == SourceError::Memory.to_string() {
+                self.keep_to_one_chunk();
+            }
+            why
+        })?;
         if !local(&doc).is_some_and(|root| roots.contains(&root)) {
             return Err(format!("`{shown}` doesn't hold {what}"));
         }
@@ -425,12 +505,24 @@ impl Room {
     }
 }
 
-/// The XML of the part `name`.
+/// The XML of the part `name`. The elements of one of more than [`MAX_PART`] bytes need free memory.
 fn parse(xml: &str, name: &str, cmd: &str) -> Result<El> {
+    let chunks = Chunks::of(xml.len() as u64, MAX_PART as u64);
+    // UTF-16 text can be longer than one chunk once it is UTF-8, also in the web app, which has only one.
+    if chunks.count(1) > 1 && limits::unpacked_size(name).unwrap_or(xml.len()) > MAX_PART {
+        let count = |byte: u8| xml.bytes().filter(|b| *b == byte).count() as u64;
+        need_memory(count(b'<').saturating_mul(TAG).saturating_add(count(b'=').saturating_mul(ATTRIBUTE)))?;
+    }
     let opts = Options {
         names: Names::Canonical(&DOCX_NS),
         doctype: Doctype::Reject,
-        limits: Limits { max_depth: MAX_NESTING, max_nodes: MAX_NODES as usize, ..Limits::DEFAULT },
+        limits: Limits {
+            max_depth: MAX_NESTING,
+            max_input: chunks.count(Limits::DEFAULT.max_input),
+            max_nodes: chunks.count(MAX_NODES),
+            max_attrs_total: chunks.count(Limits::DEFAULT.max_attrs_total),
+            ..Limits::DEFAULT
+        },
         ..Options::default()
     }
     .strict();
@@ -1321,7 +1413,7 @@ impl<'a> Reader<'a> {
             self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
         }
         self.box_count += found.boxes.len();
-        self.full |= self.box_count > MAX_BOXES;
+        self.full |= past(self.box_count, MAX_BOXES);
         self.boxes.extend(found.boxes);
         held
     }
@@ -1396,7 +1488,7 @@ impl<'a> Reader<'a> {
                 }
             }
             self.keep(from.len, from.paras);
-            self.full |= self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS;
+            self.full |= past(self.paras.len() + self.dropped.paras, MAX_PARAGRAPHS);
             self.pending = from.pending;
         } else if let Some((len, mark, breaks)) = cut {
             let paras = self.paras.len().saturating_sub(breaks);
@@ -1463,7 +1555,7 @@ impl<'a> Reader<'a> {
     /// Writes the break of the paragraph that has ended.
     fn flush(&mut self) {
         let Some((para, mark)) = self.pending.take() else { return };
-        if self.paras.len() + self.dropped.paras >= MAX_PARAGRAPHS {
+        if past(self.paras.len() + self.dropped.paras + 1, MAX_PARAGRAPHS) {
             self.full = true;
             return;
         }
@@ -1478,7 +1570,7 @@ impl<'a> Reader<'a> {
     /// Adds `c` to the text in formatting `chars`.
     fn push(&mut self, c: char, chars: Chars) {
         self.len += c.len_utf8();
-        if self.len + self.dropped.len > text::MAX_TEXT {
+        if past(self.len + self.dropped.len, text::MAX_TEXT) {
             self.full = true;
             return;
         }
@@ -1486,11 +1578,11 @@ impl<'a> Reader<'a> {
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
             // It goes on in the run of the dropped break before it, which is counted in `spans` now.
-            None if self.dropped.mark == Some(chars) && runs <= MAX_RUNS => {
+            None if self.dropped.mark == Some(chars) && !past(runs, MAX_RUNS) => {
                 self.dropped.runs = self.dropped.runs.saturating_sub(1);
                 self.spans.push((c.to_string(), chars));
             }
-            _ if runs >= MAX_RUNS => self.full = true,
+            _ if past(runs + 1, MAX_RUNS) => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
     }
@@ -1534,8 +1626,11 @@ impl<'a> Reader<'a> {
             bad(
                 cmd,
                 format!(
-                    "the Word document has too much text or formatting to place as type (at most {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} runs, {MAX_BOXES} text boxes and {} MB of text)",
-                    text::MAX_TEXT >> 20
+                    "the Word document has too much text or formatting to place as type (at most {} paragraphs, {} runs, {} text boxes and {} MB of text)",
+                    limits::count(MAX_PARAGRAPHS),
+                    limits::count(MAX_RUNS),
+                    limits::count(MAX_BOXES),
+                    limits::count(text::MAX_TEXT) >> 20
                 ),
             )
         };
@@ -1547,7 +1642,7 @@ impl<'a> Reader<'a> {
         let counted = usize::from(last.is_none() && self.dropped.paras > 0);
         self.paras.push(last.map_or(self.para, |(para, _)| para));
         // [`Self::flush`] doesn't count the last paragraph, which no text follows.
-        if self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS + counted {
+        if past((self.paras.len() + self.dropped.paras).saturating_sub(counted), MAX_PARAGRAPHS) {
             return Err(too_much());
         }
         let mut all: String = self.spans.iter().map(|(s, _)| s.as_str()).collect();
@@ -1618,7 +1713,7 @@ impl<'a> Reader<'a> {
                 }
             })
             .collect();
-        Ok(Story { runs, paras, right_markers, pictures })
+        Ok(Story { runs, paras, right_markers, pictures, one_chunk: false })
     }
 }
 
@@ -1690,7 +1785,11 @@ fn items<'a>(n: &'a El, name: &str, depth: usize) -> Vec<&'a El> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
     use super::*;
+    use crate::tests::READERS;
 
     #[test]
     fn measures_read_numbers_and_units() {
@@ -1708,6 +1807,173 @@ mod tests {
         assert_eq!(resolve("word/", "styles.xml"), "word/styles.xml");
         assert_eq!(resolve("word/", "../customXml/item1.xml"), "customXml/item1.xml");
         assert_eq!(resolve("word/", "/word/theme/./theme1.xml"), "word/theme/theme1.xml");
+    }
+
+    /// The package of the document with the text `body`, then `rest`.
+    fn package(body: &str, rest: &[(&str, &[u8])]) -> Vec<u8> {
+        let xml = format!(r#"<w:document xmlns:w="{}"><w:body>{body}</w:body></w:document>"#, W[0]);
+        zip::deflate(&[&[("word/document.xml", xml.as_bytes())], rest].concat(), zip::FIXED_TIME, || false).unwrap()
+    }
+
+    /// How many paragraphs `package` places, with `free` bytes of memory.
+    #[cfg(not(target_family = "wasm"))]
+    fn placed(package: &[u8], free: u64) -> std::result::Result<usize, String> {
+        with_free(Some(free), None, || import(FileSource::Borrowed(package), READERS, "test"))
+            .map(|(story, _)| story.paras.len())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The text of a document of several chunks may have the paragraphs of them all.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_longer_document_may_have_more_paragraphs() {
+        let paragraph = "<w:p><w:r><w:t>a</w:t></w:r></w:p>";
+        let of = |paragraphs: usize| package(&paragraph.repeat(paragraphs), &[]);
+        let long = of(text::MAX_TEXT / paragraph.len() + 1);
+        assert_eq!(placed(&long, 1 << 40), Ok(text::MAX_TEXT / paragraph.len() + 1));
+        assert_eq!(placed(&long, 0), Err(SourceError::Memory.to_string()));
+        let refused = placed(&of(MAX_PARAGRAPHS + 1), 1 << 40).unwrap_err();
+        assert!(refused.contains("at most 100000 paragraphs"), "{refused}");
+        // The bytes of a part are those it unpacks to, whatever they are as UTF-8.
+        let text = format!(r#"<w:document xmlns:w="{}"><w:body>{}</w:body></w:document>"#, W[0], paragraph.repeat(MAX_PARAGRAPHS + 1));
+        let utf16: Vec<u8> = "\u{FEFF}".encode_utf16().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        let wide = zip::store(&[("word/document.xml", &utf16)]).unwrap();
+        assert_eq!(placed(&wide, 1 << 40), Ok(MAX_PARAGRAPHS + 1));
+    }
+
+    /// A part may unpack to [`MAX_PART`] bytes for each chunk of the package it is in.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_part_of_a_longer_package_may_unpack_to_more() {
+        let body = ["<w:p><w:r><w:t>a</w:t></w:r></w:p>", &" ".repeat(MAX_PART)].concat();
+        let refused = placed(&package(&body, &[]), 1 << 40).unwrap_err();
+        assert!(refused.contains("at most 16 MB unpacked"), "{refused}");
+        // Bytes that don't pack, which make the package longer than a chunk.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .take(text::MAX_TEXT / 8)
+        .flatten()
+        .collect();
+        let long = package(&body, &[("noise.bin", &noise)]);
+        assert_eq!(files::chunks(FileSource::Borrowed(&long)), Chunks::of(2, 1));
+        assert_eq!(placed(&long, 1 << 40), Ok(1));
+        assert_eq!(placed(&long, 0), Err(SourceError::Memory.to_string()));
+        // Its elements need more memory than its text.
+        let elements = package(&"<w:p/>".repeat(MAX_PART / 6 + 1), &[("noise.bin", &noise)]);
+        assert_eq!(placed(&elements, SPARE_MEMORY + 5 * MAX_PART as u64), Err(SourceError::Memory.to_string()));
+    }
+
+    /// Text in UTF-16 of one chunk needs no memory, though it is longer than a chunk as UTF-8.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_part_of_one_chunk_in_utf_16_needs_no_memory() {
+        let xml = format!(r#"<w:document xmlns:w="{}"><w:body><w:p/><!--{}--></w:body></w:document>"#, W[0], "\u{20AC}".repeat(MAX_PART / 2 - 1000));
+        let utf16: Vec<u8> = "\u{FEFF}".encode_utf16().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        assert!(utf16.len() <= MAX_PART && xml.len() > MAX_PART);
+        // Bytes that don't pack, which make the package longer than a chunk.
+        let noise: Vec<u8> = (0..80_000_u32).map(|i| (i.wrapping_mul(0x9E37_79B1).rotate_left(13).wrapping_mul(0x85EB_CA77) >> 24) as u8).collect();
+        let wide = zip::deflate(&[("word/document.xml", &utf16), ("noise.bin", &noise)], zip::FIXED_TIME, || false).unwrap();
+        assert_eq!(placed(&wide, 0), Ok(1));
+    }
+
+    /// Without the memory for a header or a numbering part of more than one chunk, the document opens with
+    /// that part left out and its warning. The other parts are read.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_long_part_that_a_document_can_go_without_is_left_out_without_memory() {
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let blank = " ".repeat(MAX_PART);
+        let numbering = format!(r#"<w:numbering xmlns:w="{}">{blank}</w:numbering>"#, W[0]);
+        let header = |words: &str, blank: &str| format!(r#"<w:hdr xmlns:w="{}"><w:p><w:r><w:t>{words}</w:t></w:r></w:p>{blank}</w:hdr>"#, W[0]);
+        let (long, short) = (header("long", &blank), header("short", ""));
+        let rel = |id: &str, kind: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="{REL}/{kind}" Target="{target}"/>"#);
+        let rels = [rel("n", "numbering", "numbering.xml"), rel("a", "header", "a.xml"), rel("b", "footer", "b.xml")].concat();
+        let rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#);
+        let refer = |kind: &str, id: &str| format!(r#"<w:{kind}Reference xmlns:r="{REL}" w:type="default" r:id="{id}"/>"#);
+        let body = format!("<w:p><w:r><w:t>text</w:t></w:r></w:p><w:sectPr>{}{}</w:sectPr>", refer("header", "a"), refer("footer", "b"));
+        let noise: Vec<u8> = (0..160_000_u32).map(|i| (i.wrapping_mul(0x9E37_79B1).rotate_left(13).wrapping_mul(0x85EB_CA77) >> 24) as u8).collect();
+        let short = short.replace("hdr", "ftr");
+        let package = package(
+            &body,
+            &[
+                ("word/_rels/document.xml.rels", rels.as_bytes()),
+                ("word/numbering.xml", numbering.as_bytes()),
+                ("word/a.xml", long.as_bytes()),
+                ("word/b.xml", short.as_bytes()),
+                ("noise.bin", &noise),
+            ],
+        );
+        let read = |free: u64| {
+            let (story, warnings) = with_free(Some(free), None, || import(FileSource::Borrowed(&package), READERS, "test")).unwrap();
+            let text = story.plain_text();
+            let memory = SourceError::Memory.to_string();
+            (["text", "long", "short"].map(|words| text.contains(words)), warnings.iter().filter(|w| w.contains(&memory)).count())
+        };
+        assert_eq!(read(1 << 40), ([true, true, true], 0));
+        assert_eq!(read(0), ([true, false, true], 2), "the numbering and the header");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_longer_package_may_hold_more_files() {
+        let short = many_files(&[]);
+        assert!(short.len() <= text::MAX_TEXT);
+        assert_eq!(placed(&short, 1 << 40), Err(too_many_files("test", MAX_FILES).to_string()));
+        let long = many_files(&vec![0; text::MAX_TEXT]);
+        assert!(long.len() > text::MAX_TEXT);
+        assert_eq!(placed(&long, 1 << 40), Ok(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_longer_package_needs_memory_for_its_index() {
+        use vectorcraft_doc::source::OpenFile;
+
+        let bytes = many_files(&vec![0; text::MAX_TEXT]);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("document.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        for source in [FileSource::Borrowed(&bytes), FileSource::File(&file)] {
+            with_free(Some(1 << 40), None, || assert!(is_docx("document.bin", source).unwrap()));
+            with_free(Some(0), None, || {
+                assert!(!is_docx("document.bin", source).unwrap(), "another format's reader can take it");
+                let error = import(source, READERS, "test").err().unwrap();
+                assert_eq!(error.to_string(), SourceError::Memory.to_string());
+            });
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn many_files(padding: &[u8]) -> Vec<u8> {
+        let xml = format!(r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p></w:body></w:document>"#, W[0]);
+        let types = concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="bin" ContentType="application/octet-stream"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            "</Types>",
+        );
+        let rels = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            "</Relationships>",
+        );
+        let mut files = [
+            ("[Content_Types].xml", types.as_bytes()),
+            ("_rels/.rels", rels.as_bytes()),
+            ("word/document.xml", xml.as_bytes()),
+            ("padding.bin", padding),
+        ]
+        .map(|(name, bytes)| (name.to_string(), bytes))
+        .to_vec();
+        files.extend((0..=MAX_FILES - files.len()).map(|i| (format!("part{i}.bin"), &[][..])));
+        zip::store(&files).unwrap()
     }
 
     /// The paragraph break before a blank text box is written again for the next one, so it is one
