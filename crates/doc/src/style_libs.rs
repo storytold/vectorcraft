@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 
-use crate::swatches::{map_node_paints, walk_with_masks};
+use crate::swatches::{map_node_paints_in, walk_with_masks};
 use crate::{
     Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
     StrokeAlign, StrokeLayer, WidthProfile,
@@ -162,27 +162,46 @@ pub fn unlink_paint(paint: &mut Paint) {
 /// Unlink `n` and its subtree, opacity masks and Shaper looks included, from the swatches and graphic styles of its
 /// document, as a library holds art: the colors and gradients it shows stay.
 pub fn unlink_art(n: &mut Node) {
-    map_node_paints(n, &mut |p| {
-        let mut plain = p.clone();
+    unlink_art_with_inks(n, None);
+}
+
+/// [`unlink_art`] for art of `doc`: a gradient that shows two of its spot inks printed over each other takes the
+/// in-between stops of that mix.
+pub fn unlink_art_with_inks(n: &mut Node, doc: Option<&Document>) {
+    map_node_paints_in(n, &mut |p, in_mask| {
+        let mut plain = tile_spot_mix(p, doc, in_mask).unwrap_or_else(|| p.clone());
         unlink_paint(&mut plain);
         (plain != *p).then_some(plain)
     });
-    unlink_recipe_paints(n);
+    unlink_recipe_paints(n, doc, false);
     drop_style_links(n);
 }
 
+/// `paint` as `doc` shows it when it is a gradient that mixes inks ([`crate::inks::shown_gradient_in`]); `None` when it
+/// shows as it is.
+fn tile_spot_mix(paint: &Paint, doc: Option<&Document>, in_mask: bool) -> Option<Paint> {
+    let Paint::Gradient(g) = paint else { return None };
+    let gradient = crate::inks::shown_gradient_in(doc?, &g.gradient, in_mask)?;
+    Some(Paint::Gradient(Box::new(GradientPaint { gradient, ..g.as_ref().clone() })))
+}
+
 /// Unlink the Shaper recipe looks of `n` and its subtree, opacity masks included, from swatches.
-fn unlink_recipe_paints(n: &mut Node) {
+fn unlink_recipe_paints(n: &mut Node, doc: Option<&Document>, in_mask: bool) {
     if let Some(e) = n.extras_if_any() {
         if let Some(mask) = e.mask.as_deref_mut() {
-            unlink_recipe_paints(Arc::make_mut(&mut mask.art));
+            unlink_recipe_paints(Arc::make_mut(&mut mask.art), doc, true);
         }
         if let Some(spec) = e.shaper.as_deref_mut() {
-            spec.looks_mut().flat_map(|look| look.items.iter_mut()).for_each(|item| unlink_paint(item.paint_mut()));
+            for paint in spec.looks_mut().flat_map(|look| look.items.iter_mut()).map(AppearanceItem::paint_mut) {
+                if let Some(shown) = tile_spot_mix(paint, doc, in_mask) {
+                    *paint = shown;
+                }
+                unlink_paint(paint);
+            }
         }
     }
     for c in n.children_mut().into_iter().flatten() {
-        unlink_recipe_paints(Arc::make_mut(c));
+        unlink_recipe_paints(Arc::make_mut(c), doc, in_mask);
     }
 }
 

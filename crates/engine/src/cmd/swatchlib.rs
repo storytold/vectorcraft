@@ -1467,7 +1467,7 @@ impl LabSpots {
             return None;
         }
         let mut out = paint.clone();
-        recolor(&mut out, &mut self.follow());
+        out.map_links_keeping_mixes(&mut self.follow());
         (out != *paint).then_some(out)
     }
 
@@ -1483,21 +1483,6 @@ impl LabSpots {
     }
 }
 
-/// Recolors the linked colors of `paint` with `follow` ([`LabSpots::follow`]). A gradient stop that mixes its ink with
-/// process plates keeps the color of the mix.
-fn recolor(paint: &mut Paint, follow: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool) {
-    let mixes: Vec<(usize, Color)> = match &*paint {
-        Paint::Gradient(g) => g.gradient.stops.iter().enumerate().filter(|(_, s)| s.plates.is_some()).map(|(i, s)| (i, s.color)).collect(),
-        _ => vec![],
-    };
-    paint.map_links(follow);
-    if let Paint::Gradient(g) = paint {
-        for (i, color) in mixes {
-            g.gradient.stops[i].color = color;
-        }
-    }
-}
-
 /// `lib` with its tints and gradients in the colors that document `d` shows them in ([`LabSpots`]); `None` when they
 /// stay as they are.
 fn shown_library(d: &vectorcraft_doc::Document, lib: &SwatchLibrary) -> Option<SwatchLibrary> {
@@ -1508,7 +1493,7 @@ fn shown_library(d: &vectorcraft_doc::Document, lib: &SwatchLibrary) -> Option<S
     let mut out = lib.clone();
     let mut follow = labs.follow();
     let swatches = out.swatches.iter_mut().chain(out.groups.iter_mut().flat_map(|g| &mut g.swatches));
-    swatches.for_each(|w| recolor(&mut w.paint, &mut follow));
+    swatches.for_each(|w| w.paint.map_links_keeping_mixes(&mut follow));
     Some(out)
 }
 
