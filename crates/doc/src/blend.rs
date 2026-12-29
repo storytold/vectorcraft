@@ -5133,8 +5133,8 @@ fn supplies_point_paint(shape: &Node) -> bool {
 /// steps draw, or the pair contributes nothing when that reach is zero. When neither object is a
 /// point, the pair counts only when its interpolated strokes, or those of an enclosing group, can
 /// reach past both keys' own, as a narrow stroke against a wide one with a thin width profile does
-/// halfway, or when the steps can draw a wider group stroke round one of the objects than its own key
-/// does, past what both keys paint ([`GroupPaint::reach_round_copies`]).
+/// halfway, or when the steps can draw farther-reaching group paint round one of the objects than its
+/// own key does, past what both keys paint ([`GroupPaint::reach_round_copies`]).
 pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
     point_pair_reach_with(a, b, &paint_outset(symbols), GroupPaint::default(), &Node::geometric_bounds).0
 }
@@ -5295,6 +5295,9 @@ struct GroupPaint {
     /// Whether the strokes of one of the groups reach past both its keys' own, or paint steps of a
     /// hidden member or a guide.
     outgrown: bool,
+    /// Whether a member is hidden or a guide, or in such a member: the paint that the keys draw then
+    /// lies round other members.
+    undrawn: bool,
     /// The farthest the paint of the groups reaches in a step.
     step: GroupReach,
     /// The farthest the paint of the groups reaches in each key.
@@ -5325,9 +5328,25 @@ impl GroupPaint {
         Self { step: GroupReach::default(), keys: Default::default(), ..self }
     }
 
+    /// The paint round the pair of members `x` and `y`. A key's groups do not paint a hidden member or a
+    /// guide, but the groups of the steps do, since the steps draw it.
+    fn round_pair(self, x: Option<&Arc<Node>>, y: Option<&Arc<Node>>) -> Self {
+        let hides = |n: Option<&Arc<Node>>| n.is_some_and(|n| !n.visible || n.is_guide());
+        let round = |n: Option<&Arc<Node>>, groups: GroupReach| if hides(n) { GroupReach { widest: 0.0, ..groups } } else { groups };
+        let undrawn = hides(x) || hides(y);
+        Self {
+            outgrown: self.outgrown || (self.extra > 0.0 && undrawn),
+            undrawn: self.undrawn || undrawn,
+            keys: (round(x, self.keys.0), round(y, self.keys.1)),
+            ..self
+        }
+    }
+
     /// How far the steps between members `x` and `y` paint when they are copies of the nearer one, with
-    /// all of its paint, inside a group stroke that is between those of the keys. `None` when that is
-    /// not past what the keys paint. A member without a counterpart is copied for all the steps.
+    /// all of its paint, inside group paint that is between that of the keys. `None` when that is not
+    /// past what the keys paint there. A member without a counterpart is copied for all the steps. Paths are
+    /// copies too where the group paint goes round their own strokes, in a compound shape and as
+    /// clipping paths, since steps between stacks that do not match keep the nearer key's rows.
     /// `inner` is as in [`point_pair_reach_with`].
     fn reach_round_copies(self, x: Option<&Arc<Node>>, y: Option<&Arc<Node>>, inner: &impl Fn(&Arc<Node>, f64) -> f64) -> Option<f64> {
         let sides = [(x, self.keys.0), (y, self.keys.1)];
@@ -5339,7 +5358,7 @@ impl GroupPaint {
         let widened = sides.iter().filter(|(_, own)| own.is_narrower_than(self.step));
         let copies = widened.filter_map(|(n, _)| Some(reach((*n)?, self.step))).fold(0.0, f64::max);
         let held = sides.iter().map(|(n, own)| n.map_or(own.beyond + own.widest, |n| reach(n, *own)));
-        let held = self.held.unwrap_or_else(|| held.fold(0.0, f64::max));
+        let held = self.held.unwrap_or_else(|| if self.undrawn { 0.0 } else { held.fold(0.0, f64::max) });
         (copies > held).then_some(copies)
     }
 }
@@ -5373,16 +5392,13 @@ fn point_pair_reach_with(
                 let mut unpaired: Option<f64> = None;
                 let (paired, pad) = pairs.iter().skip(skip).fold((None, 0.0f64), |(acc, pad), pair| {
                     let (x, y) = (pair.0.and_then(|i| member_of(a, i)), pair.1.and_then(|i| member_of(b, i)));
+                    let around = inside.round_pair(x, y);
                     let (Some(x), Some(y)) = (x, y) else {
-                        if let Some(o) = inside.reach_round_copies(x, y, inner) {
+                        if let Some(o) = around.reach_round_copies(x, y, inner) {
                             unpaired = Some(unpaired.map_or(o, |widest| widest.max(o)));
                         }
                         return (acc, pad);
                     };
-                    // The strokes of these groups paint the steps of a hidden member or a guide, not
-                    // the member.
-                    let shown = inside.extra > 0.0 && [x, y].iter().any(|n| !n.visible || n.is_guide());
-                    let around = GroupPaint { outgrown: inside.outgrown || shown, ..inside };
                     let (r, p) = point_pair_reach_with(x, y, inner, around, measure);
                     (craft_geom::union_opt(acc, r), pad.max(p))
                 });
@@ -5416,13 +5432,15 @@ fn point_pair_reach_with(
                     own + widest()
                 }
             };
+            // `extra` counts strokes only, and the fill of a group can reach farther than its strokes.
+            let copies = || around.reach_round_copies(Some(a), Some(b), inner);
             match (is_point_key(a), is_point_key(b)) {
                 (true, false) => {
-                    let o = extra + reach(a, b);
+                    let o = (extra + reach(a, b)).max(copies().unwrap_or(0.0));
                     (both().map(|r| r.inflate(o, o)), o)
                 }
                 (false, true) => {
-                    let o = extra + reach(b, a);
+                    let o = (extra + reach(b, a)).max(copies().unwrap_or(0.0));
                     (both().map(|r| r.inflate(o, o)), o)
                 }
                 (true, true) => {
@@ -5432,13 +5450,9 @@ fn point_pair_reach_with(
                 (false, false) => {
                     let step = step_stroke_reach(&a.appearance, &b.appearance);
                     let paths = supplies_point_paint(a) && supplies_point_paint(b);
-                    let o = if around.outgrown || outgrows(step, &a.appearance, &b.appearance) {
-                        extra + step + if paths { 0.0 } else { widest() }
-                    } else if !paths && let Some(o) = around.reach_round_copies(Some(a), Some(b), inner) {
-                        o
-                    } else {
-                        return (None, 0.0);
-                    };
+                    let outgrown = around.outgrown || outgrows(step, &a.appearance, &b.appearance);
+                    let own = outgrown.then(|| extra + step + if paths { 0.0 } else { widest() });
+                    let Some(o) = own.into_iter().chain(copies()).reduce(f64::max) else { return (None, 0.0) };
                     (both().map(|r| r.inflate(o, o)), o)
                 }
             }
@@ -20039,6 +20053,109 @@ mod tests {
             assert_steps_within(a, b, point_pair_reach(a, b, None).expect("the steps paint past the keys"));
             let blend = blend_of((**a).clone(), (**b).clone(), BlendSpacing::Steps(3));
             assert!(outset(&blend) >= -step.y0, "{} holds {step:?}", outset(&blend));
+        }
+    }
+
+    /// The stroke of a group goes round the strokes of a compound shape and of a clipping path in it, also
+    /// when all their members are paths. Between stacks of different lengths, a step keeps the wide row of
+    /// the nearer key inside a group stroke that is wider than that key's.
+    #[test]
+    fn reach_adds_a_group_stroke_to_the_rows_a_compound_shape_or_clipping_path_keeps() {
+        let stroked = |mut n: Node, widths: &[f64]| {
+            let mut appearance = (*n.appearance).clone();
+            appearance.items.extend(widths.iter().map(|&width| round_stroke(Paint::solid(Color::BLACK), width, None)));
+            n.appearance = appearance.into();
+            n
+        };
+        let key = |x: f64, clips: bool, group: f64, rows: &[f64]| {
+            let square = || filled_square(x, 0.0, 10.0);
+            let inside = if clips {
+                let mut mask = stroked(square(), rows);
+                mask.set_clipping_path(true);
+                Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(square())], clip: true })
+            } else {
+                stroked(compound_shape_of(vec![(square(), ShapeMode::Add)], Color::BLACK), rows)
+            };
+            Arc::new(stroked(group_of(vec![inside]), &[group]))
+        };
+        let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], None, 0.0);
+        for clips in [false, true] {
+            let (wide, light) = (key(0.0, clips, 40.0, &[]), key(100.0, clips, 2.0, &[40.0, 2.0]));
+            assert_eq!((outset(&wide), outset(&light)), (20.0, 21.0));
+            for (a, b, t) in [(&wide, &light, 0.55), (&light, &wide, 0.45)] {
+                let step = Lerp::new(a, b, (None, None)).at(t).visual_bounds().expect("the step has bounds");
+                assert!(step.y0 < -25.0, "the step paints past the 21 pt of the keys: {step:?}");
+                assert_steps_within(a, b, point_pair_reach(a, b, None).expect("the steps paint past the keys"));
+                let blend = blend_of((**a).clone(), (**b).clone(), BlendSpacing::Steps(3));
+                assert!(outset(&blend) >= -step.y0, "{} holds {step:?}", outset(&blend));
+            }
+        }
+    }
+
+    /// The steps draw what they make from a hidden member, with the stroke of the group round it, which
+    /// the member's own key does not paint there.
+    #[test]
+    fn reach_covers_a_group_stroke_round_copies_of_a_hidden_member() {
+        let stroked = |mut n: Node, width: f64| {
+            let mut appearance = (*n.appearance).clone();
+            appearance.items.push(round_stroke(Paint::solid(Color::BLACK), width, None));
+            n.appearance = appearance.into();
+            n
+        };
+        let live = |x: f64, y: f64, width: f64| {
+            let square = stroked(filled_square(x, y, 10.0), width);
+            Node::new(NodeId(2), NodeKind::Intertwine { children: vec![Arc::new(square)] })
+        };
+        let one = Arc::new(stroked(group_of(vec![live(0.0, 0.0, 0.0)]), 40.0));
+        // The hidden member lies far from the others, so its key paints only its own stroke there.
+        for width in [0.0, 40.0] {
+            let mut hidden = live(100.0, 1000.0, width);
+            hidden.visible = false;
+            let two = Arc::new(stroked(group_of(vec![live(100.0, 0.0, 0.0), hidden]), 40.0));
+            assert_eq!(member_pairing(&one, &two), Some((false, vec![(Some(0), Some(0)), (None, Some(1))])));
+            let painted = two.visual_bounds().expect("the key has bounds");
+            for (a, b, t) in [(&one, &two, 0.99), (&two, &one, 0.01)] {
+                let step = Lerp::new(a, b, (None, None)).at(t).visual_bounds().expect("the step has bounds");
+                assert!(step.y1 > painted.y1 + 5.0, "{step:?} paints past the key, {painted:?}");
+                let reach = point_pair_reach(a, b, None).expect("the steps paint past the keys");
+                assert!(reach.contains_rect(step), "{step:?} lies in {reach:?}");
+                assert_steps_within(a, b, reach);
+            }
+        }
+    }
+
+    /// A contour gradient that fills a group grows past the objects in it. Where the group's strokes in a
+    /// step reach past both keys' own, the fill can still reach farther than those strokes.
+    #[test]
+    fn reach_covers_a_group_fill_that_reaches_farther_than_strokes_that_outgrow_the_keys() {
+        use vectorcraft_color::{ContourDirection, ContourGradient};
+        let black = || Paint::solid(Color::BLACK);
+        let contour = ContourGradient { distance: 60.0, direction: ContourDirection::Outward, ..Default::default() };
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let grown =
+            Paint::Gradient(Box::new(GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) }));
+        let key = |member: Node, fill: Paint, strokes: [AppearanceItem; 2]| {
+            let mut n = group_of(vec![member]);
+            let items = std::iter::once(AppearanceItem::Fill(crate::FillLayer::new(fill))).chain(strokes).collect();
+            n.appearance = Appearance { items, ..Appearance::default() }.into();
+            Arc::new(n)
+        };
+        let live = |x: f64, width: f64| {
+            let mut square = filled_square(x, 0.0, 10.0);
+            square.appearance = Appearance { items: vec![round_stroke(black(), width, None)], ..Appearance::default() }.into();
+            Node::new(NodeId(2), NodeKind::Intertwine { children: vec![Arc::new(square)] })
+        };
+        let click = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(0.0, 5.0)], false)), Appearance::default());
+        // Halfway, these strokes reach about 10 pt, past the 4 pt of either key.
+        let (narrow, thin) = (|| round_stroke(black(), 8.0, None), || round_stroke(black(), 64.0, Some(0.125)));
+        let light = key(live(100.0, 40.0), Paint::None, [thin(), narrow()]);
+        for member in [live(0.0, 0.0), click] {
+            let filled = key(member, grown.clone(), [narrow(), thin()]);
+            for (a, b, t) in [(&filled, &light, 0.55), (&light, &filled, 0.45)] {
+                let step = Lerp::new(a, b, (None, None)).at(t).visual_bounds().expect("the step has bounds");
+                assert!(step.y0 < -70.0, "the step paints past the 60 pt of the keys: {step:?}");
+                assert_steps_within(a, b, point_pair_reach(a, b, None).expect("the steps paint past the keys"));
+            }
         }
     }
 
