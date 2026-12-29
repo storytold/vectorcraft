@@ -16,8 +16,9 @@ jobs:
       github.repository == 'storytold/vectorcraft' &&
       github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
-    # Most of the time is the wait for the producer commit's SonarCloud analysis (up to 280 minutes).
-    timeout-minutes: 300
+    # Most of the time is the wait for the producer commit's SonarCloud analysis (up to 340
+    # minutes, which covers one rerun of a failed analysis). GitHub ends a hosted job after 360.
+    timeout-minutes: 355
     permissions:
       actions: write
       checks: read
@@ -27,6 +28,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          import http.client
           import json
           import os
           import re
@@ -77,27 +79,74 @@ jobs:
                   return json.load(response)
 
           # Stage 2 admits the producer only on its commit's own SonarCloud analysis, which
-          # sonarcloud.yml starts when the producer starts. Wait for the check that analysis posts;
-          # a SonarCloud run that ended without one gets 20 minutes before the wait gives up.
+          # sonarcloud.yml starts when the producer starts. Wait for the check that analysis posts.
+          # A failed run that posted none within 10 minutes gets one rerun of its failed jobs; a run
+          # that stays ended without a check for 20 minutes stops the wait.
           checks_path = '/commits/' + source + '/check-runs?' + urllib.parse.urlencode(
               {'app_id': 12526, 'check_name': 'SonarCloud Code Analysis', 'filter': 'latest'})
           runs_path = '/actions/workflows/sonarcloud.yml/runs?' + urllib.parse.urlencode(
               {'event': 'workflow_run', 'head_sha': source, 'per_page': 1})
-          deadline = time.monotonic() + 280 * 60
-          ended = None
+
+          def may_rerun(run):
+              """Whether an ended run is the failed first attempt of this commit's own analysis."""
+              return (type(run.get('id')) is int and run['id'] > 0 and
+                      type(run.get('run_attempt')) is int and run['run_attempt'] == 1 and
+                      run.get('conclusion') in ('failure', 'timed_out', 'cancelled') and
+                      run.get('head_sha') == source and
+                      run.get('event') == 'workflow_run' and
+                      run.get('path') == '.github/workflows/sonarcloud.yml' and
+                      (run.get('repository') or {}).get('full_name') == 'storytold/vectorcraft')
+
+          def rerun_failed_jobs(run):
+              """Return True if the rerun was accepted or its response was lost."""
+              request = urllib.request.Request(
+                  'https://api.github.com/repos/storytold/vectorcraft/actions/runs/' + str(run['id']) +
+                  '/rerun-failed-jobs', data=b'', method='POST', headers=headers)
+              try:
+                  with opener.open(request, timeout=20) as response:
+                      accepted = response.status == 201
+              except urllib.error.HTTPError as error:
+                  print('The rerun request was refused:', error)
+                  return False
+              except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+                  print('The rerun response was lost:', error)
+                  return True
+              print('Rerun of the failed jobs of SonarCloud run', run['id'], 'accepted:', accepted)
+              return accepted
+
+          deadline = time.monotonic() + 340 * 60
+          ended = ended_run = None
+          rerun_path = None
+          rerun_asked = False
+          polled = time.monotonic()
           while True:
               try:
                   checks = read(checks_path).get('check_runs', [])
                   if any(c.get('head_sha') == source and c.get('status') == 'completed' for c in checks):
                       break
-                  runs = read(runs_path).get('workflow_runs', [])
-                  if runs and runs[0].get('status') == 'completed' and ended is None:
-                      ended = time.monotonic()
-                      print('SonarCloud run', runs[0].get('id'), 'ended:', runs[0].get('conclusion'))
-              except (urllib.error.URLError, OSError, ValueError) as error:
+                  runs = [read(rerun_path)] if rerun_path else read(runs_path).get('workflow_runs', [])
+                  run = runs[0] if runs else {}
+                  run_key = (run.get('id'), run.get('run_attempt'))
+                  if run.get('status') != 'completed':
+                      ended = None
+                  elif ended is None or run_key != ended_run:
+                      ended, ended_run = time.monotonic(), run_key
+                      print('SonarCloud run', run_key[0], 'attempt', run_key[1], 'ended:', run.get('conclusion'))
+                  elif not rerun_asked and may_rerun(run) and time.monotonic() >= ended + 10 * 60:
+                      rerun_asked = True
+                      if rerun_failed_jobs(run):
+                          rerun_path = '/actions/runs/' + str(run['id'])
+                          # Reads can still give the first attempt's end for a while, so the 20
+                          # minutes start again; a queued or running attempt clears them.
+                          ended = time.monotonic()
+                  require(ended is None or time.monotonic() < ended + 20 * 60,
+                          'the SonarCloud run for the producer commit ended without an analysis check')
+              except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
                   print('Read failed, polling again:', error)
-              require(ended is None or time.monotonic() < ended + 20 * 60,
-                      'the SonarCloud run for the producer commit ended without an analysis check')
+                  # The time up to a failed read does not count as time without a check.
+                  if ended is not None:
+                      ended += time.monotonic() - polled
+              polled = time.monotonic()
               require(time.monotonic() < deadline, 'no SonarCloud analysis of the producer commit in time')
               time.sleep(60)
           print('SonarCloud analysis check of', source, 'is complete.')
