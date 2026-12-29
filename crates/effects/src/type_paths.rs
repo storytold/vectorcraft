@@ -72,6 +72,12 @@ impl TypePaths {
         if self.fills_alike() { self.stroke() } else { &self.fill }
     }
 
+    /// The paths of a region to clip by, which strokes go along too: the outside of the letters where a
+    /// fill covers the same area on it, and the contours of the fonts otherwise.
+    pub(crate) fn into_region(self) -> Self {
+        if self.fills_alike() { self } else { Self { stroke: None, ..self } }
+    }
+
     /// Does the type have no outlines?
     pub fn is_empty(&self) -> bool {
         self.fill.elements().is_empty()
@@ -252,6 +258,8 @@ fn crosses_itself(path: &BezPath, checks: &mut usize) -> Option<bool> {
 thread_local! {
     /// Do the fills and strokes of type that is outlined share a path ([`TypeOnOnePath`])?
     static ON_ONE_PATH: Cell<bool> = const { Cell::new(false) };
+    /// Does a stroke of a group or layer go along the outlines of type ([`TypeOnOnePath::is_stroked`])?
+    static STROKED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Until it is dropped, type outlined on this thread keeps its fills and strokes on one path when what
@@ -259,13 +267,14 @@ thread_local! {
 #[must_use = "it counts only while it is held"]
 pub struct TypeOnOnePath {
     was: bool,
-    // Drop restores the setting on the thread that creates the guard.
+    was_stroked: bool,
+    // Drop restores the settings on the thread that creates the guard.
     _thread: PhantomData<*const ()>,
 }
 
 impl TypeOnOnePath {
-    fn new(one: bool) -> Self {
-        Self { was: ON_ONE_PATH.replace(one), _thread: PhantomData }
+    fn new(one: bool, stroked: bool) -> Self {
+        Self { was: ON_ONE_PATH.replace(one), was_stroked: STROKED.replace(stroked), _thread: PhantomData }
     }
 
     /// Keep all type on one path.
@@ -275,37 +284,64 @@ impl TypeOnOnePath {
 
     /// Leave type as it is without another of these around it, for art of its own such as a mask.
     pub fn separate() -> Self {
-        Self::new(false)
+        Self::new(false, false)
     }
 
-    /// Keep the type in `n` on one path when `n` takes the paths of its members as shapes.
+    /// Keep the type in `n` on one path when `n` takes the paths of its members as shapes, the outside
+    /// of its letters when `n` has an own stroke that shows. Geometry effects that only place the
+    /// members let the own stroke take its outline separately.
     pub fn in_members_of(n: &Node) -> Self {
-        Self::when(takes_member_paths(n))
+        let stroked = crate::group::has_own_stroke(n) && (!crate::has_geometry(&n.appearance.effects) || effects_take_paths(n));
+        Self::with(takes_member_paths(n), stroked)
     }
 
     /// Keep the type `id` of `doc` on one path when something it is in takes the paths of its members
-    /// as shapes.
+    /// as shapes, as [`Self::in_members_of`] says.
     pub fn under_ancestors_of(doc: &Document, id: NodeId) -> Self {
         let around = doc.ancestry(id).unwrap_or_default();
-        Self::when(around.iter().filter(|a| **a != id).filter_map(|a| doc.node(*a)).any(takes_member_paths))
+        let around: Vec<&Node> = around.iter().filter(|a| **a != id).filter_map(|a| doc.node(*a)).collect();
+        Self::with(around.iter().any(|n| takes_member_paths(n)), around.iter().any(|n| crate::group::has_own_stroke(n)))
+    }
+
+    /// Keep all type on one path that a stroke of a group or layer goes along.
+    pub(crate) fn stroked() -> Self {
+        Self::with(true, true)
+    }
+
+    /// Keep the type that the effects of `owner` take, in it or `owner` itself, on one path when they
+    /// reshape it ([`effects_take_paths`]). A stroke of `owner` itself then goes along what they make.
+    pub(crate) fn under_effects_of(owner: &Node) -> Self {
+        let takes_paths = effects_take_paths(owner);
+        Self::with(takes_paths, takes_paths && crate::group::has_own_stroke(owner))
     }
 
     /// Keep all type on one path when `one`, or while another of these does.
     pub(crate) fn when(one: bool) -> Self {
-        Self::new(one || ON_ONE_PATH.get())
+        Self::with(one, false)
+    }
+
+    fn with(one: bool, stroked: bool) -> Self {
+        Self::new(one || ON_ONE_PATH.get(), stroked || STROKED.get())
+    }
+
+    /// Does a stroke of a group or layer go along the type outlined now? Its path is then the outside of
+    /// the letters ([`type_outline`]), as under a stroke of its own.
+    pub fn is_stroked() -> bool {
+        STROKED.get()
     }
 }
 
 impl Drop for TypeOnOnePath {
     fn drop(&mut self) {
         ON_ONE_PATH.set(self.was);
+        STROKED.set(self.was_stroked);
     }
 }
 
 /// Does `n` take the paths of its members as shapes: a live object that does more than place copies, a
-/// Shaper group, a compound shape, or an object with a visible geometry, Pathfinder or 3D effect or,
-/// on a group or layer, a fill or stroke of its own? A fill and a stroke of one letter on two paths
-/// would be two shapes there.
+/// Shaper group, a compound shape, or an object with a visible geometry ([`effects_take_paths`]),
+/// Pathfinder, Vector Bevel or 3D effect or, on a group or layer, a fill or stroke of its own? A fill
+/// and a stroke of one letter on two paths would be two shapes there.
 pub(crate) fn takes_member_paths(n: &Node) -> bool {
     let live_takes_paths = match &n.kind {
         NodeKind::Repeat(r) => r.distorted(),
@@ -316,16 +352,21 @@ pub(crate) fn takes_member_paths(n: &Node) -> bool {
         || n.is_compound_shape()
         || effects_take_paths(n)
         || crate::has_pathfinder(n)
+        || crate::has_vector_bevel(n)
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::group::has_own_paint(n)
 }
 
-/// Does a visible geometry effect of `n` take the paths of its art as shapes? On type, a Transform
-/// effect that makes no copies only places the outlines, all of them alike, so it does not count.
+/// Does a visible geometry effect of `n` take the paths of its art as shapes ([`take_paths`])?
 pub(crate) fn effects_take_paths(n: &Node) -> bool {
-    let is_type = matches!(n.kind, NodeKind::Text(_));
-    n.appearance.effects.iter().any(|e| e.visible && crate::is_geometry(&e.id) && !(is_type && only_places(e)))
+    take_paths(&n.appearance.effects)
+}
+
+/// Does a visible geometry effect among `effects` take the paths of the art as shapes? A Transform
+/// effect that makes no copies only places them, all of them alike, so it does not count.
+pub(crate) fn take_paths(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && crate::is_geometry(&e.id) && !only_places(e))
 }
 
 /// Is `e` a Transform effect that makes no copies?
@@ -336,10 +377,15 @@ fn only_places(e: &Effect) -> bool {
 /// Do the fills and strokes of the type `n` stay on one path once it is outlined? A geometry effect
 /// of the type that reshapes its outlines ([`effects_take_paths`]) reshapes both alike only there. A
 /// visible 3D effect on the type or on a visible fill or stroke takes its profile and its paints from
-/// that path, and an effect of one can read the others there ([`reads_sibling_rows`]). They do under a
-/// [`TypeOnOnePath`] too.
+/// that path, and an effect of one can read the others there ([`reads_sibling_rows`]). Vector Bevel
+/// makes facets of each path. They do under a [`TypeOnOnePath`] too.
 pub fn outlines_as_one_path(n: &Node) -> bool {
-    ON_ONE_PATH.get() || effects_take_paths(n) || crate::has_solid(n) || crate::has_revolve(n) || reads_sibling_rows(&n.appearance.items)
+    ON_ONE_PATH.get()
+        || effects_take_paths(n)
+        || crate::has_vector_bevel(n)
+        || crate::has_solid(n)
+        || crate::has_revolve(n)
+        || reads_sibling_rows(&n.appearance.items)
 }
 
 /// Does a visible effect of a visible fill or stroke among `items` read the others? Outline Stroke

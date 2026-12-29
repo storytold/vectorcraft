@@ -735,11 +735,13 @@ pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'s
 /// painted as run `run` and placed in the document as the canvas paints it ([`paint_run_piece`]:
 /// unplaced gradients fitted to `bounds`, the layout's bounds, stroke weights scaled by the type's
 /// transform), followed by a path (or compound path) filled with the run's stroke when the type's
-/// transform is not a similarity; empty when the piece has no path. The path of a stroked run is the
-/// outline that its stroke follows ([`type_outline`](vectorcraft_render::effects::type_outline)).
+/// transform is not a similarity; empty when the piece has no path. The path of a run with a stroke, its
+/// own or that of a group around the type, is the outline that the stroke follows
+/// ([`type_outline`](vectorcraft_render::effects::type_outline)).
 fn type_piece(d: &mut Document, n: &Node, t: &TextObject, bounds: kurbo::Rect, run: usize, outline: &kurbo::BezPath) -> Vec<Node> {
     let st = t.runs.get(run).map(|r| r.style.clone()).unwrap_or_else(|| t.first_style());
-    let stroked = st.has_stroke() || (n.extras().hidden_text_strokes && st.stroke_width > 0.0);
+    let around = vectorcraft_render::effects::TypeOnOnePath::is_stroked();
+    let stroked = around || st.has_stroke() || (n.extras().hidden_text_strokes && st.stroke_width > 0.0);
     let path = PathData::from_bezpath(&vectorcraft_render::effects::type_outline(outline, stroked));
     if path.is_empty() {
         return vec![];
