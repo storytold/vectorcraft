@@ -597,7 +597,7 @@ fn a_see_through_overprint_is_no_solid_of_its_ink_in_level_2() {
                 }
             }
         });
-        assert!(cyan.contains(&50) && cyan.iter().all(|c| *c < 98), "{opacity}%: {cyan:?}% cyan");
+        assert!(cyan.contains(&50) && cyan.iter().max().is_some_and(|most| *most < 98), "{opacity}%: {cyan:?}% cyan");
         let tints = tints(&page);
         let blue: Vec<i32> = tints.iter().filter(|(ink, _)| ink.as_deref() == Some("Blue Ink")).map(|(_, tint)| *tint).collect();
         assert!(!blue.is_empty() && blue.iter().all(|tint| *tint == opacity), "{opacity}%: {tints:?}");
