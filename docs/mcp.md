@@ -19750,6 +19750,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   move with the art. `object.nudge` (the arrow keys) and `path.moveAnchors` (a Direct Selection drag of selected
   anchors, and a Direct Selection or Group Selection drag from an object while anchors are selected) take the same
   param, with the same default, for the objects they move whole.
+- `polygonShiftRotation` (General – Use Polygon Rotation Steps, off by default): holding Shift during a rotation drag
+  uses half the central angle (180° divided by the number of sides) if all selected objects are equal-sided live polygons
+  with the same number of sides. Selection and the shape tools' bounding-box rotation, Rotate, and Free Transform
+  choose the step at the start of the drag and keep it through the preview and commit. Otherwise Shift uses 45°;
+  a Backquote drag that rotates only pattern tiles also uses 45°.
 - `scaleSymbolArtStrokes` (General › Scale Strokes in Symbol Instances, off by default): with Scale Strokes & Effects
   on, scaling a symbol instance also scales the path strokes in its symbol's art, including type path strokes, for
   that instance only (see [Scale Strokes & Effects](#scale-strokes--effects)). Off, those strokes keep their weight.
@@ -20200,10 +20205,10 @@ first" and leaves the preference unchanged. Empty params still read the set, and
   outside the circle through the pointer (at least 24 px out). A turn whose pointer comes within `snappingTolerance`
   of that circle's point at a tick's angle takes the tick's angle, so a drag can land on 30° or any other multiple
   of 5°, as a pie widget drag measures on its outline. With the Rotate tool, a pointer that Smart Guides, Snap to
-  Grid or Snap to Pixel already pulled keeps that place and shows no ticks. Shift still turns in 45° steps. Off, a
-  rotation drag shows no ticks and does not snap to them. A value other than `true` or `false` (a boolean or that
-  string) is refused. With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off as it does
-  for a scale.
+  Grid or Snap to Pixel already pulled keeps that place and shows no ticks. Shift still turns in 45° steps unless
+  `polygonShiftRotation` chooses a polygon step. Off, a rotation drag shows no ticks and does not snap to them.
+  A value other than `true` or `false` (a boolean or that string) is refused. With the Selection tool, Cmd/Ctrl
+  pressed during the drag turns the snapping off as it does for a scale.
 - `rotationLevelGuides` (Level Guides While Rotating, off by default): with Smart Guides on, a rotation drag of art (the
   bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, and Free Transform) snaps its
   turn to one that lines two of the turned anchors up horizontally or vertically, so a flat side, or two anchors on
@@ -20217,9 +20222,9 @@ first" and leaves the preference unchanged. Empty params still read the set, and
   `snappingTolerance` of where the level turn would put it, measured around the circle through the pointer (at least 24
   px out). At a level turn, a line in the Smart Guides color runs through each row that lies level (at most 8), 24 px
   past its end anchors, the first labeled "level" while `anchorPathLabels` is on. The level is checked before the angle
-  ticks of `rotationAngleTicks`. Shift still turns in 45° steps. With the Rotate tool, a pointer that Smart Guides, Snap
-  to Grid or Snap to Pixel already pulled keeps that place. With the Selection tool, Cmd/Ctrl pressed during the drag
-  turns the snapping off.
+  ticks of `rotationAngleTicks`. Shift still turns in 45° steps unless `polygonShiftRotation` chooses a polygon step.
+  With the Rotate tool, a pointer that Smart Guides, Snap to Grid or Snap to Pixel already pulled keeps that place.
+  With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off.
   During a bounding-box rotation with the Selection tool or a rotation drag with the Rotate tool, holding the backquote
   key turns only pattern tiles and prevents snapping to a level. Off, a rotation drag does not snap to levels and shows
   no level lines. A value other than `true` or `false` (a boolean or that string) is refused.

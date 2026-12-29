@@ -793,17 +793,16 @@ impl Tool for TransformTool {
                     // or moves only pattern tiles, and with anchors selected, whether Shear acts
                     // along the box or the page and which levels pull Rotate's turn. A backquote
                     // state that changed at the release changes whether the levels pull it.
-                    // A rotation that switches or stays in pattern mode uses Shift at release,
-                    // as the Selection tool does when it replays a pattern preview.
+                    // Rotate keeps the last drag event's Shift state. A Backquote change can
+                    // still change the angle step between pattern tiles and whole objects.
                     let copy = cx.drag_copies(ev.mods.alt, d.copies);
                     let level_changed = level.is_some() && !d.pulled && d.backquote != ev.backquote;
                     let levels = if copy && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
                     let level = levels.filter(|_| !d.pulled && !ev.backquote);
                     let rotate = self.kind == TransformKind::Rotate;
-                    let shift = if rotate && (d.backquote || ev.backquote) { ev.mods.shift } else { d.shift };
                     let shift_step = shift_rotation_step_for_mode(d.shift_step, ev.backquote);
                     let last_shift_step = shift_rotation_step_for_mode(d.shift_step, d.backquote);
-                    let step_changed = rotate && shift.then_some(shift_step) != d.shift.then_some(last_shift_step);
+                    let step_changed = rotate && d.shift && shift_step != last_shift_step;
                     let m = if d.axes.anchors || level_changed || step_changed || axis_end.is_some() {
                         let angle = d.axes.angle_for(copy, ev.backquote);
                         self.solve(
@@ -813,7 +812,7 @@ impl Tool for TransformTool {
                                 start: d.pick,
                                 p: d.pointer,
                                 moved: d.moved,
-                                shift,
+                                shift: d.shift,
                                 shift_step,
                                 bounds: d.axes.bounds_for(angle, d.bounds),
                                 ticks: d.ticks,

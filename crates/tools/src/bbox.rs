@@ -325,6 +325,13 @@ mod tests {
         assert_eq!(step(&[stretched], true), 45.0);
         assert_eq!(step(&[star], true), 45.0);
         assert_eq!(step(&[hexagon, star], true), 45.0);
+
+        let (rect_doc, rectangle) = crate::testutil::doc_with_live_rect();
+        let mut selection = Selection::default();
+        selection.set([rectangle]);
+        let mut context = crate::testutil::cx(&rect_doc, &selection, &paint);
+        context.polygon_shift_rotation = true;
+        assert_eq!(shift_rotation_step(&context), 45.0, "rectangle");
     }
 
     #[test]

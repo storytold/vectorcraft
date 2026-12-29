@@ -122,37 +122,41 @@ fn shift_rotation_step_is_opt_in_and_shared_by_the_four_rotation_tools() {
 
 #[test]
 fn a_pixel_aligned_triangle_keeps_the_shift_step_from_the_start_of_the_drag() {
-    let mut s = session();
-    s.execute("prefs.set", &json!({"key": "polygonShiftRotation", "value": true})).unwrap();
-    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": true})).unwrap();
-    let center = Point::new(300.0, 200.125);
-    // The upright triangle's horizontal edge is at 231 pt. Its horizontal edge after a 60° turn
-    // is at 169.25 pt, so pixel alignment reshapes the preview.
-    let id = id_of(&s.execute("shape.polygon", &json!({"cx": center.x, "cy": center.y, "radius": 61.75, "sides": 3})).unwrap());
-    sel(&mut s, &[id]);
-    s.execute("stroke.set", &json!({"weight": 2})).unwrap();
-    s.execute("object.setPixelAligned", &json!({"id": id.0})).unwrap();
-    let regular = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().polygon_sides_equal();
-    assert!(regular(&s), "the pixel-aligned triangle starts with equal sides");
-    let view = ViewInfo { smart_guides: false, ..Default::default() };
-    s.select_tool("selection", view).unwrap();
-    let b = selection_box(&s);
-    let start = b.to_doc() * Point::new(b.rect.x0 - 8.0, b.rect.y0 - 8.0);
-    let at = |degrees: f64| center + (Affine::rotate(degrees.to_radians()) * (start - center).to_point()).to_vec2();
-    let shift = Mods { shift: true, ..Mods::default() };
-    s.pointer(&PointerEvent::new(PointerKind::Down, start.x, start.y), view).unwrap();
-    let first = at(44.0);
-    s.pointer(&PointerEvent::new(PointerKind::Drag, first.x, first.y).with_mods(shift), view).unwrap();
-    assert!(!regular(&s), "pixel alignment makes the turned preview slightly unequal-sided");
-    let first_angle = live_polygon_angle(&s, id);
-    assert!((first_angle + 60.0).abs() < 1.0, "first preview: {first_angle}°");
-    let last = at(103.0);
-    s.pointer(&PointerEvent::new(PointerKind::Drag, last.x, last.y).with_mods(shift), view).unwrap();
-    let preview_angle = live_polygon_angle(&s, id);
-    assert!((preview_angle + 120.0).abs() < 1.0, "second preview keeps the 60° step: {preview_angle}°");
-    s.pointer(&PointerEvent::new(PointerKind::Up, last.x, last.y).with_mods(shift), view).unwrap();
-    let committed = live_polygon_angle(&s, id);
-    assert!((committed + 120.0).abs() < 1.0, "committed angle: {committed}°");
+    for tool in ["selection", "rectangle", "roundedRectangle", "ellipse", "polygon", "star", "rotate", "freeTransform"] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "polygonShiftRotation", "value": true})).unwrap();
+        s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": true})).unwrap();
+        let center = Point::new(300.0, 200.125);
+        // The upright triangle's horizontal edge is at 231 pt. Its horizontal edge after a 60° turn
+        // is at 169.25 pt, so pixel alignment reshapes the preview.
+        let id = id_of(&s.execute("shape.polygon", &json!({"cx": center.x, "cy": center.y, "radius": 61.75, "sides": 3})).unwrap());
+        sel(&mut s, &[id]);
+        s.execute("stroke.set", &json!({"weight": 2})).unwrap();
+        s.execute("object.setPixelAligned", &json!({"id": id.0})).unwrap();
+        let regular = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().polygon_sides_equal();
+        assert!(regular(&s), "{tool}: the pixel-aligned triangle starts with equal sides");
+        let view = ViewInfo { smart_guides: false, ..Default::default() };
+        s.select_tool(tool, view).unwrap();
+        let b = selection_box(&s);
+        let start = b.to_doc() * Point::new(b.rect.x0 - 8.0, b.rect.y0 - 8.0);
+        // Free Transform rotates around the box; the other tools use the live shape's center.
+        let pivot = if tool == "freeTransform" { b.center() } else { center };
+        let at = |degrees: f64| pivot + (Affine::rotate(degrees.to_radians()) * (start - pivot).to_point()).to_vec2();
+        let shift = Mods { shift: true, ..Mods::default() };
+        s.pointer(&PointerEvent::new(PointerKind::Down, start.x, start.y), view).unwrap();
+        let first = at(44.0);
+        s.pointer(&PointerEvent::new(PointerKind::Drag, first.x, first.y).with_mods(shift), view).unwrap();
+        assert!(!regular(&s), "{tool}: pixel alignment makes the turned preview slightly unequal-sided");
+        let first_angle = live_polygon_angle(&s, id);
+        assert!((first_angle + 60.0).abs() < 1.0, "{tool}: first preview: {first_angle}°");
+        let last = at(103.0);
+        s.pointer(&PointerEvent::new(PointerKind::Drag, last.x, last.y).with_mods(shift), view).unwrap();
+        let preview_angle = live_polygon_angle(&s, id);
+        assert!((preview_angle + 120.0).abs() < 1.0, "{tool}: second preview keeps the 60° step: {preview_angle}°");
+        s.pointer(&PointerEvent::new(PointerKind::Up, last.x, last.y).with_mods(shift), view).unwrap();
+        let committed = live_polygon_angle(&s, id);
+        assert!((committed + 120.0).abs() < 1.0, "{tool}: committed angle: {committed}°");
+    }
 }
 
 /// Presses, drags and lets go with the current tool along `pts`, holding `mods`.
