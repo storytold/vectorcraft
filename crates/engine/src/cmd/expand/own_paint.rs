@@ -198,7 +198,12 @@ fn without_kept(ids: &[NodeId], replaced: &[NodeId], kept: &HashSet<NodeId>) -> 
 /// have to stay. Only the ones that draw other shapes as a group ([`changes_shapes`]) count.
 pub(in crate::cmd) fn before_expanding(d: &mut Document, ids: &[NodeId]) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
     let changed: Vec<NodeId> = ids.iter().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect();
-    let kept = before_leaving(d, &changed, max_generated())?;
+    before_changing(d, ids, &changed)
+}
+
+/// [`before_expanding`] for any objects `ids`, of which the command gives those in `changed` other shapes.
+pub(in crate::cmd) fn before_changing(d: &mut Document, ids: &[NodeId], changed: &[NodeId]) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+    let kept = before_leaving(d, changed, max_generated())?;
     without_kept(ids, ids, &kept)
 }
 

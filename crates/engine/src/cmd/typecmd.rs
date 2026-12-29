@@ -12,8 +12,10 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition, RubySpan,
     TextObject,
 };
+use vectorcraft_flatten::own_paint::{PaintScope, outlines_add_shapes};
 
 use super::edit::selected_roots;
+use super::expand::{LEFT_AS_THEY_ARE, before_changing, report_left_because};
 use super::flatten::Clips;
 use super::oncanvas::{holding, on_canvas, stored_offset};
 use super::pathops::{drop_copied_attributes, length_given, number_given, shape_node, stand_in_once, with_trim_param};
@@ -50,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of the letters of its runs, without its bars, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, without its bars; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout (refused, left editable, when the live object makes too many objects); type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art; type that a Repeater fills becomes one path of its letters in place, with its id and the paint of its first character that has an outline; if that text has visible geometry effects, expand them first when the text is in perspective or the conversion would omit paint or parts → {ids, warning?: a stroke outline was too complex to trim, outlines lost the type's text wrap options because wrapping text around them would take too much work, or text that a Repeater fills lost other paint or parts, joined by \"; \", warningDetails?: with lost options, paint or parts, the same warnings as separate strings}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of the letters of its runs, without its bars, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, without its bars; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout (refused, left editable, when the live object makes too many objects); type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art; type that a Repeater fills becomes one path of its letters in place, with its id and the paint of its first character that has an outline; if that text has visible geometry effects, expand them first when the text is in perspective or the conversion would omit paint or parts. Where the outlines hold more than the letters (frame paint, the strokes of unevenly scaled type, color glyphs), the own fills and strokes of a group or layer around the type become paths among its members first; where they can't, the type stays, and the command fails when no other type is outlined → {ids, leftLive?: [the type that stays for that], warning?: a stroke outline was too complex to trim, type stayed for the paint of a group around it, outlines lost the type's text wrap options because wrapping text around them would take too much work, or text that a Repeater fills lost other paint or parts, joined by \"; \", warningDetails?: with type left, or lost options, paint or parts, the same warnings as separate strings}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -603,14 +605,18 @@ fn create_outlines_enabled(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let roots = selected_roots(s).map_err(|err| err.to_string())?;
     let st = s.doc().map_err(|err| err.to_string())?;
-    outline_texts(&st.doc, &roots).map(drop).map_err(|err| err.to_string())
+    outline_texts(&st.doc, &roots, &HashSet::new()).map(drop).map_err(|err| err.to_string())
 }
 
-/// The text Create Outlines can convert. One incompatible frame blocks the whole selection.
-fn outline_texts(d: &Document, roots: &[NodeId]) -> Result<Vec<NodeId>> {
-    let texts = text_ids(d, roots);
+const NO_TEXT_TO_OUTLINE: &str = "Create Outlines: select text objects";
+
+/// The text Create Outlines can convert, without the type in `kept`. One incompatible frame blocks the whole
+/// selection.
+fn outline_texts(d: &Document, roots: &[NodeId], kept: &HashSet<NodeId>) -> Result<Vec<NodeId>> {
+    let mut texts = text_ids(d, roots);
+    texts.retain(|id| !kept.contains(id));
     if texts.is_empty() {
-        return Err(EngineError::Other("Create Outlines: select text objects".into()));
+        return Err(EngineError::Other(NO_TEXT_TO_OUTLINE.into()));
     }
     if texts.iter().any(|id| {
         d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
@@ -977,19 +983,49 @@ fn bake_random_transforms(d: &mut Document, n: &mut Node) -> Result<()> {
 }
 
 fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
-    with_trim_param(s, p, "type.createOutlines", create_text_outlines)
+    with_trim_param(s, p, "type.createOutlines", |s| create_text_outlines(s, &HashSet::new(), &mut vec![]))
 }
 
-/// Outline the selected type and any glyph strokes that require filled paths.
-fn create_text_outlines(s: &mut Session) -> Result<Value> {
+/// `type.createOutlines` for a step of Expand, except for the type in `kept`. `left` gets the type that
+/// stays because the own paint of a group around it does, also with an error.
+pub(super) fn create_outlines_leaving(s: &mut Session, kept: &HashSet<NodeId>, left: &mut Vec<NodeId>) -> Result<Value> {
+    with_trim_param(s, &json!({}), "type.createOutlines", |s| create_text_outlines(s, kept, left))
+}
+
+/// Outline the selected type and any glyph strokes that require filled paths. `kept` and `left` as for
+/// [`create_outlines_leaving`].
+fn create_text_outlines(s: &mut Session, kept: &HashSet<NodeId>, left: &mut Vec<NodeId>) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let texts = outline_texts(&s.doc()?.doc, &roots)?;
-    outline_selected_texts(s, roots, texts)
+    let texts = outline_texts(&s.doc()?.doc, &roots, kept)?;
+    outline_selected_texts(s, roots, texts, left)
+}
+
+/// The type of `texts` to outline: all but the type whose outlines the own fills and strokes of a group around
+/// it would paint in other shapes than the type ([`outlines_add_shapes`]) and which can't become paths
+/// first ([`before_changing`]). `left` gets that type: all of `texts` when it fails with
+/// [`LEFT_AS_THEY_ARE`].
+fn keep_painted_look(d: &mut Document, texts: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<Vec<NodeId>> {
+    let adds = |n: &Node| {
+        let graphics = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()));
+        // Effects on the plane make art of the inline graphics ([`outlines_on_plane`]).
+        (graphics && bends_inline_graphics(n) && outline_on_plane(&mut n.clone())) || outlines_add_shapes(n)
+    };
+    let changes = |id: &NodeId| PaintScope::of(d, *id).is_painted() && !d.stored_in_clipping_path(*id) && d.node(*id).is_some_and(adds);
+    let changed: Vec<NodeId> = texts.iter().copied().filter(changes).collect();
+    if changed.is_empty() {
+        return Ok(texts);
+    }
+    let split = before_changing(d, &texts, &changed);
+    *left = texts;
+    let (texts, stay) = split?;
+    *left = stay;
+    Ok(texts)
 }
 
 /// Outline projected type with visible object geometry effects before Expand Appearance can bake it.
-/// Expand Appearance bakes the region of type in a clipping path itself.
-pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
+/// Expand Appearance bakes the region of type in a clipping path itself, and the type that Create Outlines
+/// leaves for the paint of a group around it.
+pub(super) fn outline_plane_effects(s: &mut Session) -> Result<()> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
     let texts: Vec<_> = text_ids(d, &roots)
@@ -1003,9 +1039,12 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
         })
         .collect();
     if texts.is_empty() {
-        return Ok(json!({"ids": []}));
+        return Ok(());
     }
-    outline_selected_texts(s, roots, texts)
+    match outline_selected_texts(s, roots, texts, &mut vec![]) {
+        Err(EngineError::Other(message)) if message == LEFT_AS_THEY_ARE => Ok(()),
+        outlined => outlined.map(drop),
+    }
 }
 
 /// Whether the first ancestor with visible geometry effects reshapes the type's run paths.
@@ -1306,12 +1345,14 @@ fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_p
 }
 
 /// Outline the text in the selected roots and report any omitted parts, paint, or wrap options.
-fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
-    let ((ids, boundary_parts_dropped), wrap_dropped) = with_dropped(|| outline_in_one_step(s, roots, texts))?;
+/// `left` as for [`create_outlines_leaving`].
+fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<Value> {
+    let ((ids, boundary_parts_dropped), wrap_dropped) = with_dropped(|| outline_in_one_step(s, roots, texts, left))?;
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     if boundary_parts_dropped {
         append_warning(&mut reply, REPEATER_OUTLINE_OMISSIONS);
     }
+    report_left_because(&mut reply, left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
@@ -1357,13 +1398,15 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
 }
 
 /// Outline text in one undo step and keep other roots selected.
-/// Return the outline IDs and whether any Repeater boundary paint or parts were omitted.
-fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<(Vec<NodeId>, bool)> {
+/// Return the outline IDs and whether any Repeater boundary paint or parts were omitted. `left` as for
+/// [`create_outlines_leaving`].
+fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<(Vec<NodeId>, bool)> {
     s.edit("Create Outlines", |d, sel| {
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
         let ended = super::dimension::end_links(d, &roots);
+        let texts = keep_painted_look(d, texts, left)?;
         let threaded = super::threads::frames(d);
         // The type that a Repeater fills becomes its outlines in place, and stays selected.
         let (mut out, mut boundary_parts_dropped, mut others) = (vec![], false, vec![]);

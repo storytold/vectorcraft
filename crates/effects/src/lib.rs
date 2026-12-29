@@ -139,7 +139,7 @@ pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
-pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file, plain_transforms};
+pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_as_objects, place_from_file, plain_transforms};
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{
@@ -158,7 +158,7 @@ pub use reshape::{
     copies_carry_raster, cuts_to_stroke, drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels,
     geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry,
     has_painted_effects, has_painted_stroke_effect, has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options,
-    has_type_row_raster, image_paint, instance_as_art, instance_as_drawn, item_image_group, needs_outline, outer_effects, outline_art,
+    has_type_row_raster, image_paint, instance_as_art, instance_as_drawn, is_similarity, item_image_group, needs_outline, outer_effects, outline_art,
     outline_art_with_complete_inlines, outline_text, outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics,
     outline_text_with_inlines, outline_text_with_instances, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group,
     places_art_images, places_item_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked, reshape_type_rows_as,

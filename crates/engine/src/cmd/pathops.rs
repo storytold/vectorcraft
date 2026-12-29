@@ -15,6 +15,7 @@ use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
+use vectorcraft_flatten::expand::only_shapes;
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 use vectorcraft_flatten::outline::each_leaf;
@@ -153,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off). The own fills and strokes of a group or layer around a stroked path become paths among its members, so they do not paint the outline, and in a selected group these paths are outlined too; where they can't (such as under an effect that reshapes the members), the path keeps its strokes, and the command fails when nothing else is outlined → {ids, leftLive?: [the paths that keep their strokes for that], warning?: a stroke outline was too complex to trim, paths kept their strokes for the paint of a group around them, or an outline lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: with paths left or lost options, the same warnings as separate strings}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off). The own fills and strokes of a group or layer around a stroked path become paths among its members, so they do not paint the outline, and in a selected group these paths are outlined too; where they can't (such as under an effect that reshapes the members), the path keeps its strokes, and the command fails when nothing else is outlined. A path in a compound shape keeps its strokes: the compound shape does not draw them, and an outline would change its area → {ids, leftLive?: [the paths that keep their strokes for that], warning?: a stroke outline was too complex to trim, paths kept their strokes for the paint of a group around them, or an outline lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: with paths left or lost options, the same warnings as separate strings}",
             has_selection,
             outline_stroke
         ),
@@ -2783,7 +2784,8 @@ fn may_paint_butt_stroke(n: &Node) -> bool {
 }
 
 /// Does Outline Stroke have a stroke to turn into art under `n`, outside the dimension subtrees
-/// the command will keep? Guides, clipping paths and type are not outlined.
+/// the command will keep? Guides, clipping paths, type and the members of a compound shape, which draws
+/// its area and none of their strokes, are not outlined.
 fn has_outlinable_stroke(n: &Node, kept: &[NodeId]) -> bool {
     if kept.contains(&n.id) {
         return false;
@@ -2806,7 +2808,9 @@ fn has_outlinable_stroke(n: &Node, kept: &[NodeId]) -> bool {
                         || *geometry)
             })
         }
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| has_outlinable_stroke(c, kept)),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            !n.is_compound_shape() && children.iter().any(|c| has_outlinable_stroke(c, kept))
+        }
         _ => false,
     }
 }
@@ -2817,7 +2821,7 @@ fn has_outlinable_stroke(n: &Node, kept: &[NodeId]) -> bool {
 pub fn can_outline_stroke(st: &crate::DocState) -> bool {
     let roots = selection_roots(st);
     let kept = super::dimension::with_their_art(&st.doc, &roots);
-    roots.into_iter().filter_map(|id| st.doc.node(id)).any(|n| has_outlinable_stroke(n, &kept))
+    roots.into_iter().filter_map(|id| st.doc.node(id)).any(|n| has_outlinable_stroke(n, &kept) && !only_shapes(&st.doc, n))
 }
 
 /// The error reported when a stroked path's geometry effect could not be applied in full.
@@ -2835,7 +2839,8 @@ pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
 pub(crate) type StaysStroked<'a> = &'a mut dyn FnMut(&Document, &Node) -> bool;
 
 /// Outline the strokes of every path under `root` in place: → (the id now standing for `root`,
-/// how many paths changed). A path that `stays` picks keeps its strokes.
+/// how many paths changed). A path that `stays` picks keeps its strokes, and so does one in a compound
+/// shape, whose area has the path's shape and would have the outline's ([`only_shapes`]).
 /// Fails when a stroke is too complex to outline or a stroked path's geometry effect could not be
 /// applied in full. On error, earlier replacements stay in place. Call this inside an edit that
 /// rolls back.
@@ -2846,7 +2851,7 @@ pub(crate) fn outline_strokes_under(
     stays: StaysStroked,
 ) -> Result<(NodeId, usize)> {
     replace_leaves(d, root, |d, l| {
-        if matches!(l.kind, NodeKind::Text(_)) || stays(d, l) {
+        if matches!(l.kind, NodeKind::Text(_)) || only_shapes(d, l) || stays(d, l) {
             return Ok(None);
         }
         vectorcraft_render::effects::try_whole_effects(|| try_outline_strokes(d, brushes, l))

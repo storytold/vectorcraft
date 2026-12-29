@@ -27,8 +27,8 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
 pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 use vectorcraft_flatten::expand::{
-    drop_live, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill, placing_images,
-    unexpanded_copy, with_path,
+    drop_live_except, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill,
+    placing_images, unexpanded_copy, with_path,
 };
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
@@ -43,7 +43,7 @@ use super::effectcmd::{
     EFFECT_INCOMPLETE, EFFECTS_LEFT, EffectObjects, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
 };
 use super::intertwine::Arrivals;
-use super::menucmds::{run_raw, squash};
+use super::menucmds::squash;
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
 use super::place::document::Passes;
@@ -51,7 +51,7 @@ use super::textwrap_results::{WRAPS_DROPPED, append_warning, note_dropped, warn_
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
 use own_paint::{Kept, Step};
-pub(super) use own_paint::{LEFT_AS_THEY_ARE, before_breaking, before_expanding, report_left_because};
+pub(super) use own_paint::{LEFT_AS_THEY_ARE, before_breaking, before_changing, before_expanding, report_left_because};
 pub(super) use vectorcraft_flatten::own_paint::{PaintScope, before_steps};
 use vectorcraft_flatten::own_paint::{holds_live_effect, is_clipped_repeater, paints_members};
 use vectorcraft_render::effects::PlacedImage;
@@ -322,13 +322,13 @@ impl Expandable {
                 NodeKind::Text(t) if own_stroke || own_pattern || own_gradient => text_whole_outline(t),
                 _ => None,
             };
+            if inside || members.contains(&c.id) {
+                return;
+            }
             e.stroke |= match &c.kind {
                 NodeKind::Text(t) => (own_stroke && whole.is_some()) || t.runs.iter().any(|r| r.style.has_stroke()),
                 _ => shape && own_stroke,
             };
-            if inside || members.contains(&c.id) {
-                return;
-            }
             // Expand Appearance makes a path with the shape's own fills of a compound shape with effects.
             if c.is_compound_shape() && c.appearance.effects.iter().any(|e| e.visible) {
                 e.gradient = e.gradient || (own_gradient && compound_gradient_expands(d, c));
@@ -1011,37 +1011,13 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         // (#3089), a group's own as stroked paths among its members, which Stroke outlines below.
         e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
     }
-    if object && e.envelope {
-        let roots = selected_roots(s)?;
-        let result = s.edit("Expand", |d, _| {
-            for r in &roots {
-                super::live::expand_envelopes_under(d, *r)?;
-            }
-            Ok(())
-        });
-        // Expand Appearance's error for the same reason names the step that stopped first.
-        let same_reason = match (&appearance, &result) {
-            (AppearanceExpansion::Skipped { warning, .. }, Err(EngineError::Other(message))) => {
-                (*warning == STROKES_LEFT && message == super::live::ENVELOPE_STROKE_TOO_COMPLEX)
-                    || (*warning == EFFECTS_LEFT && message == super::live::ENVELOPE_EFFECT_INCOMPLETE)
-            }
-            _ => false,
-        };
-        if same_reason {
-            return Err(appearance.no_change_error(false));
-        }
-        result?;
+    // The envelopes, type and stroked paths that stay because the paint of a group around them does.
+    let (mut left_envelopes, mut left_type) = (vec![], vec![]);
+    if object && e.envelope && !expand_selected_envelopes(s, &appearance, &mut e, &mut left_envelopes)? {
+        return Err(appearance.no_change_error(false));
     }
     if object && e.live {
-        let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| {
-            for r in &roots {
-                if let Some(n) = d.node_mut(*r) {
-                    drop_live(n);
-                }
-            }
-            Ok(())
-        })?;
+        drop_selected_live(s, &left_envelopes)?;
     }
     // Gradient meshes, those in the art the steps above made included. The meshes Fill's Gradient
     // Mesh choice makes below stay meshes. More pieces than `mesh_budget` allows fail Expand as a
@@ -1056,12 +1032,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
             })?;
         }
     }
-    if object
-        && e.text
-        && let Err(error) = run_raw(s, "type.createOutlines", &json!({}))
-        && super::typecmd::is_incomplete_outline_refusal(&error)
-    {
-        return Err(error);
+    if object && e.text {
+        outline_selected_type(s, &mut e, &left_envelopes, &mut left_type)?;
     }
     let mut left_stroked = vec![];
     if stroke
@@ -1091,6 +1063,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     }
     let fills_left = fill_effects.left;
     let mut left_live = stays.left(s)?;
+    left_live.append(&mut left_envelopes);
+    left_live.append(&mut left_type);
     left_live.append(&mut left_stroked);
     if s.doc()?.revision == rev0 {
         return Err(own_paint::no_change_error(appearance.no_change_error(fills_left), &left_live));
@@ -1137,6 +1111,63 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     }
     own_paint::report_left(&mut reply, &left_live);
     Ok(reply)
+}
+
+/// Expand the envelopes in the selection. `e`, what the selection holds, follows, as the paint of the groups
+/// around them can become paths; `left` gets those that stay for that paint. Returns `false` when the step
+/// stops for the reason that `appearance`, the step before it, gives: that error names the first step that
+/// stopped.
+fn expand_selected_envelopes(s: &mut Session, appearance: &AppearanceExpansion, e: &mut Expandable, left: &mut Vec<NodeId>) -> Result<bool> {
+    let roots = selected_roots(s)?;
+    let mut stay = vec![];
+    let result = s.edit("Expand", |d, _| super::live::expand_envelopes_under(d, &roots, &mut stay));
+    if let (AppearanceExpansion::Skipped { warning, .. }, Err(EngineError::Other(message))) = (appearance, &result)
+        && ((*warning == STROKES_LEFT && message == super::live::ENVELOPE_STROKE_TOO_COMPLEX)
+            || (*warning == EFFECTS_LEFT && message == super::live::ENVELOPE_EFFECT_INCOMPLETE))
+    {
+        return Ok(false);
+    }
+    // When all of them stay, the edit is undone.
+    if !matches!(&result, Err(EngineError::Other(message)) if message == LEFT_AS_THEY_ARE) {
+        result?;
+        *e = Expandable::of(&s.doc()?.doc, &roots);
+    }
+    left.append(&mut stay);
+    Ok(true)
+}
+
+/// Make the live shapes, flares and generated art in the selection plain art, except those in `envelopes`,
+/// which stay with their contents.
+fn drop_selected_live(s: &mut Session, envelopes: &[NodeId]) -> Result<()> {
+    let roots = selected_roots(s)?;
+    let stays: HashSet<NodeId> = envelopes.iter().copied().collect();
+    let dropped = s.edit("Expand", |d, _| {
+        let mut changed = false;
+        for r in &roots {
+            if let Some(n) = d.node_mut(*r) {
+                changed |= drop_live_except(n, &stays);
+            }
+        }
+        if changed { Ok(()) } else { Err(EngineError::Other(LEFT_AS_THEY_ARE.into())) }
+    });
+    match dropped {
+        Err(EngineError::Other(message)) if message == LEFT_AS_THEY_ARE => Ok(()),
+        dropped => dropped,
+    }
+}
+
+/// Outline the type in the selection, as Create Outlines does, except that in `envelopes`, which stay with
+/// their contents. `e` follows, as the paint of the groups around the type can become paths with strokes;
+/// `left` gets the type that stays for that paint.
+fn outline_selected_type(s: &mut Session, e: &mut Expandable, envelopes: &[NodeId], left: &mut Vec<NodeId>) -> Result<()> {
+    let d = &s.doc()?.doc;
+    let kept: HashSet<NodeId> = envelopes.iter().filter_map(|id| d.node(*id)).flat_map(|n| ids_in(n, |_| true)).collect();
+    match super::typecmd::create_outlines_leaving(s, &kept, left) {
+        Err(error) if super::typecmd::is_incomplete_outline_refusal(&error) => return Err(error),
+        Ok(_) if !e.stroke => e.stroke = Expandable::of(&s.doc()?.doc, &selected_roots(s)?).stroke,
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The warning for paths that kept their gradient and pattern fills because a geometry effect could

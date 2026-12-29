@@ -66,6 +66,30 @@ fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
     assert!(crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0)).is_none());
 }
 
+/// Hidden effects stay on the objects that placed art becomes, also where the visible one becomes art, and
+/// follow the stretch as visible ones do.
+#[test]
+fn placed_objects_keep_and_scale_their_hidden_effects() {
+    use vectorcraft_doc::{Document, Scaling, pattern::place_art};
+
+    let hidden = |id: &str, params| Effect { visible: false, ..fx(id, params) };
+    let mut turned = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
+    turned.appearance.effects.extend([transform(json!({"rotate": 45})), hidden("path.offsetPath", json!({"offset": 4}))]);
+    let mut moved = Node::path(NodeId(32), triangle(30.0), Appearance::default_art());
+    moved.appearance.effects.push(hidden("distort.transform", json!({"moveH": 10})));
+    let mut art = Node::group(NodeId(30), vec![Arc::new(turned), Arc::new(moved)]);
+    let xf = Affine::scale_non_uniform(4.0, 1.0);
+    let evaluated = crate::place_as_objects(&mut art, &Document::new(120.0, 100.0), xf, |n, scale| {
+        place_art(n, xf, Scaling { strokes: true, effects: Some(scale), ..Default::default() });
+    });
+    assert!(evaluated, "the turned triangle is the art of its effect");
+    let effects = art.children().unwrap().iter().map(|c| c.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect::<Vec<_>>());
+    assert_eq!(effects.collect::<Vec<_>>(), [[("path.offsetPath", false)], [("distort.transform", false)]]);
+    let param = |child: usize, key: &str| art.children().unwrap()[child].appearance.effects[0].params[key].as_f64().unwrap();
+    assert!((param(0, "offset") - 8.0).abs() < 1e-6, "the mean of the two scales is 2");
+    assert!((param(1, "moveH") - 40.0).abs() < 1e-6, "the move follows the horizontal scale");
+}
+
 /// Under reflections and quarter turns a Transform effect does to the placed art what it does to
 /// the art of the file, about each reference point.
 #[test]

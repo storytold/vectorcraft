@@ -15754,16 +15754,23 @@ or live object in it. Expand then makes paths of them among the members first. W
 selected or its effects reshape its members, those objects stay live: `leftLive` lists their IDs and `warning` gives the
 reason, which is the error when nothing else changes (VectorCraft's own rule).
 The commands that replace chosen objects do the same for each group or layer around one, selected or not:
-`symbol.breakLink`, `links.embed` for placed documents, `object.blend.expand`, `object.repeat.expand`, and
-`object.path.outlineStroke` and Expand's `stroke` for paths with strokes. The fills and strokes can't become paths when an
+`symbol.breakLink`, `links.embed` for placed documents, `object.blend.expand`, `object.repeat.expand`,
+`object.envelope.expand` and Expand for envelopes whose group has other shapes than the envelope (the outlines of strokes, or
+the art of symbol instances), `type.createOutlines` and Expand for type whose outlines have more than its letters (a
+painted frame, the character strokes of unevenly scaled type, the art of color glyphs, or of inline graphics that effects
+bend on a perspective plane), and `object.path.outlineStroke` and Expand's `stroke` for paths with strokes. The fills and strokes can't become paths when an
 effect reshapes the members of the group, when one of them has a Transform effect with random values, in a graph,
 Shaper or plug-in group, in a blend, in a dynamic symbol being edited while its instances have appearance changes, or when
 the paths would be more objects than a command can make. The objects then stay as they are: `leftLive` lists their IDs
 and `warning` (`warnings` of `links.embed`) gives the reason, which is the error when nothing else changes. In the stored art
 of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.embed` in stored art such as a symbol's,
-and `object.flattenTransparency` where it outlines strokes or takes objects apart, make the paths too, but replace the
+and `object.flattenTransparency` where it outlines strokes or type or takes objects apart, make the paths too, but replace the
 objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
 Hidden effects of the group stay on it, hidden.
+Paint that reaches only objects that stay is left as it is. Type and live shapes in an envelope that stays are left
+editable; Expand still expands the blends, repeats, symbol instances and effects in it, which it does first.
+A path in a compound shape keeps its strokes in `object.path.outlineStroke`, `object.expand` and
+`object.flattenTransparency`: the compound shape does not draw them, and an outline would change its area.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -22250,6 +22257,12 @@ uses. A design that differs from the document's of that name gets a free name (`
 does one whose name a graph of the document gives for a design that the document does not hold. A graph that names a
 design its file does not hold keeps its marks as they are drawn, and drops the name when the document has a design under
 it.
+
+In the copy's art outside its symbols, the Transform, Twist and raster effects follow a placement that turns the art or
+scales its width and height by different amounts, as the placed file shows them. When a path's Transform, warp, Tweak or
+Free Distort effect can't follow the placement, the path becomes the art that the effect makes. Stroke widths and the
+distances of the other effects take the mean scale there too. A move over 10,000,000 pt on either axis is shortened to
+that limit.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with

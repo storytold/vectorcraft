@@ -28,7 +28,8 @@ fn editable_art(d: &mut Document, src: &mut Document, mut nodes: Vec<Node>, clip
     if let Some(r) = clip {
         children.insert(0, Arc::new(crate::placed::clip_path(d.alloc_id(), r)));
     }
-    let art = vectorcraft_engine_art::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m);
+    let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+    let art = vectorcraft_engine_art::placed_as_objects(d, art, m);
     Ok(EditableArt { art, renamed })
 }
 

@@ -41,7 +41,7 @@ use super::{
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
     node_path, planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
-use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes};
+use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes, outlines_add_shapes};
 use crate::spots::{self, FlattenedSpots};
 use crate::wraps::{carry_wrap, holds_objects, is_wrap_object, on_copy, pieces_keep, shared_by_wrap_objects, wrapped_units};
 
@@ -1519,6 +1519,8 @@ struct At {
     shown: bool,
     /// Only groups and layers hold the node.
     leaf: bool,
+    /// The node is in a compound shape, which draws no stroke of its members.
+    compound: bool,
     /// The type or leaf shape holding the node that a step replaces.
     holder: Option<NodeId>,
     /// The outer Repeat holding this node, when one is part of the kept object.
@@ -1548,7 +1550,8 @@ impl Kept {
             live: vec![],
         };
         if let Some(n) = d.node(root) {
-            k.visit(d, n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false, file: None }, files);
+            let compound = crate::expand::only_shapes(d, n);
+            k.visit(d, n, o, At { shown: true, leaf: true, compound, holder: None, repeat: None, clipping: false, file: None }, files);
         }
         k.only_overprints = !k.changes && !k.overprinted.is_empty();
         k.changes |= k.only_overprints;
@@ -1654,9 +1657,9 @@ impl Kept {
             }
             self = Self::of(d, self.id, o, files);
         }
+        let _fonts = lend_opened_fonts(d, files);
         let painted = self.painted_outlines(d, o);
         if !painted.is_empty() {
-            let _fonts = lend_opened_fonts(d, files);
             applied.painted_over |= !before_targets(d, &painted, vectorcraft_doc::live::max_generated())?.is_empty();
             // The strokes of the groups are paths to outline now.
             self = Self::of(d, self.id, o, files);
@@ -1666,8 +1669,8 @@ impl Kept {
     }
 
     /// The shapes and type that the options give other shapes, in a group or layer that paints those with its
-    /// own fills or strokes: the ones whose strokes become outlines, and type with inline graphics, which
-    /// become art.
+    /// own fills or strokes: the ones whose strokes become outlines, type with inline graphics, which
+    /// become art, and type whose outlines have more than its letters ([`outlines_add_shapes`]).
     fn painted_outlines(&self, d: &Document, o: &FlattenOptions) -> Vec<NodeId> {
         let strokes = o.strokes_to_outlines;
         let changes = |step: &Step| match *step {
@@ -1675,13 +1678,15 @@ impl Kept {
                 let NodeKind::Text(t) = &n.kind else { return false };
                 t.runs.iter().any(|r| r.inline.is_some() || (strokes && leaf && r.style.has_stroke()))
                     || (strokes && leaf && (paints_stroke(&n.appearance) || t.type_path_appearance().is_some_and(paints_stroke)))
+                    || outlines_add_shapes(n)
             }),
             Step::Leaf(id) => strokes && d.node(id).is_some_and(stroked),
         };
-        let ids = self.steps.iter().filter(|step| changes(step)).map(|step| match *step {
+        let id_of = |step: &Step| match *step {
             Step::Text { id, .. } | Step::Leaf(id) => id,
-        });
-        ids.filter(|id| PaintScope::of(d, *id).is_painted()).collect()
+        };
+        // Finding what the outlines of type have lays it out, so only the painted type is looked at.
+        self.steps.iter().filter(|step| PaintScope::of(d, id_of(step)).is_painted() && changes(step)).map(id_of).collect()
     }
 
     /// Note placed document `n`, or symbol instance `n` in the art of an opened file, when what it
@@ -1700,13 +1705,14 @@ impl Kept {
             return;
         }
         self.unread = self.unread.saturating_add(holds.unread);
-        let live_strokes = at.leaf && holds.live_strokes || o.text_to_outlines && holds.live_strokes_with_text;
+        let stroked = at.leaf && !at.compound;
+        let live_strokes = stroked && holds.live_strokes || o.text_to_outlines && holds.live_strokes_with_text;
         let live = LiveArt { id: n.id, text: o.text_to_outlines && holds.live_text, strokes: o.strokes_to_outlines && live_strokes };
         if shown && (live.text || live.strokes) {
             self.live.push(live);
         }
         let text = o.text_to_outlines && holds.text;
-        let strokes = o.strokes_to_outlines && at.leaf && holds.strokes;
+        let strokes = o.strokes_to_outlines && stroked && holds.strokes;
         if !text && !strokes {
             return;
         }
@@ -1747,7 +1753,7 @@ impl Kept {
                 if shown {
                     self.shown_text.push(n.id);
                 }
-                self.steps.push(Step::Text { id: n.id, leaf: at.leaf });
+                self.steps.push(Step::Text { id: n.id, leaf: at.leaf && !at.compound });
                 self.changes_repeat_source |= !clipping;
                 if let Some(repeat) = repeat
                     && self.outline_repeats.last() != Some(&repeat)
@@ -1757,14 +1763,14 @@ impl Kept {
                 holder = Some(n.id);
             }
         } else {
-            if o.strokes_to_outlines && stroked(n) {
+            let strokes = o.strokes_to_outlines && !at.compound;
+            if strokes && stroked(n) {
                 self.changes = true;
                 if shown {
                     self.shown_strokes.push(n.id);
                 }
             }
-            if o.strokes_to_outlines && at.leaf && matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
-            {
+            if strokes && at.leaf && matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) {
                 self.steps.push(Step::Leaf(n.id));
                 holder = Some(n.id);
             }
@@ -1783,6 +1789,7 @@ impl Kept {
         let inside = At {
             shown: shown && !matches!(n.kind, NodeKind::Compound { .. }),
             leaf: at.leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
+            compound: at.compound || n.is_compound_shape(),
             holder,
             repeat,
             clipping,
