@@ -69,8 +69,9 @@ pub const MAX_DATA_URL_BYTES: u64 = 512 << 20;
 
 /// Most bytes for the files that an imported SVG's filters link to: the bytes read, whether or not a
 /// filter can hold the file, the data URLs written into the filters in use, once for each `<feImage>`
-/// that links to the file, and those in the objects' effects, once for each object that has the filter.
-const MAX_FILTER_FILES: usize = 64 << 20;
+/// that links to the file, and those in the objects' effects, once for each object that has the filter
+/// ([`super::filter_budget`]).
+pub(in crate::import) const MAX_FILTER_FILES: usize = 64 << 20;
 
 /// How many times the bytes of a file that a filter links to are in memory while its data URL is made: the bytes,
 /// and three texts a third longer ([`FilterFile::data_url`]).
@@ -95,8 +96,8 @@ pub(in crate::import) const LINKED_FROM_FILTER: &str = "images linked from filte
 const DATA_URL_KEY: &str = "vectorcraft-data-url-";
 
 /// The data URL written for a link of an `<feImage>` that its other link wins over, so that the filter
-/// holds no link to a file.
-const NO_IMAGE: &str = "data:image/png,";
+/// holds no link to a file, and for the images in art copied from another file that nothing draws.
+pub(in crate::import) const NO_IMAGE: &str = "data:image/png,";
 
 /// The files an SVG's images link to.
 #[derive(Default)]
@@ -170,12 +171,6 @@ pub(in crate::import) struct Files {
     linked_from_filter: AtomicBool,
     /// The bytes of the data URLs of files that the filters in use hold so far, each filter's its own.
     held_by_filters: AtomicUsize,
-    /// The bytes of them that the effects of the objects made so far hold, each object's its own.
-    held_by_objects: AtomicUsize,
-    /// Is the art being made only for a comparison ([`Files::replace_comparison_budget`])?
-    comparing_objects: AtomicBool,
-    /// The bytes of them that the effects of that art hold so far.
-    held_by_comparison: AtomicUsize,
     /// The largest count of `<use>`s that link to art outside each SVG.
     outside: Mutex<HashMap<Holder, usize>>,
     /// What usvg makes of the SVG and of the SVG images read so far, all together ([`budget`]):
@@ -1382,40 +1377,6 @@ impl Files {
             DataUrl::File { name, .. } => self.fits(&self.held_by_filters, href.len()).then(|| (href.clone(), Some(name.clone()))),
             _ => Some((href.clone(), None)),
         }
-    }
-
-    /// Does an object whose effects hold `length` bytes of the data URLs of files fit in what the
-    /// objects may hold together ([`MAX_FILTER_FILES`])? They count for each object. Noted when not.
-    pub(in crate::import) fn fits_object(&self, length: usize) -> bool {
-        self.fits(self.object_budget(), length)
-    }
-
-    /// Does any filter that is used hold a file it links to?
-    pub(in crate::import) fn held_by_filters(&self) -> bool {
-        self.held_by_filters.load(Ordering::Relaxed) > 0
-    }
-
-    /// The bytes that the objects' effects hold so far ([`Files::fits_object`]).
-    pub(in crate::import) fn held_by_objects(&self) -> usize {
-        self.object_budget().load(Ordering::Relaxed)
-    }
-
-    /// Changes [`Files::held_by_objects`] back to `held`.
-    pub(in crate::import) fn set_held_by_objects(&self, held: usize) {
-        self.object_budget().store(held, Ordering::Relaxed);
-    }
-
-    /// Counts what objects hold in a count of its own from here on, starting at `comparison`, for art made
-    /// only to be compared; with `None`, in the count of the document's art. Gives what to pass to go back.
-    pub(in crate::import) fn replace_comparison_budget(&self, comparison: Option<usize>) -> Option<usize> {
-        let previous = self.comparing_objects.swap(comparison.is_some(), Ordering::Relaxed);
-        let held = self.held_by_comparison.swap(comparison.unwrap_or_default(), Ordering::Relaxed);
-        previous.then_some(held)
-    }
-
-    /// The count that [`Files::replace_comparison_budget`] chose.
-    fn object_budget(&self) -> &AtomicUsize {
-        if self.comparing_objects.load(Ordering::Relaxed) { &self.held_by_comparison } else { &self.held_by_objects }
     }
 
     /// Adds `length` to `held` when that stays within [`MAX_FILTER_FILES`] for each chunk; otherwise notes
@@ -2998,8 +2959,8 @@ mod tests {
         // The files that filters hold.
         let fits = |free: u64| {
             let files = Files::default();
-            files.set_held_by_objects(MAX_FILTER_FILES);
-            let read = || (files.fits_object(1), files.left_out());
+            files.held_by_filters.store(MAX_FILTER_FILES, Ordering::Relaxed);
+            let read = || (files.fits(&files.held_by_filters, 1), files.left_out());
             chunks::with_at_least(2, || chunks::reading("<svg/>", || with_free(Some(free), None, read)))
         };
         assert_eq!(fits(u64::MAX), (true, vec![]));
@@ -3297,24 +3258,20 @@ mod tests {
         assert!(note.ends_with("c7.png and 2 more"), "{note}");
     }
 
-    /// The files that the filters in use hold, and the files that the objects hold, take at most
-    /// [`MAX_FILTER_FILES`] bytes each. One that would pass that is left out, noted.
+    /// The files that the filters in use hold take at most [`MAX_FILTER_FILES`] bytes. One that would pass
+    /// that is left out, noted.
     #[test]
-    fn files_held_by_filters_and_objects_share_a_limit() {
+    fn files_held_by_filters_share_a_limit() {
         let url = data("image/png", &png());
         let svg = doc(r#"<filter id="f"><feImage href="a.png"/><feImage href="a.png"/></filter>"#);
         let (_, files, _) = read_filters(&svg, &[("a.png", png())]);
         ask_for(&files, 0);
         ask_for(&files, 1);
         files.held_by_filters.store(MAX_FILTER_FILES - url.len(), Ordering::Relaxed);
-        assert_eq!(held_href(&files, 0), Some(url.clone()));
+        assert_eq!(held_href(&files, 0), Some(url));
         assert!(files.left_out().is_empty());
         assert_eq!(held_href(&files, 1), None);
         assert_eq!(files.left_out(), [LINKED_FROM_FILTER]);
-        files.set_held_by_objects(MAX_FILTER_FILES - url.len());
-        assert!(!files.fits_object(url.len() + 1));
-        assert!(files.fits_object(url.len()));
-        assert!(!files.fits_object(1));
     }
 
     /// The nested SVG images read, decoded or not, take at most [`MAX_NESTED_SVG_TEXT`] bytes of

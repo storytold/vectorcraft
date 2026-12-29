@@ -2,7 +2,7 @@
 //! type in the app's font of that name, sized and turned as the font matrix and the current
 //! transform say.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -1233,7 +1233,7 @@ impl Interp<'_> {
         let em = |x: f64| f1 * if vertical { Point::new(0.0, -x) } else { Point::new(x, 0.0) } - f1 * Point::ZERO;
         let inv = f1.inverse();
         let mut moves = Vec::with_capacity(codes.codes.len());
-        let mut appearances = Vec::new();
+        let mut appearances = KernAppearances::new();
         let kerned = matches!(spacing, Spacing::Kern(_)) && codes.codes.len() > 1;
         let mut k = 0;
         // What `kshow`'s procedure draws goes after the type.
@@ -1247,7 +1247,7 @@ impl Interp<'_> {
             k += n;
             let mut d = spacing.advance(i, i64::from(code), em(own));
             if kerned {
-                appearances.push(KernAppearance::capture(self)?);
+                appearances.capture(self)?;
             }
             d += self.kern(spacing, kern, i, pen + d)?;
             pen += d;
@@ -1268,11 +1268,12 @@ impl Interp<'_> {
         let mut painted = draw == Draw::Path || (!self.g.paint.is_none() && !self.g.null);
         // What the copy of its paint that each run of a type object has takes.
         let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
+        // How many text objects this adds to the art.
+        let mut pushed = 0;
         if across {
             // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
             let mut pen = at;
             let mut chars = text.chars();
-            let mut appearances = appearances.into_iter();
             for (i, ((d, ..), &(_, n))) in moves.iter().zip(&codes.codes).enumerate() {
                 let c: String = chars.by_ref().take(n).collect();
                 let mut place = |interp: &mut Self| -> Res<bool> {
@@ -1284,17 +1285,20 @@ impl Interp<'_> {
                     let (mut t, ..) = interp.set_text_in(&c, pen, vertical)?;
                     if draw == Draw::Path {
                         interp.type_path(&t)?;
-                    } else {
-                        if kept {
-                            super::file_fonts::mark(&mut t);
-                        }
-                        let bytes = paint_of_run(&t);
-                        interp.keep(bytes)?;
-                        if !interp.push_type(t, interp.g.shading.clone())? {
-                            interp.unalloc(bytes);
-                        }
+                        return Ok(true);
                     }
-                    Ok(true)
+                    if kept {
+                        super::file_fonts::mark(&mut t);
+                    }
+                    let bytes = paint_of_run(&t);
+                    interp.keep(bytes)?;
+                    let added = interp.push_type(t, interp.g.shading.clone())?;
+                    if added {
+                        pushed += 1;
+                    } else {
+                        interp.unalloc(bytes);
+                    }
+                    Ok(added)
                 };
                 let placed = match appearances.next() {
                     Some(appearance) => appearance.apply(self, place),
@@ -1322,7 +1326,6 @@ impl Interp<'_> {
                 (None, Some(t))
             };
             let mut chars = text.chars();
-            let mut pushed = 0;
             for stretch in stretches {
                 let part: String = chars.by_ref().take(stretch.chars).collect();
                 if part.trim().is_empty() {
@@ -1356,21 +1359,22 @@ impl Interp<'_> {
                     self.type_path(&t)?;
                     // The path has only the outlines of the type.
                     self.unalloc(kept_bytes);
+                    shown.push(stretch.codes);
                 } else {
                     if kept {
                         super::file_fonts::mark(&mut t);
                     }
                     if self.push_type(t, shading.clone())? {
                         pushed += 1;
+                        shown.push(stretch.codes);
                     } else {
                         self.unalloc(kept_bytes);
                     }
                 }
-                shown.push(stretch.codes);
             }
-            if let Some(after) = self.out.drawn.get_mut(start..) {
-                after.rotate_right(pushed);
-            }
+        }
+        if let Some(after) = self.out.drawn.get_mut(start..) {
+            after.rotate_right(pushed);
         }
         self.g.cur = Some(self.xf() * (at + total));
         Ok(painted)
@@ -1651,8 +1655,7 @@ impl KernAppearance {
     fn capture(interp: &mut Interp<'_>) -> Res<Self> {
         let copied = paint_bytes(&interp.g.paint) + std::mem::size_of_val(interp.g.clips.as_slice());
         interp.spend_bytes(copied)?;
-        // A growing Vec can have up to twice the space its elements occupy.
-        let live = Live::new(copied + 2 * std::mem::size_of::<Self>());
+        let live = Live::new(copied);
         interp.tick()?;
         Ok(Self {
             _live: live,
@@ -1677,6 +1680,41 @@ impl KernAppearance {
         std::mem::swap(&mut self.shading, &mut state.shading);
         std::mem::swap(&mut self.clips, &mut state.clips);
         std::mem::swap(&mut self.null, &mut state.null);
+    }
+}
+
+/// The states of the letters of a `kshow`, taken out first letter first.
+pub(super) struct KernAppearances {
+    states: VecDeque<KernAppearance>,
+    /// Counts the room of `states`, which stays whole when a state is taken out.
+    room: Live,
+}
+
+impl KernAppearances {
+    pub(super) fn new() -> Self {
+        Self { states: VecDeque::new(), room: Live::new(0) }
+    }
+
+    /// Keep the state that `interp` is in for the next letter.
+    pub(super) fn capture(&mut self, interp: &mut Interp<'_>) -> Res {
+        // Full, the room doubles. It counts before it is made: the capture checks the memory limit.
+        let more = if self.states.len() == self.states.capacity() { self.states.len().max(4) } else { 0 };
+        self.room.grow(more * std::mem::size_of::<KernAppearance>());
+        let state = KernAppearance::capture(interp)?;
+        self.states.reserve_exact(more);
+        self.states.push_back(state);
+        Ok(())
+    }
+
+    /// Take out the state of the next letter.
+    fn next(&mut self) -> Option<KernAppearance> {
+        self.states.pop_front()
+    }
+
+    /// Take out the states of all letters but keep their room → how many there were.
+    #[cfg(test)]
+    pub(super) fn take_all(&mut self) -> usize {
+        std::iter::from_fn(|| self.next()).count()
     }
 }
 
@@ -2379,7 +2417,13 @@ impl Interp<'_> {
         self.g.font = saved;
         // What was made before an error stays in the document.
         if r == Ok(true) || !shown.is_empty() {
-            self.note_drawn(named.drawn_unsure(&shown), draw);
+            let unsure = named.drawn_unsure(&shown);
+            if draw == Draw::Fill {
+                // Type shows, also when `kshow`'s procedure has since set a state that paints nothing.
+                self.out.warn_unsure(unsure);
+            } else {
+                self.note_drawn(unsure, draw);
+            }
         }
         r.map(drop)
     }

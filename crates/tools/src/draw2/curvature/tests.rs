@@ -13,6 +13,22 @@ fn curvature_tool_shows_its_cursor() {
     assert_eq!(CurvatureTool::default().cursor(&cx, Point::new(10.0, 10.0), Mods::default()), Cursor::Curvature);
 }
 
+/// Points turned by a quarter with an uneven scale are told from points mirrored across a diagonal.
+#[test]
+fn a_mirror_that_swaps_the_axes_is_not_a_quarter_turn() {
+    let corner = [(100.0, 100.0), (200.0, 100.0), (200.0, 300.0)].map(|(x, y)| (Point::new(x, y), true));
+    let mapped = |to: fn(Point) -> Point| SubPath::polyline(&corner.map(|(p, _)| to(p)), false);
+    assert!(stretched(&mapped(|p| Point::new(-0.5 * p.y, p.x)), &corner, true));
+    assert!(stretched(&mapped(|p| Point::new(0.5 * p.y, -p.x)), &corner, true));
+    assert!(!stretched(&mapped(|p| Point::new(0.5 * p.y, p.x)), &corner, true));
+    assert!(!stretched(&mapped(|p| Point::new(-0.5 * p.y, -p.x)), &corner, true));
+    assert!(stretched(&mapped(|p| Point::new(-0.5 * p.x, p.y)), &corner, false));
+    // The corner drawn from its other end, turned by 180 degrees and halved: its order is the reverse.
+    let halved = [(200.0, 300.0), (200.0, 100.0), (100.0, 100.0)].map(|(x, y)| Point::new(500.0 - 0.5 * x, 500.0 - 0.5 * y));
+    let (_, current) = carried(&SubPath::polyline(&halved, false), &corner, Some(2)).expect("the same corners");
+    assert_eq!(current, Some(0));
+}
+
 #[test]
 fn first_click_creates_then_notify_tracks_path() {
     let (d, id) = doc_with_rect();

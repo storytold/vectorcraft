@@ -185,8 +185,8 @@ impl<'a> ErrorLog<'a> {
 
     /// Makes the file, replacing one there, before the batch plays `steps` on `sources` or on the
     /// open document. A log that cannot be written, or that is one of `sources`, the file of an open
-    /// document or an existing file a step names or a folder export can write ([`exports_write`]), stops
-    /// the batch before it changes anything.
+    /// document or an existing file a step names, writes into its folder or writes beside its file
+    /// ([`exports_write`]), stops the batch before it changes anything.
     /// A folder export that `redirected` names writes into a folder the batch makes, not into its own.
     fn create(&self, s: &Session, sources: &[String], steps: &[Value], redirected: impl Fn(&Value) -> bool) -> Result<()> {
         let path = Path::new(&self.path);
@@ -374,10 +374,10 @@ fn step_paths(steps: &[Value]) -> Vec<&str> {
     paths
 }
 
-/// The folder exports ([`exports_folder`]) among `steps` and the steps inside them, each with its params.
+/// The commands among `steps` and the steps inside them whose id `counts` takes, each with its params.
 #[cfg(not(target_arch = "wasm32"))]
-fn folder_exports<'a>(steps: impl Iterator<Item = &'a Value>) -> Vec<(&'a str, &'a Value)> {
-    let mut exports = Vec::new();
+fn commands_of<'a>(steps: impl Iterator<Item = &'a Value>, counts: impl Fn(&str) -> bool) -> Vec<(&'a str, &'a Value)> {
+    let mut commands = Vec::new();
     let mut stack: Vec<_> = steps.map(|step| (step, ParamsPlace::top(None))).collect();
     while let Some((value, place)) = stack.pop() {
         if place.holds_names() {
@@ -386,64 +386,130 @@ fn folder_exports<'a>(steps: impl Iterator<Item = &'a Value>) -> Vec<(&'a str, &
         match value {
             Value::Array(items) => {
                 if let [Value::String(id), params @ Value::Object(_)] = items.as_slice() {
-                    exports.push((id.as_str(), params));
+                    commands.push((id.as_str(), params));
                 }
                 let step = ParamsPlace::step(items);
                 stack.extend(items.iter().enumerate().map(|(i, item)| (item, place.item(i, step))));
             }
             Value::Object(fields) => {
                 let id = fields.get("command").or_else(|| fields.get("id")).and_then(Value::as_str);
-                exports.extend(id.zip(fields.get("params")));
+                commands.extend(id.zip(fields.get("params")));
                 let carried = ParamsPlace::carried(fields);
                 stack.extend(fields.iter().map(|(key, field)| (field, place.member(key, carried).0)));
             }
             _ => {}
         }
     }
-    exports.retain(|(id, _)| exports_folder(id));
-    exports
+    commands.retain(|(id, _)| counts(id));
+    commands
 }
 
-/// Whether a folder export among `steps` can write the existing file `file` in the folder its params or
-/// its export preset give. Paired PDFs are known by name. The other exports name their files after the
-/// art of each source, so a file counts there when it has an extension the export writes and is where it
-/// puts its files.
+/// Whether `id` is a save or an export that can write other files beside the one at its `path`: a file for
+/// each artboard or slice, the images of a page, a style sheet or a drawing, or an image map.
+#[cfg(not(target_arch = "wasm32"))]
+fn writes_beside_path(id: &str) -> bool {
+    matches!(id, "document.save" | "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate" | "css.export")
+        || (redirects_export_file(id) && !exports_font_file(id) && id != CUT_EXPORT)
+}
+
+/// Whether an export among `steps` can write the existing file `file` in the folder its params or its
+/// export preset give, or a save or an export beside the file at its `path`. Paired PDFs are known by
+/// name. The other steps name their files after the art of each source, so a file counts there when it has
+/// an extension the step writes and is where it puts its files.
 #[cfg(not(target_arch = "wasm32"))]
 fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: &Path) -> bool {
-    use super::{mesh3d::EXTENSIONS_3D, screens};
-    use crate::cmd::{findfiles::real_path, paired_pdf};
-
-    if !file.is_file() {
-        return false;
-    }
-    let names: Vec<PathBuf> = std::iter::once(file.to_path_buf()).chain(real_path(file).ok()).collect();
-    // A ZIP is written into the folder itself, and the files in it are not written.
-    let writes = |params: &Value, depths: RangeInclusive<usize>, format: &dyn Fn(&str) -> bool| {
-        let zip = params["zip"] == true;
-        let depths = if zip { 1..=1 } else { depths };
-        names.iter().any(|name| {
-            let ext = name.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
-            (if zip { ext == "zip" } else { format(&ext) }) && is_in_folder(name, params, &depths)
-        })
+    use super::{
+        mesh3d::EXTENSIONS_3D,
+        screens::{PRESET_IMPORT, PRESET_SAVE, writes_extension},
     };
-    folder_exports(steps).into_iter().any(|(id, params)| match id {
+    use crate::cmd::paired_pdf;
+
+    let Some(existing) = ExistingFile::at(file) else { return false };
+    let changes_presets = |id: &str| matches!(id, PRESET_SAVE | PRESET_IMPORT);
+    let commands = commands_of(steps, |id| exports_folder(id) || writes_beside_path(id) || changes_presets(id));
+    let (changes, exports): (Vec<_>, Vec<_>) = commands.into_iter().partition(|(id, _)| changes_presets(id));
+    exports.into_iter().any(|(id, params)| match id {
         paired_pdf::CMD => paired_pdf::files(params).is_ok_and(|files| files.iter().any(|f| same_file(file, f))),
-        "assets.export3D" => writes(params, 1..=1, &|ext| EXTENSIONS_3D.contains(&ext)),
+        "assets.export3D" => existing.is_written(params, 1..=1, &|ext| EXTENSIONS_3D.contains(&ext)),
         // Each source adds the settings it remembers, so any format and any folder layout counts.
-        "assets.export" => writes(params, 1..=3, &screens::writes_extension),
-        _ => screens::with_preset(s, params).is_ok_and(|params| {
-            let (Ok(rows), Ok(depth)) = (screens::row_extensions(s, &params), screens::folder_depth(&params)) else { return false };
-            writes(&params, depth..=depth, &|ext| rows.contains(&ext))
-        }),
+        "assets.export" => existing.is_written(params, 1..=3, &writes_extension),
+        "document.exportForScreens" => existing.is_written_for_screens(s, params, &changes),
+        _ => existing.is_beside_path(params),
     })
 }
 
-/// Whether a suffix of `file` with a name count in `depths` opens that file in the `folder` of `params`
-/// too, also through a link to it or to a subfolder.
+/// A file that is there, by the path given and by the one with links followed.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_in_folder(file: &Path, params: &Value, depths: &RangeInclusive<usize>) -> bool {
-    let Some(folder) = params["folder"].as_str().filter(|folder| !folder.is_empty()) else { return false };
-    let folder = PathBuf::from(super::absolute_path(folder));
+struct ExistingFile {
+    names: Vec<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExistingFile {
+    /// The file `file`; `None` when there is none.
+    fn at(file: &Path) -> Option<Self> {
+        let real = || crate::cmd::findfiles::real_path(file).ok();
+        file.is_file().then(|| Self { names: std::iter::once(file.to_path_buf()).chain(real()).collect() })
+    }
+
+    /// Whether a name of the file has an extension that `format` takes, in lower case, and is inside
+    /// `folder` as deep as `depths` ([`is_in_folder`]). Any folder will do for `None`.
+    fn is_in(&self, folder: Option<&Path>, depths: &RangeInclusive<usize>, format: &dyn Fn(&str) -> bool) -> bool {
+        self.names.iter().any(|name| {
+            let ext = name.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
+            format(&ext) && folder.is_none_or(|folder| is_in_folder(name, folder, depths))
+        })
+    }
+
+    /// Whether an export with the `folder` and `zip` of `params` can write the file. A ZIP is written into
+    /// the folder itself, and the files in it are not written.
+    fn is_written(&self, params: &Value, depths: RangeInclusive<usize>, format: &dyn Fn(&str) -> bool) -> bool {
+        let Some(folder) = path_param(params, "folder") else { return false };
+        if params["zip"] == true { self.is_in(Some(&folder), &(1..=1), &|ext| ext == "zip") } else { self.is_in(Some(&folder), &depths, format) }
+    }
+
+    /// Whether a `document.exportForScreens` step with `params` can write the file, in a batch whose steps
+    /// `changes` save or import export presets.
+    fn is_written_for_screens(&self, s: &Session, params: &Value, changes: &[(&str, &Value)]) -> bool {
+        use super::screens;
+
+        let Some(possible) = screens::with_changed_presets(s, params, changes) else {
+            // An imported preset can give any format, any folder layout and, when the step names none, any folder.
+            let zip = params["zip"] == true;
+            let format = |ext: &str| if zip { ext == "zip" } else { screens::writes_extension(ext) };
+            return self.is_in(path_param(params, "folder").as_deref(), &(1..=3), &format);
+        };
+        possible.iter().any(|params| {
+            let (Ok(rows), Ok(depth)) = (screens::row_extensions(s, params), screens::folder_depth(params)) else { return false };
+            self.is_written(params, depth..=depth, &|ext| rows.contains(&ext))
+        })
+    }
+
+    /// Whether the file is one that a save or an export with the `path` of `params` can write beside it, or
+    /// in a folder there as a page's images are ([`writes_beside_path`]). A path without an extension gets
+    /// one as the step runs, so a file with the name of the path and any extension counts too.
+    fn is_beside_path(&self, params: &Value) -> bool {
+        let Some(path) = path_param(params, "path") else { return false };
+        let with_extension = |name: &PathBuf| {
+            let ext = name.extension().map(|ext| ext.to_string_lossy()).unwrap_or_default();
+            same_file(name, Path::new(&format!("{}.{ext}", path.to_string_lossy())))
+        };
+        let template = |ext: &str| super::format(ext).is_some_and(|f| f.id == "template");
+        let written = |ext: &str| super::screens::writes_extension(ext) || template(ext) || matches!(ext, "html" | "map");
+        self.names.iter().any(with_extension) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
+    }
+}
+
+/// The file or folder that the param `key` of `params` names, as an absolute path.
+#[cfg(not(target_arch = "wasm32"))]
+fn path_param(params: &Value, key: &str) -> Option<PathBuf> {
+    params[key].as_str().filter(|path| !path.is_empty()).map(|path| PathBuf::from(super::absolute_path(path)))
+}
+
+/// Whether a suffix of `file` with a name count in `depths` opens that file in `folder` too, also
+/// through a link to it or to a subfolder.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_in_folder(file: &Path, folder: &Path, depths: &RangeInclusive<usize>) -> bool {
     let above = file.ancestors().skip(1).take(*depths.end()).skip(*depths.start() - 1);
     above.filter_map(|above| file.strip_prefix(above).ok()).any(|below| same_file(file, &folder.join(below)))
 }
@@ -2683,6 +2749,7 @@ mod tests {
         let folder = out.to_string_lossy();
         std::fs::create_dir_all(out.join("2x/png")).unwrap();
         std::fs::create_dir(out.join("png")).unwrap();
+        std::fs::create_dir(out.join("dxf")).unwrap();
         let mut s = with_data_sets(&["Alpha"]);
         let preset = json!({"name": "Icons", "settings": {"formats": [{"format": "png"}], "folder": folder}});
         s.execute("document.exportPresets.save", &preset).unwrap();
@@ -2700,6 +2767,15 @@ mod tests {
         let values = json!({"command": "dataset.set", "params": {"values": {"Art": pdfs}}});
         let unnamed = json!({"command": "cut.exportPdfs", "params": {"folder": folder}});
         let unknown_preset = json!({"command": "document.exportForScreens", "params": {"folder": folder, "exportPreset": "Missing"}});
+        let in_format = |format, layout| {
+            let params = json!({"folder": folder, "folders": layout, "formats": [{"format": format}]});
+            json!({"command": "document.exportForScreens", "params": params})
+        };
+        let (drawings, drawings_by_format, vectors) = (in_format("dxf", "none"), in_format("dxf", "format"), in_format("svg", "none"));
+        let at = |command, name| json!({"command": command, "params": {"path": out.join(name).to_string_lossy()}});
+        let (plan, page) = (at("document.exportDxf", "Plan.dxf"), at("document.exportForWeb", "Page.png"));
+        let (copy, font) = (at("file.saveCopy", "Copy.svg"), at("document.exportFont", "Face.otf"));
+        let (printed, template) = (at("file.print", "Proof.pdf"), at("file.saveAsTemplate", "Card"));
         let cases: &[(&Value, &str, bool)] = &[
             (&pdfs, "Panel_print.pdf", true),
             (&pdfs, "Panel-knife.pdf", true),
@@ -2733,6 +2809,27 @@ mod tests {
             (&unnamed, "Panel_print.pdf", false),
             (&unknown_preset, "Logo.png", false),
             (&sorted("sideways"), "Logo.png", false),
+            // The images that a drawing links to are written beside it, but not beside other files.
+            (&drawings, "a1b2.png", true),
+            (&drawings, "dxf/a1b2.png", false),
+            (&drawings_by_format, "dxf/a1b2.jpg", true),
+            (&drawings, "a1b2.svg", false),
+            (&vectors, "a1b2.png", false),
+            // A save or an export to a path writes artboard files, images and image maps beside its file.
+            (&plan, "a1b2.jpg", true),
+            (&plan, "Plan-2.dxf", true),
+            (&plan, "2x/a1b2.png", true),
+            (&plan, "2x/png/a1b2.png", false),
+            (&plan, "errors.txt", false),
+            (&page, "Page.html", true),
+            (&copy, "Copy-2.svg", true),
+            (&font, "a1b2.png", false),
+            (&printed, "Page.html", false),
+            // A path without an extension gets the one of the format.
+            (&template, "Card.vctemplate", true),
+            (&template, "Card-2.vctemplate", true),
+            (&template, "Card.txt", true),
+            (&template, "Cards.txt", false),
         ];
         for &(step, name, written) in cases {
             let file = out.join(name);
@@ -2772,6 +2869,57 @@ mod tests {
         p["destinationFolder"] = json!(dest.to_string_lossy());
         let reply = s.execute("action.batch", &p).unwrap();
         assert_eq!((&reply["failed"], &reply["errorLogPath"]), (&json!(1), &json!(print.to_string_lossy())), "{reply}");
+    }
+
+    /// A log is not written over a file that an export writes with a preset that a step of the batch saves
+    /// or imports.
+    #[test]
+    fn the_error_log_does_not_replace_a_file_of_a_preset_a_step_changes() {
+        let out = vectorcraft_testkit::TempDir::new("log-changed-preset");
+        let folder = out.to_string_lossy();
+        std::fs::create_dir(out.join("png")).unwrap();
+        let mut s = with_data_sets(&["Alpha"]);
+        let preset = |name, format| json!({"name": name, "settings": {"formats": [{"format": format}], "folder": folder}});
+        s.execute("document.exportPresets.save", &preset("Icons", "svg")).unwrap();
+        let save = |name, format| json!({"command": "document.exportPresets.save", "params": preset(name, format)});
+        let import = json!({"command": "document.exportPresets.import", "params": {"data": "{}"}});
+        let export = |name| json!({"command": "document.exportForScreens", "params": {"exportPreset": name}});
+        let here = json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "folder": out.join("png").to_string_lossy()}});
+        let zipped = json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "zip": true}});
+        let cases: &[(&[Value], &str, bool)] = &[
+            (&[export("New")], "Logo.png", false),
+            (&[save("New", "png"), export("New")], "Logo.png", true),
+            // The name is kept without the spaces around it.
+            (&[save(" New ", "png"), export("New")], "Logo.png", true),
+            (&[save("Other", "png"), export("New")], "Logo.png", false),
+            // A later source is exported with what the step after the export saved.
+            (&[export("Icons"), save("Icons", "png")], "Logo.png", true),
+            (&[export("Icons"), save("Icons", "png")], "Logo.svg", true),
+            (&[export("Icons"), save("Icons", "png")], "Logo.pdf", false),
+            // An imported preset can have any format and folder.
+            (&[import.clone(), export("New")], "Logo.pdf", true),
+            (&[import.clone(), export("New")], "errors.txt", false),
+            (&[import.clone(), here.clone()], "png/Logo.pdf", true),
+            (&[import.clone(), here], "Logo.pdf", false),
+            (&[import.clone(), zipped.clone()], "Logo.zip", true),
+            (&[import.clone(), zipped], "Logo.pdf", false),
+            // No step changes a built-in preset.
+            (&[import, export("Print-Ready PDF")], "Logo.png", false),
+        ];
+        for &(steps, name, written) in cases {
+            let file = out.join(name);
+            std::fs::write(&file, "kept").unwrap();
+            assert_eq!(exports_write(&s, steps.iter(), &file), written, "{name}: {steps:?}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        let image = out.join("Logo.png");
+        std::fs::write(&image, "kept").unwrap();
+        let mut p = failing_batch(Path::new("unused"), &image, true);
+        p["source"] = json!("datasets");
+        p["commands"] = json!([save("New", "png"), export("New")]);
+        let e = s.execute("action.batch", &p).unwrap_err().to_string();
+        assert!(e.contains("names a file a step of the action uses"), "{e}");
+        assert_eq!(std::fs::read(&image).unwrap(), b"kept");
     }
 
     /// Canceling the batch keeps the failures before it: the log is written to its end.

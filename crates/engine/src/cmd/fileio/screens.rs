@@ -20,7 +20,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 
-use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
+use super::super::{EngineError, NodeId, Result, Session, bad, str_param, switch_or};
 use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
@@ -236,11 +236,18 @@ pub(super) fn writes_extension(ext: &str) -> bool {
     written.any(|f| f.extensions.first() == Some(&ext))
 }
 
-/// The extensions of the files an export with params `p` writes besides a ZIP.
+/// The extensions of the files an export with params `p` writes besides a ZIP, with those of the images a
+/// drawing links to, which are written beside it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn row_extensions(s: &Session, p: &Value) -> Result<Vec<&'static str>> {
+    use vectorcraft_cad::RasterFormat;
+
     let rows = rows_of(s, p, ScreenParams::of(p)?.preset.as_deref())?;
-    Ok(rows.iter().filter_map(|row| row.format.extensions.first().copied()).collect())
+    let mut extensions: Vec<_> = rows.iter().filter_map(|row| row.format.extensions.first().copied()).collect();
+    if rows.iter().any(|row| matches!(row.format.id, "dxf" | "dwg")) {
+        extensions.extend(RasterFormat::ALL.map(RasterFormat::extension));
+    }
+    Ok(extensions)
 }
 
 /// The number of names beneath the export folder, including the file itself.
@@ -1218,11 +1225,40 @@ fn find_preset(s: &Session, name: &str) -> Option<ScreenExportPreset> {
 pub(super) fn with_preset(s: &Session, p: &Value) -> Result<Value> {
     let Some(name) = str_param(p, "exportPreset") else { return Ok(p.clone()) };
     let preset = find_preset(s, name).ok_or_else(|| bad(C, format!("no export preset `{name}` (see document.exportPresets.list)")))?;
-    let mut merged = preset.settings;
+    Ok(over_settings(preset.settings, p))
+}
+
+/// `p`, less its `exportPreset`, over the `settings` of a preset.
+fn over_settings(mut settings: Map<String, Value>, p: &Value) -> Value {
     if let Some(o) = p.as_object() {
-        merged.extend(o.iter().filter(|(k, _)| k.as_str() != "exportPreset").map(|(k, v)| (k.clone(), v.clone())));
+        settings.extend(o.iter().filter(|(k, _)| k.as_str() != "exportPreset").map(|(k, v)| (k.clone(), v.clone())));
     }
-    Ok(Value::Object(merged))
+    Value::Object(settings)
+}
+
+/// The command that saves an export preset.
+pub(super) const PRESET_SAVE: &str = "document.exportPresets.save";
+/// The command that adds the export presets of a file.
+pub(super) const PRESET_IMPORT: &str = "document.exportPresets.import";
+
+/// The params that an export with params `p` can have in a batch with the steps `changes`, each a
+/// [`PRESET_SAVE`] or a [`PRESET_IMPORT`] with its params: over its `exportPreset` as saved now, and as
+/// each step saves it. The batch plays its steps again for each source, so a step after the export
+/// counts too. `None` when an import can give the preset, whose settings are not known before it runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn with_changed_presets(s: &Session, p: &Value, changes: &[(&str, &Value)]) -> Option<Vec<Value>> {
+    let Some(name) = str_param(p, "exportPreset") else { return Some(vec![p.clone()]) };
+    let now = find_preset(s, name).map(|preset| over_settings(preset.settings, p));
+    // No step changes a built-in preset.
+    if builtin_presets().iter().any(|preset| preset.name == name) {
+        return Some(now.into_iter().collect());
+    }
+    if changes.iter().any(|(id, _)| *id == PRESET_IMPORT) {
+        return None;
+    }
+    let saves = changes.iter().filter(|(_, step)| str_param(step, "name").and_then(preset_name).as_deref() == Some(name));
+    let saved = saves.filter_map(|(_, step)| step["settings"].as_object()).map(|given| over_settings(kept_settings(given), p));
+    Some(now.into_iter().chain(saved).collect())
 }
 
 /// The rows of `document.exportPresets.list`: the built-in presets, then `saved`, each
@@ -1242,10 +1278,15 @@ pub(super) fn presets_list(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "presets": preset_list(&saved) }))
 }
 
+/// The [`PRESET_KEYS`] of `given`.
+fn kept_settings(given: &Map<String, Value>) -> Map<String, Value> {
+    given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// The [`PRESET_KEYS`] of `given`, refused as an error of command `cmd` when an export would
 /// refuse them.
 fn preset_settings(s: &Session, cmd: &str, given: &Map<String, Value>) -> Result<Map<String, Value>> {
-    let settings: Map<String, Value> = given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let settings = kept_settings(given);
     // Refuse what an export would refuse, now rather than when the preset is used.
     check_settings(s, &Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
     validate_naming(&Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1270,7 +1311,7 @@ fn preset_name(name: &str) -> Option<String> {
 }
 
 pub(super) fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
-    const SAVE: &str = "document.exportPresets.save";
+    const SAVE: &str = PRESET_SAVE;
     let name = str_param(p, "name").and_then(preset_name).ok_or_else(|| bad(SAVE, "give the preset a name"))?;
     if builtin_presets().iter().any(|b| b.name == name) {
         return Err(bad(SAVE, format!("`{name}` is a built-in preset: save under another name")));
@@ -1375,7 +1416,7 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
-    const IMPORT: &str = "document.exportPresets.import";
+    const IMPORT: &str = PRESET_IMPORT;
     let bytes = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => super::read_file_head(path, MAX_PRESET_FILE_BYTES + 1)?,
         (None, Some(text), _) => {
@@ -1413,7 +1454,7 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
         let name = preset_name(&q.name).unwrap_or_else(|| "Export Preset".to_string());
         presets.push((name, settings));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, IMPORT)?;
     let saved = &mut s.prefs.screen_export_presets;
     let saved_before = saved.len();
     // A built-in name, or a saved one that stays, gets a number.

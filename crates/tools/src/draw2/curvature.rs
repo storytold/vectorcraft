@@ -166,17 +166,24 @@ fn resized(sp: &SubPath, pts: &[(Point, bool)], from: &[usize]) -> bool {
 }
 
 /// Whether the anchors of `sp` are the points of `pts`, in their order, moved and scaled along each axis. With
-/// `turned` they are also turned by a quarter, so that each axis lies along the other one.
+/// `turned` they are also turned by a quarter, so that each axis lies along the other one; a mirror that swaps
+/// the axes does not count.
 fn stretched(sp: &SubPath, pts: &[(Point, bool)], turned: bool) -> bool {
+    // The scale from one axis of the points to an axis of the anchors.
     let fits = |was: fn(Point) -> f64, now: fn(Point) -> f64| {
         let pairs = || pts.iter().zip(sp.anchors.iter()).map(|((p, _), a)| (was(*p), now(a.p)));
         let low = pairs().min_by(|a, b| a.0.total_cmp(&b.0));
         let high = pairs().max_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(((from, to), (far, far_to))) = low.zip(high) else { return false };
+        let ((from, to), (far, far_to)) = low.zip(high)?;
         let scale = if far > from { (far_to - to) / (far - from) } else { 0.0 };
-        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6)
+        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6).then_some(scale)
     };
-    if turned { fits(|p| p.x, |p| p.y) && fits(|p| p.y, |p| p.x) } else { fits(|p| p.x, |p| p.x) && fits(|p| p.y, |p| p.y) }
+    if turned {
+        // A turn takes one axis to the other and that one to the opposite of the first.
+        fits(|p| p.x, |p| p.y).zip(fits(|p| p.y, |p| p.x)).is_some_and(|(across, down)| across * down <= 0.0)
+    } else {
+        fits(|p| p.x, |p| p.x).is_some() && fits(|p| p.y, |p| p.y).is_some()
+    }
 }
 
 /// The points of `sp` with the corner flags and the current point of `pts`, as many points. Anchors all at

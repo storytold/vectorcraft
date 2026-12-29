@@ -298,6 +298,8 @@ struct Charges {
     /// The lengths of [`Writer::mesh_order`] and [`Writer::name_order`].
     meshes: usize,
     names: usize,
+    /// The length of [`Writer::named`], 0 without it.
+    named: usize,
     /// [`Writer::mesh_link_bytes`], and those of the meshes in the definitions written.
     mesh_link_bytes: usize,
     kept_mesh_link_bytes: usize,
@@ -436,6 +438,10 @@ pub(super) struct Writer<'a> {
     /// read back ([`vectorcraft_doc::MAX_DEPTH`]). The art of a symbol, a pattern or a brush is
     /// counted from its own definition.
     depth: usize,
+    /// The objects written with their names so far in the parts a clipping path paints, in the order
+    /// written, while those are written ([`Self::clip_part`]). Art taken back out takes its objects off
+    /// the end ([`Self::give_back`]).
+    named: Option<Vec<NodeId>>,
     /// The XML ids objects are named with so far.
     ids: HashSet<String>,
     /// The number the next object named after each XML id tries first.
@@ -1122,6 +1128,7 @@ impl<'a> Writer<'a> {
             knocks_out: false,
             pattern_depth: 0,
             depth: 0,
+            named: None,
             ids: HashSet::new(),
             next: HashMap::new(),
             brushes: None,
@@ -1438,6 +1445,7 @@ impl<'a> Writer<'a> {
             kept_piece_stops: self.definition_piece_stops,
             meshes: self.mesh_order.len(),
             names: self.name_order.len(),
+            named: self.named.as_ref().map_or(0, Vec::len),
             mesh_link_bytes: self.mesh_link_bytes,
             kept_mesh_link_bytes: self.definition_mesh_link_bytes,
             mesh_link_spare: self.mesh_link_spare,
@@ -1647,6 +1655,9 @@ impl<'a> Writer<'a> {
             }
         }
         self.names_back(c.names);
+        if let Some(named) = &mut self.named {
+            named.truncate(c.named);
+        }
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
         }
@@ -2771,6 +2782,9 @@ impl<'a> Writer<'a> {
         if has_id {
             let id = self.take_id(name.as_deref().unwrap_or("XMLID"));
             let _ = writeln!(self.body, "%_/XMLUID : {} ; (AI10_ArtUID) ,", ps::bytes(id.as_bytes()));
+            if let Some(named) = self.named.as_mut().filter(|_| name.is_some()) {
+                named.push(n.id);
+            }
             if name.is_none() {
                 // The XML id names the object unless the dictionary gives it another name.
                 self.body.push_str("%_() /String (AIArtName) ,\n");
@@ -3205,30 +3219,57 @@ impl<'a> Writer<'a> {
     fn clip_contents(&mut self, children: &[Arc<Node>]) {
         let Some((first, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
         self.object_carrier(first);
-        // Its fills and strokes have its id: an art style would write the whole object for each part.
-        self.styled.remove(&first.id);
+        // Its fills and strokes have its id, and those of its members have theirs: an art style would
+        // write the whole object for each part.
+        first.walk(&mut |n| {
+            self.styled.remove(&n.id);
+        });
         // Nothing to clip by hides the clipped art.
         let mut paint = first.clip_paint();
         for part in [&mut paint.background, &mut paint.fill, &mut paint.stroke].into_iter().flatten() {
             part.extras_mut().wrap = None;
             part.name = None;
         }
-        if let Some(background) = &paint.background {
-            self.node(background);
+        let mut named = Vec::new();
+        if let Some(background) = paint.background {
+            self.clip_part(background, &mut named);
         }
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(first) else { return };
         let outer = self.clip.clone();
         let region = self.cut(&PathData::from_bezpath(&outline), rule);
         self.clip = Some(region);
-        if let Some(fill) = &paint.fill {
-            self.node(fill);
+        if let Some(fill) = paint.fill {
+            self.clip_part(fill, &mut named);
         }
         for c in rest {
             self.node(c);
         }
         self.clip = outer;
-        if let Some(stroke) = &paint.stroke {
-            self.node(stroke);
+        if let Some(stroke) = paint.stroke {
+            self.clip_part(stroke, &mut named);
+        }
+    }
+
+    /// `part`, what a clipping path paints behind or over the art it cuts. The members of a group are
+    /// in more than one part: each is written with its name once, and `named` holds those that were.
+    fn clip_part(&mut self, mut part: Node, named: &mut Vec<NodeId>) {
+        fn unname(n: &mut Node, named: &HashSet<NodeId>) {
+            if named.contains(&n.id) {
+                n.name = None;
+            }
+            for c in n.children_mut().into_iter().flatten() {
+                unname(Arc::make_mut(c), named);
+            }
+        }
+        if !named.is_empty() {
+            unname(&mut part, &named.iter().copied().collect());
+        }
+        let outer = self.named.replace(std::mem::take(named));
+        self.node(&part);
+        *named = std::mem::replace(&mut self.named, outer).unwrap_or_default();
+        // The part around this one can be written again with the same members.
+        if let Some(outer) = &mut self.named {
+            outer.extend(named.iter().copied());
         }
     }
 
@@ -4616,5 +4657,35 @@ mod tests {
         let lines = writer.body.split_off(start);
         writer.give_back(before, &lines);
         assert_eq!(writer.mesh_link_spare, definition_spare);
+    }
+
+    /// An object whose lines are taken back out of one part of a clipping path keeps its name for the
+    /// next part, and an object that stays in the first part is not named again.
+    #[test]
+    fn giving_back_the_art_of_a_clipping_part_frees_its_names() {
+        let doc = Document::new(200.0, 100.0);
+        let square = |id: u64, name: &str| {
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            n.name = Some(name.into());
+            n
+        };
+        let (kept, taken) = (square(1, "Kept"), square(2, "Taken"));
+        let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        writer.named = Some(Vec::new());
+        writer.node(&kept);
+        let before = writer.charges();
+        let start = writer.body.len();
+        writer.node(&taken);
+        let lines = writer.body.split_off(start);
+        assert!(lines.contains("(AI10_ArtUID)"), "the object is written with its name: {lines}");
+        writer.give_back(before, &lines);
+
+        let mut named = writer.named.take().expect("the names of the first part");
+        let start = writer.body.len();
+        writer.clip_part(Node::group(NodeId(3), vec![Arc::new(kept), Arc::new(taken)]), &mut named);
+        let next = &writer.body[start..];
+        assert_eq!(next.matches("(AI10_ArtUID)").count(), 1, "{next}");
+        assert!(next.contains("Taken") && !next.contains("Kept"), "{next}");
     }
 }

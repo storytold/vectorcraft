@@ -103,6 +103,22 @@ pub fn windowed_in(mut app: crate::VectorcraftApp, ctx: &egui::Context) -> crate
     app
 }
 
+/// Sets the number region for the window and the host its app supplies on later frames.
+#[cfg(test)]
+pub(crate) fn set_number_region(app: &mut crate::VectorcraftApp, ctx: &egui::Context, tag: &str) {
+    use std::sync::Arc;
+
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{Digits, I18n, Region};
+
+    let (i18n, _) = I18n::from_owned([], &[]);
+    i18n.set_region(&Region::from_tag(tag), Digits::Latin);
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(app.ui_language()).build());
+    let root = crate::app::root_env(&app.session.prefs, 1.0, None);
+    set_input(ctx, FrameInput::new(root).host(Arc::clone(&app.host)));
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+}
+
 /// Opens the file at `path` as the desktop app's `open_reader` does, with the real path of the open file.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_file(path: &str) -> Result<crate::OpenedFile, String> {
