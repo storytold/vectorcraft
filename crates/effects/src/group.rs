@@ -1090,7 +1090,7 @@ fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, node
     let mut art = instance_art(doc, n, hook, nodes)?;
     if n.projection().is_some() {
         let left = nodes.left();
-        if crate::reshape::shown_copies(&art) > left {
+        if crate::reshape::shown_copies(&art, false) > left {
             return None;
         }
         let before = art.count_with_masks() as u64;
@@ -5425,12 +5425,14 @@ fn draw_solid_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
 /// Does `n` hold a visible group or layer with a fill or stroke of its own that draws, or a visible object
 /// whose fills or strokes have geometry effects? [`members_as_drawn`] makes separate paths of these fills and
 /// strokes, and each path would be a solid of its own under a 3D effect around `n`.
-fn paints_apart(n: &Node) -> bool {
-    let reshaped = |c: &Node| c.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
-    n.children()
-        .into_iter()
-        .flatten()
-        .any(|c| c.visible && (has_own_paint(c) || reshaped(c) || crate::reshape::has_item_geometry(c) || paints_apart(c)))
+pub(crate) fn paints_apart(n: &Node) -> bool {
+    n.children().into_iter().flatten().any(|c| c.visible && (own_paint_apart(c) || paints_apart(c)))
+}
+
+/// Is `n`, without the objects in it, one that [`paints_apart`] looks for?
+pub(crate) fn own_paint_apart(n: &Node) -> bool {
+    let reshaped = || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
+    has_own_paint(n) || reshaped() || crate::reshape::has_item_geometry(n)
 }
 
 /// Does the linked opacity mask of `n` hold, at any depth, art other than paths, groups and

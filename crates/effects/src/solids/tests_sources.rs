@@ -2352,6 +2352,28 @@ fn a_solid_builds_from_the_effect_of_a_group_in_a_symbol_as_the_plane_draws_it()
     }
 }
 
+/// Under a 3D effect, the Offset Path of a group with a stroke of its own, and that of a square whose fill
+/// has an effect, run on the page: the plane draws the 100 pt square, and the effect is left on the object.
+#[test]
+fn a_solid_keeps_the_effects_of_objects_that_paint_apart_for_the_page() {
+    let grown = |n: Node| with(n, "path.offsetPath", json!({"offset": 10}));
+    let mut stroked = Node::group(NodeId(30), vec![Arc::new(rect(31, 0.0, 0.0, 100.0, 100.0, 0.0))]);
+    stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    let mut reshaped = rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    reshaped.appearance.items[0].effects_mut().push(crate::new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+    let want = Rect::new(0.0, 0.0, 100.0 / 1.1, 100.0);
+    for (name, member) in [("Stroked group", grown(stroked)), ("Reshaped fill", grown(reshaped))] {
+        let mut d = document();
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(member)])) });
+        let art = source::resolve(Some(&d), &instances_on_planes(name, 1), "Extrude & Bevel").unwrap();
+        let mut offsets = 0;
+        art.walk(&mut |n| offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count());
+        assert_eq!(offsets, 1, "{name}");
+        let got = art.geometric_bounds().unwrap();
+        assert!(close(got, want, 1e-3), "{name}: {got:?}, not {want:?}");
+    }
+}
+
 /// The clipping path grows before projection when a member inside it has geometry effects on its fill.
 #[test]
 fn a_solid_builds_from_a_clipping_path_reshaped_before_the_plane() {

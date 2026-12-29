@@ -5598,6 +5598,36 @@ fn the_effect_of_a_groups_own_fill_in_a_symbol_runs_before_the_plane() {
     assert!(matches!(boxes[..], [fill, square] if near(fill, want[0]) && near(square, want[1])), "{boxes:?}, not {want:?}");
 }
 
+/// The objects that the Transform effect of a group of two squares adds before a plane takes it. The group and
+/// its three copies count as four groups of three objects each, in one group: 17 objects, 14 more than before.
+/// A group that keeps its effect past the plane adds none.
+#[test]
+fn copies_before_a_plane_leave_out_the_groups_that_keep_their_effects() {
+    let copied = |second: Node, own: Appearance| {
+        let mut group = Node::group(NodeId(13), vec![Arc::new(square_at_100()), Arc::new(second)]);
+        group.appearance = own.into();
+        with_effect(group, effect("distort.transform", serde_json::json!({"moveH": 1, "copies": 3})))
+    };
+    let plain = || copied(white_square(14), Appearance::default());
+    let stroked = || copied(white_square(14), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    let mut grown = white_square(14);
+    grown.appearance.items[0].effects_mut().push(offset_10());
+    let solid = |n: Node| with_effect(Node::group(NodeId(15), vec![Arc::new(n)]), effect("threeD.extrude", serde_json::json!({})));
+    // The copies counted, first without and then with groups that paint apart kept as they are.
+    let cases = [
+        ("a group", vec![plain()], [14, 14]),
+        ("a group with a stroke", vec![stroked()], [14, 0]),
+        ("a group around a fill with an effect", vec![copied(grown, Appearance::default())], [14, 0]),
+        ("a group and one with a stroke", vec![plain(), stroked()], [28, 14]),
+        ("a group in one with a 3D effect", vec![solid(plain())], [14, 14]),
+        ("a group with a stroke in one with a 3D effect", vec![solid(stroked())], [0, 0]),
+    ];
+    for (what, members, want) in cases {
+        let art = Node::group(NodeId(16), members.into_iter().map(Arc::new).collect());
+        assert_eq!([false, true].map(|keep| crate::reshape::shown_copies(&art, keep)), want, "{what}");
+    }
+}
+
 /// The effects of a group and of an object in a symbol also run before the plane when an instance in
 /// perspective takes part in a Pathfinder operation, and when the instance in perspective is in another
 /// symbol or places another instance.

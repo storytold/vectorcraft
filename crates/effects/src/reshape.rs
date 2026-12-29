@@ -5057,7 +5057,7 @@ pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: cr
 /// placement limit has no room for them, before the copies that the Transform effects of groups ask for are
 /// made.
 fn draw_flat_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, solid: bool) -> bool {
-    let copied = shown_copies(n);
+    let copied = shown_copies(n, solid);
     if copied > nodes.left() || !vectorcraft_doc::live::has_work_room(usize::try_from(copied).unwrap_or(usize::MAX)) {
         return false;
     }
@@ -5069,17 +5069,28 @@ fn draw_flat_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, 
 
 /// How many objects the Transform effects of the visible groups and layers in `n` add to it before a plane
 /// takes it. Those of a hidden object make no copies, and those of one with a 3D effect run after the plane
-/// ([`crate::group::members_before_plane`]).
-pub(crate) fn shown_copies(n: &Node) -> u64 {
-    fn copied(n: &Node) -> u64 {
-        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return n.count_with_masks() as u64 };
+/// ([`crate::group::members_before_plane`]). So do those of a group whose fills and strokes, or those in it,
+/// paint apart ([`crate::group::paints_apart`]), in a group with a 3D effect and, with `keep_separate_paint`,
+/// everywhere.
+pub(crate) fn shown_copies(n: &Node, keep_separate_paint: bool) -> u64 {
+    // How many objects `n` becomes, and whether it, or an object in it, paints apart.
+    fn copied(n: &Node, keep: bool) -> (u64, bool) {
+        let own = crate::group::own_paint_apart(n);
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else {
+            return (n.count_with_masks() as u64, own || crate::group::paints_apart(n));
+        };
+        let solid = crate::has_solid(n) || crate::has_revolve(n);
         let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
-        let shown = |c: &Node| if c.visible { copied(c) } else { c.count_with_masks() as u64 };
-        let count = children.iter().fold(mask.saturating_add(1), |count, c| count.saturating_add(shown(c)));
-        let stays = crate::has_solid(n) || crate::has_revolve(n);
-        if !stays && own_transform_copies(n) > 1 { copied_art_nodes(n, n, count) } else { count }
+        let (mut count, mut apart) = (mask.saturating_add(1), own);
+        for c in children.iter() {
+            let (objects, separate) = if c.visible { copied(c, keep || solid) } else { (c.count_with_masks() as u64, false) };
+            count = count.saturating_add(objects);
+            apart |= separate;
+        }
+        let stays = solid || keep && apart;
+        (if !stays && own_transform_copies(n) > 1 { copied_art_nodes(n, n, count) } else { count }, apart)
     }
-    let added = |c: &Arc<Node>| copied(c).saturating_sub(c.count_with_masks() as u64);
+    let added = |c: &Arc<Node>| copied(c, keep_separate_paint).0.saturating_sub(c.count_with_masks() as u64);
     n.children().into_iter().flatten().filter(|c| c.visible).fold(0, |sum, c| sum.saturating_add(added(c)))
 }
 
@@ -8760,9 +8771,8 @@ pub fn draw_print_members(art: &mut Node, n: &Node, doc: Option<&Document>, left
     if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return true;
     }
-    // The members that keep their effects make no copies here, so they are not counted.
     let keeps = has_item_geometry(n);
-    if !keeps && shown_copies(art) > *left as u64 {
+    if shown_copies(art, keeps) > *left as u64 {
         return false;
     }
     let draw = || {

@@ -2050,15 +2050,20 @@ fn simulated_character_outlines_project_the_live_objects_beside_the_type() {
     }
 }
 
-/// The Offset Path of a group beside that type runs before the plane: the 40 pt chip grows to 60 pt first.
+/// The Offset Path of a group beside that type runs before the plane: the 40 pt chip grows to 60 pt first. With
+/// an effect on the stroke of the instance, a group that has a stroke of its own keeps its Offset Path, and the
+/// plane draws the 40 pt chip.
 #[test]
 fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before_the_plane() {
     use vectorcraft_render::effects::new_effect;
 
-    for stroke_effect in [false, true] {
+    for (stroke_effect, group_stroke) in [(false, false), (true, false), (true, true)] {
         let mut doc = Document::new(300.0, 100.0);
         let chip = patch(&mut doc, "Grown chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(chip)]);
+        if group_stroke {
+            group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        }
         group.appearance.effects.push(new_effect("path.offsetPath", &json!({"offset": 10})).unwrap());
         let glyph = text(&mut doc, true, &[]);
         let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(group)]);
@@ -2074,13 +2079,11 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
 
         let mut offsets = 0;
         doc.layers[0].walk(&mut |n| offsets += usize::from(n.appearance.effects.iter().any(|e| e.id == "path.offsetPath")));
-        assert_eq!(offsets, 0, "the group effect ran with instance stroke effect set to {stroke_effect}");
+        let what = format!("instance stroke effect: {stroke_effect}, group stroke: {group_stroke}");
+        assert_eq!(offsets, usize::from(group_stroke), "{what}");
         let chip = named(&doc.layers[0], "Grown chip").expect("the symbol art").geometric_bounds().unwrap();
-        let (left, right) = (10.0 / 1.05, 70.0 / 1.35);
-        assert!(
-            (chip.x0 - left).abs() < 0.05 && (chip.x1 - right).abs() < 0.05,
-            "stroke effect: {stroke_effect}, {chip:?}, expected {left} to {right}"
-        );
+        let (left, right) = if group_stroke { (20.0 / 1.1, 60.0 / 1.3) } else { (10.0 / 1.05, 70.0 / 1.35) };
+        assert!((chip.x0 - left).abs() < 0.05 && (chip.x1 - right).abs() < 0.05, "{what}: {chip:?}, expected {left} to {right}");
     }
 }
 
