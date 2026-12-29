@@ -4721,7 +4721,12 @@ fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
         return;
     }
     match art {
-        Some(a) => *c = Arc::new(a),
+        Some(mut a) => {
+            if c.extras().clip_type_paint {
+                crate::reshape::mark_clip_paint(&mut a);
+            }
+            *c = Arc::new(a);
+        }
         None if container && !three_d::reshapes_three_d_members(c) => {
             three_d::keeping_three_d_members(|| draw_members(doc, Arc::make_mut(c), masks));
         }

@@ -1894,6 +1894,18 @@ mod tests {
             assert_eq!(m.place_with(n, &boxes).children().is_some(), in_cells, "{:?}", n.name);
             assert_eq!(CHECKS.get(), checks, "{:?}", n.name);
         }
+        // Once a work limit has refused art, the check can miss a symbol, so its answer is not kept.
+        let boxes = d.symbol_boxes().quick();
+        CHECKS.set(0);
+        let refused = crate::live::with_placement_work(&mut 0, || {
+            assert!(!crate::live::reserve_placement_work(|| 1));
+            assert_eq!([boxes.draws_symbol_art(&mapped), boxes.draws_symbol_art(&mapped)], [true, true]);
+            assert_eq!(CHECKS.get(), 2, "each question makes a check");
+            ((), 0)
+        });
+        assert!(refused.is_none());
+        assert_eq!([boxes.draws_symbol_art(&mapped), boxes.draws_symbol_art(&mapped)], [true, true]);
+        assert_eq!(CHECKS.get(), 3, "the first answer after the limit is kept");
     }
 
     /// Type with an inline graphic, a placed document, a brushed stroke and a pattern whose tile
