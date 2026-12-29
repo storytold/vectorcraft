@@ -311,7 +311,8 @@ mod tests {
     }
 
     /// The objects in the symbols and patterns of a placed file have higher ids than the document gives
-    /// out. A loss of one is noted where its symbol or pattern shows, and is no loss of a piece.
+    /// out. A loss of one is noted where its symbol or pattern shows, and is no loss of a piece. A loss
+    /// of a piece in the same art is noted there too, and nowhere else.
     #[test]
     fn a_loss_in_a_symbol_or_pattern_of_a_placed_file_is_noted_where_it_shows() {
         let mut file = Document::new(100.0, 100.0);
@@ -335,21 +336,26 @@ mod tests {
         let (flat, lost) = super::super::flatten_raster_effects_noting(&doc, None);
         assert!(flat.unwrap().peek_next_id() > ids[2].0, "pieces get ids that no object of the file has");
         let areas = [Rect::new(0.0, 0.0, 45.0, 45.0), Rect::new(55.0, 55.0, 100.0, 100.0), Rect::new(0.0, 55.0, 45.0, 100.0)];
-        let mut found = std::collections::BTreeMap::new();
-        for loss in lost.by_object {
-            let (id, piece) = (loss.id, loss.piece);
-            let lost = only(loss, Which::All);
-            let noted = areas.map(|area| {
+        let noted = |lost: &LostImages| {
+            areas.map(|area| {
                 let mut warnings = vec![];
                 lost.note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
                 warnings == [UNDECODED]
-            });
-            found.insert(id, (piece, noted));
+            })
+        };
+        let (mut found, mut of_pieces) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+        for loss in lost.by_object {
+            let (id, piece) = (loss.id, loss.piece);
+            let mut lost = only(loss, Which::All);
+            found.insert(id, (piece, noted(&lost)));
+            // A piece has an id that is on no object.
+            (lost.by_object[0].id, lost.by_object[0].piece) = (NodeId(1000), true);
+            of_pieces.insert(id, noted(&lost));
         }
-        let found: Vec<_> = found.into_iter().collect();
         let [near, far, tile] = ids;
-        let expected = [(near, (false, [true, false, false])), (far, (false, [false, true, false])), (tile, (false, [false, false, true]))];
-        assert_eq!(found, expected);
+        let expected = [(near, [true, false, false]), (far, [false, true, false]), (tile, [false, false, true])];
+        assert_eq!(of_pieces.into_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), expected.map(|(id, areas)| (id, (false, areas))));
     }
 
     #[test]

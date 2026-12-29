@@ -2,7 +2,7 @@
 //! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, MaskId, Node, NodeId, NodeKind, OpacityMask};
@@ -27,6 +27,10 @@ pub(super) struct FlattenReport {
     file: Option<String>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
+    /// The next id of the document itself: no object of its own has this id or a higher one.
+    own_next_id: u64,
+    /// The symbols and patterns of the document itself, as [`Definition::key`].
+    own_definitions: HashSet<(bool, String)>,
     /// Whether the images being made are those of staging, which later effects can draw.
     pub staging: bool,
     /// The symbol or pattern whose art is being looked at.
@@ -144,6 +148,8 @@ pub(super) struct ObjectLoss {
 pub(super) struct Definition {
     /// Whether staging made the image ([`FlattenReport::staging`]).
     pub staged: bool,
+    /// Whether it is one of the document itself and of no placed file.
+    own: bool,
     /// Whether it is a pattern, and its name.
     pub key: (bool, String),
 }
@@ -181,7 +187,10 @@ impl Reduction {
 }
 
 impl FlattenReport {
+    /// `doc` is the document before the files that it places are mounted.
     pub fn new(which: Which, doc: &Document) -> Self {
+        let symbols = doc.symbols.iter().map(|symbol| (false, symbol.name.clone()));
+        let patterns = doc.patterns.iter().map(|pattern| (true, pattern.name.clone()));
         Self {
             which,
             knocked_out: false,
@@ -192,6 +201,8 @@ impl FlattenReport {
             mask_definitions: Default::default(),
             file: None,
             first_new_id: doc.peek_next_id(),
+            own_next_id: doc.peek_next_id(),
+            own_definitions: symbols.chain(patterns).collect(),
             staging: false,
             definition: None,
             instance: None,
@@ -253,6 +264,14 @@ impl FlattenReport {
         made
     }
 
+    /// Ids from here on are of no object that a resolution warning can name in the art being looked at.
+    /// In the document's own layers, symbols and patterns, those include the objects of a placed file
+    /// whose art baking put there with the ids of the file.
+    fn first_unnamed_id(&self) -> u64 {
+        let own = self.file.is_none() && self.definition.as_ref().is_none_or(|definition| definition.own);
+        if own { self.own_next_id } else { self.first_new_id }
+    }
+
     /// The placed file, symbol or pattern whose art is being looked at. `None` in the layers.
     fn shared_art(&self) -> Option<SharedArt> {
         if let Some(key) = &self.file {
@@ -265,7 +284,8 @@ impl FlattenReport {
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`, as
     /// [`Self::in_shared_art`] does.
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
-        let definition = Definition { staged: self.staging, key: (pattern, name.to_owned()) };
+        let key = (pattern, name.to_owned());
+        let definition = Definition { staged: self.staging, own: self.own_definitions.contains(&key), key };
         self.in_shared_art(name, Some(definition), make)
     }
 
@@ -468,9 +488,18 @@ impl FlattenReport {
     /// Give the reductions and lost images recorded since `checkpoint` on pieces the flattening
     /// made to `original`, a document object (the innermost one, as the walk returns from it). A
     /// reduction on a piece with the id of `original` but no name takes its name. So do the symbol
-    /// instances that the reductions note, when `original` is not in the art of one.
+    /// instances that the reductions note, when `original` is not in the art of one. A reduction on an
+    /// object of a placed file that baking put into the document's own art goes to the object of the
+    /// document around it, which the warning can name. A lost image stays with the object of the file, as
+    /// it counts only where that object prints.
     pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
-        let generated = |id: NodeId| id.0 >= self.first_new_id;
+        if original.id.0 < self.first_new_id {
+            for loss in self.lost.iter_mut().skip(lost).filter(|loss| loss.piece) {
+                (loss.id, loss.piece) = (original.id, false);
+            }
+        }
+        let first_unnamed = self.first_unnamed_id();
+        let generated = |id: NodeId| id.0 >= first_unnamed;
         if generated(original.id) {
             return;
         }
@@ -483,9 +512,6 @@ impl FlattenReport {
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
-        }
-        for loss in self.lost.iter_mut().skip(lost).filter(|loss| loss.piece) {
-            (loss.id, loss.piece) = (original.id, false);
         }
     }
 
@@ -581,26 +607,31 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_mask_definition_keeps_its_decode_losses_under_the_source_id() {
-        let mut doc = Document::new(100.0, 100.0);
+    /// Draws an image that cannot be decoded for the raster effects of `original`, and notes it.
+    fn lose_image(doc: &mut Document, original: &Node, report: &mut FlattenReport) {
         let mut source = image(72.0);
-        source.id = doc.alloc_id();
         let NodeKind::Image(im) = &mut source.kind else { panic!("an image") };
         (im.width, im.height) = (10, 10);
         doc.images.insert(im.key.clone(), ImageBlob::png(b"\x89PNG\r\n\x1a\n".to_vec()));
+        let before = vectorcraft_render::decode_failures();
+        super::super::render(
+            doc,
+            source,
+            craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+            1.0,
+            vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
+        );
+        report.record_lost(original, before);
+    }
+
+    #[test]
+    fn a_mask_definition_keeps_its_decode_losses_under_the_source_id() {
+        let mut doc = Document::new(100.0, 100.0);
+        let source = Node::group(doc.alloc_id(), vec![]);
         let mut report = FlattenReport::new(Which::All, &doc);
         report.mask_definitions.insert("Mask copy".into());
         report.in_definition(false, "Mask copy", |report| {
-            let before = vectorcraft_render::decode_failures();
-            super::super::render(
-                &mut doc,
-                source.clone(),
-                craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
-                1.0,
-                vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
-            );
-            report.record_lost(&source, before);
+            lose_image(&mut doc, &source, report);
             report.record(&doc, &source, &image(36.0));
         });
         assert!(matches!(&report.lost[..], [loss] if loss.id == source.id && loss.images.any()));
@@ -703,8 +734,8 @@ mod tests {
         doc.raster_effects_ppi = 300.0;
         let object = Node::group(NodeId(1000), vec![]);
         let art = Arc::new(object.clone());
-        doc.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
         let mut report = FlattenReport::new(Which::All, &doc);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
         report.number_pieces_after(&doc);
         doc = report.with_piece_ids(&doc).expect("the document can give out the id of the object");
         let piece = Node::group(doc.alloc_id(), vec![]);
@@ -717,6 +748,41 @@ mod tests {
 
         let warnings = report.warnings();
         assert!(matches!(&warnings[..], [w] if w.contains("object 1000:")), "{warnings:?}");
+    }
+
+    /// Baking a geometry effect puts the art of a placed file into the layers, symbols or patterns of
+    /// the document, where an object of the file keeps its high id. Its resolution warning names the object
+    /// of the document around it. In a symbol of the file, the warning names the object itself. An image
+    /// that it lost stays with it, as a loss counts only where the object prints.
+    #[test]
+    fn file_art_baked_into_the_document_is_reported_under_the_object_around_it() {
+        let in_file = Node::group(NodeId(1000), vec![]);
+        for (definition, own) in [(None, true), (Some((false, "Own")), true), (Some((true, "Own tile")), true), (Some((false, "File")), false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.raster_effects_ppi = 300.0;
+            let placed = Node::group(doc.alloc_id(), vec![]);
+            let symbol = |name: &str, art: &Node| vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art.clone()), dynamic: false };
+            doc.symbols.push(symbol("Own", &placed));
+            doc.patterns.push(vectorcraft_doc::PatternDef::new("Own tile", vec![Arc::new(placed.clone())]));
+            let mut report = FlattenReport::new(Which::All, &doc);
+            doc.symbols.push(symbol("File", &in_file));
+            report.number_pieces_after(&doc);
+            let mut make = |report: &mut FlattenReport| {
+                report.record(&doc, &in_file, &image(36.0));
+                lose_image(&mut doc, &in_file, report);
+                report.attribute_since((0, 0), &in_file);
+                report.attribute_since((0, 0), &placed);
+            };
+            match definition {
+                Some((pattern, name)) => report.in_definition(pattern, name, make),
+                None => make(&mut report),
+            }
+            let lost: Vec<_> = report.lost.iter().map(|loss| (loss.id, loss.piece)).collect();
+            assert_eq!(lost, [(in_file.id, false)], "{definition:?}");
+            let expected = if own { placed.id } else { in_file.id };
+            let warnings = report.warnings();
+            assert!(matches!(&warnings[..], [w] if w.contains(&format!("object {}:", expected.0))), "{definition:?}: {warnings:?}");
+        }
     }
 
     /// A piece can keep the id of the object it is made of without its name.
