@@ -470,6 +470,20 @@ fn a_dragged_swatch_is_named_only_in_its_own_document() {
 
     let group = PanelDrag::Paint { paint: Paint::None, params: Value::Null, rows: None, library: None, source: None };
     assert!(!takes_drag(&group, Some(home)), "a color group has no paint");
+    let pattern = PanelDrag::paint(vectorcraft_doc::pattern::pattern_paint("Dots"));
+    assert!(!takes_drag(&pattern, Some(home)));
+    let art = PanelDrag::Art { document: home.0, reverts: home.1, ids: Vec::new() };
+    assert!(!takes_drag(&art, Some(home)));
+
+    let colors = |app: &VectorcraftApp| {
+        let row = &app.ui.find_replace_art_panel.conditions[0];
+        (row.find_color.clone(), row.replace_color.clone())
+    };
+    let before = colors(&app);
+    app.session.doc_mut().unwrap().reverts += 1;
+    take_drop(&mut app, FIND, &row);
+    take_drop(&mut app, REPLACE, &row);
+    assert_eq!(colors(&app), before);
 }
 
 /// A dragged tint uses its captured color after its base swatch changes. A Registration tint keeps its link and

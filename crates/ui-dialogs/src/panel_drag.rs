@@ -149,9 +149,11 @@ impl PanelDrag {
         matches!(self, Self::Paint { rows: Some(r), .. } if current.is_some_and(|(uid, reverts)| uid == r.document && reverts != r.reverts))
     }
 
+    /// Returns the params that `paint.setFill` and `paint.setStroke` take for a drop in `destination`.
     /// A named process swatch applies by name in its own document and uses its captured color in another document.
-    /// A Registration tint row uses its Registration link and tint in another document. Swatch rows from before
-    /// File › Revert apply nothing in their own document.
+    /// A Registration tint row uses its Registration link and tint in another document.
+    /// Returns `None` if the drag carries no paint, is a color group (which has no params), or contains swatch rows
+    /// from before File › Revert in their own document.
     pub fn paint_drop_params(&self, destination: Option<(u64, u64)>) -> Option<Value> {
         if self.stale_rows(destination) {
             return None;
