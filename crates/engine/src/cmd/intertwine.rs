@@ -696,23 +696,24 @@ fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
         room.set(room.get().and_then(|left| left.checked_sub(count)));
         room.get().is_some()
     };
-    let mut g = evaluated_for(d, id, || {
+    let mut art = evaluated_for(d, id, || {
         let art = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
         let mut art = Node { kind: NodeKind::Group { children: art, clip: false }, ..g.clone() };
         // By the group as it was, whose effects are still those of an Intertwine group.
         let mut own = g.clone();
         super::expand::drop_unused_paint(d, &mut own);
         art.appearance = own.appearance;
-        art.take_effects_as_group(&g);
+        // A Pathfinder effect of the group combines faces, not shapes, so the copies of raised members
+        // are evaluated without it and get no marks for it.
+        art.appearance.effects = g.appearance.effects_on_art();
         art.knockout = vectorcraft_doc::live::group_knockout(&g, super::live::in_knockout_group(d, id));
-        // Before the copies of raised members are: they stay marked only in a group that keeps a
-        // Pathfinder effect.
-        vectorcraft_render::effects::settle_object_pieces(d, &mut art, super::flatten::in_clipping_path(d, id));
         Ok(art)
     })?;
+    art.take_effects_as_group(&g);
+    vectorcraft_render::effects::settle_object_pieces(d, &mut art, super::flatten::in_clipping_path(d, id));
     *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
-    super::live::fix_ids(d, &mut g);
-    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    super::live::fix_ids(d, &mut art);
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
     Ok(())
 }
 

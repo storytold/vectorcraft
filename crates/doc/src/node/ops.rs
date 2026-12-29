@@ -7,11 +7,70 @@ use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
 use crate::brush_room::Reshaping;
-use craft_geom::Vec2;
+use craft_geom::{SubPath, Vec2};
+use craft_pathops::{BoolOp, try_boolean, try_unite_all};
 
 /// Do `effects` hold a visible 3D effect?
 fn three_d(effects: &[crate::Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id.starts_with("threeD."))
+}
+
+fn has_visible_effects(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible)
+}
+
+struct ImageClip<'a> {
+    path: &'a Node,
+    outer: Option<&'a ImageClip<'a>>,
+}
+
+impl ImageClip<'_> {
+    fn shows(&self, image: &Node) -> bool {
+        let Some(corners) = image.image_corners() else { return true };
+        if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            return true;
+        }
+        let mut left = PathData::single(SubPath::polyline(&corners, true));
+        for clip in std::iter::successors(Some(self), |clip| clip.outer) {
+            let path = clip.path;
+            let has_effects =
+                |n: &Node| has_visible_effects(n) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
+            if has_effects(path) || path.live_clip_has_effects(&has_effects) {
+                return true;
+            }
+            let missing_text = std::cell::Cell::new(false);
+            let parts = path.clip_parts(Some(&|_| {
+                missing_text.set(true);
+                None
+            }));
+            if missing_text.get() {
+                return true;
+            }
+            if parts.is_empty() {
+                return false;
+            }
+            for part in parts {
+                let Some(bounds) = left.bounds() else { return false };
+                let paths: Vec<_> = part.into_iter().map(|(p, rule)| (PathData::from_bezpath(&p), rule)).collect();
+                if !paths.iter().any(|(p, _)| p.bounds().is_some_and(|b| b.intersect(bounds).area() > 0.0)) {
+                    return false;
+                }
+                let cut = |p: &PathData, rule| try_boolean(&left, FillRule::NonZero, p, rule, BoolOp::Intersect, 1e-6);
+                let result = if let [(p, rule)] = paths.as_slice() {
+                    cut(p, *rule)
+                } else {
+                    let refs: Vec<_> = paths.iter().map(|(p, rule)| (p, *rule)).collect();
+                    try_unite_all(&refs).and_then(|p| cut(&p, FillRule::NonZero))
+                };
+                let Ok(inside) = result else { return true };
+                if inside.subpaths.iter().all(|s| s.area().abs() <= 1e-9) {
+                    return false;
+                }
+                left = inside;
+            }
+        }
+        true
+    }
 }
 
 /// The blend keys of composite art that one transform has already transformed. On a separation
@@ -216,23 +275,22 @@ impl Node {
         }
     }
 
-    /// Does an image among the members of this object, at any depth, show? One outside `shown`, the
-    /// box of what the clipping paths around it show, does not, unless the effects of an object
-    /// around it can move it there. Images in the art of symbols and placed documents are not looked for.
-    fn shows_image(&self, shown: Option<Rect>) -> bool {
-        let shown = shown.filter(|_| !self.appearance.effects.iter().any(|e| e.visible));
-        let clip = self.clipping_path_index();
-        let shown = match self.clipping_path() {
-            Some(path) => {
-                let area = path.geometric_bounds().unwrap_or(Rect::ZERO);
-                Some(shown.map_or(area, |around| around.intersect(area)))
-            }
-            None => shown,
-        };
-        self.editing_children().iter().enumerate().filter(|(i, c)| c.visible && clip != Some(*i)).any(|(_, c)| match c.kind {
-            NodeKind::Image(_) => shown.is_none_or(|s| c.geometric_bounds().is_some_and(|b| b.intersect(s).area() > 0.0)),
-            _ => !c.is_compound_shape() && c.shows_image(shown),
-        })
+    /// Does this object or one of its members show an image? Clip paths cut the image's frame
+    /// after a bounds check. Visible effects can move art into a clip, and visible paint on an
+    /// image can extend beyond its frame. A clip that cannot be resolved leaves the image counted.
+    /// This walks the stored members and leaves symbol and placed document contents alone.
+    fn shows_image(&self, clips: Option<&ImageClip<'_>>) -> bool {
+        let clips = clips.filter(|_| !has_visible_effects(self));
+        if matches!(self.kind, NodeKind::Image(_)) {
+            return self.appearance.items.iter().any(|i| i.visible()) || clips.is_none_or(|clip| clip.shows(self));
+        }
+        let index = self.clipping_path_index();
+        let inner = self.clipping_path().map(|path| ImageClip { path, outer: clips });
+        let clips = inner.as_ref().or(clips);
+        self.editing_children()
+            .iter()
+            .enumerate()
+            .any(|(i, c)| c.visible && !c.is_guide() && index != Some(i) && !c.is_compound_shape() && c.shows_image(clips))
     }
 
     /// Can a visible 3D effect build faces from this object, which is no group or layer? That is

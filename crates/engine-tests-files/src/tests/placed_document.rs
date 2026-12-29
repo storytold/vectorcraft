@@ -1201,8 +1201,8 @@ fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
 }
 
 /// A save for a version without placed documents says that the Pathfinder effect of one no longer
-/// combines the faces of its 3D effect. Without a 3D effect, or for a version that holds the placed
-/// document, nothing is lost and no warning is given.
+/// combines the faces of its 3D effect, including in stored brush art. Without a 3D effect, or
+/// for a version that holds the placed document, nothing is lost and no warning is given.
 #[test]
 fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
     let dir = Folder::new("placed-save-faces");
@@ -1210,22 +1210,28 @@ fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
     source(&src, 100.0, 50.0, RED, 1);
     let effect = |id: &str| vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
     let older = vectorcraft_format::PLACED_SINCE - 1;
-    for (effects, version, warned) in [
-        (vec!["threeD.extrude", "pathfinder.add"], older, true),
-        (vec!["threeD.extrude", "pathfinder.add"], vectorcraft_format::LIVE_STAR_SINCE, false),
-        (vec!["threeD.extrude"], older, false),
-        (vec!["pathfinder.add"], older, false),
+    for (effects, version, in_brush, warned) in [
+        (vec!["threeD.extrude", "pathfinder.add"], older, false, true),
+        (vec!["threeD.extrude", "pathfinder.add"], older, true, true),
+        (vec!["threeD.extrude", "pathfinder.add"], vectorcraft_format::LIVE_STAR_SINCE, false, false),
+        (vec!["threeD.extrude"], older, false, false),
+        (vec!["pathfinder.add"], older, false, false),
     ] {
         let mut s = session();
         let id = place(&mut s, &src);
         s.edit("test", |d, _| {
             d.node_mut(id).unwrap().appearance.effects = effects.iter().map(|id| effect(id)).collect();
+            if in_brush {
+                let art = d.remove(id).unwrap();
+                let kind = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art: Node::clone(&art), ..Default::default() });
+                vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Placed Art".into(), kind }]);
+            }
             Ok(())
         })
         .unwrap();
         let out = s.execute("document.serialize", &json!({"format": "vectorcraft", "version": version})).unwrap();
         let said = out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("3D effect"));
-        assert_eq!(said, warned, "{effects:?} in version {version}: {}", out["warnings"]);
+        assert_eq!(said, warned, "{effects:?} in version {version}, stored brush: {in_brush}: {}", out["warnings"]);
     }
 }
 

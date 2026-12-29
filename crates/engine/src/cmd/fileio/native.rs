@@ -219,11 +219,12 @@ const HALFTONE_LIMITED: &str =
 /// as a group of its art.
 const PLACED_FACES_APART: &str = "the file's version holds placed documents as groups of their art, without their Pathfinder effects: the faces of those with a 3D effect are saved uncombined";
 
-/// Does `doc` hold a placed document whose visible Pathfinder effect goes with a 3D effect that can
-/// build faces ([`vectorcraft_doc::Node::has_faces`])? A group for an older version leaves it off.
+/// Does `doc`, including its stored brush art, hold a placed document whose visible Pathfinder
+/// effect goes with a 3D effect that can build faces ([`vectorcraft_doc::Node::has_faces`])? A
+/// group for an older version leaves the Pathfinder effect off.
 fn combines_placed_faces(doc: &Document) -> bool {
     let mut any = false;
-    doc.visit_placed(|n, _| {
+    crate::cmd::links::with_brush_art(doc).visit_placed(|n, _| {
         any |= n.has_faces() && n.appearance.effects.iter().any(|e| e.visible && vectorcraft_render::effects::is_pathfinder(&e.id));
     });
     any
