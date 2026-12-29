@@ -21,7 +21,7 @@ use super::super::flatten::{
     flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::links::LinkBase;
-use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
+use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
 use super::load::{EDITING_DAMAGED, err, importing_drawing, restore};
 use super::reader::{Eps, Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption, file_name};
@@ -271,12 +271,17 @@ pub fn check_scoped_export(p: &Value, command: &str) -> Result<()> {
 
 /// Refuse editing copies of cropped exports before scheduling any file work.
 pub fn check_editable_scope(doc: &Document, p: &Value) -> Result<()> {
+    editable_scope(doc, p, || switch_or(p, "selectedOnly", false, C))
+}
+
+/// [`check_editable_scope`] with `selected_only` read when the file is to be editable.
+fn editable_scope(doc: &Document, p: &Value, selected_only: impl FnOnce() -> Result<bool>) -> Result<()> {
     let set = params(p)?;
     if editable_requested(p, C)?
         && (doc.artboards.len() != 1
             || set.use_artboards == Some(true)
             || (set.use_artboards != Some(false) && set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?.is_some())
-            || switch_or(p, "selectedOnly", false, C)?)
+            || selected_only()?)
     {
         return Err(bad(C, EDITABLE_SCOPE));
     }
@@ -440,8 +445,13 @@ pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
 }
 
 fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
-    check_editable_scope(doc, p)?;
-    if saving && bool_or(p, "selectedOnly", false) {
+    if !saving {
+        return check_editable_scope(doc, p);
+    }
+    // A null option of a save counts as left out.
+    let selected_only = !matches!(p.get("selectedOnly"), Some(Value::Null)) && switch_or(p, "selectedOnly", false, C)?;
+    editable_scope(doc, p, || Ok(selected_only))?;
+    if selected_only {
         return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
     }
     Ok(())
