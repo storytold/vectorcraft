@@ -11,7 +11,7 @@ use vectorcraft_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;
 use super::print::{settings, to_json};
-use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, index, switch_or};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, index, recorded_switch_or, switch_or};
 
 const SET: &str = "print.tiling.set";
 
@@ -104,7 +104,7 @@ fn set_origin(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
     let current = settings(SET, doc, &json!({}))?;
     let mut set = current.clone();
-    set.tile_origin = if bool_or(p, "reset", false) {
+    set.tile_origin = if recorded_switch_or(p, "reset", false, SET)? {
         TileOrigin::default()
     } else {
         let at = point(p, "origin").filter(|q| q.x.is_finite() && q.y.is_finite());

@@ -636,7 +636,7 @@ fn changes(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
 
 /// Whether the code at `at` can run before `pos`. A closure around it that does not hold `pos` runs, unless all that its
 /// scope does with it is to drop it: a use after `pos` can come before it in the next turn of a loop. `idle` has the start of each closure that was found not to run.
-fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
+pub(super) fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
     let Some((span, own)) = closure_around(m, all, at).filter(|(span, _)| !(span.0 <= pos && pos <= span.1)) else { return true };
     // The search ends at the first closure that runs.
     if !idle.insert(span.0) {
