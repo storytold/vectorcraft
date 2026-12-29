@@ -530,6 +530,32 @@ fn adjustments_of_fills_and_members_export_as_the_colors_that_are_shaded() {
     }
 }
 
+/// Invert Colors on a member of a group with a Vector Bevel inverts the facets that the export makes of the
+/// member, and Invert Colors on the group then inverts them back.
+#[test]
+fn the_adjustment_of_a_member_recolors_the_facets_of_its_groups_bevel() {
+    let invert = (crate::addons::color::INVERT, json!({}));
+    let facets = |member: &[(&str, serde_json::Value)], own: &[(&str, serde_json::Value)]| -> Vec<Color> {
+        let square = with_effects(blue_square(52, 100.0), member);
+        let group = with_effects(Node::group(NodeId(50), vec![Arc::new(square)]), &[(crate::VECTOR_BEVEL, json!({}))]);
+        path_fills(&bake_document(&doc_with(with_effects(group, own))).unwrap())
+    };
+    let one = std::slice::from_ref(&invert);
+    let plain = facets(&[], &[]);
+    let shades: std::collections::BTreeSet<_> = plain.iter().map(Color::to_hex).collect();
+    assert!(shades.len() > 1, "{shades:?}");
+    let inverted: Vec<[f32; 3]> = plain.iter().map(|c| c.to_rgb().map(|v| 1.0 - v)).collect();
+    let unchanged: Vec<[f32; 3]> = plain.iter().map(Color::to_rgb).collect();
+    for (what, own, want) in [("the member", &[][..], inverted), ("the member and the group", one, unchanged)] {
+        let got = facets(one, own);
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (got, want) in got.iter().map(Color::to_rgb).zip(want) {
+            let off = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 5e-3, "{what}: {got:?}, not {want:?}");
+        }
+    }
+}
+
 /// The meshes of a solid, which a model file gets, have the colors that Invert Colors on the object gives.
 #[test]
 fn the_meshes_of_a_solid_take_the_adjustments_of_the_object() {
@@ -621,8 +647,9 @@ fn an_adjustment_recolors_the_shaded_faces_of_3d_and_vector_bevel() {
     }
 }
 
-/// The adjustment waits for the object's own shaded Extrude. When two fills use Rendered Extrude,
-/// it recolors both fills first even if a gradient or a later Offset Path makes one fall back to shaded faces.
+/// The adjustment waits for the object's own shaded Extrude, and for the shaded Revolve of a fill. When two
+/// fills use Rendered Extrude, it recolors both fills first even if a gradient or a later Offset Path makes
+/// one fall back to shaded faces.
 #[test]
 fn rendered_fills_defer_to_object_extrude_and_keep_adjustments_when_one_falls_back() {
     let rendered = fx("threeD.extrude", json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}}));
@@ -632,6 +659,12 @@ fn rendered_fills_defer_to_object_extrude_and_keep_adjustments_when_one_falls_ba
     let shaded = with_effects(square.clone(), &[("threeD.extrude", json!({"depth": 10}))]);
     let d = doc_with(shaded.clone());
     assert!(adjusts_evaluated_art(Some(&d), &shaded));
+
+    // A shaded Revolve on the fill draws in place of the object's own Rendered Extrude.
+    let mut revolved = with_effects(square.clone(), &[("threeD.extrude", rendered.params.clone())]);
+    revolved.appearance.fill_mut().unwrap().effects = vec![fx(crate::REVOLVE, json!({}))];
+    let d = doc_with(revolved.clone());
+    assert!(adjusts_evaluated_art(Some(&d), &revolved));
 
     let mut gradient = FillLayer::new(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()))));
     gradient.effects.push(rendered);

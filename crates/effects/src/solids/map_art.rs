@@ -636,7 +636,8 @@ impl MeshMaps {
             }
         }
         let [r, g, b, alpha] = color;
-        let graphics = super::MeshGraphics { face, graphics: vec![], map: Some(map), center, unrolled, art, opacity: 1.0, object: alpha };
+        let graphics =
+            super::MeshGraphics { face, graphics: vec![], map: Some(map), center, unrolled, art, opacity: 1.0, object: alpha, recolor: None };
         Some(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(mesh, [r, g, b, if self.bare { 0.0 } else { alpha }]) })
     }
 }

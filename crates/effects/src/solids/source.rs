@@ -170,7 +170,7 @@ fn builds_area(n: &Node) -> bool {
 }
 
 /// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
-fn needs(n: &Node) -> bool {
+pub(super) fn needs(n: &Node) -> bool {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         if resolves(n) {
@@ -268,9 +268,10 @@ pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, 
     resolve_with(doc, n, label, fx, false, false)
 }
 
-/// The plain art of `n` for its Revolve or other 3D effect, with the object's own color adjustments applied.
-pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node) -> Result<Cow<'a, Node>, String> {
-    let fx = if crate::has_revolve(n) { None } else { carried_solid(n) };
+/// The plain art of `n` for its Revolve (`revolves`) or its other 3D effect, with the object's own color
+/// adjustments applied.
+pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node, revolves: bool) -> Result<Cow<'a, Node>, String> {
+    let fx = if revolves { None } else { carried_solid(n) };
     resolve_with(doc, n, "", fx, false, true)
 }
 

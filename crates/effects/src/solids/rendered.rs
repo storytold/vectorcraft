@@ -77,7 +77,7 @@ fn renders(n: &Node) -> bool {
 
 /// Does `n` need recoloring before its selected 3D effects build Rendered images?
 pub(crate) fn makes_image(doc: Option<&Document>, n: &Node) -> bool {
-    match image_plan(n) {
+    match image_plan(n, super::builds_revolve(n)) {
         ImagePlan::None => false,
         ImagePlan::One => doc.is_none_or(|d| own_rendered_warning(d, n).is_none()),
         ImagePlan::SeveralRows => true,
@@ -94,20 +94,25 @@ enum ImagePlan {
 }
 
 /// The Rendered effects of `n` that can keep their images past later effects, before checking for fallback.
-fn image_plan(n: &Node) -> ImagePlan {
-    let index = |effects: &[Effect], revolves| {
+/// With `revolves` they are those of the art that Revolve builds, otherwise those of the art that Extrude &
+/// Bevel, Inflate or Rotate builds.
+fn image_plan(n: &Node, revolves: bool) -> ImagePlan {
+    let index = |effects: &[Effect]| {
         if revolves { effects.iter().position(|fx| fx.visible && crate::is_revolve(&fx.id)) } else { super::solid(effects).map(|(at, _)| at) }
     };
     let renders = |effects: &[Effect], at: usize| crate::renders_image(&effects[at]) && !reshapes_paths_only(&effects[at + 1..]);
     let own = &n.appearance.effects;
-    if let Some(at) = index(own, true).or_else(|| index(own, false)) {
+    if let Some(at) = index(own) {
         return if renders(own, at) { ImagePlan::One } else { ImagePlan::None };
     }
 
-    let revolves = crate::has_revolve(n);
-    let rendered_rows = n.appearance.items.iter().filter(|i| i.visible()).filter_map(|i| {
+    // A fill or stroke that paints nothing makes no art, except on a symbol instance, where its effects go
+    // on the fills or strokes of the symbol's art.
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let drawn = |i: &vectorcraft_doc::AppearanceItem| if instance { i.visible() } else { crate::paints(i) };
+    let rendered_rows = n.appearance.items.iter().filter(|i| drawn(i)).filter_map(|i| {
         let effects = i.effects();
-        let at = index(effects, revolves)?;
+        let at = index(effects)?;
         crate::renders_image(&effects[at]).then_some(&effects[at + 1..])
     });
     // The warning covers the whole object, so it decides only when exactly one row uses Rendered.
@@ -129,27 +134,32 @@ fn has_own_adjustment(n: &Node) -> bool {
 
 /// The recolored source for an export of `n` when its own adjustments apply to its Rendered images.
 pub(crate) fn recolored_export_source(doc: &Document, n: &Node) -> Option<Node> {
-    if has_own_adjustment(n) && makes_image(Some(doc), n) { recolored_source(Some(doc), n) } else { None }
+    if has_own_adjustment(n) && makes_image(Some(doc), n) { recolored_source(Some(doc), n, super::builds_revolve(n)) } else { None }
 }
 
-/// The drawn art of `n` built with its own color adjustments when a Rendered effect can keep its image.
-/// With several Rendered rows, a warning can come from any row, so the art and its warning are kept.
+/// The art that `draw` builds of `n`, with its own color adjustments, when a Rendered effect can keep its
+/// image. `revolves` tells whether `draw` builds the art of Revolve or that of the other 3D effects.
+/// With one Rendered effect, `draw` builds no shaded faces once its image can't be made, and there is no art
+/// then. With several Rendered rows, a warning can come from any row, so the art and its warning are kept.
 pub(crate) fn draw_recolored(
     doc: Option<&Document>,
     n: &Node,
+    revolves: bool,
     build: super::Build,
     warning: &mut Option<String>,
-    draw: impl FnOnce(&Node, &mut Option<String>) -> Option<Node>,
+    draw: impl FnOnce(&Node, super::Build, &mut Option<String>) -> Option<Node>,
 ) -> Option<Node> {
     if !matches!(build, super::Build::Draw | super::Build::Draft) || !has_own_adjustment(n) {
         return None;
     }
-    let plan = image_plan(n);
-    if plan == ImagePlan::None {
-        return None;
-    }
+    let plan = image_plan(n, revolves);
+    let build = match plan {
+        ImagePlan::None => return None,
+        ImagePlan::One => build.image_only(),
+        ImagePlan::SeveralRows => build,
+    };
     let mut fallback = None;
-    let art = draw(&recolored_source(doc, n)?, &mut fallback)?;
+    let art = draw(&recolored_source(doc, n, revolves)?, build, &mut fallback)?;
     if plan == ImagePlan::One && fallback.is_some() {
         return None;
     }
@@ -159,10 +169,11 @@ pub(crate) fn draw_recolored(
     Some(super::without_instance_pathfinder(n, art))
 }
 
-/// The plain art that the 3D effects of `n` build from, with its color adjustments applied and hidden.
-/// Effects keep their places in the list, by which a plug-in effect is reported.
-fn recolored_source(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let mut art = super::source::resolve_recolored(doc, n).ok()?.into_owned();
+/// The plain art that Revolve (`revolves`) or the other 3D effects of `n` build from, with the color
+/// adjustments of `n` applied and hidden. Effects keep their places in the list, by which a plug-in effect is
+/// reported.
+fn recolored_source(doc: Option<&Document>, n: &Node, revolves: bool) -> Option<Node> {
+    let mut art = super::source::resolve_recolored(doc, n, revolves).ok()?.into_owned();
     for fx in art.appearance.effects.iter_mut().filter(|e| crate::is_adjustment(&e.id)) {
         fx.visible = false;
     }
@@ -175,7 +186,7 @@ pub fn own_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option
         return None;
     }
     let mut warning = None;
-    if crate::has_revolve(n) {
+    if super::builds_revolve(n) {
         let _ = crate::revolve::art_reporting(Some(doc), n, false, super::Build::Check, &mut warning);
     } else {
         let _ = super::solid_art_reporting(Some(doc), n, super::Build::Check, &mut warning);

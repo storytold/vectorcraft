@@ -4099,13 +4099,14 @@ fn outlined_art(
     }
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         // The instance's own geometry effects reshape what the symbol's members draw.
+        let marked = marked_live.then(MarkedStrokes::enter);
         if reshaped_instance {
-            let _marked = marked_live.then(MarkedStrokes::enter);
             crate::group::instance_members_as_drawn(paint_doc, n, &mut art);
         } else if evaluates_live {
             // The projection reaches the raised parts of the Intertwine groups.
             crate::group::in_symbol_of(n, || group_intertwines(paint_doc, &mut art));
         }
+        drop(marked);
         add_instance_row_effects(symbols, n, &mut art);
         if marked_type.is_some() || (marked_live && !marks_character_strokes()) {
             // Expand Appearance can make this art objects of the document, which does not save the mark.

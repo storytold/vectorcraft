@@ -738,6 +738,7 @@ fn texture_reads_keep_the_readers_used_last() {
         art: vec![],
         opacity: 1.0,
         object: 1.0,
+        recolor: None,
     };
     let mut reads = TextureReads::default();
     let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|((l, _), _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();

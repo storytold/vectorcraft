@@ -1450,10 +1450,86 @@ fn an_adjustment_of_the_object_recolors_what_its_image_is_rendered_from() {
         assert_eq!(pixels(&drawn(&inverted)), pixels(&drawn(&yellow)), "{id}: drawn");
         assert_eq!(pixels(&draft(&inverted)), pixels(&draft(&yellow)), "{id}: draft");
 
-        let source = recolored_source(None, &inverted).unwrap();
+        let source = recolored_source(None, &inverted, id == crate::REVOLVE).unwrap();
         let listed = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         assert_eq!(listed(&source), listed(&inverted), "{id}: the effects keep their places");
         assert_eq!(source.appearance.effects.iter().map(|e| e.visible).collect::<Vec<_>>(), [false, true], "{id}");
+    }
+}
+
+/// The colors of the filled paths in `art`, in drawing order.
+fn fill_colors(art: &Node) -> Vec<String> {
+    let mut out = vec![];
+    art.walk(&mut |c| {
+        if matches!(c.kind, NodeKind::Path { .. }) {
+            out.extend(c.appearance.fill_paint().color().map(|c| c.to_hex()));
+        }
+    });
+    out
+}
+
+/// A shaded Revolve on the fill of a path draws in place of the Rendered Extrude & Bevel on the object, so
+/// the object's adjustment waits for the shaded faces. On the fill of a group it draws nothing: the group
+/// draws its own effect's image, rendered from the adjusted colors.
+#[test]
+fn an_adjustment_goes_with_the_3d_effect_that_is_drawn() {
+    use vectorcraft_doc::color::{Gradient, GradientPaint};
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let params = json!({"render": {"mode": "rendered", "quality": "low"}});
+    let revolve = || crate::new_effect(crate::REVOLVE, &json!({})).unwrap();
+    let inverted = |n: &Node| {
+        let mut n = n.clone();
+        n.appearance.effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+        n
+    };
+    let drawn_in = |n: &Node| three_d_art_drawn_in(Some(&doc), n, false).expect("the 3D effect draws");
+
+    let mut path = solid_square(super::super::EXTRUDE, Color::rgb(0.0, 0.0, 1.0), params.clone());
+    path.appearance.fill_mut().unwrap().effects.push(revolve());
+    let shaded = fill_colors(&drawn_in(&path).0);
+    assert!(!shaded.is_empty());
+    let (art, recolored) = drawn_in(&inverted(&path));
+    assert_eq!((fill_colors(&art), images(&art).len(), recolored), (shaded.clone(), 0, false));
+    assert!(!makes_image(Some(&doc), &inverted(&path)));
+    // Nor does a Rendered Revolve on a fill without paint make an image.
+    let mut unpainted = vectorcraft_doc::FillLayer::new(Paint::None);
+    unpainted.effects.push(crate::new_effect(crate::REVOLVE, &params).unwrap());
+    path.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(unpainted));
+    let (art, recolored) = drawn_in(&inverted(&path));
+    assert_eq!((fill_colors(&art), images(&art).len(), recolored), (shaded, 0, false));
+    assert!(!makes_image(Some(&doc), &inverted(&path)));
+
+    let group = |paint: Paint| {
+        let member = Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(paint, Paint::None, 0.0));
+        let mut g = Node::group(NodeId(10), vec![Arc::new(member)]);
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+        fill.effects.push(revolve());
+        g.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+        g.appearance.effects.push(crate::new_effect(super::super::EXTRUDE, &params).unwrap());
+        g
+    };
+    let pixels = |art: &Node| images(art).iter().filter_map(|i| i.pixels.as_ref().map(|b| b.bytes.to_vec())).collect::<Vec<_>>();
+    let (blue, yellow) = (group(Paint::solid(Color::rgb(0.0, 0.0, 1.0))), group(Paint::solid(Color::rgb(1.0, 1.0, 0.0))));
+    let want = pixels(&drawn_in(&yellow).0);
+    assert_eq!(want.len(), 1);
+    let (art, recolored) = drawn_in(&inverted(&blue));
+    assert_eq!((pixels(&art), recolored), (want, true));
+    assert!(makes_image(Some(&doc), &inverted(&blue)));
+    assert!(crate::exports_three_d(&blue));
+    let gradient = group(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+    assert_eq!(own_rendered_warning(&doc, &gradient).as_deref(), Some(OPAQUE_ONLY));
+}
+
+/// The art made only for its image has no shaded faces when the image can't be made, as with a gradient fill.
+#[test]
+fn art_made_for_its_image_builds_no_faces_without_one() {
+    use super::super::Build;
+    use vectorcraft_doc::color::{Gradient, GradientPaint};
+    for id in FOUR {
+        let mut n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        n.appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let faces = |build: Build| three_d_art(None, &n, build).is_some_and(|art| faces_bounds(&art).is_some());
+        assert_eq!([Build::Draw, Build::DrawImage, Build::Draft, Build::DraftImage].map(faces), [true, false, true, false], "{id}");
     }
 }
 

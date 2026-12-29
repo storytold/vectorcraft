@@ -4311,9 +4311,9 @@ fn a_hidden_blend_in_a_clipping_path_leaves_room_for_the_visible_blend() {
     assert_eq!(paths.iter().filter(|p| (p.width() - 60.0).abs() < 1e-6).count(), 3, "{paths:?}");
 }
 
-/// Under an instance's own effect and those of its fill and stroke, the stroke that an envelope with
-/// Distort Appearance outlines takes the effect of the stroke, also in an Intertwine group, and a repeat
-/// keeps its URL.
+/// Under an instance's own effect or its perspective, and the effects of its fill and stroke, the stroke that
+/// an envelope with Distort Appearance outlines takes the effect of the stroke, also in an Intertwine group.
+/// A repeat keeps its URL.
 #[test]
 fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
     let mut square = square_at_100();
@@ -4322,8 +4322,8 @@ fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
     let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("an envelope") };
     options.distort_appearance = true;
     let moved = |x: f64, y: f64| effect("distort.transform", serde_json::json!({"moveH": x, "moveV": y}));
-    let drawn = |holder: NodeKind, stroke_by: f64| {
-        let mut n = with_effect(instance_of(6, "s"), moved(5.0, 0.0));
+    let drawn = |holder: NodeKind, stroke_by: f64, plane: bool| {
+        let mut n = if plane { on_plane(instance_of(6, "s")) } else { with_effect(instance_of(6, "s"), moved(5.0, 0.0)) };
         let mut fill = FillLayer::new(Paint::None);
         fill.effects.push(moved(0.0, 30.0));
         let mut stroke = StrokeLayer::new(Paint::None, 1.0);
@@ -4332,7 +4332,8 @@ fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
         // The vertical moves that each path takes from the fill and the stroke of the instance. The outline
         // of the stroke is a compound path, whose members have no fill or stroke of their own.
         let mut moves = vec![];
-        drawn_instance_of(&Node::new(NodeId(20), holder), &n).walk(&mut |c| {
+        let symbol = Node::new(NodeId(20), holder);
+        crate::reshape::as_art(Some(&doc_with_symbols(vec![("s", symbol.clone())])), &n, Some(&symbol)).unwrap().walk(&mut |c| {
             assert!(!c.extras().outlined_text_stroke, "no mark is left");
             if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !c.appearance.items.is_empty() {
                 let effects = c.appearance.items.iter().flat_map(|i| i.effects());
@@ -4346,9 +4347,11 @@ fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
         ("an Intertwine group", NodeKind::Intertwine { children: vec![Arc::new(envelope)] }),
     ];
     for (what, holder) in holders {
-        let moves = drawn(holder, 70.0);
-        // The square that sizes the envelope has only a fill.
-        assert_eq!(moves, [30.0, 30.0, 70.0], "{what}");
+        for plane in [false, true] {
+            let moves = drawn(holder.clone(), 70.0, plane);
+            // The square that sizes the envelope has only a fill.
+            assert_eq!(moves, [30.0, 30.0, 70.0], "{what}, in perspective: {plane}");
+        }
     }
 
     let mut repeat = one_cell(square_at_100());
@@ -5406,8 +5409,8 @@ fn the_effects_in_the_live_objects_of_an_instance_in_perspective_run_before_its_
 }
 
 /// The live objects in the symbol of an instance that only its perspective reshapes are drawn on its plane:
-/// each 100 pt square they draw has its corners projected, also in a group with an effect and in a
-/// compound shape.
+/// each 100 pt square they draw has its corners projected, also in a group with a geometry, Pathfinder or 3D
+/// effect and in a compound shape.
 #[test]
 fn the_live_objects_of_an_instance_in_perspective_are_drawn_on_its_plane() {
     let pair = || {
@@ -5421,7 +5424,17 @@ fn the_live_objects_of_an_instance_in_perspective_are_drawn_on_its_plane() {
     let mut shape = around(pair());
     shape.extras_mut().compound_shape = true;
     let woven = Node::new(NodeId(12), NodeKind::Intertwine { children: vec![Arc::new(square_at_100())] });
+    // Without a bend, the envelope draws the square as it is.
+    let mut envelope = in_an_envelope(Arc::new(square_at_100()));
+    let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+    let vectorcraft_doc::live::EnvelopeKind::Warp { bend, .. } = &mut **kind else { panic!("a warp") };
+    *bend = 0.0;
+    let empty = || serde_json::json!({});
     let cases: [(&str, Node, &[f64]); _] = [
+        ("an envelope", envelope, &[100.0]),
+        ("a placed document", Node::new(NodeId(12), placed_square("in-a-symbol-in-perspective")), &[100.0]),
+        ("a repeat in a group with a Pathfinder effect", with_effect(around(pair()), effect("pathfinder.add", empty())), &[100.0, 210.0]),
+        ("a repeat in a group with a 3D effect", with_effect(around(pair()), effect("threeD.extrude", empty())), &[100.0, 210.0]),
         ("a repeat", pair(), &[100.0, 210.0]),
         ("a blend", blend_of_squares(), &[100.0, 200.0, 300.0]),
         ("an Intertwine group", woven, &[100.0]),

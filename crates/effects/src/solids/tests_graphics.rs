@@ -92,6 +92,28 @@ fn a_graphic_is_drawn_on_the_front_cap_at_its_offset_size_and_turn() {
     assert!((b.width() - 10.0 * 2f64.sqrt()).abs() < 1e-6);
 }
 
+/// Invert Colors on the object also inverts the red graphic on its meshes, on a cap and on Revolve's side.
+#[test]
+fn the_graphics_on_a_mesh_take_the_adjustments_of_the_object() {
+    let d = document();
+    let colors = |n: &Node| {
+        let parts = super::super::three_d_meshes_in(Some(&d), n).unwrap();
+        let mut out = vec![];
+        for g in parts.iter().filter_map(|p| p.graphics.as_ref()) {
+            let art = mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(9), g).unwrap().expect("the graphic is drawn");
+            art.walk(&mut |c| out.extend(c.appearance.items.iter().filter_map(|i| i.paint().color()).map(|c| c.to_hex())));
+        }
+        out.dedup();
+        out
+    };
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let plain = object(id, json!({"graphics": [{"symbol": "Mark"}]}));
+        let mut inverted = plain.clone();
+        inverted.appearance.effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+        assert_eq!([colors(&plain), colors(&inverted)], [["#ff0000"], ["#00ffff"]], "{id}");
+    }
+}
+
 #[test]
 fn a_mesh_carries_its_caps_graphics_flat_in_the_arts_plane() {
     let d = document();

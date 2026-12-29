@@ -421,6 +421,11 @@ fn map_paint(p: &mut Paint, map: &ColorMap, swatches: &SwatchKinds) -> bool {
     map_links(p, &|c, link, tint| map.apply_link(c, link, tint, swatches))
 }
 
+/// `p`'s colors through `map`, with the swatches of `doc`.
+pub(crate) fn recolor_paint(doc: Option<&Document>, p: &mut Paint, map: &ColorMap) {
+    map_paint(p, map, &|name| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name)));
+}
+
 impl ColorVisitor for Live<'_, '_> {
     fn paint(&mut self, p: &mut Paint) -> bool {
         map_paint(p, self.map, self.swatches)

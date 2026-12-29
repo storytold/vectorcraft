@@ -1186,6 +1186,7 @@ fn surface_meshes_of(
             art,
             opacity: 1.0,
             object: (opacity * member).clamp(0.0, 1.0),
+            recolor: None,
         };
         out.push(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(side, color) });
     }
@@ -1379,8 +1380,9 @@ pub(crate) fn art_with_adjustments(
     if !has_revolve(n) {
         return None;
     }
-    if let Some(art) = crate::rendered::draw_recolored(doc, n, build, warning, |source, warning| art_from_source(doc, source, expand, build, warning))
-    {
+    let recolored =
+        crate::rendered::draw_recolored(doc, n, true, build, warning, |source, build, warning| art_from_source(doc, source, expand, build, warning));
+    if let Some(art) = recolored {
         return Some((art, true));
     }
     art_from_source(doc, n, expand, build, warning).map(|art| (art, false))
@@ -1426,7 +1428,7 @@ fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build,
         let item = surface_item(&shape.items)?;
         let later = n.appearance.effects.get(index + 1..).unwrap_or_default();
         let image = surface_image(ImageFor { doc, id: n.id, build, apart: false }, fx, later, shape, warning);
-        if check_only {
+        if check_only || build.gives_up(warning) {
             return None;
         }
         if let Some((behind, image)) = image {
@@ -1472,7 +1474,7 @@ fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build,
                 // behind every item's art, as the shaded faces' shadow does.
                 let later = item.effects().get(index + 1..).unwrap_or_default();
                 let image = surface_image(ImageFor { doc, id: n.id, build, apart: true }, fx, later, &shape, warning);
-                if check_only {
+                if check_only || build.gives_up(warning) {
                     continue;
                 }
                 if let Some((behind, mut image)) = image {
@@ -1557,7 +1559,9 @@ fn surface_image(to: ImageFor, fx: &Effect, later: &[Effect], shape: &Profile, w
             };
             match to.build {
                 Build::Bounds => crate::solids::rendered::bounds_art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
-                Build::Draw | Build::Draft => crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                Build::Draw | Build::Draft | Build::DrawImage | Build::DraftImage => {
+                    crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some)
+                }
                 _ => image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image))),
             }
         })
@@ -1808,7 +1812,7 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
     // surfaces and on the shadow plane; the shaded faces when it can't be made.
     let later = n.appearance.effects.get(index + 1..).unwrap_or_default();
     let image = members_image(ImageFor { doc, id: n.id, build, apart: false }, fx, later, shapes, b, options, warning);
-    if check_only {
+    if check_only || build.gives_up(warning) {
         return None;
     }
     if let Some(image) = image {
