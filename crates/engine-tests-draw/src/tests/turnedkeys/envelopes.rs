@@ -115,7 +115,8 @@ fn a_stretch_that_slants_the_drawn_key_takes_an_older_envelopes_contents_along()
 }
 
 /// A move, and a stretch along the page, leave an older envelope in a key drawn a quarter turn round
-/// without axes, its contents along the page.
+/// without axes, its contents along the page. The stretch changes how the curved side shares the contents
+/// out, as it does for the same envelope with no blend around it.
 #[test]
 fn an_older_envelope_in_a_turned_key_gets_no_axes_from_a_move_or_a_stretch() {
     let mut s = session();
@@ -126,9 +127,16 @@ fn an_older_envelope_in_a_turned_key_gets_no_axes_from_a_move_or_a_stretch() {
     s.execute("object.move", &json!({"dx": 0, "dy": 30, "drawn": true})).unwrap();
     let want: Vec<Point> = before.iter().map(|p| *p + Vec2::new(0.0, 30.0)).collect();
     assert_at(&contents(&s, e, &CONTENTS), &want, "moved");
+    // The envelope as drawn, on its own, takes the same stretch.
+    let mut alone = Node::clone(&drawn_object(&s.doc().unwrap().doc, e).unwrap());
+    alone.transform(Affine::new([1.5, 0.0, 0.0, 1.0, -125.0, 0.0]), false);
+    let alone = EnvelopeMap::of(&alone).unwrap();
     s.execute("object.scale", &json!({"sx": 150, "sy": 100, "origin": [250, 280], "basis": "page", "drawn": true})).unwrap();
+    let stretched = contents(&s, e, &CONTENTS);
+    let corners = |at: &[Point]| [at[0], at[1], at[3]];
     let want: Vec<Point> = want.iter().map(|p| Point::new(250.0 + 1.5 * (p.x - 250.0), p.y)).collect();
-    assert_at(&contents(&s, e, &CONTENTS), &want, "stretched");
+    assert_at(&corners(&stretched), &corners(&want), "stretched corners");
+    assert_at(&stretched, &CONTENTS.map(|(u, v)| alone.at(u, v)), "stretched");
     let NodeKind::Envelope { kind, .. } = stored(&s, e).kind else { panic!("expected an envelope") };
     let EnvelopeKind::TopObject { corners, axes, .. } = *kind else { panic!("expected a top object envelope") };
     assert_eq!((corners, axes), (None, None));

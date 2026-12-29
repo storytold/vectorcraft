@@ -18140,7 +18140,7 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
 /// Type whose own fills and strokes paint with one gradient, each at a place of its own, or whose
 /// gradient a Transform moves, is written as type and comes back with each gradient where the type has
 /// it: a fill and a stroke, over each other in either order, at the place of the type's box or by hand,
-/// two fills, a stroke inside the outline, gradients held by other settings that the data writes with
+/// two fills, gradients held by other settings that the data writes with
 /// the same stops, very short ones that run different ways, and a Transform that moves, or turns and
 /// scales about a corner, on the type or on its fill, also one that moves the fill off the stroke, or
 /// one of 65 fills with a gradient each.
@@ -18152,7 +18152,6 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
     };
     let fill = |from, to| AppearanceItem::Fill(FillLayer::new(by_hand(sunset(), from, to)));
     let stroke = |from, to| AppearanceItem::Stroke(StrokeLayer::new(by_hand(sunset(), from, to), 2.0));
-    let inside = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..StrokeLayer::new(by_hand(sunset(), (30.0, 60.0), (60.0, 60.0)), 2.0) };
     let mixed = Gradient { method: vectorcraft_color::gradient::GradientMethod::Perceptual, ..glow() };
     let moved = || fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "moveV": -3.0}));
     let turned = || fx("distort.transform", serde_json::json!({"copies": 0, "rotate": 20.0, "scaleH": 80.0, "scaleV": 120.0, "reference": 0}));
@@ -18167,7 +18166,6 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
         ("a fill and a stroke by hand", vec![fill((20.0, 60.0), (90.0, 60.0)), stroke((40.0, 50.0), (60.0, 70.0))], vec![]),
         ("a stroke under a fill", vec![stroke((40.0, 50.0), (60.0, 70.0)), fill((20.0, 60.0), (90.0, 60.0))], vec![]),
         ("two fills", vec![fill((20.0, 60.0), (90.0, 60.0)), fill((40.0, 50.0), (60.0, 70.0))], vec![]),
-        ("a stroke inside", vec![fill((20.0, 60.0), (90.0, 60.0)), AppearanceItem::Stroke(inside)], vec![]),
         ("the same stops", vec![graded_fill(mixed.as_classic_curve()), graded_stroke(mixed, 2.0)], vec![]),
         ("short ones", vec![fill((50.0, 50.0), (50.0012, 50.0)), stroke((50.0, 50.0), (50.00085, 50.00085))], vec![]),
         ("a moved fill", vec![graded_fill(sunset())], vec![moved()]),
@@ -20068,7 +20066,8 @@ fn type_with_an_effect_keeps_its_variable() {
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
 /// repeats, one along a stroke, one on a fill and a hidden stroke, one that a Transform copies or moves
-/// at random, one that it turns on a stroke inside the outline, a hidden one placed by hand, a pattern
+/// at random, one that a stroke inside the outline shares with a fill, one that a Transform turns on such
+/// a stroke, a hidden one placed by hand, a pattern
 /// that isn't in the document, can't be written as a pattern or placed, lies at two places or is moved
 /// by an effect, a Warp, on the object or on a fill or a stroke, without a map version, beside a shadow or a brush that varies at random or on type too faint to
 /// compare, a Scatter or Pattern brush, a brush that isn't in the document, an Art brush too thin to
@@ -20201,6 +20200,12 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         ("a gradient on a stroke that a Transform moves at random", |doc| {
             let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "random": true}));
             let n = with(doc, vec![graded_stroke(sunset(), 2.0)], vec![moved]);
+            put(doc, n);
+        }),
+        ("a gradient that a fill and a stroke inside the outline share", |doc| {
+            let mut s = StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
+            s.align = vectorcraft_doc::StrokeAlign::Inside;
+            let n = with(doc, vec![graded_fill(sunset()), AppearanceItem::Stroke(s)], vec![]);
             put(doc, n);
         }),
         ("a gradient on a stroke inside the outline that a Transform turns", |doc| {

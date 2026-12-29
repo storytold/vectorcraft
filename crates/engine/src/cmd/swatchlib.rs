@@ -960,10 +960,11 @@ fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: P
 fn stop_limit_warning(names: &[String]) -> Option<String> {
     const NAMED: usize = 20;
     let (named, rest) = names.split_at(names.len().min(NAMED));
-    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
-    let (list, limit) = (named.join(", "), MAX_SPREAD_STOPS);
-    (!names.is_empty())
-        .then(|| format!("some color stops were left out of gradient swatches that need more than {limit} of them in CSS: {list}{more}"))
+    let (mut list, limit) = (named.join(", "), MAX_SPREAD_STOPS);
+    if !rest.is_empty() {
+        list += &format!(" and {} more", rest.len());
+    }
+    (!names.is_empty()).then(|| format!("some color stops were left out of gradient swatches that need more than {limit} of them in CSS: {list}"))
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
