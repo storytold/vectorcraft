@@ -286,7 +286,7 @@ impl Renderer {
             proof_plates: None,
             placed_proof_art: HashMap::new(),
             placed_composite_proof: FrameCache::new(lru::PLACED_COMPOSITE_PROOF_BUDGET, 0),
-            frame_placed_composite_proof: None,
+            frame_placed_composite_proofs: Default::default(),
             mounted_proof_art: None,
             mounted_proof_source_art: None,
             hairline: 1.0,
@@ -728,7 +728,7 @@ impl Renderer {
             self.clear_drawn_pixels();
         }
         self.stamp += 1;
-        self.frame_placed_composite_proof = None;
+        self.frame_placed_composite_proofs.clear();
         self.measuring = false;
         self.inline_depth = 0;
         self.open_symbols.clear();
@@ -831,7 +831,7 @@ impl Renderer {
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         self.kept_tiles.clear();
-        self.frame_placed_composite_proof = None;
+        self.frame_placed_composite_proofs.clear();
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
