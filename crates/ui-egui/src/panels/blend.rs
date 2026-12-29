@@ -188,7 +188,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui, info: &Value) {
     let distance = info["distance"].as_f64().unwrap_or(10.0);
     let selected = info["target"] == "blend";
     let mut change = None;
-    let spacings: Vec<Entry<&'static str>> = SPACING.iter().map(|(v, l)| Entry::new(*v, *l)).collect();
+    let spacings: Vec<Entry<&'static str>> = SPACING.iter().map(|(v, l)| Entry::new(*v, tl!(*l))).collect();
     Field::new(tl!("Spacing:")).show(ui, |ui, _| {
         let picked = Select::new(tl!("Spacing:"), Bind::given(mode_id(mode)), &spacings).show(ui).events.committed().copied();
         if let Some(value) = picked.filter(|value| *value != mode) {

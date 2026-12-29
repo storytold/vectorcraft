@@ -10,7 +10,7 @@ use std::collections::hash_map::Entry;
 mod id_styles;
 mod shown_links;
 mod zero_size;
-pub(super) use id_styles::{MAX_STYLES, root_style};
+pub(super) use id_styles::{root_style, styles_room};
 use zero_size::{Room, ZeroSize};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
@@ -402,7 +402,7 @@ pub(super) fn prepass<'s>(
     let room = Room {
         depth: room.saturating_sub(hidden_depth),
         limit: super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth + hidden_depth),
-        styles: MAX_STYLES,
+        styles: styles_room(),
     };
     found.moves_rules |= zero_size.leave_out(svg, xml, room, &mut edits, &mut found.warnings);
     found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
@@ -749,7 +749,7 @@ impl<'a> Showing<'a> {
             important,
             unread_important: unread.contains(&true),
             inherited,
-            inherited_room: MAX_INHERITED,
+            inherited_room: inherited_room(),
             has_sheet,
             can_move_rules: None,
             drawing: None,
@@ -870,9 +870,15 @@ fn own_for_showing<'a>(css: &css::Styles, resolver: Option<&mut id_styles::Resol
 /// is drawn with.
 const INHERITED: &[&str] = &["clip-path", "filter", "mask", "opacity", "overflow"];
 
-/// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements (the file is
-/// untrusted).
+/// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements, for each
+/// chunk of the drawing being imported (the file is untrusted).
 const MAX_INHERITED: usize = 1 << 20;
+
+/// The most bytes of those values in the drawing being imported: past [`MAX_INHERITED`], as many as the free
+/// memory has room for.
+pub(super) fn inherited_room() -> usize {
+    usize::try_from(crate::chunks::writable(MAX_INHERITED as u64)).unwrap_or(usize::MAX)
+}
 
 /// The declaration that shows an undisplayed element.
 const SHOWN: &str = "display:inline";

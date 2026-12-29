@@ -1340,8 +1340,9 @@ impl GiveContext<'_> {
         }
     }
 
+    /// The transform the command recorded for object `id`, scaled as an edit of a peer repeats it.
     fn recorded_transform(&self, id: NodeId) -> Option<(Affine, Scaling)> {
-        self.mesh_effect.transform(self.before, id)
+        self.mesh_effect.transform(self.before, id).map(|(xf, scaling)| (xf, scaling.for_edit()))
     }
 
     fn transform_in_peer_frame(&self, xf: Affine) -> Affine {

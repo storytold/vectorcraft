@@ -666,7 +666,7 @@ fn bristle_slider(key: &'static str, label: &'static str, range: (f64, f64)) -> 
 /// Fixed) the variation's amount. Automation sets the three fields through the one row.
 fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals: usize, range: (f64, f64), max: f64) -> Param {
     let (mode_id, variation_id) = (mode_key(key), variation_key(key));
-    let entries: Vec<Entry<String>> = Variation::offered(key == "size").iter().map(|m| Entry::new(m.id().to_string(), m.label())).collect();
+    let entries: Vec<Entry<String>> = Variation::offered(key == "size").iter().map(|m| Entry::new(m.id().to_string(), tl!(m.label()))).collect();
     let companions = [mode_id.clone(), variation_id.clone()];
     let name = label.clone();
     Param::custom(key, label, move |ui, d, _| {
