@@ -960,13 +960,12 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>, frames: MarkedF
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return true;
     }
+    frames.unmark_empty_clip(n);
     let (frames, _left_out) = frames.in_members_of(n, false);
     let member = RowTransfer { level: transfer.level + 1, ..transfer };
     if n.clipping_path().is_some_and(|c| c.visible && matches!(c.kind, NodeKind::Text(_)) && crate::clip::clip_paints(c)) {
         let charge = |nodes| reserve(nodes).then_some(()).ok_or(());
         let outline = |c: &mut Arc<Node>| outline_printed_member(c, member, frames).then_some(()).ok_or(());
-        // A fill or stroke around the clip group can paint the frame that the split gives as a path.
-        let _left_out = (frames == MarkedFrames::Carried).then(MarkedFramesLeftOut::enter);
         let Ok(separated) = try_separate_type_clip_reserving(n, charge, outline) else { return false };
         if let Some(separated) = separated {
             *n = separated;
@@ -6044,6 +6043,54 @@ impl MarkedFrames {
         let left_out = takes_shapes || (paints && frames == Self::LeftOut);
         (frames, left_out.then(MarkedFramesLeftOut::enter))
     }
+
+    /// Take the Crop Marks off the clipping type of `n` ([`unmark_type`]) when that type reveals nothing
+    /// and a fill or stroke around `n`, art that is made as `self` says, paints shapes. Without a clip
+    /// group beside it ([`painted_clip_inner`]), the frame of the type is one of those shapes.
+    fn unmark_empty_clip(self, n: &mut Node) {
+        let painted_around = self == Self::Carried || (self == Self::Members && CARRIED_FRAMES.get());
+        let Some(at) = n.clipping_path_index().filter(|_| painted_around) else { return };
+        let reveals = |clip: &Node| clip_region_path(clip).is_some_and(|region| region.path_data().is_some_and(|path| !path.subpaths.is_empty()));
+        let Some(clip) = n.children().and_then(|ch| ch.get(at)) else { return };
+        if !clip.visible || !clip.clips_as_type() || !holds_marked_type(clip) || reveals(clip) {
+            return;
+        }
+        if let Some(clip) = n.children_mut().and_then(|ch| ch.get_mut(at)) {
+            unmark_type(Arc::make_mut(clip));
+        }
+    }
+}
+
+/// Is `n` type with visible Crop Marks on it or its frame, or a group that holds such type?
+fn holds_marked_type(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => crate::has_crop_marks(n) || t.type_path_paint.as_deref().is_some_and(Appearance::has_crop_marks),
+        NodeKind::Group { children, .. } => children.iter().any(|c| holds_marked_type(c)),
+        _ => false,
+    }
+}
+
+/// Take the visible Crop Marks off the type in `n`, a clipping path, and off each type frame that only
+/// they draw.
+fn unmark_type(n: &mut Node) {
+    let marks = |e: &Effect| e.visible && e.id == crate::marks::CROP_MARKS;
+    let frame_paints = has_painted_type_frame(n);
+    match &mut n.kind {
+        NodeKind::Text(t) => {
+            if let Some(look) = t.type_path_paint.as_deref_mut().filter(|_| !frame_paints) {
+                look.effects.retain(|e| !marks(e));
+            }
+            if n.appearance.has_crop_marks() {
+                n.appearance.effects.retain(|e| !marks(e));
+            }
+        }
+        NodeKind::Group { children, .. } => {
+            for c in children.iter_mut().filter(|c| holds_marked_type(c)) {
+                unmark_type(Arc::make_mut(c));
+            }
+        }
+        _ => {}
+    }
 }
 
 std::thread_local! {
@@ -6060,6 +6107,11 @@ impl CarriedFrames {
     fn enter() -> Self {
         Self(CARRIED_FRAMES.replace(true))
     }
+
+    /// For the art of an opacity mask, which is no shape of the group or layer around the masked object.
+    fn leave() -> Self {
+        Self(CARRIED_FRAMES.replace(false))
+    }
 }
 
 impl Drop for CarriedFrames {
@@ -6075,6 +6127,9 @@ impl Drop for CarriedFrames {
 /// stays live outside clipping paths and groups with color adjustments, provided its painted fills and
 /// strokes have no visible geometry or raster effects.
 fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_images, frames): (bool, MarkedFrames)) {
+    if !clipping {
+        frames.unmark_empty_clip(n);
+    }
     let (frames, _left_out) = frames.in_members_of(n, clipping);
     let _type_shapes = TypeOnOnePath::in_members_of(n);
     if !clipping {
@@ -8499,6 +8554,7 @@ fn as_mask_art(art: &Node, f: impl FnOnce(&Node) -> Node) -> Node {
     let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
     let _painted = PaintedType::members(OutlineUse::Paint);
     let _shapes = TypeOnOnePath::separate();
+    let _frames = CarriedFrames::leave();
     crate::group::as_painted(|| f(art))
 }
 
@@ -15942,6 +15998,26 @@ mod row_effect_transfer_tests {
             assert_eq!((frames, carried), want, "{what}");
             assert!(letters > 0, "{what}: the letters keep their shapes");
         }
+    }
+
+    /// The type in the copies of a repeat in mask art keeps its marked frame while a group with a fill
+    /// around the masked object is evaluated.
+    #[test]
+    fn mask_art_keeps_marked_type_frames_inside_a_filled_group() {
+        let mut text = TextObject::point(Point::ZERO, "H", vectorcraft_doc::CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)) };
+        let marks = Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+        text.type_path_paint = Some(Box::new(Appearance { effects: vec![marks], ..Default::default() }));
+        let mut grid = RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))], 0.0, 0.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let art = Node::group(NodeId(4), vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(grid)))]);
+        let _around = CarriedFrames::enter();
+        let mut frames = 0;
+        outlined_mask_art(None, &art, None).walk(&mut |n| frames += usize::from(n.path_data().is_some() && crate::has_crop_marks(n)));
+        assert_eq!(frames, 1);
+        assert!(CARRIED_FRAMES.get(), "the art after the mask is still in the filled group");
     }
 
     #[test]
