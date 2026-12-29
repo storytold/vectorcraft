@@ -560,6 +560,29 @@ fn expand_keeps_type_whose_outlines_would_change_the_faces() {
     }
 }
 
+/// A compound shape draws its members in its own fill, so type in two colors in one becomes outlines under a
+/// 3D effect, and the drawing stays the same. So does type with paint below and above its characters.
+#[test]
+fn expand_outlines_type_in_a_compound_shape_that_3d_faces_read() {
+    let two_colors = type_of_two_runs(101, Color::rgb8(0, 0, 255));
+    let mut both_sides = two_colors.clone();
+    both_sides.appearance = Appearance::default_art().into();
+    both_sides.appearance.set_contents_at(1);
+    for (what, text) in [("two colors", two_colors), ("paint on both sides", both_sides)] {
+        for id in ["threeD.rotate", "threeD.extrude"] {
+            let mut shape = Node::group(NodeId(100), vec![Arc::new(text.clone()), square(102, 75.0, 75.0)]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = red_fill().into();
+            let mut s = in_3d_group(shape, id);
+            s.select(|_, sel| sel.set([NodeId(101)])).unwrap();
+            let reply = expand_keeps_look(&mut s, &format!("{what}, {id}"));
+            assert!(reply["warning"].is_null(), "{what}, {id}: {reply}");
+            assert!(!s.doc().unwrap().doc.any_node(|n| matches!(n.kind, NodeKind::Text(_))), "{what}, {id}: the type becomes outlines");
+            assert!(s.doc().unwrap().doc.any_node(Node::is_compound_shape), "{what}, {id}: the shape stays");
+        }
+    }
+}
+
 /// Under Rotate, Expand keeps type whose uneven scaling puts its stroke on a separate outline.
 /// Evenly scaled type keeps its stroke on the glyph path and expands.
 #[test]

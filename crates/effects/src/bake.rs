@@ -2899,7 +2899,8 @@ fn list_face_readers_in(
 /// A 3D effect builds nothing from the image that a raster effect becomes. The own fills and strokes of
 /// a live object do not draw, and a compound shape draws one path in its own. The faces draw a brushed
 /// stroke as a plain one, and Expand Appearance makes its brush art. `solids` and `made` are as for
-/// [`splits_solids`]. With `only_shapes`, an enclosing compound supplies the paint.
+/// [`splits_solids`]. With `only_shapes`, an enclosing compound supplies the paint, and type gives it the
+/// same shapes as its outlines do.
 fn shows_more_than_faces(doc: &Document, n: &Node, solids: bool, made: MadeArt, only_shapes: bool) -> bool {
     if n.is_guide() {
         return false;
@@ -2912,9 +2913,8 @@ fn shows_more_than_faces(doc: &Document, n: &Node, solids: bool, made: MadeArt, 
         || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || (!vectorcraft_doc::live::is_live(n) && n.appearance.items.iter().any(on_paint))
-        || (!only_shapes && paints_with_a_brush(n))
-        || (made.outlines_type(n) && paints_type_in_more_than_one_look(n))
-        || (!only_shapes && solids && splits_solids(doc, n, made))
+        || (!only_shapes
+            && (paints_with_a_brush(n) || (made.outlines_type(n) && paints_type_in_more_than_one_look(n)) || (solids && splits_solids(doc, n, made))))
 }
 
 /// Is `n` a path, compound path or compound shape, which draws one path in its own fills and strokes?

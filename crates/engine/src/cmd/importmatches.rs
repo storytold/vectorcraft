@@ -94,7 +94,7 @@ fn kind_param(v: Option<&Value>, cmd: &str) -> Result<Option<&'static str>> {
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "importMatches.list";
     let kind = kind_param(p.get("kind"), C)?;
-    let q = super::text_param(p, "query", C)?.unwrap_or_default().to_lowercase();
+    let q = super::recorded_text(p, "query", C)?.unwrap_or_default().to_lowercase();
     let hit = |m: &ImportMatch| {
         q.is_empty() || [Some(&m.name), Some(&m.target), m.label.as_ref()].into_iter().flatten().any(|t| t.to_lowercase().contains(&q))
     };

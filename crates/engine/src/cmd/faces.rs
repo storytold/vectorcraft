@@ -82,11 +82,13 @@ impl KeptFaces {
     }
 
     /// Does type `n` stay type? It does where its outlines would give a 3D effect around object `at` more fills and
-    /// strokes or split its solids. `at` as for [`Self::splits_solid`].
+    /// strokes or split its solids. Type in a compound shape ([`only_shapes`]) only gives shapes, which its outlines
+    /// do not change. `at` as for [`Self::splits_solid`].
     pub(super) fn keeps_type(&mut self, d: &Document, n: &Node, at: NodeId) -> bool {
         let (below, above) = n.appearance.split_contents();
-        let keeps = self.around.hold(d, at, false, || effects::paints_type_in_more_than_one_look(n))
-            || (below.iter().any(effects::paints) && above.iter().any(effects::paints) && self.around.hold(d, at, true, || true));
+        let keeps = !only_shapes(d, n)
+            && (self.around.hold(d, at, false, || effects::paints_type_in_more_than_one_look(n))
+                || (below.iter().any(effects::paints) && above.iter().any(effects::paints) && self.around.hold(d, at, true, || true)));
         self.note(n, keeps)
     }
 

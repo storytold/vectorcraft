@@ -446,6 +446,26 @@ fn several_opaque_objects_are_drawn_part_by_part_in_a_file_without_masks() {
     assert_eq!(found.too_long(), 1, "{found:?}");
 }
 
+/// The image of a contour gradient on a long path is clipped to that path in a PDF 1.3 file, and drawn
+/// once for each part of it.
+#[test]
+fn a_contour_image_in_a_file_without_masks_is_drawn_for_each_part_of_a_long_outline() {
+    let bar = |i: u32| shapes::rectangle(Rect::new(f64::from(i) * 3.0, 0.0, f64::from(i) * 3.0 + 1.5, 600.0)).subpaths;
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let mut d = Document::new(600.0, 600.0);
+    d.raster_effects_ppi = 72.0;
+    let shape = PathData::new((0..200).flat_map(bar).collect());
+    let node = Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), 0, node).unwrap();
+    let pdf = pdf_with(&d, json!({"compatibility": "1.3", "compression": {"compressText": false}}));
+    let found = outlines(&pdf);
+    assert_eq!(found.too_long(), 0, "{found:?}");
+    let parts = draws(&pdf);
+    assert!(parts > 1, "{found:?}");
+    assert_eq!(found.clips.len(), 2 * parts, "each part has its rectangle and its bars: {found:?}");
+}
+
 /// The parts of a clipping path in the art of another long one draw that art again too. Both count
 /// toward the same number of objects.
 #[test]
