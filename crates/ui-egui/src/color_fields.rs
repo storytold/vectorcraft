@@ -105,12 +105,7 @@ impl ColorPick {
         &self.paint
     }
 
-    /// Whether the pick stands for the art linked to a global or spot swatch.
-    pub(crate) fn is_linked(&self) -> bool {
-        matches!(self.paint, Paint::Solid { swatch: Some(_), .. })
-    }
-
-    /// What a text field shows for the pick: `none`, the name of a global or spot swatch, or the color's values in the
+    /// The label shown for the pick: `none`, the name of a global or spot swatch, or the color's values in the
     /// form that commands read (`#ff0000`, `cmyk 0 100 100 0`).
     pub(crate) fn text(&self) -> String {
         match (&self.paint, &self.swatch) {
