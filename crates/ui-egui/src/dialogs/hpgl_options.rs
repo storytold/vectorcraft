@@ -26,6 +26,7 @@ use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_cad::hpgl::write::MAX_PENS;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_ui_dialogs::drawing_options::{hpgl_defaults, hpgl_rows};
 
 use super::export_host::{self, After, Export, Open};
@@ -275,7 +276,7 @@ pub(super) fn pen_ask(app: &mut VectorcraftApp, id: DialogId, selection: bool) {
 pub(super) fn automatic_pens(app: &VectorcraftApp, fields: &DialogFields, selection: bool) -> Result<Vec<String>, String> {
     let st = app.session.active().ok_or("no document")?;
     let (doc, params) = source(st, fields, selection)?;
-    fileio::hpgl::automatic_pens(&doc, &params)
+    fileio::hpgl::automatic_pens(&doc, &params, LinkBase::of(st))
 }
 
 /// The document an export from a dialog holding `fields` writes and the export params it reads, as
@@ -358,7 +359,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     let st = app.session.active().ok_or("no document")?;
     // A bad option or artboard choice, nothing selected, or no art to export keeps the dialog open.
     let (source, checked) = source(st, fields, open.selection)?;
-    fileio::hpgl::check(&source, &checked)?;
+    fileio::hpgl::check(&source, &checked, LinkBase::of(st))?;
     let remembered = Value::Object(map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect());
     let exported = super::export_as::exported(open.selection, params);
     let f = fileio::format("hpgl").ok_or("no HP-GL encoder")?;

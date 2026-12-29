@@ -7,18 +7,22 @@ use std::rc::Rc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PlacedDocument, SymbolBoxes};
 
-use super::shown;
+use super::{max_generated, shown};
 
 /// How far past the box of a placed file its art may reach by rounding alone, in points.
 const ROUNDING: f64 = 1e-6;
 
 /// The boxes of the art that the placed files of one document show. Each file is measured once, for all
-/// the plots of an export.
+/// the plots of an export. The art is copied to measure it. A file with too many objects to be drawn
+/// ([`Self::never_fits`]) is skipped when copying art and counts by the box it was placed by.
 pub(super) struct PlacedBoxes {
     /// Does the document hold a placed file?
     any: bool,
-    /// By the key of the file. `None`: its art is not read, or is being measured.
+    /// By the key of the file. `None` means its art is not read, has too many objects to be drawn, or
+    /// is being measured.
     kept: RefCell<HashMap<String, Option<Rc<FileArt>>>>,
+    /// By the key of the file: does its art have too many objects to be drawn ([`Self::never_fits`])?
+    oversized: RefCell<HashMap<String, bool>>,
 }
 
 /// What the art of one file reaches, in the coordinates of the file.
@@ -36,12 +40,13 @@ struct FileArt {
 
 impl PlacedBoxes {
     pub(super) fn new(doc: &Document) -> Self {
-        Self { any: doc.has_placed(), kept: RefCell::default() }
+        Self { any: doc.has_placed(), kept: RefCell::default(), oversized: RefCell::default() }
     }
 
     /// The box round all `n` can paint ([`Node::reach_bounds_with`]). A placed file is measured by its art,
-    /// which can lie past the box it was placed by, and by that box when its art is not read. The members of a layer or group without a clipping path that are hidden or
-    /// at 0% opacity are left out of it.
+    /// which can lie past the box it was placed by. When its art is not read or has too many objects to
+    /// be drawn, it is measured by that box. Hidden or fully transparent members of a layer or group
+    /// without a clipping path are left out.
     pub(super) fn reach(&self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         match &n.kind {
             NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
@@ -65,6 +70,19 @@ impl PlacedBoxes {
             NodeKind::PlacedDocument(p) => self.file_art(symbols, p).is_some_and(|art| art.unmeasured),
             NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => members.any(|c| self.hides_art(symbols, c)),
             _ => members.any(|c| self.draws_past_box(symbols, c)),
+        }
+    }
+
+    /// Is `n` a placed file with too many objects to be drawn, or does it hold one in a group without
+    /// a clipping path?
+    pub(super) fn holds_oversized(&self, doc: &Document, n: &Node) -> bool {
+        if !self.any {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::PlacedDocument(p) => self.never_fits(doc, p),
+            NodeKind::Group { clip: false, .. } => n.children().into_iter().flatten().any(|c| self.holds_oversized(doc, c)),
+            _ => false,
         }
     }
 
@@ -108,6 +126,9 @@ impl PlacedBoxes {
 
     fn measure(&self, symbols: &SymbolBoxes, p: &PlacedDocument) -> Option<FileArt> {
         let doc = symbols.document();
+        if self.never_fits(doc, p) {
+            return None;
+        }
         let frame = p.art_read(Some(doc)).0?.frame;
         // Placed at its own size and place, the art keeps the coordinates of the file.
         let xf = Affine::translate(frame.origin().to_vec2());
@@ -121,6 +142,14 @@ impl PlacedBoxes {
         });
         let unmeasured = art.iter().any(|n| vectorcraft_effects::needs_bake(n) || self.hides_art(symbols, n));
         Some(FileArt { frame, reach: reach.reduce(|a, b| a.union(b)), unmeasured, symbols: names })
+    }
+
+    /// Does the art of placed file `p` of `doc` have more objects than [`max_generated`], both as the file
+    /// has it and as baking made it? The objects of each file are counted once.
+    pub(super) fn never_fits(&self, doc: &Document, p: &PlacedDocument) -> bool {
+        let over = |count: usize| count as u64 > max_generated();
+        let count = || doc.baked_placed_count(&p.key).is_none_or(over) && p.art_read(Some(doc)).0.is_some_and(|read| over(read.shown_art().count()));
+        *self.oversized.borrow_mut().entry(p.key.clone()).or_insert_with(count)
     }
 
     /// Add the symbols that `n` shows instances of to `names`, with those in the files placed in it.

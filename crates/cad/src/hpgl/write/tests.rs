@@ -875,16 +875,6 @@ enum Moved {
 /// A file placed with its 10 pt box at `x`, 40, with a line from 60 to 90 pt right of the left side of the
 /// box, at half its height.
 fn placed_past_box(d: &mut Document, key: &str, x: f64, moved: Moved) -> Node {
-    let p = vectorcraft_doc::PlacedDocument {
-        link: vectorcraft_doc::LinkInfo::new("/art/past.vectorcraft"),
-        key: format!("hpgl-past-{key}"),
-        bounding: true,
-        page_box: Default::default(),
-        width: 10.0,
-        height: 10.0,
-        xf: Affine::translate((x, 40.0)),
-        placement: Default::default(),
-    };
     let mut file = Document::new(10.0, 10.0);
     let from = if moved == Moved::Drawn { 60.0 } else { 0.0 };
     let mut art = stroked(&mut file, line((from, 5.0), (from + 30.0, 5.0)), Color::BLACK);
@@ -896,11 +886,51 @@ fn placed_past_box(d: &mut Document, key: &str, x: f64, moved: Moved) -> Node {
         file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "moved".into(), art: Arc::new(art) });
         art = Node::new(file.alloc_id(), NodeKind::SymbolInstance { symbol: "moved".into(), xf: Affine::IDENTITY });
     }
-    let art = Node::group(NodeId(0), vec![Arc::new(art)]);
+    place_in_box(d, key, x, file, vec![art])
+}
+
+/// `file`, which draws `art`, placed with its 10 pt box at `x`, 40.
+fn place_in_box(d: &mut Document, key: &str, x: f64, file: Document, art: Vec<Node>) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/past.vectorcraft"),
+        key: format!("hpgl-past-{key}"),
+        bounding: true,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::translate((x, 40.0)),
+        placement: Default::default(),
+    };
+    let art = Node::group(NodeId(0), art.into_iter().map(Arc::new).collect());
     let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![]);
     vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
     d.images.insert(p.key.clone(), blob);
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// An oversized placed file gives a warning even when its box is off the plot, whether placed directly
+/// or in a plain group. It leaves the generation budget for the other files, whose measured art
+/// determines whether they are plotted.
+#[test]
+fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
+    let lines = |d: &mut Document, key: &str, x: f64, count: usize| {
+        let mut file = Document::new(10.0, 10.0);
+        let art = (0..count).map(|_| stroked(&mut file, line((60.0, 5.0), (90.0, 5.0)), Color::BLACK)).collect();
+        place_in_box(d, key, x, file, art)
+    };
+    let alone = doc_with(|d| vec![lines(d, "on by itself", -35.0, 600)]);
+    let want = plot(&alone, &opts(&alone));
+    for (case, grouped) in [("direct", false), ("plain group", true)] {
+        let d = doc_with(|d| {
+            let large = lines(d, "too many", -35.0, 1_100);
+            let large = if grouped { Node::group(d.alloc_id(), vec![Arc::new(large)]) } else { large };
+            vec![lines(d, "first off", -535.0, 600), large, lines(d, "second off", -535.0, 600), lines(d, "on", -35.0, 600)]
+        });
+        let out = plot(&d, &opts(&d));
+        let [actual, expected] = [&out, &want].map(|out| (text(out).matches("PD").count(), out.warnings.iter().any(|w| w == LIVE_LEFT_OUT)));
+        assert_eq!((actual, expected), ((600, true), (600, false)), "{case}");
+        assert_eq!(out.bytes, want.bytes, "{case}");
+    }
 }
 
 /// A placed file whose art lies past its box on both sides of the artboard, but not on it, counts as art

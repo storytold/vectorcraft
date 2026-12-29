@@ -12,6 +12,16 @@ fn b64(bytes: &[u8]) -> String {
     vectorcraft_format::base64_encode(bytes)
 }
 
+/// [`hpgl::check`] of a document whose links are looked for by their paths alone.
+fn check(doc: &vectorcraft_doc::Document, p: &Value) -> std::result::Result<(), String> {
+    hpgl::check(doc, p, Default::default())
+}
+
+/// [`hpgl::automatic_pens`] of a document whose links are looked for by their paths alone.
+fn automatic_pens(doc: &vectorcraft_doc::Document, p: &Value) -> std::result::Result<Vec<String>, String> {
+    hpgl::automatic_pens(doc, p, Default::default())
+}
+
 /// An inch-wide red square and a black diagonal, with the thinnest pen.
 const PLOT: &[u8] = b"IN;SP2;PW0;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;SP1;PD1016,1016;PU;";
 
@@ -1913,9 +1923,9 @@ fn export_options_are_checked() {
     assert_eq!(plot, "IN;PU;SP2;PU-141,141;PD-564,141,-564,564,-141,564,-141,141;PU;SP0;");
     // The check a dialog runs refuses the same options, and passes the given ones.
     let doc = s.doc().unwrap().doc.clone();
-    assert!(hpgl::check(&doc, &json!({"pens": ["#ff0000", "red"]})).unwrap_err().contains("`pens`"));
-    assert!(hpgl::check(&doc, &json!({"curveTolerance": 11})).unwrap_err().contains("`curveTolerance`"));
-    assert_eq!(hpgl::check(&doc, &p), Ok(()));
+    assert!(check(&doc, &json!({"pens": ["#ff0000", "red"]})).unwrap_err().contains("`pens`"));
+    assert!(check(&doc, &json!({"curveTolerance": 11})).unwrap_err().contains("`curveTolerance`"));
+    assert_eq!(check(&doc, &p), Ok(()));
     // It checks the artboard choice as the export does: an artboard or range past the document's,
     // a `useArtboards` that isn't true or false, and the art's bounds when no art shows.
     let mut blank = Session::new();
@@ -1929,26 +1939,26 @@ fn export_options_are_checked() {
         (true, json!({"format": "hpgl", "useArtboards": false})),
     ] {
         let (session, d) = if on_blank { (&mut blank, &blank_doc) } else { (&mut s, &doc) };
-        assert!(hpgl::check(d, &p).is_err(), "{p}");
+        assert!(check(d, &p).is_err(), "{p}");
         assert!(session.execute("document.export", &p).is_err(), "{p}");
     }
     // An artboard with no width is refused before the writer refuses it.
     let mut flat = vectorcraft_doc::Document::clone(&doc);
     flat.artboards[1].rect = craft_geom::Rect::new(200.0, 0.0, 200.0, 100.0);
-    assert_eq!(hpgl::check(&flat, &json!({"artboard": 1})).unwrap_err(), hpgl::check(&flat, &json!({"useArtboards": true})).unwrap_err());
-    assert!(hpgl::check(&flat, &json!({"artboard": 1})).unwrap_err().contains("the export region is empty"));
-    assert_eq!(hpgl::check(&flat, &json!({})), Ok(()));
+    assert_eq!(check(&flat, &json!({"artboard": 1})).unwrap_err(), check(&flat, &json!({"useArtboards": true})).unwrap_err());
+    assert!(check(&flat, &json!({"artboard": 1})).unwrap_err().contains("the export region is empty"));
+    assert_eq!(check(&flat, &json!({})), Ok(()));
     // A document with no artboard has nothing to plot on one, or on each.
     flat.artboards.clear();
     for p in [json!({}), json!({"useArtboards": true})] {
-        assert!(hpgl::check(&flat, &p).unwrap_err().contains("the document has no artboard"), "{p}");
+        assert!(check(&flat, &p).unwrap_err().contains("the document has no artboard"), "{p}");
     }
     // An area of the page is a raster export's option: the export refuses it, and so does the check.
     let rect = json!({"format": "hpgl", "rect": [0, 0, 10, 10]});
     assert!(s.execute("document.export", &rect).is_err());
-    assert!(hpgl::check(&doc, &rect).unwrap_err().contains("rect applies to raster formats"));
-    assert_eq!(hpgl::check(&doc, &json!({"useArtboards": true, "range": "2"})), Ok(()));
-    assert_eq!(hpgl::check(&doc, &json!({"useArtboards": false})), Ok(()));
+    assert!(check(&doc, &rect).unwrap_err().contains("rect applies to raster formats"));
+    assert_eq!(check(&doc, &json!({"useArtboards": true, "range": "2"})), Ok(()));
+    assert_eq!(check(&doc, &json!({"useArtboards": false})), Ok(()));
 }
 
 /// The pens an export without a pen table uses: one per color the plotted art draws in, in the
@@ -1957,7 +1967,7 @@ fn export_options_are_checked() {
 fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     let s = two_boards();
     let doc = &s.doc().unwrap().doc;
-    let pens = |p: Value| hpgl::automatic_pens(doc, &p).unwrap();
+    let pens = |p: Value| automatic_pens(doc, &p).unwrap();
     assert_eq!(pens(json!({})), ["#000000"], "the first artboard");
     assert_eq!(pens(json!({"artboard": 1})), ["#ff0000"]);
     assert_eq!(pens(json!({"useArtboards": true})), ["#000000", "#ff0000"], "one numbering for every file");
@@ -1965,10 +1975,10 @@ fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     // The pens given and the path order are not the export's own pens.
     assert_eq!(pens(json!({"useArtboards": true, "pens": ["#00ff00"], "sortPaths": true})), ["#000000", "#ff0000"]);
     // A refused artboard choice or option is an error, not an empty table.
-    assert!(hpgl::automatic_pens(doc, &json!({"artboard": 5})).is_err());
-    assert!(hpgl::automatic_pens(doc, &json!({"curveTolerance": 20})).unwrap_err().contains("`curveTolerance`"));
+    assert!(automatic_pens(doc, &json!({"artboard": 5})).is_err());
+    assert!(automatic_pens(doc, &json!({"curveTolerance": 20})).unwrap_err().contains("`curveTolerance`"));
     // So is an area of the page, which the export and the check refuse for HP-GL.
-    assert!(hpgl::automatic_pens(doc, &json!({"rect": [0, 0, 10, 10]})).unwrap_err().contains("rect applies to raster formats"));
+    assert!(automatic_pens(doc, &json!({"rect": [0, 0, 10, 10]})).unwrap_err().contains("rect applies to raster formats"));
 
     // Art outside every artboard is plotted only with the art's bounds.
     let mut off = Session::new();
@@ -1977,8 +1987,8 @@ fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     off.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
     off.execute("shape.rectangle", &json!({"x": 500, "y": 500, "width": 30, "height": 30})).unwrap();
     let doc = &off.doc().unwrap().doc;
-    assert_eq!(hpgl::automatic_pens(doc, &json!({})), Ok(vec![]));
-    assert_eq!(hpgl::automatic_pens(doc, &json!({"useArtboards": false})), Ok(vec!["#0000ff".to_string()]));
+    assert_eq!(automatic_pens(doc, &json!({})), Ok(vec![]));
+    assert_eq!(automatic_pens(doc, &json!({"useArtboards": false})), Ok(vec!["#0000ff".to_string()]));
 }
 
 /// The pens and the check leave the template sublayers of a layer out of the layer's own fill, as
@@ -2005,11 +2015,11 @@ fn automatic_pens_leave_template_sublayers_out_of_a_layers_fill() {
         d
     };
     let red = "#ff0000".to_string();
-    assert!(hpgl::automatic_pens(&doc(false), &json!({})).unwrap().contains(&red), "an ordinary sublayer takes the fill");
-    assert_eq!(hpgl::automatic_pens(&doc(true), &json!({})), Ok(vec![]));
+    assert!(automatic_pens(&doc(false), &json!({})).unwrap().contains(&red), "an ordinary sublayer takes the fill");
+    assert_eq!(automatic_pens(&doc(true), &json!({})), Ok(vec![]));
     let whole = json!({"useArtboards": false});
-    assert!(hpgl::automatic_pens(&doc(false), &whole).unwrap().contains(&red));
-    assert!(hpgl::check(&doc(true), &whole).is_err(), "the plot has no art, and the export refuses it");
+    assert!(automatic_pens(&doc(false), &whole).unwrap().contains(&red));
+    assert!(check(&doc(true), &whole).is_err(), "the plot has no art, and the export refuses it");
 }
 
 /// A placed document opened with only its preview is plotted with its file's art (the plot reads
@@ -2035,11 +2045,60 @@ fn a_placed_document_s_pens_are_those_of_its_file_s_art() {
     let doc = &s.doc().unwrap().doc;
     assert!(doc.images.values().any(vectorcraft_doc::ImageBlob::is_proxy), "opened with the preview only");
     for p in [json!({}), json!({"useArtboards": false})] {
-        assert_eq!(hpgl::automatic_pens(doc, &p), Ok(vec!["#ff0000".to_string()]), "{p}");
-        assert_eq!(hpgl::check(doc, &p), Ok(()), "{p}");
+        assert_eq!(automatic_pens(doc, &p), Ok(vec!["#ff0000".to_string()]), "{p}");
+        assert_eq!(check(doc, &p), Ok(()), "{p}");
     }
     let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
     assert!(plot.contains("SP1;") && plot.contains("PD"), "{plot}");
+}
+
+/// The check and the pens of a dialog read a placed file that the document holds only a preview of and
+/// that no command has read, found beside the document, as the export does.
+#[test]
+fn a_placed_file_that_was_never_read_gives_the_pens_of_its_art() {
+    use crate::tests_links::{Folder, open, place, save, session, write};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_engine::cmd::links::LinkBase;
+    let dir = Folder::new("hpgl-never-read");
+    let art = |color| {
+        let mut d = vectorcraft_doc::Document::new(100.0, 50.0);
+        let look = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
+        let path = vectorcraft_doc::Node::path(d.alloc_id(), rect, look);
+        d.insert(Some(d.layers[0].id), 0, path).unwrap();
+        vectorcraft_format::save_file(&d)
+    };
+    let (red, poster) = (dir.file("red.vectorcraft"), dir.file("poster.vectorcraft"));
+    write(&red, &art(Color::rgb8(255, 0, 0)));
+    let mut s = session();
+    let id = place(&mut s, &red);
+    save(&mut s, &poster);
+    open(&mut s, &poster);
+
+    // The object now stands for the blue file, with the preview of the red one.
+    let blue = art(Color::rgb8(0, 0, 255));
+    write(&dir.file("blue.vectorcraft"), &blue);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::PlacedDocument(p) = &mut doc.node_mut(id).unwrap().kind else { panic!("a placed document") };
+    let (hash, was) = (vectorcraft_doc::links::hash_bytes(&blue), p.link.hash.clone().unwrap());
+    let key = p.key.replace(&was, &hash);
+    assert_ne!(key, p.key);
+    p.link = vectorcraft_doc::LinkInfo { hash: Some(hash), ..vectorcraft_doc::LinkInfo::new(dir.file("gone/blue.vectorcraft")) };
+    let preview = std::mem::replace(&mut p.key, key.clone());
+    let preview = doc.images.remove(&preview).unwrap();
+    assert!(preview.is_proxy());
+    doc.images.insert(key, preview);
+
+    let st = s.doc().unwrap();
+    let art_bounds = json!({"useArtboards": false});
+    assert_eq!(automatic_pens(&st.doc, &json!({})), Ok(vec![]), "the file is not at the path of its link");
+    assert_eq!(hpgl::check(&st.doc, &art_bounds, LinkBase::of(st)), Ok(()));
+    for p in [json!({}), art_bounds] {
+        assert_eq!(hpgl::automatic_pens(&st.doc, &p, LinkBase::of(st)), Ok(vec!["#0000ff".to_string()]), "{p}");
+    }
+    let export = s.execute("document.export", &json!({"format": "hpgl", "hpglVersion": "hpgl2"})).unwrap();
+    let plot = String::from_utf8_lossy(&bytes(&export)).into_owned();
+    assert!(plot.contains("PC1,0,0,255;"), "{plot}");
 }
 
 /// A stroke with a clear gradient plots when its brush has art of its own. In a placed file, that
@@ -2081,7 +2140,7 @@ fn a_placed_file_s_stroke_plots_by_the_brush_of_its_file() {
                 let params = json!({"moveH": 10});
                 s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": params})).unwrap();
             }
-            let pens = hpgl::automatic_pens(&s.doc().unwrap().doc, &json!({})).unwrap();
+            let pens = automatic_pens(&s.doc().unwrap().doc, &json!({})).unwrap();
             assert_eq!(pens.len(), usize::from(plotted), "{case}, moved: {moved}: {pens:?}");
             let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
             assert_eq!(plot.matches("PD").count(), usize::from(plotted), "{case}, moved: {moved}: {plot}");

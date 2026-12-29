@@ -798,9 +798,11 @@ impl<'a> Walk<'a> {
     /// Can `n` draw past [`Walk::reach`], so that it is not skipped by that box? Bounds don't measure the
     /// effects in the art of symbols and placed files, which apply only once that art is placed, nor a
     /// placed file that draws past its box in a live object or clipped group.
+    /// An oversized placed file, alone or in a plain group, gives its warning even off the region
+    /// without spending any of the generation budget.
     fn unmeasured(&self, n: &Node) -> bool {
         let effects = !self.effect_symbols.is_empty() && holds_instance_of(n, &self.effect_symbols, &self.symbols, &self.placed);
-        effects || self.placed.hides_art(&self.symbols, n)
+        effects || self.placed.hides_art(&self.symbols, n) || self.placed.holds_oversized(self.doc, n)
     }
 
     /// Can art in the box `b` show on the region through the clipping masks around it?
@@ -1103,6 +1105,11 @@ impl<'a> Walk<'a> {
         placed.art_in(n, Some(self.doc))
     }
 
+    /// Is `n` a placed file with too many objects to be drawn ([`PlacedBoxes::never_fits`])?
+    fn never_fits(&self, n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::PlacedDocument(p) if self.placed.never_fits(self.doc, p))
+    }
+
     /// Take the objects of `art`, which is about to be copied to measure it, off
     /// [`Walk::copies_left`]. `false` when it holds more than are left: neither it nor any later art
     /// is copied then.
@@ -1295,8 +1302,9 @@ impl<'a> Walk<'a> {
                     self.warn(TOO_DEEP);
                     return;
                 }
-                // Once the budget is spent, nothing more is evaluated.
-                if self.generated >= max_generated() {
+                // Once the budget is spent, nothing more is evaluated. A placed file that exceeds the
+                // entire budget is skipped without spending any of it.
+                if self.generated >= max_generated() || self.never_fits(n) {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
