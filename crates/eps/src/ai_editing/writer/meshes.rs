@@ -461,6 +461,7 @@ impl Writer<'_> {
         }
         // Built whenever there is room ([`Self::mesh_art`]).
         let record = record?;
+        self.warn_unmarked_mesh();
         self.charge_links(&record);
         let cut = region.map(|region| {
             let (locked, hidden) = self.state.unwrap_or_default();

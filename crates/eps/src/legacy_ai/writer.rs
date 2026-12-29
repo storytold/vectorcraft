@@ -12,7 +12,7 @@ use super::{
 };
 use super::{
     CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, OMITTED_SYMBOL,
-    PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
+    PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TILES_KNOCK_OUT, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
@@ -965,7 +965,7 @@ impl<'a> Writer<'a> {
             AppearanceItem::Stroke(s) => {
                 self.warn(STROKES);
                 let outline = stroke::outline_region_placed(path, rule, s, self.to_art);
-                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(s.paint.clone()) };
+                let fill = FillLayer { overprint: s.overprint, blend: s.blend, ..FillLayer::new(s.paint.clone()) };
                 self.fill_object(&outline, FillRule::NonZero, &fill);
             }
         }
@@ -1044,7 +1044,7 @@ impl<'a> Writer<'a> {
             self.line("*U");
         }
         let locked = self.locked;
-        self.tiles(def, *xf, &offsets, locked);
+        self.tiles((f, def), *xf, &offsets, locked);
         self.lock(locked);
         self.line("Q");
     }
@@ -1088,18 +1088,23 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// Write the tiles of `def`, placed by `paint_xf`, at `offsets` ([`PatternDef::offsets_covering`]).
-    /// Each is written in the space its art is stored in, as the canvas draws it: its strokes,
-    /// dashes, brush art and symbols take the pattern's scale with it. All of a tile's art keeps its own
-    /// overprint settings, also in the art of an overprinting brush stroke: marked, the objects of the
-    /// tile would overprint one another.
-    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], locked: bool) {
+    /// Write the tiles of fill `f` with the pattern `def`, placed by `paint_xf`, at `offsets`
+    /// ([`PatternDef::offsets_covering`]). Each is written in the space its art is stored in, as the canvas
+    /// draws it: its strokes, dashes, brush art and symbols take the pattern's scale with it. The tiles of
+    /// an overprinting fill, one in the art of an overprinting brush stroke too, overprint what is below
+    /// it, but not one another ([`vectorcraft_doc::tile_overprint::printed_tile`]).
+    fn tiles(&mut self, (f, def): (&FillLayer, &PatternDef), paint_xf: Affine, offsets: &[Vec2], locked: bool) {
         let to_art = self.to_art;
         let brush_overprints = std::mem::take(&mut self.brush_overprints);
+        let art = def.art.iter().map(|a| (**a).clone()).collect();
+        let (art, knocks_out) = vectorcraft_doc::tile_overprint::printed_tile(f, def, art);
+        if knocks_out {
+            self.warn(TILES_KNOCK_OUT);
+        }
         self.pattern_depth += 1;
         for &o in offsets {
             self.to_art = to_art * paint_xf * def.instance_xf(o);
-            for n in &def.art {
+            for n in &art {
                 self.node(n, locked);
             }
         }

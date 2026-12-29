@@ -218,8 +218,8 @@ private editing data. VectorCraft:
   mask; instances with a fill, appearance changes (a dynamic symbol's instance only when its changes take more than
   1 MiB, or omitting paths or compound paths without anchors removes a changed part, shifts its index or leaves a
   root group with one kept child, regardless of its state or the override path), isolation, knockout or knockout
-  shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object,
-  instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out,
+  shape of their own, instances of symbols with pattern paint, instances in pattern tiles, in the brush art of overprinting
+  strokes or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out,
   that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
   instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch

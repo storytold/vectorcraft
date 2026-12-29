@@ -25,6 +25,7 @@ use crate::ps;
 
 mod assets;
 mod blends;
+mod brush_marks;
 mod brushes;
 mod copies;
 mod effect_looks;
@@ -44,6 +45,8 @@ mod variables;
 #[cfg(test)]
 pub(super) use blends::FILE_OBJECTS_LOOKED_AT;
 pub(super) use blends::{BLENDS, FileBlends, counted_at_full_size, symbols_at_full_size, unbaked_blends};
+#[cfg(test)]
+pub(super) use brush_marks::TILES_KNOCK_OUT;
 #[cfg(test)]
 pub(super) use brushes::{BRUSH_EFFECTS, BRUSH_SEEDS, BRUSHES};
 #[cfg(test)]
@@ -449,6 +452,11 @@ pub(super) struct Writer<'a> {
     next: HashMap<String, u64>,
     /// The document's brushes, read the first time a brushed stroke is written.
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    /// How the art being written follows an overprinting brush stroke. The art of definitions, of opacity
+    /// masks and of a pattern's tiles keeps its own overprint.
+    brush_marks: brush_marks::BrushMarks,
+    /// How many more objects the symbols in the art of overprinting brush strokes may be written as.
+    marked_symbol_room: usize,
     /// The objects of the symbol art written so far, within [`vectorcraft_doc::MAX_SYMBOL_NODES`].
     symbol_nodes: u64,
     /// The objects written so far, counted as the reader counts the objects it reads.
@@ -1135,6 +1143,8 @@ impl<'a> Writer<'a> {
             ids: HashSet::new(),
             next: HashMap::new(),
             brushes: None,
+            brush_marks: brush_marks::BrushMarks::default(),
+            marked_symbol_room: brush_marks::MAX_MARKED_SYMBOL_OBJECTS,
             symbol_nodes: 0,
             symbols_live: true,
             symbol_doc: doc,
@@ -1386,9 +1396,10 @@ impl<'a> Writer<'a> {
 
     /// Whether `n`, an instance of `symbol` placed by `xf`, is written as a live instance
     /// ([`Self::live_instance`]). The instance is one object, without the art of its definition,
-    /// and room for it is kept before the definition is written.
+    /// and room for it is kept before the definition is written. Not in the art of an overprinting
+    /// brush stroke ([`Self::expands_marked_symbols`]).
     fn live_instance_in_room(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        if !self.take_objects(1) {
+        if self.expands_marked_symbols() || !self.take_objects(1) {
             return false;
         }
         if self.live_instance(n, symbol, xf) {
@@ -2281,7 +2292,7 @@ impl<'a> Writer<'a> {
             NodeKind::Path { path, guide: true, .. } => self.guide_path(path, xy),
             NodeKind::Path { path, rule, .. } => self.shape(n, path, *rule, xy),
             NodeKind::Compound { rule, .. } => self.shape(n, &compound_path(n), *rule, xy),
-            NodeKind::Text(_) => self.text(n, xy),
+            NodeKind::Text(_) => self.text(self.marked_type(n).as_ref().unwrap_or(n), xy),
             NodeKind::Image(im) if n.is_distorted_image() => self.distorted_image(n, im, xy),
             NodeKind::Image(im) => {
                 // An opacity mask that clips shows the image within what its art paints only (its
@@ -3035,9 +3046,11 @@ impl<'a> Writer<'a> {
         let (rebound, knocks_out) = (self.on_path.rebound, std::mem::take(&mut self.knocks_out));
         // The reader groups several objects again.
         self.depth += 1;
+        let marks = std::mem::take(&mut self.brush_marks);
         for c in members {
             self.node(c);
         }
+        self.brush_marks = marks;
         self.depth -= 1;
         (self.on_path.rebound, self.knocks_out) = (rebound, knocks_out);
         self.mask_level = level;
@@ -3456,7 +3469,7 @@ impl<'a> Writer<'a> {
                     }
                     None => s.paint.clone(),
                 };
-                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(paint) };
+                let fill = FillLayer { overprint: s.overprint, blend: s.blend, ..FillLayer::new(paint) };
                 self.fill_object(&outline, FillRule::NonZero, &fill, xy);
             }
         }
@@ -3531,6 +3544,8 @@ impl<'a> Writer<'a> {
         if !self.open_group("u") {
             return true;
         }
+        let marks = self.marks_of(st, &art);
+        let outer = std::mem::replace(&mut self.brush_marks, marks);
         self.nest += 1;
         self.drawn += 1;
         self.copied += copies;
@@ -3541,6 +3556,7 @@ impl<'a> Writer<'a> {
                 self.node(&piece);
             }
         }
+        self.brush_marks = outer;
         self.copied -= copies;
         self.drawn -= 1;
         if let Some((locked, hidden)) = state {
@@ -3627,7 +3643,8 @@ impl<'a> Writer<'a> {
                 // Strokes are outlined and clipped there before the pattern's affine applies. Moving
                 // just their centerlines first kept 2pt strokes at 2pt under a 20% pattern scale;
                 // scaling by one mean factor would still distort nonuniform/sheared patterns.
-                let art = def.tile_art();
+                let art = self.printed_tile(f, def);
+                let marks = std::mem::take(&mut self.brush_marks);
                 let spaces = (self.to_art, self.grad_space, self.canvas, self.instance_space);
                 self.nest += 1;
                 self.pattern_depth += 1;
@@ -3690,6 +3707,7 @@ impl<'a> Writer<'a> {
                 self.flat_gradients = flat;
                 self.doc = page_doc;
                 self.pattern_mask_art = pattern_mask_art;
+                self.brush_marks = marks;
                 self.pattern_depth -= 1;
                 self.copied -= 1;
                 self.drawn -= 1;

@@ -141,6 +141,7 @@ pub const TITLE_AND_COLOR_NAMES: &str =
     "characters outside Windows Latin-1 in the title and in spot color and gradient names are written as ? (legacy .ai files can't hold them)";
 pub const NAMES: &str = "object names are left out (legacy .ai files name only layers)";
 const PATTERNS: &str = "pattern fills are written as their tiles, clipped to the shape";
+const TILES_KNOCK_OUT: &str = "in the tiles of some overprinting pattern fills, objects over another color, images, live art, art that can blend with what is below the fill and the art of tiles of more than 512 objects knock out";
 const FREEFORM: &str = "freeform gradients are written as their average colour";
 const CONIC: &str = "conic gradients are written as solid wedges clipped to the shape (legacy .ai files have no conic gradient)";
 const DIAMOND: &str = "diamond gradients are written as four linear gradients clipped to the shape (legacy .ai files have no diamond gradient)";
