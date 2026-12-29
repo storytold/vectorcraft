@@ -4485,6 +4485,9 @@ fn an_update_uses_the_places_its_read_ahead_found() {
 /// the command still reads a relinked target's current file.
 #[test]
 fn an_update_read_retries_only_targets_that_keep_their_links() {
+    if !in_own_process("tests::links::an_update_read_retries_only_targets_that_keep_their_links") {
+        return;
+    }
     let dir = Folder::new("update-ahead-again");
     let (first, other) = (dir.file("photo.png"), dir.file("other.png"));
     write(&first, &png(40, 20, RED));
