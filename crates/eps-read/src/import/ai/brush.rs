@@ -1924,6 +1924,27 @@ pub(super) fn left_out_note(n: usize) -> String {
     format!("brushes VectorCraft can't read yet were left out of the Brushes panel ({n})")
 }
 
+/// The notes that count brushes left out ([`left_out_note`]) or without some of their settings
+/// ([`settings_unread`]).
+const BRUSH_NOTES: &[fn(usize) -> String] = &[
+    left_out_note,
+    calligraphic_settings_unread_note,
+    scatter_settings_unread_note,
+    bristle_settings_unread_note,
+    settings_unread_note,
+    art_settings_unread_note,
+    folds_unread_note,
+    colors_unread_note,
+];
+
+/// Is `note` one of [`BRUSH_NOTES`]? One about a placed EPS file isn't: the document keeps that
+/// file's bytes, its brushes among them, or, for one that an image variable binds, none of the file
+/// but its preview, which has a note of its own.
+pub(crate) fn is_brush_loss(note: &str) -> bool {
+    let count = note.strip_suffix(')').and_then(|n| n.rsplit_once('(')).and_then(|(_, n)| n.parse::<usize>().ok());
+    count.is_some_and(|n| BRUSH_NOTES.iter().any(|text| note == text(n)))
+}
+
 /// Is `n` a frame: an unnamed, unpainted rectangle with nothing of its own (shown, unlocked, at full
 /// opacity in Normal, with no effects, note, mask or other settings), a path of one subpath whose
 /// anchors, without handles, are its four corners in order around it: closed, with the first again

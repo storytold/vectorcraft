@@ -27965,6 +27965,33 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
     assert_eq!(read(SCATTER, &[color_and_rotation]), [brush::scatter_settings_unread_note(1), brush::colors_unread_note(1)]);
 }
 
+/// The notes for brushes left out and for settings that aren't read count as losses, whatever the
+/// number of brushes. Those about a placed EPS file, which the document keeps as it is, don't, and
+/// neither do other notes that end with such text or a count.
+#[test]
+fn notes_for_brushes_left_out_or_without_settings_are_losses() {
+    for note in [
+        brush::left_out_note,
+        brush::calligraphic_settings_unread_note,
+        brush::scatter_settings_unread_note,
+        brush::bristle_settings_unread_note,
+        brush::settings_unread_note,
+        brush::art_settings_unread_note,
+        brush::folds_unread_note,
+        brush::colors_unread_note,
+    ] {
+        for n in [1, 12] {
+            let note = note(n);
+            assert!(crate::is_loss(&note), "{note}");
+            assert!(!crate::is_loss(&format!("a placed EPS file: {note}")), "{note}, in an EPS file it places");
+            assert!(!crate::is_loss(&format!("{note} and more")), "{note}, with other text after it");
+        }
+    }
+    for other in ["brushes (1)", "brushes ()", "(1)", ")"] {
+        assert!(!crate::is_loss(other), "{other}");
+    }
+}
+
 /// Calligraphic angles and Fixed Scatter rotations wrap by whole turns. Varying Scatter
 /// rotations wrap as a pair if both angles fit. Otherwise, out-of-range ends are clamped.
 #[test]
