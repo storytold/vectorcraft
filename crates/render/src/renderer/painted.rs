@@ -328,11 +328,11 @@ impl Renderer {
 
     /// The box of the image on white that the effects of member `art` draw it as in the frame of `snap`, or
     /// without one in the measurement on this thread or in output ([`fx::white_box_without`]), as one path.
-    /// `None` for any other member, for a clipping path, and for a member that a Pathfinder operation takes
-    /// as shapes ([`Snapping::cut`]).
+    /// `None` for any other member, for a clipping path, for a member that a Pathfinder operation takes as
+    /// shapes ([`Snapping::cut`]), and in an outline of the shapes alone ([`fx::Rows::SHAPE`]).
     pub(super) fn white_image(&self, snap: &Snapping, art: &Node) -> Option<Node> {
         let outlined = || matches!(art.kind, NodeKind::Text(_)) && effects::outlines_type(art);
-        if !snap.painted || snap.cut || !(rasterizes_on_white(art) || outlined()) {
+        if !snap.painted || snap.cut || !snap.rows.images || !(rasterizes_on_white(art) || outlined()) {
             return None;
         }
         let undrawn = snap.frame.map_or_else(|| ViewItems::now().unwrap_or(ViewItems::EXPORT), |f| ViewItems::left_out(f.opts));

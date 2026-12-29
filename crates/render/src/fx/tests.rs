@@ -12088,6 +12088,18 @@ fn the_highlight_of_a_path_leaves_out_the_images_of_its_fill() {
         assert!(shape.contains(Point::new(x + 33.0, 21.0)) && !shape.contains(corner), "{name}: the highlight is a triangle: {shape:?}");
     }
 
+    // A Transform effect alone moves the image of the fill beside the stroke of the same path.
+    let mut two_rows = still.clone();
+    let path = Arc::make_mut(&mut Arc::make_mut(&mut two_rows.layers[0]).children_mut().unwrap()[0]);
+    let stroke = vectorcraft_doc::appearance::StrokeLayer::new(Paint::solid(Color::BLACK), 0.2);
+    path.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    let two_rows = with_effect(two_rows, ("distort.transform", json!({"moveH": 7})));
+    let (cut, _) = crate::drawn_outline(&two_rows, &two_rows.layers[0].children().unwrap()[0]).unwrap();
+    assert!(cut.contains(Point::new(27.5, 33.5)), "a fill and a stroke: raster effects cut to the image: {cut:?}");
+    let shown = highlight_of(&two_rows);
+    assert!(shown.iter().any(|shape| shape.contains(Point::new(40.0, 21.0))), "a fill and a stroke: {shown:?}");
+    assert!(!shown.iter().any(|shape| shape.contains(Point::new(27.5, 33.5))), "a fill and a stroke: the highlight is a triangle: {shown:?}");
+
     // An instance whose image is moved follows the art of its symbol.
     let mut instance = still;
     let art = Arc::clone(&instance.layers[0].children().unwrap()[0]);
