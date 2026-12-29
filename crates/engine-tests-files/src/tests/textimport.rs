@@ -1013,16 +1013,19 @@ fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_i
     assert_eq!(t.plain_text(), "1.\tx\n2.\tx\n3.\tx\n4.\tx");
 }
 
-/// A list goes on in the document's text boxes, whose text comes after its own.
+/// A list starts again in each of the document's text boxes, also in one that is in another.
 #[test]
-fn docx_lists_go_on_in_text_boxes() {
-    let boxed = |text: &str| format!("<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>", list_para(1, 0, "", &word_run(text)));
-    let first = [word_run("one"), boxed("three"), boxed("four")].concat();
+fn docx_lists_start_again_in_each_text_box() {
+    let boxed = |runs: &str| {
+        let items = [list_para(1, 0, "", runs), list_para(1, 0, "", &word_run("next"))].concat();
+        format!("<w:r><w:pict><w:txbxContent>{items}</w:txbxContent></w:pict></w:r>")
+    };
+    let first = [word_run("one"), boxed(&[word_run("outer"), boxed(&word_run("inner"))].concat()), boxed(&word_run("last"))].concat();
     let body = [list_para(1, 0, "", &first), list_para(1, 0, "", &word_run("two"))].concat();
     let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
-    assert_eq!(t.plain_text(), "one\ntwo\nthree\nfour");
+    assert_eq!(t.plain_text(), "one\ntwo\nouter\nnext\ninner\nnext\nlast\nnext");
     let markers: Vec<_> = list_markers(&t).into_iter().flatten().collect();
-    assert_eq!(markers, ["1.", "2.", "3.", "4."]);
+    assert_eq!(markers, ["1.", "2.", "1.", "2.", "1.", "2.", "1.", "2."]);
 }
 
 #[test]
@@ -1533,6 +1536,163 @@ fn doc_indents_set_later_hold_over_the_styles_physical_or_logical_ones() {
     let NodeKind::Text(t) = &n.kind else { panic!("not type") };
     let summary: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.right_indent)).collect();
     assert_eq!(summary, [(18.0, 0.0), (9.0, 0.0), (0.0, 27.0)]);
+}
+
+#[test]
+fn doc_pieces_add_to_the_indents_of_their_paragraphs() {
+    let nest80 = |twips: i16| prls(&[(0x4610, &twips.to_le_bytes())]);
+    let nest = |twips: i16| prls(&[(0x465F, &twips.to_le_bytes())]);
+    let rtl = prls(&[(0x2441, &[1])]);
+    let doc = Word97 {
+        pieces: ["one\r", "two\r", "three\r", "four\r", "five\r", "six\r"].map(|text| (text, true)).to_vec(),
+        prms: (0..6).map(prm1).collect(),
+        prcs: vec![
+            nest80(200),
+            // The logical one holds instead of the physical one.
+            [nest80(200), nest(360)].concat(),
+            nest(-900),
+            [rtl.clone(), nest(360)].concat(),
+            [rtl, nest80(200)].concat(),
+            [nest(100), nest(100)].concat(),
+        ],
+        // A logical start indent of 36 pt.
+        styles: vec![Some((1, 0x0FFF, prls(&[(0x845E, &720i16.to_le_bytes())]), vec![]))],
+        ..Word97::default()
+    };
+    let (t, _) = doc_pictures::place(&mut session(), &doc);
+    let indents: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.right_indent)).collect();
+    assert_eq!(indents, [(46.0, 0.0), (54.0, 0.0), (0.0, 0.0), (0.0, 54.0), (10.0, 36.0), (46.0, 0.0)]);
+}
+
+#[test]
+fn doc_pieces_of_word_97_give_their_text_sizes_and_positions() {
+    let bold = prls(&[(0x0835, &[1])]);
+    let doc = Word97 {
+        pieces: ["a ", "b ", "c ", "d ", "e ", "f ", "g\r"].map(|text| (text, true)).to_vec(),
+        prms: (0..7).map(prm1).collect(),
+        prcs: vec![
+            // sprmCSizePos: 20 pt, raised 3 pt; then neither.
+            prls(&[(0xEA3F, &[40, 0, 6])]),
+            prls(&[(0xEA3F, &[0, 0, 0x80])]),
+            // sprmCHpsPosAdj: lowered 3 pt.
+            prls(&[(0x2A46, &[0xFA])]),
+            // sprmCHpsInc1: 2 pt larger, and 50 pt smaller.
+            prls(&[(0xCA4A, &[2, 4, 0])]),
+            prls(&[(0xCA4A, &[2, 0x9C, 0xFF])]),
+            // sprmCHpsNew50: 15 pt.
+            prls(&[(0xCA49, &[2, 30, 0])]),
+            // sprmCMajority50: bold.
+            prls(&[(0xCA4C, &[&[bold.len() as u8][..], &bold].concat())]),
+        ],
+        chpx: vec![(12, 14, bold)],
+        styles: vec![Some((1, 0x0FFF, vec![], prls(&[(0x4A43, &[24, 0])])))],
+        fonts: vec!["Arial"],
+        ..Word97::default()
+    };
+    let (t, _) = doc_pictures::place(&mut session(), &doc);
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.size, r.style.baseline_shift, r.style.font_style.as_str())).collect();
+    assert_eq!(
+        runs,
+        [
+            ("a ", 20.0, 3.0, "Regular"),
+            ("b ", 12.0, 0.0, "Regular"),
+            ("c ", 12.0, -3.0, "Regular"),
+            ("d ", 14.0, 0.0, "Regular"),
+            ("e ", 4.0, 0.0, "Regular"),
+            ("f ", 15.0, 0.0, "Regular"),
+            ("g", 12.0, 0.0, "Regular"),
+        ]
+    );
+}
+
+/// Adds the properties `grpprl` to the `Data` stream `data`, and gives the paragraph properties that stand
+/// for them.
+fn in_data(data: &mut Vec<u8>, grpprl: &[u8]) -> Vec<u8> {
+    let at = data.len() as u32;
+    data.extend((grpprl.len() as u16).to_le_bytes());
+    data.extend(grpprl);
+    prls(&[(0x6646, &at.to_le_bytes())])
+}
+
+#[test]
+fn doc_paragraph_properties_in_the_data_stream_are_read() {
+    use vectorcraft_doc::Justify;
+    let styles = vec![Some((1, 0x0FFF, vec![], vec![])), Some((1, 0x0FFF, prls(&[(0xA414, &[160, 0])]), prls(&[(0x0835, &[1])])))];
+    let warning = "the Word document's paragraphs whose formatting can't be read were placed in its default paragraph style";
+    // A small stream, and one that takes sectors of its own.
+    for before in [0, 5_000] {
+        let mut data = vec![0xFF; before];
+        // Centered, which the style replaces, then an indent of 18 pt over it.
+        let own = in_data(&mut data, &prls(&[(0x2403, &[1]), (0x4600, &[1, 0]), (0x845E, &360i16.to_le_bytes())]));
+        let chained = in_data(&mut data, &own);
+        // A list whose last property has no operand, one that names itself, one whose size is too large and one
+        // outside the stream.
+        let cut = in_data(&mut data, &prls(&[(0x2403, &[1]), (0x845E, &[])]));
+        let itself = prls(&[(0x6646, &(data.len() as u32).to_le_bytes())]);
+        let looped = in_data(&mut data, &itself);
+        assert_eq!(looped, itself);
+        // A page's property whose operand is cut short.
+        let half = prls(&[(0x6646, &[0, 0])]);
+        let large = prls(&[(0x6646, &(data.len() as u32).to_le_bytes())]);
+        data.extend([0xFF; 4]);
+        let outside = prls(&[(0x6646, &u32::MAX.to_le_bytes())]);
+        let doc = Word97 {
+            pieces: vec![("one\rtwo\rthree\rfour\rfive\rsix\rseven\r", true)],
+            papx: vec![(3, 0, own), (7, 0, chained), (13, 1, looped), (18, 0, large), (23, 0, outside), (27, 0, cut), (33, 0, half)],
+            styles: styles.clone(),
+            fonts: vec!["Arial"],
+            data,
+            ..Word97::default()
+        };
+        let read = |doc: &Word97| {
+            let (t, warnings) = doc_pictures::place(&mut session(), doc);
+            let runs: Vec<_> = t.runs.iter().map(|r| (r.text.clone(), r.style.font_style.clone())).collect();
+            let paras: Vec<_> = t.paragraph_styles().iter().map(|p| (p.justify, p.left_indent, p.space_after)).collect();
+            (runs, paras, warnings)
+        };
+        let (plain, styled) = ((Justify::Left, 0.0, 0.0), (Justify::Left, 18.0, 8.0));
+        let (runs, paras, warnings) = read(&doc);
+        let expected =
+            [("one\ntwo\n", "Bold"), ("three\nfour\nfive\nsix\nseven", "Regular")].map(|(text, style)| (text.to_string(), style.to_string()));
+        assert_eq!(runs, expected, "after {before} bytes");
+        assert_eq!(paras, [styled, styled, plain, plain, plain, plain, plain], "after {before} bytes");
+        assert_eq!(warnings, [warning]);
+        // Without the stream no paragraph has its formatting.
+        let (_, paras, warnings) = read(&Word97 { data: vec![], ..doc });
+        assert_eq!((paras, warnings), (vec![plain; 7], vec![warning.to_string()]));
+    }
+}
+
+#[test]
+fn doc_paragraph_properties_in_the_data_stream_count_toward_the_limit() {
+    // 1,100 paragraphs that share a list of 16,200 bytes: more than 16 MB.
+    let mut data = vec![];
+    let shared = in_data(&mut data, &prls(&[(0x2403, &[1])]).repeat(5_400));
+    let doc = |n: u32| Word97 {
+        pieces: vec![("x\r".repeat(n as usize).leak(), true)],
+        papx: (0..n).map(|i| (2 * i + 1, 0, shared.clone())).collect(),
+        data: data.clone(),
+        ..Word97::default()
+    };
+    // One run of headings with the list, whose level the piece changes.
+    let mut heading_data = vec![];
+    let heading = prls(&[(0x4600, &[1, 0])]);
+    let headings = in_data(&mut heading_data, &[heading, prls(&[(0x2403, &[1])]).repeat(5_400)].concat());
+    let raised = |n: u32| Word97 {
+        pieces: vec![("x\r".repeat(n as usize).leak(), true)],
+        prms: vec![prm1(0)],
+        prcs: vec![prls(&[(0x2602, &[1])])],
+        papx: vec![(2 * n - 1, 0, headings.clone())],
+        data: heading_data.clone(),
+        ..Word97::default()
+    };
+    for doc in [&doc as &dyn Fn(u32) -> Word97, &raised] {
+        assert_eq!(place_doc(&mut session(), &doc(2)).map(|r| r.0), Ok("x\nx".into()));
+        let e = place_doc(&mut session(), &doc(1_100)).unwrap_err();
+        assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    }
+    let aligned = Word97 { prcs: vec![prls(&[(0x2403, &[2])])], ..raised(1_100) };
+    assert_eq!(place_doc(&mut session(), &aligned).map(|r| r.0), Ok(format!("{}x", "x\n".repeat(1_099))));
 }
 
 #[test]
@@ -2261,18 +2421,66 @@ fn doc_notes_have_the_numbers_their_sections_give_them() {
         for doc in [numbered(kind, &[1, 1]), other] {
             assert_eq!(numbers_of(&mut s, &doc, 2), (both.into(), warnings.clone()), "{name}");
         }
-        // Restarts on each page, which can hold notes of more than one section.
-        let paged = format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead");
-        let warnings = json!([notes_placed(name, None), paged]);
-        for (first, numbers) in [(1, "1 1"), (2, "1 2 1")] {
-            assert_eq!(numbers_of(&mut s, &doc(&[(first, (0, 1, 2)), (1, (0, 1, 2))]), 2), (numbers.into(), warnings.clone()), "{name}");
-        }
         // Ordinals, and no numbers at all.
         let style = ["1, 2, 3", "i, ii, iii"][kind];
         let replaced = format!("the Word document's {name} in a number format VectorCraft doesn't have were numbered {style}");
         let warnings = json!([notes_placed(name, Some(first)), replaced]);
         for format in [0x05, 0xFF] {
             assert_eq!(numbers_of(&mut s, &doc(&[(2, (format, 1, 0))]), 1), (both.into(), warnings.clone()), "{name}: {format}");
+        }
+    }
+}
+
+/// The notes of a section, and the `sprmSBkc` it has, if any.
+type PagedSections = &'static [(usize, Option<u8>)];
+
+/// Sections whose notes restart their numbers on each page, the notes' numbers, and whether an earlier note
+/// can be on the page of a later one.
+const PAGED_SECTIONS: &[(PagedSections, &str, bool)] = &[
+    (&[(1, None), (1, None)], "1 1", false),
+    (&[(2, None), (1, None)], "1 2 1", true),
+    (&[(1, None), (2, None)], "1 1 2", true),
+    // New pages, even pages and odd pages.
+    (&[(1, Some(2)), (1, Some(3)), (1, Some(4))], "1 1 1", false),
+    // A continuous break and one to a new column, whichever of the two sections has it.
+    (&[(1, None), (1, Some(0))], "1 1", true),
+    (&[(1, Some(0)), (1, None)], "1 1", true),
+    (&[(1, None), (1, Some(1))], "1 1", true),
+    (&[(1, None), (1, Some(9))], "1 1", true),
+    // A section without notes between the two.
+    (&[(1, None), (0, None), (1, Some(0))], "1 1", false),
+    (&[(1, None), (0, Some(0)), (1, Some(0))], "1 1", true),
+    (&[(1, Some(0)), (0, Some(0)), (1, None)], "1 1", true),
+];
+
+/// The warning about notes `name` that restart their numbers on each page.
+fn paged_warning(name: &str) -> String {
+    format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead")
+}
+
+#[test]
+fn doc_notes_that_restart_on_each_page_are_warned_about_only_when_a_page_can_hold_two() {
+    let mut s = session();
+    for (kind, name) in NOTE_KINDS.into_iter().enumerate() {
+        // The numbers of the sections, and those of the document in one of Word 2000.
+        let mut dop = vec![0; 500];
+        dop[[2, 52][kind]] = (1 << 2) | 2;
+        for (nfib_new, dop) in [(0x0101, None), (0x00D9, Some(dop))] {
+            for (case, &(sections, numbers, warned)) in PAGED_SECTIONS.iter().enumerate() {
+                let properties = |bkc: Option<u8>| {
+                    let own = if dop.is_none() { number_prls(kind, (0, 1, 2)) } else { vec![] };
+                    [own, bkc.map(|bkc| prls(&[(0x3009, &[bkc])])).unwrap_or_default()].concat()
+                };
+                let doc = Word97 {
+                    sections: sections.iter().map(|(_, bkc)| Some(properties(*bkc))).collect(),
+                    nfib_new,
+                    dop: dop.clone(),
+                    ..numbered(kind, &sections.iter().map(|(count, _)| *count).collect::<Vec<_>>())
+                };
+                let warnings: Vec<String> = [notes_placed(name, None)].into_iter().chain(warned.then(|| paged_warning(name))).collect();
+                let expected = (numbers.to_string(), json!(warnings));
+                assert_eq!(numbers_of(&mut s, &doc, sections.len()), expected, "{name}, {nfib_new:#x}, case {case}");
+            }
         }
     }
 }
@@ -2304,7 +2512,7 @@ fn notes_of_docs_up_to_word_2000_have_the_numbers_of_the_document_properties() {
                 let warnings = json!([notes_placed(name, from)]);
                 assert_eq!(numbers_of(&mut s, &doc, 2), (expected.into(), warnings), "{name}, {nfib_new:#x}: {case}");
             }
-            let paged = format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead");
+            let paged = paged_warning(name);
             let doc = Word97 { dop: dop(kind, (0, 4, 2)), ..old() };
             assert_eq!(numbers_of(&mut s, &doc, 2), ("4 5 4".into(), json!([notes_placed(name, None), paged])), "{name}, {nfib_new:#x}");
             let warnings = json!([notes_placed(name, Some(first))]);
@@ -2364,6 +2572,8 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
     let counts = [vec![0; 512], vec![1]].concat();
     let shared = |nfib_new| Word97 { sections: vec![Some(properties.clone()); 513], nfib_new, dop: dop(0), ..numbered(0, &counts) };
     assert_eq!(place_doc(&mut s, &shared(0)).map(|r| r.0.trim_start().to_string()), Ok("5,\n5".into()));
+    let paged = Word97 { dop: dop(2), ..shared(0) };
+    assert_eq!(place_doc(&mut s, &paged).map(|r| r.0.trim_start().to_string()), Ok("5,\n5".into()));
     let e = place_doc(&mut s, &shared(0x0101)).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     // Neither do they when the places of the sections can't be read.

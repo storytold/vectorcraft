@@ -28,7 +28,7 @@
 //!   `sprmTDefTable`, no property but another `sprmTDefTable` defines cells.
 //! - `sprmTDxaLeft` is not read: a row without `sprmTDefTable` starts at 0, so its cells can have other
 //!   edges than the ones above, and keep their text.
-//! - The definitions that `sprmPTableProps` or `sprmPHugePapx` puts in the `Data` stream are not read.
+//! - The definitions that `sprmPTableProps` puts in the `Data` stream are not read.
 //!   §2.4.3 has `sprmTDefTable` stand beside `sprmPTableProps` for the applications that don't read it.
 //!   Neither are those in a piece's properties, which hold for its text and paragraphs (§2.4.6.1,
 //!   §2.4.6.2).
@@ -487,7 +487,7 @@ impl Reader<'_> {
         let mut mark = Mark { row_end: style.row_end, cell_end: style.cell_end, ..Mark::default() };
         if let Some(r) = run {
             self.cells.read += r.grpprl.len();
-            mark.read(r.grpprl);
+            mark.read(&r.grpprl);
         }
         if let Some(m) = self.modifier(ch.3) {
             self.cells.read += m.para.len();
@@ -508,7 +508,7 @@ impl Reader<'_> {
         }
         let run = run_at(chpx, ch.1).and_then(|i| chpx.get(i));
         self.cells.read += run.map_or(0, |r| r.grpprl.len());
-        let own = run.map_or_else(Direct::default, |r| Direct::of(r.grpprl, self.sheet));
+        let own = run.map_or_else(Direct::default, |r| Direct::of(&r.grpprl, self.sheet));
         let direct = match modifier {
             Some(m) if m.listed.is_empty() => own.followed_by(&m.chars, self.sheet),
             Some(m) => {
@@ -572,6 +572,8 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::{Modifier, Sheet};
+    use std::borrow::Cow;
+
     use super::*;
 
     /// Where the covered cells start and end in the text of `before` paragraphs, which share the
@@ -588,7 +590,7 @@ mod tests {
         let (first, second) = (row(3), row(1));
         let marks = std::iter::repeat_n((mark, prm), before).chain([('\u{7}', 0); 4]);
         let text: Vec<Char> = marks.zip(0..).map(|((c, prm), fc)| (c, fc, 1, prm)).collect();
-        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl };
+        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl: Cow::Borrowed(grpprl) };
         let papx = [run(0, before, shared), run(before + 1, before + 2, &first), run(before + 3, before + 4, &second)];
         let sheet = Sheet::default();
         let mut reader = Reader::new(&sheet, &[], modifiers);
