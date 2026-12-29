@@ -1015,7 +1015,7 @@ mod tests {
         let map = slanted();
         let center = shown(&map, BOX.center());
         let file = crate::ImageFile::Stored(Arc::new(vec![1]));
-        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], color: None, transparent: false, file };
+        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], size: [40.0, 20.0], color: None, transparent: false, file };
         let words = text(40.0, 20.0, None);
         assert_eq!(art_box(&[Item::Text(words.clone())]), Some(BOX));
         assert_eq!(art_box(&[Item::Image(image.clone())]), Some(BOX));

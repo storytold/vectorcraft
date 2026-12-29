@@ -1244,7 +1244,7 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
-            // (the paths a drag took along, without those locked or hidden during it).
+            // or `follow` (the paths a drag took along, without those locked or hidden during it).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
@@ -1262,7 +1262,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "meshPoints"))
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "follow" | "meshPoints"))
                         || !note.contains_key(k)
                     {
                         note.insert(k.clone(), v.clone());
