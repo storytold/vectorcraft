@@ -13,6 +13,9 @@ use super::{Result, bad, close_filled_subpaths, source_fits};
 
 /// The maximum number of parts in a clipped outline or scribble.
 const MAX_PARTS: usize = 65_536;
+/// The maximum number of times one scribble tests a segment of the masked artwork near it. This is twice
+/// what the vertices and lines of the longest scribble need for the largest composition.
+const MAX_CHECKS: usize = 1 << 26;
 const TOO_MANY_PARTS: &str = "a clipping mask cuts the scribble into too many parts";
 const TOO_MANY_OUTLINE_PARTS: &str = "a clipping mask cuts the outline into too many parts";
 const TOO_MANY_CROSSINGS: &str = "the scribble crosses the outlines of masked artwork too many times";
@@ -25,6 +28,23 @@ const INSIDE: f64 = 1e-6;
 /// those in a layer whose Preview is off.
 pub(super) fn options(isolation: Option<NodeId>, outline: bool) -> HitOptions {
     HitOptions { scope: isolation, outline, ..Default::default() }
+}
+
+/// What finding the masked artwork that one scribble reaches has taken so far, over all the objects near it.
+#[derive(Default)]
+struct Work {
+    /// The parts of outlines and the places between crossings, at most [`MAX_PARTS`].
+    parts: usize,
+    /// The tests of a segment against a point or a line, at most [`MAX_CHECKS`].
+    checks: usize,
+}
+
+impl Work {
+    /// Counts `checks` tests that are about to run, an error when they go past [`MAX_CHECKS`].
+    fn check(&mut self, checks: usize) -> Result<()> {
+        self.checks = self.checks.saturating_add(checks);
+        if self.checks > MAX_CHECKS { Err(bad("shaper.scribble", TOO_MANY_CROSSINGS)) } else { Ok(()) }
+    }
 }
 
 /// A scribble.
@@ -50,12 +70,39 @@ impl Gesture<'_> {
         hits
     }
 
-    /// Whether the gesture reaches the part of the outline that the masks show.
-    fn nears_outline(&self, masks: &AncestorClips, path: &PathData, rule: FillRule, parts: &mut usize) -> Result<bool> {
-        let path = shown_path(masks, path, self.area, "shaper.scribble", parts)?;
+    /// Whether the gesture reaches the part of the outline that the masks show, as [`Self::hits`] finds it.
+    /// It stops at the first place it reaches, and counts each test in `work` before it runs.
+    fn nears_outline(&self, masks: &AncestorClips, path: &PathData, work: &mut Work) -> Result<bool> {
+        let path = shown_path(masks, path, self.area, "shaper.scribble", &mut work.parts)?;
         let Some(bounds) = path.bounds() else { return Ok(false) };
-        let map = BuilderMap { lines: vec![(craft_pathops::Shape::new(path, rule, 0), bounds)], ..Default::default() };
-        Ok(!self.hits(&map).lines.is_empty())
+        let near = bounds.inflate(self.tolerance, self.tolerance);
+        let outline: Vec<PathSeg> = path.to_bezpath().segments().collect();
+        let reaches = |p: Point, work: &mut Work| -> Result<bool> {
+            if !near.contains(p) {
+                return work.check(1).map(|()| false);
+            }
+            work.check(outline.len())?;
+            Ok(path.nearest(p).is_some_and(|(.., distance)| distance <= self.tolerance))
+        };
+        for p in self.points.iter().chain(self.samples) {
+            if reaches(*p, work)? {
+                return Ok(true);
+            }
+        }
+        let lines = self.points.iter().zip(self.points.iter().skip(1));
+        for (from, to) in lines.filter(|(from, to)| from != to && near.overlaps(Rect::from_points(**from, **to))) {
+            work.check(outline.len())?;
+            let line = Line::new(*from, *to);
+            if outline.iter().any(|seg| seg.intersect_line(line).iter().any(|crossing| (0.0..=1.0).contains(&crossing.line_t))) {
+                return Ok(true);
+            }
+            for t in [0.5].into_iter().chain(b::tolerance_steps(from.distance(*to), self.tolerance)) {
+                if reaches(from.lerp(*to, t), work)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -98,12 +145,12 @@ impl<'a> MasksAround<'a> {
     /// others can be shapes that cut it.
     pub(super) fn reached(&mut self, near: Vec<(NodeId, Rect)>, gesture: &Gesture<'_>) -> Result<Vec<NodeId>> {
         let mut containers = HashSet::new();
-        let mut parts = 0;
+        let mut work = Work::default();
         for (id, part) in &near {
             let parent = self.doc.parent_of(*id);
             if !containers.contains(&parent)
                 && let Some(n) = self.doc.node(*id)
-                && self.show_near(n, *part, gesture, &mut parts)?
+                && self.show_near(n, *part, gesture, &mut work)?
             {
                 containers.insert(parent);
             }
@@ -115,7 +162,7 @@ impl<'a> MasksAround<'a> {
     /// shape of `n`, or does an outline of `n` show within its tolerance? `near` is the part of the box
     /// around `n` that the gesture comes near. The gesture has to be the same in each call. Without
     /// masks the answer is yes.
-    fn show_near(&mut self, n: &Node, near: Rect, gesture: &Gesture<'_>, parts: &mut usize) -> Result<bool> {
+    fn show_near(&mut self, n: &Node, near: Rect, gesture: &Gesture<'_>, work: &mut Work) -> Result<bool> {
         let i = self.index(n.id);
         let Some(masks) = self.masks.get(i).filter(|m| !m.is_empty()) else { return Ok(true) };
         if !masks.may_show(near) {
@@ -127,13 +174,13 @@ impl<'a> MasksAround<'a> {
         };
         if let Some(sources) = super::source_group(n).and_then(Node::children) {
             for source in sources {
-                if reaches_source(source, masks, gesture, stretches, parts)? {
+                if reaches_source(source, masks, gesture, stretches, work)? {
                     return Ok(true);
                 }
             }
             return Ok(false);
         }
-        reaches_source(n, masks, gesture, stretches, parts)
+        reaches_source(n, masks, gesture, stretches, work)
     }
 
     /// The masks around source shapes, given the object of the document that each one comes from.
@@ -144,14 +191,14 @@ impl<'a> MasksAround<'a> {
 }
 
 /// Tests the source fill and outline against the gesture.
-fn reaches_source(source: &Node, masks: &AncestorClips, gesture: &Gesture<'_>, stretches: &[Vec<Point>], parts: &mut usize) -> Result<bool> {
+fn reaches_source(source: &Node, masks: &AncestorClips, gesture: &Gesture<'_>, stretches: &[Vec<Point>], work: &mut Work) -> Result<bool> {
     // test-lint: allow uncut-outline the stretches are visible and the stroke test clips the outline
     let Some((path, rule)) = b::node_outline(source) else { return Ok(false) };
     // Keep oversized sources so the planar map can report the size error.
-    if !source_fits(&path, &mut 0) || holds_any(source, &path, rule, stretches, parts)? {
+    if !source_fits(&path, &mut 0) || holds_any(source, &path, rule, stretches, work)? {
         return Ok(true);
     }
-    gesture.nears_outline(masks, &path, rule, parts)
+    gesture.nears_outline(masks, &path, work)
 }
 
 /// The clipping masks around the source shapes of a planar map.
@@ -265,8 +312,9 @@ fn shown_stretches(masks: &AncestorClips, pts: &[Point]) -> Result<Vec<Vec<Point
 }
 
 /// Tests whether a visible stretch runs in the source fill, also where it only crosses the fill between
-/// two of its points. Counts the places it tests between them toward a shared limit of [`MAX_PARTS`].
-fn holds_any(source: &Node, path: &PathData, rule: FillRule, stretches: &[Vec<Point>], count: &mut usize) -> Result<bool> {
+/// two of its points. Counts the places it tests between them, and before each test of a point or a line
+/// the segments of the source, toward the limits of `work`.
+fn holds_any(source: &Node, path: &PathData, rule: FillRule, stretches: &[Vec<Point>], work: &mut Work) -> Result<bool> {
     if stretches.is_empty() || source.appearance.fill_paint().is_none() {
         return Ok(false);
     }
@@ -274,23 +322,29 @@ fn holds_any(source: &Node, path: &PathData, rule: FillRule, stretches: &[Vec<Po
     close_filled_subpaths(source, &mut path);
     let Some(bounds) = path.bounds().map(|b| b.inflate(1e-6, 1e-6)) else { return Ok(false) };
     let path = path.to_bezpath();
-    let filled = |p: Point| {
-        let winding = path.winding(p);
-        if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
-    };
-    if stretches.iter().flatten().any(|p| bounds.contains(*p) && filled(*p)) {
-        return Ok(true);
-    }
     let outline: Vec<_> = path.segments().map(|seg| (seg, seg.bounding_box())).collect();
+    let filled = |p: Point, work: &mut Work| -> Result<bool> {
+        work.check(outline.len())?;
+        let winding = path.winding(p);
+        Ok(if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 })
+    };
+    for p in stretches.iter().flatten().filter(|p| bounds.contains(**p)) {
+        if filled(*p, work)? {
+            return Ok(true);
+        }
+    }
     let lines = stretches.iter().flat_map(|stretch| stretch.iter().zip(stretch.iter().skip(1)));
     for (a, b) in lines.filter(|(a, b)| bounds.overlaps(Rect::from_points(**a, **b))) {
+        work.check(outline.len())?;
         let middles = between_crossings(&outline, *a, *b);
-        *count = count.saturating_add(middles.len());
-        if *count > MAX_PARTS {
+        work.parts = work.parts.saturating_add(middles.len());
+        if work.parts > MAX_PARTS {
             return Err(bad("shaper.scribble", TOO_MANY_CROSSINGS));
         }
-        if middles.into_iter().any(filled) {
-            return Ok(true);
+        for middle in middles {
+            if filled(middle, work)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -431,31 +485,85 @@ mod tests {
     fn a_crossed_fill_is_found_within_the_limit() {
         let source = Node::path(NodeId(1), square(0.0), filled());
         let across = [vec![Point::new(-10.0, 50.0), Point::new(110.0, 50.0)]];
-        let holds = |stretches: &[Vec<Point>], count: &mut usize| holds_any(&source, &square(0.0), FillRule::NonZero, stretches, count);
-        let mut count = MAX_PARTS - 3;
-        assert!(holds(&across, &mut count).unwrap());
-        assert_eq!(count, MAX_PARTS, "before, in and after the square");
-        let refused = holds(&across, &mut count).unwrap_err();
+        let holds = |stretches: &[Vec<Point>], work: &mut Work| holds_any(&source, &square(0.0), FillRule::NonZero, stretches, work);
+        let mut work = Work { parts: MAX_PARTS - 3, checks: 0 };
+        assert!(holds(&across, &mut work).unwrap());
+        assert_eq!(work.parts, MAX_PARTS, "before, in and after the square");
+        let refused = holds(&across, &mut work).unwrap_err();
         assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
         let above = [vec![Point::new(-10.0, -10.0), Point::new(110.0, -10.0)]];
-        assert!(!holds(&above, &mut 0).unwrap());
+        assert!(!holds(&above, &mut Work::default()).unwrap());
+    }
+
+    /// A black Even-Odd compound path, a square with a square hole from 25 to 75.
+    fn ring() -> Node {
+        let inner = craft_geom::shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0));
+        let children =
+            vec![Arc::new(Node::path(NodeId(2), square(0.0), Default::default())), Arc::new(Node::path(NodeId(3), inner, Default::default()))];
+        let mut ring = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        ring.appearance = filled().into();
+        ring
+    }
+
+    /// The tests of the scribble's vertices and lines against the outlines of several sources count toward
+    /// one limit before they run.
+    #[test]
+    fn fill_tests_of_several_sources_share_a_limit() {
+        let source = ring();
+        let (path, rule) = b::node_outline(&source).unwrap();
+        let in_hole = [vec![Point::new(45.0, 50.0), Point::new(55.0, 50.0)]];
+        let holds = |work: &mut Work| holds_any(&source, &path, rule, &in_hole, work);
+        // Two vertices and one line, each against eight segments.
+        let mut work = Work { parts: 0, checks: MAX_CHECKS - 48 };
+        assert!(!holds(&mut work).unwrap());
+        assert!(!holds(&mut work).unwrap());
+        assert_eq!((work.parts, work.checks), (0, MAX_CHECKS));
+        for left in [0, 8, 16] {
+            let mut work = Work { parts: 0, checks: MAX_CHECKS - left };
+            let refused = holds(&mut work).unwrap_err();
+            assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+            assert_eq!(work.checks, MAX_CHECKS + 8, "refused at the first test past the limit");
+        }
+    }
+
+    /// The tests of the scribble against a visible outline count toward the same limit, and an outline that
+    /// is not near takes none.
+    #[test]
+    fn outline_tests_count_toward_the_limit() {
+        let masks = masked_by(square(0.0));
+        let points = [Point::new(50.0, 40.0), Point::new(50.0, 60.0)];
+        let area = Rect::from_points(points[0], points[1]).inflate(1.0, 1.0);
+        let gesture = Gesture { points: &points, samples: &points, tolerance: 1.0, area };
+        let line = |x: f64, y: f64| PathData::single(SubPath::polyline(&[Point::new(x, y), Point::new(90.0, y)], false));
+        let nears = |x: f64, y: f64, work: &mut Work| gesture.nears_outline(&masks, &line(x, y), work);
+        let mut work = Work::default();
+        assert!(!nears(10.0, 90.0, &mut work).unwrap());
+        assert_eq!(work.checks, 0);
+        // The two vertices and the two samples, then the line, which crosses the outline.
+        assert!(nears(10.0, 50.0, &mut work).unwrap());
+        assert_eq!(work.checks, 5);
+        // The scribble passes half a point from the end of this outline, so points along it are tested too.
+        let mut work = Work::default();
+        assert!(nears(50.5, 50.0, &mut work).unwrap());
+        assert!(work.checks > 5, "{} tests", work.checks);
+        assert!(!nears(51.5, 50.0, &mut Work::default()).unwrap(), "past the tolerance");
+        for left in [3, 4] {
+            let refused = nears(10.0, 50.0, &mut Work { parts: 0, checks: MAX_CHECKS - left }).unwrap_err();
+            assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+        }
     }
 
     /// A scribble inside the hole of a masked Even-Odd compound path misses its fill and outline.
     #[test]
     fn a_scribble_in_a_masked_even_odd_hole_misses() {
         let masks = masked_by(square(0.0));
-        let inner = craft_geom::shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0));
-        let children =
-            vec![Arc::new(Node::path(NodeId(2), square(0.0), Default::default())), Arc::new(Node::path(NodeId(3), inner, Default::default()))];
-        let mut source = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
-        source.appearance = filled();
+        let source = ring();
         let points = [Point::new(45.0, 50.0), Point::new(55.0, 50.0)];
         let area = Rect::from_points(points[0], points[1]).inflate(0.1, 0.1);
         let gesture = Gesture { points: &points, samples: &points, tolerance: 0.1, area };
         let stretches = shown_stretches(&masks, &points).unwrap();
         assert_eq!(stretches, [points.to_vec()]);
-        assert!(!reaches_source(&source, &masks, &gesture, &stretches, &mut 0).unwrap());
+        assert!(!reaches_source(&source, &masks, &gesture, &stretches, &mut Work::default()).unwrap());
         assert!(!covers(&source, points[0]));
         assert!(covers(&source, Point::new(10.0, 50.0)));
     }

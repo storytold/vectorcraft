@@ -9840,7 +9840,9 @@ still reach a stroke that shows within `tolerance` across a mask edge. So can a 
 click on an original shape's outline while its group or one of the group's faces is selected.
 Any other click without `source` needs a point that the masks show. With `source: true` the
 click reaches an outline that shows less than 6 points away, whatever `tolerance` is. Pass
-`outline: true` for outline view, where clipping masks hide nothing.
+`outline: true` for outline view, where clipping masks hide nothing. A scribble that takes too
+many tests against the outlines of masked art, or that masks cut into too many parts, is refused
+with an error: use fewer points, or pass the `ids` of fewer objects.
 
 `shaper.releaseSource {source, group?}` takes the original shape `source` out of its Shaper Group: the shape becomes a
 path just above the group with its own fill and stroke, and is selected. The group's result is computed again from the

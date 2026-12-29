@@ -58,7 +58,7 @@ pub use lookup::{
 };
 pub use map::{
     BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, PreparedMerge, Rest, Touched, gap_search_limited, gap_searches, hatch,
-    maps_built, merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots,
+    maps_built, merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots, tolerance_steps,
 };
 /// Small, Medium and Large gap lengths in points.
 pub const GAP_LENGTHS: [f64; 3] = [3.0, 6.0, 12.0];

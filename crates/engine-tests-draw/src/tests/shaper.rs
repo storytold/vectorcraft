@@ -1223,7 +1223,7 @@ fn shaper_scribble_erases_a_visible_fill_it_only_crosses() {
             let children =
                 vec![part(d.alloc_id(), [(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)]), part(d.alloc_id(), [(10.0, 20.0), (190.0, 50.0), (10.0, 80.0)])];
             let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: craft_geom::FillRule::EvenOdd });
-            compound.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+            compound.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0).into();
             Ok(d.insert(d.default_layer(), 0, compound)?)
         })
         .unwrap();
