@@ -267,11 +267,21 @@ struct BackdropSampler<'a> {
     inputs: Option<(RenderInputs, &'a Document)>,
     /// The document before the edit.
     before: Option<&'a Document>,
+    /// The art of the opacity masks refreshed so far ([`refreshed_mask`]), by the art now and before the edit.
+    masks: HashMap<(*const Node, Option<*const Node>), RefreshedMask>,
+}
+
+/// The art of an opacity mask now and before the edit, kept so that no other art gets their addresses, and
+/// what refreshing it made: `None` when nothing in it changed.
+struct RefreshedMask {
+    _art: Arc<Node>,
+    _old: Option<Arc<Node>>,
+    refreshed: Option<Arc<Node>>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None, brushes: None, inputs: None, before: None }
+        Self { source, isolated: None, brushes: None, inputs: None, before: None, masks: HashMap::new() }
     }
 
     /// Whether Repeater `id` had `boundary` before the edit, wherever in the document it was.
@@ -977,6 +987,28 @@ fn with_boundary_region(mut n: Node, region: Option<Box<(PathData, FillRule)>>) 
     n
 }
 
+/// [`refreshed_backdrop`] of `art`, the art of an opacity mask, with its Text Wrap resolved. The objects of one pass
+/// that share a mask go on sharing it, and its work is done and counted once.
+fn refreshed_mask(
+    sampler: &mut BackdropSampler<'_>,
+    art: &Arc<Node>,
+    old: Option<&Arc<Node>>,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Arc<Node>>> {
+    let key = (Arc::as_ptr(art), old.map(Arc::as_ptr));
+    if let Some(known) = sampler.masks.get(&key) {
+        return Ok(known.refreshed.clone());
+    }
+    let refreshed = match refreshed_backdrop(sampler, art, old, changes, placed, wrap)? {
+        Some(new) => Some(refresh_stored_wrap(new, wrap)?),
+        None => None,
+    };
+    sampler.masks.insert(key, RefreshedMask { _art: art.clone(), _old: old.cloned(), refreshed: refreshed.clone() });
+    Ok(refreshed)
+}
+
 /// Rebuild only branches that need a new sample, outline or region, including artwork stored in opacity masks. An edit
 /// of a boundary is refused when there isn't enough memory for the inks of a CMYK image to sample, so
 /// that the copies don't keep the colors of the earlier boundary. A Repeater whose boundary the edit
@@ -1059,10 +1091,10 @@ fn refreshed_backdrop(
         }
     }
     if let Some(mask) = &root.extras().mask
-        && let Some(art) = refreshed_backdrop(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
+        && let Some(art) = refreshed_mask(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
         && let Some(mask) = result.get_or_insert_with(|| (**root).clone()).extras_mut().mask.as_mut()
     {
-        mask.art = refresh_stored_wrap(art, wrap)?;
+        mask.art = art;
     }
     if let Some(children) = root.children() {
         let before = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
