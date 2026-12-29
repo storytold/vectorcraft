@@ -16184,7 +16184,9 @@ inside one inside it, and either is hit on both sides of the path, half its weig
 is open; a stroke with a brush goes by each subpath), the width profile's width where you click, projecting caps and miter spikes up to the miter
 limit. A rectangle's right-angle miters stay within half the weight of its edges. A butt-capped stroke on an open
 path does not reach past the path's ends: a straight segment's box comes from the four corners of its stroked
-rectangle. Past an end, only a round or projecting cap or an arrowhead adds to the box. A curve that bends more
+rectangle. Past an end, only a round or projecting cap or an arrowhead adds to the box. When a path's last subpath is
+closed and the stroke has no brush, an arrowhead of an inside or outside stroke on one of its open subpaths is hit
+on the stroke's side of the fill only, and the arrowheads of an inside stroke add nothing to the box. A curve that bends more
 tightly than half the stroke weight can measure a little larger than it paints, and a butt-dashed path whose first or
 last dash is a gap is measured to the path's ends.
 
