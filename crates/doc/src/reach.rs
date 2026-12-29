@@ -118,15 +118,6 @@ pub(crate) struct MiterSpike {
     pub(crate) limit: f64,
 }
 
-impl MiterSpike {
-    /// Its tip, or `None` where the path does not turn or the miter limit bevels it.
-    pub fn kept(&self) -> Option<Point> {
-        let half = ((1.0 + self.t_in.dot(self.t_out)) / 2.0).max(0.0).sqrt();
-        let out = self.out.filter(|_| half * self.limit >= 1.0)?;
-        Some(self.at + out * (self.side / half))
-    }
-}
-
 /// The bevel at a corner with tangents `t_in`, `t_out` of a stroke reaching `side` from its path:
 /// the outer corners of the two segments' strokes and the unit direction out of the turn, or
 /// `None` when the path doesn't turn there.
@@ -294,11 +285,13 @@ impl StrokeLayer {
     /// arrowheads, an alignment that depends on whether the path is closed, or butt caps, which
     /// stop at the ends of an open path? Else it reaches evenly round it.
     fn needs_shape(&self) -> bool {
-        self.join != LineJoin::Round
-            || self.cap != LineCap::Round
-            || self.start_arrow.is_some()
-            || self.end_arrow.is_some()
-            || self.align != StrokeAlign::Center
+        self.turns_with_path(false) || self.align != StrokeAlign::Center
+    }
+
+    /// Does how far this stroke reaches past a subpath, `closed` or open, depend on the direction of its
+    /// segments: at bevels and miters, and at the butt caps, projecting caps and arrowheads of an open one?
+    pub(crate) fn turns_with_path(&self, closed: bool) -> bool {
+        self.join != LineJoin::Round || (!closed && (self.cap != LineCap::Round || self.start_arrow.is_some() || self.end_arrow.is_some()))
     }
 
     /// Does this stroke stop at the corners of its segments along a subpath that is `closed` or
@@ -466,8 +459,7 @@ impl StrokeLayer {
         miter(a.end(), tangent(a, 1.0), tangent(b, 0.0), side, self.miter_limit).map(|[_, tip, _]| tip)
     }
 
-    /// The miter spike at each joint of `bp`, those the limit bevels included. The ones it keeps have the
-    /// tips that [`Self::bounds_on`] measures.
+    /// The miter spike at each joint of `bp`, those the limit bevels included.
     pub(crate) fn miter_spikes(&self, bp: &BezPath) -> Vec<MiterSpike> {
         let mut spikes = Vec::new();
         if self.join != LineJoin::Miter {
