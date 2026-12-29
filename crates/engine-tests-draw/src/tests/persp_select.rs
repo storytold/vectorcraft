@@ -390,6 +390,33 @@ fn constrained_move_rejects_non_boolean_switch() {
 }
 
 #[test]
+fn a_saved_perspective_edit_keeps_its_plane_fallback() {
+    for (command, mut p) in [
+        ("perspective.move", json!({"from": [480, 410], "to": [490, 412], "snap": false})),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 8, 4]})),
+    ] {
+        let (mut s, right, _, flat) = two_plane_session();
+        s.execute("perspective.plane.set", &json!({"plane": "right"})).unwrap();
+        p["plane"] = json!("unknown");
+        p["ids"] = json!([right.0]);
+        let before = plane_pts(&s, right, Plane::Right, 0.0);
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains("plane must be"), "{command}: {error}");
+        s.replay(command, &p).unwrap();
+        assert_ne!(plane_pts(&s, right, Plane::Right, 0.0), before, "{command}");
+        p["ids"] = json!([flat.0]);
+        let error = s.replay(command, &p).unwrap_err().to_string();
+        assert!(error.contains("isn't on a perspective plane"), "{command}: {error}");
+
+        p["plane"] = json!(5);
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains("plane must be left|right|ground"), "{command}: {error}");
+        s.replay(command, &p).unwrap();
+        assert_eq!(attached(&s, flat).map(|(plane, _)| plane), Some(Plane::Right), "{command}");
+    }
+}
+
+#[test]
 fn shift_drag_keeps_its_displacement_after_a_plane_key() {
     let (mut s, id) = persp_session();
     let v = ViewInfo::default();

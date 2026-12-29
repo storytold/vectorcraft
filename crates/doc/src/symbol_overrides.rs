@@ -291,15 +291,14 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
 
 /// How far symbol art `art` with `overrides` on it ([`apply`]) and placed by `xf` reaches past its
 /// box, where `reach` measures how far an object reaches past the box of each object in a list, the
-/// farthest of them. The box of an instance is that of the art as the symbol has it, or of the art
-/// with the overrides when the instance scales its strokes, so the reach is measured past both. The
-/// box also holds what the overrides paint farther ([`parts_widened_by_paint`]), so for art that they
-/// widen the reach leaves more room than needed. An instance's box leaves out the hidden members of
-/// the art, which can lie past everything that is drawn, so the reach is also measured without them,
-/// and the farthest counts: a hidden object's effects still give room, and a hidden object does not
-/// take in the reach of a visible one. The two copies that are compared lose the same members, so a
-/// clip group that only one of them draws stays in both. Overrides that change only opacities and
-/// blend modes change no box, so the art with them is then measured past its own box alone.
+/// farthest of them. The reach is measured past what the box of an instance holds: the art as the
+/// symbol has it, with the strokes and fills that the overrides paint farther ([`boxed_art`]). An
+/// instance's box leaves out the hidden members of the art, which can lie past everything that is
+/// drawn, so the reach is also measured without them, and the farthest counts: a hidden object's
+/// effects still give room, and a hidden object does not take in the reach of a visible one. The two
+/// copies that are compared lose the same members, so a clip group that only one of them draws stays
+/// in both. Art whose overrides are all in the box is measured past its own box alone, and so is art
+/// with overrides that change only opacities and blend modes, which change no box.
 pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
     let place = |mut art: Node| {
         art.transform(xf, false);
@@ -308,13 +307,36 @@ pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reac
     let mut changed = art.clone();
     apply(&mut changed, overrides);
     let changed = place(changed);
-    let drawn = crate::symbols::pruned_drawn_art(&changed).map_or(0.0, |drawn| reach(&drawn, &[&drawn]));
-    if !overrides.iter().any(SymbolOverride::paints) {
+    let Some(boxed) = boxed_art(art, overrides).map(place) else {
+        let drawn = crate::symbols::pruned_drawn_art(&changed).map_or(0.0, |drawn| reach(&drawn, &[&drawn]));
         return drawn.max(reach(&changed, &[&changed]));
+    };
+    let alike = crate::symbols::pruned_alike([&changed, &boxed]).map_or(0.0, |[changed, boxed]| reach(&changed, &[&boxed]));
+    alike.max(reach(&changed, &[&boxed]))
+}
+
+/// Symbol art `art` with only the paint overrides that the box of an instance with `overrides` holds
+/// ([`groups_shown_by_paint`], [`parts_widened_by_paint`]): those of groups and layers, and those that
+/// paint another object farther than its own paints do ([`SymbolOverride::paints_farther`]). An
+/// instance's box holds the other objects as the symbol paints them, and leaves out a stroke that an
+/// override gives a symbol instance in the art. `None` when all the paint overrides are in the box.
+fn boxed_art(art: &Node, overrides: &[SymbolOverride]) -> Option<Node> {
+    let mut objects: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
+    for o in overrides.iter().filter(|o| o.paints() && part(art, &o.path).is_some()) {
+        objects.entry(&o.path).or_default().push(o);
     }
-    let plain = place(art.clone());
-    let alike = crate::symbols::pruned_alike([&changed, &plain]).map_or(0.0, |[changed, plain]| reach(&changed, &[&plain, &changed]));
-    drawn.max(alike).max(reach(&changed, &[&plain, &changed]))
+    let count = objects.len();
+    objects.retain(|path, own| part(art, path).is_some_and(|n| groups_children(n).is_some() || own.iter().any(|o| o.paints_farther(n))));
+    if objects.len() == count {
+        return None;
+    }
+    let mut boxed = art.clone();
+    for (path, own) in objects {
+        if let Some(n) = part_mut(&mut boxed, path) {
+            own.into_iter().for_each(|o| o.apply(n, None, None));
+        }
+    }
+    Some(boxed)
 }
 
 /// [`reach_past_art`] for an instance that scales the strokes of the art by `strokes`
@@ -1775,6 +1797,77 @@ mod tests {
         assert!(stroked > own + 0.5, "{stroked} with a stroke, {own} without");
         let both = width(&d, &inst, &[tint, stroke]);
         assert!((both - stroked).abs() < 1e-9, "{both} with a tint too, {stroked} without");
+    }
+
+    /// Something that draws 10 pt past the paint of the art draws 10 pt past the box of an instance that
+    /// gives the art a 40 pt stroke, which its box holds. It stays inside the box when the instance
+    /// takes that stroke away, since the box still holds it. A stroke that the instance gives a symbol
+    /// instance in the art is not in the box, so it counts on top. The box grown by the reach holds
+    /// what is drawn each time.
+    #[test]
+    fn the_reach_past_an_instance_counts_only_paint_that_its_box_leaves_out() {
+        let square = |id, stroke| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), stroke, 40.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let show = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut nested = show(5, "Unstroked");
+        nested.appearance = Appearance::basic(Paint::None, Paint::None, 40.0).into();
+        nested.appearance.stroke_mut().unwrap().join = crate::LineJoin::Round;
+        let mut d = crate::Document::new(200.0, 200.0);
+        for (name, art) in [
+            ("Unstroked", square(1, Paint::None)),
+            ("Stroked", square(2, Paint::solid(Color::BLACK))),
+            ("Nested", Arc::new(Node::group(NodeId(3), vec![Arc::new(nested)]))),
+        ] {
+            d.symbols.push(crate::Symbol { dynamic: true, name: name.into(), art });
+        }
+        let boxes = d.symbol_boxes();
+        for (name, path, stroke, want) in [
+            ("Unstroked", vec![], Paint::solid(Color::BLACK), 10.0),
+            ("Stroked", vec![], Paint::None, 0.0),
+            ("Nested", vec![0], Paint::solid(Color::BLACK), 30.0),
+        ] {
+            let mut inst = show(9, name);
+            inst.extras_mut().symbol_overrides = vec![SymbolOverride { path, stroke: Some(stroke), ..Default::default() }];
+            let art = &d.symbol(name).unwrap().art;
+            let drawn = |n: &Node| n.visual_bounds_with(&boxes).unwrap().inflate(10.0, 10.0);
+            let past = |shown: &Node, others: &[&Node]| {
+                let farthest = |n: &&Node| n.visual_bounds_with(&boxes).unwrap().x0 - drawn(shown).x0;
+                others.iter().map(farthest).fold(0.0, f64::max)
+            };
+            let reach = reach_past_art(art, &inst.extras().symbol_overrides, Affine::IDENTITY, past);
+            assert!((reach - want).abs() < 1e-6, "{name}: {reach}, not {want}");
+            let room = inst.visual_bounds_with(&boxes).unwrap().inflate(reach + 1e-6, reach + 1e-6);
+            assert!(room.contains_rect(drawn(&dynamic_art(art, &inst))), "{name}: {room:?}");
+        }
+    }
+
+    /// An override of an object nested deeper than [`MAX_PATH_DEPTH`] is not drawn, so its stroke does
+    /// not make the reach of the other overrides smaller.
+    #[test]
+    fn an_override_past_the_path_limit_does_not_change_the_reach_of_another() {
+        let square = |id| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 40.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let mut d = crate::Document::new(200.0, 200.0);
+        d.symbols.push(crate::Symbol { dynamic: false, name: "Square".into(), art: square(1) });
+        let mut nested = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        nested.appearance = Appearance::basic(Paint::None, Paint::None, 40.0).into();
+        let deep = (0..MAX_PATH_DEPTH).fold(square(3), |n, _| Arc::new(Node::group(NodeId(4), vec![n])));
+        let art = Node::group(NodeId(5), vec![Arc::new(nested), deep]);
+        let stroke = |path| SymbolOverride { path, stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+        let own = stroke(vec![0]);
+        let too_deep = stroke([vec![1], vec![0; MAX_PATH_DEPTH]].concat());
+        let boxes = d.symbol_boxes();
+        let left = |n: &Node| n.visual_bounds_with(&boxes).unwrap().x0;
+        let reach = |overrides: &[SymbolOverride]| {
+            reach_past_art(&art, overrides, Affine::IDENTITY, |shown, others| others.iter().map(|n| left(n) - left(shown)).fold(0.0, f64::max))
+        };
+        let alone = reach(std::slice::from_ref(&own));
+        assert!(alone > 19.99, "the stroke of the symbol instance is not in the box: {alone}");
+        assert!((reach(&[own, too_deep]) - alone).abs() < 1e-6);
     }
 
     /// A tint colors every solid paint of its object and of the objects in it, leaves out those with a
