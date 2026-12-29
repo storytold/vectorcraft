@@ -179,10 +179,11 @@ const FIRST: &[Feature] = &[
     Feature {
         // Pull requests: #12863, #13093, #13095, #13105, #13106, #13117, #13146, #13148, #13149, #13150, #13152, #13155.
         // Pull requests: #13159, #13161, #13162, #13163, #13164, #13889, #13944, #13945, #13946, #13947, #14363.
-        id: "0.28.newIcons",
-        name: tl_later!("New Icons"),
+        // Pull requests: #15617.
+        id: "0.28.iconsAndCursors",
+        name: tl_later!("New Icons and Cursors"),
         line: tl_later!(
-            "Hundreds of icons are redrawn, and many more menu commands show an icon on your own toolbars. Tool Icon Size makes the tools larger."
+            "Hundreds of icons are redrawn, and the tools have new cursors. Many more menu commands show an icon on your own toolbars. Tool Icon Size makes the tools larger."
         ),
         pictures: pictures!("new-icons"),
         shows: Shows::Setting("toolIconSize"),
