@@ -2,11 +2,12 @@
 //! `chunks_exact_to_as_chunks` refuses.
 //!
 //! `bytes.as_chunks::<4>().0` gives the same chunks as arrays of 4 bytes, so an index in one is checked when
-//! the code compiles. The rule reports a size that is a number or a constant that the file declares. It does
-//! not report a size that the code works out, a constant of another file, or `rchunks_exact`.
+//! the code compiles. The rule reports a size that is a number or a constant that the file declares, when the
+//! call is in the block of the constant. It does not report a size that the code works out, a constant of
+//! another file, or `rchunks_exact`.
 
 use super::flow::arguments;
-use super::{File, Hit, Rule, norm, skip_ws, words};
+use super::{File, Hit, Rule, enclosing_open, matching, norm, skip_ws, words};
 
 /// The methods, each with the one to use.
 const METHODS: [(&str, &str); 2] = [("chunks_exact", "as_chunks"), ("chunks_exact_mut", "as_chunks_mut")];
@@ -19,7 +20,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             let args = arguments(m, at);
             let [(from, to)] = args[..] else { continue };
             let size = norm(&m[from..to]);
-            if m[..at].trim_ascii_end().ends_with(b".") && (is_number(&size) || is_constant(m, &size)) {
+            if m[..at].trim_ascii_end().ends_with(b".") && (is_number(&size) || is_constant(m, &size, at)) {
                 let note = format!("`{method}({size})` has a fixed size: `{instead}::<{size}>().0` gives arrays");
                 hits.push(file.hit(at, Rule::FixedChunks, file.test_at(at), note));
             }
@@ -32,12 +33,15 @@ fn is_number(size: &str) -> bool {
     size.starts_with(|c: char| c.is_ascii_digit()) && size.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-/// Whether the file declares a constant of the name `size`. A `const` parameter is none.
-fn is_constant(m: &[u8], size: &str) -> bool {
-    words(m, b"const", 0, m.len()).into_iter().any(|at| {
-        let name = skip_ws(m, at + "const".len());
-        let is_parameter = matches!(m[..at].trim_ascii_end().last(), Some(b'<' | b','));
-        !is_parameter && m[name..].strip_prefix(size.as_bytes()).is_some_and(|rest| !size.is_empty() && rest.trim_ascii_start().starts_with(b":"))
+/// Whether the file declares a constant of the name `size` that the code at `at` can use. A `const` parameter is
+/// none.
+fn is_constant(m: &[u8], size: &str, at: usize) -> bool {
+    words(m, b"const", 0, m.len()).into_iter().any(|keyword| {
+        let name = skip_ws(m, keyword + "const".len());
+        let is_parameter = matches!(m[..keyword].trim_ascii_end().last(), Some(b'<' | b','));
+        let is_named = m[name..].strip_prefix(size.as_bytes()).is_some_and(|rest| !size.is_empty() && rest.trim_ascii_start().starts_with(b":"));
+        let reaches = || enclosing_open(m, keyword).is_none_or(|open| open < at && matching(m, open).is_some_and(|close| at < close));
+        !is_parameter && is_named && reaches()
     })
 }
 
@@ -82,6 +86,15 @@ mod tests {
             let src = format!("fn read<const N: usize>(bytes: &[u8]) {{\n    let chunks = {call};\n}}\n");
             assert_eq!(hits_in(&src), [], "{call}");
         }
+    }
+
+    #[test]
+    fn a_constant_counts_in_its_own_block() {
+        let src = "fn first(bytes: &[u8]) {\n    const SIZE: usize = 4;\n    if ready() {\n        bytes.chunks_exact(SIZE);\n    }\n}\nfn second(bytes: &[u8], SIZE: usize) {\n    bytes.chunks_exact(SIZE);\n}\n";
+        assert_eq!(hits_in(src).iter().map(|h| h.line).collect::<Vec<_>>(), [4]);
+        let inside = src.replace("    const SIZE: usize = 4;\n", "").replace(", SIZE: usize", "");
+        let everywhere = format!("const SIZE: usize = 4;\n{inside}");
+        assert_eq!(hits_in(&everywhere).iter().map(|h| h.line).collect::<Vec<_>>(), [4, 8]);
     }
 
     #[test]
