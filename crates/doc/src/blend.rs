@@ -2557,11 +2557,12 @@ struct OpenAnchors {
     parts: (Vec<u32>, Vec<u32>),
 }
 
-/// Pair two open contours' anchors along their length. Unless they are matched by position, have
-/// been closed by folding one key out and back, or cannot align at all, both take the stations of
-/// the union of their anchor fractions, so a station on one sits where its partner's is instead of
-/// wherever growing it evenly put it. Otherwise the shorter grows to the longer's anchor count,
-/// split into the stored parts for its side.
+/// Pair two open contours' anchors along their length. Where both are open, neither is matched by
+/// position, alignment is possible, their anchor counts differ, and the union fits the budget, both
+/// take the stations of the union of their anchor fractions, so a station on one sits at the same
+/// relative length as its partner's instead of wherever growing it evenly put it. Otherwise the
+/// shorter grows to the longer's anchor count, split into the stored parts for its side; equal-count
+/// pairs are left index-paired because there is nothing to grow.
 fn pair_open_anchors(
     sa: &mut SubPath,
     sb: &mut SubPath,
@@ -2577,6 +2578,7 @@ fn pair_open_anchors(
         && !sb.closed
         && sa.anchors.len() > 1
         && sb.anchors.len() > 1
+        && sa.anchors.len() != sb.anchors.len()
         && sa.anchors.len() + sb.anchors.len() <= contours::MAX_ANCHORS;
     let stations = alignable.then(|| common_stations(sa, sb)).flatten();
     match stations {
@@ -9473,6 +9475,23 @@ mod tests {
                 left * right >= 0.0 && (left - right).abs() <= 0.5 * scale.max(1e-9),
                 "the step at {t} kinks at its smooth anchor: {left} vs {right}"
             );
+        }
+    }
+
+    /// Equal-count open contours keep their own anchors and pair index by index: a corner stays a
+    /// corner instead of being split by arc-length alignment (#12166).
+    #[test]
+    fn equal_count_open_contours_keep_anchor_by_anchor_pairing() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let a = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((20.0, 50.0)), at((100.0, 0.0))], false));
+        let b = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((80.0, 50.0)), at((100.0, 0.0))], false));
+        let pair = PathPair::new(&a, &b, (None, None));
+        for &t in &[0.25, 0.5, 0.75] {
+            let sp = &pair.at(t).subpaths[0];
+            assert_eq!(sp.anchors.len(), 3, "step at {t} gained anchors: {sp:?}");
+            let mid = sp.anchors[1].p;
+            let expected = Point::new(20.0 + (80.0 - 20.0) * t, 50.0);
+            assert!((mid - expected).hypot() <= 1e-6, "middle anchor at {t}: {mid:?} vs {expected:?}");
         }
     }
 
