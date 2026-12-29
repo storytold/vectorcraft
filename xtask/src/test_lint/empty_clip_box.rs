@@ -10,8 +10,9 @@
 //! The rule reads the code that ships. It reports `bounding_box` and `curve_bounds` of an outline that comes
 //! straight from a call of `clip_outline` or one of its variants, and of one that a closure in the same chain
 //! of calls takes from it (`clip_outline(path).map(|(outline, _)| outline.bounding_box())`). A check for
-//! `elements().is_empty()` on that outline before the box exempts the chain, whatever it does with the answer. The rule does not follow an outline
-//! through a `let`, a `match` arm, another function or a closure that changes it.
+//! `elements().is_empty()` on that outline before the box exempts the chain, whatever it does with the
+//! answer. The rule does not follow an outline through a `let`, a `match` arm, another function or a closure
+//! that changes it.
 
 use super::flow::{Span, arguments, receiver, unborrowed};
 use super::loops::shipped;

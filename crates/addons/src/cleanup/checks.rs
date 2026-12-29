@@ -392,7 +392,7 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
             None => return Some(vec![]),
         },
         Some(None) => return Some(vec![]),
-        None if !clip.has_clip_shapes() => return Some(vec![]),
+        None if !clip.has_clip_shapes() || has_no_segments(clip) => return Some(vec![]),
         None => clip.clip_box(Some(&cx.symbols))?,
     };
     // Each object's own box, and that of what its live effects draw.
@@ -404,6 +404,18 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         return None;
     }
     Some(if whole { art.map(|a| (**a).clone()).collect() } else { vec![] })
+}
+
+/// Is `n` a path without segments, as a lone anchor is, or a compound path, group or layer of such
+/// paths? It clips to nothing, though its box holds the points of its anchors.
+fn has_no_segments(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().all(|sp| sp.segment_count() == 0),
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().all(|c| has_no_segments(c))
+        }
+        _ => false,
+    }
 }
 
 /// Is `n` a path drawing a square-to-the-page rectangle: four corners on its bounds, no curves?
