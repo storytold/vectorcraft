@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -359,6 +359,8 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
+    /// Whether a selected object shows an outline for Live Paint: the Quick Actions read it on each frame.
+    pub(crate) live_paint_outline: Cell<Option<LivePaintOutlineCache>>,
     /// What the Contextual Task Bar keeps of its members between passes.
     pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's
@@ -631,6 +633,10 @@ pub struct PrintTilingInputs {
     /// The document's full parsed files, including the files that they place.
     pub(crate) placed_reads: Vec<u64>,
 }
+
+/// [`CanvasCache::live_paint_outline`]: whether a selected object shows an outline, for (document uid,
+/// revision, plug-ins, type layout inputs).
+pub(crate) type LivePaintOutlineCache = ((u64, u64, u64, u64), bool);
 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).

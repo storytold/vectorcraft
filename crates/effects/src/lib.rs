@@ -111,8 +111,8 @@ pub use clip::{
     warp_pieces_translucent, warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{
-    TransformGrowth, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps, transform_growth,
-    transform_move, valid_placement_map,
+    TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
+    transform_growth, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
@@ -139,7 +139,7 @@ pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
-pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file, plain_transforms};
+pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, has_random, place_from_file, plain_transforms, settle_random};
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{
@@ -161,10 +161,11 @@ pub use reshape::{
     has_painted_effects, has_painted_stroke_effect, has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options,
     has_type_row_raster, image_paint, instance_as_art, instance_as_drawn, item_image_group, needs_outline, outer_effects, outline_art,
     outline_art_with_complete_inlines, outline_text, outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics,
-    outline_text_with_inlines, outline_text_with_instances, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group,
-    places_art_images, places_item_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked, reshape_type_rows_as,
-    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, split_type_rows,
-    stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_inlines, whole_type_outline,
+    outline_text_with_inlines, outline_text_with_instances, outlining_clip_in, paint_run_piece, paint_type_piece, painted_row_effects,
+    placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
+    reshape_type_rows_as, reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip,
+    split_type_rows, stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_inlines,
+    unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_under,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
