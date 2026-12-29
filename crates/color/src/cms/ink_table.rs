@@ -1,4 +1,4 @@
-//! The inks of RGB colors, separated through the active color settings.
+//! The inks of RGB and Lab colors, separated through the active color settings.
 
 use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ const KEPT: usize = 4096;
 #[derive(Default)]
 struct Separated {
     cms: Option<Arc<Cms>>,
-    /// Inks by the bits of an RGB color's components.
+    /// Inks by the bits of an RGB or Lab color's components.
     colors: HashMap<[u32; 3], [f32; 4]>,
     table: Vec<Option<[f32; 4]>>,
 }
@@ -29,11 +29,13 @@ enum Of {
     Working,
     /// Display (sRGB) numbers ([`display_inks`]).
     Display,
+    /// Lab numbers, with the settings' intent ([`inks`]).
+    Lab,
 }
 
 thread_local! {
     /// One part for each [`Of`].
-    static SEPARATED: RefCell<[Separated; 2]> = RefCell::default();
+    static SEPARATED: RefCell<[Separated; 3]> = RefCell::default();
     /// Whether [`inks`] and [`display_inks`] read the table ([`with_ink_table`]).
     static READ_TABLE: Cell<bool> = const { Cell::new(false) };
 }
@@ -67,8 +69,12 @@ fn reading_table<T>(on: bool, f: impl FnOnce() -> T) -> T {
 pub(crate) fn inks(c: &Color) -> [f32; 4] {
     let cms = active();
     let intent = cms.settings().intent;
-    let &Color::Rgb { r, g, b } = c else { return cms.to_cmyk(c, intent) };
-    read(&cms, Of::Working, [r, g, b], |[r, g, b]| cms.to_cmyk(&Color::Rgb { r, g, b }, intent))
+    match *c {
+        Color::Rgb { r, g, b } => read(&cms, Of::Working, [r, g, b], |[r, g, b]| cms.to_cmyk(&Color::Rgb { r, g, b }, intent)),
+        // The table's steps are for numbers from 0 to 1, which these are not.
+        Color::Lab { l, a, b } => without_ink_table(|| read(&cms, Of::Lab, [l, a, b], |[l, a, b]| cms.to_cmyk(&Color::Lab { l, a, b }, intent))),
+        Color::Cmyk { .. } | Color::Gray { .. } => cms.to_cmyk(c, intent),
+    }
 }
 
 /// The inks of the display (sRGB) color `rgb`, also of one the working RGB space can't hold. A color
@@ -84,7 +90,8 @@ pub(crate) fn display_inks(rgb: [f32; 3]) -> [f32; 4] {
     read(&cms, Of::Display, rgb, |rgb| cms.srgb_to_cmyk(rgb, *intent))
 }
 
-/// The inks `solve` gives `rgb`, kept in the part of [`SEPARATED`] for `of`.
+/// The inks `solve` gives the numbers `rgb` (L, a and b for [`Of::Lab`]), kept in the part of
+/// [`SEPARATED`] for `of`.
 fn read(cms: &Arc<Cms>, of: Of, rgb: [f32; 3], solve: impl Fn([f32; 3]) -> [f32; 4]) -> [f32; 4] {
     // The profile-free formula is as fast as reading what was separated.
     if matches!(cms.cmyk, CmykSpace::Device) {
@@ -142,6 +149,12 @@ mod tests {
                     assert_eq!([c.inks(), with_ink_table(|| without_ink_table(|| c.inks()))], [solved(&c); 2], "{space} {c:?}: not from the table");
                     let off = delta_e2000(cms.cmyk_to_lab(read), cms.cmyk_to_lab(solved(&c)));
                     assert!(off < 3.0, "{space} {c:?}: ΔE {off}, {read:?} for {:?}", solved(&c));
+                }
+                let lab = Color::lab(50.0, 70.0, -70.0);
+                assert_eq!([lab.inks(), lab.inks(), with_ink_table(|| lab.inks())], [solved(&lab); 3], "{space}");
+                // The profile-free formula keeps nothing.
+                if space != DEVICE_CMYK {
+                    assert_eq!(SEPARATED.with_borrow(|parts| parts[Of::Lab as usize].colors.len()), 1, "{space}: separated once");
                 }
                 with_ink_table(|| {
                     assert_eq!(Color::cmyk(0.123, 0.456, 0.789, 0.1).inks(), [0.123, 0.456, 0.789, 0.1], "{space}");

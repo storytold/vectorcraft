@@ -182,6 +182,7 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("distort.transform", json!({"moveMap": [1, 0, 0]}), "`moveMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"referenceMap": "x"}), "`referenceMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"scaleSharesSwapped": 1}), "`scaleSharesSwapped` must be true or false"),
+        ("distort.transform", json!({"randomSettled": 1}), "`randomSettled` must be true or false"),
         ("distort.twist", json!({"strokeBounds": 1}), "`strokeBounds` must be true or false"),
         ("warp.arc", json!({"strokeBounds": "yes"}), "`strokeBounds` must be true or false"),
     ] {
@@ -199,6 +200,8 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("cropMarks", json!({})),
         // What a placement stores can be read and given again.
         ("distort.transform", json!({"moveMap": [1, 0, 0, 1], "scaleSharesSwapped": true, "referenceMap": [0.8, 0.6, -0.6, 0.8]})),
+        // So can what an expansion of a placed document stores.
+        ("distort.transform", json!({"moveH": 25, "random": false, "randomSettled": true})),
     ] {
         assert!(check_params("effect.apply", &apply(effect, params.clone())).is_ok(), "{effect} {params}");
     }

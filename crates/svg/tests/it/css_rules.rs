@@ -5,7 +5,7 @@
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, MaskEdit, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, css_rules_with, export};
 
 fn doc() -> Document {
@@ -372,6 +372,65 @@ fn a_gradient_in_a_cmyk_document_gives_stops_for_its_inks() {
         let css = prop(&r, "background-image").unwrap();
         assert_eq!(css.matches("%").count() > 2, more, "{mode:?}: {css}");
     }
+}
+
+/// The Gray and RGB colors of a CMYK document are written as its inks show them, in every property that
+/// takes a color.
+#[test]
+fn solid_colors_in_a_cmyk_document_are_those_of_their_inks() {
+    let mut d = doc();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let shown = |c: Color| c.separated().to_hex();
+    let (red, blue, gray) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255), Color::gray(0.5));
+    assert!(shown(red) != "#ff0000" && shown(blue) != "#0000ff" && shown(gray) != "#808080", "setup: the inks show other colors");
+    let mut n = rect(&mut d, (0.0, 0.0, 50.0, 50.0), 0.0);
+    let effect = |id: &str| Effect {
+        id: id.into(),
+        params: serde_json::json!({"x": 2, "y": 3, "blur": 4, "opacity": 100, "color": "#0000ff"}),
+        visible: true,
+    };
+    n.appearance.effects = vec![effect("stylize.innerGlow"), effect("stylize.dropShadow"), effect("stylize.outerGlow")];
+    let id = add(&mut d, n);
+    let r = one(&d, id, &CssOptions::default());
+    assert_eq!(prop(&r, "background-color"), Some(shown(red).as_str()));
+    assert_eq!(prop(&r, "border"), Some(format!("2px solid {}", shown(blue)).as_str()));
+    let shadows = prop(&r, "box-shadow").unwrap();
+    assert_eq!(shadows.matches(&shown(blue)).count(), 3, "{shadows}");
+
+    let style = CharStyle { fill: Paint::solid(gray), stroke: Paint::solid(blue), stroke_width: 1.0, ..CharStyle::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 100.0), "Ink", style))));
+    let id = add(&mut d, text);
+    let r = one(&d, id, &CssOptions::default());
+    assert_eq!(prop(&r, "color"), Some(shown(gray).as_str()));
+    assert_eq!(prop(&r, "-webkit-text-stroke"), Some(format!("1px {}", shown(blue)).as_str()));
+}
+
+#[test]
+fn art_on_the_mask_edit_layer_shows_its_own_colors_in_css() {
+    let mut d = doc();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let gray = Color::gray(0.5);
+    let inks = gray.separated().to_hex();
+    assert_ne!(inks, "#808080", "the inks show another gray");
+    let bounds = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+    let shape = |d: &mut Document, paint| Node::path(d.alloc_id(), bounds.clone(), Appearance::basic(paint, Paint::None, 0.0));
+    let page = shape(&mut d, Paint::solid(gray));
+    let page_id = add(&mut d, page);
+    let layer = d.add_layer(Some("Mask"));
+    let mask = shape(&mut d, Paint::solid(gray));
+    let mask_id = d.insert(Some(layer), 0, mask).unwrap();
+    let stops = vec![GradientStop::new(0.0, gray), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let ramp = shape(&mut d, paint);
+    let ramp_id = d.insert(Some(layer), 1, ramp).unwrap();
+    d.mask_edit = Some(MaskEdit { object: page_id, layer });
+
+    let sheet = css_rules(&d, &[mask_id, page_id, ramp_id], &CssOptions::default());
+    let [mask, page, ramp] = sheet.rules.as_slice() else { panic!("{sheet:?}") };
+    assert_eq!(prop(mask, "background-color"), Some("#808080"));
+    assert_eq!(prop(page, "background-color"), Some(inks.as_str()));
+    let css = prop(ramp, "background-image").unwrap();
+    assert!(css.contains("#808080 "), "{css}");
 }
 
 /// Close ink stops keep distinct CSS percentages for linear, radial and conic gradients.

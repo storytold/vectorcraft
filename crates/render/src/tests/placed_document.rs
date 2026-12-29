@@ -553,7 +553,7 @@ fn a_placed_documents_bitmap_counts_the_contour_in_a_pattern_tile_as_exact_art_d
 }
 
 /// A draft of a placed document known to change in drafts, whose file is no longer kept read,
-/// reads the file again and draws it at Low quality instead of drawing only the preview.
+/// shows the preview while a worker reads the file again, and then draws it at Low quality.
 #[test]
 fn a_draft_reads_a_file_no_longer_kept_again() {
     let _serial = serial();
@@ -561,12 +561,22 @@ fn a_draft_reads_a_file_no_longer_kept_again() {
     let low = Renderer::new().render(&doc_with("draft-3d-evicted-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &draft_opts(false, false)).pixels;
     let d = preview_only_doc("draft-3d-evicted");
     placed_document::mark_draft_sensitive("draft-3d-evicted");
-    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    let from = placed_document::generation();
+    let mut r = Renderer::new();
+    let gate = shut_gate();
+    let first = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert!(first != low, "the frame does not read the file itself");
+    assert!(placed_document::busy(), "a worker reads it");
+    drop(gate);
+    settle();
+    let made = placed_document::made_between(from, placed_document::generation()).expect("the files named since");
+    assert!(made.contains("draft-3d-evicted"), "the file is named for redraw: {made:?}");
+    let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
     assert!(drawn == low, "the draft draws Low");
 }
 
-/// A draft whose file cannot be read again tries it once, draws the preview in the later frames of
-/// the same draft without reading the file, and tries again in the next draft.
+/// A draft whose file cannot be read again has a worker try it once, draws the preview in the later
+/// frames of the same draft without reading the file, and tries again in the next draft.
 #[test]
 fn a_draft_tries_a_file_it_cannot_read_once() {
     let _serial = serial();
@@ -575,20 +585,29 @@ fn a_draft_tries_a_file_it_cannot_read_once() {
     placed_document::mark_draft_sensitive("draft-3d-missing");
     let reads = || MISSING_READS.load(std::sync::atomic::Ordering::SeqCst);
     let before = reads();
+    let draft = |r: &mut Renderer| {
+        let pixels = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+        settle();
+        pixels
+    };
     let mut r = Renderer::new();
-    let first = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
-    assert_eq!(reads(), before + 1, "the first draft frame tries the file");
-    let second = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    let first = draft(&mut r);
+    assert_eq!(reads(), before + 1, "the first draft frame has the file tried");
+    let second = draft(&mut r);
     assert_eq!(reads(), before + 1, "a later frame of the draft does not read it again");
     assert!(first == second, "both frames draw the preview");
     Renderer::new().render(&preview_only_doc("draft-3d-other"), 100, 100, Affine::IDENTITY, &draft_opts(false, false));
-    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    draft(&mut r);
     assert_eq!(reads(), before + 1, "a frame of another document does not end this draft");
-    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    draft(&mut Renderer::new());
     assert_eq!(reads(), before + 1, "another renderer drawing the same draft does not read it again");
     Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(false, false));
-    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    draft(&mut r);
     assert_eq!(reads(), before + 2, "the next draft tries the file again, after another renderer drew the end");
+    // This draft ends before a frame of it finds that the file could not be read.
+    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(false, false));
+    draft(&mut r);
+    assert_eq!(reads(), before + 3, "the draft after it tries the file again");
 }
 
 /// How many times the draft tests tried to read `draft-3d-missing` again.
@@ -973,6 +992,24 @@ fn the_ink_of_a_nested_file_shows_on_its_plate_once_a_worker_has_read_it() {
     assert_ne!(reads[0], std::thread::current().id(), "read by a worker");
     let [red, green, blue, _] = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(30, 30);
     assert!(red < 20 && green < 20 && blue < 20, "solid ink on its plate: {red}, {green}, {blue}");
+}
+
+/// A complete list of plates that looked in a file placed in another is out of date once such a file
+/// cannot be read again.
+#[test]
+fn a_list_of_plates_is_out_of_date_once_a_nested_file_cannot_be_read() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = doc_with("nested-later-plates", b"places later-plates");
+    let plates = proof::placed_plates(&d, proof::PlacedFiles::Every);
+    assert_eq!(later_reads("later-plates").len(), 1, "the nested file is read");
+    assert!(plates.complete && plates.is_current());
+
+    LATER_BACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    let gone = placed_node(51, "later-back-plates", 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(gone) = &gone.kind else { panic!("expected a placed document") };
+    assert!(vectorcraft_doc::placed_document::full_bytes(gone, &white_preview()).is_none());
+    assert!(!plates.is_current());
 }
 
 #[test]

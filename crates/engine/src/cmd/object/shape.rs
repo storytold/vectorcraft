@@ -589,7 +589,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(xf) = carry(old, new) {
                 // The bounding box keeps its angle: a shape angle is the shape's own.
                 let bbox_angle = n.bbox_angle;
-                n.transform(xf, sc);
+                n.transform(xf, sc.for_edit());
                 n.bbox_angle = bbox_angle;
                 n.settle_port_frame();
             } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {

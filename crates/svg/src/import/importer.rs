@@ -1,4 +1,4 @@
-use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, only_clips, rule, uncut, unique_name, without_ids};
+use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, rule, uncut, unique_name, without_ids};
 use super::filter_budget::{Count, Outcomes, Past};
 use super::layers::{Background, filter_names};
 use super::prepass::{Label, UNCLIPPED, link};
@@ -7,8 +7,8 @@ use super::{
     ImageBlob, ImageObject, Importer, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
     StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
-use crate::SvgError;
 use crate::export::KnockoutMark;
+use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
 use std::collections::HashSet;
@@ -171,7 +171,7 @@ impl Importer {
     /// The mark our export left on `g` ([`crate::export::KNOCKOUT`]): by its id, or in a symbol by
     /// that of the mask that stands for it ([`super::prepass::prepass`]).
     fn knockout_mark(&self, g: &usvg::Group) -> Option<KnockoutMark> {
-        self.knockouts.get(g.id()).or_else(|| self.knockouts.get(g.mask()?.id())).copied()
+        self.knockouts.get(g.id()).or_else(|| self.knockouts.get(self.mask(g)?.id())).copied()
     }
 
     /// Whether `g` is a knockout group our export marked.
@@ -207,7 +207,7 @@ impl Importer {
 
     /// The opacity mask of `g` ([`Self::opacity_mask`]), unless its mask only stands for a mark.
     fn mask_of(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
-        let mask = g.mask().filter(|m| !self.knockouts.contains_key(m.id()))?;
+        let mask = self.mask(g).filter(|m| !self.knockouts.contains_key(m.id()))?;
         self.opacity_mask(mask, ts, label)
     }
 
@@ -219,7 +219,7 @@ impl Importer {
     /// Whether export wrote `g` only to draw the elements in it as a knockout group does: through a
     /// mask marked `knockout` ([`crate::export::MASK_FLAGS`]), or isolated from those below.
     fn wraps_elements(&self, g: &usvg::Group) -> bool {
-        self.knockout_mark(g) == Some(KnockoutMark::Element) || g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
+        self.knockout_mark(g) == Some(KnockoutMark::Element) || self.mask(g).and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
     }
 
     /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
@@ -363,14 +363,39 @@ impl Importer {
         }
     }
 
-    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`]).
+    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`], [`Self::marks_link`]).
     pub(super) fn clip<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::ClipPath> {
-        g.clip_path().filter(|cp| cp.id() != UNCLIPPED)
+        g.clip_path().filter(|cp| self.clips(cp))
     }
 
-    /// Does group `g` leave its art as it is, but for a transform?
+    fn clips(&self, cp: &usvg::ClipPath) -> bool {
+        cp.id() != UNCLIPPED && !self.marks_link(cp.id())
+    }
+
+    /// The mask of `g`, unless it only marks a link.
+    fn mask<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Mask> {
+        g.mask().filter(|m| !self.marks_link(m.id()))
+    }
+
+    /// Does group `g` leave its art as it is, but for a clip path?
+    pub(super) fn only_clips(&self, g: &usvg::Group) -> bool {
+        self.mask(g).is_none() && g.filters().is_empty() && g.opacity().get() >= 1.0 && g.blend_mode() == usvg::BlendMode::Normal
+    }
+
+    /// Does the clip path or mask with this id only mark the `<a>` it is on ([`super::prepass::prepass`])?
+    fn marks_link(&self, id: &str) -> bool {
+        made_up(id) && self.links.contains_key(id)
+    }
+
+    /// The URL group `g`, an `<a>`, links to: by its id, or by that of its mark where a `<use>` shows it.
+    fn url_of(&self, g: &usvg::Group) -> Option<&String> {
+        let marks = [g.clip_path().map(|cp| cp.id()), g.mask().map(|m| m.id())];
+        self.links.get(g.id()).or_else(|| marks.into_iter().flatten().filter(|id| made_up(id)).find_map(|id| self.links.get(id)))
+    }
+
+    /// Does group `g` leave its art as it is, but for a transform, and link nowhere?
     fn is_plain(&self, g: &usvg::Group) -> bool {
-        self.clip(g).is_none() && only_clips(g)
+        self.clip(g).is_none() && self.only_clips(g) && self.url_of(g).is_none()
     }
 
     /// Does SVG isolate group `g` for another reason than its `isolation` property
@@ -388,7 +413,7 @@ impl Importer {
             !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
         };
         let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
-        !is_marked && (!only_clips(g) || g.clip_path().is_some_and(is_own))
+        !is_marked && (!self.only_clips(g) || self.clip(g).is_some_and(is_own))
     }
 
     /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
@@ -422,7 +447,7 @@ impl Importer {
         if self.sublayers.contains(g.id()) {
             return Some((g, g.blend_mode(), g.opacity().get(), is_hidden));
         }
-        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || g.mask().is_some() || self.text_slot(g).is_some() {
+        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || self.mask(g).is_some() || self.text_slot(g).is_some() {
             return None;
         }
         // Conversion removes empty branches before testing for a single child. Only
@@ -435,7 +460,7 @@ impl Importer {
         let (layer, child_blend, child_opacity, holds_hidden) = self.exposed_sublayer(child, names)?;
         if self.stays_a_group(g, holds_hidden)
             || child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || self.is_set_to_isolate(g) || self.isolates(g))
-            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
+            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || self.mask(layer).is_some())
             || child_opacity != 1.0 && self.imported_filters.contains(&at)
         {
             return None;
@@ -569,7 +594,7 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        let url = self.links.get(g.id()).cloned();
+        let url = self.url_of(g).cloned();
         let mut n = match self.instance(g, acc) {
             Some(n) => n,
             None => {
@@ -625,7 +650,7 @@ impl Importer {
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
-        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
+        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp)));
         let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
@@ -647,7 +672,7 @@ impl Importer {
             }
         };
         let label = if made_up(g.id()) { "a symbol instance".to_string() } else { format!("'{}'", g.id()) };
-        let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        let mask = self.mask(g).and_then(|m| self.opacity_mask(m, ts, &label));
         let mut n = self.named(g.id(), NodeKind::SymbolInstance { symbol: name, xf })?;
         n.opacity = g.opacity().get();
         n.blend = blend(g.blend_mode());
@@ -843,7 +868,7 @@ impl Importer {
             Err(_) if self.filter_budget.is_comparing() => return vec![],
             Err(past) => {
                 self.warn(past.warning());
-                if past == Past::Xml {
+                if past != Past::Files {
                     return vec![];
                 }
                 None
@@ -1084,7 +1109,7 @@ impl Importer {
         if let Some(n) = self.clip_type(cp, ts) {
             return Some(n);
         }
-        let mut shapes = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m));
+        let mut shapes = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp));
         let id = cp.id().to_string();
         if shapes.len() == 1 {
             let (bp, r) = shapes.pop()?;
@@ -1483,8 +1508,9 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        if self.nested_svg_images >= crate::MAX_NESTED_SVG_IMAGES {
-            self.error = Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES));
+        let most = chunks::count(crate::MAX_NESTED_SVG_IMAGES);
+        if self.nested_svg_images >= most {
+            self.error = Some(SvgError::TooManyImages(most));
             return None;
         }
         self.nested_svg_images += 1;
@@ -1691,7 +1717,13 @@ mod tests {
         let res = im.svg_image(&tree, Affine::IDENTITY);
         assert!(res.is_none());
         assert!(matches!(im.error, Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES))));
-        assert_eq!(im.error.unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        assert_eq!(im.error.take().unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::chunks::with_at_least(2, || crate::chunks::reading("<svg/>", || im.svg_image(&tree, Affine::IDENTITY)));
+            assert!(im.error.is_none(), "{:?}", im.error);
+            assert_eq!(im.nested_svg_images, crate::MAX_NESTED_SVG_IMAGES + 1);
+        }
     }
 
     /// A pattern gets its name from the names kept for the patterns made so far. The document's list

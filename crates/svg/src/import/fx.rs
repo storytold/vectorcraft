@@ -47,6 +47,14 @@ pub(crate) fn feather_table(shown: &[f32; 21]) -> impl Iterator<Item = f32> {
     std::iter::repeat_n(0.0, shown.len() - 1).chain(shown.iter().copied())
 }
 
+/// The wide Feather clips the source to a fade at its outline and then to a softer fade.
+/// Each step blurs the solid silhouette with a standard deviation equal to the radius times the
+/// first number. It then multiplies the blurred alpha by the second number and adds the third.
+pub(crate) const WIDE_FEATHER_STEPS: [(f64, f64, f64); 2] = {
+    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
+    [(0.4, 2.0, -1.0), (WIDE_FEATHER_BLUR, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE)]
+};
+
 /// Editor metadata recorded on an exported filter for reopening it as a live effect.
 #[derive(PartialEq)]
 pub(super) struct FilterMetadata {
@@ -196,7 +204,13 @@ fn sources_matching(
         .enumerate()
         .filter_map(|(order, n)| {
             let id = n.attribute("id").filter(|id| keep(n, id))?.to_string();
-            let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
+            // usvg skips the other elements, such as a `<desc>`.
+            let primitives = n
+                .children()
+                .map(|p| p.tag_name())
+                .filter(|tag| tag.namespace() == Some(super::SVG_NS) && tag.name().starts_with("fe"))
+                .map(|tag| tag.name().to_string())
+                .collect();
             let (mut xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             // A filter of another file is under an id made up for it, with its own as its label.
             // That may be longer than the name of an effect.
@@ -411,6 +425,12 @@ enum V {
     Fade(f64, usize),
     /// The combined feather fade clipped to the solid, unblurred silhouette.
     ClippedFade(f64),
+    /// This is the solid silhouette blurred by the given standard deviation and mapped by the given step.
+    WideFade(f64, usize),
+    /// This is the source clipped to the first wide Feather step, at the given standard deviation.
+    WideEdge(f64),
+    /// This is a wide Feather with the given radius.
+    WideFeathered(f64),
     /// The source blurred (σ `sd`, on linear RGB values when `linear`), moved, its colors
     /// scaled by `keep` with `subtract` removed before blur, and alpha times `opacity`.
     /// Only fixed subtraction and the black endpoint map to live Darkness.
@@ -430,6 +450,9 @@ enum V {
 /// The most layers a filter result may stack: a result combined with itself again and again
 /// would otherwise double each time. A filter past it is left as it is (not editable).
 const MAX_LAYERS: usize = 64;
+
+/// A flood at or below this opacity paints nothing.
+const CLEAR: f32 = 1e-6;
 
 impl V {
     /// `layers` stacked, `None` past [`MAX_LAYERS`].
@@ -518,6 +541,8 @@ impl V {
             (V::Graphic, V::ClippedFade(0.0)) => V::Feathered(0.0),
             // A Feather blurs the sRGB values of its source by the σ of its fade.
             (V::Blurred(blur, false), V::ClippedFade(sd)) if (blur - sd).abs() < 1e-6 => V::Feathered(sd),
+            (V::Graphic, V::WideFade(sd, 0)) => V::WideEdge(sd),
+            (V::WideEdge(edge), V::WideFade(soft, 1)) => V::WideFeathered(wide_feather_radius(edge, soft)?),
             _ => return None,
         })
     }
@@ -546,28 +571,47 @@ impl V {
     }
 }
 
-/// The σ of the feather whose [`FEATHER_STEPS`] `layers` are, each step's σ being its share of it,
-/// exactly or as our export rounds both to three decimals.
-fn feather_sd(layers: &[V]) -> Option<f64> {
-    let Some(&V::Fade(sd, _)) = layers.last() else { return None };
+/// This checks whether `s` equals `share` times `sd`, allowing for export rounding to three decimals.
+fn is_share(s: f64, share: f64, sd: f64) -> bool {
     // usvg reads them in single precision.
     let slack = |v: f64| 1e-9 + 1e-6 * v;
     let rounded = |v: f64| (v - (v * 1000.0).round() / 1000.0).abs() <= slack(v);
-    let shares = |s: f64, share: f64| {
-        let off = (s - share * sd).abs();
-        // Rounding moves the step by up to half a thousandth, and the whole σ by as much.
-        off <= slack(sd) || rounded(s) && rounded(sd) && off <= 5e-4 * (1.0 + share) + slack(sd)
-    };
-    let step = |(at, (v, (share, _))): (usize, (&V, &(f64, _)))| matches!(v, V::Fade(s, step) if *step == at && shares(*s, *share));
+    let off = (s - share * sd).abs();
+    // Rounding moves the step by up to half a thousandth, and the whole σ by as much.
+    off <= slack(sd) || rounded(s) && rounded(sd) && off <= 5e-4 * (1.0 + share) + slack(sd)
+}
+
+/// This returns the standard deviation if each layer is its expected share from [`FEATHER_STEPS`].
+fn feather_sd(layers: &[V]) -> Option<f64> {
+    let Some(&V::Fade(sd, _)) = layers.last() else { return None };
+    let step = |(at, (v, (share, _))): (usize, (&V, &(f64, _)))| matches!(v, V::Fade(s, step) if *step == at && is_share(*s, *share, sd));
     (layers.len() == FEATHER_STEPS.len() && layers.iter().zip(&FEATHER_STEPS).enumerate().all(step)).then_some(sd)
 }
 
-/// Does a primitive of `f` have a region of its own that cuts off a part of the filter's region?
+/// This returns the wide Feather radius if both standard deviations match [`WIDE_FEATHER_STEPS`].
+fn wide_feather_radius(edge: f64, soft: f64) -> Option<f64> {
+    let [(edge_share, ..), (soft_share, ..)] = WIDE_FEATHER_STEPS;
+    is_share(edge, edge_share / soft_share, soft).then_some(soft / soft_share)
+}
+
+/// This finds the step whose alpha transfer matches exactly or after export rounding to four decimals.
+fn wide_feather_step(alpha: &TransferFunction) -> Option<usize> {
+    let TransferFunction::Linear { slope, intercept } = alpha else { return None };
+    // usvg reads them in single precision.
+    let is = |read: f32, v: f64| [v, (v * 1e4).round() / 1e4].iter().any(|v| *v as f32 == read);
+    WIDE_FEATHER_STEPS.iter().position(|(_, s, i)| is(*slope, *s) && is(*intercept, *i))
+}
+
+/// A primitive cuts the filter's region if its own region leaves part of the filter's region out.
+/// A clear flood cuts nothing.
 fn cuts(f: &Filter) -> bool {
     let region = f.rect();
     // usvg works the sides out from the size again, in single precision.
     let slack = 1e-6 * [region.left(), region.top(), region.right(), region.bottom()].into_iter().fold(0.0_f32, |most, v| most.max(v.abs()));
     f.primitives().iter().any(|p| {
+        if matches!(p.kind(), Kind::Flood(flood) if flood.opacity().get() <= CLEAR) {
+            return false;
+        }
         let r = p.rect();
         r.left() > region.left() + slack
             || r.top() > region.top() + slack
@@ -704,6 +748,11 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, glow_gain
     {
         return Some(V::Fade(s.sd, step));
     }
+    if let (V::Alpha(s), Some(step), true) = (&v, wide_feather_step(a), identity)
+        && *s == (Shape { sd: s.sd, solid: true, ..Shape::default() })
+    {
+        return Some(V::WideFade(s.sd, step));
+    }
     match (v, keep, opacity) {
         (V::Alpha(s), _, _) if identity && invert && s.sd == 0.0 => Some(V::Alpha(Shape { inverted: !s.inverted, ..s })),
         (V::Alpha(s), _, _) if identity && solid && s.plain() && !s.normalized => Some(V::Alpha(Shape { solid: true, ..s })),
@@ -743,7 +792,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, recorded: Option<&FilterMe
             Kind::Flood(fl) => V::Flood(color(fl.color()), fl.opacity().get()),
             Kind::Blend(b) => {
                 let (a, b_in) = (input(b.input1())?, input(b.input2())?);
-                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= 1e-6);
+                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= CLEAR);
                 if transparent(&b_in) {
                     a
                 } else if transparent(&a) {
@@ -756,7 +805,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, recorded: Option<&FilterMe
             }
             Kind::Composite(c) => {
                 let (a, b) = (input(c.input1())?, input(c.input2())?);
-                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= 1e-6);
+                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= CLEAR);
                 match c.operator() {
                     CompositeOperator::In => a.inside(b)?,
                     CompositeOperator::Over => {
@@ -779,7 +828,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, recorded: Option<&FilterMe
                     .collect::<Option<Vec<_>>>()?
                     .into_iter()
                     .flat_map(V::layers)
-                    .filter(|v| !matches!(v, V::Flood(_, o) if *o <= 1e-6))
+                    .filter(|v| !matches!(v, V::Flood(_, o) if *o <= CLEAR))
                     .collect();
                 match layers.len() {
                     0 => return None,
@@ -851,8 +900,9 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": radius(sd)? })),
             // A step with a region of its own can cut the art, which a Feather doesn't.
-            V::Feathered(_) | V::RawFeather(_) if cut => return None,
+            V::Feathered(_) | V::RawFeather(_) | V::WideFeathered(_) if cut => return None,
             V::Feathered(sd) | V::RawFeather(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
+            V::WideFeathered(r) => ("stylize.feather", json!({ "radius": radius(r / 2.0)?, "wide": true })),
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic]
                     if !shape.inverted && !shape.normalized && !(blurs == Blurs::Exact && shape.moved && shape.dilated) =>

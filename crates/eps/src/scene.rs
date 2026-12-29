@@ -12,6 +12,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::cms::lab::{D50, Lab, XYZ_TO_SRGB, lab_to_roots, lab_to_srgb, roots_to_lab};
+use vectorcraft_color::gradient::RunColors;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::image_quad::max_stretch;
@@ -563,6 +564,12 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// The colors of the stops that the runs of gradient `g` get on the curves of its midpoints: the ones
+/// between two colors in inks mix their inks, as [`Writer::process_stops`] mixes the others.
+fn run_colors(g: &vectorcraft_color::Gradient) -> RunColors {
+    if g.has_ink_colors() { RunColors::Inks } else { RunColors::Shown }
+}
+
 /// The spot swatch of `doc` that gradient stop `s` is linked to.
 fn spot_link<'s>(doc: &Document, s: &'s vectorcraft_color::GradientStop) -> Option<&'s str> {
     s.swatch.as_deref().filter(|n| doc.swatch(n).is_some_and(|w| w.spot))
@@ -712,6 +719,10 @@ pub(crate) struct Scene<'a> {
     /// device separates: where it is paper white it puts none of the plate's ink down, and the
     /// plate below it is left as it is ([`Self::inked_spans`]).
     keep_below: bool,
+    /// The tiles of an overprinting pattern are being drawn on a plate: their art without the
+    /// plate's ink, which the separator has marked ([`Self::leaves_ink`]), leaves the plate below
+    /// the pattern as it is.
+    tiles_keep_below: bool,
     /// While a gradient along or across a stroke or a composite print job is written: a gradient
     /// that mixes a spot ink with colors written in RGB, or with one named for a process ink, is
     /// written in the colors it shows, without the ink ([`Self::ink_stops`]).
@@ -781,6 +792,7 @@ impl<'a> Scene<'a> {
             mesh_spot_plates: OnceCell::new(),
             stopped: None,
             keep_below: false,
+            tiles_keep_below: false,
             process_rgb_mixes: false,
             overprinting: false,
             brush_overprints: false,
@@ -1127,6 +1139,13 @@ impl<'a> Scene<'a> {
         (overprint || self.brush_overprints) && !discarded
     }
 
+    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`) is art of an overprinting
+    /// pattern's tile that has none of the plate's ink: it is left out, and the art below it in the
+    /// tiles is cut to its outline ([`Self::tile_cuts`]).
+    fn leaves_ink(&self, overprint: bool, paint: &Paint) -> bool {
+        self.tiles_keep_below && overprint && vectorcraft_doc::overprint::is_white(paint)
+    }
+
     /// Whether `paint` is a tint above 0% of a spot swatch with a solid color, which the page writes
     /// as a Separation ink of its own ([`Self::spot_space`]); a link is judged by the first swatch of
     /// its name.
@@ -1445,13 +1464,13 @@ impl<'a> Scene<'a> {
 
     /// Fill `bp` (by `rule`) with paint `p`; `bounds` places unplaced gradients and patterns.
     fn fill(&mut self, bp: &BezPath, rule: FillRule, p: &Paint, bounds: Rect, overprint: bool) {
-        if p.is_none() {
+        if p.is_none() || self.leaves_ink(overprint, p) {
             return;
         }
         if let Paint::Gradient(g) = p
             && g.contour().is_some()
         {
-            self.contour_fill(g, bp, rule, overprint);
+            self.contour_fill(g, bp, rule, overprint || self.tiles_keep_below);
             return;
         }
         let on = self.overprint_on(overprint);
@@ -1552,9 +1571,11 @@ impl<'a> Scene<'a> {
 
     /// [`Self::paint_area`] for a fill or stroke that overprints when `overprint` is true.
     fn paint_overprinting(&mut self, overprint: bool, p: &Paint, bounds: Rect, area: Rect) {
-        let keep = std::mem::replace(&mut self.keep_below, self.plate && overprint);
+        let outer = (self.keep_below, self.tiles_keep_below);
+        self.keep_below = self.plate && (overprint || self.tiles_keep_below);
+        self.tiles_keep_below = self.keep_below && matches!(p, Paint::Pattern { .. });
         self.paint_area(p, bounds, area);
-        self.keep_below = keep;
+        (self.keep_below, self.tiles_keep_below) = outer;
     }
 
     /// Paint all of `area` (inside the current clip) with gradient or pattern `p`, placed on
@@ -1653,7 +1674,9 @@ impl<'a> Scene<'a> {
             }
             TileCuts::Mixed => {
                 self.warn(TILES_KNOCK_OUT);
+                let outer = std::mem::replace(&mut self.tiles_keep_below, false);
                 self.knocked_out(|s| s.draw_tiles(def, paint_xf, offsets, None));
+                self.tiles_keep_below = outer;
             }
         }
     }
@@ -1738,6 +1761,9 @@ impl<'a> Scene<'a> {
         }
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
+        if self.leaves_ink(overprint, &st.paint) {
+            return;
+        }
         let paint_bounds = st.paint_bounds(bounds);
         if paints_area(&st.paint) {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
@@ -1910,6 +1936,9 @@ impl<'a> Scene<'a> {
         }
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        // The separator leaves out the art without the plate's ink of a stroke that overprints.
+        let kept = self.tiles_keep_below.then(|| StrokeLayer { overprint: true, ..st.clone() });
+        let st = kept.as_ref().unwrap_or(st);
         let plate = doc.brush_plate.as_ref().filter(|plate| self.plate && plate.is_postscript());
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
@@ -2076,7 +2105,7 @@ impl<'a> Scene<'a> {
     /// job's fonts in solid paint `p`: each glyph at its own place, through a font made for its
     /// size and slant.
     fn show(&mut self, glyphs: &[(usize, f64, &vectorcraft_text::PositionedGlyph)], p: &Paint, overprint: bool) {
-        if glyphs.is_empty() {
+        if glyphs.is_empty() || self.leaves_ink(overprint, p) {
             return;
         }
         let on = self.overprint_on(overprint);
@@ -2523,7 +2552,7 @@ impl<'a> Scene<'a> {
     }
 
     /// The process color space a gradient's stops are written in, and its stops in it (midpoints
-    /// as stops of their own, black ink alone between two amounts of it). Two spot inks side by side
+    /// as stops of their own, in inks between two colors in inks). Two spot inks side by side
     /// are printed over each other, as the canvas shows them
     /// ([`vectorcraft_doc::inks::shown_gradient`]), in at most
     /// [`vectorcraft_color::gradient::MAX_SPREAD_STOPS`] stops.
@@ -2533,7 +2562,7 @@ impl<'a> Scene<'a> {
             .map(|shown| vectorcraft_color::Gradient { spread: vectorcraft_color::GradientSpread::Pad, ..shown });
         let fitted = shown.as_ref().map(|shown| shown.fitted(vectorcraft_color::gradient::MAX_SPREAD_STOPS));
         let g = fitted.as_deref().unwrap_or(g);
-        let black = g.with_black_midpoints();
+        let black = g.with_ink_midpoints();
         let stops = black.as_ref().unwrap_or(g).expanded_stops();
         let space = if self.cmyk || stops.iter().any(|(_, c, _)| matches!(c, Color::Cmyk { .. })) {
             Space::Cmyk
@@ -2592,7 +2621,7 @@ impl<'a> Scene<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() && g.gradient.kind != GradientKind::Conic {
             self.warn(SPREAD_CAPPED);
-            let (unrolled, simplified) = g.gradient.unrolled_simplified(g.gradient.has_ink_colors());
+            let (unrolled, simplified) = g.gradient.unrolled_simplified(run_colors(&g.gradient));
             let paint = GradientPaint { gradient: unrolled.into_owned(), ..g.clone() };
             if paint.gradient.straightens(&g.gradient) {
                 self.warn(SPREAD_STRAIGHTENED);
@@ -2626,7 +2655,7 @@ impl<'a> Scene<'a> {
     /// shows of an area that needs too many of them
     /// ([`vectorcraft_color::Gradient::padded_on_page`]). The stops on the curves of its midpoints keep
     /// the amounts of ink of its CMYK and gray stops
-    /// ([`vectorcraft_color::Gradient::padded_within`]). Where its spot inks can't be kept, the stops
+    /// ([`run_colors`]). Where its spot inks can't be kept, the stops
     /// the canvas shows between two of them ([`vectorcraft_doc::inks::shown_gradient`]) are added
     /// before that, so they are worked out once and count toward the limit on repeated stops. The
     /// result then has colors without swatch links. If the added stops change the place or number of
@@ -2638,11 +2667,11 @@ impl<'a> Scene<'a> {
         area: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
         let page = self.region;
-        let (own, _) = g.runs_on_page(geom, area, page, g.has_ink_colors())?;
+        let (own, _) = g.runs_on_page(geom, area, page, run_colors(g))?;
         if g.mixes_inks()
             && self.ink_stops(&own.gradient).is_none()
             && let Some(mut shown) =
-                vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|mix| g.runs_as(&mix, geom, area, page, mix.has_ink_colors()))
+                vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|mix| g.runs_as(&mix, geom, area, page, run_colors(&mix)))
         {
             self.warn_registration(g);
             for stop in &mut shown.gradient.stops {

@@ -876,7 +876,7 @@ fn pages_body(
             }
         });
         Stack::new().show(ui, |ui, _| {
-            let crops: Vec<Entry<CropTo>> = CropTo::ALL.iter().zip(CropTo::LABELS).map(|(crop, label)| Entry::new(*crop, *label)).collect();
+            let crops: Vec<Entry<CropTo>> = CropTo::ALL.iter().map(|crop| Entry::new(*crop, crate::i18n::page_box_name(*crop))).collect();
             Field::new(tl!("Crop To")).show(ui, |ui, _| Select::new(tl!("Crop To"), Bind::bound(&mut s.crop), &crops).show(ui));
             let linked = s.places_linked();
             let texts = [Entry::new(TextAs::Text, tl!("Editable")), Entry::new(TextAs::Outlines, tl!("Outlines"))];
@@ -1464,7 +1464,8 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     r
 }
 
-/// The preview of the page and boxes `s` shows, or why the page can't be read.
+/// The preview of the page and boxes `s` shows, or why the page can't be read. The links of a file to place are
+/// resolved from the path it was read from, also after `path` names another file.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> PagePreview {
     let use_default = s.preview_uses_default();
     let text_as = s.preview_text_as();
@@ -1479,7 +1480,7 @@ fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: 
     let page = s.page().saturating_sub(1);
     let bytes = s.page_bytes(page, &opts)?;
     let doc = if s.place.is_some() {
-        vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &bytes, s.path.as_deref(), page, &opts)
+        vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &bytes, s.read_path.as_deref(), page, &opts)
     } else {
         fileio::shared_page_document(&bytes, page, &opts).map(|(doc, _)| doc)
     }
@@ -2033,5 +2034,49 @@ pub(super) mod tests {
                 assert!(width > height, "the preview uses the drawing's wide bounds, including its overhang: {width} by {height}");
             }
         }
+    }
+
+    /// The preview shows the file the dialog read, so its links are found in that file's folder while `path` names
+    /// a file in another folder with a picture of the same name.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_preview_finds_links_beside_the_file_read_after_the_path_changes() {
+        use vectorcraft_testkit::ai;
+        let dir = vectorcraft_testkit::TempDir::new("import-pdf-preview-links");
+        let place = "%AI5_BeginPlace\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n(/no/such/folder/photo.png)`\n\
+                     %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n\
+                     ~\n%AI5_EndPlace\n";
+        let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", place));
+        let bytes = ai::ai(data.as_bytes(), "BT /F1 12 Tf 10 50 Td (Saved without its PDF part) Tj ET");
+        let [read, other] = [("read", [230, 0, 0, 255]), ("other", [0, 0, 230, 255])].map(|(folder, color)| {
+            let folder = dir.join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            image::RgbaImage::from_pixel(600, 300, image::Rgba(color)).save(folder.join("photo.png")).unwrap();
+            folder.join("poster.ai").to_string_lossy().into_owned()
+        });
+        let mut state = State {
+            place: Some(json!({"link": false})),
+            name: read.clone(),
+            read_path: Some(read.clone()),
+            file: DialogFile::new(Held::Bytes(Arc::new(bytes)), ReadOrigin::default()),
+            page_count: 1,
+            crop: CropTo::Bounding,
+            ..Default::default()
+        };
+        let mut renderer = vectorcraft_render::Renderer::new();
+        for path in [read, other.clone()] {
+            state.path = Some(path);
+            let preview = preview_image(&mut renderer, 1.0, &state).expect("the art has a preview");
+            let [width, height] = preview.size;
+            let color = preview.pixels[(height / 2) * width + width / 2];
+            assert!(color.r() > 180 && color.g() < 50 && color.b() < 50, "path {:?}: {color:?}", state.path);
+        }
+        state.read_path = None;
+        state.path = Some(other);
+        let preview = preview_image(&mut renderer, 1.0, &state).expect("the art has a preview without a read path");
+        assert!(
+            !preview.pixels.iter().any(|color| color.r() < 50 && color.g() < 50 && color.b() > 180),
+            "the preview must not use the blue picture beside the other path"
+        );
     }
 }

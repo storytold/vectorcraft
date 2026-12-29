@@ -3,7 +3,7 @@
 use craft_geom::Affine;
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Paint, Swatch};
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
+use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, OpacityMask, Symbol};
 use vectorcraft_svg::{ExportOptions, ImageMode, Profile, Styling, base64_encode, export_full};
 
 fn bilevel() -> Vec<u8> {
@@ -296,6 +296,115 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
         assert!(close, "{profile:?}: {actual:?}, expected {expected:?}");
         assert_eq!(paper, [255; 4]);
         assert_eq!(out.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
+    }
+}
+
+/// A CMYK document draws the color of a colorized image in the inks it separates into, and each
+/// midtone of an opaque one in the inks of its own tint.
+#[test]
+fn a_colorized_image_of_a_cmyk_document_shows_the_colors_of_its_inks() {
+    let color = Color::rgb8(0, 0, 255);
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let tint = color.tinted(127.0 / 255.0);
+    assert!((0..3).any(|c| tint.to_rgba8(1.0)[c].abs_diff(tint.separated().to_rgba8(1.0)[c]) > 4), "setup: the inks show another color");
+    for (opaque, bytes, shown) in [(false, bilevel(), color), (true, bytes, tint)] {
+        let mut d = document(bytes, Some(Paint::solid(color)));
+        d.color_mode = ColorMode::Cmyk;
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let expected = shown.separated().to_rgba8(1.0);
+        for profile in [Profile::Svg11, Profile::Tiny12] {
+            let out = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None);
+            let (actual, _) = rendered(&out.svg);
+            assert!((0..3).all(|c| actual[c].abs_diff(expected[c]) <= 2), "opaque {opaque}, {profile:?}: {actual:?}, expected {expected:?}");
+        }
+    }
+}
+
+/// An opaque image in full Gray is black in an opacity mask and outside it, but its midtones are not
+/// alike in a CMYK document: each place gets pixels of its own, also in a symbol that both show,
+/// whichever comes first.
+#[test]
+fn an_opaque_gray_image_in_a_mask_keeps_its_own_midtones() {
+    let gray = Color::gray(1.0);
+    let midtone = gray.tinted(127.0 / 255.0);
+    let mut want = [midtone, midtone.separated()].map(|c| c.to_rgba8(1.0)[0]);
+    want.sort_unstable();
+    assert_ne!(want[0], want[1], "setup: the inks show another gray");
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    for (symbol, mask_first) in [(false, false), (true, false), (true, true)] {
+        let mut d = document(bytes.clone(), Some(Paint::solid(gray)));
+        d.color_mode = ColorMode::Cmyk;
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let mut art = (*d.layers[0].children().unwrap()[0]).clone();
+        d.remove(id).unwrap();
+        if symbol {
+            d.symbols.push(Symbol { dynamic: false, name: "Photo".into(), art: std::sync::Arc::new(art) });
+            art = Node::new(id, NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+        }
+        let mut masked = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 30.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art.clone(), true)));
+        for n in if mask_first { [masked, art] } else { [art, masked] } {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        let out = export_full(&d, &ExportOptions { images: ImageMode::Link, artboard: Some(0), ..Default::default() }, None);
+        let mut got: Vec<u8> = out.linked.iter().map(|file| image::load_from_memory(&file.bytes).unwrap().to_rgba8().get_pixel(0, 0).0[0]).collect();
+        got.sort_unstable();
+        assert_eq!(got, want, "symbol {symbol}, mask first {mask_first}");
+    }
+}
+
+/// A symbol needs its own definition for each place even when both images are already cached.
+#[test]
+fn a_symbol_with_a_cached_opaque_gray_image_keeps_both_midtones() {
+    let gray = Color::gray(1.0);
+    let midtone = gray.tinted(127.0 / 255.0);
+    let page_pixel = midtone.separated().to_rgba8(1.0);
+    let mask_pixel = midtone.to_rgba8(1.0);
+    assert_ne!(page_pixel, mask_pixel, "the inks show another gray");
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let mut d = document(bytes, Some(Paint::solid(gray)));
+    d.color_mode = ColorMode::Cmyk;
+    let id = d.layers[0].children().unwrap()[0].id;
+    let image = d.node_mut(id).unwrap();
+    image.extras_mut().colorize_opaque = true;
+    let mut symbol_art = image.clone();
+    symbol_art.id = d.alloc_id();
+    let mut mask_image = symbol_art.clone();
+    mask_image.id = d.alloc_id();
+    let masked = |d: &mut Document, art| {
+        let mut n = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 30.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    };
+    masked(&mut d, mask_image);
+    d.symbols.push(Symbol { dynamic: false, name: "Photo".into(), art: std::sync::Arc::new(symbol_art) });
+    let instance = |d: &mut Document| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+    let page = instance(&mut d);
+    d.insert(d.default_layer(), usize::MAX, page).unwrap();
+    let mask = instance(&mut d);
+    masked(&mut d, mask);
+
+    let out = export_full(&d, &ExportOptions { images: ImageMode::Link, ..Default::default() }, None);
+    let (defs, page) = out.svg.split_once("</defs>").unwrap();
+    let mask = defs.rsplit_once("<mask ").unwrap().1.split_once("</mask>").unwrap().0;
+    let symbols: Vec<_> = defs.split("<symbol ").skip(1).map(|s| s.split_once("</symbol>").unwrap().0).collect();
+    assert_eq!(symbols.len(), 2, "{}", out.svg);
+    for (symbol, use_site, want) in [(symbols[0], page, page_pixel), (symbols[1], mask, mask_pixel)] {
+        let id = symbol.split_once("id=\"").unwrap().1.split_once('"').unwrap().0;
+        assert!(use_site.contains(&format!("href=\"#{id}\"")), "{}", out.svg);
+        let file = out.linked.iter().find(|file| symbol.contains(&format!("href=\"{}\"", file.name))).unwrap();
+        let pixels = image::load_from_memory(&file.bytes).unwrap().to_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, want, "{id}");
     }
 }
 

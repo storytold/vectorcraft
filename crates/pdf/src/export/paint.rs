@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
-use vectorcraft_color::gradient::{InkRamp, MAX_INK_IMAGE_STOPS, MAX_INK_TINTS};
+use vectorcraft_color::gradient::{InkRamp, MAX_INK_IMAGE_STOPS, MAX_INK_TINTS, RunColors};
 use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_effects::contour::ContourRaster;
 
@@ -432,7 +432,24 @@ impl Exporter<'_> {
     /// document's colour spaces, so the file carries press values.
     fn col(&mut self, c: &Color) -> krilla::color::Color {
         let c = self.page_color(c);
-        color(&c)
+        color(&self.gray_ink(c))
+    }
+
+    /// Are grays written as black ink: is the art drawn in a file whose CMYK colors are DeviceCMYK
+    /// ([`ColorOut::device_cmyk`](crate::output::ColorOut::device_cmyk))? A RIP can convert the
+    /// profile that would tag them to four inks. Opacity mask art keeps its grays, which mask by
+    /// their brightness on screen.
+    fn grays_are_ink(&self) -> bool {
+        self.out.device_cmyk() && self.image_left_out.is_none()
+    }
+
+    /// `c`, as [`Self::page_color`] gives it, or its black ink when it is a gray that is written so
+    /// ([`Self::grays_are_ink`]).
+    pub(super) fn gray_ink(&self, c: Color) -> Color {
+        match c {
+            Color::Gray { k } if self.grays_are_ink() => Color::cmyk(0.0, 0.0, 0.0, k),
+            c => c,
+        }
     }
 
     /// Color `c` as [`Self::col`] writes it, before it becomes the PDF writer's color.
@@ -1368,7 +1385,7 @@ impl Exporter<'_> {
 
     /// Gradient `g`, placed at `geom`, with its stops repeated over `area`, or over what `page` shows
     /// of an area that needs too many of them
-    /// ([`vectorcraft_color::Gradient::padded_on_page`]), in its inks where [`Self::repeats_in_inks`].
+    /// ([`vectorcraft_color::Gradient::padded_on_page`]), in the colors of [`Self::repeats_in`].
     /// Where the shading can't keep its spot inks, the
     /// stops the canvas shows between two of them ([`Self::shown_gradient`]) are added before that, so
     /// they are worked out once and count toward the limit on repeated stops. The mixed ramp keeps
@@ -1381,10 +1398,10 @@ impl Exporter<'_> {
         area: Rect,
         page: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
-        let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in_inks(g))?;
+        let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in(g))?;
         if g.mixes_inks()
             && self.spot_stops(&own.gradient).is_none()
-            && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in_inks(&mixed)))
+            && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in(&mixed)))
         {
             for stop in &mut shown.gradient.stops {
                 stop.swatch = None;
@@ -1515,7 +1532,7 @@ impl Exporter<'_> {
                         // stops repeated along the vector, padding past it.
                         None => {
                             self.warn_capped(true);
-                            let (gradient, simplified) = g.gradient.unrolled_simplified(self.repeats_in_inks(&g.gradient));
+                            let (gradient, simplified) = g.gradient.unrolled_simplified(self.repeats_in(&g.gradient));
                             let gradient = gradient.into_owned();
                             self.warn_straightened(gradient.straightens(&g.gradient));
                             self.warn_simplified(simplified);
@@ -1547,8 +1564,12 @@ impl Exporter<'_> {
                         let shown = mixed_inks.as_ref().unwrap_or(&g.gradient);
                         // The canvas masks with the colors on screen, so mask art keeps its stops.
                         let in_mask = self.image_left_out.is_some();
-                        let black = if in_mask { None } else { shown.with_black_midpoints() };
-                        let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
+                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+                        // Stops of mixed models are written in RGB in an RGB document, whose canvas mixes them
+                        // there, so their midpoints do too.
+                        let one_model = || shown.stops.windows(2).all(|w| w[0].color.model() == w[1].color.model());
+                        let inked = if !in_mask && (cmyk_doc || one_model()) { shown.with_ink_midpoints() } else { None };
+                        let mut stops = inked.as_ref().unwrap_or(shown).expanded_stops();
                         if mixed_inks.is_some() {
                             self.count_rgb_stops(&g.gradient);
                             stops = fitted_stops(stops, g.gradient.kind);
@@ -1563,7 +1584,6 @@ impl Exporter<'_> {
                         // document, where `col` separates the rest and a gray is black ink alone
                         // when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
-                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
                         let one = |c: Color| match c {
                             Color::Cmyk { .. } if cmyk_doc => c,
                             _ if mixed => c.in_model(vectorcraft_color::cms::Model::Rgb),
@@ -1940,10 +1960,17 @@ impl Exporter<'_> {
         g.stops.len() + g.stops.windows(2).map(|w| curve.stops_between(&w[0], &w[1]).len()).sum::<usize>() > MAX_SWEEP_STOPS
     }
 
-    /// Do the stops written on the curves of repeating gradient `g`'s midpoints keep its amounts of
-    /// ink: does it have CMYK or gray stops? Not in mask art, which has the colors on screen.
-    fn repeats_in_inks(&self, g: &vectorcraft_color::Gradient) -> bool {
-        self.image_left_out.is_none() && g.has_ink_colors()
+    /// The colors of the stops written on the curves of repeating gradient `g`'s midpoints: they keep the
+    /// amounts of ink of its CMYK and gray stops, and in a CMYK document mix a gray and a CMYK color in inks,
+    /// as the canvas does. In mask art they are the colors on screen.
+    fn repeats_in(&self, g: &vectorcraft_color::Gradient) -> RunColors {
+        if self.image_left_out.is_some() || !g.has_ink_colors() {
+            RunColors::Shown
+        } else if self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            RunColors::Inks
+        } else {
+            RunColors::Model
+        }
     }
 
     /// Draw diamond gradient `g`, placed on `bounds`, over `area` (inside the current clip) as four
@@ -2258,7 +2285,12 @@ impl Exporter<'_> {
             None
         };
         let pixels = if self.convert { self.out.pixels() } else { None };
-        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels)?;
+        let grays = only_grays(&g.gradient);
+        if grays && self.grays_are_ink() {
+            share_noise(&mut raster.rgba);
+        }
+        let keeps_rgb = self.keeps_neutral_rgb() && !grays;
+        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels, keeps_rgb)?;
         let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
         if clip.is_some() {
             self.warn("contour gradients have hard raster edges in PDF 1.3");
@@ -2443,12 +2475,16 @@ impl Exporter<'_> {
             }
             _ => {
                 self.warn_gradient_knocks_out();
-                let rgba: Vec<u8> = match &field {
+                let mut rgba: Vec<u8> = match &field {
                     Some((field, _)) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
                     None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
+                let grays = field.as_ref().map_or_else(|| only_grays(&shown.gradient), |(field, _)| field.model() == Some(Model::Gray));
+                if !freeform && grays && self.grays_are_ink() {
+                    share_noise(&mut rgba);
+                }
                 let pixels = if self.convert { self.out.pixels() } else { None };
-                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)
+                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.keeps_neutral_rgb() && !grays)
             }
         }
     }
@@ -2505,6 +2541,19 @@ impl Exporter<'_> {
         }
         g
     }
+}
+
+/// Gives every channel of `rgba`, the pixels of a gradient between grays, the dither noise of the first. The
+/// noise differs in each, which would make an image of grays that are written as black ink an RGB one.
+fn share_noise(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        (px[1], px[2]) = (px[0], px[0]);
+    }
+}
+
+/// Are all the stops of `g` that draw something colors of the Gray model?
+fn only_grays(g: &vectorcraft_color::Gradient) -> bool {
+    g.stops.iter().zip(g.drawn_stops()).all(|(s, draws)| !draws || matches!(s.color, Color::Gray { .. }))
 }
 
 /// The quantized inks of a raster gradient's CMYK or gray colors, with a byte for each plate.

@@ -432,8 +432,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-10-22):** SVG images in SVG images share the reader's depth cap: usvg reads an image while it reads the
   SVG showing it, on the same stack, so their depths add up, and `text/plain` and untyped data URLs (which usvg also
   reads as SVG) are measured as `image/svg+xml` ones are; an image past the cap is left out with a warning instead of
-  overflowing the stack (#3562). SVGZ images are unpacked before usvg reads them, within one 512 MB cap for all of a
-  file's images, where usvg unpacked a data URL's SVGZ without a cap (#3563).
+  overflowing the stack (#3562). SVGZ images are unpacked before usvg reads them, within a combined 512 MB cap per chunk of the drawing, or 512 MB total
+  in the web app, where usvg unpacked a data URL's SVGZ without a cap (#3563).
 - **Done (2026-10-22):** stacked geometry effects make at most 2 million anchors of a path (of all the paths of a
   type, symbol or image art together), or the path's own count when that is more. Roughen spaces its points further
   apart, Zig Zag makes fewer ridges a segment and Free Distort, Twist and the warps split segments into longer

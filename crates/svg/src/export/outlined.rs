@@ -203,8 +203,7 @@ impl Writer<'_> {
                     self.warn(IMAGE_GLOW);
                     return None;
                 }
-                self.note_color(color, None);
-                let flood = format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", color.to_hex(), fmt_num(f64::from(*opacity), 3));
+                let flood = format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", self.hex(color, None), fmt_num(f64::from(*opacity), 3));
                 let mut blend = Props::new();
                 let mut recorded = String::new();
                 if *mode != BlendMode::Normal {

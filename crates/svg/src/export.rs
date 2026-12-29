@@ -471,8 +471,9 @@ fn write(
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
 /// pixels, and whether the image is opaque. An opaque image also carries its color's model and
-/// component bits, since its midtones are tints in that model.
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
+/// component bits, since its midtones are tints in that model, and whether it is in an opacity mask,
+/// where a CMYK document shows those tints otherwise.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<([u32; 5], bool)>);
 
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
 /// Attribute of the `<g>` elements of a knockout group that import can restore from its elements: a
@@ -716,13 +717,13 @@ struct ArtPlace {
 struct CanvasSpace {
     /// Where the art is drawn.
     place: ArtPlace,
-    /// Whether the art is an opacity mask's, which the canvas draws in screen colors also in a CMYK
-    /// document.
+    /// Whether the art uses screen colors, as in an opacity mask or its editing layer.
     in_mask: bool,
     /// Counts the images that depend on the size they are drawn at.
     images: SizedImages,
-    /// Counts images of all-Lab freeform gradients in CMYK documents, gradients whose inks mix there
-    /// ([`Writer::note_mask_mix`]), and uses of definitions that contain either.
+    /// Counts what a CMYK document shows otherwise in a mask: images of all-Lab freeform gradients,
+    /// gradients whose inks mix ([`Writer::note_mask_mix`]), solid colors that show in their inks
+    /// ([`Writer::shown_solid`]), and uses of definitions that contain any of them.
     mask_images: usize,
 }
 

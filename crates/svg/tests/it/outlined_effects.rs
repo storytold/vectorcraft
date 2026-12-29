@@ -151,6 +151,47 @@ fn a_feather_starts_at_the_path_of_an_open_triangle_with_an_inside_stroke() {
     assert_similar(&canvas, &file, 40.0, 0.02);
 }
 
+/// The glow written from an outline has the color that the inks of a CMYK document show.
+#[test]
+fn a_glow_from_an_outline_in_a_cmyk_document_has_the_color_of_its_inks() {
+    let mut d = doc(square(StrokeAlign::Center, vec![glow(12.0, "edge", "normal")]));
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let yellow = Color::rgb(1.0, 1.0, 0.0);
+    let shown = vectorcraft_doc::inks::shown_solid(&d, &yellow).to_hex();
+    assert_ne!(shown, yellow.to_hex(), "the inks show another color");
+    let (_, _, svg) = alike("a glow in a CMYK document", &d, &ExportOptions::default());
+    assert!(svg.contains(OUTLINED) && svg.contains(&format!("flood-color=\"{shown}\"")), "{svg}");
+}
+
+/// Temporary measurement.
+#[test]
+fn tmp_measure_type() {
+    for dx in [0.0, 0.03, 0.06, 0.09, 0.125, 0.16, 0.19, 0.22, 0.25, 0.5, 1.0] {
+        for effect in [feather(4.0), glow(4.0, "edge", "normal")] {
+            let style = CharStyle {
+                size: 120.0,
+                fill: Paint::solid(Color::rgb(0.0, 0.6, 0.0)),
+                stroke: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+                stroke_width: 6.0,
+                ..CharStyle::default()
+            };
+            let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(60.0 + dx, 100.0), "I", style))));
+            n.appearance.effects.push(effect.clone());
+            let d = doc(n);
+            let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
+            let (canvas, file) = (render_region(&d, d.artboards[0].rect, f64::from(SCALE)), drawn(&svg));
+            let mut worst: Vec<_> = (0..200 * SCALE)
+                .map(|x| {
+                    let (c, f) = (canvas.over_white(x, 60 * SCALE), file.over_white(x, 60 * SCALE));
+                    (apart(c, f), x, c, f)
+                })
+                .collect();
+            worst.sort_by_key(|w| std::cmp::Reverse(w.0));
+            println!("MEASURE {dx} {} {:?}", effect.id, &worst[..4]);
+        }
+    }
+}
+
 /// A path without a fill has the effect in the clear part inside its stroke too, and so do a group and
 /// type whose members or characters have a stroke.
 #[test]
@@ -243,9 +284,10 @@ fn outlined_effects_keep_their_appearance_under_uneven_scaling() {
         assert!(svg.contains(OUTLINED), "{svg}");
         for wrapper in [r#"<g transform="scale(1 0.5)">"#, r#"<style>.scaled { transform: scale(1, 0.5) }</style><g class="scaled">"#] {
             let svg = svg.replacen("</defs>", &format!("</defs>{wrapper}"), 1).replace("</svg>", "</g></svg>");
-            let file = drawn(&svg);
             // At y = 8.5, inside the centered stroke and outside the scaled path.
             let (x, y) = (100 * SCALE, 17 * SCALE / 2);
+            assert_rgb(&drawn(&svg), x, y, outside, 3);
+            let file = drawn(&evenly_stroked(&svg));
             assert_rgb(&file, x, y, outside, 3);
             for source in [&svg, &as_image(&svg)] {
                 let (back, _) = import_with_report(source).unwrap();
@@ -294,18 +336,14 @@ fn other_effects_have_no_outline() {
     straight.kind = Node::path(NodeId(0), shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 60.0)), Appearance::default()).kind;
     let mut unstroked = square(StrokeAlign::Center, vec![feather(4.0)]);
     unstroked.appearance.stroke_mut().unwrap().paint = Paint::None;
-    let drawn_by_effects = |id: &str| {
-        let own_art = Effect { id: id.into(), params: json!({}), visible: true };
-        square(StrokeAlign::Center, vec![feather(4.0), own_art])
-    };
+    let halftone = Effect { id: vectorcraft_effects::addons::halftone::HALFTONE.into(), params: json!({}), visible: true };
     for (what, n) in [
         ("an effect of the stroke", on_stroke),
         ("a radius of 0", square(StrokeAlign::Center, vec![feather(0.0)])),
         ("a clear glow", square(StrokeAlign::Center, vec![clear])),
         ("a straight path", straight),
         ("a stroke without paint", unstroked),
-        ("crop marks", drawn_by_effects(vectorcraft_effects::CROP_MARKS)),
-        ("a halftone", drawn_by_effects(vectorcraft_effects::addons::halftone::HALFTONE)),
+        ("a halftone", square(StrokeAlign::Center, vec![feather(4.0), halftone])),
     ] {
         let svg = export(&doc(n), &ExportOptions::default());
         assert!(!svg.contains(OUTLINED), "{what}: {svg}");
@@ -320,6 +358,13 @@ fn effects_of_an_object_with_crop_marks_start_at_its_outline() {
         let (_, _, svg) = alike(&effect.id, &doc(square(StrokeAlign::Center, vec![effect.clone(), marks])), &ExportOptions::default());
         assert_eq!(svg.matches(OUTLINED).count(), 1, "{}: {svg}", effect.id);
         assert_eq!(svg.matches("<g id=\"Trim_Marks\"").count(), 1, "{}: {svg}", effect.id);
+        // The marks are in a group of their own after the group of the effect, and the object is in that one.
+        let xml = craft_svg::tree::usvg::roxmltree::Document::parse(&svg).unwrap();
+        let marks = xml.descendants().find(|n| n.attribute("id") == Some("Trim_Marks")).unwrap();
+        let before = marks.prev_sibling_element().unwrap();
+        assert!(before.has_attribute(OUTLINED), "{}: {svg}", effect.id);
+        assert!(before.descendants().any(|n| n.tag_name().name() == "rect"), "{}: {svg}", effect.id);
+        assert_eq!(marks.children().filter(|n| n.tag_name().name() == "line").count(), 8, "{}: {svg}", effect.id);
     }
 }
 
@@ -365,13 +410,14 @@ fn a_changed_outlined_group_is_not_reopened() {
         ("a filter on the group", &glowing, glowing.replace("</defs>", BLUR).replace(&marked, &format!("<g filter=\"url(#more)\" {OUTLINED}="))),
     ] {
         assert_ne!(svg, &changed, "{what}: the file is changed");
+        let file = if what == "a CSS transform" { evenly_stroked(&changed) } else { changed.clone() };
         for source in [&changed, &as_image(&changed)] {
             let (back, _) = import_with_report(source).unwrap();
             let live = live(&back);
             assert!(!live.iter().any(|f| matches!(f, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. })), "{what}: {live:?}");
             // Without its mask, the group is drawn in other ways.
             if what != "a missing mask" {
-                assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&changed), 40.0, 0.02);
+                assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&file), 40.0, 0.02);
             }
         }
     }
@@ -436,13 +482,15 @@ fn a_stretched_image_does_not_keep_the_next_one_from_reopening() {
 fn outlined_effects_keep_their_appearance_in_a_stretched_image() {
     for effect in [feather(12.0), glow(12.0, "edge", "normal")] {
         let svg = export(&doc(square(StrokeAlign::Center, vec![effect.clone()])), &ExportOptions::default());
-        let stretched =
-            as_image(&svg).replace("<image width=\"200\" height=\"120\"", "<image preserveAspectRatio=\"none\" width=\"200\" height=\"60\"");
-        let skewed = as_image(&svg).replace("<image ", "<image transform=\"scale(1 0.5)\" ");
-        for source in [&stretched, &skewed] {
-            let (back, _) = import_with_report(source).unwrap();
+        let stretched = |svg: &str| {
+            as_image(svg).replace("<image width=\"200\" height=\"120\"", "<image preserveAspectRatio=\"none\" width=\"200\" height=\"60\"")
+        };
+        let scaled = |svg: &str| as_image(svg).replace("<image ", "<image transform=\"scale(1 0.5)\" ");
+        let even = evenly_stroked(&svg);
+        for (source, file) in [(stretched(&svg), stretched(&even)), (scaled(&svg), scaled(&even))] {
+            let (back, _) = import_with_report(&source).unwrap();
             assert!(!live(&back).iter().any(|f| matches!(f, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. })), "{}: {source}", effect.id);
-            assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(source), 40.0, 0.02);
+            assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&file), 40.0, 0.02);
         }
     }
 }

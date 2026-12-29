@@ -231,6 +231,7 @@ fn parse(p: &Value) -> Result<Settings> {
     let mut flatten = flattener(&q, &[])?;
     flatten.discards_overprints = flatten.preserve_overprints && overprint == Overprint::Discard;
     flatten.preserve_overprints &= overprint == Overprint::Preserve;
+    flatten.prints_overprints = flatten.preserve_overprints;
     // The writer draws colorized images in their ink.
     flatten.keeps_colorize = true;
     let level = q.level.as_ref().map(super::dxf::text);
