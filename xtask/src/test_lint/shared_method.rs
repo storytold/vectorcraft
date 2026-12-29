@@ -53,7 +53,9 @@ struct Row {
     /// - `Type::new(caption) before its control`: a caption that a widget of that name draws right before the
     ///   control with the same caption ([`captions`]).
     ///
-    /// With a dot at the start, `.a.b` or `.a.b =`, the `a` is a field too, and no local of that name.
+    /// With a dot at the start, `.a.b` or `.a.b =`, the `a` is a field too, and no local of that name. With
+    /// `a()` in place of the `a`, as in `.a().b`, the `b` is a field of what a call of `a` gives. The rule
+    /// does not follow a local that holds it.
     calls: &'static [&'static str],
     /// The start of the paths of the files that the row applies to.
     within: &'static [&'static str],
@@ -390,6 +392,59 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &[".extras().clip_intersect", ".clips_by_overlap()"],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`Node::holds_clip_overlap()`, or `Node::clip_area` for the area",
+        reason: "a group in the clipping path can clip to an overlap too, and its members then count by all that each of them covers",
+        keeps: &[
+            Keep { file: "crates/doc/src/node/clip.rs", function: "Node::clips_by_overlap", why: "it reads the mark of a group" },
+            Keep { file: "crates/doc/src/node/clip.rs", function: "Node::holds_clip_overlap", why: "it is the shared method" },
+            Keep { file: "crates/doc/src/node/clip.rs", function: "Node::clip_area", why: "it is the shared method" },
+            Keep { file: "crates/doc/src/node/clip.rs", function: "Node::clip_outline_with", why: "it adds the region of each member" },
+            Keep { file: "crates/doc/src/node/clip.rs", function: "Node::push_clip_regions", why: "it adds the region of each member" },
+            Keep { file: "crates/doc/src/node/ops.rs", function: "Node::clip_box", why: "it adds the box of each member" },
+            Keep { file: "crates/doc/src/symbols.rs", function: "SymbolBoxes::sort_sliced_clip", why: "it adds the parts of each member" },
+            Keep { file: "crates/doc/src/text/wrap.rs", function: "push", why: "it adds each member that does not clip to an overlap" },
+            Keep { file: "crates/doc/src/text/wrap.rs", function: "overlap_members", why: "it adds the area of each member" },
+            Keep {
+                file: "crates/doc/src/text/wrap.rs",
+                function: "clipping_wrap_members",
+                why: "an overlap inside another group is a wrap member of its own",
+            },
+            Keep { file: "crates/doc/src/blend.rs", function: "matching_copy_points", why: "it compares the marks of two groups" },
+            Keep { file: "crates/doc/src/intertwine.rs", function: "Comparison::holds_alike", why: "it compares the marks of two groups" },
+            Keep {
+                file: "crates/effects/src/reshape.rs",
+                function: "is_overlap_group",
+                why: "the effects of a group reshape the overlap of its own members",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/effectcmd.rs",
+                function: "clip_region_holds_plugin_effect",
+                why: "it looks at the members of each group by itself",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/object/compound.rs",
+                function: "release_clip",
+                why: "it removes the mark of the clipping path that is released",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/typecmd.rs",
+                function: "clipping_ancestor_reshapes_runs",
+                why: "it looks at the effects of each group around the type by itself",
+            },
+            Keep { file: "crates/flatten/src/wraps.rs", function: "wraps_clip_region", why: "it looks at each member by itself" },
+            Keep {
+                file: "crates/render/src/fx/bounds.rs",
+                function: "clipping_letters_box",
+                why: "it asks for the overlaps of the members in the same condition",
+            },
+            Keep { file: "crates/tools/src/distort/perspective.rs", function: "MappedBounds::add_clip", why: "it adds the region of each member" },
+        ],
+        older: &[],
+    },
 ];
 
 /// The captions that were placed by hand before their row.
@@ -554,7 +609,9 @@ impl Call {
                 path => path.last().copied().into_iter().collect(),
             },
             Call::Method(name, _) | Call::Caption(name) => vec![name],
-            Call::Field(fields) | Call::Assigned(fields) => fields.iter().copied().filter(|field| !field.is_empty()).collect(),
+            Call::Field(fields) | Call::Assigned(fields) => {
+                fields.iter().map(|field| field.trim_end_matches("()")).filter(|field| !field.is_empty()).collect()
+            }
         }
     }
 
@@ -695,7 +752,8 @@ fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     assigns && is_of_owners(m, owners, at)
 }
 
-/// Whether the field at `at` is reached through `owners`, each a field of the one before it.
+/// Whether the field at `at` is reached through `owners`, each a field, or a call with `()`, of the one
+/// before it.
 fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
     let mut own = at;
     owners.iter().rev().all(|owner| {
@@ -703,6 +761,16 @@ fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
             return before_dot(m, own).is_some();
         }
         let Some(mut before) = before_dot(m, own).map(<[u8]>::trim_ascii_end) else { return false };
+        if let Some(method) = owner.strip_suffix("()") {
+            let close = before.len().saturating_sub(1);
+            let Some(open) = before.ends_with(b")").then(|| enclosing_open(before, close)).flatten() else { return false };
+            before = m[..open].trim_ascii_end();
+            if m[open] != b'(' || !ends_with_word(before, method) {
+                return false;
+            }
+            own = before.len() - method.len();
+            return true;
+        }
         while before.ends_with(b")") {
             let close = before.len() - 1;
             let Some(open) = enclosing_open(before, close).filter(|&open| m[open] == b'(') else { return false };
@@ -1045,7 +1113,13 @@ mod tests {
             Call::Caption(widget) => ident(widget),
             // `.guess` names a field and no owner.
             Call::Field(fields) if fields.len() == 2 && fields[0].is_empty() => false,
-            Call::Field(fields) | Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
+            Call::Field(fields) | Call::Assigned(fields) => {
+                let named = fields.strip_prefix(&[""]).unwrap_or(&fields);
+                // The last one is the field, and each one before it can be a call.
+                named
+                    .split_last()
+                    .is_some_and(|(field, owners)| ident(field) && owners.iter().all(|owner| ident(owner.strip_suffix("()").unwrap_or(owner))))
+            }
         }
     }
 
@@ -1061,11 +1135,11 @@ mod tests {
     #[test]
     fn malformed_call_forms_are_rejected() {
         let caption = "Text::new(caption) before its control";
-        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", "a.b =", ".a.b =", ".b =", caption] {
+        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", ".a().b", "a.b =", ".a.b =", ".b =", caption] {
             assert!(has_call_form(valid), "{valid}");
         }
         let short = "Text::new(caption)";
-        for invalid in ["", ".guess", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", "a.b=", "..a.b", "..a.b =", "a. =", short] {
+        for invalid in ["", ".guess", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", ".().b", "a.b=", "..a.b", "..a.b =", "a. =", short] {
             assert!(!has_call_form(invalid), "{invalid}");
         }
     }
@@ -1211,6 +1285,24 @@ mod tests {
         assert_eq!(found("crates/ui-dialogs/src/a.rs", viewed), ["vectorcraft_ui_dialogs::io::file_url"]);
         let imported = "use vectorcraft_ui_dialogs::io::export::file_url;\nfn f(app: &mut App) {\n    app.open_url(&file_url(path));\n}\n";
         assert_eq!(found(panel, imported), ["vectorcraft_ui_dialogs::io::export::file_url"]);
+    }
+
+    #[test]
+    fn a_region_with_an_overlap_in_a_group_is_asked_for_by_the_shared_method() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let own = "fn measured(clip: &Node) -> bool {\n    clip.extras().clip_intersect\n        || clip\n            .extras()\n            .clip_intersect\n        || clip.clips_by_overlap()\n}\n";
+        let hits = [(2, ".extras().clip_intersect"), (5, ".extras().clip_intersect"), (6, ".clips_by_overlap()")];
+        assert_eq!(told("crates/doc/src/pattern.rs", own), hits);
+        let kept = "impl Node {\n    pub fn clip_box(&self) -> bool {\n        self.clips_by_overlap()\n    }\n}\n";
+        assert_eq!(told("crates/doc/src/node/ops.rs", kept), [(0, ""); 0]);
+        assert_eq!(told("crates/doc/src/pattern.rs", kept), [(3, ".clips_by_overlap()")]);
+        let other = "fn mark(n: &mut Node) -> bool {\n    n.extras_mut().clip_intersect = true;\n    n.extras().clip_pieces || n.extras.clip_intersect || n.holds_clip_overlap() || (n.extras)().clip_intersect\n}\n";
+        assert_eq!(told("crates/doc/src/pattern.rs", other), [(0, ""); 0]);
+        let test = "#[cfg(test)]\nmod tests {\n    fn f(n: &Node) -> bool {\n        n.extras().clip_intersect\n    }\n}\n";
+        assert_eq!(told("crates/doc/src/pattern.rs", test), [(0, ""); 0], "a test can read the mark");
     }
 
     #[test]

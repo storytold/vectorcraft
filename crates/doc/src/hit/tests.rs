@@ -717,7 +717,7 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
 }
 
 #[test]
-fn nested_clip_groups_keep_their_overlap_in_plain_clip_boxes_and_parts() {
+fn nested_clip_groups_keep_their_overlap_in_plain_clip_boxes_and_areas() {
     let path = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art()));
     let clip_group = |x| {
         let mut overlap = Node::group(NodeId(3), vec![path(1, 0.0), path(2, x)]);
@@ -732,17 +732,80 @@ fn nested_clip_groups_keep_their_overlap_in_plain_clip_boxes_and_parts() {
     assert_eq!(separated.clip_box(None), None);
     assert_eq!(overlapping.clip_box(None), Some(Rect::new(10.0, 0.0, 20.0, 20.0)));
 
-    let parts = separated.clip_parts(None);
-    let covers = |shapes: &[(BezPath, FillRule)], x| shapes.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0)));
-    let misses = [10.0, 40.0].map(|x| parts.iter().filter(|part| !covers(part, x)).count());
-    assert_eq!(misses, [1, 1]);
+    let covers = |n: &Node, x| n.clip_area(None).holds(&|shapes| shapes.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0))));
+    assert_eq!([10.0, 40.0].map(|x| covers(&separated, x)), [false, false]);
+    assert_eq!([5.0, 15.0, 25.0].map(|x| covers(&overlapping, x)), [false, true, false]);
 
     let mut layer = Node::layer(NodeId(8), "Mask", crate::LayerColor::Preset(1));
     let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("expected a layer") };
     *children = vec![apart, path(9, 60.0)];
     *clip = true;
-    let coverage = layer.clip_parts(None).iter().map(|part| covers(part, 70.0)).collect::<Vec<_>>();
-    assert_eq!(coverage, [true, true]);
+    assert_eq!([10.0, 70.0].map(|x| covers(&layer, x)), [false, true]);
+}
+
+/// A group of `count` groups that each clip to where two squares overlap, one every 40 units: the
+/// squares lie from 0 to 20 and from 10 to 30, so the overlap lies from 10 to 20.
+fn row_of_overlaps(count: u64) -> Node {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let overlap = |i: u64| {
+        let x = 40.0 * i as f64;
+        let mut group = Node::group(NodeId(100 + 3 * i), vec![square(101 + 3 * i, x), square(102 + 3 * i, x + 10.0)]);
+        group.extras_mut().clip_intersect = true;
+        Arc::new(group)
+    };
+    Node::group(NodeId(99), (0..count).map(overlap).collect())
+}
+
+/// The plain area of a clipping path keeps each of its overlaps, however many groups with an overlap lie
+/// beside each other: for points, for the pieces of a line and for a marquee.
+#[test]
+fn every_overlap_in_a_clipping_path_counts_by_itself_in_outline() {
+    let mask = row_of_overlaps(12);
+    let prepared = PreparedClip::new(&mask, true);
+    for i in 0..12 {
+        let x = 40.0 * f64::from(i);
+        let at = [5.0, 15.0, 25.0, 35.0].map(|dx| Point::new(x + dx, 10.0));
+        assert_eq!(at.map(|p| prepared.contains(p)), [false, true, false, false], "overlap {i}");
+        assert_eq!(at.map(|p| prepared.contains_inclusive(p)), [false, true, false, false], "overlap {i}");
+        let touches = |from: f64, to: f64| {
+            let probe = Probe::Rect(Rect::new(x + from, 5.0, x + to, 15.0));
+            // A path across the whole mask, as the art it clips.
+            let art = shapes::rectangle(Rect::new(-10.0, 8.0, 500.0, 12.0));
+            probe_in_clip(&mask, &probe, true).is_some_and(|p| p.touches_outline_path(&art))
+        };
+        assert_eq!([touches(2.0, 8.0), touches(8.0, 12.0), touches(22.0, 28.0)], [false, true, false], "marquee over overlap {i}");
+    }
+    let across = PathSeg::Line(Line::new(Point::new(0.0, 10.0), Point::new(480.0, 10.0)));
+    let clips = AncestorClips(vec![prepared]);
+    let pieces: Vec<_> = clips.clip_segment(across).iter().map(|s| (s.start().x.round(), s.end().x.round())).collect();
+    let expected: Vec<_> = (0..12).map(|i| 40.0 * f64::from(i)).map(|x| (x + 10.0, x + 20.0)).collect();
+    assert_eq!(pieces, expected);
+    assert_eq!([Rect::new(2.0, 5.0, 28.0, 15.0), Rect::new(32.0, 5.0, 38.0, 15.0)].map(|r| clips.may_show(r)), [true, false]);
+}
+
+/// A drag path keeps the pieces inside a union of overlaps in the order of the path, and a place where
+/// two members only touch is a point.
+#[test]
+fn a_drag_path_keeps_the_pieces_in_nested_overlaps() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let mut touching = Node::group(NodeId(5), vec![square(1, 200.0), square(2, 220.0)]);
+    touching.extras_mut().clip_intersect = true;
+    let mask = Node::group(NodeId(6), vec![Arc::new(row_of_overlaps(2)), square(3, 100.0), Arc::new(touching)]);
+    let probe = Probe::from_path(&[Point::new(0.0, 10.0), Point::new(300.0, 10.0)]).unwrap();
+    let Some(Probe::Path { segs, .. }) = probe_in_clip(&mask, &probe, true) else { panic!("the path meets the mask") };
+    let pieces: Vec<_> = segs.iter().map(|(a, b)| (a.x.round(), b.x.round())).collect();
+    assert_eq!(pieces, [(10.0, 20.0), (50.0, 60.0), (100.0, 120.0), (220.0, 220.0)]);
+}
+
+/// Members of an overlap with a gap between them share nothing, also on a drag path so long that the gap
+/// is a tiny part of it.
+#[test]
+fn a_long_drag_path_shows_nothing_in_a_gap_between_members() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let mut apart = Node::group(NodeId(3), vec![square(1, 0.0), square(2, 20.0005)]);
+    apart.extras_mut().clip_intersect = true;
+    let probe = Probe::from_path(&[Point::new(-1_000_000.0, 10.0), Point::new(1_000_000.0, 10.0)]).unwrap();
+    assert!(probe_in_clip(&apart, &probe, true).is_none());
 }
 
 /// The kept region and box of a clipping path whose art is past the generation budget count as a

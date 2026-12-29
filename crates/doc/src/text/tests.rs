@@ -1399,6 +1399,29 @@ fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
     assert_eq!(wrap_outline(&clip).subpaths.len(), 1);
 }
 
+/// A member that holds an overlap beside another shape counts by that overlap and the shape, not by all
+/// of the shapes. An overlap in it whose members lie apart adds nothing, and without another shape text
+/// wraps around nothing.
+#[test]
+fn an_overlap_beside_a_shape_in_a_member_counts_by_itself() {
+    use crate::{Node, NodeId};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| clip_member(id, Rect::new(x, 0.0, x + 20.0, 20.0));
+    let wide = || clip_member(120, Rect::new(0.0, 0.0, 200.0, 10.0));
+    let holder = |members: Vec<Node>| Node::group(NodeId(100), members.into_iter().map(Arc::new).collect());
+    let (over, apart) = (|| vec![square(101, 0.0), square(102, 10.0)], || vec![square(101, 0.0), square(102, 30.0)]);
+    for clip_group in [false, true] {
+        let inner = |members: Vec<Node>| if clip_group { clipped_by_overlap(140, members) } else { overlapping_mask(members) };
+        let clip = |members: Vec<Node>| clipped_by_overlap(130, vec![holder(members), wide()]);
+        let case = |what: &str| format!("{what}, in a clip group: {clip_group}");
+        let beside = clip(vec![inner(over()), square(103, 50.0)]);
+        assert_wraps_by_part(&beside, Rect::new(10.0, 0.0, 70.0, 10.0), 300.0, &case("beside a square"));
+        assert_wraps_by(&clip(vec![inner(apart()), square(103, 50.0)]), Rect::new(50.0, 0.0, 70.0, 10.0), &case("apart beside a square"));
+        assert_eq!(wrap_outline(&clip(vec![inner(apart())])).subpaths.len(), 0, "{}", case("apart"));
+    }
+}
+
 /// `count` rectangles as one path: `r` and copies of it, each two units further along `axis`.
 fn bars(id: u64, count: usize, r: Rect, axis: craft_geom::Vec2) -> crate::Node {
     let subpaths = (0..count).flat_map(|i| craft_geom::shapes::rectangle(r + axis * (2.0 * i as f64)).subpaths);

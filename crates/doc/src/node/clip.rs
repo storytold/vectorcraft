@@ -2,7 +2,6 @@ use super::kind::NodeKind;
 use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, ObjectAttributes, Outliner, Rect, shapes};
 use crate::appearance::effects_leave_pixels;
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
-use std::cell::Cell;
 use std::collections::HashSet;
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
@@ -13,35 +12,78 @@ pub type Uniter<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 /// all of them cover. Booleans live above this crate (`craft-pathops`), so callers supply it.
 pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 
-/// The most parts that [`Node::clip_parts`] makes to combine the overlaps that the members of a group
-/// or layer clip to.
-const MAX_CLIP_PARTS: usize = 256;
+/// The filled shapes of an area, each with its fill rule.
+pub type ClipShapes = Vec<(BezPath, FillRule)>;
 
-/// The most path elements that one [`Node::clip_parts`] copies to combine the overlaps that members
-/// clip to: each part of a group or layer holds the shapes of all its members. A shape counts as one
-/// element more than its path has.
-pub(super) const MAX_CLIP_PART_ELEMENTS: usize = 1 << 20;
+/// The area that an object clips to ([`Node::clip_area`]), as unions and overlaps of filled shapes. It
+/// holds each shape once, however the overlaps are nested, and takes no booleans to make.
+#[derive(Clone, Debug)]
+pub enum ClipArea<T = ClipShapes> {
+    /// What any of these shapes covers: nothing without a shape.
+    Shapes(T),
+    /// What any of these areas covers.
+    Union(Vec<Self>),
+    /// Where all of these areas overlap: nowhere without an area.
+    Overlap(Vec<Self>),
+}
 
-/// The shapes of a part of a clip region, each with its fill rule ([`Node::clip_parts`]).
-type ClipPart = Vec<(BezPath, FillRule)>;
-
-/// Makes `together` each of its parts with each part of `parts`. False, and nothing changes, when they
-/// would be more than [`MAX_CLIP_PARTS`] or copy more path elements than `left`.
-fn combine_parts(together: &mut Vec<ClipPart>, parts: &[ClipPart], left: &Cell<usize>) -> bool {
-    let elements = |parts: &[ClipPart]| parts.iter().flatten().map(|(path, _)| path.elements().len() + 1).sum::<usize>();
-    // A single part is added to those in place.
-    let copies = if parts.len() == 1 { 0 } else { parts.len() };
-    let copied = elements(together).saturating_mul(copies).saturating_add(elements(parts).saturating_mul(together.len()));
-    let Some(rest) = left.get().checked_sub(copied).filter(|_| together.len().saturating_mul(parts.len()) <= MAX_CLIP_PARTS) else {
-        return false;
-    };
-    left.set(rest);
-    if let [part] = parts {
-        together.iter_mut().for_each(|combined| combined.extend_from_slice(part));
-    } else {
-        *together = together.iter().flat_map(|a| parts.iter().map(move |b| [a.as_slice(), b.as_slice()].concat())).collect();
+impl<T> ClipArea<T> {
+    /// Whether a place that lies in the shapes that `covers` holds for lies in this area.
+    pub fn holds(&self, covers: &dyn Fn(&T) -> bool) -> bool {
+        match self {
+            Self::Shapes(shapes) => covers(shapes),
+            Self::Union(areas) => areas.iter().any(|area| area.holds(covers)),
+            Self::Overlap(areas) => !areas.is_empty() && areas.iter().all(|area| area.holds(covers)),
+        }
     }
-    true
+
+    /// Calls `visit` with the shapes of each part of this area, in order.
+    pub fn each_shapes<'a>(&'a self, visit: &mut dyn FnMut(&'a T)) {
+        match self {
+            Self::Shapes(shapes) => visit(shapes),
+            Self::Union(areas) | Self::Overlap(areas) => areas.iter().for_each(|area| area.each_shapes(visit)),
+        }
+    }
+
+    /// This area with what `change` makes of the shapes of each part, in order.
+    pub fn map<U>(self, change: &mut dyn FnMut(T) -> U) -> ClipArea<U> {
+        match self {
+            Self::Shapes(shapes) => ClipArea::Shapes(change(shapes)),
+            Self::Union(areas) => ClipArea::Union(areas.into_iter().map(|area| area.map(change)).collect()),
+            Self::Overlap(areas) => ClipArea::Overlap(areas.into_iter().map(|area| area.map(change)).collect()),
+        }
+    }
+
+    /// This area with references to the shapes of each part.
+    pub fn borrowed(&self) -> ClipArea<&T> {
+        match self {
+            Self::Shapes(shapes) => ClipArea::Shapes(shapes),
+            Self::Union(areas) => ClipArea::Union(areas.iter().map(Self::borrowed).collect()),
+            Self::Overlap(areas) => ClipArea::Overlap(areas.iter().map(Self::borrowed).collect()),
+        }
+    }
+}
+
+impl<S> ClipArea<Vec<S>> {
+    /// The union of `areas`, with the shapes that are in no overlap together in one part.
+    pub fn union_of(areas: impl IntoIterator<Item = Self>) -> Self {
+        fn add<S>(area: ClipArea<Vec<S>>, shapes: &mut Vec<S>, overlaps: &mut Vec<ClipArea<Vec<S>>>) {
+            match area {
+                ClipArea::Shapes(more) => shapes.extend(more),
+                ClipArea::Union(areas) => areas.into_iter().for_each(|area| add(area, shapes, overlaps)),
+                ClipArea::Overlap(_) => overlaps.push(area),
+            }
+        }
+        let (mut shapes, mut areas_of_overlap) = (vec![], vec![]);
+        areas.into_iter().for_each(|area| add(area, &mut shapes, &mut areas_of_overlap));
+        if areas_of_overlap.is_empty() {
+            return Self::Shapes(shapes);
+        }
+        if !shapes.is_empty() {
+            areas_of_overlap.push(Self::Shapes(shapes));
+        }
+        Self::Union(areas_of_overlap)
+    }
 }
 
 /// What the region of a clipping path takes from the crates above this one
@@ -69,7 +111,7 @@ impl Node {
     /// the clipping path of a nested clip group. Live objects are evaluated first, without the live
     /// art in them that adds nothing: hidden members, what a nested clip group clips and opacity
     /// masks. Guides and symbol instances add nothing. A group that clips by its members' overlap
-    /// ([`crate::NodeExtras::clip_intersect`]) is clipped to by [`Self::clip_parts`], not by these
+    /// ([`crate::NodeExtras::clip_intersect`]) is clipped to by [`Self::clip_area`], not by these
     /// shapes alone.
     pub fn clip_shapes(&self, text: Outliner) -> Vec<(BezPath, FillRule)> {
         self.clip_shapes_with(ClipHooks { text, ..Default::default() })
@@ -118,46 +160,20 @@ impl Node {
         self.clips_by_overlap() || self.clip_members().any(|c| c.holds_clip_overlap())
     }
 
-    /// The parts of the region this object clips to as the clipping path of a clip group: the
-    /// region is what every part covers, and each part covers the union of its shapes
+    /// The area this object clips to as the clipping path of a clip group, by its shapes
     /// ([`Self::clip_shapes`]). A group that clips by its members' overlap
-    /// ([`Self::clips_by_overlap`]) has one part for each visible member, and none when no member
-    /// is visible (it then clips to nothing). A group or layer that holds such a group
-    /// ([`Self::holds_clip_overlap`]) has parts for what its members clip to together. Where those are
-    /// more than `MAX_CLIP_PARTS`, or the shapes copied for them hold more than
-    /// `MAX_CLIP_PART_ELEMENTS`, a member counts by the union of its shapes instead of its overlap, and
-    /// where even that is too much, all of the members do. Anything else has one part, its shapes.
-    pub fn clip_parts(&self, text: Outliner) -> Vec<Vec<(BezPath, FillRule)>> {
-        self.clip_parts_within(text, &Cell::new(MAX_CLIP_PART_ELEMENTS))
-    }
-
-    /// [`Self::clip_parts`] with `left` path elements still to copy.
-    fn clip_parts_within(&self, text: Outliner, left: &Cell<usize>) -> Vec<ClipPart> {
-        /// The parts of member `c`. One that clips to nothing has a part without shapes.
-        fn parts_of(c: &Node, text: Outliner, left: &Cell<usize>) -> Vec<ClipPart> {
-            let parts = c.clip_parts_within(text, left);
-            if parts.is_empty() { vec![vec![]] } else { parts }
-        }
+    /// ([`Self::clips_by_overlap`]) gives the overlap of the areas of its visible members, which is
+    /// empty when none is visible. Another group, or a layer, gives the union of the areas of its
+    /// members, with the overlap of each member that clips by one, at any depth.
+    pub fn clip_area(&self, text: Outliner) -> ClipArea {
         if !self.holds_clip_overlap() {
-            return vec![self.clip_shapes(text)];
+            return ClipArea::Shapes(self.clip_shapes(text));
         }
         if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
-            return self.clipping_path().map(|c| c.clip_parts_within(text, left)).unwrap_or_default();
+            return self.clipping_path().map_or_else(|| ClipArea::Shapes(vec![]), |c| c.clip_area(text));
         }
-        if self.clips_by_overlap() {
-            return self.clip_members().flat_map(|c| parts_of(c, text, left)).collect();
-        }
-        // A point is in one of several members when it is in one member's part for every choice of a
-        // part of each.
-        let (overlaps, plain): (Vec<_>, Vec<_>) = self.clip_members().partition(|c| c.holds_clip_overlap());
-        let mut together = vec![plain.into_iter().flat_map(|c| c.clip_shapes(text)).collect::<Vec<_>>()];
-        for member in overlaps {
-            let parts = parts_of(member, text, left);
-            if !combine_parts(&mut together, &parts, left) && !combine_parts(&mut together, &[member.clip_shapes(text)], left) {
-                return vec![self.clip_shapes(text)];
-            }
-        }
-        together
+        let members = self.clip_members().map(|c| c.clip_area(text));
+        if self.clips_by_overlap() { ClipArea::Overlap(members.collect()) } else { ClipArea::union_of(members) }
     }
 
     /// [`Self::clip_shapes`] with everything `hooks` supplies.
@@ -445,7 +461,7 @@ impl Node {
     /// The region this object clips to as one path and fill rule ([`Self::clip_shapes`]), shared
     /// by the renderer and the SVG and PDF writers so every output clips alike. One shape keeps its
     /// own rule; several are united by `unite` (filled non-zero). A group that clips by its
-    /// members' overlap ([`Self::clip_parts`]) has each member's shapes united that way, and the
+    /// members' overlap ([`Self::clip_area`]) has each member's shapes united that way, and the
     /// members' regions intersected by `intersect` (filled non-zero). So has one that is a member of the
     /// group or layer that clips, at any depth ([`Self::holds_clip_overlap`]): its overlap is one of the
     /// shapes. `None` when there is nothing to clip by, members that do not overlap included: the

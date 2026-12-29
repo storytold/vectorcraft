@@ -13,6 +13,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use vectorcraft_color::BlendMode;
 
 use crate::coverage::{mesh_shows_below, paint_shows_below};
+use crate::node::{ClipArea, ClipShapes};
 use crate::{
     Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, InlinePlacement, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer,
     SymbolBoxes,
@@ -1539,8 +1540,9 @@ impl SourceAnchor<'_, '_> {
         }
         let prepared = self.clips.entry((Arc::as_ptr(mask), outline)).or_insert_with(|| {
             let clip = PreparedClip::new(mask, outline);
-            let elements = clip.parts.iter().flat_map(|part| &part.regions).map(|(path, _)| path.elements().len()).sum::<usize>().max(1);
-            PreparedAnchorClip { _mask: Arc::clone(mask), clip, elements }
+            let mut elements = 0;
+            clip.area.each_shapes(&mut |part| elements += part.regions.iter().map(|(path, _)| path.elements().len()).sum::<usize>());
+            PreparedAnchorClip { _mask: Arc::clone(mask), clip, elements: elements.max(1) }
         });
         // Finish the current check even if this complex mask uses the remaining budget.
         *self.budget = self.budget.saturating_sub(prepared.elements);
@@ -2846,19 +2848,19 @@ fn mask_outline(outline: bool) -> bool {
     outline && !TEMPLATE_MASKS.get()
 }
 
-/// Is `p` inside the computed clipping region, or one shape of every plain part?
-/// Outline mode ignores live effects and uses the plain parts ([`clip_plain_parts`]).
+/// Is `p` inside the computed clipping region, or the area of the plain shapes?
+/// Outline mode ignores live effects and uses the plain shapes ([`clip_plain_area`]).
 pub(crate) fn clip_contains(clip: &Node, p: Point, outline: bool) -> bool {
     PreparedClip::new(clip, outline).contains(p)
 }
 
-/// A clipping region prepared once for several candidate points: a computed region as one
-/// part, or plain parts whose filled areas must all contain the point.
+/// A clipping region prepared once for several candidate points: a computed region, or the
+/// area of the plain shapes.
 pub(crate) struct PreparedClip {
-    parts: Vec<PreparedClipPart>,
+    area: ClipArea<PreparedClipPart>,
 }
 
-/// Alternative filled areas within one required part of a clipping region.
+/// Filled shapes of a clipping region, which count together: a place in any of them is inside.
 struct PreparedClipPart {
     regions: Vec<(BezPath, FillRule)>,
     boundaries: std::cell::OnceCell<Vec<ClipBoundary>>,
@@ -2948,17 +2950,17 @@ impl PreparedClip {
             let (prepared, tested) = c.get();
             c.set((prepared + 1, tested));
         });
-        let parts = match (!outline).then(|| clip_region(clip)).flatten() {
-            Some(region) => vec![region.as_ref().as_slice().to_vec()],
-            None => clip_plain_parts(clip),
+        let area = match (!outline).then(|| clip_region(clip)).flatten() {
+            Some(region) => ClipArea::Shapes(region.as_ref().as_slice().to_vec()),
+            None => clip_plain_area(clip),
         };
-        Self { parts: parts.into_iter().map(|regions| PreparedClipPart { regions, boundaries: Default::default() }).collect() }
+        Self { area: area.map(&mut |regions| PreparedClipPart { regions, boundaries: Default::default() }) }
     }
 
     pub(crate) fn contains(&self, p: Point) -> bool {
         #[cfg(test)]
         Self::count_tested();
-        !self.parts.is_empty() && self.parts.iter().all(|part| part.contains(p))
+        self.area.holds(&|part| part.contains(p))
     }
 
     #[cfg(test)]
@@ -2972,12 +2974,54 @@ impl PreparedClip {
     /// Include effective fill boundaries for anchor visibility, without the picking tolerance.
     /// Canceled contours and degenerate paths expose no anchors. Close open subpaths just as
     /// fill containment does, and prepare the boundary geometry once for all candidates. Every
-    /// plain part must contain the point inclusively; an empty clip contains nothing.
+    /// member of an overlap must contain the point inclusively; an empty clip contains nothing.
     pub(crate) fn contains_inclusive(&self, p: Point) -> bool {
         #[cfg(test)]
         Self::count_tested();
-        !self.parts.is_empty() && self.parts.iter().all(|part| part.contains_inclusive(p))
+        self.area.holds(&|part| part.contains_inclusive(p))
     }
+
+    /// Does the box round what this shows meet `r`?
+    fn may_show(&self, r: Rect) -> bool {
+        self.area.holds(&|part| part.may_show(r))
+    }
+
+    /// The stretches of `seg` that lie in this clipping region, as [`PreparedClipPart::visible_ranges`]
+    /// gives them.
+    fn visible_ranges(&self, seg: &PathSeg) -> Vec<(f64, f64)> {
+        fn of(area: &ClipArea<PreparedClipPart>, seg: &PathSeg) -> Vec<(f64, f64)> {
+            match area {
+                ClipArea::Shapes(part) => part.visible_ranges(seg),
+                ClipArea::Union(areas) => joined_ranges(areas.iter().flat_map(|area| of(area, seg)).collect(), PARAM_TIE),
+                ClipArea::Overlap(areas) => {
+                    let Some((first, others)) = areas.split_first() else { return vec![] };
+                    let mut shown = of(first, seg);
+                    for area in others {
+                        if shown.is_empty() {
+                            break;
+                        }
+                        shown = overlaps(&shown, &of(area, seg));
+                    }
+                    shown
+                }
+            }
+        }
+        of(&self.area, seg)
+    }
+}
+
+/// The union of `ranges`, ascending and apart from each other. Ranges no further apart than `gap` are
+/// one.
+fn joined_ranges(mut ranges: Vec<(f64, f64)>, gap: f64) -> Vec<(f64, f64)> {
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut joined: Vec<(f64, f64)> = vec![];
+    for (a, b) in ranges {
+        match joined.last_mut().filter(|last| a <= last.1 + gap) {
+            Some(last) => last.1 = last.1.max(b),
+            None => joined.push((a, b)),
+        }
+    }
+    joined
 }
 
 impl PreparedClipPart {
@@ -3022,15 +3066,7 @@ impl PreparedClipPart {
             let stretches = at.iter().zip(at.iter().skip(1)).map(|(a, b)| (*a, *b));
             shown.extend(stretches.filter(|(a, b)| boundary.shows(seg.eval(0.5 * (a + b)))));
         }
-        shown.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut joined: Vec<(f64, f64)> = vec![];
-        for (a, b) in shown {
-            match joined.last_mut().filter(|last| a <= last.1 + PARAM_TIE) {
-                Some(last) => last.1 = last.1.max(b),
-                None => joined.push((a, b)),
-            }
-        }
-        joined
+        joined_ranges(shown, PARAM_TIE)
     }
 }
 
@@ -3231,7 +3267,7 @@ impl AncestorClips {
 
     /// Whether anything in `r` may show: false when the box round some mask does not reach it.
     pub fn may_show(&self, r: Rect) -> bool {
-        self.0.iter().all(|clip| !clip.parts.is_empty() && clip.parts.iter().all(|part| part.may_show(r)))
+        self.0.iter().all(|clip| clip.may_show(r))
     }
 
     /// The visible pieces of the document-space path segment `seg` inside every ancestor mask, in order
@@ -3252,12 +3288,12 @@ impl AncestorClips {
         if self.0.is_empty() {
             return vec![WHOLE_SEGMENT];
         }
-        if !seg.is_finite() || self.0.iter().any(|clip| clip.parts.is_empty()) {
+        if !seg.is_finite() {
             return vec![];
         }
         let mut shown = vec![WHOLE_SEGMENT];
-        for part in self.0.iter().flat_map(|clip| &clip.parts) {
-            shown = overlaps(&shown, &part.visible_ranges(seg));
+        for clip in &self.0 {
+            shown = overlaps(&shown, &clip.visible_ranges(seg));
             if shown.is_empty() {
                 break;
             }
@@ -3286,7 +3322,7 @@ pub fn ancestor_clips_show_anchor(doc: &Document, id: NodeId, p: Point, opt: Hit
 /// and Pathfinder effects and the compound shapes of the clipping path and of what it clips by
 /// applied, as one path and fill rule (`Some(None)` when nothing is left to clip by). `None` when
 /// nothing in the clipping path has a live geometry effect, a Pathfinder operation or member overlap
-/// to evaluate: its plain parts ([`clip_plain_parts`]) must all contain the point then. Geometry is
+/// to evaluate: the area of its plain shapes ([`clip_plain_area`]) is the region then. Geometry is
 /// evaluated above this crate, so the engine registers it with [`set_clip_region`].
 pub type ClipRegion = fn(&Node) -> Option<Option<(BezPath, FillRule)>>;
 
@@ -3403,7 +3439,7 @@ thread_local! {
 
 /// The region clipping path `clip` clips to with its live geometry effects applied, or with its
 /// members' overlap measured ([`Node::clips_by_overlap`]) ([`set_clip_region`]), or `None` when it
-/// has neither or nothing is registered; its plain parts ([`clip_plain_parts`]) are the region
+/// has neither or nothing is registered; the area of its plain shapes ([`clip_plain_area`]) is the region
 /// then. The region is evaluated again when `clip` or the [`LiveInputs`] have changed since. One kept
 /// from an evaluation that was refused some art counts as a refusal each time it is given. One refused
 /// inside another evaluation is given again only there, as the art may fit once that evaluation ends.
@@ -3535,16 +3571,15 @@ pub fn measures_clip_overlap(clip: &Node) -> bool {
 /// The regions `clip` clips to by its plain shapes ([`Node::clip_shapes`]), without its live
 /// effects. Text counts by its frame: glyph outlines need the font engine, above this crate. A
 /// group that clips by its members' overlap ([`Node::clips_by_overlap`]) clips to only the part of
-/// these that [`clip_plain_parts`] all cover.
+/// these that [`clip_plain_area`] gives.
 pub fn clip_regions(clip: &Node) -> Vec<(craft_geom::BezPath, craft_geom::FillRule)> {
     clip.clip_shapes(Some(&text_frame))
 }
 
-/// The parts of the region `clip` clips to by its plain shapes ([`Node::clip_parts`]), without its
-/// live effects: a point is inside the region when it is inside one shape of every part. Text
-/// counts by its frame, as in [`clip_regions`]. Empty when `clip` clips to nothing.
-pub fn clip_plain_parts(clip: &Node) -> Vec<Vec<(craft_geom::BezPath, craft_geom::FillRule)>> {
-    clip.clip_parts(Some(&text_frame))
+/// The area `clip` clips to by its plain shapes ([`Node::clip_area`]), without its live effects. Text
+/// counts by its frame, as in [`clip_regions`].
+pub fn clip_plain_area(clip: &Node) -> ClipArea {
+    clip.clip_area(Some(&text_frame))
 }
 
 /// Text as a path of its frame, for the plain shapes of a clipping path.
@@ -6246,18 +6281,16 @@ pub fn touched_by_loop(doc: &Document, points: &[Point], opt: PathTouchOptions) 
     )
 }
 
-type ProbeRegions = Rc<Vec<(BezPath, FillRule)>>;
-
 /// What a marquee or drag path probes: an axis-aligned rectangle ([`Probe::Rect`]), or a list of
 /// line segments clipped to the active clipping regions ([`Probe::Path`]). Rectangles under a
 /// mask retain its filled constraints ([`Probe::ClippedRect`]) until testing individual objects.
 #[derive(Clone)]
 enum Probe {
     Rect(Rect),
-    /// A rectangular area retaining every clipping constraint, each a union of filled shapes.
+    /// A rectangular area retaining every clipping constraint, each the area of one clipping path.
     ClippedRect {
         rect: Rect,
-        parts: Rc<Vec<ProbeRegions>>,
+        parts: Rc<Vec<Rc<ClipArea>>>,
         /// Query boundary clipped once, shared across objects and clones of this probe.
         boundary: Rc<OnceCell<Option<Probe>>>,
     },
@@ -6311,9 +6344,12 @@ impl Probe {
                 #[cfg(test)]
                 tests::MARQUEE_BOUNDARY_BUILDS.set(tests::MARQUEE_BOUNDARY_BUILDS.get() + 1);
                 let mut edges = rect.to_path(0.1);
-                for (bp, _) in parts.iter().flat_map(|part| part.iter()) {
-                    edges.extend(close_open_subpaths(bp).elements().iter().copied());
-                }
+                let mut add = |shapes: &ClipShapes| {
+                    for (bp, _) in shapes {
+                        edges.extend(close_open_subpaths(bp).elements().iter().copied());
+                    }
+                };
+                parts.iter().for_each(|area| area.each_shapes(&mut add));
                 constrained_segments(&edges, *rect, parts)
             })
             .as_ref()
@@ -6527,8 +6563,7 @@ fn probe_touches_type_path(n: &Node, t: &crate::TextObject, probe: &Probe) -> bo
     let touches_point = |q: Point| match probe {
         Probe::Rect(r) => r.contains(q),
         Probe::ClippedRect { rect, parts, .. } => {
-            rect.contains(q)
-                && parts.iter().try_fold(Probe::Path { segs: Rc::from(vec![(q, q)]), bounds: *rect }, |p, part| probe_in_regions(part, &p)).is_some()
+            rect.contains(q) && probe_in_areas(parts, Probe::Path { segs: Rc::from(vec![(q, q)]), bounds: *rect }).is_some()
         }
         Probe::Path { segs, bounds } => {
             segs_meet_box(segs, *bounds, Rect::from_points(q, q))
@@ -6610,106 +6645,143 @@ fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, probe: &P
     true
 }
 
-/// Clips `probe_segs` to the union of `regions` (each closed as `fill_contains` fills it),
-/// returning `None` when no segment meets any region.
-fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regions: &[(BezPath, FillRule)]) -> Option<Probe> {
-    let prepared: Vec<(Cow<'_, BezPath>, FillRule, Rect, Vec<PathSeg>)> = regions
-        .iter()
-        .filter_map(|(bp, rule)| {
-            let closed = close_open_subpaths(bp);
-            let segs: Vec<PathSeg> = closed.segments().collect();
-            if segs.is_empty() {
-                return None;
+/// A filled shape of a clipping area that a probe may meet, closed as `fill_contains` fills it.
+struct ProbedShape<'a> {
+    path: Cow<'a, BezPath>,
+    rule: FillRule,
+    /// The box of the shape, a little larger.
+    reach: Rect,
+    segs: Vec<PathSeg>,
+}
+
+impl<'a> ProbedShape<'a> {
+    /// `None` for a shape without segments and for one that lies outside `probe_bounds`.
+    fn new(path: &'a BezPath, rule: FillRule, probe_bounds: Rect) -> Option<Self> {
+        let path = close_open_subpaths(path);
+        let segs: Vec<PathSeg> = path.segments().collect();
+        if segs.is_empty() {
+            return None;
+        }
+        let reach = path.bounding_box().inflate(1e-6, 1e-6);
+        boxes_meet(reach, probe_bounds).then_some(Self { path, rule, reach, segs })
+    }
+
+    /// Is `p` in the filled region or on an effective fill boundary (not on canceled contours where no
+    /// adjacent sector is filled)?
+    fn covers(&self, p: Point) -> bool {
+        fill_contains(&self.path, self.rule, p) || point_on_effective_boundary(self.rule, &self.segs, p)
+    }
+
+    /// Add to `ranges` the stretches of `line` that this shape covers, as ranges of its parameter.
+    fn push_ranges(&self, line: Line, ranges: &mut Vec<(f64, f64)>) {
+        let (sa, sb) = (line.p0, line.p1);
+        if cut_segment(sa, sb, self.reach).is_none() {
+            return;
+        }
+        let mut ts: Vec<f64> = vec![0.0, 1.0];
+        let mut touch_ts: Vec<f64> = Vec::new();
+        for &seg in &self.segs {
+            if cut_segment(sa, sb, seg.bounding_box().inflate(1e-6, 1e-6)).is_none() {
+                continue;
             }
-            let bb = closed.bounding_box();
-            if bb.x1 < probe_bounds.x0 - 1e-6 || probe_bounds.x1 < bb.x0 - 1e-6 || bb.y1 < probe_bounds.y0 - 1e-6 || probe_bounds.y1 < bb.y0 - 1e-6 {
-                return None;
+            for x in seg.intersect_line(line) {
+                if (-1e-9..=1.0 + 1e-9).contains(&x.line_t) && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
+                    let t = x.line_t.clamp(0.0, 1.0);
+                    ts.push(t);
+                    touch_ts.push(t);
+                }
             }
-            Some((closed, *rule, bb, segs))
-        })
-        .collect();
-    if prepared.is_empty() {
+            for end_pt in [seg.start(), seg.end()] {
+                let nr = line.nearest(end_pt, 1e-9);
+                let end_tol = 1e-12 * end_pt.x.abs().max(end_pt.y.abs()).max(1.0);
+                if nr.distance_sq <= end_tol * end_tol {
+                    let t = nr.t.clamp(0.0, 1.0);
+                    ts.push(t);
+                    touch_ts.push(t);
+                }
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|a, b| *a == *b);
+        let before = ranges.len();
+        for w in ts.windows(2) {
+            let (t0, t1) = (w[0], w[1]);
+            if t1 > t0 && self.covers(line.eval(0.5 * (t0 + t1))) {
+                ranges.push((t0, t1));
+            }
+        }
+        // Keep isolated corner/tangent contacts only when they touch an effective fill boundary.
+        for t in touch_ts {
+            if !ranges[before..].iter().any(|&(a, b)| t >= a && t <= b) && point_on_effective_boundary(self.rule, &self.segs, line.eval(t)) {
+                ranges.push((t, t));
+            }
+        }
+    }
+}
+
+/// Where along `line` the shapes of `area` cover it, as ranges of its parameter, ascending and apart
+/// from each other. A place where the line only touches the area is a range without a length.
+fn probed_ranges(area: &ClipArea<Vec<ProbedShape<'_>>>, line: Line) -> Vec<(f64, f64)> {
+    match area {
+        ClipArea::Shapes(shapes) => {
+            let mut ranges = vec![];
+            shapes.iter().for_each(|shape| shape.push_ranges(line, &mut ranges));
+            joined_ranges(ranges, 0.0)
+        }
+        ClipArea::Union(areas) => joined_ranges(areas.iter().flat_map(|area| probed_ranges(area, line)).collect(), 0.0),
+        ClipArea::Overlap(areas) => {
+            let Some((first, others)) = areas.split_first() else { return vec![] };
+            let mut shown = probed_ranges(first, line);
+            for area in others {
+                if shown.is_empty() {
+                    break;
+                }
+                shown = common_ranges(&shown, &probed_ranges(area, line), PARAM_TIE.min(1e-6 / line.p0.distance(line.p1)));
+            }
+            shown
+        }
+    }
+}
+
+/// Where the ranges `a` and `b`, each ascending and apart from each other, share a stretch or a point.
+/// Two that end no further apart than `tie`, by the rounding of the crossings, share the point there.
+fn common_ranges(a: &[(f64, f64)], b: &[(f64, f64)], tie: f64) -> Vec<(f64, f64)> {
+    let (mut i, mut j) = (0, 0);
+    let mut common = vec![];
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        let (from, to) = (x.0.max(y.0), x.1.min(y.1));
+        if from <= to + tie {
+            common.push((from.min(to), to));
+        }
+        if x.1 < y.1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    joined_ranges(common, 0.0)
+}
+
+/// Clips `probe_segs` to `area` (each shape closed as `fill_contains` fills it), returning `None` when
+/// no segment meets it.
+fn clip_probe_to_area(probe_segs: &[(Point, Point)], probe_bounds: Rect, area: &ClipArea) -> Option<Probe> {
+    let probed = area.borrowed().map(&mut |shapes| {
+        let near = shapes.iter().filter_map(|(path, rule)| ProbedShape::new(path, *rule, probe_bounds));
+        near.collect::<Vec<_>>()
+    });
+    if !probed.holds(&|shapes| !shapes.is_empty()) {
         return None;
     }
     let mut clipped: Vec<(Point, Point)> = Vec::new();
     for &(sa, sb) in probe_segs {
         if sa == sb {
-            let inside = prepared.iter().any(|(bp, rule, bb, segs)| {
-                bb.inflate(1e-6, 1e-6).contains(sa) && (fill_contains(bp, *rule, sa) || point_on_effective_boundary(*rule, segs, sa))
-            });
-            if inside {
+            if probed.holds(&|shapes| shapes.iter().any(|shape| shape.reach.contains(sa) && shape.covers(sa))) {
                 clipped.push((sa, sa));
             }
             continue;
         }
         let line = Line::new(sa, sb);
-        let mut intervals: Vec<(f64, f64)> = Vec::new();
-        for (bp, rule, bb, segs) in &prepared {
-            if cut_segment(sa, sb, bb.inflate(1e-6, 1e-6)).is_none() {
-                continue;
-            }
-            let mut ts: Vec<f64> = vec![0.0, 1.0];
-            let mut touch_ts: Vec<f64> = Vec::new();
-            for &seg in segs {
-                if cut_segment(sa, sb, seg.bounding_box().inflate(1e-6, 1e-6)).is_none() {
-                    continue;
-                }
-                for x in seg.intersect_line(line) {
-                    if (-1e-9..=1.0 + 1e-9).contains(&x.line_t) && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
-                        let t = x.line_t.clamp(0.0, 1.0);
-                        ts.push(t);
-                        touch_ts.push(t);
-                    }
-                }
-                for end_pt in [seg.start(), seg.end()] {
-                    let nr = line.nearest(end_pt, 1e-9);
-                    let end_tol = 1e-12 * end_pt.x.abs().max(end_pt.y.abs()).max(1.0);
-                    if nr.distance_sq <= end_tol * end_tol {
-                        let t = nr.t.clamp(0.0, 1.0);
-                        ts.push(t);
-                        touch_ts.push(t);
-                    }
-                }
-            }
-            ts.sort_by(f64::total_cmp);
-            ts.dedup_by(|a, b| *a == *b);
-            let before = intervals.len();
-            for w in ts.windows(2) {
-                let (t0, t1) = (w[0], w[1]);
-                if t1 <= t0 {
-                    continue;
-                }
-                let mid = line.eval(0.5 * (t0 + t1));
-                // Keep sub-segments inside the filled region or running along an effective fill
-                // boundary (not along canceled contours where no adjacent sector is filled).
-                if fill_contains(bp, *rule, mid) || point_on_effective_boundary(*rule, segs, mid) {
-                    intervals.push((t0, t1));
-                }
-            }
-            // Keep isolated corner/tangent contacts only when they touch an effective fill boundary.
-            for t in touch_ts {
-                if !intervals[before..].iter().any(|&(a, b)| t >= a && t <= b) && point_on_effective_boundary(*rule, segs, line.eval(t)) {
-                    intervals.push((t, t));
-                }
-            }
-        }
-        if intervals.is_empty() {
-            continue;
-        }
-        intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        let mut merged: Vec<(f64, f64)> = Vec::new();
-        for (t0, t1) in intervals {
-            if let Some(last) = merged.last_mut()
-                && t0 <= last.1
-            {
-                last.1 = last.1.max(t1);
-            } else {
-                merged.push((t0, t1));
-            }
-        }
-        for (t0, t1) in merged {
-            clipped.push((line.eval(t0), line.eval(t1)));
-        }
+        clipped.extend(probed_ranges(&probed, line).into_iter().map(|(t0, t1)| (line.eval(t0), line.eval(t1))));
     }
     let &(first_a, first_b) = clipped.first()?;
     let bounds = clipped.iter().skip(1).fold(Rect::from_points(first_a, first_b), |r, &(a, b)| r.union_pt(a).union_pt(b));
@@ -7190,11 +7262,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             // Other objects keep their frame, painted-item and instance-art selection rules.
             let anchor_touches = |path: &PathData| {
                 path.anchors().any(|(_, _, a)| {
-                    rect.contains(a.p)
-                        && parts
-                            .iter()
-                            .try_fold(Probe::Path { segs: Rc::from(vec![(a.p, a.p)]), bounds: *rect }, |p, part| probe_in_regions(part, &p))
-                            .is_some()
+                    rect.contains(a.p) && probe_in_areas(parts, Probe::Path { segs: Rc::from(vec![(a.p, a.p)]), bounds: *rect }).is_some()
                 })
             };
             let anchors_touch = match &n.kind {
@@ -7594,51 +7662,66 @@ fn probe_in_parent(parent: &Node, probe: &Probe, outline: bool) -> Option<Probe>
 /// The part of `probe` in which it can touch the art that `clip` clips (the clipping path of
 /// a clip group or of a layer with a clipping mask), or `None` when `probe` meets none of
 /// those regions: the region its live effects or its members' overlap give it ([`clip_region`]),
-/// else each of its plain parts ([`clip_plain_parts`]) in turn.
+/// else the area of its plain shapes ([`clip_plain_area`]).
 fn probe_in_clip(clip: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
     if let Some(region) = (!outline).then(|| clip_region(clip)).flatten() {
         return probe_in_regions(region.as_ref().as_slice(), probe);
     }
-    let parts = clip_plain_parts(clip);
-    if parts.is_empty() {
-        return None;
-    }
-    parts.iter().try_fold(probe.clone(), |probe, regions| probe_in_regions(regions, &probe))
+    probe_in_area(&Rc::new(clip_plain_area(clip)), probe)
 }
 
 /// The flattened edges of `bp` inside the rectangle and every clipping constraint.
-fn constrained_segments(bp: &BezPath, rect: Rect, parts: &[ProbeRegions]) -> Option<Probe> {
+fn constrained_segments(bp: &BezPath, rect: Rect, parts: &[Rc<ClipArea>]) -> Option<Probe> {
     let mut cut = BezPath::new();
     push_cut(&mut cut, bp, rect);
     let segs: Vec<_> = cut.segments().map(|s| (s.start(), s.end())).collect();
     if segs.is_empty() {
         return None;
     }
-    parts.iter().try_fold(Probe::Path { segs: Rc::from(segs), bounds: rect }, |p, part| probe_in_regions(part, &p))
+    probe_in_areas(parts, Probe::Path { segs: Rc::from(segs), bounds: rect })
+}
+
+/// The part of `probe` inside every one of `areas`, or `None` when it does not meet them.
+fn probe_in_areas(areas: &[Rc<ClipArea>], probe: Probe) -> Option<Probe> {
+    areas.iter().try_fold(probe, |probe, area| probe_in_area(area, &probe))
 }
 
 /// The part of `probe` inside `regions`, or `None` when it meets none of them.
 fn probe_in_regions(regions: &[(BezPath, FillRule)], probe: &Probe) -> Option<Probe> {
+    probe_in_area(&Rc::new(ClipArea::Shapes(regions.to_vec())), probe)
+}
+
+/// The part of `probe` inside `area`, or `None` when it does not meet it.
+fn probe_in_area(area: &Rc<ClipArea>, probe: &Probe) -> Option<Probe> {
     match probe {
         Probe::Rect(r) | Probe::ClippedRect { rect: r, .. } => {
-            // The edge of a region is its outline with each open subpath closed, as `fill_contains` fills it.
-            let meets = |(bp, rule): &(craft_geom::BezPath, craft_geom::FillRule)| {
-                let mut edge = craft_geom::PathData::from_bezpath(bp);
-                edge.subpaths.iter_mut().for_each(|sp| sp.closed = true);
-                fill_contains(bp, *rule, r.center()) || craft_geom::hit::intersects_rect(&edge, *r)
-            };
-            if !regions.iter().any(meets) {
-                return None;
-            }
-            let bounds = regions.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b))?;
+            let rect = rect_in_area(area, *r)?;
             let mut parts = match probe {
                 Probe::ClippedRect { parts, .. } => parts.clone(),
                 _ => Rc::new(vec![]),
             };
-            Rc::make_mut(&mut parts).push(Rc::new(regions.to_vec()));
-            Some(Probe::ClippedRect { rect: r.intersect(bounds), parts, boundary: Rc::new(OnceCell::new()) })
+            Rc::make_mut(&mut parts).push(area.clone());
+            Some(Probe::ClippedRect { rect, parts, boundary: Rc::new(OnceCell::new()) })
         }
-        Probe::Path { segs, bounds } => clip_probe_to_regions(segs, *bounds, regions),
+        Probe::Path { segs, bounds } => clip_probe_to_area(segs, *bounds, area),
+    }
+}
+
+/// The part of `r` in the box round `area`, or `None` when `r` does not meet the area. The members of an
+/// overlap are tested one after the other, so `r` can meet all of them where they do not overlap.
+fn rect_in_area(area: &ClipArea, r: Rect) -> Option<Rect> {
+    // The edge of a region is its outline with each open subpath closed, as `fill_contains` fills it.
+    let meets = |(bp, rule): &(BezPath, FillRule)| {
+        let mut edge = PathData::from_bezpath(bp);
+        edge.subpaths.iter_mut().for_each(|sp| sp.closed = true);
+        fill_contains(bp, *rule, r.center()) || craft_geom::hit::intersects_rect(&edge, r)
+    };
+    match area {
+        ClipArea::Shapes(shapes) if !shapes.iter().any(meets) => None,
+        ClipArea::Shapes(shapes) => shapes.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b)).map(|b| r.intersect(b)),
+        ClipArea::Union(areas) => areas.iter().filter_map(|area| rect_in_area(area, r)).reduce(|a, b| a.union(b)),
+        ClipArea::Overlap(areas) if areas.is_empty() => None,
+        ClipArea::Overlap(areas) => areas.iter().try_fold(r, |r, area| rect_in_area(area, r)),
     }
 }
 
