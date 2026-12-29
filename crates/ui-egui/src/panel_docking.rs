@@ -334,7 +334,8 @@ pub(crate) fn reconcile(ui: &mut UiState) {
 }
 
 /// [`reconcile`] for the layout of a workspace switched to or reset: a torn-off group that its toolbar does not have now
-/// goes back to hidden too ([`rail_gone`]). Returns the number of strips closed once plug-ins have loaded.
+/// goes back to hidden too ([`rail_gone`]). Returns how many open strips this call hid: 0 while plug-ins load, when
+/// [`check_switched_strips`] hides them later.
 pub(crate) fn reconcile_switched(app: &mut VectorcraftApp) -> usize {
     let loading = app.session.plugins_loading();
     reconcile_switched_with(app, loading)
@@ -348,9 +349,12 @@ fn reconcile_switched_with(app: &mut VectorcraftApp, loading: bool) -> usize {
         reconcile(&mut app.ui);
         return 0;
     }
-    let gone: Vec<String> = layout_of(&app.ui).panels().into_iter().filter(|panel| rail_gone(app, panel)).cloned().collect();
+    let ws = &app.ui.dock_workspace;
+    let mut gone: Vec<String> = ws.layout().panels().into_iter().filter(|panel| rail_gone(app, panel)).cloned().collect();
+    let closed_strips = gone.iter().filter(|panel| panel.starts_with("strip:")).count();
+    gone.extend(ws.hidden().iter().map(|(panel, _)| panel).filter(|panel| rail_gone(app, panel)).cloned());
     fit_layout(&mut app.ui.dock_workspace, |panel| registered(panel) && !gone.iter().any(|p| p == panel));
-    gone.iter().filter(|panel| panel.starts_with("strip:")).count()
+    closed_strips
 }
 
 /// Per frame, before the panels are drawn: once the plug-ins that loaded during a workspace switch are in, hides the
@@ -1157,7 +1161,7 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
     let ws = &app.ui.dock_workspace;
     let mut actions: Vec<Action<String>> = members
         .into_iter()
-        .filter(|member| registered(member) && ws.hidden().iter().any(|(id, _)| id == member))
+        .filter(|member| registered(member) && !rail_gone(app, member) && ws.hidden().iter().any(|(id, _)| id == member))
         .flat_map(|member| dock_actions(ws, &member))
         .collect();
     actions.push(Action::activate(panel.to_owned()));

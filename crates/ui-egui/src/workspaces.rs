@@ -1411,6 +1411,34 @@ mod tests {
         }
     }
 
+    /// Reset keeps a new toolbar and a copy of it hidden after a saved toolbar is deleted: neither takes its place.
+    #[test]
+    fn reset_keeps_a_new_toolbar_hidden_after_a_saved_toolbar_is_deleted() {
+        for saved_open in [true, false] {
+            let mut app = app();
+            app.run("window.toolbar.new", json!({"name": "A"})).unwrap();
+            let old_id = crate::custom_toolbars::find(&app.ui, "A").unwrap().id;
+            if !saved_open {
+                app.run("window.toolbar.custom", json!({"name": "A", "show": false})).unwrap();
+            }
+            save_as(&mut app.ui, "Drawing").unwrap();
+            app.run("window.toolbar.delete", json!({"name": "A"})).unwrap();
+            app.run("window.toolbar.new", json!({"name": "B"})).unwrap();
+            app.run("window.toolbar.duplicate", json!({"name": "B"})).unwrap();
+            for name in ["B", "B Copy"] {
+                app.run("window.toolbar.custom", json!({"name": name, "show": false})).unwrap();
+            }
+
+            reset(&mut app);
+
+            for name in ["B", "B Copy"] {
+                let bar = crate::custom_toolbars::find(&app.ui, name).unwrap();
+                assert_ne!(bar.id, old_id, "{name}, saved open: {saved_open}");
+                assert!(!crate::custom_toolbars::is_on(&app.ui, bar), "{name}, saved open: {saved_open}");
+            }
+        }
+    }
+
     /// The Tools panel's toolbar is the same in every workspace, so a group taken out of it in one workspace closes the
     /// strip torn off it in another; the strip of a group that is still there stays.
     #[test]

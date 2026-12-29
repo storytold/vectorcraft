@@ -1643,7 +1643,8 @@ destinations, and stale split paths return an error and leave the layout unchang
 `ui.docking` (a control method, read only) returns:
 
 - `layout`: the layout in use; `customized`: whether the workspace has a saved layout; `hidden`: the hidden panels
-  with a remembered place, without those the app has no content for, such as the panel of a deleted toolbar.
+  with a remembered place, without ids the app does not know, deleted toolbars and torn-off tool groups that their
+  toolbar no longer has.
 - `flyout`: the panel open as a flyout from an icon column; `focused`: the panel the user last clicked or pressed
   in; `autoCollapse`: flyouts close on a press outside them; `panelsShown`: false while Tab or a full screen mode
   hides the panels.
