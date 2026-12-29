@@ -5,10 +5,12 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
+use craft_geom::{Point, Rect};
+use vectorcraft_color::cms::{Cms, Intent, Model, PROCESS_PLATES, with_ink_table};
+use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Freeform, Gradient, GradientKind, GradientPaint, Paint};
 
 use crate::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeKind};
 
@@ -113,7 +115,7 @@ pub fn swatch_ink(swatch: &vectorcraft_color::Swatch) -> Option<Color> {
 pub type Link<'a> = Option<(&'a str, f32)>;
 
 /// An ink amount clamped to 0..1; an amount that is not a finite number prints no ink.
-fn ink_amount(v: f32) -> f32 {
+pub fn ink_amount(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
@@ -240,13 +242,112 @@ pub fn shown_gradient_in(doc: &Document, g: &Gradient, in_mask: bool) -> Option<
 /// One that is black ink alone at 100% stays plain black. Not for the art of an opacity mask, which is
 /// drawn in the colors themselves: its callers leave those as they are.
 pub fn shown_solid(doc: &Document, c: &Color) -> Color {
-    if doc.color_mode != ColorMode::Cmyk || matches!(c, Color::Cmyk { .. }) {
+    if doc.color_mode == ColorMode::Cmyk { shown_in_inks(c) } else { *c }
+}
+
+/// Color `c` as a CMYK document draws it ([`shown_solid`]).
+fn shown_in_inks(c: &Color) -> Color {
+    if matches!(c, Color::Cmyk { .. }) {
         return *c;
     }
-    match c.separated() {
+    shown_separation(c.separated())
+}
+
+/// A separation of black ink alone at 100% shows as plain black.
+fn shown_separation(inks: Color) -> Color {
+    match inks {
         Color::Cmyk { c, m, y, k } if c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 => Color::gray(1.0),
         inks => inks,
     }
+}
+
+/// Most cells along a side of a freeform gradient's image in which Lab colors are separated into inks
+/// one by one, as many as the canvas separates.
+const MAX_LAB_CELLS: u16 = 64;
+
+/// The straight RGBA pixels, `cols` across and `rows` down over `area`, of freeform gradient `f`
+/// painted on box `b`, a unit of which is `scale` points long on the page
+/// ([`Freeform::page_grid`]). The colors at the box's edge run on past it, as on the canvas.
+///
+/// Callers must pass `b` from [`vectorcraft_color::freeform::painted_box`], pass a finite `area`
+/// with positive sides, and limit `cols` and `rows`.
+///
+/// With `in_inks`, each color shows in the inks it separates into, as the canvas of a CMYK document
+/// draws art outside opacity masks. Points in different color models mix in inks; points that share a
+/// model mix in it first. Each pixel can have a color of its own, so the inks of RGB colors are read
+/// from a table. Past the edge of the field, the outer cells' inks mix. Lab colors, which the table
+/// does not hold, are separated in cells over `b`, at most [`MAX_LAB_CELLS`] a side, and their inks
+/// smoothed between those ([`smoothed_inks`]).
+pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, rows): (u16, u16), in_inks: bool) -> Vec<u8> {
+    let cells = f.page_grid(b, scale, in_inks);
+    let mut points = Cow::Borrowed(f);
+    if in_inks && f.shared_model().is_none() {
+        points.to_mut().points.iter_mut().for_each(|p| p.color = p.color.separated());
+    }
+    let field = points.model_field(spread_scale(b)).padded(b, cells);
+    if !in_inks {
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return field.display_grid(area, cols, rows).flat_map(|([red, green, blue], a)| [q(red), q(green), q(blue), q(a)]).collect();
+    }
+    if field.model() == Some(Model::Lab) {
+        // As many cells as the canvas has, or as the image has pixels along the box when it is finer.
+        let along = |n: u16, len: f64, side: f64| (f64::from(n) * side / len - 1e-6).ceil().clamp(1.0, f64::from(MAX_LAB_CELLS)) as u16;
+        let (across, down) = (cells.0.max(along(cols, area.width(), b.width())), cells.1.max(along(rows, area.height(), b.height())));
+        let (cw, ch) = (b.width() / f64::from(across), b.height() / f64::from(down));
+        return smoothed_inks(b, (across, down), area, (cols, rows), |column, row| {
+            let (c, a) = field.sample(Point::new(b.x0 + (column as f64 + 0.5) * cw, b.y0 + (row as f64 + 0.5) * ch));
+            (c.inks(), a)
+        });
+    }
+    if matches!(field.model(), Some(Model::Gray | Model::Rgb)) {
+        return with_ink_table(|| field.ink_grid(area, cols, rows).flat_map(|(c, a)| shown_separation(c).to_rgba8(a)).collect());
+    }
+    with_ink_table(|| field.grid(area, cols, rows).flat_map(|(c, a)| shown_in_inks(&c).to_rgba8(a)).collect())
+}
+
+/// The straight RGBA pixels, `cols` across and `rows` down over `area`, of an `across` × `down` grid
+/// over box `b`. Each pixel mixes the surrounding cells' inks by their opacity, with the outer
+/// cells running on past the box. `sample` reads a cell's inks and opacity on first use.
+fn smoothed_inks(
+    b: Rect,
+    (across, down): (u16, u16),
+    area: Rect,
+    (cols, rows): (u16, u16),
+    mut sample: impl FnMut(usize, usize) -> ([f32; 4], f32),
+) -> Vec<u8> {
+    // The two cells around the center of pixel `i` of `n`, and the share of the second.
+    let between = |i: u16, n: u16, (from, len): (f64, f64), (start, side): (f64, f64), cells: u16| {
+        let at = from + (f64::from(i) + 0.5) * len / f64::from(n);
+        let last = f64::from(cells.max(1) - 1);
+        let v = ((at - start) / side * f64::from(cells) - 0.5).clamp(0.0, last);
+        let first = v.floor();
+        (first as usize, (first + 1.0).min(last) as usize, (v - first) as f32)
+    };
+    let columns: Vec<_> = (0..cols).map(|x| between(x, cols, (area.x0, area.width()), (b.x0, b.width()), across)).collect();
+    let mut inks = vec![None; usize::from(across) * usize::from(down)];
+    let mut pixels = Vec::with_capacity(usize::from(cols) * usize::from(rows) * 4);
+    for y in 0..rows {
+        let (above, below, low) = between(y, rows, (area.y0, area.height()), (b.y0, b.height()), down);
+        for &(left, right, far) in &columns {
+            let (mut sum, mut opacity) = ([0.0; 4], 0.0);
+            for (row, column, share) in [
+                (above, left, (1.0 - low) * (1.0 - far)),
+                (above, right, (1.0 - low) * far),
+                (below, left, low * (1.0 - far)),
+                (below, right, low * far),
+            ] {
+                if share == 0.0 {
+                    continue;
+                }
+                let (cell, a) = *inks[row * usize::from(across) + column].get_or_insert_with(|| sample(column, row));
+                opacity += a * share;
+                sum.iter_mut().zip(cell).for_each(|(sum, ink)| *sum += ink * a * share);
+            }
+            let [c, m, y, k] = if opacity > 0.0 { sum.map(|ink| ink / opacity) } else { [0.0; 4] };
+            pixels.extend(Color::cmyk(c, m, y, k).to_rgba8(opacity));
+        }
+    }
+    pixels
 }
 
 /// Solid color `c` in 8-bit display RGB as `doc` shows it ([`shown_solid`]), for a file that holds
@@ -430,7 +531,7 @@ mod tests {
     use super::*;
     use crate::{NodeId, SymbolOverride};
     use craft_geom::Affine;
-    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind, GradientStop, Swatch, SwatchGroup};
+    use vectorcraft_color::{FreeformPoint, GradientStop, Swatch, SwatchGroup};
 
     /// A document with spot swatch `Gold` and process swatch `Teal`, before the default `Teal`.
     fn gold_doc() -> Document {
@@ -714,6 +815,116 @@ mod tests {
         }
         // Gray, which shows as #000000 whatever black the working RGB space has.
         assert_eq!(shown_solid(&cmyk, &Color::gray(1.0)), Color::gray(1.0));
+    }
+
+    /// The pixels of a freeform gradient show the inks of its colors with `in_inks`, where points in
+    /// different models also mix in inks, and the colors themselves without. An image of Lab points
+    /// with more pixels than the cells they are separated in keeps its size.
+    #[test]
+    fn the_pixels_of_a_freeform_gradient_show_in_its_inks() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        // The middle pixel of 101, halfway between a point of each color.
+        let middle = |colors: [Color; 2], in_inks| {
+            let points = [20.0, 80.0].into_iter().zip(colors).map(|(x, c)| FreeformPoint::new(Point::new(x, 50.0), c)).collect();
+            let f = Freeform { points, ..Default::default() };
+            let pixels = freeform_pixels(&f, b, 1.0, b, (101, 101), in_inks);
+            assert_eq!(pixels.len(), 101 * 101 * 4);
+            let at = (50 * 101 + 50) * 4;
+            [0, 1, 2, 3].map(|i| pixels[at + i])
+        };
+        let apart = |a: [u8; 4], b: [u8; 4]| a.into_iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        let (gray, blue, lab) = (Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0), Color::lab(50.0, 60.0, 40.0));
+        for (colors, own, inks) in [
+            ([gray; 2], gray, gray.separated()),
+            ([blue; 2], blue, blue.separated()),
+            ([lab; 2], lab, lab.separated()),
+            ([Color::gray(1.0); 2], Color::BLACK, Color::BLACK),
+        ] {
+            for (in_inks, want) in [(false, own), (true, inks)] {
+                let (got, want) = (middle(colors, in_inks), want.to_rgba8(1.0));
+                assert!(apart(got, want) <= 3, "{colors:?}, in inks {in_inks}: {got:?}, not {want:?}");
+            }
+        }
+        let [mut c, mut m, mut y, mut k] = gray.inks();
+        for (ink, other) in [&mut c, &mut m, &mut y, &mut k].into_iter().zip(blue.inks()) {
+            *ink = (*ink + other) / 2.0;
+        }
+        let (got, want) = (middle([gray, blue], true), Color::cmyk(c, m, y, k).to_rgba8(1.0));
+        assert!(apart(got, want) <= 3, "two models: {got:?}, not {want:?}");
+    }
+
+    #[test]
+    fn pixels_past_the_box_mix_the_inks_of_the_outer_cells() {
+        let b = Rect::new(8.0, 8.0, 48.0, 48.0);
+        let area = Rect::new(4.0, 27.5, 5.0, 28.5);
+        let pixel = |colors: [Color; 2]| {
+            // The pixel lies halfway between two cells on the left edge.
+            let points = [(27.375, 1.0), (28.625, 0.5)]
+                .into_iter()
+                .zip(colors)
+                .map(|((y, opacity), c)| FreeformPoint { opacity, spread: 0.0, ..FreeformPoint::new(Point::new(8.625, y), c) })
+                .collect();
+            freeform_pixels(&Freeform { points, ..Default::default() }, b, 1.0, area, (1, 1), true)
+        };
+        vectorcraft_color::cms::with_active(Arc::new(Cms::default()), || {
+            let colors = [Color::BLACK, Color::rgb(0.0, 0.0, 1.0)];
+            let [first, second] = with_ink_table(|| colors.map(|c| c.inks()));
+            let [c, m, y, k] = std::array::from_fn(|i| (first[i] * 0.5 + second[i] * 0.25) / 0.75);
+            assert_eq!(pixel(colors), Color::cmyk(c, m, y, k).to_rgba8(0.75));
+            assert_eq!(pixel([Color::gray(1.0); 2]), Color::gray(1.0).to_rgba8(0.75));
+        });
+    }
+
+    #[test]
+    fn a_corner_of_the_lab_grid_samples_only_its_four_cells() {
+        let b = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let area = Rect::new(0.5, 0.5, 1.5, 1.5);
+        for size in [1, 2] {
+            let mut sampled = Vec::new();
+            let pixels = smoothed_inks(b, (64, 64), area, (size, size), |column, row| {
+                sampled.push((column, row));
+                ([0.0; 4], 1.0)
+            });
+            assert_eq!(sampled, [(0, 0), (1, 0), (0, 1), (1, 1)]);
+            assert_eq!(pixels.len(), usize::from(size).pow(2) * 4);
+        }
+    }
+
+    #[test]
+    fn smoothing_inks_weights_the_cells_by_opacity() {
+        let b = Rect::new(0.0, 0.0, 2.0, 1.0);
+        let opaque = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let clear = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let cells = [(clear.inks(), 0.0), (opaque.inks(), 1.0)];
+        let pixels = smoothed_inks(b, (2, 1), b, (3, 1), |column, _| cells[column]);
+        let (pixels, rest) = pixels.as_chunks::<4>();
+        assert!(rest.is_empty());
+        assert_eq!(pixels.len(), 3);
+        assert_eq!(pixels[0][3], 0);
+        assert_eq!(pixels[1], opaque.to_rgba8(0.5));
+        assert_eq!(pixels[2], opaque.to_rgba8(1.0));
+    }
+
+    /// An image that reaches past the box of a gradient of Lab points has the pixels of the box as they
+    /// are without that, and the colors at the box's edge past it.
+    #[test]
+    fn the_cells_of_lab_points_stay_on_the_box_when_the_image_reaches_past_it() {
+        // A box of fewer cells than the most there can be, and one of more pixels than those.
+        for (side, px) in [(20.0, 20_u16), (100.0, 100)] {
+            let b = Rect::new(0.0, 0.0, side, side);
+            let points = [(0.4, 80.0), (0.6, 20.0)].map(|(x, l)| FreeformPoint::new(Point::new(x * side, side / 2.0), Color::lab(l, 0.0, 0.0)));
+            let f = Freeform { points: points.to_vec(), ..Default::default() };
+            let own = freeform_pixels(&f, b, 1.0, b, (px, px), true);
+            let wide = freeform_pixels(&f, b, 1.0, Rect::new(-3.0 * side, 0.0, side, side), (4 * px, px), true);
+            let row = usize::from(px) * 4;
+            assert_eq!((own.len(), wide.len()), (row * usize::from(px), 4 * row * usize::from(px)));
+            let close = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
+            for (own, wide) in own.chunks_exact(row).zip(wide.chunks_exact(4 * row)) {
+                assert!(close(own, &wide[3 * row..]), "side {side}: the box's pixels changed");
+                // The box's first pixel is no farther in than the center of its outer cell.
+                assert!(close(&wide[..4], &own[..4]), "side {side}: the edge's color changes past the box");
+            }
+        }
     }
 
     #[test]

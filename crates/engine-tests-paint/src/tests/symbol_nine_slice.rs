@@ -369,6 +369,36 @@ fn turned_gradient_panel() -> (Session, NodeId) {
     (s, id)
 }
 
+/// A gradient path with a symbol mapped onto its 3D effect stays one object across the guides, placed by
+/// the map of the center cell. When the effect draws no symbol, each of the nine cells holds a copy.
+#[test]
+fn a_path_with_a_mapped_symbol_is_placed_once_across_the_guides() {
+    for (symbol, opacity, copies) in [("Mark", 1.0, 1), ("Gone", 1.0, 9), ("Mark", 0.0, 9)] {
+        let gradient = vectorcraft_color::Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        let (mut s, _) = panel_symbol_filled(Some(gradient));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let panel = doc.symbols.iter_mut().find(|sym| sym.name == "Panel").unwrap();
+        let children = std::sync::Arc::make_mut(&mut panel.art).children_mut().unwrap();
+        let mark = std::sync::Arc::clone(&children[1]);
+        let frame = std::sync::Arc::make_mut(&mut children[0]);
+        frame.name = Some("Frame".into());
+        frame.appearance.fill_mut().unwrap().opacity = opacity;
+        frame.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "threeD.classicExtrude".into(),
+            params: json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "mapArt": [{"surface": 1, "symbol": symbol}]}),
+            visible: true,
+        });
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: mark });
+        s.execute("object.setBounds", &json!({"x": 50, "y": 50, "width": 200, "height": 150, "reference": 0})).unwrap();
+        let r = s.execute("symbol.breakLink", &json!({})).unwrap();
+        let mut frames = 0;
+        s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| {
+            frames += usize::from(n.name.as_deref() == Some("Frame") && n.path_data().is_some());
+        });
+        assert_eq!(frames, copies, "symbol {symbol}, fill opacity {opacity}");
+    }
+}
+
 /// The bounding box angles of the objects under the art that replaced an instance, and whether
 /// that art holds a clip group.
 fn expanded_angles(s: &Session, art: NodeId) -> (Vec<f64>, bool) {
