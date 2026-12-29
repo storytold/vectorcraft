@@ -882,17 +882,17 @@ impl<'a> CharacterOutlines<'a> {
         let mut outline = |child: &mut Arc<Node>| {
             if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
         };
-        let clip_id = clip.map(|clip| clip.id);
-        // What the clipping type paints takes no effects of an instance around it, also as separate art.
+        // What the clipping type paints takes no effects of an instance around it, also as separate art. The
+        // other parts are the members of the group.
         let outline_part = |part: &mut Arc<Node>| -> Result<()> {
-            let painted = Some(part.id) == clip_id;
+            let member = node.children().into_iter().flatten().any(|c| Arc::ptr_eq(c, part));
             outline(part)?;
-            if painted {
+            if !member {
                 effects::mark_clip_paint(Arc::make_mut(part));
             }
             Ok(())
         };
-        if clip_id.is_some()
+        if clip.is_some()
             && depth.remaining > 0
             && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), outline_part)?
         {
@@ -992,14 +992,16 @@ impl<'a> CharacterOutlines<'a> {
         marked: bool,
     ) -> Result<()> {
         let rows = effects::InstanceRowEffects::default();
-        self.outline_placed(node, placed, &groups(placed), depth, inline_depth, &rows)?;
+        let found = groups(placed);
+        self.outline_placed(node, placed, &found, depth, inline_depth, &rows)?;
         if marked {
             let found = groups(placed);
-            self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+            let marks = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
                 self.row_effects.evaluate_live_art(node, Arc::make_mut(placed), reserve, outline, &found)
             })?;
             // That art can hold type.
-            self.outline_placed(node, placed, &groups(placed), depth, inline_depth, &rows)?;
+            let found = groups(placed);
+            self.outline_placed(node, placed, &found, depth, inline_depth, &marks)?;
         }
         self.draw_members(node, placed, depth, marked)
     }

@@ -253,6 +253,31 @@ fn a_solid_member_keeps_its_path_whole_and_only_keeps_needed_fill_parts() {
     }
 }
 
+/// A group that a Transform effect copies with its shadow has its stroke once on each copy in a solid, and not
+/// on the group around the copies.
+#[test]
+fn the_copies_of_a_group_with_a_shadow_each_keep_its_stroke_in_a_solid() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    let member = Node::path(NodeId(7), square(), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let mut group = Node::group(NodeId(8), vec![Arc::new(member)]);
+    group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    group.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 200, "copies": 2}))];
+    let mut art = Node::group(NodeId(9), vec![Arc::new(group)]);
+    crate::group::members_before_plane(None, &mut art, false, true);
+
+    let (mut squares, mut strokes) = (0, 0);
+    art.walk(&mut |c| {
+        squares += usize::from(c.path_data().is_some());
+        strokes += usize::from(c.appearance.stroke().is_some());
+    });
+    assert_eq!((squares, strokes), (3, 3));
+    let copies = art.children().unwrap()[0].as_ref();
+    assert!(copies.appearance.stroke().is_none(), "the group around the copies has no stroke");
+}
+
 /// The pieces of a path whose fill holds the subpaths it paints count toward the budget of the art. A
 /// path without room for them stays whole, and its fill paints the same.
 #[test]

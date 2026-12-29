@@ -2417,8 +2417,8 @@ fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
 /// around it leave empty. When the compound shape has such an effect or a geometry effect of its own
 /// and a member with visible geometry, that group has the mark of an object's art
 /// ([`vectorcraft_doc::NodeExtras::drawn_object`]), and [`leaves`] gives a shape without area for it.
-/// Past the budget ([`compound_shape_area`]), its members take part as those of a group do, without the
-/// fills and strokes of the compound shape.
+/// Past the budget ([`compound_shape_area`]), the members of an operand take part as those of a group do,
+/// without the fills and strokes of the compound shape, and the shapes of a solid keep it as it is.
 fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let one_path = OPERAND_ART.get() || makes_solid_shapes() && n.appearance.items.iter().any(paints);
     if !one_path || !n.is_compound_shape() {
@@ -2431,7 +2431,10 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
         member_art(doc, c)
     };
     let (placed, nested, refusals) = (PlacedTotal::placed(), crate::bake::nested_counts(), generation_refusals());
-    let area = compound_shape_area(doc, n, Some(&hook));
+    // In a solid, members that the path operations refuse to combine have no area either.
+    let charges = RepeaterCharges::now();
+    let combined = combined_members(doc, n, Some(&hook), &SymbolNodes::default(), makes_solid_shapes());
+    let area = combined.inspect_err(|_| charges.take_back()).ok().map(|(area, _)| area);
     let mut m = n.clone();
     m.extras_mut().compound_shape = false;
     m.appearance.effects = effects;
@@ -2442,6 +2445,10 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
         // The members are drawn again, so what the refused area made of them does not count.
         PlacedTotal::restore(placed);
         crate::bake::restore_nested(nested);
+        if makes_solid_shapes() {
+            // The 3D effect refuses a compound shape whose members it can't combine.
+            return Some(n.clone());
+        }
         m.appearance.items.clear();
         return Some(evaluate_container(doc, &m).unwrap_or_else(|| {
             members_as_drawn(doc, &mut m);
@@ -4364,23 +4371,38 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
 /// on it, and their gradients follow the effects. Those of a clip group whose clipping type paints strokes
 /// stay on the clip group in it ([`crate::reshape::painted_clip_inner`]). `None` when `n` has no such effects.
 fn evaluate_for_solid(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    use crate::reshape::painted_clip_inner;
-
-    let own = painted_clip_inner(n).filter(|_| n.appearance.items.is_empty()).unwrap_or(n);
+    let mut own = n.clone();
+    crate::reshape::restore_clip_appearance(&mut own);
     keeping_refused(n, || {
         let (mut art, carry) = evaluate_container_carrying(doc, n, None, |_| false, false)?;
-        let inner = painted_clip_inner(&art).map(|inner| inner.id);
-        let painted = match inner {
-            Some(id) => art.children_mut()?.iter_mut().find(|c| c.clips() && c.id == id).map(Arc::make_mut)?,
-            None => &mut art,
-        };
-        painted.appearance.items.clone_from(&own.appearance.items);
-        painted.appearance.contents_index = own.appearance.contents_index;
-        if carry.moves(&painted.appearance) {
-            carry.apply(&mut painted.appearance);
+        if crate::reshape::copied_container_raster_at(&own).is_some() {
+            // Each copy is a group of its own with the raster effects, and has the fills and strokes.
+            for copy in art.children_mut().into_iter().flatten().filter(|c| is_container(c)) {
+                keep_solid_paint(Arc::make_mut(copy), &own, &carry);
+            }
+        } else {
+            keep_solid_paint(&mut art, &own, &carry);
         }
         Some(art)
     })
+}
+
+/// Give `art`, made by the effects of a group or layer, the fills and strokes of `own`, with their gradients
+/// where `carry` has them, unless it has kept them. They go on the clip group in it that
+/// [`crate::reshape::painted_clip_inner`] finds, if any.
+fn keep_solid_paint(art: &mut Node, own: &Node, carry: &crate::Carry) {
+    let inner = crate::reshape::painted_clip_inner(art).map(|inner| inner.id);
+    let at = inner.and_then(|id| art.children()?.iter().position(|c| c.clips() && c.id == id));
+    let painted = match at {
+        Some(at) => art.children_mut().and_then(|children| children.get_mut(at)).map(|c| &mut Arc::make_mut(c).appearance),
+        None => Some(&mut art.appearance),
+    };
+    let Some(painted) = painted.filter(|a| a.items.is_empty()) else { return };
+    painted.items.clone_from(&own.appearance.items);
+    painted.contents_index = own.appearance.contents_index;
+    if carry.moves(painted) {
+        carry.apply(painted);
+    }
 }
 
 /// The art that `evaluate` makes of group or layer `n`. A live object in `n` that the generation budget

@@ -646,6 +646,14 @@ pub struct InstanceRowEffects {
 }
 
 impl InstanceRowEffects {
+    /// No effects, for the art of symbol instance `n`. Transferring these evaluates the live objects in art and
+    /// marks what becomes of strokes, pattern tiles and the paint of clipping paths, so that effects added
+    /// later reach the same art.
+    pub fn none_for(n: &Node) -> Self {
+        let symbol = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.clone()) } else { None };
+        Self { symbol, ..Default::default() }
+    }
+
     /// Add the inherited effects to a piece of art produced during outlining. Without `doc`, no
     /// symbol instance in it takes them.
     pub(crate) fn apply_to_art(&self, doc: Option<&Document>, art: &mut Node) {
@@ -724,8 +732,8 @@ impl<'a> InstanceEffectTransfer<'a> {
     }
 
     /// Evaluate the live objects in `art`, the art of symbol instance `n`, as [`Self::transfer_instance`] does,
-    /// without adding effects. What becomes of strokes, pattern tiles and the paint of clipping paths is
-    /// marked, so the effects added later reach the same art. `None` when print refuses the art.
+    /// without adding effects ([`InstanceRowEffects::none_for`]), and give what to transfer to the inline graphics
+    /// in it. `None` when print refuses the art.
     pub fn evaluate_live_art(
         &self,
         n: &Node,
@@ -733,13 +741,12 @@ impl<'a> InstanceEffectTransfer<'a> {
         reserve: ReserveArtwork<'_>,
         outline: PrintOutliner<'_>,
         clip_groups: &HashSet<*const Node>,
-    ) -> Option<()> {
-        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return Some(()) };
-        let rows = InstanceRowEffects { symbol: Some(symbol.clone()), ..Default::default() };
+    ) -> Option<InstanceRowEffects> {
+        let rows = InstanceRowEffects::none_for(n);
         let mut transfer = self.print_transfer(reserve, outline);
         transfer.clip_groups = Some(clip_groups);
         let transfer = transfer.enter(art);
-        apply_rows(art, &rows, transfer).then_some(())
+        apply_rows(art, &rows, transfer).then_some(rows)
     }
 
     /// Transfer the containing instance's effects to its outlined inline artwork.

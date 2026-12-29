@@ -2138,12 +2138,17 @@ fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strok
 }
 
 fn check_the_effects_of_an_instance_on_a_plane() {
-    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
 
     let shadow = || vectorcraft_render::effects::new_effect("stylize.dropShadow", &json!({})).unwrap();
     let mut doc = Document::new(300.0, 100.0);
     let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
     let clip = stroked_type_clip(&mut doc, &magenta);
+    // As the steps of a blend are: every object in them has id 0.
+    let mut without_ids = clip.clone();
+    for c in without_ids.children_mut().unwrap() {
+        Arc::make_mut(c).id = NodeId(0);
+    }
     let keys = [text(&mut doc, false, &[]), text(&mut doc, false, &[])].map(Arc::new).into();
     let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
     let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
@@ -2152,7 +2157,7 @@ fn check_the_effects_of_an_instance_on_a_plane() {
     let rings = Node::group(doc.alloc_id(), vec![Arc::new(ring), Arc::new(inner)]);
     define(&mut doc, "Rings", rings);
     let nested = instance(&mut doc, "Nested", "Rings", Affine::IDENTITY);
-    for (name, member) in [("Clip", clip), ("Blend", blend), ("Nested", nested)] {
+    for (name, member) in [("Clip", clip), ("Clip without ids", without_ids), ("Blend", blend), ("Nested", nested)] {
         let mut doc = doc.clone();
         let glyph = text(&mut doc, true, &[]);
         let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(member)]);
@@ -2178,9 +2183,9 @@ fn check_the_effects_of_an_instance_on_a_plane() {
             }
         });
         match name {
-            "Clip" => {
-                assert!(!strokes.is_empty() && !strokes.contains(&true), "the stroke of the clipping type: {strokes:?}");
-                assert!(shadows(named(&doc.layers[0], "Clipped art").expect("the clipped art")));
+            "Clip" | "Clip without ids" => {
+                assert!(!strokes.is_empty() && !strokes.contains(&true), "{name}: the stroke of the clipping type: {strokes:?}");
+                assert!(shadows(named(&doc.layers[0], "Clipped art").expect("the clipped art")), "{name}");
             }
             "Blend" => assert!(live_type == 0 && outlines >= 4, "the type, the two keys and the step: {live_type} left, {outlines} outlines"),
             _ => assert_eq!(ringed.iter().filter(|r| **r).count(), 1, "{ringed:?}"),

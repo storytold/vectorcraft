@@ -2439,6 +2439,19 @@ fn a_solid_builds_from_the_effects_of_objects_that_paint_apart_as_one_shape() {
     }
 }
 
+/// The members of a compound shape with an effect, in an instance in perspective, can be too many to combine. A
+/// 3D effect around the instance refuses that shape, and does not build the members as separate solids.
+#[test]
+fn a_solid_refuses_a_compound_shape_in_perspective_that_cannot_be_combined() {
+    let overlapping: Vec<Node> = (0..200).map(|i| f64::from(i) * 0.25).map(|x| rect(0, x, 0.0, x + 100.0, 100.0, 0.0)).collect();
+    let shape = with(painted_compound_shape(overlapping), "path.offsetPath", json!({"offset": 10}));
+    let mut d = document();
+    let art = Node::group(NodeId(29), vec![Arc::new(shape)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Overlaps".into(), art: Arc::new(art) });
+    let err = source::resolve(Some(&d), &instances_on_planes("Overlaps", 1), "Extrude & Bevel").map(|_| ()).unwrap_err();
+    assert!(err.contains("too complex to combine"), "{err}");
+}
+
 /// The clipping path grows before projection when a member inside it has geometry effects on its fill.
 #[test]
 fn a_solid_builds_from_a_clipping_path_reshaped_before_the_plane() {
