@@ -688,6 +688,13 @@ fn create_outlines_keeps_type_whose_outlines_would_change_the_faces() {
     both_sides.appearance.set_contents_at(1);
     stays_for_the_faces(&mut in_3d_group(both_sides, "threeD.extrude"), COMMAND, json!({}), "paint on both sides");
 
+    // The faces leave out the graphics in type, and the outlines have an instance for each.
+    let mut with_graphic = type_of_two_runs(100, red);
+    let NodeKind::Text(t) = &mut with_graphic.kind else { panic!("type") };
+    let style = t.runs[0].style.clone();
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Dot"), style));
+    stays_for_the_faces(&mut in_3d_group(with_graphic, "threeD.rotate"), COMMAND, json!({}), "a graphic in the type");
+
     let mut s = in_3d_group(type_of_two_runs(100, red), "threeD.rotate");
     let reply = run(&mut s, COMMAND, json!({}));
     assert!(reply["warning"].is_null() && reply["leftLive"].is_null(), "{reply}");

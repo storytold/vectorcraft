@@ -8868,3 +8868,30 @@ fn copies_in_omitted_instances_leave_room_for_visible_instances() {
     let visible = out.node(NodeId(902)).unwrap();
     assert!(matches!(visible.kind, NodeKind::Group { .. }), "the visible instance fits");
 }
+
+/// The outlines of type have the art of its inline graphics, which the faces of a 3D effect leave out, and that of
+/// its color glyphs, which the faces draw in one paint.
+#[test]
+fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let style = CharStyle { font_family: colr_family(false).into(), font_style: "Regular".into(), size: 40.0, ..CharStyle::default() };
+    let of = |runs: Vec<TextRun>| {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "", style.clone());
+        t.runs = runs;
+        Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+    };
+    let letters = || TextRun::new("I", style.clone());
+    let graphic = || TextRun::inline(InlineArt::new("Dot"), style.clone());
+    let color = TextRun::new(COLOUR_CHAR.to_string(), style.clone());
+    let cases = [
+        ("letters", vec![letters()], false),
+        ("letters and a graphic", vec![letters(), graphic()], true),
+        ("a graphic", vec![graphic()], true),
+        ("a color glyph", vec![color], true),
+    ];
+    for (what, runs, more) in cases {
+        assert_eq!(paints_type_in_more_than_one_look(&of(runs)), more, "{what}");
+    }
+}

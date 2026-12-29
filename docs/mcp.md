@@ -12850,14 +12850,15 @@ Outline Stroke and plug-in effects on a group, symbol instance or live object re
 effect on an object around it builds the faces. Those faces leave out the own fills and strokes of a group or layer and, on
 any object, the raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone and 3D
 effects, the effects of its fills and strokes, and the art of its brushes. They draw all characters of type in its own fills
-and strokes, or else in those of its first painted characters. Expand Appearance leaves an object with any of these, and
-type that it would outline in more than one fill or stroke, as it is, with a warning, or an error when nothing else expands,
+and strokes, or else in those of its first painted characters, and leave out its inline graphics. Expand Appearance leaves an
+object with any of these, and type that it would outline in more than one fill or stroke or that has inline graphics or color
+glyphs, as it is, with a warning, or an error when nothing else expands,
 because its expanded art would make other faces or an image, from which a 3D effect builds nothing. It also leaves an object
 that would become a separate object for each of two or more fills and strokes, when the 3D effect is not Rotate or Rotate
 (Classic): the other 3D effects leave out the lower fills of a path (Revolve draws one fill or stroke of it) and draw the
 walls of its fill under its strokes, and separate objects each get a solid of their own. `object.expand` leaves the same
 objects, with everything in them, for the same reasons. In a group with any 3D effect it also leaves the brushed strokes of a
-path, and type without effects whose outlines would have other fills or strokes than the faces draw. When the 3D effect is not
+path, and type without effects whose outlines would have other fills, strokes or graphics than the faces draw. When the 3D effect is not
 Rotate or Rotate (Classic), it also leaves type with fills or strokes of its own both below and above its characters, and the
 gradient fills, pattern fills and strokes of a path that paints with more than one fill or stroke.
 `type.createOutlines` leaves the same type, and `object.path.outlineStroke` the same strokes: `leftLive` lists the IDs of

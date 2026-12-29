@@ -2943,9 +2943,13 @@ fn splits_solids(doc: &Document, n: &Node, made: MadeArt) -> bool {
 
 /// Would outlining type `n` give the surrounding 3D effect different paints? Its faces use the type's
 /// own paints or those of the first painted outline ([`crate::solids::solid_paints`]). The outlines keep
-/// each character's paints, with a separate filled path for a stroke under uneven scaling.
+/// each character's paints, with a separate filled path for a stroke under uneven scaling, and have the art of
+/// inline graphics and color glyphs. The faces leave out the graphics and draw color glyphs in one paint.
 pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
+    if t.runs.iter().any(|run| run.inline.is_some()) {
+        return true;
+    }
     let own = n.appearance.items.iter().any(paints);
     let mut looks = t.runs.iter().filter(|run| run.inline.is_none() && !run.text.trim().is_empty()).filter_map(|run| {
         let stroke = run.style.has_stroke().then_some((&run.style.stroke, run.style.stroke_width));
@@ -2953,6 +2957,9 @@ pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     });
     let Some(first) = looks.next() else { return false };
     if own || looks.any(|look| look != first) {
+        return true;
+    }
+    if vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().any(|g| g.colour.is_some()) {
         return true;
     }
     if first.1.is_none() || crate::reshape::is_similarity(t.xf) {
