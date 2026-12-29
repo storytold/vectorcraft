@@ -16151,9 +16151,10 @@ hasn't; the other colors are kept without it. Where two spot inks mix, each ink 
 multiplies over the lower one: the inks stay on their plates and show printed over each other, as the gradient does. With
 translucent stops these parts share an opacity mask, and so does a mesh of a spot ink. A solid shape between a spot ink and process colors is filled with a
 gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. Where links are kept like this, the shapes of a gradient that overprints lie side by side, and a shape
-without ink is a gradient of 0% of a swatch, so the inks below print and Expand leaves it alone. The shapes of other gradients still overlap. A mesh point can't
+without ink is a gradient of 0% of a swatch, so the inks below print and Expand leaves it alone. The shapes of other gradients still overlap. Where two inks mix over
+one of the same inks, the upper part adds its ink to that below, where the gradient replaces it. A mesh point can't
 hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
-look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of a Lab ink that fades. Spot colors in a freeform gradient, in a gradient mixed around the hue
+look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of an ink that fades on screen in other colors, such as a Lab ink. Spot colors in a freeform gradient, in a gradient mixed around the hue
 wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes
 the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. PDF/X-1a and EPS files flatten the
 multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also

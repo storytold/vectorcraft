@@ -46,7 +46,8 @@ pub struct InkLayers {
     /// opacity mask, unless it is opaque.
     pub opacity: Option<Gradient>,
     /// Whether some colors look different than in the gradient: process colors with a spot ink in the
-    /// layer above, and the tints of a Perceptual gradient and of a Lab ink that fades.
+    /// layer above, and the tints of a Perceptual gradient and of an ink that fades on screen
+    /// in other colors, such as one defined in Lab.
     pub shifted: bool,
 }
 
@@ -148,8 +149,7 @@ fn mixes_inks(g: &Gradient) -> bool {
 /// The stops of `g` and those its midpoints and its method add, as mixes of the inks `names`; `None`
 /// for a curve of too many stops. The colors are CMYK in a CMYK document that has others in `g`.
 fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent) -> Option<Vec<Mix>> {
-    // The gradient as the ink planes of a CMYK document draw it, when its stops don't mix that way as they are.
-    let planes = if d.color_mode == ColorMode::Cmyk { g.in_inks(|c| cms.to_cmyk(c, intent)) } else { None };
+    let planes = on_planes(d, g, cms);
     let shown = |c: &Color| if planes.is_some() { cms.convert(c, Model::Cmyk, intent) } else { *c };
     let drawn = planes.as_ref().unwrap_or(g).sampler_keep_model();
     let own = |s: &GradientStop| -> Mix {
@@ -304,15 +304,36 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
-    // The gradient mixes a Lab ink with white or a lighter tint on screen, and a tint is a mix in Lab.
-    let lab = |s: &GradientStop| s.swatch.as_ref().is_some_and(|n| matches!(spot_color(d, n), Some(Color::Lab { .. })));
-    let fades =
-        |a: &GradientStop, b: &GradientStop| lab(a) && if b.swatch == a.swatch { b.tint != a.tint } else { b.swatch.is_none() && is_white(&b.color) };
-    let lab_fades = g.stops.windows(2).any(|w| w[0].offset < w[1].offset && (fades(&w[0], &w[1]) || fades(&w[1], &w[0])));
+    let fades = g.stops.windows(2).any(|w| w[0].offset < w[1].offset && (fades_apart(d, &cms, &w[0], &w[1]) || fades_apart(d, &cms, &w[1], &w[0])));
     let shifted = (links_to_plate(d, g) && !g.method.is_classic())
-        || lab_fades
+        || fades
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
     Some(InkLayers { layers: (0..count).map(layer).collect(), opacity, shifted })
+}
+
+/// Does the ink of stop `a` ([`has_plate`]) fade to a lighter tint or white at `b` in other colors than its
+/// tints? The canvas mixes the two ends on screen or as ink planes, and a tint is a mix in the model of
+/// the ink, such as Lab.
+fn fades_apart(d: &Document, cms: &Cms, a: &GradientStop, b: &GradientStop) -> bool {
+    let Some(name) = a.swatch.as_deref().filter(|name| has_plate(d, name)) else { return false };
+    let end = match b.swatch.as_deref() {
+        Some(other) if other == name => b.tint,
+        None if is_white(&b.color) => 0.0,
+        _ => return false,
+    };
+    if end == a.tint || a.plates.is_some() || b.plates.is_some() {
+        return false;
+    }
+    let ends = [(0.0, a), (1.0, b)].map(|(offset, s)| GradientStop::new(offset, s.color)).to_vec();
+    let pair = Gradient::new(GradientKind::Linear, ends);
+    let shown = on_planes(d, &pair, cms).as_ref().unwrap_or(&pair).sample_keep_model(0.5).0;
+    let tint = d.tint_paint(name, (a.tint + end) / 2.0).and_then(|p| p.color());
+    tint.is_some_and(|tint| !same_color(d, &tint, &shown, 3.0))
+}
+
+/// `g` as the ink planes of a CMYK document draw it, when its stops don't mix that way as they are.
+fn on_planes(d: &Document, g: &Gradient, cms: &Cms) -> Option<Gradient> {
+    if d.color_mode == ColorMode::Cmyk { g.in_inks(|c| cms.to_cmyk(c, cms.settings().intent)) } else { None }
 }
 
 /// `g` with `stops`, which mix evenly.
@@ -339,11 +360,11 @@ pub fn prints_both(s: &GradientStop) -> bool {
 /// for a process color whose tint is another color than `shown`, which is then kept without the link.
 fn linked_paint(d: &Document, name: &str, tint: f32, shown: &Color) -> Option<Paint> {
     let paint = d.tint_paint(name, tint).filter(|_| tint > NO_INK)?;
-    (has_plate(d, name) || same_color(d, &paint.color()?, shown)).then_some(paint)
+    (has_plate(d, name) || same_color(d, &paint.color()?, shown, 1.0)).then_some(paint)
 }
 
-/// Do `a` and `b` show as one color in `d`, within a color level?
-fn same_color(d: &Document, a: &Color, b: &Color) -> bool {
+/// Do `a` and `b` show as one color in `d`, within `levels` color levels?
+fn same_color(d: &Document, a: &Color, b: &Color, levels: f32) -> bool {
     let parts = |c: &Color| match *c {
         Color::Rgb { r, g, b } => [r, g, b, 0.0],
         Color::Cmyk { c, m, y, k } => [c, m, y, k],
@@ -363,7 +384,7 @@ fn same_color(d: &Document, a: &Color, b: &Color) -> bool {
         };
         (rgb(a), rgb(b))
     };
-    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1.0 / 255.0)
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= levels / 255.0)
 }
 
 /// The color of `s` ([`Gradient::stop_at`] of a layer) as a fill: a tint of its swatch
@@ -386,8 +407,9 @@ pub fn unprinted_paint(d: &Document, g: &Gradient, s: &GradientStop) -> Option<P
         return None;
     }
     let name = spot_names(d, g).into_iter().next().or_else(|| g.stops.iter().find_map(|s| s.swatch.clone()))?;
-    let color = d.tint_paint(&name, 0.0)?.color()?;
-    let stops = [0.0, 1.0].map(|offset| GradientStop { swatch: Some(name.clone()), tint: 0.0, ..GradientStop::new(offset, color) }).to_vec();
+    // White in CMYK: PDF export knocks out a gradient that is white in RGB.
+    let white = |offset| GradientStop::new(offset, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let stops = [0.0, 1.0].map(|offset| GradientStop { swatch: Some(name.clone()), tint: 0.0, ..white(offset) }).to_vec();
     Some(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))))
 }
 
@@ -396,7 +418,7 @@ pub fn unprinted_paint(d: &Document, g: &Gradient, s: &GradientStop) -> Option<P
 pub fn is_flat_mix(g: &Gradient) -> bool {
     let first = g.stops.first();
     g.kind != GradientKind::Freeform
-        && first.is_some_and(|s| prints_both(s) || (s.swatch.is_some() && s.tint <= NO_INK))
+        && first.is_some_and(|s| prints_both(s) || (s.swatch.is_some() && s.tint <= NO_INK && s.plates.is_none()))
         && g.stops.iter().all(|s| first.is_some_and(|f| GradientStop { offset: s.offset, midpoint: s.midpoint, ..f.clone() } == *s))
 }
 

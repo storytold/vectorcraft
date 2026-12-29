@@ -968,8 +968,11 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
         (json!({"kind": "radial", "stops": red_to(process.clone())}), "mesh", "look a little different"),
         (json!({"stops": red_to(process.clone())}), "along", "look a little different"),
         (json!({"method": "perceptual", "stops": red_to(json!({"offset": 1, "color": "#ffffff"}))}), "objects", "look a little different"),
+        // On screen, CMYK tints of an ink with black aren't straight mixes of its color and white.
+        (json!({"stops": [{"offset": 0, "swatch": "Dark Ink"}, {"offset": 1, "color": "#ffffff"}]}), "objects", "look a little different"),
     ] {
         let mut s = two_inks("rgb");
+        run(&mut s, "swatch.new", json!({"name": "Dark Ink", "color": {"c": 80, "m": 20, "y": 90, "k": 30}, "spot": true}));
         square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
         if to == "along" {
             run(&mut s, "paint.setStroke", json!({"gradient": gradient}));
@@ -1007,6 +1010,7 @@ fn an_expanded_gradient_of_a_process_swatch_keeps_its_colors() {
     let moved = json!([{"offset": 0, "swatch": "Lab Leaf", "midpoint": 30}, {"offset": 1, "color": "#ffffff"}]);
     let gradients = [
         json!({"stops": stops("Leaf"), "method": "perceptual"}),
+        json!({"stops": stops("Lab Leaf"), "method": "perceptual"}),
         json!({"stops": stops("Leaf")}),
         json!({"stops": stops("Lab Leaf")}),
         json!({"stops": moved}),
