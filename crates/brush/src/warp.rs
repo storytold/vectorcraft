@@ -1622,6 +1622,7 @@ fn outline_profile_art(
                 plate_source: st.plate_source.clone(),
                 source_inks: st.source_inks.clone(),
                 mesh_inks: None,
+                mesh_source: None,
                 opacity: st.opacity,
                 blend: st.blend,
                 visible: st.visible,

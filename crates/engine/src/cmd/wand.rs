@@ -238,7 +238,7 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|i| inside.as_ref().is_none_or(|set| set.contains(i)))
         .filter(|i| st.doc.node(*i).is_some_and(|n| w.matches(&reference, n, mode)))
         .collect();
-    let change = super::text_param(p, "mode", "select.magicWand")?.unwrap_or("set");
+    let change = super::recorded_text(p, "mode", "select.magicWand")?.unwrap_or("set");
     if change == "subtract" {
         hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
     }
