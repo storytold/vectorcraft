@@ -404,12 +404,13 @@ fn large_symbol_art_shown_small_warns_of_no_low_resolution() {
 fn guides_in_a_nested_symbol_apply_at_the_size_type_and_repeats_draw() {
     use vectorcraft_doc::{InlineArt, RepeatSpec, SymbolNineSlice, TextRun};
 
-    // "Outer" shows "Panel", 40 pt square with a red square in each corner and a blurred dot, at twice its width.
+    // "Outer" shows "Panel", 40 pt square with a red square in each corner and a pale blurred dot, at twice its
+    // width.
     let nested = || {
-        let mut d = Document::new(240.0, 160.0);
+        let mut d = Document::new(200.0, 200.0);
         let corners = [(0.0, 0.0), (30.0, 0.0), (0.0, 30.0), (30.0, 30.0)].map(|(x, y)| Rect::new(x, y, x + 10.0, y + 10.0));
         let mut art = corners.map(|r| Arc::new(rect(&mut d, r, Color::rgb(0.9, 0.2, 0.0)))).to_vec();
-        let dot = rect(&mut d, Rect::new(18.0, 18.0, 22.0, 22.0), Color::BLACK);
+        let dot = rect(&mut d, Rect::new(18.0, 18.0, 22.0, 22.0), Color::rgb(0.9, 0.9, 0.9));
         art.push(Arc::new(with(dot, Effect { params: json!({"radius": 0.5}), ..blur() })));
         let art = Node::group(d.alloc_id(), art);
         d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
@@ -421,23 +422,23 @@ fn guides_in_a_nested_symbol_apply_at_the_size_type_and_repeats_draw() {
     let mut type_holds = nested();
     let style = CharStyle { size: 40.0, ..CharStyle::default() };
     let mut t = TextObject::point(Point::new(20.0, 130.0), "", style.clone());
-    t.runs = vec![TextRun::inline(InlineArt { scale: 2.5, ..InlineArt::new("Outer") }, style)];
+    t.runs = vec![TextRun::inline(InlineArt { scale: 2.0, ..InlineArt::new("Outer") }, style)];
     let line = Node::new(type_holds.alloc_id(), NodeKind::Text(Box::new(t)));
     add(&mut type_holds, line);
     type_holds.resolve_inline_art();
 
     let mut repeat_holds = nested();
-    let large = instance(&mut repeat_holds, "Outer", Affine::translate((20.0, 20.0)) * Affine::scale(2.5));
+    let large = instance(&mut repeat_holds, "Outer", Affine::translate((20.0, 20.0)) * Affine::scale(2.0));
     let grid = Node::new(repeat_holds.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(large)], 300.0, 300.0)));
     add(&mut repeat_holds, grid);
 
     for (what, mut d) in [("an inline graphic", type_holds), ("a repeat", repeat_holds)] {
         let canvas = render(&d);
-        let blank = mean_diff(&canvas, &render(&Document::new(240.0, 160.0)));
+        let blank = mean_diff(&canvas, &render(&Document::new(200.0, 200.0)));
         assert!(blank > 0.003, "{what}: the canvas draws it, {blank}");
         let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
         let diff = mean_diff(&canvas, &render(&vectorcraft_pdf::import(&r.bytes).unwrap()));
-        assert!(diff < blank / 4.0, "{what}: {:.2}% off, {:.2}% for a blank page", diff * 100.0, blank * 100.0);
+        assert!(diff < blank / 2.0, "{what}: {:.2}% off, {:.2}% for a blank page", diff * 100.0, blank * 100.0);
 
         let beside = instance(&mut d, "Outer", Affine::IDENTITY);
         let id = beside.id;

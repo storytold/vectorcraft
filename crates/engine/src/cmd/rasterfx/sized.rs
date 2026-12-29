@@ -52,7 +52,8 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
         return None;
     }
     let anchored = symbols_with(doc, &holds_anchored_paint);
-    let rescaled = rescaled_with_guides(doc);
+    let holds_guides = symbols_with(doc, &|n| shows_guides(doc, n));
+    let rescaled = rescaled_with_guides(doc, &holds_guides);
     let (left, anchors_left) = room();
     // Type can still show a deleted symbol inline, which draws nothing: no new symbol takes its name.
     let placed = placed_symbols(doc, vec![]);
@@ -93,7 +94,8 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     let mut definitions = vec![];
     for (i, s) in doc.symbols.iter().enumerate().filter(|(_, s)| drawn.contains(&s.name) || in_placed_document(&s.name)) {
         sizing.within.push(s.name.clone());
-        sizing.keeps_sliced = sizing.rescaled.contains(&s.name);
+        // An instance that there was no room for scales the art as well.
+        sizing.keeps_sliced = sizing.rescaled.contains(&s.name) || (sizing.cut && holds_guides.contains(&s.name));
         if let Some(art) = all(&mut sizing, std::slice::from_ref(&s.art)).and_then(|art| art.into_iter().next()) {
             definitions.push((i, art));
         }
@@ -113,22 +115,29 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     changed.then_some(sizing.out)
 }
 
-/// The symbols of `doc` that something other than an instance on a layer or in a group draws, at any
-/// depth, and whose art shows an instance of a symbol with 9-slice guides: an inline graphic, a blend,
-/// a repeat, an envelope, a graphic on a 3D object, a graph design, a brush or a graphic style. These
-/// scale the art as a whole, and the guides apply at the size that gives.
-fn rescaled_with_guides(doc: &Document) -> HashSet<String> {
-    fn holds_sliced(doc: &Document, n: &Node) -> bool {
-        let mut held = false;
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-            held |= matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if doc.symbol_nine_slice(symbol).is_some());
-        });
-        held
-    }
+/// Whether `n` shows an instance of a symbol of `doc` with 9-slice guides.
+fn shows_guides(doc: &Document, n: &Node) -> bool {
+    let mut shown = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        shown = shown || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if doc.symbol_nine_slice(symbol).is_some());
+    });
+    shown
+}
+
+/// Those of `holds_guides`, the symbols of `doc` whose art shows 9-slice guides at any depth, that are
+/// drawn at another scale than their art's by something other than an instance that gets art at its
+/// size: an inline graphic, a blend, a repeat, an envelope, a graphic on a 3D object, a graph design, a
+/// brush, a graphic style or an instance that [`keeps_symbol`]. The guides apply at the size that gives.
+fn rescaled_with_guides(doc: &Document, holds_guides: &HashSet<String>) -> HashSet<String> {
     /// The symbols that something in `n` other than the instances [`Sizing::node`] goes through draws.
     fn drawn_otherwise(n: &Node, names: &mut Vec<String>) {
         if !is_container(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return art_symbols(n, names);
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && keeps_symbol(n)
+        {
+            names.push(symbol.clone());
         }
         names.extend(vectorcraft_render::effects::graphic_symbols(n));
         if let Some(m) = &n.extras().mask {
@@ -136,9 +145,8 @@ fn rescaled_with_guides(doc: &Document) -> HashSet<String> {
         }
         n.children().into_iter().flatten().for_each(|c| drawn_otherwise(c, names));
     }
-    let sliced = symbols_with(doc, &|n| holds_sliced(doc, n));
-    if sliced.is_empty() {
-        return sliced;
+    if holds_guides.is_empty() {
+        return HashSet::new();
     }
     let mut names = vec![];
     let patterns = doc.patterns.iter().flat_map(|p| &p.art);
@@ -149,7 +157,13 @@ fn rescaled_with_guides(doc: &Document) -> HashSet<String> {
     rest.patterns.clear();
     rest.pattern_edit = None;
     let drawn = placed_symbols(&rest, names);
-    sliced.into_iter().filter(|name| drawn.contains(name)).collect()
+    holds_guides.iter().filter(|name| drawn.contains(*name)).cloned().collect()
+}
+
+/// Whether instance `n` draws its symbol's own art at any size: its fill or stroke passes effects to the
+/// art, which baking places, or a placed document holds it.
+fn keeps_symbol(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().mounted_source_xf.is_some()
 }
 
 /// The anchors of the paths in `n`, those in its opacity masks included, and the points of its meshes.
@@ -307,8 +321,7 @@ impl Sizing {
     /// scale gets art of its own, with the instances in it at their size.
     fn instance(&mut self, n: &Node) -> Option<Node> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-        let passes_effects = n.appearance.items.iter().any(|i| !i.effects().is_empty());
-        if !self.imaged.contains(symbol) || self.within.contains(symbol) || passes_effects || n.extras().mounted_source_xf.is_some() {
+        if !self.imaged.contains(symbol) || self.within.contains(symbol) || keeps_symbol(n) {
             return None;
         }
         let e = n.extras();
