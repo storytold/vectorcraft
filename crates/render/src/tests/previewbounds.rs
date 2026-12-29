@@ -1064,7 +1064,7 @@ fn an_image_holds_the_shadows_of_scatter_brush_art() {
         let mut d = doc();
         let mut art = square(&mut d, -5.0, -5.0, 10.0);
         if outline {
-            art.appearance = Appearance::basic(black(), black(), 2.0);
+            art.appearance = Appearance::basic(black(), black(), 2.0).into();
             art.appearance.effects.push(effect("path.outlineStroke", json!({"onArt": true})));
         }
         art.appearance.effects.push(shadow(0.0, 60.0));
