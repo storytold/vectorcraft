@@ -50,12 +50,17 @@ mod members;
 mod placed_rasters;
 mod report;
 mod shadow_cache;
+mod sized;
 #[cfg(test)]
 mod spots_tests;
 pub(super) use lost::{LostImages, any_undecodable};
 pub(crate) use members::members_lose_blend;
 use report::FlattenReport;
+#[cfg(test)]
+pub(crate) use report::UNSIZED_SYMBOLS;
 use shadow_cache::ShadowCache;
+#[cfg(test)]
+pub(crate) use sized::ROOM as SIZED_ROOM;
 pub(super) use vectorcraft_flatten::inks::InkPixels;
 use vectorcraft_flatten::{inks, spots};
 
@@ -1679,13 +1684,14 @@ pub(super) fn splits_items(n: &Node) -> bool {
         && items.iter().filter(|i| effects::paints(i)).any(|i| !effects::raster_effects(i.effects()).is_empty())
 }
 
-/// Symbol instance `n` as a group of its symbol's art (placed, and tinted as the instance tints
-/// it) with the instance's appearance and transparency, which PDF export draws the same: the
-/// instance alone has no size to render its effects' image over. `None` for other objects.
-fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
+/// Symbol instance `n` as a group of its symbol's art (placed, through its 9-slice guides when it
+/// has them, clipped to their cells with `clips`, and tinted as the instance tints it) with the
+/// instance's appearance and transparency, which PDF export draws the same: the instance alone has
+/// no size to render its effects' image over. `None` for other objects.
+fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    let mut art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
-    art.transform(*xf, false);
+    let art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
+    let art = if clips { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
     let mut g = n.clone();
     g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
@@ -1986,7 +1992,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         return Some(m);
     }
-    if let Some(g) = placed_symbol(out, n) {
+    if let Some(g) = placed_symbol(out, n, report.clips) {
         return Some(report.in_instance(n.id, |report| walk(out, &g, report)).unwrap_or(g));
     }
     let below = below_only(n);
@@ -2573,8 +2579,17 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
 /// [`flatten_raster_effects_noting`] for a file that holds RGB images alone: those of a CMYK document
 /// hold screen colors with their transparency.
 pub(super) fn flatten_raster_effects_in_rgb(doc: &Document) -> (Option<Document>, LostImages) {
+    flatten_in_rgb(doc, true)
+}
+
+/// [`flatten_raster_effects_in_rgb`] for a writer that can't clip art, such as WMF's.
+pub(super) fn flatten_raster_effects_in_rgb_unclipped(doc: &Document) -> (Option<Document>, LostImages) {
+    flatten_in_rgb(doc, false)
+}
+
+fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
-    report.stored.inks = false;
+    (report.stored.inks, report.clips) = (false, clips);
     flatten_noting(doc, &mut report)
 }
 
@@ -2644,7 +2659,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
         return None;
     }
     let shown = symbol_roots_shown(&scoped);
-    let doc = &*shown;
+    let sized = sized::sized_symbols(&shown, report);
+    let doc = sized.as_ref().unwrap_or(&shown);
     // Rasterize images that Transform effects after them move, before those effects are baked.
     report.staging = true;
     let pre = effects::evaluating_before_raster(|| staged_document(doc, report));
@@ -2657,8 +2673,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     // The images can reach past the art of a symbol, or fall short of it. Type that shows the symbol
-    // inline keeps its layout. The art of placed files is mounted by now, and only staging, which
-    // keeps the sizes itself, has changed the art of symbols.
+    // inline keeps its layout. The art of placed files is mounted by now, and only sizing and staging,
+    // which keep the sizes themselves, have changed the art of symbols.
     out.keep_inline_sizes_of(src);
     inks_for(&mut out, which);
     report.knocked_out = doc.page_knockout;
@@ -3878,7 +3894,7 @@ mod tests {
         for id in ["pathfinder.add", "stylize.dropShadow"] {
             n.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
         }
-        for group in [super::placed_symbol(&d, &n), crate::cmd::flatten::instance_group(&d, &n)] {
+        for group in [super::placed_symbol(&d, &n, true), crate::cmd::flatten::instance_group(&d, &n)] {
             let group = group.unwrap();
             assert!(matches!(group.kind, NodeKind::Group { .. }));
             assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
