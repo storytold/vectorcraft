@@ -268,6 +268,7 @@ struct SlicedArt {
     /// The box of the objects that the guides cut, or clip to their cells.
     cut: Option<Rect>,
     /// Objects the guides can place whole or draw clipped in each cell and rebuild when scaled.
+    /// Includes live paths the guides cut ([`AcrossGuides::Cut`]), since they rebuild in one cell.
     pieces: Vec<SlicedPiece>,
     /// Overlap clips with members that need per-object placement.
     overlaps: Vec<SlicedOverlap>,
@@ -3561,10 +3562,10 @@ impl<'a> SymbolBoxes<'a> {
         }
         let map = map.for_geometric_box();
         let most = self.in_art(|| map.most_nested(n, at, self));
+        self.charge_geometric_work(most)?;
         if !self.may_copy(|| most) {
             return None;
         }
-        self.charge_geometric_work(most)?;
         let placed = self.in_art(|| map.place_nested(n, at, self));
         if self.geometric_work_limit_hit() || self.copy_limited.get() {
             return None;
@@ -8042,6 +8043,40 @@ mod tests {
         let want = [(art.x0, art.y0), (art.x1, art.y0), (art.x1, art.y1), (art.x0, art.y1)].map(|p| map.map_point(Point::from(p)));
         assert!(near_corners(corners, want), "{corners:?}, expected {want:?}");
         assert_eq!(boxes.copy_room.get(), Some(0));
+        assert!(boxes.copy_limited.get());
+        assert!(!boxes.geometric_work_limit_hit());
+        assert!(boxes.sliced_instances.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_corners_of_a_sliced_overlap_clip_use_the_estimate_when_cell_copies_run_out() {
+        let mut d = Document::new(400.0, 200.0);
+        // The rounded path rebuilds when the middle cell stretches it.
+        let points = [Point::new(30.0, 30.0), Point::new(70.0, 50.0), Point::new(30.0, 70.0)];
+        let base = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let shape = crate::LiveShape::Path { base, radii: vec![2.0, 5.0, 2.0], kinds: vec![], radii_relative: false };
+        let mut rounded = Node::path(d.alloc_id(), shape.to_path(), Appearance::default_art());
+        let NodeKind::Path { live, .. } = &mut rounded.kind else { panic!("expected a path") };
+        *live = Some(Box::new(shape));
+        let wide = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 60.0), 0.0);
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(wide), Arc::new(rounded)]);
+        mask.extras_mut().clip_intersect = true;
+        let content = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
+        let frame = hidden(content.clone());
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+        symbol(&mut d, "Masked", vec![clipped, frame]);
+        d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Masked", Affine::scale_non_uniform(2.0, 1.0));
+        let boxes = d.symbol_boxes();
+        assert!(!boxes.sliced_art("Masked", Some(&n)).unwrap().overlaps.is_empty());
+        assert!(boxes.art("Masked").is_some());
+        boxes.copy_room.set(Some(0));
+
+        let corners = n.drawn_corners(&boxes).unwrap();
+        let estimate = n.drawn_corners(&d.symbol_boxes().quick()).unwrap();
+        let measured = n.drawn_corners(&d.symbol_boxes()).unwrap();
+        assert!(near_corners(corners, estimate), "{corners:?}, expected {estimate:?}");
+        assert!(!near_corners(estimate, measured), "{estimate:?}, measured {measured:?}");
         assert!(boxes.copy_limited.get());
         assert!(!boxes.geometric_work_limit_hit());
         assert!(boxes.sliced_instances.borrow().is_empty());
