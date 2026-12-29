@@ -383,6 +383,7 @@ impl Writer {
         let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots, self.mixes_in_cmyk)? } else { bytes };
         let bytes =
             if self.rgb_spots.is_empty() { bytes } else { crate::rgb_spot::rgb_alternates(bytes, &self.rgb_spots, self.out.tagged, self.version)? };
+        let bytes = if self.out.device_cmyk() { crate::gray_images::untagged(bytes, self.version)? } else { bytes };
         let (bytes, settings) = self.out.write_catalog(bytes, display_doc_title)?;
         self.warnings.extend(self.rgb_in_cmyk.warning());
         Ok((crate::pdfx::finish(bytes, self.out.standard, self.pdf13)?, self.warnings, settings))
@@ -479,11 +480,20 @@ fn cmyk_group(dict: &mut [u8], spaces: &[(String, String)]) {
     dict.copy_from_slice(new.as_bytes());
 }
 
-/// Object numbers of the groups luminosity soft masks draw, and of the forms and patterns that only
-/// they draw, at any depth. The writer writes identical forms once: one that a page or an alpha
+/// Object numbers of the groups luminosity soft masks draw, and of the forms, images and patterns that
+/// only they draw, at any depth. The writer writes identical forms once: one that a page or an alpha
 /// mask draws too is left out.
-fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
-    let masks = luminosity_mask_groups(pdf);
+pub(crate) fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
+    let (mut inside, elsewhere) = mask_art(pdf);
+    inside.retain(|n| !elsewhere.contains(n));
+    inside.extend(luminosity_mask_groups(pdf).into_iter().map(|(_, n)| n));
+    inside
+}
+
+/// Object numbers of what luminosity soft masks draw, their groups included, at any depth, and of what
+/// is drawn elsewhere: identical art of a mask and of a page is in both.
+pub(crate) fn mask_art(pdf: &[u8]) -> (HashSet<u32>, HashSet<u32>) {
+    let masks: Vec<u32> = luminosity_mask_groups(pdf).into_iter().map(|(_, n)| n).collect();
     let draws = if masks.is_empty() { HashMap::new() } else { drawn_objects(pdf) };
     let reached = |mut next: Vec<u32>| {
         let mut seen = HashSet::new();
@@ -494,11 +504,9 @@ fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
         }
         seen
     };
-    let mut inside = reached(masks.clone());
+    let inside = reached(masks);
     let elsewhere = reached(draws.iter().filter(|(n, _)| !inside.contains(n)).flat_map(|(_, drawn)| drawn).copied().collect());
-    inside.retain(|n| !elsewhere.contains(n));
-    inside.extend(masks);
-    inside
+    (inside, elsewhere)
 }
 
 /// The forms, images and patterns that each page, form and pattern of `pdf` names in its resources,
@@ -532,18 +540,47 @@ fn drawn_objects(pdf: &[u8]) -> HashMap<u32, Vec<u32>> {
     objects.iter().filter_map(|(n, object)| Some((*n, drawn(object)?))).collect()
 }
 
-/// Object numbers of the groups luminosity soft masks draw (`/G n 0 R` in their dictionaries).
-fn luminosity_mask_groups(pdf: &[u8]) -> Vec<u32> {
+/// Object numbers of the groups luminosity soft masks draw (`/G n 0 R` in their dictionaries), each with
+/// where its digits start. The dictionaries are looked for in the values of the objects of the
+/// cross-reference table: text like them in a string or in the data of a stream, such as the comment of a
+/// JPEG image, is no mask.
+pub(crate) fn luminosity_mask_groups(pdf: &[u8]) -> Vec<(usize, u32)> {
+    let mut from = find(pdf, MASK_TYPE, 0);
+    if from.is_none() {
+        return vec![];
+    }
+    let Some(xref) = Xref::read(pdf) else { return written_mask_groups(pdf, 0, pdf.len()) };
+    let mut starts: Vec<usize> = xref.objects(pdf).into_iter().map(|(_, at)| at).collect();
+    starts.sort_unstable();
     let mut out = vec![];
-    let mut from = 0;
-    while let Some(at) = find(pdf, b"/Type/Mask", from) {
+    // Only objects that hold the text are read.
+    while let Some(at) = from {
+        let next = starts.partition_point(|start| *start <= at);
+        if let Some(object) = next.checked_sub(1).and_then(|i| starts.get(i)).and_then(|start| crate::syntax::indirect(pdf, *start)) {
+            let (start, end) = object.value_span;
+            let refs = crate::syntax::ref_spans(pdf, start, end);
+            out.extend(written_mask_groups(pdf, start, end).into_iter().filter(|(at, _)| refs.iter().any(|(from, ..)| from == at)));
+        }
+        from = starts.get(next).and_then(|start| find(pdf, MASK_TYPE, *start));
+    }
+    out
+}
+
+const MASK_TYPE: &[u8] = b"/Type/Mask";
+
+/// What looks like a luminosity soft mask in `pdf[start..end]`, as [`luminosity_mask_groups`] gives it.
+fn written_mask_groups(pdf: &[u8], start: usize, end: usize) -> Vec<(usize, u32)> {
+    let pdf = pdf.get(..end).unwrap_or(pdf);
+    let mut out = vec![];
+    let mut from = start;
+    while let Some(at) = find(pdf, MASK_TYPE, from) {
         let end = find(pdf, b">>", at).unwrap_or(pdf.len());
         let dict = &pdf[at..end];
         if find(dict, b"/S/Luminosity", 0).is_some()
             && let Some(g) = find(dict, b"/G ", 0)
         {
             let rest = &dict[g + 3..];
-            out.extend(number(&rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]));
+            out.extend(number(&rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]).map(|n| (at + g + 3, n)));
         }
         from = end;
     }

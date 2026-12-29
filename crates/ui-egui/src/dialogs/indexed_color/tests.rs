@@ -50,6 +50,32 @@ fn palette(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> &vectorcraft_do
     &st.doc.images[&im.key]
 }
 
+/// The Reduction and Dither menus list their choices in the interface language.
+#[test]
+fn reductions_and_dithers_show_in_the_interface_language() {
+    use crate::i18n::{Lang, LangExt, tr};
+
+    let cs = Lang::from_code("cs").unwrap();
+    let english = ["Selective", "Diffusion", "No Dither"];
+    let [selective, diffusion, none] = english.map(|name| tr(cs, name));
+    assert!(![selective, diffusion, none].iter().any(|name| english.contains(name)), "Czech has rows for the names");
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    add_raster(&mut app);
+    app.session.prefs.interface_language = "cs".into();
+    crate::i18n::set_current(cs);
+    let mut panel = Panel::new(app, dialogs);
+    panel.app().run("ui.indexedColorDialog", json!({})).unwrap();
+    panel.frame();
+    let names = [tl!("Reduction"), tl!("Dither")];
+    let chosen = names.map(|name| panel.value_role(name, Role::COMBO_BOX));
+    panel.click_role(names[1], Role::COMBO_BOX);
+    let listed = panel.shows(none);
+    crate::i18n::set_current(Lang::EN);
+
+    assert_eq!(chosen.each_ref().map(Option::as_deref), [Some(selective), Some(diffusion)]);
+    assert!(listed, "the Dither menu lists No Dither in Czech");
+}
+
 #[test]
 fn indexed_color_form_edits_update_the_preview_and_confirmation() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
