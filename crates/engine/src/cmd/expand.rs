@@ -120,6 +120,9 @@ pub fn has_appearance(s: &Session) -> bool {
 /// pattern or a geometry effect.
 pub const NOTHING_TO_EXPAND: &str = "Expand: nothing to expand";
 
+/// The error when the copies of placed documents are past the limit on what Expand makes for the clipboard.
+pub(super) const TOO_MANY_PLACED_OBJECTS: &str = "Expand: the placed documents would make too many objects";
+
 /// Why `object.expand` refuses the selection whatever its art holds: an object of a dynamic symbol instance's art is
 /// selected on its own ([`super::brushsym::part_only`]). The whole instance selected is not refused. Object › Expand…
 /// is dimmed in the menus with this reason, ahead of [`has_expandable`], which reads nothing for such a selection.
@@ -143,8 +146,9 @@ pub fn has_expandable(s: &Session) -> bool {
 /// groups to `expanded_blends`. The objects of the blends and the copies of placed documents in
 /// all groups in `expanded_blends` are taken from `left` ([`super::live::expand_blends`]). The
 /// limits on fitting the symbols of a file are for all the calls with `passes` together. When
-/// `passes` discards paint, it is an error when the art makes a painted group around a placed document,
-/// in the steps too, paint other shapes. Otherwise such paint in the steps becomes art, and the blends
+/// `passes` discards paint, the copies of all placed documents are taken from `left`, and it is an
+/// error when the art makes a painted group around a placed document, in the steps too, paint other
+/// shapes. Otherwise such paint in the steps becomes art, and the blends
 /// and placed documents that `passes` keeps stay as they are, with those in the steps that have to
 /// ([`own_paint::before_placed`]). Returns the symbol instances in the blends this call expands, which
 /// stay instances as those of other blends do.
@@ -156,24 +160,28 @@ pub(crate) fn expand_placed_under(
     passes: &mut Passes,
 ) -> Result<HashSet<NodeId>> {
     let placed_in = |n: &Node| ids_in(n, own_paint::is_placed);
-    let kept = (!passes.discard_paint).then_some(&passes.kept);
+    let discard_paint = passes.discard_paint;
+    let kept = (!discard_paint).then_some(&passes.kept);
     let blends = super::live::expand_blends(d, roots, left, kept, |n| !placed_in(n).is_empty())?;
     expanded_blends.extend(blends.iter().copied());
     if !blends.is_empty() {
         // The next lookup caches the places of all the steps together.
         d.drop_lookup_cache();
-        if !passes.discard_paint {
+        if !discard_paint {
             passes.kept = own_paint::before_placed(d, roots, left)?;
         }
     }
-    let painted = if passes.discard_paint { Some(GroupShapes::around_placed(d, roots)?) } else { None };
+    let painted = if discard_paint { Some(GroupShapes::around_placed(d, roots)?) } else { None };
     let in_blends: HashSet<NodeId> = expanded_blends.iter().filter_map(|id| d.node(*id)).flat_map(placed_in).collect();
     let mut ids: Vec<NodeId> = roots.iter().filter_map(|r| d.node(*r)).flat_map(placed_in).collect();
     ids.retain(|id| !passes.kept.contains(id));
     super::place::document::expand_all(d, &ids, passes, C, |id, added| {
-        // The placed document and its mask are counted with its blend.
-        if in_blends.contains(&id) {
-            *left = left.checked_sub(added).ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
+        let in_blend = in_blends.contains(&id);
+        if discard_paint || in_blend {
+            *left = left.checked_sub(added).ok_or_else(|| {
+                let message = if in_blend { super::live::TOO_MANY_BLEND_OBJECTS } else { TOO_MANY_PLACED_OBJECTS };
+                EngineError::Other(message.into())
+            })?;
         }
         Ok(())
     })?;
@@ -749,6 +757,11 @@ struct GroupShapes {
     left: usize,
 }
 
+/// Does a fill or stroke that draws have a gradient that is fitted to the bounds of the object?
+fn has_fitted_gradient(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|item| vectorcraft_render::effects::draws(item) && matches!(item.paint(), Paint::Gradient(g) if !g.is_placed()))
+}
+
 impl GroupShapes {
     /// Those of the groups under `roots` that still have their own fills or strokes and hold a placed
     /// document. An error when a limit leaves some of the shapes out.
@@ -777,7 +790,7 @@ impl GroupShapes {
             let child_placed = self.collect(d, c, reaches && (painted || own))?;
             placed |= reaches && child_placed;
         }
-        if placed && own && (!painted || n.appearance.has_unplaced_gradient()) {
+        if placed && own && (!painted || has_fitted_gradient(&n.appearance)) {
             self.groups.push(PaintedShapes::of(d, n, !painted, &mut self.left)?);
         }
         Ok(placed)
@@ -813,7 +826,7 @@ impl PaintedShapes {
         } else {
             None
         };
-        let fitted = n.appearance.has_unplaced_gradient();
+        let fitted = has_fitted_gradient(&n.appearance);
         let gradients = fitted.then(|| vectorcraft_render::effects::pinned_container_appearance(d, n));
         refuse_painted(generation_refusals() != refusals)?;
         Ok(Self { group: n.id, shapes, gradients })

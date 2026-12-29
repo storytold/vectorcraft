@@ -2051,6 +2051,26 @@ fn a_painted_group_with_an_effect_around_a_placed_document_copies_as_paths() {
     }
 }
 
+/// A hidden gradient of a group is not drawn, so its place does not matter.
+#[test]
+fn clipboard_expansion_ignores_a_hidden_fitted_gradient_on_a_painted_group() {
+    let mut square = small_square(9010, 0.0);
+    square.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 8.0)));
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, square).unwrap();
+    let (_dir, mut clip) = copy_document_placed_whole("clipboard-placed-hidden-gradient", &doc);
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.2, 0.4, 0.6))];
+    let mut hidden = FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    hidden.visible = false;
+    let mut group = painted_group(9020, fill(Paint::solid(Color::BLACK)), vec![clip.nodes.pop().unwrap()]);
+    group.appearance.items.push(AppearanceItem::Fill(hidden));
+    clip.nodes.push(group);
+
+    expand_for_clipboard(&clip).unwrap();
+}
+
 /// A clip group keeps the paint of a group around it off its members, so the shapes of a painted group in
 /// it are compared on their own.
 #[test]
@@ -2653,6 +2673,34 @@ fn a_placed_documents_expanded_symbol_art_uses_the_copy_budget() {
     assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Nodes(_))));
     writer.symbols = super::budget::SymbolBudget::with_room(0);
     assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Image { .. })));
+}
+
+/// Placed documents outside blends count against the limit on what Expand makes for the clipboard before
+/// their art is copied.
+#[test]
+fn clipboard_expansion_charges_placed_copies_outside_blends() {
+    use std::collections::HashSet;
+
+    use crate::cmd::expand::{TOO_MANY_PLACED_OBJECTS, expand_placed_under};
+    use crate::cmd::place::document::Passes;
+
+    let mut source = Clipboard::default().to_document();
+    let layer = source.layers[0].id;
+    source.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, clip) = copy_document_placed_whole("clipboard-placed-copy-limit", &source);
+    let mut doc = clip.to_document();
+    let layer = doc.layers[0].id;
+    let mut copy = (**doc.layers[0].children().unwrap().first().unwrap()).clone();
+    let first = copy.id;
+    copy.id = doc.alloc_id();
+    let ids = [first, copy.id];
+    doc.insert(Some(layer), 1, copy).unwrap();
+
+    let mut left = 1;
+    let error = expand_placed_under(&mut doc, &ids, &mut left, &mut HashSet::new(), &mut Passes::new(true)).unwrap_err();
+    assert_eq!(error.to_string(), TOO_MANY_PLACED_OBJECTS);
+    let placed = ids.iter().filter(|id| matches!(doc.node(**id).unwrap().kind, NodeKind::PlacedDocument(_))).count();
+    assert_eq!(placed, 2, "neither is art yet");
 }
 
 /// 256 placed documents fill the room for PNGs. Each copy in a Repeater counts, and so does one in a
