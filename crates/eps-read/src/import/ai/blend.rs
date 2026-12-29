@@ -61,7 +61,7 @@ use vectorcraft_doc::blend::{
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
-    SymbolOverride, TextKind, TextObject,
+    SymbolOverride, TextKind, TextObject, WrapShape,
 };
 use vectorcraft_effects::has_geometry;
 
@@ -915,8 +915,9 @@ impl TypedBlends {
 
     /// Until [`Self::settle`], have area type wrap around the drawn steps in `doc` as around the live blend,
     /// whose bounds are those of its key objects and spine, for each blend with text wrap options that its
-    /// steps don't have. A blend that is to keep its steps, as the document is now, has type wrap around
-    /// those. `pending_bound` holds the objects that wait to bind. `part_of` is as in [`Self::settle`].
+    /// steps don't have. A blend that is to keep its steps, as the document is now or once their own area
+    /// type wraps around the objects above it, has type wrap around those. `pending_bound` holds the objects
+    /// that wait to bind. `part_of` is as in [`Self::settle`].
     pub(crate) fn wrap_as_live(
         &self,
         doc: &mut Document,
@@ -932,13 +933,16 @@ impl TypedBlends {
         }
         let (mut held, scale, mut budget) = (Held::of(doc), self.grown.unwrap_or(1.0), self.budget);
         held.bound.extend(pending_bound);
+        let wrapped = vectorcraft_doc::text::wrapped_area_type(doc);
         for b in &self.blends {
             let Some((own, steps)) = doc.node(b.edit).zip(doc.node(b.drawn)) else { continue };
             let wraps = wraps_drawn(doc, steps, &sources);
             if b.wrapped_steps && wraps {
                 continue;
             }
-            let Some((kind, _)) = b.live((own, steps), &held, &part_of, scale, &mut budget) else { continue };
+            let mut steps = Arc::new(steps.clone());
+            mark_wrapped(&mut steps, &wrapped);
+            let Some((kind, _)) = b.live((own, &steps), &held, &part_of, scale, &mut budget) else { continue };
             if b.wrapped_steps || !wraps {
                 continue;
             }
@@ -1073,6 +1077,19 @@ pub(super) fn has_wrap_options(node: &Node) -> bool {
 fn wraps_drawn(doc: &Document, steps: &Node, sources: &HashSet<NodeId>) -> bool {
     !sources.is_empty()
         && (any_node(steps, &|n| sources.contains(&n.id)) || doc.ancestry(steps.id).is_some_and(|ids| ids.iter().any(|id| sources.contains(id))))
+}
+
+/// Give each text object of `n` that is in `wrapped` a wrap shape without an outline, so that it compares
+/// as type that wraps around other objects ([`same_type`]).
+fn mark_wrapped(n: &mut Arc<Node>, wrapped: &HashSet<NodeId>) {
+    if wrapped.is_empty() || !any_node(n, &|n| wrapped.contains(&n.id)) {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.wrap = vec![WrapShape { path: PathData::default(), member_ends: vec![], wrap: Default::default() }];
+    }
+    n.children_mut().into_iter().flatten().for_each(|c| mark_wrapped(c, wrapped));
 }
 
 /// Take the objects `ids` out of `n`, at any depth, into `taken`.
@@ -5006,6 +5023,44 @@ mod tests {
                 assert!(doc.node(NodeId(10)).is_none(), "{what}");
                 assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(live), "{what}");
             }
+        }
+    }
+
+    /// A waiting blend of area type below another wrap object keeps its drawn steps, since their type wraps
+    /// around that object. Area type below the blend wraps around the steps before and after the blend
+    /// settles, and around one box both times when nothing is above the blend.
+    #[test]
+    fn a_waiting_blend_whose_own_type_wraps_keeps_its_steps() {
+        for (wrap_above, outlines) in [(false, vec![1]), (true, vec![5, 1])] {
+            let (mut edit, mut drawn, roles) = two_type_keys("Word");
+            for n in edit.children_mut().into_iter().chain(drawn.children_mut()).flatten() {
+                let NodeKind::Text(t) = &mut Arc::make_mut(n).kind else { panic!("type") };
+                t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)) };
+            }
+            edit.visible = false;
+            drawn.extras_mut().wrap = Some(Default::default());
+            let mut square = Node::path(NodeId(30), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            square.extras_mut().wrap = wrap_above.then(Default::default);
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            for n in [wrap_test_text(40, true), edit, drawn, square] {
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)], wrapped_steps: false };
+            let waiting = TypedBlends { blends: vec![waiting], budget: 1000, grown: None };
+            // The outlines in each wrap shape of the area type below the blend.
+            let around = |doc: &mut Document| -> Vec<usize> {
+                vectorcraft_doc::text::resolve_wrap(None, doc);
+                let Some(NodeKind::Text(t)) = doc.node(NodeId(40)).map(|n| &n.kind) else { panic!("the area type") };
+                t.wrap.iter().map(|w| w.path.subpaths.len()).collect()
+            };
+            waiting.wrap_as_live(&mut doc, [], Some);
+            assert_eq!(waiting.wraps_as_live(&doc), !wrap_above);
+            let compared = around(&mut doc);
+            assert_eq!(waiting.settle(&mut doc, Some), usize::from(wrap_above));
+            assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(!wrap_above));
+            assert_eq!([compared, around(&mut doc)], [outlines.clone(), outlines]);
         }
     }
 

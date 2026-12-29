@@ -22054,11 +22054,24 @@ fn a_live_blend_takes_the_text_wrap_options_of_its_drawn_steps() {
 }
 
 /// Text wrap options that come after a blend's record, its own or those of a group around it, leave the
-/// blend live above type, without waiting for the kind of that type.
+/// blend live above type, without waiting for the kind of that type. A blend of type waits for its own
+/// type, and only options on its drawn steps before the record count as those of the steps.
 #[test]
 fn a_blend_with_text_wrap_options_of_its_own_is_live_above_type() {
     let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
     let options = wrap_dictionary(&["9 /Real (AI11TextWrapOffset) ,"]);
+    let typed = blend.replacen(&square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &commented(&slot_object(1)), 1);
+    for (what, blend, own, steps) in [("paths", &blend, vec![], vec![true]), ("type", &typed, vec![false], vec![true])] {
+        for (of, art, expected) in [
+            ("the blend", format!("{blend}{options}"), own.clone()),
+            ("a group", format!("u\n{blend}U\n{options}"), own),
+            ("the steps", blend.replacen("\nU\n", &format!("\nU\n{options}"), 1), steps),
+        ] {
+            let r = read_ok(&layer(&(slot_object(0) + &art)));
+            let wrapped: Vec<bool> = r.typed_blends.blends.iter().map(|b| b.wrapped_steps).collect();
+            assert_eq!(wrapped, expected, "a blend of {what}, options of {of}");
+        }
+    }
     for (what, art, own) in [("the blend", format!("{blend}{options}"), Some(9.0)), ("a group", format!("u\n{blend}U\n{options}"), None)] {
         let r = read_ok(&layer(&(slot_object(0) + &art)));
         assert!(r.typed_blends.is_empty(), "options of {what}");

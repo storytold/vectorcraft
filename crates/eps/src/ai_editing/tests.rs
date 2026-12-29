@@ -43649,15 +43649,15 @@ fn a_blend_of_area_type_beside_a_wrap_object_is_written_as_its_steps() {
     }
 }
 
-/// The bounds of the wrap shapes of the area type of `doc`, in document coordinates, a list for each
-/// text object.
-fn wrap_boxes(doc: &Document) -> Vec<Vec<Rect>> {
+/// The bounds of the wrap shapes of the area type of `doc`, in document coordinates, each with the number
+/// of outlines in the shape, a list for each text object.
+fn wrap_boxes(doc: &Document) -> Vec<Vec<(Rect, usize)>> {
     let mut out = vec![];
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind
             && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
         {
-            out.push(t.wrap.iter().filter_map(|w| Some(t.xf.transform_rect_bbox(w.path.bounds()?))).collect());
+            out.push(t.wrap.iter().filter_map(|w| Some((t.xf.transform_rect_bbox(w.path.bounds()?), w.path.subpaths.len()))).collect());
         }
     });
     out
@@ -43665,7 +43665,7 @@ fn wrap_boxes(doc: &Document) -> Vec<Vec<Rect>> {
 
 /// A blend of paths or of point type with text wrap options, or in a group that has them, is written
 /// live and reads back live with its options wherever area type is. Area type below it in its layer
-/// wraps around the bounds of the blend.
+/// wraps around the bounds of the blend, one box, and not around each step.
 #[test]
 fn a_blend_with_text_wrap_is_live_above_area_type() {
     let places = ["below", "above", "another layer", "none"];
@@ -43700,12 +43700,12 @@ fn a_blend_with_text_wrap_is_live_above_area_type() {
         let own = (!in_group).then_some(vectorcraft_doc::TextWrap { offset: 4.0, invert: false });
         assert_eq!(blend.extras().wrap, own, "{what}");
         let boxes = wrap_boxes(&back);
-        let around: Vec<Rect> = boxes.iter().flatten().copied().collect();
+        let around: Vec<(Rect, usize)> = boxes.iter().flatten().copied().collect();
         assert_eq!((boxes.len(), around.len()), (usize::from(area != "none"), usize::from(area == "below")), "{what}: {boxes:?}");
         let bounds = blend.geometric_bounds().expect("the bounds of its keys");
-        for r in around {
+        for (r, outlines) in around {
             let off = [r.x0 - bounds.x0, r.y0 - bounds.y0, r.x1 - bounds.x1, r.y1 - bounds.y1];
-            assert_eq!(off.map(|d| (d * 1e3).round() + 0.0), [0.0; 4], "{what}: {r:?} around {bounds:?}");
+            assert_eq!((off.map(|d| (d * 1e3).round() + 0.0), outlines), ([0.0; 4], 1), "{what}: {r:?} around {bounds:?}");
         }
     }
 }

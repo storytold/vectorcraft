@@ -1923,6 +1923,28 @@ fn a_wrap_object_in_a_wrap_group_has_the_type_of_the_group_below_it() {
     assert_eq!(below, [true, false, true, true, true, true]);
 }
 
+/// Only the area type below a wrap object with an outline in its layer gets wrap shapes: not that above
+/// it or in another layer, nor that below an open line of two points, which has no outline to wrap around.
+#[test]
+fn only_area_type_below_a_wrap_outline_is_wrapped() {
+    use crate::{Document, Node, NodeId, NodeKind};
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let line = Node::path(NodeId(23), craft_geom::shapes::line(Point::new(0.0, 0.0), Point::new(50.0, 50.0)), Appearance::default());
+    let [square, line] = [clip_member(20, Rect::new(0.0, 40.0, 10.0, 60.0)), line].map(|mut n| {
+        n.extras_mut().wrap = Some(TextWrap::default());
+        n
+    });
+    let mut d = Document::new(300.0, 300.0);
+    let (layer, other) = (d.layers[0].id, d.add_layer(None));
+    for (layer, n) in [(layer, text(10)), (layer, square), (layer, text(11)), (other, text(12)), (other, line)] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let mut found: Vec<u64> = wrapped_area_type(&d).into_iter().map(|id| id.0).collect();
+    found.sort_unstable();
+    assert_eq!(found, [10]);
+}
+
 /// An edit of a layer with type in a group with wrap options gives the shapes that resolving the
 /// whole document gives: with the options of the group released, with a wrap object above it or in it
 /// gone, and with one in it moved.

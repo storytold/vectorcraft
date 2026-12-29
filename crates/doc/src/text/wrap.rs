@@ -3,7 +3,7 @@
 //! wrap objects above it in the group and above the group.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -791,6 +791,20 @@ pub fn wrap_ids_with_area_type_below(doc: &Document) -> impl Iterator<Item = Nod
             Item::Text(_) => None,
         })
     })
+}
+
+/// The area text objects on `doc`'s layers that [`resolve_wrap`] gives wrap shapes. No shape is copied
+/// into text space.
+pub fn wrapped_area_type(doc: &Document) -> HashSet<NodeId> {
+    let mut wrapped = HashSet::new();
+    for layer in &doc.layers {
+        each_text([layer.as_ref()], |n, above| {
+            if !above.is_empty() {
+                wrapped.insert(n.id);
+            }
+        });
+    }
+    wrapped
 }
 
 /// Whether any of the wrap objects in `ids` has area type below it in its layer, or in the innermost group with wrap
