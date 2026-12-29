@@ -51,7 +51,9 @@ impl From<String> for ReadError {
 /// failed read, or no memory for what the file holds; the inner one is a file that is damaged or of another
 /// format.
 pub(crate) enum Metafile<'a> {
+    /// The file's bytes and the reader's limits.
     Memory(&'a [u8], Limits),
+    /// A disk reader with its limits set.
     Disk(PartReader<Seekable<'a>>),
 }
 
@@ -65,7 +67,8 @@ fn limits_of(chunks: Chunks) -> Limits {
 }
 
 impl<'a> Metafile<'a> {
-    /// The metafile in `source`, each of whose `chunks` gets the limits of the reader.
+    /// Opens the metafile in `source`. The reader's limits apply to each chunk if the amount of free
+    /// memory is known. Otherwise, they apply to the whole file.
     pub(crate) fn new(source: Source<'a>, chunks: Chunks) -> io::Result<Self> {
         let limits = limits_of(chunks);
         match source {

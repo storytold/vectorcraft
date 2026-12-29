@@ -23112,7 +23112,9 @@ Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes for each 512 MiB of the DWG. A drawing's DXF can take 8 GiB for
-each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused when it does not fit in the free memory. A DWG of any size with a section of more than 1 GiB unpacked, such as its objects, is refused too. A DXF over 64 MiB goes to a temporary file, and the
+each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused if it doesn't fit in free memory with 512 MiB to spare.
+It is also refused if the amount of free memory can't be read. The reader skips any section larger than 1 GiB when unpacked.
+If the objects section exceeds that limit, the DWG is refused. A DXF over 64 MiB goes to a temporary file, and the
 conversion stops with an error when the disk of the temporary files has no room for it. Export to DWG refuses a DXF past the limit the free
 memory gives: a sixteenth of it, with the memory the program holds counted as free too, and at least 1 GiB (1 GiB in
 32-bit builds). For export the free memory is read on Linux, macOS and Windows, and on other systems the limit is 1 GiB. An exported DWG can take up to 2 GiB. On every system the

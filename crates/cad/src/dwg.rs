@@ -296,8 +296,10 @@ fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// Refuses a drawing over 512 MiB that the free memory has no room for, without reading its bytes. It lets
-/// one through that may have a kept conversion: one of a drawing of the same length.
+/// Checks a drawing over 512 MiB without reading its bytes.
+/// The check requires enough free memory for the drawing and keeps 512 MiB (`SPARE_MEMORY`) free.
+/// It also refuses the drawing if the amount of free memory isn't known.
+/// A drawing can still pass this check if a cached conversion exists for a drawing of the same size.
 pub fn check_input_size(source: Source<'_>) -> Result<(), String> {
     let len = source.len();
     if needs_more_memory(len) {

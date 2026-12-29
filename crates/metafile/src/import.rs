@@ -9,6 +9,9 @@
 mod cut;
 mod picture;
 
+#[cfg(test)]
+pub(crate) use picture::PICT_TRUNCATED;
+
 use craft_geom::{BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::source::{Chunks, Source};
