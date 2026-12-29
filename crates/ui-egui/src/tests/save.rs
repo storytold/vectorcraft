@@ -1238,6 +1238,32 @@ fn a_held_comparison_of_a_picked_file_stays_pending_when_it_answers_at_once() {
     assert_eq!(picker.written(), [path], "the copy is written after it");
 }
 
+/// Print and Save As in the app refuse a switch that is not true or false and write no file. A saved Save As step
+/// uses the default, and the next save works.
+#[test]
+fn print_and_save_refuse_a_switch_that_is_not_true_or_false() {
+    let d = dir("wrong-switch");
+    let (pdf, path) = (d.join("job.pdf"), d.join("a.vectorcraft"));
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    for value in [json!("true"), json!(null)] {
+        let error = app.run("file.print", json!({"path": pdf, "forPrinter": value})).unwrap_err();
+        assert!(error.contains("`forPrinter` must be true or false"), "{error}");
+    }
+    let params = json!({"path": path, "separateArtboards": "false"});
+    let error = app.run("file.saveAs", params.clone()).unwrap_err();
+    assert!(error.contains("`separateArtboards` must be true or false"), "{error}");
+    assert!(!pdf.exists() && !path.exists(), "nothing was written");
+
+    app.replay("file.saveAs", params).unwrap();
+    assert!(path.exists(), "the saved step writes the file");
+    rect(&mut app);
+    app.run("file.save", json!({})).unwrap();
+    assert!(!app.session.doc().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Close with Save waits while the save compares the document's file, then closes the document
 /// once the save has written it.
 #[test]

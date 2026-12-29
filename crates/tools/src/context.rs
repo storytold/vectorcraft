@@ -535,9 +535,15 @@ pub struct ToolContext<'a> {
     /// far it is from the artboard's edges ([`guides::distance_guides`]).
     pub distance_guides: bool,
     /// Smart Guides → Angle Ticks While Rotating: with Smart Guides on, a rotation drag (the
-    /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
+    /// bounding box, the Rotate tool, Free Transform) shows angle ticks around its pivot and
     /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
     pub rotation_angle_ticks: bool,
+    /// Smart Guides → Angle Tick Step: the degrees from one tick of [`Self::rotation_angle_ticks`] to
+    /// the next, in [`crate::rotation_step::RANGE`].
+    pub rotation_tick_step: f64,
+    /// Smart Guides → Shift Step While Rotating: the degrees of one step of a rotation drag with
+    /// Shift held, in [`crate::rotation_step::RANGE`]. It applies with Smart Guides off too.
+    pub rotation_shift_step: f64,
     /// Smart Guides → Level Guides While Rotating: with Smart Guides on, a rotation drag of art (the
     /// bounding box, the Rotate tool, Free Transform) snaps its turn to one that lines two of the
     /// selection's anchors up horizontally or vertically, within Snapping Tolerance, and shows a
@@ -599,6 +605,11 @@ impl<'a> ToolContext<'a> {
 }
 
 impl ToolContext<'_> {
+    /// The step (degrees) a rotation drag turns in: [`Self::rotation_shift_step`] with `shift`,
+    /// Shift held, else none.
+    pub fn shift_turn(&self, shift: bool) -> Option<f64> {
+        shift.then_some(self.rotation_shift_step)
+    }
     /// Whether a drag that copies while Alt is down copies now: `alt`, whether Alt is down;
     /// `copied`, whether the drag's last preview asked for a copy, which
     /// [`Self::alt_drag_keeps_copy`] keeps until the drag ends once one has shown

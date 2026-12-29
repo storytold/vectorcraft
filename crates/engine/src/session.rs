@@ -24,8 +24,8 @@ pub(crate) use documents::{
     text_trees_mut,
 };
 pub(crate) use edit::{
-    DragNumbers, Edit, EditValidation, TextAffinity, committed_matrix_transform, drag_numbers, finish_snap_candidate, moved_whole,
-    pressed_art_renumbered, previews_copy, settle,
+    DragNumbers, Edit, EditValidation, TextAffinity, committed_matrix_transform, drag_numbers, drag_selection, drop_lost_targets,
+    finish_snap_candidate, moved_whole, pressed_art_renumbered, previews_copy, retain_drag_items, settle,
 };
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};
