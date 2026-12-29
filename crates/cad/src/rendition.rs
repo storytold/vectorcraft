@@ -134,7 +134,8 @@ impl Rendition {
         self.len
     }
 
-    /// The whole of it: nothing more is written, and other renditions can share its temporary file.
+    /// The whole of it, for when the caller has written everything. Other renditions can then share its
+    /// temporary file when it is in one, and a write to that file fails.
     pub fn finished(self) -> Self {
         #[cfg(not(target_family = "wasm"))]
         {

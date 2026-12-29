@@ -6,8 +6,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-/// How many temporary files are open before renditions share them. More are open only while a rendition
-/// is being written in each of them.
+/// How many temporary files are open before renditions share them. Another one is opened past that only when
+/// a rendition is being written in each of them.
 const MAX_FILES: usize = 16;
 
 /// The temporary files of the program.
@@ -139,10 +139,11 @@ impl Part {
 impl Drop for Part {
     /// Gives the disk space after the renditions left in the file back.
     fn drop(&mut self) {
-        self.finish();
         let end = self.end();
         let mut state = self.file.state();
-        if let Some(own) = state.ends.iter().position(|e| *e == end) {
+        if self.writing {
+            state.writing = false;
+        } else if let Some(own) = state.ends.iter().position(|e| *e == end) {
             state.ends.swap_remove(own);
         }
         if !state.writing {
@@ -241,9 +242,13 @@ mod tests {
         // The other files are being written, so all that follow are in one.
         let first = finished(&files, b"first");
         let len = || first.file.state().file.metadata().unwrap().len();
-        // One that is dropped before it is finished, as when a conversion fails.
-        drop(part(&files, b"failed"));
-        assert_eq!(len(), 5);
+        // One that is dropped before it is finished, as when a conversion fails, here after a write that wrote
+        // only some of its bytes.
+        let failed = part(&files, b"failed");
+        failed.file.state().file.write_all(b"some").unwrap();
+        assert_eq!(len(), 15);
+        drop(failed);
+        assert_eq!((len(), bytes_of(&first)), (5, b"first".to_vec()));
         let [second, third] = [&b"second"[..], b"third"].map(|bytes| finished(&files, bytes));
         assert!(others.iter().all(|other| !other.shares_file_with(&first)) && third.shares_file_with(&first));
         assert_eq!(len(), 16);

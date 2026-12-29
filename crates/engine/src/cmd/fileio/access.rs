@@ -656,22 +656,18 @@ pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader:
     if may_read(path).is_err() {
         return Ok(None);
     }
-    match super::reader::OpenFile::open(std::path::Path::new(path)) {
-        Ok(file) => Ok(Some(file)),
-        Err(e) if is_no_file(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    if_there(super::reader::OpenFile::open(std::path::Path::new(path)))
 }
 
-/// Whether a file did not open because there is none at its path, or because it may not be read.
+/// The file `opened`; `None` when it did not open because there is none at its path or it may not be read.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_no_file(e: &SourceError) -> bool {
-    use std::io::ErrorKind;
-    // `InvalidInput` is a folder or a device.
-    matches!(e, SourceError::Io(e) if matches!(
-        e.kind(),
-        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::NotADirectory
-    ))
+fn if_there(opened: std::result::Result<super::reader::OpenFile, SourceError>) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound, PermissionDenied};
+    match opened {
+        // `InvalidInput` is a folder, a device or a path that can't name a file.
+        Err(SourceError::Io(e)) if matches!(e.kind(), NotFound | PermissionDenied | InvalidInput | NotADirectory) => Ok(None),
+        opened => opened.map(Some),
+    }
 }
 
 /// No file: the browser has no folder to find a drawing in.
@@ -1531,10 +1527,11 @@ mod tests {
     #[test]
     fn only_a_reference_that_is_not_there_or_may_not_be_read_counts_as_not_found() {
         use std::io::{Error, ErrorKind};
-        let not_found = |e| is_no_file(&SourceError::Io(e));
-        assert!(not_found(ErrorKind::NotFound.into()) && not_found(ErrorKind::PermissionDenied.into()));
-        assert!(!not_found(Error::other("too many open files")));
-        assert!(!is_no_file(&SourceError::Changed));
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            assert!(matches!(if_there(Err(SourceError::Io(kind.into()))), Ok(None)), "{kind}");
+        }
+        assert_eq!(if_there(Err(SourceError::Io(Error::other("too many open files")))).unwrap_err().to_string(), "too many open files");
+        assert!(matches!(if_there(Err(SourceError::Changed)), Err(SourceError::Changed)));
         let dir = vectorcraft_testkit::TempDir::new("access-no-reference");
         assert!(matches!(open_xref(dir.to_str().unwrap()), Ok(None)), "a folder");
         assert!(matches!(open_xref(dir.join("gone.dxf").to_str().unwrap()), Ok(None)));
