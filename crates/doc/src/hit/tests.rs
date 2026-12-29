@@ -8024,6 +8024,28 @@ fn filled_ranges_follow_the_rectangles_fill_rule_at_its_sides() {
     assert!((from - 0.25).abs() < 1e-6 && (to - 0.75).abs() < 1e-6, "{ranges:?}");
 }
 
+/// A line along the left side of a nested overlap is filled. One along its right side shows but is not
+/// filled, although it lies inside the other member of the overlap.
+#[test]
+fn filled_ranges_follow_the_fill_rule_at_the_sides_of_a_nested_overlap() {
+    let square = |id, x0, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 100.0)), Default::default()));
+    let mut overlap = Node::group(NodeId(3), vec![square(1, 0.0, 100.0), square(2, 50.0, 150.0)]);
+    overlap.extras_mut().clip_intersect = true;
+    let mask = Node::group(NodeId(5), vec![Arc::new(overlap), square(4, 200.0, 250.0)]);
+    let clips = AncestorClips(vec![PreparedClip::new(&mask, true)]);
+    let line = |a, b| PathSeg::Line(Line::new(a, b));
+    let left = line((50.0, 25.0), (50.0, 75.0));
+    let right = line((100.0, 25.0), (100.0, 75.0));
+    assert_eq!(clips.filled_ranges(&left), [WHOLE_SEGMENT]);
+    assert_eq!(clips.shown_ranges(&right), [WHOLE_SEGMENT]);
+    assert!(clips.filled_ranges(&right).is_empty());
+    let ranges = clips.filled_ranges(&line((0.0, 50.0), (400.0, 50.0)));
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    for ((from, to), (start, end)) in ranges.into_iter().zip([(0.125, 0.25), (0.5, 0.625)]) {
+        assert!((from - start).abs() < 1e-6 && (to - end).abs() < 1e-6, "{from}..{to}");
+    }
+}
+
 /// A curve is cut where it crosses the mask, a straight or a curved edge of it, and what is left lies
 /// on the curve.
 #[test]

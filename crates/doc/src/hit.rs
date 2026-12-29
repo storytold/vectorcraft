@@ -6800,8 +6800,8 @@ fn common_ranges(a: &[(f64, f64)], b: &[(f64, f64)], line: Line) -> Vec<(f64, f6
 
 /// Clips `probe_segs` to `area` (each shape closed as `fill_contains` fills it), returning `None` when
 /// no segment meets it.
-fn clip_probe_to_area(probe_segs: &[(Point, Point)], probe_bounds: Rect, area: &ClipArea) -> Option<Probe> {
-    let probed = area.borrowed().map(&mut |shapes| {
+fn clip_probe_to_area(probe_segs: &[(Point, Point)], probe_bounds: Rect, area: ClipArea<&[(BezPath, FillRule)]>) -> Option<Probe> {
+    let probed = area.map(&mut |shapes| {
         let near = shapes.iter().filter_map(|(path, rule)| ProbedShape::new(path, *rule, probe_bounds));
         near.collect::<Vec<_>>()
     });
@@ -7724,7 +7724,10 @@ fn probe_in_areas(areas: &[Rc<ClipArea>], probe: Probe) -> Option<Probe> {
 
 /// The part of `probe` inside `regions`, or `None` when it meets none of them.
 fn probe_in_regions(regions: &[(BezPath, FillRule)], probe: &Probe) -> Option<Probe> {
-    probe_in_area(&Rc::new(ClipArea::Shapes(regions.to_vec())), probe)
+    match probe {
+        Probe::Path { segs, bounds } => clip_probe_to_area(segs, *bounds, ClipArea::Shapes(regions)),
+        Probe::Rect(_) | Probe::ClippedRect { .. } => probe_in_area(&Rc::new(ClipArea::Shapes(regions.to_vec())), probe),
+    }
 }
 
 /// The part of `probe` inside `area`, or `None` when it does not meet it.
@@ -7739,7 +7742,7 @@ fn probe_in_area(area: &Rc<ClipArea>, probe: &Probe) -> Option<Probe> {
             Rc::make_mut(&mut parts).push(area.clone());
             Some(Probe::ClippedRect { rect, parts, boundary: Rc::new(OnceCell::new()) })
         }
-        Probe::Path { segs, bounds } => clip_probe_to_area(segs, *bounds, area),
+        Probe::Path { segs, bounds } => clip_probe_to_area(segs, *bounds, area.borrowed().map(&mut |shapes| shapes.as_slice())),
     }
 }
 
