@@ -5,7 +5,8 @@
 
 use std::collections::HashSet;
 
-use vectorcraft_color::Paint;
+use vectorcraft_color::{GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::placed_document::with_previews;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects;
 
@@ -19,6 +20,15 @@ type Place = (Option<usize>, usize);
 /// Is `e` a 3D effect that draws?
 fn draws_three_d(e: &Effect) -> bool {
     e.visible && effects::is_three_d(&e.id)
+}
+
+/// Is `n` a guide path, or a compound path of guide paths?
+fn is_guide(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { guide, .. } => *guide,
+        NodeKind::Compound { children, .. } => !children.is_empty() && children.iter().all(|c| is_guide(c)),
+        _ => false,
+    }
 }
 
 /// The places of the 3D effects that draw on the visible fills and strokes of `n`.
@@ -59,11 +69,16 @@ fn kept(was: &Node, n: &Node, reshaped: bool) -> Vec<Place> {
 }
 
 /// Gives `paint` the value of `was` when both are solids, both are patterns, or both use the same
-/// kind of gradient. For example, Transform copies of a freeform gradient can build separately.
+/// kind of gradient with the same behavior across Transform copies.
 fn uncolor(paint: &mut Paint, was: &Paint) {
     let same_kind = match (&*paint, was) {
         (Paint::Solid { .. }, Paint::Solid { .. }) | (Paint::Pattern { .. }, Paint::Pattern { .. }) => true,
-        (Paint::Gradient(a), Paint::Gradient(b)) => a.gradient.kind == b.gradient.kind,
+        (Paint::Gradient(a), Paint::Gradient(b)) => {
+            let moves_with_copy = |g: &GradientPaint| {
+                !g.gradient.stops.is_empty() && g.gradient.kind != GradientKind::Freeform && g.contour().is_none_or(|c| c.distance != 0.0)
+            };
+            a.gradient.kind == b.gradient.kind && moves_with_copy(a) == moves_with_copy(b)
+        }
         _ => false,
     };
     if same_kind {
@@ -132,15 +147,16 @@ impl MappedArt {
         let mut around: HashSet<NodeId> = HashSet::new();
         for &id in ids {
             let Some(n) = doc.node(id) else { continue };
-            // Only an input was in the document before: looking up a new object there would walk it all.
+            // Looking up a new object in the old document walks the whole document.
             let was = if deleted.remove(&id) { old.and_then(|(d, _)| d.node(id)) } else { None };
+            let guide = is_guide(n);
             let mut recolored = false;
             if let Some(was) = was {
                 let reshaped = !same_shape(was, n);
-                if !admitted.contains(&id) {
+                if !guide && !admitted.contains(&id) {
                     again.extend(kept(was, n, reshaped).into_iter().map(|at| (n, at)));
                 }
-                if !reshaped && was.is_guide() == n.is_guide() && same_effects(&was.appearance.effects, &n.appearance.effects) {
+                if !reshaped && is_guide(was) == guide && same_effects(&was.appearance.effects, &n.appearance.effects) {
                     recolored = was.appearance.items != n.appearance.items
                         || matches!((&was.kind, &n.kind), (NodeKind::Text(a), NodeKind::Text(b)) if a != b);
                     if !recolored {
@@ -149,14 +165,14 @@ impl MappedArt {
                 }
             }
             // The groups around an object build nothing from it while it is a guide.
-            if n.is_guide() && was.is_none_or(Node::is_guide) {
+            if guide && was.is_none_or(is_guide) {
                 continue;
             }
             again.extend(above(doc, doc, id, &mut around, recolored));
         }
         if let Some((old, inputs)) = old {
             for &id in inputs.iter().filter(|id| deleted.contains(*id)) {
-                if old.node(id).is_some_and(Node::is_guide) {
+                if old.node(id).is_some_and(is_guide) {
                     continue;
                 }
                 again.extend(above(old, doc, id, &mut around, false));
@@ -168,7 +184,7 @@ impl MappedArt {
     /// Counts the 3D effects of `ids`, new objects of the output that took them from the current
     /// look, as [`MappedArt::check_reshaped`] counts the ones objects keep.
     pub(crate) fn check_looks(&self, doc: &Document, ids: &[NodeId]) -> Result<()> {
-        let nodes = ids.iter().filter_map(|id| doc.node(*id)).filter(|n| !n.is_guide());
+        let nodes = ids.iter().filter_map(|id| doc.node(*id)).filter(|n| !is_guide(n));
         let again: Vec<(&Node, Place)> = nodes.flat_map(|n| on_node(n).into_iter().map(move |at| (n, at))).collect();
         self.build_again(doc, &again)
     }
@@ -178,7 +194,9 @@ impl MappedArt {
         if again.is_empty() {
             return Ok(());
         }
-        let within = effects::three_d_document(doc, again.iter().map(|(n, _)| *n));
+        // Reopening a placed document can read its links. Use kept reads and saved previews.
+        let mounted = with_previews(|| doc.with_read_resources());
+        let within = mounted.as_ref().unwrap_or(doc);
         for &(n, at) in again {
             let (item, index) = at;
             let list = match item {
@@ -189,9 +207,11 @@ impl MappedArt {
             let reads = !names(&e.params).is_empty() || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             let before = effects::graphics_work();
             let built = self.within_geometry(|| {
-                // Only the work counts: a shape the effect can't be built from is drawn without it.
-                let _ = effects::validate_three_d_at_in(reads.then_some(&*within), n, &e.id, &e.params, at);
-                Ok(())
+                with_previews(|| {
+                    // Only the work counts. An effect that cannot build from the shape does not draw.
+                    let _ = effects::validate_three_d_at_in(reads.then_some(within), n, &e.id, &e.params, at);
+                    Ok(())
+                })
             });
             let counted = built.and_then(|()| self.charge(effects::graphics_work().saturating_sub(before)));
             counted.map_err(|why| super::err(vectorcraft_plugins::Error::Output(format!("object {}: {why}", n.id.0))))?;
@@ -203,7 +223,7 @@ impl MappedArt {
 #[cfg(test)]
 mod tests {
     use craft_geom::{PathData, Point, SubPath};
-    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_color::{Color, ContourGradient, Gradient, GradientStop};
     use vectorcraft_doc::{Appearance, CharStyle};
 
     use super::*;
@@ -246,15 +266,20 @@ mod tests {
         n.appearance.effects[0].visible = false;
         assert!(kept(&was, &n, !same_shape(&was, &n)).is_empty());
 
-        let gradient = |kind, hex| {
+        let gradient = |kind, hex, distance: Option<f64>| {
             let stops = vec![GradientStop::new(0.0, Color::from_hex(hex).unwrap()), GradientStop::new(1.0, Color::WHITE)];
-            drawn(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops)))))
+            let mut paint = GradientPaint::new(Gradient::new(kind, stops));
+            paint.contour = distance.map(|distance| ContourGradient { distance, ..Default::default() });
+            drawn(Paint::Gradient(Box::new(paint)))
         };
-        let linear = gradient(GradientKind::Linear, "#ff0000");
-        let recolored = gradient(GradientKind::Linear, "#00ff00");
-        let freeform = gradient(GradientKind::Freeform, "#00ff00");
+        let linear = gradient(GradientKind::Linear, "#ff0000", None);
+        let recolored = gradient(GradientKind::Linear, "#00ff00", None);
+        let freeform = gradient(GradientKind::Freeform, "#00ff00", None);
         assert!(same_shape(&linear, &recolored));
         assert!(!same_shape(&linear, &freeform));
+        let flat = gradient(GradientKind::Contour, "#00ff00", Some(0.0));
+        let contour = gradient(GradientKind::Contour, "#00ff00", Some(10.0));
+        assert!(!same_shape(&flat, &contour));
     }
 
     #[test]

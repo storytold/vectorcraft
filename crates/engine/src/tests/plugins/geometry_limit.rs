@@ -99,6 +99,26 @@ fn extruded(s: &mut Session, count: u8) -> Vec<NodeId> {
     ids
 }
 
+/// Objects that an output gives new paths and makes guides are not drawn with the 3D effects they
+/// keep, so those do not count.
+#[test]
+fn new_guide_paths_do_not_count_the_3d_effects_they_keep() {
+    let mut s = session();
+    let ids = extruded(&mut s, 2);
+    let _limit = GeometryLimit::new(1);
+    let name = "test.engine.reshapedguides";
+    let objects: Vec<Value> = ids.iter().map(|id| json!({"id": id.0, "path": triangle(), "guide": true})).collect();
+    let output = json!({"objects": objects});
+    install_wat(&mut s, &tpl::returning(&tpl::manifest(name, "filter", "{}"), &output.to_string()));
+    run(&mut s, "plugin.run", json!({"id": name, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+    for id in ids {
+        let n = node(&s, id);
+        assert!(n.is_guide());
+        assert_eq!(n.path_data(), Some(&triangle()));
+        assert_eq!(n.appearance.effects.len(), 1);
+    }
+}
+
 /// The solids that objects with a 3D effect get from the new paths of one output count together: an
 /// output that takes the limit exactly is applied, and one step more is refused with the document as
 /// it was. Paths given as they were, and new colors, do not count.
